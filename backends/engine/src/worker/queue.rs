@@ -501,7 +501,11 @@ impl Queue {
 
     /// Closes the queue: no further job is taken, the queued jobs and the batches held aside for
     /// their host work end as cancelled, and the worker returns once the job in flight ended.
-    pub(crate) fn close(&self) {
+    ///
+    /// Returns `true` if at least one cancelled pending or parked job was a batch execution turn
+    /// (`Job::Execute` or `Job::Resume`), allowing multi-rank shutdown to detect asymmetric batch
+    /// cancellation when a sibling rank is still in flight inside a collective.
+    pub(crate) fn close(&self) -> bool {
         let (cancelled, dropped_work): (Vec<Entry>, Vec<InFlight>) = {
             let mut state = lock(&self.state);
             state.closed = true;
@@ -522,9 +526,14 @@ impl Queue {
         drop(dropped_work);
         self.ready.notify_all();
 
+        let mut cancelled_execute = false;
         for entry in cancelled {
+            if matches!(entry.job, Job::Execute { .. } | Job::Resume { .. }) {
+                cancelled_execute = true;
+            }
             entry.submission.finish(Status::Cancelled);
         }
+        cancelled_execute
     }
 }
 

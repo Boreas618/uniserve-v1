@@ -37,6 +37,10 @@ type Awaited = (u64, Option<GroupId>, Submission);
 /// sends to this process's ranks, and responds to each once its ranks completed it.
 pub struct Upstream {
     closing: Arc<AtomicBool>,
+    /// Set by `upstream_link` when the connection to the scheduler node broke abruptly (EOF or I/O
+    /// error without `MainProcessRequest::Close` or `Upstream::close`), even if `Liveness::cancel`
+    /// was already triggered during shutdown.
+    link_lost: Arc<AtomicBool>,
     responses: Sender<FromPeer>,
     wake: service::Wake,
     /// The link's thread, which returns the connection when the scheduler node closed it in
@@ -118,6 +122,7 @@ impl Upstream {
         let (cold_readying, cold_readiness) = crossbeam_channel::unbounded::<Awaited>();
         let (operations, operating) = crossbeam_channel::unbounded::<(u64, DataOperation)>();
         let closing = Arc::new(AtomicBool::new(false));
+        let link_lost = Arc::new(AtomicBool::new(false));
         let wake = channel.wake();
         let slot_ctx = crate::process::control::host::EpochContext::current();
 
@@ -174,6 +179,7 @@ impl Upstream {
 
         let link = {
             let closing = Arc::clone(&closing);
+            let link_lost = Arc::clone(&link_lost);
             let outbound = responses.clone();
             let outbound_wake = wake.clone();
 
@@ -194,7 +200,7 @@ impl Upstream {
                         route.as_ref(),
                         lanes,
                         &responded,
-                        (&liveness, &closing),
+                        (&liveness, &closing, &link_lost),
                     )
                 })
                 .map_err(|error| Error::transport_source("starting the peer link", error))?
@@ -203,6 +209,7 @@ impl Upstream {
         let threads = std::mem::take(&mut spawned.threads);
         Ok(Self {
             closing,
+            link_lost,
             responses,
             wake,
             link: Mutex::new(Some(link)),
@@ -227,12 +234,17 @@ impl Upstream {
         }
     }
 
-    /// Ends the link's threads, which release what they hold of this process (the route, the
-    /// operations' weight binding). A connection the scheduler node closed in order is kept
-    /// until this is dropped, the last step of the process's orderly close: the scheduler node
-    /// waits for its close. Any other connection closes now, which the scheduler node reads as
-    /// this process's end.
-    pub fn close(&self) {
+    /// Whether the scheduler-node link broke abruptly (EOF or I/O error without orderly close).
+    pub(crate) fn link_lost(&self) -> bool {
+        self.link_lost.load(Ordering::Acquire)
+    }
+
+    /// Stops only the upstream link thread (waking it, collecting any held connection, and
+    /// closing the channel senders to responder/operations threads) without yet joining responder
+    /// threads. Calling this before [`Self::join_responders`] lets shutdown inspect
+    /// [`Self::link_lost`] and abort stuck communicators before waiting on responders that may be
+    /// awaiting an in-flight batch submission.
+    pub(crate) fn stop_link(&self) {
         self.closing.store(true, Ordering::Release);
         self.wake.wake();
 
@@ -242,11 +254,26 @@ impl Upstream {
                 Err(_) => tracing::warn!("a peer link's thread panicked"),
             }
         }
+    }
+
+    /// Joins all responder and operations threads after [`Self::stop_link`], releasing every
+    /// `Arc<Route>` and `Operate` closure they held while keeping `self.held` open until drop.
+    pub(crate) fn join_responders(&self) {
         for thread in std::mem::take(&mut *lock(&self.threads)) {
             if thread.join().is_err() {
                 tracing::warn!("a peer link's thread panicked");
             }
         }
+    }
+
+    /// Ends the link's threads, which release what they hold of this process (the route, the
+    /// operations' weight binding). A connection the scheduler node closed in order is kept
+    /// until this is dropped, the last step of the process's orderly close: the scheduler node
+    /// waits for its close. Any other connection closes now, which the scheduler node reads as
+    /// this process's end.
+    pub fn close(&self) {
+        self.stop_link();
+        self.join_responders();
     }
 }
 
@@ -330,7 +357,7 @@ fn upstream_link(
     route: &Route,
     lanes: DispatchLanes<'_>,
     responded: &Receiver<FromPeer>,
-    (liveness, closing): (&Liveness, &AtomicBool),
+    (liveness, closing, link_lost): (&Liveness, &AtomicBool, &AtomicBool),
 ) -> Option<Connection> {
     let DispatchLanes {
         waiting,
@@ -343,13 +370,20 @@ fn upstream_link(
     } = lanes;
     let failure = loop {
         if closing.load(Ordering::Acquire) {
-            let _ = channel.send(&FromPeer {
+            let sent = channel.send(&FromPeer {
                 id: 0,
                 response: MainProcessResponse::Closing,
             });
-            let _ = channel.flush();
-            channel.shutdown();
-            return None;
+            let flushed = sent.and_then(|()| channel.flush());
+            if flushed.is_err() {
+                link_lost.store(true, Ordering::Release);
+                channel.shutdown();
+                return None;
+            }
+            // Keep the connection open in `Upstream.held` until Step 9 (`drop(upstream)`) so the
+            // scheduler node waits for this peer's worker join and storage teardown even under
+            // cross-host `StopEpoch` skew.
+            return Some(channel);
         }
 
         let mut failed = None;
@@ -511,11 +545,22 @@ fn upstream_link(
                     )),
                 ),
                 MainProcessRequest::Close => {
-                    // The scheduler node's orderly end: this process ends in order with it, and
-                    // closes the connection last, which the scheduler node waits for. Nothing
-                    // is read from it any more, so the scheduler node's own end is no loss.
-                    let _ = channel.flush();
+                    // Two-phase orderly shutdown (Phase 1): acknowledge immediately that this
+                    // peer stopped accepting new batches and initiated orderly teardown so the
+                    // scheduler node and all peers close their worker queues and enter collective
+                    // transport release concurrently, while keeping the TCP connection open until
+                    // Phase 2 finishes and `Upstream` drops at Step 9.
+                    let sent = channel.send(&FromPeer {
+                        id,
+                        response: MainProcessResponse::CloseAck,
+                    });
+                    let flushed = sent.and_then(|()| channel.flush());
                     liveness.close();
+                    if flushed.is_err() {
+                        link_lost.store(true, Ordering::Release);
+                        channel.shutdown();
+                        return None;
+                    }
                     return Some(channel);
                 }
             };
@@ -553,6 +598,7 @@ fn upstream_link(
     };
 
     if !closing.load(Ordering::Acquire) {
+        link_lost.store(true, Ordering::Release);
         liveness.lose(failure);
     }
     None
@@ -1322,7 +1368,15 @@ mod tests {
         peer_called.recv_timeout(LONG).expect("the close is told");
         upstream.close();
 
-        // The link's threads ended, and the connection stays open until `upstream` drops.
+        // Phase 1: the peer acknowledges `Close` immediately with `CloseAck`, then stops its
+        // link threads while keeping the TCP connection open until `upstream` drops.
+        let ack = channel
+            .recv::<FromPeer>(LONG)
+            .expect("the peer replies CloseAck")
+            .expect("CloseAck frame arrives");
+        assert_eq!(ack.id, 1);
+        assert!(matches!(ack.response, MainProcessResponse::CloseAck));
+
         let read = channel.recv::<FromPeer>(Duration::from_millis(50));
         assert!(
             matches!(read, Ok(None)),

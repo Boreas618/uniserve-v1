@@ -569,6 +569,10 @@ pub(crate) enum ResponseKind {
     ColdAdmitted,
     /// Unsolicited orderly-close notification sent by a peer before dropping its link.
     Closing,
+    /// Phase-1 acknowledgement sent by a peer immediately on receiving
+    /// [`MainProcessRequest::Close`], confirming it has stopped accepting new batches and started
+    /// orderly teardown before closing its connection at the end of Phase 2.
+    CloseAck,
     /// Structured worker failure.
     Error,
 }
@@ -654,6 +658,10 @@ pub(crate) enum MainProcessResponse {
     /// `SIGTERM`), distinguishing planned peer teardown from an abrupt `SIGKILL` crash
     /// (`FromPeer::id == 0`).
     Closing,
+    /// Phase-1 acknowledgement sent by [`crate::executor::upstream`] immediately upon receiving
+    /// [`MainProcessRequest::Close`], confirming the peer stopped accepting new batches and
+    /// initiated orderly worker retirement while keeping its socket open until Phase 2 finishes.
+    CloseAck,
     /// Returns a structured worker failure.
     Error {
         /// Structured failure details.
@@ -679,6 +687,7 @@ impl MainProcessResponse {
             Self::LiftReclaim { .. } => ResponseKind::LiftReclaim,
             Self::ColdAdmitted { .. } => ResponseKind::ColdAdmitted,
             Self::Closing => ResponseKind::Closing,
+            Self::CloseAck => ResponseKind::CloseAck,
             Self::Error { .. } => ResponseKind::Error,
         }
     }
@@ -1243,6 +1252,7 @@ mod link_tests {
                 key: (0, crate::runner::buckets::Bucket::decode(8, true)),
             },
             MainProcessResponse::Closing,
+            MainProcessResponse::CloseAck,
             MainProcessResponse::Error {
                 error: MainProcessResponseError {
                     message: "device fault on decode".into(),
@@ -1290,6 +1300,7 @@ mod link_tests {
             ResponseKind::LiftReclaim,
             ResponseKind::ColdAdmitted,
             ResponseKind::Closing,
+            ResponseKind::CloseAck,
             ResponseKind::Error,
         ] {
             assert!(

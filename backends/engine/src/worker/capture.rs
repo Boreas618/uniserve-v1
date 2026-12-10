@@ -392,9 +392,11 @@ impl Capturer {
             None => format!("capture-s{slot_id}-host"),
         };
 
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         let thread = std::thread::Builder::new()
             .name(name)
             .spawn(move || {
+                let _ctx = slot_ctx.enter();
                 let _shutdown_on_exit = ShutdownOnExit(Arc::clone(&readiness_thread));
                 // The device's context stays current on the thread, as on its worker's: a native
                 // module reads the device from the runtime.

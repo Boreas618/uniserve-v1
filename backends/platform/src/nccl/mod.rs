@@ -8,11 +8,14 @@ mod rendezvous;
 pub use multicast::{Fill, Reservation, SymmetricHeap, SymmetricWindow};
 
 use std::ffi::c_void;
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ffi::{Handle, api};
 
 use crate::sys::nccl as sys;
-use crate::{DeviceId, Error, Lease, PrimaryContext, Result, Stream};
+use crate::{DeviceId, Error, Lease, PrimaryContext, Result, Stream, lock};
 
 /// `graphUsageMode` 1: the communicator's collectives are captured into CUDA graphs, at most one
 /// such graph is in flight at a time, and its eager collectives are ordered behind that graph by
@@ -112,6 +115,159 @@ impl Drop for PendingCommunicator {
     }
 }
 
+/// Lifecycle state of one `ncclComm_t` serialized across `try_destroy` and asynchronous `abort`.
+///
+/// While live, retains the communicator's `PrimaryContext` so `AbortHandle::abort` can safely enter
+/// the context; transitioning to `Aborted` or `Destroyed` moves the `PrimaryContext` out so
+/// surviving `AbortHandle`s never retain a CUDA context after teardown.
+enum TeardownState {
+    Live(Option<PrimaryContext>),
+    Aborted,
+    Destroyed,
+}
+
+/// Shared teardown state for one `ncclComm_t`, allowing an external owner (via [`AbortHandle`])
+/// to call `ncclCommAbort` while a worker thread may still be blocked inside a collective, while
+/// serializing teardown so `ncclCommAbort` and `ncclCommDestroy` never run concurrently or twice
+/// on the same handle.
+struct CommLifecycle {
+    /// Raw `ncclComm_t` pointer value (`0` once aborted or destroyed).
+    raw: AtomicUsize,
+    /// Serializes `try_destroy` and `abort` against each other.
+    teardown: Mutex<TeardownState>,
+    /// Test-only hook executed in place of `ncclCommAbort` during CPU unit tests.
+    #[cfg(test)]
+    on_abort: Option<Box<dyn Fn() -> Result<()> + Send + Sync>>,
+}
+
+// SAFETY: `raw` is accessed atomically and torn down at most once under `teardown`;
+// `PrimaryContext` is `Send + Sync`.
+unsafe impl Send for CommLifecycle {}
+// SAFETY: as above; all mutable teardown transitions are synchronized behind `teardown`.
+unsafe impl Sync for CommLifecycle {}
+
+impl CommLifecycle {
+    fn new(raw: Handle, context: PrimaryContext) -> Arc<Self> {
+        Arc::new(Self {
+            raw: AtomicUsize::new(raw as usize),
+            teardown: Mutex::new(TeardownState::Live(Some(context))),
+            #[cfg(test)]
+            on_abort: None,
+        })
+    }
+
+    fn live_raw(&self, call: &'static str) -> Result<Handle> {
+        let raw = self.raw.load(Ordering::Acquire) as Handle;
+        if raw.is_null() {
+            return Err(Error::invalid(format!(
+                "{call} called on a communicator that was already aborted or destroyed"
+            )));
+        }
+        Ok(raw)
+    }
+
+    fn is_aborted(&self) -> bool {
+        matches!(*lock(&self.teardown), TeardownState::Aborted)
+    }
+
+    fn is_closed(&self) -> bool {
+        !matches!(*lock(&self.teardown), TeardownState::Live(_))
+    }
+
+    fn abort(&self) -> Result<()> {
+        let (released_context, device_for_settle, res) = {
+            let mut state = lock(&self.teardown);
+            if !matches!(*state, TeardownState::Live(_)) {
+                return Ok(());
+            }
+            #[cfg(test)]
+            if let Some(hook) = &self.on_abort {
+                let prev = std::mem::replace(&mut *state, TeardownState::Aborted);
+                self.raw.store(0, Ordering::Release);
+                drop(state);
+                drop(prev);
+                return hook();
+            }
+            let api = api()?;
+            let context = match std::mem::replace(&mut *state, TeardownState::Aborted) {
+                TeardownState::Live(context) => context,
+                _ => return Ok(()),
+            };
+            let Some(context) = context else {
+                self.raw.store(0, Ordering::Release);
+                return Ok(());
+            };
+            let device = context.device();
+            let raw = self.raw.swap(0, Ordering::AcqRel) as Handle;
+            if raw.is_null() {
+                drop(state);
+                drop(context);
+                return Ok(());
+            }
+            let res = match context.enter() {
+                Ok(_guard) => {
+                    // SAFETY: `teardown` guarantees `raw` is torn down once and never concurrently
+                    // with `ncclCommDestroy`; `context` stays retained for the full call.
+                    let status = unsafe { (api.comm_abort)(raw) };
+                    api.check(status, "ncclCommAbort")
+                }
+                Err(error) => Err(error),
+            };
+            (context, device, res)
+        };
+        // Drop the retained primary context outside the `teardown` lock before settling memory.
+        drop(released_context);
+        // Settle driver-attributed process memory outside the `teardown` lock so entering
+        // `MeasuredWindow` never blocks a concurrent worker thread checking `is_aborted`.
+        let prior = crate::private::process_bytes(device_for_settle);
+        if let Ok(window) = crate::private::MeasuredWindow::enter(
+            device_for_settle,
+            crate::private::StorageTag::Process,
+            prior,
+        ) {
+            let _ = window.settle_observed();
+        }
+        res
+    }
+}
+
+/// Non-owning, thread-safe handle for aborting one [`Communicator`] (`ncclCommAbort`) before
+/// joining a worker thread that may be blocked inside a collective.
+///
+/// Idempotent and serialized against [`Communicator::try_destroy`]: once aborted, a subsequent
+/// `try_destroy` becomes a clean no-op instead of double-destroying the handle.
+#[derive(Clone)]
+pub struct AbortHandle {
+    lifecycle: Arc<CommLifecycle>,
+}
+
+impl std::fmt::Debug for AbortHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AbortHandle")
+            .field("closed", &self.is_closed())
+            .finish()
+    }
+}
+
+impl AbortHandle {
+    /// Aborts the underlying communicator locally via `ncclCommAbort` without waiting on peers or
+    /// acquiring the worker's collective-issue lock.
+    pub fn abort(&self) -> Result<()> {
+        self.lifecycle.abort()
+    }
+
+    /// Whether [`Self::abort`] has already aborted this communicator.
+    pub fn is_aborted(&self) -> bool {
+        self.lifecycle.is_aborted()
+    }
+
+    /// Whether this communicator has already been aborted or destroyed.
+    pub fn is_closed(&self) -> bool {
+        self.lifecycle.is_closed()
+    }
+}
+
 /// One rank's NCCL communicator.
 ///
 /// Every operation is enqueued on the stream passed to it, which belongs to
@@ -144,19 +300,21 @@ impl Drop for PendingCommunicator {
 ///
 /// Release is explicit because it is collective: [`Communicator::try_destroy`]
 /// checks preconditions (symmetric buffer leases idle, context entry) before
-/// calling `ncclCommDestroy`, and [`Communicator::abort`] tears
-/// the communicator down locally after a failure. Dropping a communicator that
-/// was neither destroyed nor aborted leaks its `ncclComm_t` deliberately: an
+/// calling `ncclCommDestroy`, and [`Communicator::abort`] / [`AbortHandle::abort`] tears
+/// the communicator down locally after a failure or during forced teardown. Dropping a
+/// communicator that was neither destroyed nor aborted leaks its `ncclComm_t` deliberately: an
 /// implicit destroy could wait forever for peers that never arrive, and an abort
 /// could free resources that captured graphs still use. Any symmetric multicast
 /// buffers whose leases remain live stay mapped until their last lease drops.
 pub struct Communicator {
-    raw: Handle,
+    lifecycle: Arc<CommLifecycle>,
     context: PrimaryContext,
     rank: i32,
     size: i32,
     symmetric: Option<SymmetricHeap>,
     init_timing: InitTiming,
+    /// Keeps `Communicator` `!Sync` so only one thread issues collectives at a time.
+    _not_sync: PhantomData<*const ()>,
 }
 
 // SAFETY: a communicator may be used from any one thread at a time; NCCL
@@ -202,8 +360,9 @@ impl Communicator {
             prior_process,
         )?;
         let _ = window.settle_observed()?;
+        let lifecycle = CommLifecycle::new(pending.into_raw(), context.clone());
         Ok(Self {
-            raw: pending.into_raw(),
+            lifecycle,
             context,
             rank,
             size,
@@ -213,6 +372,7 @@ impl Communicator {
                 nccl_init_ms,
                 multicast_ms: 0,
             },
+            _not_sync: PhantomData,
         })
     }
 
@@ -321,6 +481,20 @@ impl Communicator {
         self.size
     }
 
+    /// Returns a non-owning, thread-safe [`AbortHandle`] that can abort this communicator
+    /// asynchronously (`ncclCommAbort`) before joining a thread blocked in a collective.
+    pub fn abort_handle(&self) -> AbortHandle {
+        AbortHandle {
+            lifecycle: Arc::clone(&self.lifecycle),
+        }
+    }
+
+    /// Whether this communicator has already been aborted via [`Self::abort`] or
+    /// [`AbortHandle::abort`].
+    pub fn is_aborted(&self) -> bool {
+        self.lifecycle.is_aborted()
+    }
+
     /// Reduces `count` elements from every rank into every rank's `recv` (in
     /// place when both ranges start at the same address).
     ///
@@ -353,6 +527,7 @@ impl Communicator {
         // what lets any thread issue a collective.
         let _guard = self.context.enter()?;
 
+        let raw = self.lifecycle.live_raw("ncclAllReduce")?;
         let api = api()?;
         // SAFETY: the leases hold `count` elements of `dtype`, which the checks above
         // establish, and the caller holds them until the stream completes.
@@ -363,11 +538,11 @@ impl Communicator {
                 count,
                 dtype.code(),
                 op as i32,
-                self.raw,
+                raw,
                 stream.handle(),
             )
         };
-        api.check_comm(status, "ncclAllReduce", self.raw)
+        api.check_comm(status, "ncclAllReduce", raw)
     }
 
     /// The heap of symmetric buffers this communicator's ranks share, which the kernels that
@@ -403,6 +578,7 @@ impl Communicator {
         // what lets any thread issue a collective.
         let _guard = self.context.enter()?;
 
+        let raw = self.lifecycle.live_raw("ncclAllGather")?;
         let api = api()?;
         // SAFETY: as in `all_reduce`, with `size * count` elements in `recv`.
         let status = unsafe {
@@ -411,11 +587,11 @@ impl Communicator {
                 pointer(recv),
                 count,
                 dtype.code(),
-                self.raw,
+                raw,
                 stream.handle(),
             )
         };
-        api.check_comm(status, "ncclAllGather", self.raw)
+        api.check_comm(status, "ncclAllGather", raw)
     }
 
     /// Sends block `j` (`count` elements) of `send` to rank `j` and receives
@@ -440,6 +616,7 @@ impl Communicator {
         // what lets any thread issue a collective.
         let _guard = self.context.enter()?;
 
+        let raw = self.lifecycle.live_raw("ncclAlltoAll")?;
         let api = api()?;
         // SAFETY: as in `all_reduce`, with `size * count` elements in both.
         let status = unsafe {
@@ -448,11 +625,11 @@ impl Communicator {
                 pointer(recv),
                 count,
                 dtype.code(),
-                self.raw,
+                raw,
                 stream.handle(),
             )
         };
-        api.check_comm(status, "ncclAlltoAll", self.raw)
+        api.check_comm(status, "ncclAlltoAll", raw)
     }
 
     /// Copies `count` elements of `root`'s `send` into every rank's `recv`.
@@ -479,6 +656,7 @@ impl Communicator {
         // what lets any thread issue a collective.
         let _guard = self.context.enter()?;
 
+        let raw = self.lifecycle.live_raw("ncclBroadcast")?;
         let api = api()?;
         // SAFETY: as in `all_reduce`, with `count` elements in both ranges.
         let status = unsafe {
@@ -488,11 +666,11 @@ impl Communicator {
                 count,
                 dtype.code(),
                 root,
-                self.raw,
+                raw,
                 stream.handle(),
             )
         };
-        api.check_comm(status, "ncclBroadcast", self.raw)
+        api.check_comm(status, "ncclBroadcast", raw)
     }
 
     /// Sends `count` elements to `peer`, which posts a matching
@@ -516,6 +694,7 @@ impl Communicator {
         // what lets any thread issue a collective.
         let _guard = self.context.enter()?;
 
+        let raw = self.lifecycle.live_raw("ncclSend")?;
         let api = api()?;
         // SAFETY: as in `all_reduce`, with `count` elements in `data`.
         let status = unsafe {
@@ -524,11 +703,11 @@ impl Communicator {
                 count,
                 dtype.code(),
                 peer,
-                self.raw,
+                raw,
                 stream.handle(),
             )
         };
-        api.check_comm(status, "ncclSend", self.raw)
+        api.check_comm(status, "ncclSend", raw)
     }
 
     /// Receives `count` elements from `peer`.
@@ -551,6 +730,7 @@ impl Communicator {
         // what lets any thread issue a collective.
         let _guard = self.context.enter()?;
 
+        let raw = self.lifecycle.live_raw("ncclRecv")?;
         let api = api()?;
         // SAFETY: as in `all_reduce`, with `count` elements in `data`.
         let status = unsafe {
@@ -559,11 +739,11 @@ impl Communicator {
                 count,
                 dtype.code(),
                 peer,
-                self.raw,
+                raw,
                 stream.handle(),
             )
         };
-        api.check_comm(status, "ncclRecv", self.raw)
+        api.check_comm(status, "ncclRecv", raw)
     }
 
     /// Fails unless `stream` belongs to this communicator's device.
@@ -600,20 +780,36 @@ impl Communicator {
     /// After `ncclCommDestroy` completes, settles `StorageTag::Process` via a post-barrier
     /// [`crate::private::MeasuredWindow`] (mirroring [`Self::init_nccl`]).
     pub fn try_destroy(&mut self) -> Result<()> {
-        if self.raw.is_null() {
-            return Ok(());
-        }
-        if let Some(symmetric) = &self.symmetric {
-            symmetric.require_idle()?;
-        }
-        let api = api()?;
         let device = self.device();
-        let _guard = self.context.enter()?;
+        let (released_context, res) = {
+            let mut state = lock(&self.lifecycle.teardown);
+            if !matches!(*state, TeardownState::Live(_)) {
+                // Already aborted or destroyed; drop any remaining symmetric heap outside the lock.
+                let remaining = self.symmetric.take();
+                drop(state);
+                drop(remaining);
+                return Ok(());
+            }
+            if let Some(symmetric) = &self.symmetric {
+                symmetric.require_idle()?;
+            }
+            let api = api()?;
+            let _guard = self.context.enter()?;
 
-        drop(self.symmetric.take());
-        let raw = std::mem::replace(&mut self.raw, std::ptr::null_mut());
-        // SAFETY: all preconditions hold; the communicator is owned and destroyed once.
-        let res = api.check_comm(unsafe { (api.comm_destroy)(raw) }, "ncclCommDestroy", raw);
+            drop(self.symmetric.take());
+            let prev = std::mem::replace(&mut *state, TeardownState::Destroyed);
+            let raw = self.lifecycle.raw.swap(0, Ordering::AcqRel) as Handle;
+            if raw.is_null() {
+                drop(state);
+                drop(prev);
+                return Ok(());
+            }
+            // SAFETY: all preconditions hold; `teardown` guarantees the communicator is owned and
+            // destroyed once and never concurrently with `ncclCommAbort`.
+            let res = api.check_comm(unsafe { (api.comm_destroy)(raw) }, "ncclCommDestroy", raw);
+            (prev, res)
+        };
+        drop(released_context);
 
         // Settle driver-attributed process memory after the collective barrier completes so
         // holding `MeasuredWindow` cannot deadlock co-resident slots.
@@ -634,31 +830,11 @@ impl Communicator {
     /// Always runs `ncclCommAbort` even when no accounting window can be opened so failed startup
     /// paths never leak ~1.45 GiB NCCL communicator allocations in a resident host process.
     pub fn abort(mut self) -> Result<()> {
-        if self.raw.is_null() {
-            return Ok(());
-        }
         // Release private VMM symmetric buffers and flush their deferred teardown into the
         // baseline before entering the measurement window and aborting the communicator.
         drop(self.symmetric.take());
         let _ = crate::reclaim::flush();
-        let api = api()?;
-        let device = self.device();
-        let prior = crate::private::process_bytes(device);
-        let window = crate::private::MeasuredWindow::enter(
-            device,
-            crate::private::StorageTag::Process,
-            prior,
-        )
-        .ok();
-        let _guard = self.context.enter()?;
-        let raw = std::mem::replace(&mut self.raw, std::ptr::null_mut());
-        // SAFETY: `raw` is consumed and never used again.
-        let status = unsafe { (api.comm_abort)(raw) };
-        let res = api.check_comm(status, "ncclCommAbort", raw);
-        if let Some(window) = window {
-            let _ = window.settle_observed();
-        }
-        res
+        self.lifecycle.abort()
     }
 }
 
@@ -827,5 +1003,88 @@ mod tests {
             std::mem::size_of::<super::UniqueId>(),
             std::mem::size_of::<sys::ncclUniqueId>()
         );
+    }
+
+    /// Reproduces the communicator-abort-before-worker-join contract (`HANDOFF.md:238-245`):
+    /// aborting through [`super::AbortHandle`] from the shutdown thread while a worker thread is
+    /// blocked in a collective unblocks the worker immediately, marks the lifecycle aborted so
+    /// subsequent `live_raw` fails cleanly, and guarantees abort/destroy execute at most once.
+    #[test]
+    fn abort_handle_unblocks_blocked_worker_and_is_idempotent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        use super::{AbortHandle, CommLifecycle, TeardownState};
+
+        let abort_calls = Arc::new(AtomicUsize::new(0));
+        let (unblock_tx, unblock_rx) = mpsc::sync_channel::<()>(1);
+        let unblock_tx = Mutex::new(Some(unblock_tx));
+        let abort_calls_hook = Arc::clone(&abort_calls);
+
+        let lifecycle = Arc::new(CommLifecycle {
+            raw: std::sync::atomic::AtomicUsize::new(0x1234),
+            teardown: Mutex::new(TeardownState::Live(None)),
+            on_abort: Some(Box::new(move || {
+                abort_calls_hook.fetch_add(1, Ordering::AcqRel);
+                if let Some(tx) = crate::lock(&unblock_tx).take() {
+                    let _ = tx.send(());
+                }
+                Ok(())
+            })),
+        });
+        let handle = AbortHandle {
+            lifecycle: Arc::clone(&lifecycle),
+        };
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let worker_lifecycle = Arc::clone(&lifecycle);
+        let worker = std::thread::spawn(move || {
+            assert!(worker_lifecycle.live_raw("ncclAllReduce").is_ok());
+            entered_tx.send(()).unwrap();
+            // Simulate a worker thread blocked inside a collective until `AbortHandle::abort`.
+            unblock_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("AbortHandle::abort must unblock the worker before join");
+            assert!(worker_lifecycle.is_aborted());
+            assert!(worker_lifecycle.live_raw("ncclAllReduce").is_err());
+        });
+
+        entered_rx.recv().unwrap();
+        assert!(!handle.is_closed());
+        handle.abort().unwrap();
+        assert!(handle.is_aborted());
+        assert!(handle.is_closed());
+        // A second abort is a clean no-op.
+        handle.abort().unwrap();
+        assert_eq!(abort_calls.load(Ordering::Acquire), 1);
+
+        worker.join().unwrap();
+    }
+
+    /// Once a communicator has already transitioned to `Destroyed`, calling
+    /// [`super::AbortHandle::abort`] is a clean no-op and never invokes `ncclCommAbort`.
+    #[test]
+    fn abort_handle_after_destroy_is_noop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use super::{AbortHandle, CommLifecycle, TeardownState};
+
+        let abort_calls = Arc::new(AtomicUsize::new(0));
+        let abort_calls_hook = Arc::clone(&abort_calls);
+        let lifecycle = Arc::new(CommLifecycle {
+            raw: std::sync::atomic::AtomicUsize::new(0),
+            teardown: Mutex::new(TeardownState::Destroyed),
+            on_abort: Some(Box::new(move || {
+                abort_calls_hook.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            })),
+        });
+        let handle = AbortHandle { lifecycle };
+        handle.abort().unwrap();
+        assert!(!handle.is_aborted());
+        assert!(handle.is_closed());
+        assert_eq!(abort_calls.load(Ordering::Acquire), 0);
     }
 }
