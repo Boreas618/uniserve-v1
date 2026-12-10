@@ -635,29 +635,42 @@ fn dual_vmm_two_phase_helper_releases_cache_lock_during_vmm_work() {
     assert_eq!(guard.rolled_back, 1);
 }
 
-/// `planned_background_step_chunks` defers all speculative background step-page expansion while
-/// another epoch coexists on the GPU (`room.elsewhere > 0`), and expands fitting trailing chunks
-/// once solo (`room.elsewhere == 0`).
+/// `planned_background_step_chunks` pre-maps every trailing step-page chunk that fits in live
+/// `quota` and `free` memory (including while another epoch coexists with `room.elsewhere > 0`
+/// and when recovering from `mapped == 0`), and stops cleanly when quota or free room is
+/// exhausted.
 #[test]
-fn planned_background_step_chunks_defers_while_coexisting_and_expands_solo() {
+fn planned_background_step_chunks_premaps_all_fitting_chunks_with_or_without_coexistence() {
     let chunk = 1_545_601_024_u64;
     let lengths = vec![chunk; 16];
 
-    // Coexisting (`elsewhere > 0`): never pre-map trailing chunks even when `quota` and `free`
-    // are large — active slots stay strictly demand-paged via `KvStorage::ensure_step_slots`.
-    let coexisting = Room {
-        quota: 60 * chunk,
+    // Coexisting (`elsewhere > 0`): still pre-maps chunks fitting in live `quota` and `free`
+    // (never dipping into `elsewhere` since `room.holds(next_bytes, 0)` enforces live headroom),
+    // because worker hot paths never map step pages on demand.
+    let coexisting_tight = Room {
+        quota: 2 * chunk + chunk / 2,
         quota_deficit: 0,
-        free: 60 * chunk,
+        free: 20 * chunk,
         elsewhere: 20 * chunk,
     };
     assert_eq!(
-        segments::planned_background_step_chunks(1, &lengths, coexisting),
-        (1, 0)
+        segments::planned_background_step_chunks(1, &lengths, coexisting_tight),
+        (3, 2 * chunk)
     );
     assert_eq!(
-        segments::planned_background_step_chunks(4, &lengths, coexisting),
-        (4, 0)
+        segments::planned_background_step_chunks(0, &lengths, coexisting_tight),
+        (2, 2 * chunk)
+    );
+
+    let coexisting_exhausted = Room {
+        quota: chunk / 2,
+        quota_deficit: 0,
+        free: 20 * chunk,
+        elsewhere: 20 * chunk,
+    };
+    assert_eq!(
+        segments::planned_background_step_chunks(0, &lengths, coexisting_exhausted),
+        (0, 0)
     );
 
     // Solo (`elsewhere == 0`): maps every trailing chunk fitting in `room`, honoring `quota`,
@@ -729,4 +742,59 @@ fn release_step_pages_fans_out_to_all_peers_and_joins_freed_devices() {
     };
     assert_eq!(bytes, 24 << 30);
     assert_eq!(released, vec![(Some(1), vec![0, 1]), (Some(3), vec![2, 3])]);
+}
+
+/// `release_free_slabs_on_runtime` returns parked free physical slabs in `SlabPool` back to the
+/// driver up to `target_bytes` (or all free slabs for `u64::MAX`), deduplicates repeated device
+/// ordinals, and never revokes slabs held by live epoch `SlabLease`s.
+#[test]
+fn release_free_slabs_on_runtime_reclaims_parked_slabs_and_preserves_live_leases() {
+    use platform::runtime::{DeviceKind, DeviceRuntime, EpochId, MockRuntime, RuntimeConfig};
+
+    let dev0 = DeviceId(0);
+    let dev1 = DeviceId(1);
+    let mib = 1usize << 20;
+    let slab = 64 * mib;
+    let slab_u64 = slab as u64;
+    let rt = MockRuntime::open_with_capacity(
+        DeviceKind::Cpu,
+        &RuntimeConfig {
+            devices: vec![dev0, dev1],
+            slab_bytes: Some(slab),
+            preallocate_bytes: vec![(dev0, 4 * slab), (dev1, 2 * slab)],
+        },
+        64 << 30,
+        2 * mib,
+    )
+    .expect("open MockRuntime");
+
+    let pool = rt.slab_pool();
+    // Hold 1 live slab on dev0; 3 slabs (192 MiB) stay parked free on dev0, 2 (128 MiB) on dev1.
+    let live_lease = pool
+        .acquire_slabs(EpochId(1), dev0, 1)
+        .expect("acquire live slab");
+    assert_eq!(pool.stats(dev0).free_bytes, 3 * slab_u64);
+    assert_eq!(pool.stats(dev1).free_bytes, 2 * slab_u64);
+
+    // Bounded release of 100 MiB on duplicated `[dev0, dev0]` releases 2 slabs (128 MiB) once,
+    // leaving 1 free slab + 1 active lease on dev0 and touching nothing on dev1.
+    let bounded = segments::release_free_slabs_on_runtime(&rt, &[dev0, dev0], 100 * (mib as u64));
+    assert_eq!(bounded, 2 * slab_u64);
+    assert_eq!(pool.stats(dev0).free_bytes, slab_u64);
+    assert_eq!(pool.epoch_bytes(EpochId(1), dev0), slab_u64);
+    assert_eq!(pool.stats(dev1).free_bytes, 2 * slab_u64);
+
+    // Unbounded release (`u64::MAX`) drains all remaining parked slabs across both devices while
+    // preserving the live lease.
+    let all = segments::release_free_slabs_on_runtime(&rt, &[dev0, dev1], u64::MAX);
+    assert_eq!(all, 3 * slab_u64);
+    assert_eq!(pool.stats(dev0).free_bytes, 0);
+    assert_eq!(pool.stats(dev1).free_bytes, 0);
+    assert_eq!(pool.epoch_bytes(EpochId(1), dev0), slab_u64);
+
+    // Zero target releases nothing.
+    drop(live_lease);
+    assert_eq!(pool.stats(dev0).free_bytes, slab_u64);
+    assert_eq!(segments::release_free_slabs_on_runtime(&rt, &[dev0], 0), 0);
+    assert_eq!(pool.stats(dev0).free_bytes, slab_u64);
 }

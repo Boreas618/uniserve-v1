@@ -1,5 +1,5 @@
-//! The page reserve: room kept free ahead of the steps in flight, so that a step's pages find
-//! room on their first `allocate` while the cache is full of blocks no request reads
+//! The page reserve: room kept free for already-scheduled batches, so that a batch's pages find
+//! room on their first `allocate` and publish cleanly while the cache is full of unheld blocks
 //! (`Scheduler::refill`).
 //!
 //! A prefix cache retains every published block until something needs its room, so a server
@@ -7,16 +7,16 @@
 //! a reserve, the room for a step is made when its `Grow` falls short: the allocator's migration,
 //! the shortage's relief and the evictions all run on the scheduler's thread between two steps,
 //! and the evicted pages are placeable only after the next batch completes, so the device waits
-//! for the host. The reserve makes that room earlier, after a step is formed, while the steps in
-//! flight run.
+//! for the host. The reserve makes that room proactively after a step is formed, while the steps
+//! in flight run.
 //!
-//! What it keeps is the demand of the steps placed before its evictions return: per group and
-//! context class, the blocks the group's next steps may place, as many as its queue depth and one
-//! more ([`Scheduler::steps_blocks`]), its low watermark, refilled to exactly that. The refill is
-//! the earliest point at which an eviction reaches the pool ahead of the `Grow`s it makes room
-//! for: the queue pair holds every `Evict` behind the releases still being stamped
-//! (`Pair::submit`), so an eviction issued when a step's `Grow`s are formed would reach the pool
-//! after them.
+//! Demand is computed strictly from currently scheduled batches (`exec.growing`, `exec.launched`,
+//! `tier.loading`, `handoff.importing`) — never estimated from `queue_depth` or unscheduled
+//! waiting queues ([`Scheduler::scheduled_grow_blocks`], [`Scheduler::scheduled_publish_blocks`]).
+//! The refill is the earliest point at which an eviction reaches the pool ahead of the `Grow`s or
+//! `Commit`s it makes room for: the queue pair holds every `Evict` behind the releases still
+//! being stamped (`Pair::submit`), so an eviction issued when a step's `Grow`s are formed reaches
+//! the pool ahead of subsequent placements and publishes.
 //!
 //! Room is counted in places of each page size ([`Places`]), never in bytes summed across sizes:
 //! an allocator places a page only in a place of its own size (a vacant slot of a run of the
@@ -268,13 +268,12 @@ impl Reserve {
     }
 }
 
-/// One context class's demand and pages on a group.
+/// One context class's exact scheduled-batch demand and pages on a group.
 pub(super) struct ClassRoom {
     pub(super) class: u8,
     /// The pages of one block of the class, per page size.
     pub(super) places: Places,
-    /// The low watermark: the blocks the steps placed before the refill's evictions return may
-    /// place ([`Scheduler::steps_blocks`] of the refill's horizon).
+    /// Exact block demand of currently scheduled batches for this class.
     pub(super) demand: u64,
 }
 
@@ -306,16 +305,18 @@ struct Candidate {
 
 impl Scheduler {
     /// Keeps each group's page reserve after a step is formed: per page size, the places the
-    /// allocator holds now (`Allocator::room`), against the pages the classes' low watermarks
-    /// place of it ([`Scheduler::steps_blocks`] of the group's queue depth and one more step).
-    /// The places the sizes lack beyond the evictions on their way back are evicted in one batch:
-    /// one machine pass and one `Evict`.
+    /// allocator holds now (`Allocator::room`), against the exact page demand of currently
+    /// scheduled batches ([`Scheduler::scheduled_grow_blocks`],
+    /// [`Scheduler::scheduled_publish_blocks`]) plus any active shrinking `Message::Bound` tail
+    /// evacuation window. The places the sizes lack beyond the evictions on their way back are
+    /// evicted in one batch: one machine pass and one `Evict`.
     ///
-    /// The allocator is asked after every step that has a watermark: an arena's free bytes say
-    /// nothing of whether a page of a given size fits, since a vacant slot holds only pages of
-    /// its run's size and a page of another size needs a whole cell. Its answer is one walk of
-    /// the free cells per size, stopped once the watermark is counted. An allocator that does
-    /// not count room is read by the free bytes of its arena ([`Scheduler::counted_room`]).
+    /// The allocator is asked after every step that has scheduled demand or an active bound: an
+    /// arena's free bytes say nothing of whether a page of a given size fits, since a vacant slot
+    /// holds only pages of its run's size and a page of another size needs a whole cell. Its
+    /// answer is one walk of the free cells per size, stopped once the demand is counted. An
+    /// allocator that does not count room is read by the free bytes of its arena
+    /// ([`Scheduler::counted_room`]).
     pub(in crate::scheduler) fn refill(&mut self) {
         for index in 0..self.groups.len() {
             self.refill_group(index);
@@ -330,7 +331,7 @@ impl Scheduler {
     /// sliding window cap to [`Allocator::tail_pages_past_bound_capped`] so scanning stops after
     /// at most `window` unfixed pages per size (`O(window)` instead of scanning tens of thousands
     /// of tail pages on every decode step).
-    fn add_bound_tail_need(&self, need: &mut Places, classes: &[ClassRoom], horizon: u64) {
+    fn add_bound_tail_need(&self, need: &mut Places, classes: &[ClassRoom]) {
         for (bound_arena, bound_bytes) in self.active_bounds() {
             let mut targets: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
             for class in classes {
@@ -338,7 +339,7 @@ impl Scheduler {
                     if arena != bound_arena {
                         continue;
                     }
-                    let window = self.bound_tail_evac_window(bound_arena, page_bytes, horizon);
+                    let window = self.bound_tail_evac_window(bound_arena, page_bytes);
                     if window == 0 {
                         continue;
                     }
@@ -375,14 +376,13 @@ impl Scheduler {
             return;
         };
         let completed = group.submitted.saturating_sub(u64::from(group.in_flight));
-        let horizon = group.config.queue_depth.max(1) + 1;
-        let classes = self.class_rooms(index, horizon);
+        let classes = self.class_rooms(index);
         if classes.is_empty() {
             return;
         }
 
-        // The pages of each size the watermarks place: every class that places pages of a size
-        // takes places of it, so the classes' pages of one size add up.
+        // Exact pages of each size demanded by currently scheduled unplaced batches on this group:
+        // every class that places pages of a size takes places of it, so their counts add up.
         let mut need = Places::default();
         for class in &classes {
             need.add_all(&class.places, class.demand);
@@ -392,111 +392,115 @@ impl Scheduler {
         // in `need` so the page reserve keeps `Slabs::evacuate_tail` continuously fed below
         // `bound_bytes` without dumping thousands of blocks into a single-step eviction/offload
         // burst on multi-hundred-segment switch reclaims.
-        self.add_bound_tail_need(&mut need, &classes, horizon as u64);
-        let Some((room, _)) = self.ask_room(&need) else {
-            return;
-        };
+        self.add_bound_tail_need(&mut need, &classes);
 
-        // What each size lacks of the room now, beyond the places of the evictions still on
-        // their way back, which are evicted once and never counted as room.
-        let returning = self.blocks.reserve.returning(index, completed);
-        let wanted = need.beyond(&room).beyond(&returning);
-        if !wanted.is_empty() {
-            let mut evict_wanted = Places::default();
-            for (&size @ (arena, _, _), &pages) in wanted.iter() {
-                let dual_rw_handled = self.dual_pair(arena).is_some_and(|(rw, ro)| {
-                    arena == rw
-                        && (self.free_pool_bytes(rw, ro) > 0 || self.allocator.bytes(ro) > 0)
-                        && !self.dual_mutable_holds_unheld_cache(index, rw, ro)
-                });
-                if !dual_rw_handled {
-                    evict_wanted.add(size, pages);
-                }
-            }
-            for (arena, lack_bytes) in wanted.bytes() {
-                if let Some((rw, ro)) = self.dual_pair(arena)
-                    && arena == rw
-                    && (self.free_pool_bytes(rw, ro) > 0
-                        || (self.allocator.bytes(ro) > 0
-                            && self.immutable_has_shiftable_room(index, ro)))
-                {
-                    // In dual-arena mode (`[rw, ro]`), committed cached blocks publish to `ro`,
-                    // not `rw`: evicting the prefix cache on `rw`'s reserve check would destroy
-                    // `ro`'s cache without freeing `rw`. Expand `rw` from the shared free pool
-                    // or shift the frontier `ro -> rw` instead (only when `ro` has at least one
-                    // whole free segment or an unheld cached block to give up).
-                    self.request_arena_expansion(rw, lack_bytes, false, 0);
-                }
-            }
-            if !evict_wanted.is_empty() {
-                let _ = self.evict_in(index, &evict_wanted, &classes, completed);
-            }
-        }
-
-        // Proactive lookahead for dual-arena `rw`: fire a coarse batch `ExpandArena` once `rw`
-        // free bytes fall below the one-step lookahead low-watermark so background VMM mapping
-        // overlaps GPU compute well before `free == 0`.
-        let mut one_step_rw = Places::default();
-        for class in &classes {
-            let step_demand = self.step_blocks(index, class.class) as u64;
-            one_step_rw.add_all(&class.places, step_demand);
-        }
-        let rw_step_bytes = one_step_rw.bytes();
-        let rw_returning_bytes = returning.bytes();
-        let mut seen_rw = Vec::new();
-        for class in &classes {
-            let Some(rw_reg) = self
-                .groups
-                .get(index)
-                .and_then(|g| g.regions(class.class).first().copied())
-            else {
-                continue;
+        if !need.is_empty() {
+            let Some((room, _)) = self.ask_room(&need) else {
+                return;
             };
-            let rw = self.arena(rw_reg);
-            if seen_rw.contains(&rw) {
-                continue;
-            }
-            let Some((pair_rw, ro)) = self.dual_pair(rw) else {
-                continue;
-            };
-            if rw != pair_rw {
-                continue;
-            }
-            seen_rw.push(rw);
-            let (rw_held, rw_size) = self.allocator.usage(rw);
-            let rw_free = rw_size.saturating_sub(rw_held);
-            let step_demand = rw_step_bytes.get(&rw).copied().unwrap_or(0);
-            if self.free_pool_bytes(rw, ro) > 0 {
-                let low = self.dual_low_watermark_bytes(rw, step_demand);
-                if rw_free < low {
-                    let lack = low.saturating_sub(rw_free);
-                    self.request_arena_expansion(rw, lack, false, 0);
+
+            // What each size lacks of the room now, beyond the places of the evictions still on
+            // their way back, which are evicted once and never counted as room.
+            let returning = self.blocks.reserve.returning(index, completed);
+            let wanted = need.beyond(&room).beyond(&returning);
+            if !wanted.is_empty() {
+                let mut evict_wanted = Places::default();
+                for (&size @ (arena, _, _), &pages) in wanted.iter() {
+                    let dual_rw_handled = self.dual_pair(arena).is_some_and(|(rw, ro)| {
+                        arena == rw
+                            && (self.free_pool_bytes(rw, ro) > 0 || self.allocator.bytes(ro) > 0)
+                            && !self.dual_mutable_holds_unheld_cache(index, rw, ro)
+                    });
+                    if !dual_rw_handled {
+                        evict_wanted.add(size, pages);
+                    }
                 }
-            } else if self.allocator.bytes(ro) > 0 {
-                // Once `free_pool == 0`, trigger proactive `RoToRw` only below the compact
-                // steady-state headroom band (`rw_headroom_units`) and only when `ro`
-                // holds at least one whole free segment or an unheld cached block (never
-                // sub-segment tail fragmentation) and returning `rw` frees do not already cover it.
-                let steady = self.dual_steady_rw_headroom_bytes(rw, step_demand);
-                let rw_effective_free =
-                    rw_free.saturating_add(rw_returning_bytes.get(&rw).copied().unwrap_or(0));
-                if rw_effective_free < steady && self.immutable_has_shiftable_room(index, ro) {
-                    let lack = steady.saturating_sub(rw_effective_free);
-                    self.request_arena_expansion(rw, lack, false, 0);
+                for (arena, lack_bytes) in wanted.bytes() {
+                    if let Some((rw, ro)) = self.dual_pair(arena)
+                        && arena == rw
+                        && (self.free_pool_bytes(rw, ro) > 0
+                            || (self.allocator.bytes(ro) > 0
+                                && self.immutable_has_shiftable_room(index, ro)))
+                    {
+                        // In dual-arena mode (`[rw, ro]`), committed cached blocks publish to `ro`,
+                        // not `rw`: evicting the prefix cache on `rw`'s reserve check would destroy
+                        // `ro`'s cache without freeing `rw`. Expand `rw` from the shared free pool
+                        // or shift the frontier `ro -> rw` instead (only when `ro` has at least one
+                        // whole free segment or an unheld cached block to give up).
+                        self.request_arena_expansion(rw, lack_bytes, false, 0);
+                    }
+                }
+                if !evict_wanted.is_empty() {
+                    let _ = self.evict_in(index, &evict_wanted, &classes, completed);
+                }
+            }
+
+            // Proactive lookahead for dual-arena `rw`: fire a coarse batch `ExpandArena` when
+            // scheduled batches demand `rw` bytes and `rw` free bytes fall below the lookahead
+            // low-watermark so background VMM mapping overlaps GPU compute well before `free == 0`.
+            let rw_demand_bytes = need.bytes();
+            let rw_returning_bytes = returning.bytes();
+            let mut seen_rw = Vec::new();
+            for class in &classes {
+                let Some(rw_reg) = self
+                    .groups
+                    .get(index)
+                    .and_then(|g| g.regions(class.class).first().copied())
+                else {
+                    continue;
+                };
+                let rw = self.arena(rw_reg);
+                if seen_rw.contains(&rw) {
+                    continue;
+                }
+                let Some((pair_rw, ro)) = self.dual_pair(rw) else {
+                    continue;
+                };
+                if rw != pair_rw {
+                    continue;
+                }
+                seen_rw.push(rw);
+                let step_demand = rw_demand_bytes.get(&rw).copied().unwrap_or(0);
+                if step_demand == 0 {
+                    continue;
+                }
+                let (rw_held, rw_size) = self.allocator.usage(rw);
+                let rw_free = rw_size.saturating_sub(rw_held);
+                if self.free_pool_bytes(rw, ro) > 0 {
+                    let low = self.dual_low_watermark_bytes(rw, step_demand);
+                    if rw_free < low {
+                        let lack = low.saturating_sub(rw_free);
+                        self.request_arena_expansion(rw, lack, false, 0);
+                    }
+                } else if self.allocator.bytes(ro) > 0 {
+                    // Once `free_pool == 0`, trigger proactive `RoToRw` only below the compact
+                    // steady-state headroom band (`rw_headroom_units`) and only when `ro`
+                    // holds at least one whole free segment or an unheld cached block (never
+                    // sub-segment tail fragmentation) and returning `rw` frees do not already cover
+                    // it.
+                    let steady = self.dual_steady_rw_headroom_bytes(rw, step_demand);
+                    let rw_effective_free =
+                        rw_free.saturating_add(rw_returning_bytes.get(&rw).copied().unwrap_or(0));
+                    if rw_effective_free < steady && self.immutable_has_shiftable_room(index, ro) {
+                        let lack = steady.saturating_sub(rw_effective_free);
+                        self.request_arena_expansion(rw, lack, false, 0);
+                    }
                 }
             }
         }
 
-        // Proactive publish headroom for paired immutable arenas (`[rw, ro]`): keep at least one
-        // step of commit capacity in `ro` via the three-step ladder (free pool -> same-side LRU
-        // eviction in `ro` -> cross-frontier migration from spare `rw`).
+        // Proactive publish headroom for paired immutable arenas (`[rw, ro]`): keep exact commit
+        // capacity in `ro` for currently scheduled batches (and active shrinking `Message::Bound`
+        // tail evacuation) via the three-step ladder (free pool -> same-side LRU eviction in `ro`
+        // -> cross-frontier migration from spare `rw`).
         self.refill_immutable(index, &need, completed);
     }
 
-    /// Maintains publish headroom in any dual-arena immutable partner (`ro`) of group `index`, and
-    /// when `ro` has an active shrinking `Message::Bound`, evicts the exact LRU shortfall below the
-    /// bound required for periodic `migrate(&[])` (`Slabs::evacuate_tail`) to compact live pages
-    /// out of `ro`'s tail without stalling active decode in `rw`.
+    /// Maintains publish headroom in any dual-arena immutable partner (`ro`) of group `index` for
+    /// currently scheduled batches, and when `ro` has an active shrinking `Message::Bound`, evicts
+    /// the exact LRU shortfall below the bound required for periodic `migrate(&[])`
+    /// (`Slabs::evacuate_tail`) to compact live pages out of `ro`'s tail without stalling active
+    /// decode in `rw`.
     fn refill_immutable(&mut self, index: usize, rw_need: &Places, completed: u64) {
         let ro_classes = self.immutable_class_rooms(index);
         if ro_classes.is_empty() {
@@ -506,12 +510,11 @@ impl Scheduler {
         for class in &ro_classes {
             ro_need.add_all(&class.places, class.demand);
         }
-        let horizon = self
-            .groups
-            .get(index)
-            .map_or(2, |group| group.config.queue_depth.max(1) + 1) as u64;
         let active_bounds = self.active_bounds();
-        self.add_bound_tail_need(&mut ro_need, &ro_classes, horizon);
+        self.add_bound_tail_need(&mut ro_need, &ro_classes);
+        if ro_need.is_empty() {
+            return;
+        }
         let Some((ro_room, _)) = self.ask_room(&ro_need) else {
             return;
         };
@@ -658,13 +661,13 @@ impl Scheduler {
 
     /// Per-size page window below a shrinking `Message::Bound` kept ready for periodic
     /// `migrate(&[])` (`Slabs::evacuate_tail`): sized directly to `max(copy_budget, part(arena))`
-    /// bytes (at least `horizon` pages) so switch reclaims stay bounded by the live `copy_budget`
-    /// and slab cell size rather than hardcoded constants.
-    fn bound_tail_evac_window(&self, arena: u32, page_bytes: u64, horizon: u64) -> u64 {
+    /// bytes (at least 1 page) so switch reclaims stay bounded by the live `copy_budget` and slab
+    /// cell size rather than hardcoded constants or `queue_depth`.
+    fn bound_tail_evac_window(&self, arena: u32, page_bytes: u64) -> u64 {
         let page = page_bytes.max(1);
         let cell = self.part(arena);
         let target_bytes = self.policy.budget.copy_budget.max(cell).max(page);
-        (target_bytes / page).max(horizon.max(1))
+        (target_bytes / page).max(1)
     }
 
     /// Computes whole-cell cross-class eviction demand on bounded immutable arena `ro` when one or
@@ -833,22 +836,21 @@ impl Scheduler {
         }
     }
 
-    /// Step reserve bytes required in mutable arena `rw` across all groups that map it, so
-    /// reactive publish relief (`relieve_immutable_publish`) respects the same `rw_keep` floor as
-    /// proactive [`Self::refill_immutable`].
+    /// Exact scheduled-batch reserve bytes required in mutable arena `rw` across all groups that
+    /// map it, so reactive publish relief (`relieve_immutable_publish`) respects the same
+    /// `rw_keep` floor as proactive [`Self::refill_immutable`].
     fn dual_rw_reserve_bytes(&self, rw: u32) -> u64 {
         let mut need = Places::default();
-        for (index, group) in self.groups.iter().enumerate() {
-            let horizon = group.config.queue_depth.max(1) + 1;
-            for class in self.class_rooms(index, horizon) {
+        for index in 0..self.groups.len() {
+            for class in self.class_rooms(index) {
                 need.add_all(&class.places, class.demand);
             }
         }
         need.bytes().get(&rw).copied().unwrap_or(0)
     }
 
-    /// Dual-arena context classes on group `index` targeting their immutable partner (`ro`) for
-    /// one step of incoming commits.
+    /// Dual-arena context classes on group `index` targeting their immutable partner (`ro`), each
+    /// carrying the exact block publish demand of currently scheduled batches.
     pub(super) fn immutable_class_rooms(&self, index: usize) -> Vec<ClassRoom> {
         let Some(group) = self.groups.get(index) else {
             return Vec::new();
@@ -865,7 +867,7 @@ impl Scheduler {
                 }
                 let ro = self.arena(regs[1]);
                 let places = self.class_places_in(class, ro)?;
-                let demand = (self.step_blocks(index, class) as u64).max(1);
+                let demand = self.scheduled_publish_blocks(index, class);
                 (!places.is_empty()).then_some(ClassRoom {
                     class,
                     places,
@@ -1207,8 +1209,8 @@ impl Scheduler {
     }
 
     /// The context classes group `index` places pages of, with their pages per size and the
-    /// blocks the next `horizon` steps may place; a class of none is left out.
-    pub(super) fn class_rooms(&self, index: usize, horizon: usize) -> Vec<ClassRoom> {
+    /// exact unplaced block demand of currently scheduled batches.
+    pub(super) fn class_rooms(&self, index: usize) -> Vec<ClassRoom> {
         let mut classes: Vec<u8> = self.arenas.contexts.clone();
         classes.sort_unstable();
         classes.dedup();
@@ -1216,8 +1218,8 @@ impl Scheduler {
             .into_iter()
             .filter_map(|class| {
                 let places = self.class_places(index, class)?;
-                let demand = self.steps_blocks(index, class, horizon) as u64;
-                (demand > 0 && !places.is_empty()).then_some(ClassRoom {
+                let demand = self.scheduled_grow_blocks(index, class);
+                (!places.is_empty()).then_some(ClassRoom {
                     class,
                     places,
                     demand,

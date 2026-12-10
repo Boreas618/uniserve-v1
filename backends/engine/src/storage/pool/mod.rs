@@ -752,27 +752,34 @@ impl KvStorage {
         self.arena.step_grow_handle()
     }
 
-    /// Returns `(handle, needed_chunks)` when 1-based request slot `slot` requires mapping
-    /// additional `column = 1` step-page chunks (`mapped_chunks() < needed`), or `None` when
-    /// backing is already mapped or the arena has no chunked step pages.
-    pub(crate) fn pending_step_grow(&self, slot: u32) -> Option<(StepGrowHandle, usize)> {
-        let needed = self.step.chunks_for_slot(slot);
-        if needed == 0 {
-            return None;
+    /// Number of leading 1-based request slots whose `column = 1` step pages are currently mapped
+    /// and zeroed (`u32::MAX` when this arena has no chunked step pages).
+    pub(crate) fn mapped_step_slots(&self) -> u32 {
+        match self.arena.step_grow_handle() {
+            Some(handle) => self.step.mapped_slots(handle.mapped_chunks()),
+            None => u32::MAX,
         }
-        let handle = self.arena.step_grow_handle()?;
-        (handle.mapped_chunks() < needed).then_some((handle, needed))
     }
 
-    /// Ensures physical VMM backing is mapped and zeroed on `stream` for every spare page of
-    /// 1-based request slot `slot` (fast path: one atomic load when already mapped).
-    pub(crate) fn ensure_step_slots(&mut self, slot: u32, stream: Option<&Stream>) -> Result<()> {
+    /// Verifies that 1-based request slot `slot` already lies within the pre-mapped `column = 1`
+    /// step-page prefix, refusing unmapped slots immediately with zero VMM/driver/RPC work on the
+    /// inference worker hot path.
+    pub(crate) fn require_step_slots_mapped(&self, slot: u32) -> Result<()> {
         let needed = self.step.chunks_for_slot(slot);
         if needed == 0 {
             return Ok(());
         }
-        if let Some(event) = self.arena.ensure_step_chunks(needed, stream)? {
-            self.retain_work(event)?;
+        let Some(handle) = self.arena.step_grow_handle() else {
+            return Ok(());
+        };
+        let mapped_chunks = handle.mapped_chunks();
+        if mapped_chunks < needed {
+            let mapped_slots = self.step.mapped_slots(mapped_chunks);
+            return Err(Error::Invalid(format!(
+                "overwritten request slot {slot} requires {needed} pre-mapped step-page chunks, \
+                 but only {mapped_chunks} chunks ({mapped_slots} slots) are mapped; step pages \
+                 must be pre-mapped off the inference hot path before batch scheduling"
+            )));
         }
         Ok(())
     }
@@ -800,11 +807,114 @@ impl KvStorage {
         self.arena.extent()
     }
 
+    /// Returns `(device, part_index, needs_host_stream)` so the caller can map temporary
+    /// switch-time host parts and allocate a dedicated low-priority copy stream strictly outside
+    /// `Mutex<KvStorage>`.
+    pub(crate) fn temporary_host_attach_info(&self) -> Option<(DeviceId, u32, bool)> {
+        let device = self.arena.device_id()?;
+        let part = self.placements().first().map(|(_, p)| p.part)?;
+        Some((device, part, self.host.is_none()))
+    }
+
+    /// The primary arena placement (`Placement`) recorded for this rank, if placed.
+    pub(crate) fn primary_placement(&self) -> Option<Placement> {
+        self.placements().first().map(|(_, p)| p.clone())
+    }
+
+    /// Whether temporary switch-time host region `region_number` is already installed in this
+    /// rank's host tier.
+    pub(crate) fn has_temporary_host_region(&self, region_number: u8) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.has_temporary_region(region_number))
+    }
+
+    /// Installs pre-mapped temporary switch-time host parts into this rank's [`HostCache`] and
+    /// registers their region numbers in [`CacheRegions::host`], creating an empty host cache on
+    /// `stream` when `host_tier = false`.
+    pub(crate) fn attach_temporary_host(
+        &mut self,
+        stream: Option<Stream>,
+        entries: Vec<host::MappedTemporaryHost>,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let Some(device) = self.arena.device_id() else {
+            return Ok(());
+        };
+        let class_count = self.config.layout.classes.len();
+        let host = match &mut self.host {
+            Some(host) => host,
+            None => {
+                let stream = match stream {
+                    Some(stream) => stream,
+                    None => Stream::with_least_priority(device)?,
+                };
+                self.host
+                    .insert(host::HostCache::empty(class_count, stream))
+            }
+        };
+        let installed = host.install_temporary(entries);
+        if let Some(regions) = self.regions.as_mut() {
+            for (class, region) in installed {
+                if let Some(slot) = regions.host.get_mut(usize::from(class)) {
+                    *slot = Some(region);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Detaches all temporary switch-time host regions from this rank's [`HostCache`] and clears
+    /// their region numbers from [`CacheRegions::host`], returning [`DetachedHostParts`] so the
+    /// caller updates `PageTable` and releases pinned host memory (`cuMemHostUnregister`) strictly
+    /// outside `Mutex<KvStorage>`.
+    pub(crate) fn detach_temporary_host(&mut self) -> DetachedHostParts {
+        let Some(part) = self.placements().first().map(|(_, p)| p.part) else {
+            return DetachedHostParts::default();
+        };
+        let Some(host) = self.host.as_mut() else {
+            return DetachedHostParts::default();
+        };
+        let detached = host.detach_temporary();
+        if let Some(regions) = self.regions.as_mut() {
+            for &(class, _) in &detached.class_names {
+                if let Some(slot) = regions.host.get_mut(usize::from(class)) {
+                    *slot = None;
+                }
+            }
+        }
+        if host.is_empty() {
+            self.host = None;
+        }
+        let evicted = detached
+            .class_names
+            .into_iter()
+            .map(|(_, name)| (name, part))
+            .collect();
+        DetachedHostParts {
+            regions: detached.regions,
+            evicted,
+            dropped_parts: detached.dropped_parts,
+        }
+    }
+
     /// The page identity of each class for a model whose weights are `fingerprint`
     /// ([`CacheLayout::identities`]).
     pub(crate) fn page_identities(&self, fingerprint: &str) -> Vec<storage::Key> {
         self.config.layout.identities(fingerprint)
     }
+}
+
+/// Detached temporary switch-time host mappings handed back by [`KvStorage::detach_temporary_host`]
+/// so `PageTable` removal and `Arc<HostPart>` drops (`cuMemHostUnregister`) occur outside
+/// `Mutex<KvStorage>`.
+#[derive(Default)]
+pub(crate) struct DetachedHostParts {
+    pub(crate) regions: Vec<u8>,
+    pub(crate) evicted: Vec<(String, u32)>,
+    pub(crate) dropped_parts: Vec<Arc<host_pages::HostPart>>,
 }
 
 /// An arena of no device over `contexts`, a model's declarations, in blocks of `positions`

@@ -39,6 +39,17 @@ struct CancelWaiter {
     _signal: Sender<()>,
 }
 
+/// One temporary switch-time host region attached dynamically on demand when `host_tier = false`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AttachedSwitchHost {
+    pub(super) class: u8,
+    pub(super) name: String,
+    pub(super) region_number: u8,
+    pub(super) active_units: u32,
+    pub(super) limit_units: u32,
+    pub(super) unit_bytes: u64,
+}
+
 /// Active Storage Server GPU-reclaim coordination state for one engine process.
 pub(crate) struct ReclaimState {
     /// GPUs currently under an active Storage Server reclaim request.
@@ -66,6 +77,11 @@ pub(crate) struct ReclaimState {
     /// Event-driven cancellation waiters woken immediately when a GPU or group cancels.
     cancel_waiters: BTreeMap<u64, CancelWaiter>,
     next_waiter: u64,
+    /// Serializes dynamic switch-time `AttachHost` / `DetachHost` RPCs without holding
+    /// `ReclaimState`'s lock across Storage Server or scheduler calls.
+    host_op: Arc<Mutex<()>>,
+    /// Temporary switch-time host regions currently attached to this epoch's session.
+    attached_hosts: Vec<AttachedSwitchHost>,
 }
 
 impl Default for ReclaimState {
@@ -82,6 +98,8 @@ impl Default for ReclaimState {
             lift_epoch: BTreeMap::new(),
             cancel_waiters: BTreeMap::new(),
             next_waiter: 1,
+            host_op: Arc::new(Mutex::new(())),
+            attached_hosts: Vec::new(),
         }
     }
 }
@@ -116,6 +134,39 @@ impl ReclaimState {
     /// unwinding without holding `ReclaimState`'s lock.
     pub(super) fn worker_tracker(&self) -> Arc<(Mutex<usize>, Condvar)> {
         Arc::clone(&self.workers)
+    }
+
+    /// Clones the serialization mutex for dynamic switch-time host attach/detach operations.
+    pub(super) fn host_op_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.host_op)
+    }
+
+    /// Snapshot of currently attached temporary switch-time host regions.
+    pub(super) fn attached_hosts(&self) -> Vec<AttachedSwitchHost> {
+        self.attached_hosts.clone()
+    }
+
+    /// Records or updates a temporary switch-time host region entry.
+    pub(super) fn upsert_attached_host(&mut self, entry: AttachedSwitchHost) {
+        if let Some(existing) = self
+            .attached_hosts
+            .iter_mut()
+            .find(|known| known.class == entry.class)
+        {
+            *existing = entry;
+        } else {
+            self.attached_hosts.push(entry);
+        }
+    }
+
+    /// Takes all currently attached temporary switch-time host regions for clean teardown.
+    pub(super) fn take_attached_hosts(&mut self) -> Vec<AttachedSwitchHost> {
+        std::mem::take(&mut self.attached_hosts)
+    }
+
+    /// Whether any temporary switch-time host regions are currently attached.
+    pub(crate) fn has_attached_hosts(&self) -> bool {
+        !self.attached_hosts.is_empty()
     }
 
     /// Records the latest Storage Server reclaim demand for `gpu`, returning `true` when the

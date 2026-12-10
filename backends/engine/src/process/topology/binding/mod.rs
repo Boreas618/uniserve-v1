@@ -438,6 +438,9 @@ pub(crate) struct WeightBinding {
     models: ModelStore,
     graphs: GraphLifecycle,
     ledger: QuotaLedger,
+    /// Shared per-process registry of temporary switch-time host parts mapped on demand when
+    /// `host_tier = false`, evicted cleanly on [`Self::detach_temporary_host_parts`].
+    switch_host_parts: crate::storage::pool::host_pages::HostParts,
 }
 
 /// An expert redistribution between its pairing and its commit.
@@ -630,6 +633,7 @@ impl WeightBinding {
             models: ModelStore::new(target),
             graphs: GraphLifecycle::new(),
             ledger,
+            switch_host_parts: crate::storage::pool::host_pages::HostParts::default(),
         }
     }
 
@@ -1311,6 +1315,9 @@ impl WeightBinding {
                     .into_iter()
                     .flat_map(|(_, devices)| devices)
                     .collect();
+                if !devices.is_empty() {
+                    let _ = self.release_free_slabs_for_devices(&devices, u64::MAX);
+                }
                 OperatedReply::Devices(devices)
             }
             Op::CreateSegments { groups, region, to } => {

@@ -387,6 +387,15 @@ pub(crate) enum DataOperation {
     /// Queries reclaim context (`host_link_bytes_per_second`, `shared_cache_segments`,
     /// `has_other_epoch`) for `gpu` from the peer's local Storage Server head connection.
     ReclaimGpuInfo { gpu: [u8; 16] },
+    /// Attaches temporary switch-time host regions on the peer's local Storage Server and maps
+    /// their parts on every local rank (`WeightBinding::attach_temporary_host_parts`).
+    AttachHost {
+        attachments: Vec<storage::runtime::HostAttachment>,
+        entries: Vec<(u8, String, u64, u8)>,
+    },
+    /// Detaches temporary switch-time host regions from every local rank and the peer's local
+    /// Storage Server (`WeightBinding::detach_temporary_host_parts`).
+    DetachHost { names: Vec<String> },
     /// Reports switch reclaim progress or exhaustion for `gpu` to the peer's local Storage Server
     /// head connection (`Request::Reclaimed`).
     ReportReclaimed { gpu: [u8; 16], exhausted: bool },
@@ -1072,6 +1081,13 @@ mod link_tests {
             DataOperation::CommitExperts { order },
             DataOperation::ServingOrder,
             DataOperation::ReclaimGpuInfo { gpu: [7; 16] },
+            DataOperation::AttachHost {
+                attachments: Vec::new(),
+                entries: vec![(0, "host kv 0 deadbeef".to_owned(), 4096, 3)],
+            },
+            DataOperation::DetachHost {
+                names: vec!["host kv 0 deadbeef".to_owned()],
+            },
             DataOperation::ReportReclaimed {
                 gpu: [7; 16],
                 exhausted: false,

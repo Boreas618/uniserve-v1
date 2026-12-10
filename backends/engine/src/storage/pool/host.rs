@@ -19,6 +19,24 @@ use super::host_pages::{self, HostPart, HostParts};
 use crate::error::{Error, Result};
 use crate::storage::client::StorageClient;
 
+/// One temporary switch-time host part mapped and registered outside `KvStorage`'s mutex, ready
+/// for microsecond installation into [`HostCache`].
+pub(crate) struct MappedTemporaryHost {
+    pub(crate) class: u8,
+    pub(crate) name: String,
+    pub(crate) region: u8,
+    pub(crate) part: Arc<HostPart>,
+}
+
+/// Temporary switch-time host entries removed from [`HostCache`] so the caller clears
+/// [`super::CacheRegions::host`], removes them from `PageTable`, and drops `Arc<HostPart>`
+/// outside `Mutex<KvStorage>`.
+pub(crate) struct DetachedTemporaryHost {
+    pub(crate) regions: Vec<u8>,
+    pub(crate) class_names: Vec<(u8, String)>,
+    pub(crate) dropped_parts: Vec<Arc<HostPart>>,
+}
+
 /// The rank's parts of the classes' host regions, by region name, and the stream their copies
 /// run on.
 pub(crate) struct HostCache {
@@ -29,6 +47,10 @@ pub(crate) struct HostCache {
     classes: Vec<Option<String>>,
     /// The region number of each part, once the buffer pool numbered it.
     numbers: BTreeMap<u32, String>,
+    /// Regions attached temporarily during switch-time host offload (`(class, region_number,
+    /// name)`), removed cleanly on lift/shutdown without touching permanent `host_tier = true`
+    /// mappings.
+    temporary: Vec<(u8, u32, String)>,
     /// The copy stream: page copies run on it beside the forwards on a batch's stream.
     stream: Stream,
 }
@@ -70,8 +92,125 @@ impl HostCache {
                 .map(|region| region.map(|(name, _)| name.to_owned()))
                 .collect(),
             numbers: BTreeMap::new(),
+            temporary: Vec::new(),
             stream,
         })
+    }
+
+    /// An empty host tier over `stream` for a deployment running with `host_tier = false` that
+    /// attaches temporary switch-time host regions on demand during `Event::Reclaim`.
+    pub(crate) fn empty(classes: usize, stream: Stream) -> Self {
+        Self {
+            parts: BTreeMap::new(),
+            classes: vec![None; classes],
+            numbers: BTreeMap::new(),
+            temporary: Vec::new(),
+            stream,
+        }
+    }
+
+    /// Maps and registers temporary switch-time host parts `entries` (`(class, region_name,
+    /// part_bytes, region_number)` each) for `part` on `device` outside `KvStorage`'s mutex.
+    pub(crate) fn map_temporary(
+        (mapped, client): (&HostParts, &StorageClient),
+        device: DeviceId,
+        entries: &[(u8, String, u64, u8)],
+        part: u32,
+    ) -> Result<Vec<MappedTemporaryHost>> {
+        let numa_node = host_pages::numa_node(device);
+        let mut ready = Vec::with_capacity(entries.len());
+        for (class, name, bytes, region) in entries {
+            let held = mapped.map(client, device, (name, part), *bytes, numa_node)?;
+            ready.push(MappedTemporaryHost {
+                class: *class,
+                name: name.clone(),
+                region: *region,
+                part: held,
+            });
+        }
+        Ok(ready)
+    }
+
+    /// Installs pre-mapped temporary switch-time host parts into this rank's host tier without
+    /// overwriting any permanent `host_tier = true` class mapping, returning the `(class,
+    /// region_number)` pairs actually installed.
+    pub(crate) fn install_temporary(&mut self, entries: Vec<MappedTemporaryHost>) -> Vec<(u8, u8)> {
+        let mut installed = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let class_idx = usize::from(entry.class);
+            if class_idx >= self.classes.len() {
+                self.classes.resize(class_idx + 1, None);
+            }
+            let already_temp = self.temporary.iter().any(|(c, _, _)| *c == entry.class);
+            if self.classes[class_idx].is_some() && !already_temp {
+                continue;
+            }
+            self.parts.insert(entry.name.clone(), entry.part);
+            self.classes[class_idx] = Some(entry.name.clone());
+            self.numbers
+                .insert(u32::from(entry.region), entry.name.clone());
+            installed.push((entry.class, entry.region));
+            if let Some(existing) = self
+                .temporary
+                .iter_mut()
+                .find(|(c, _, _)| *c == entry.class)
+            {
+                existing.1 = u32::from(entry.region);
+                existing.2 = entry.name;
+            } else {
+                self.temporary
+                    .push((entry.class, u32::from(entry.region), entry.name));
+            }
+        }
+        installed
+    }
+
+    /// Detaches all temporary switch-time host regions from this rank's host tier (leaving any
+    /// permanent `host_tier = true` mappings untouched) so callers release `Arc<HostPart>`
+    /// (`cuMemHostUnregister`) outside `Mutex<KvStorage>`.
+    pub(crate) fn detach_temporary(&mut self) -> DetachedTemporaryHost {
+        let removed = std::mem::take(&mut self.temporary);
+        let mut regions = Vec::with_capacity(removed.len());
+        let mut class_names = Vec::with_capacity(removed.len());
+        let mut dropped_parts = Vec::new();
+        for (class, number, name) in removed {
+            if let Ok(region) = u8::try_from(number) {
+                regions.push(region);
+            }
+            if self.numbers.get(&number).is_some_and(|n| n == &name) {
+                self.numbers.remove(&number);
+            }
+            if let Some(slot) = self.classes.get_mut(usize::from(class))
+                && slot.as_deref() == Some(name.as_str())
+            {
+                *slot = None;
+            }
+            let still_referenced = self
+                .classes
+                .iter()
+                .any(|slot| slot.as_deref() == Some(name.as_str()));
+            if !still_referenced && let Some(part) = self.parts.remove(&name) {
+                dropped_parts.push(part);
+            }
+            class_names.push((class, name));
+        }
+        DetachedTemporaryHost {
+            regions,
+            class_names,
+            dropped_parts,
+        }
+    }
+
+    /// Whether this host tier holds no mapped host parts (permanent or temporary).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    /// Whether temporary switch-time host region `region_number` is already installed.
+    pub(crate) fn has_temporary_region(&self, region_number: u8) -> bool {
+        self.temporary
+            .iter()
+            .any(|&(_, number, _)| number == u32::from(region_number))
     }
 
     /// States the numbers the buffer pool gave the classes' host regions, in class order

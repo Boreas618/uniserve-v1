@@ -511,6 +511,14 @@ pub(crate) enum Job {
         requests: Vec<Request>,
         outcome: Arc<Mutex<Option<Result<()>>>>,
     },
+    /// Register dynamically attached temporary switch-time host regions and per-rank copy part
+    /// bits on the rank's [`PageTable`].
+    AttachHostRegions {
+        regions: Vec<(u8, u64)>,
+        parts: Vec<(u8, Option<u32>)>,
+    },
+    /// Remove detached temporary switch-time host regions from the rank's [`PageTable`].
+    DetachHostRegions(Vec<u8>),
     /// Hand the foreground active startup buckets the runners state and have no graph of to the
     /// capture thread, under the serving generation: the blocking warm-up phase.
     Capture {
@@ -595,6 +603,8 @@ impl Job {
             Self::Map { .. } => c"hlse.worker.map",
             Self::Stamp(_) => c"hlse.worker.stamp",
             Self::FinishStamp { .. } => c"hlse.worker.finish_stamp",
+            Self::AttachHostRegions { .. } => c"hlse.worker.attach_host_regions",
+            Self::DetachHostRegions(_) => c"hlse.worker.detach_host_regions",
             Self::Capture { .. } => c"hlse.worker.capture",
             Self::Prepare(..) => c"hlse.worker.prepare",
             Self::Captured { .. } => c"hlse.worker.captured",
@@ -640,6 +650,16 @@ impl std::fmt::Display for Job {
                 formatter,
                 "finishing settle for {} stamped requests",
                 requests.len()
+            ),
+            Self::AttachHostRegions { regions, .. } => write!(
+                formatter,
+                "registering {} temporary host regions on the block tables",
+                regions.len()
+            ),
+            Self::DetachHostRegions(regions) => write!(
+                formatter,
+                "removing {} temporary host regions from the block tables",
+                regions.len()
             ),
             Self::Capture { .. } => {
                 formatter.write_str("warming up: capturing the runners' active buckets")
@@ -1098,6 +1118,20 @@ impl Worker {
     /// Once the queue is closed.
     pub(crate) fn stamp(&self, requests: Vec<Request>) -> Result<Submission> {
         self.queue.submit(Job::Stamp(requests))
+    }
+
+    /// Registers temporary switch-time host regions on the rank's [`PageTable`].
+    pub(crate) fn attach_host_regions(
+        &self,
+        regions: Vec<(u8, u64)>,
+        parts: Vec<(u8, Option<u32>)>,
+    ) -> Result<Submission> {
+        self.queue.submit(Job::AttachHostRegions { regions, parts })
+    }
+
+    /// Removes detached temporary switch-time host regions from the rank's [`PageTable`].
+    pub(crate) fn detach_host_regions(&self, regions: Vec<u8>) -> Result<Submission> {
+        self.queue.submit(Job::DetachHostRegions(regions))
     }
 
     /// Warms the runners up: hands every bucket they state to the capture thread under the

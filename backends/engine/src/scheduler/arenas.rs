@@ -736,6 +736,18 @@ impl Scheduler {
             .max(1);
         let units = u32::try_from(bytes / part).unwrap_or(u32::MAX);
         let given_units = u32::try_from(given / part).unwrap_or(u32::MAX);
+        for group in &mut self.groups {
+            if self
+                .arenas
+                .region_numbers
+                .get(usize::from(group.layout.slots))
+                .copied()
+                .map(u32::from)
+                == Some(arena)
+            {
+                group.mapped_slots = units.min(group.capacity.slots);
+            }
+        }
         let pending = self
             .arenas
             .resizing

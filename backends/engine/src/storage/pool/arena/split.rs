@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use hlse_core::dual_pool::{DualPool, DualPoolInput, Subregion};
 use hlse_core::machine::Machine;
-use platform::{DeviceId, Event, Recording, SegmentKind, Stream};
+use platform::{DeviceId, Event, SegmentKind, Stream};
 use proto::config::WriteProtection;
 use service::lock;
 
@@ -399,24 +399,21 @@ pub(crate) struct StepLayout {
     pub initial_chunks: Option<usize>,
 }
 
-/// Shared atomic + mutex state for incremental `column = 1` step-page chunk mapping on one rank.
+/// Shared atomic + mutex state for off-hotpath `column = 1` step-page chunk mapping on one rank.
 ///
 /// Lock hierarchy invariant: `StepGrowHandle::map_to` and `StepGrowHandle::release_all` execute
-/// completely outside `Mutex<KvStorage>`, and `release_all` NEVER holds `gate` while waiting on
-/// [`Extent::wait_all_returned`] so in-flight forward launches and concurrent demand-paging calls
-/// cannot self-deadlock on `gate`.
+/// completely off the inference worker hot path and outside `Mutex<KvStorage>`, and `release_all`
+/// NEVER holds `gate` while waiting on [`Extent::wait_all_returned`] so lease draining never
+/// self-deadlocks on `gate`.
 pub(crate) struct StepChunkState {
     gate: Mutex<()>,
     mapped: AtomicUsize,
-    /// Number of active `release_all` invocations draining step-page leases; background growth
-    /// (`wait == true`) yields cleanly rather than racing a drain release.
+    /// Number of active `release_all` invocations draining step-page leases; off-hotpath growth
+    /// yields cleanly rather than racing a drain release.
     releasing: AtomicUsize,
     /// Number of active `release_all` invocations currently awaiting `Extent::wait_all_returned`
     /// outside `gate`.
     waiting_leases: AtomicUsize,
-    /// Number of active foreground on-demand `map_to(..., wait == false)` calls; background growth
-    /// yields between chunks so it never stalls a serving step behind multi-chunk pre-mapping.
-    foreground_waiters: AtomicUsize,
 }
 
 impl StepChunkState {
@@ -426,7 +423,6 @@ impl StepChunkState {
             mapped: AtomicUsize::new(mapped),
             releasing: AtomicUsize::new(0),
             waiting_leases: AtomicUsize::new(0),
-            foreground_waiters: AtomicUsize::new(0),
         }
     }
 
@@ -452,8 +448,8 @@ impl Drop for AtomicCounterGuard<'_> {
 }
 
 /// Lock-free handle for mapping unmapped trailing `column = 1` step-page chunks into an arena's
-/// reserved virtual address space, either on demand on the worker stream or off worker threads
-/// during `epoch::settle_warm` / `epoch::grow_round`.
+/// reserved virtual address space strictly off inference worker threads (during `epoch::settle_warm`,
+/// `epoch::grow_round`, or pre-admission resize).
 #[derive(Clone)]
 pub(crate) struct StepGrowHandle {
     storage: Option<Arc<Storage>>,
@@ -513,62 +509,31 @@ impl StepGrowHandle {
         self.state.waiting_leases.load(Ordering::Acquire) > 0
     }
 
-    /// Number of foreground `map_to(..., wait = false)` callers currently active.
-    #[cfg(test)]
-    pub(crate) fn foreground_waiters(&self) -> usize {
-        self.state.foreground_waiters.load(Ordering::Acquire)
-    }
-
-    /// Acquires `StepChunkState::gate` directly so tests can deterministically hold a concurrent
-    /// `map_to` at the VMM gate while asserting `Mutex<KvStorage>` stays unlocked.
-    #[cfg(test)]
-    pub(crate) fn lock_gate(&self) -> std::sync::MutexGuard<'_, ()> {
-        lock(&self.state.gate)
-    }
-
-    /// Maps and zeroes any unmapped leading step-page chunks up to `target_chunks`.
+    /// Maps and synchronously zeroes any unmapped leading step-page chunks up to `target_chunks`
+    /// strictly off the inference worker hot path.
     ///
-    /// - When `wait` is `true` (off-worker background growth on `rank.stream`), awaits each chunk's
-    ///   zeroing `Event` before publishing `state.mapped` and `extent.step_end` so subsequent
-    ///   kernels on the worker stream observe completely zeroed memory across streams.
-    /// - When `wait` is `false` (on-demand worker path on the serving stream), queues stream-ordered
-    ///   `fill_u8` without stalling the host and returns the recorded `Event<Recording>` for the
-    ///   caller to retain in `in_flight_work`.
-    pub(crate) fn map_to(
-        &self,
-        target_chunks: usize,
-        stream: Option<&Stream>,
-        wait: bool,
-    ) -> Result<(usize, Option<Event<Recording>>)> {
+    /// Awaits each chunk's zeroing `Event` on `stream` before publishing `state.mapped` and
+    /// `extent.step_end`, so subsequent kernels on worker streams observe completely zeroed memory
+    /// across streams with zero hot-path synchronization. Yields cleanly between chunks whenever a
+    /// drain `release_all` is active (`releasing > 0`).
+    pub(crate) fn map_to(&self, target_chunks: usize, stream: Option<&Stream>) -> Result<usize> {
         let target = target_chunks.min(self.chunk_lengths.len());
         if self.state.mapped() >= target {
-            return Ok((0, None));
+            return Ok(0);
         }
 
-        let _fg_guard = (!wait).then(|| AtomicCounterGuard::enter(&self.state.foreground_waiters));
         let mut mapped_now = 0usize;
-        let mut pending_zero: Option<Event<Recording>> = None;
 
-        // Acquire `state.gate` one chunk at a time so background `grow_step_pages` (`wait == true`)
-        // yields cleanly between chunks whenever a foreground demand-paging call or drain
-        // `release_all` arrives.
+        // Acquire `state.gate` one chunk at a time so off-hotpath pre-mapping yields cleanly
+        // between chunks whenever a drain `release_all` arrives.
         loop {
-            if self.state.mapped() >= target {
-                break;
-            }
-            if wait
-                && (self.state.releasing.load(Ordering::Acquire) > 0
-                    || self.state.foreground_waiters.load(Ordering::Acquire) > 0)
-            {
+            if self.state.mapped() >= target || self.state.releasing.load(Ordering::Acquire) > 0 {
                 break;
             }
 
             let _guard = lock(&self.state.gate);
             let current = self.state.mapped();
-            if current >= target {
-                break;
-            }
-            if wait && self.state.releasing.load(Ordering::Acquire) > 0 {
+            if current >= target || self.state.releasing.load(Ordering::Acquire) > 0 {
                 break;
             }
 
@@ -583,35 +548,22 @@ impl StepGrowHandle {
                 if !storage.segment_mapped(part_idx)? {
                     let length_usize = usize::try_from(length)
                         .map_err(|_| Error::Invalid("step-page chunk exceeds usize".into()))?;
-                    let map_res = if self.dual_storage {
-                        storage.create_segment_local_pooled(part_idx, self.own_epoch, length_usize)
+                    if self.dual_storage {
+                        storage.create_segment_local_pooled(
+                            part_idx,
+                            self.own_epoch,
+                            length_usize,
+                        )?;
                     } else {
-                        storage.create_segment(part_idx).map(|_| ())
-                    };
-                    if let Err(error) = map_res {
-                        if let Some(event) = pending_zero {
-                            let _ = event.wait();
-                        }
-                        return Err(error);
+                        storage.create_segment(part_idx)?;
                     }
                 }
                 if let Some(stream) = stream {
                     let range = storage.lease().slice(offset, length)?;
                     let fill = platform::fill_u8(&range, 0, stream)?;
-                    if wait {
-                        let mut event = Event::recording(stream);
-                        event.join(fill)?;
-                        event.wait()?;
-                    } else {
-                        match &mut pending_zero {
-                            Some(event) => event.join(fill)?,
-                            None => {
-                                let mut event = Event::recording(stream);
-                                event.join(fill)?;
-                                pending_zero = Some(event);
-                            }
-                        }
-                    }
+                    let mut event = Event::recording(stream);
+                    event.join(fill)?;
+                    event.wait()?;
                 }
             }
 
@@ -627,22 +579,20 @@ impl StepGrowHandle {
                 mapped_chunks = self.state.mapped(),
                 total_chunks = self.chunk_lengths.len(),
                 mapped_bytes = self.mapped_bytes(),
-                background = wait,
-                "mapped chunked VMM step pages"
+                "pre-mapped chunked VMM step pages off hot path"
             );
         }
-        Ok((mapped_now, pending_zero))
+        Ok(mapped_now)
     }
 
     /// Unmaps and releases all currently mapped `column = 1` step-page chunks (`0..mapped`),
     /// resetting `state.mapped` to `0` and `extent.step_end` to `step_va_start` while preserving
-    /// the virtual address reservation for transparent on-demand re-mapping if the epoch is ever
-    /// resumed (`KvStorage::ensure_step_slots`).
+    /// the virtual address reservation for off-hotpath pre-mapping if the epoch is resumed
+    /// (`WeightBinding::grow_step_pages`).
     ///
     /// Callers must ensure no forward batch or GPU kernel on this rank is accessing step pages
     /// (`running == 0 && in_flight == 0` and worker stream drained) before calling. Any blocking
-    /// wait on [`Extent::wait_all_returned`] executes strictly outside `state.gate` so concurrent
-    /// demand-paging or resumption never deadlocks behind an in-flight lease.
+    /// wait on [`Extent::wait_all_returned`] executes strictly outside `state.gate`.
     pub(crate) fn release_all(&self) -> Result<(usize, u64)> {
         self.release_all_within(RETURN_BOUND)
     }
