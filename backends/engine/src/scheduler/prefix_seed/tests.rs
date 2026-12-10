@@ -2595,11 +2595,11 @@ fn prefix_seed_deducts_precopy_demand_zero_copy_pins_and_falls_back_on_short_pin
         vec![vec![(0, 4, 2), (2, 4, 2)], vec![(0, 2, 2)]],
         "Round 0 must import ONLY unseeded tails [4..6), and Round 1 must import evicted [2..4)"
     );
-    let holder = target
+    let holder_owner = target
         .handoff
-        .holders
-        .get(&(10u32, pred_owner.0))
+        .holder_owner_for(10u32, pred_owner.0)
         .expect("holder present");
+    let holder = &target.handoff.imports[&holder_owner];
     assert!(holder.held.lacking(0, 0, 6).is_empty());
     assert!(holder.held.lacking(2, 0, 6).is_empty());
     assert!(
@@ -2687,25 +2687,25 @@ fn precopy_seed_only_round_zero_does_not_falsely_stagnate_on_concurrent_growth()
         vec![1, 2],
         "Round 0 must seed 1 owner and Round 1 must NOT falsely stagnate, importing the other 2 owners"
     );
-    assert_eq!(target.handoff.holders.len(), 3);
-    assert!(
-        target.handoff.holders[&(10, 10)]
-            .held
-            .lacking(0, 0, 4)
-            .is_empty()
-    );
-    assert!(
-        target.handoff.holders[&(10, 20)]
-            .held
-            .lacking(0, 0, 8)
-            .is_empty()
-    );
-    assert!(
-        target.handoff.holders[&(10, 30)]
-            .held
-            .lacking(0, 0, 8)
-            .is_empty()
-    );
+    let holders: usize = target
+        .handoff
+        .imports
+        .values()
+        .filter(|entry| entry.is_precopy())
+        .count();
+    assert_eq!(holders, 3);
+    for (lent, end) in [(10u64, 4u32), (20u64, 8u32), (30u64, 8u32)] {
+        let holder_owner = target
+            .handoff
+            .holder_owner_for(10, lent)
+            .expect("pre-copy holder recorded in unified imports table");
+        assert!(
+            target.handoff.imports[&holder_owner]
+                .held
+                .lacking(0, 0, end)
+                .is_empty()
+        );
+    }
 }
 
 /// Multi-DP predecessor deduplication: when 2 sibling predecessor schedulers pin the identical

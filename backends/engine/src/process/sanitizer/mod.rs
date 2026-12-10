@@ -229,7 +229,7 @@ pub(crate) enum Succession {
 }
 
 /// Synchronization gate guarding one sanitizer child's PID lifetime across concurrent `hold`/
-/// `close` kills and final `child.wait()` reaping.
+/// `close` kills, member orderly-exit waits, and final `child.wait()` reaping.
 ///
 /// Both `kill_group` and `child.wait()` run under `reaped`, so `kill_group(-pid, ...)` can never
 /// target a PID after `wait()` has released it to the OS for reuse, and callers never hold
@@ -237,6 +237,7 @@ pub(crate) enum Succession {
 struct ChildGate {
     pid: i32,
     reaped: Mutex<bool>,
+    reaped_cv: Condvar,
 }
 
 impl ChildGate {
@@ -244,7 +245,12 @@ impl ChildGate {
         Self {
             pid,
             reaped: Mutex::new(false),
+            reaped_cv: Condvar::new(),
         }
+    }
+
+    fn is_reaped(&self) -> bool {
+        *service::lock(&self.reaped)
     }
 
     fn kill_if_alive(&self, section: Option<&ChildSection>) {
@@ -253,6 +259,56 @@ impl ChildGate {
             kill_group(self.pid, section);
         }
     }
+
+    /// Runs `reap` (normally `child.wait()`) while holding `reaped` so no concurrent kill can
+    /// race OS PID reuse, marks the gate reaped, and wakes all waiters. Returns `None` if already
+    /// reaped.
+    fn reap_with<T>(&self, reap: impl FnOnce() -> T) -> Option<T> {
+        let mut reaped = service::lock(&self.reaped);
+        if *reaped {
+            return None;
+        }
+        let result = reap();
+        *reaped = true;
+        self.reaped_cv.notify_all();
+        Some(result)
+    }
+
+    /// Waits up to `timeout` for a background reaper thread to mark this child reaped; if
+    /// `timeout` expires first, kills the child's process group while still holding the lock so
+    /// the kill cannot race reaping or OS PID reuse.
+    fn wait_reaped_or_kill(&self, timeout: Duration, section: Option<&ChildSection>) {
+        let (reaped, _) = self
+            .reaped_cv
+            .wait_timeout_while(service::lock(&self.reaped), timeout, |done| !*done)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*reaped {
+            kill_group(self.pid, section);
+        }
+    }
+}
+
+/// Registration mode distinguishing the scheduler node's leader/standalone sanitizer child from a
+/// peer host's multi-host sanitizer member child in [`spawn_child`].
+enum ChildRegistration<'a> {
+    /// Leader or standalone child communicating with the parent engine over a Unix IPC socket pair
+    /// and optionally inheriting TCP listener file descriptors for peer members.
+    Leader { listeners: &'a [i32] },
+    /// Peer-host member child whose lifecycle is reaped asynchronously by a dedicated reaper
+    /// thread while sharing [`ChildGate`], turnstile registration, and `ChildSection` cleanup.
+    Member { instance: u64, leader_link: &'a str },
+}
+
+enum ChildHandle {
+    Leader {
+        child: Child,
+        ipc: UnixStream,
+        members: Option<(Arc<dyn MemberHosts>, u64)>,
+    },
+    Member {
+        instance: u64,
+        reaper: Option<std::thread::JoinHandle<()>>,
+    },
 }
 
 /// Non-blocking check whether child `pid` has exited while leaving its zombie unreaped (`WNOWAIT`)
@@ -286,45 +342,92 @@ fn child_exited_nowait(pid: i32) -> bool {
     }
 }
 
+/// Lifecycle owner of one spawned sanitizer child process, shared between the scheduler node's
+/// leader/standalone child (`ChildHandle::Leader`) and a peer host's member child
+/// (`ChildHandle::Member`).
 struct ChildState {
-    child: Child,
+    handle: ChildHandle,
     pid: i32,
     gate: Arc<ChildGate>,
-    ipc: UnixStream,
     _lifeline: OwnedFd,
     stderr: Arc<Mutex<VecDeque<u8>>>,
     section: Option<Arc<ChildSection>>,
-    members: Option<(Arc<dyn MemberHosts>, u64)>,
     turnstile: Option<turnstile::RegisteredSession>,
 }
 
 impl ChildState {
-    /// Requests orderly userspace teardown (`Shutdown`), waits for clean exit up to `timeout`
-    /// without busy-spinning (via `pidfd_open` + `poll_readable` loop, or an event-driven
-    /// `waitid(WEXITED | WNOWAIT)` + `Condvar` fallback when `pidfd_open` is unavailable), and
-    /// escalates to `kill_group` only after `timeout` truly elapses.
+    /// Returns the sandbox instance number if this child is a peer-host member.
+    fn member_instance(&self) -> Option<u64> {
+        match &self.handle {
+            ChildHandle::Member { instance, .. } => Some(*instance),
+            ChildHandle::Leader { .. } => None,
+        }
+    }
+
+    fn set_members(&mut self, hosts: Arc<dyn MemberHosts>, instance: u64) {
+        if let ChildHandle::Leader { members, .. } = &mut self.handle {
+            *members = Some((hosts, instance));
+        }
+    }
+
+    fn send(&mut self, request: &SanitizerRequest) -> Result<()> {
+        match &mut self.handle {
+            ChildHandle::Leader { ipc, .. } => write_frame(ipc, request),
+            ChildHandle::Member { .. } => {
+                bail!("sanitizer member child holds no parent IPC socket")
+            }
+        }
+    }
+
+    fn recv(&mut self, timeout: Duration) -> Result<SanitizerFrame> {
+        match &mut self.handle {
+            ChildHandle::Leader { ipc, .. } => read_frame_within(ipc, timeout),
+            ChildHandle::Member { .. } => {
+                bail!("sanitizer member child holds no parent IPC socket")
+            }
+        }
+    }
+
+    /// Requests orderly userspace teardown and waits for clean exit up to `timeout` without
+    /// busy-spinning, escalating to `kill_group` under [`ChildGate`] only after `timeout` elapses.
+    ///
+    /// - Leader/standalone children receive `SanitizerRequest::Shutdown`, wait via `pidfd_open` +
+    ///   `poll_readable` (or `waitid(WEXITED | WNOWAIT)` + `Condvar` fallback), and reap inline.
+    /// - Member children wait via [`ChildGate::wait_reaped_or_kill`] on their background reaper
+    ///   thread's condvar notification and then join the reaper thread.
     fn orderly_shutdown(&mut self, timeout: Duration) {
         if let Some(turnstile) = &self.turnstile {
             turnstile.revoke();
         }
-        let deadline = Instant::now() + timeout;
-        let _ = write_frame(&mut self.ipc, &SanitizerRequest::Shutdown);
-        let left = deadline.saturating_duration_since(Instant::now());
-        if !left.is_zero() {
-            let _ = read_frame_within::<SanitizerFrame>(&mut self.ipc, left);
-        }
-        let _ = self.ipc.shutdown(std::net::Shutdown::Both);
+        match &mut self.handle {
+            ChildHandle::Leader { ipc, .. } => {
+                let deadline = Instant::now() + timeout;
+                let _ = write_frame(ipc, &SanitizerRequest::Shutdown);
+                let left = deadline.saturating_duration_since(Instant::now());
+                if !left.is_zero() {
+                    let _ = read_frame_within::<SanitizerFrame>(ipc, left);
+                }
+                let _ = ipc.shutdown(std::net::Shutdown::Both);
 
-        if self.wait_exit_until(deadline) {
-            self.reap_locked();
-            return;
+                if self.wait_exit_until(deadline) {
+                    self.reap_locked();
+                    return;
+                }
+                tracing::warn!(
+                    pid = self.pid,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "sanitizer child did not finish orderly teardown within timeout; killing process group"
+                );
+                self.kill_and_reap();
+            }
+            ChildHandle::Member { reaper, .. } => {
+                self.gate
+                    .wait_reaped_or_kill(timeout, self.section.as_deref());
+                if let Some(reaper) = reaper.take() {
+                    let _ = reaper.join();
+                }
+            }
         }
-        tracing::warn!(
-            pid = self.pid,
-            timeout_ms = timeout.as_millis() as u64,
-            "sanitizer child did not finish orderly teardown within timeout; killing process group"
-        );
-        self.kill_and_reap();
     }
 
     /// Waits for `self.pid` to reach exited state (leaving it unreaped via `WNOWAIT`) until
@@ -429,20 +532,34 @@ impl ChildState {
             turnstile.revoke();
         }
         self.gate.kill_if_alive(self.section.as_deref());
-        self.reap_locked();
-    }
-
-    /// Reaps `self.child` while holding [`ChildGate::reaped`] so no concurrent `hold`/`close`
-    /// thread can race `kill_group` against OS PID reuse, then cleans up shared memory and peers.
-    fn reap_locked(&mut self) {
-        {
-            let mut reaped = service::lock(&self.gate.reaped);
-            if !*reaped {
-                let _ = self.child.wait();
-                *reaped = true;
+        match &mut self.handle {
+            ChildHandle::Leader { .. } => self.reap_locked(),
+            ChildHandle::Member { reaper, .. } => {
+                if let Some(reaper) = reaper.take() {
+                    let _ = reaper.join();
+                }
             }
         }
-        if let Some(section) = &self.section {
+    }
+
+    /// Reaps a leader child while holding [`ChildGate::reaped`] so no concurrent `hold`/`close`
+    /// thread can race `kill_group` against OS PID reuse, then cleans up shared memory and peers.
+    fn reap_locked(&mut self) {
+        let reaped_now = match &mut self.handle {
+            ChildHandle::Leader { child, .. } => self
+                .gate
+                .reap_with(|| {
+                    let _ = child.wait();
+                })
+                .is_some(),
+            ChildHandle::Member { reaper, .. } => {
+                if let Some(reaper) = reaper.take() {
+                    let _ = reaper.join();
+                }
+                return;
+            }
+        };
+        if reaped_now && let Some(section) = &self.section {
             let removed = section.release();
             if !removed.is_empty() {
                 tracing::info!(
@@ -452,7 +569,9 @@ impl ChildState {
                 );
             }
         }
-        if let Some((hosts, instance)) = self.members.take() {
+        if let ChildHandle::Leader { members, .. } = &mut self.handle
+            && let Some((hosts, instance)) = members.take()
+        {
             hosts.end_members(instance);
         }
     }
@@ -478,14 +597,14 @@ impl ChildState {
     }
 
     fn standings(&mut self, timeout: Duration) -> Result<(Vec<progress::Standing>, Vec<String>)> {
-        write_frame(&mut self.ipc, &SanitizerRequest::Diagnose)?;
+        self.send(&SanitizerRequest::Diagnose)?;
         let deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(Silent(timeout).into());
             }
-            match read_frame_within(&mut self.ipc, left)? {
+            match self.recv(left)? {
                 SanitizerFrame::Diagnosis { standings, silent } => return Ok((standings, silent)),
                 late => tracing::info!(frame = ?late, "late frame from sanitizer during Diagnose"),
             }
@@ -509,6 +628,29 @@ impl ChildState {
             .rev()
             .collect();
         format!("\n--- sanitizer stderr ---\n{tail}")
+    }
+}
+
+impl Drop for ChildState {
+    fn drop(&mut self) {
+        let needs_cleanup = !self.gate.is_reaped()
+            || matches!(
+                &self.handle,
+                ChildHandle::Member {
+                    reaper: Some(_),
+                    ..
+                }
+            )
+            || matches!(
+                &self.handle,
+                ChildHandle::Leader {
+                    members: Some(_),
+                    ..
+                }
+            );
+        if needs_cleanup {
+            self.kill_and_reap();
+        }
     }
 }
 
@@ -929,15 +1071,15 @@ impl Sanitizer {
             }
         };
         let published = (|| -> Result<()> {
-            write_frame(&mut child.ipc, &SanitizerRequest::PublishReference).with_context(
-                || {
+            child
+                .send(&SanitizerRequest::PublishReference)
+                .with_context(|| {
                     format!(
                         "asking sanitizer to publish Gen 0 GoldenRef reference{}",
                         child.stderr_tail()
                     )
-                },
-            )?;
-            match read_frame_within(&mut child.ipc, forward_timeout)? {
+                })?;
+            match child.recv(forward_timeout)? {
                 SanitizerFrame::Ack => Ok(()),
                 SanitizerFrame::Failed { reason, .. } => bail!(
                     "sanitizer failed to publish Gen 0 GoldenRef reference: {reason}{}",
@@ -1049,14 +1191,14 @@ impl Sanitizer {
                 golden: Box::new(self.golden.clone()),
                 tolerance: settings.tolerance,
             };
-            write_frame(&mut child.ipc, &request).with_context(|| {
+            child.send(&request).with_context(|| {
                 format!(
                     "asking sanitizer to verify generation {generation}{}",
                     child.stderr_tail()
                 )
             })?;
 
-            let first = read_frame_within(&mut child.ipc, setup_timeout).map_err(|error| {
+            let first = child.recv(setup_timeout).map_err(|error| {
                 anyhow!(
                     "sanitizer did not compile and load generation {generation}: {error:#}{}{}",
                     child.diagnosis(&error, diagnose_timeout),
@@ -1064,15 +1206,14 @@ impl Sanitizer {
                 )
             })?;
             let last = match first {
-                SanitizerFrame::Executing => read_frame_within(&mut child.ipc, forward_timeout)
-                    .map_err(|error| {
-                        anyhow!(
-                            "sanitizer replay of generation {generation} did not end: \
+                SanitizerFrame::Executing => child.recv(forward_timeout).map_err(|error| {
+                    anyhow!(
+                        "sanitizer replay of generation {generation} did not end: \
                              {error:#}{}{}",
-                            child.diagnosis(&error, diagnose_timeout),
-                            child.stderr_tail()
-                        )
-                    })?,
+                        child.diagnosis(&error, diagnose_timeout),
+                        child.stderr_tail()
+                    )
+                })?,
                 other => other,
             };
             match last {
@@ -1191,13 +1332,13 @@ impl Sanitizer {
                 predecessor,
                 tolerance: settings.tolerance,
             };
-            write_frame(&mut child.ipc, &request).with_context(|| {
+            child.send(&request).with_context(|| {
                 format!(
                     "asking sanitizer to compare against epoch {predecessor}{}",
                     child.stderr_tail()
                 )
             })?;
-            let answer = read_frame_within(&mut child.ipc, forward_timeout).map_err(|error| {
+            let answer = child.recv(forward_timeout).map_err(|error| {
                 anyhow!(
                     "sanitizer comparison against epoch {predecessor} did not end: {error:#}{}{}",
                     child.diagnosis(&error, diagnose_timeout),
@@ -1327,8 +1468,8 @@ impl Sanitizer {
                 &spec,
                 &self.program,
                 self.section.as_ref(),
-                &[],
                 turnstiles.as_ref(),
+                ChildRegistration::Leader { listeners: &[] },
             );
         };
         let world = spec
@@ -1369,15 +1510,18 @@ impl Sanitizer {
             },
             ..spec.clone()
         };
+        let listeners = [link.as_raw_fd(), ranks.as_raw_fd()];
         let mut child = spawn_child(
             &leader,
             &self.program,
             self.section.as_ref(),
-            &[link.as_raw_fd(), ranks.as_raw_fd()],
             turnstiles.as_ref(),
+            ChildRegistration::Leader {
+                listeners: &listeners,
+            },
         )?;
         drop((link, ranks));
-        child.members = Some((Arc::clone(hosts), instance));
+        child.set_members(Arc::clone(hosts), instance);
         if let Err(error) = hosts.start_members(&start) {
             child.kill_and_reap();
             return Err(error.context("starting the sanitizer's members on the peers' hosts"));
@@ -1430,7 +1574,7 @@ fn wait_loaded(
     timeout: Duration,
     diagnose_timeout: Duration,
 ) -> Result<(u64, usize)> {
-    match read_frame_within(&mut child.ipc, timeout) {
+    match child.recv(timeout) {
         Ok(SanitizerFrame::Loaded { init_ms, ranks }) => Ok((init_ms, ranks)),
         Ok(SanitizerFrame::Failed { reason, .. }) => bail!(
             "the sanitizer did not start: {reason}{}",
@@ -1450,7 +1594,7 @@ fn wait_ready(
     timeout: Duration,
     diagnose_timeout: Duration,
 ) -> Result<u64> {
-    match read_frame_within(&mut child.ipc, timeout) {
+    match child.recv(timeout) {
         Ok(SanitizerFrame::Ready { suite_ms }) => Ok(suite_ms),
         Ok(SanitizerFrame::Failed { reason, .. }) => bail!(
             "the sanitizer's GoldenRef calibration failed: {reason}{}",
@@ -1465,15 +1609,87 @@ fn wait_ready(
     }
 }
 
+/// Spawns the background reaper thread for a peer-host sanitizer member child.
+///
+/// Waits with `waitid(WEXITED | WNOWAIT)` outside [`ChildGate`] so the child keeps its PID as a
+/// zombie until [`ChildGate::reap_with`] runs `child.wait()` under the anti-PID-reuse lock, then
+/// releases `section` NCCL shared memory files. If thread creation fails, kills and synchronously
+/// reaps the child under `gate` so no zombie leaks.
+fn spawn_member_reaper(
+    mut child: Child,
+    pid: i32,
+    instance: u64,
+    gate: Arc<ChildGate>,
+    section: Option<Arc<ChildSection>>,
+) -> Result<std::thread::JoinHandle<()>> {
+    let reaping_gate = Arc::clone(&gate);
+    let reaping_section = section.clone();
+    let reaper = std::thread::Builder::new()
+        .name("sanitizer-member-reaper".to_owned())
+        .spawn(move || {
+            loop {
+                // SAFETY: `siginfo_t` is a C POD struct valid when zero-initialized.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // SAFETY: `pid` is this process's child, not reaped yet; `WNOWAIT` keeps the
+                // zombie holding its PID until `gate.reap_with` runs under the lock.
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
+            let status = reaping_gate.reap_with(|| child.wait());
+            if let Some(section) = &reaping_section {
+                section.release();
+            }
+            tracing::info!(
+                instance,
+                pid,
+                status = ?status.map(|res| res.map(|st| st.to_string())),
+                "the sanitizer member on this host ended"
+            );
+        });
+    match reaper {
+        Ok(reaper) => Ok(reaper),
+        Err(error) => {
+            gate.kill_if_alive(section.as_deref());
+            let _ = gate.reap_with(|| {
+                // SAFETY: `pid` is this process's unreaped child; wait synchronously to avoid
+                // leaving a zombie when the reaper thread could not be spawned.
+                while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                {
+                }
+            });
+            if let Some(section) = &section {
+                section.release();
+            }
+            Err(error).context("starting the sanitizer member's reaper")
+        }
+    }
+}
+
+/// Spawns one sanitizer child process (either [`ChildRegistration::Leader`] on the scheduler node
+/// or [`ChildRegistration::Member`] on a peer host) with shared turnstile registration, lifeline,
+/// anti-PID-reuse [`ChildGate`], orderly shutdown, and reaping.
 fn spawn_child(
     spec: &SanitizerSpec,
     program: &Path,
     section: Option<&Arc<ChildSection>>,
-    listeners: &[i32],
     turnstiles: Option<&Arc<turnstile::TurnstileHub>>,
+    registration: ChildRegistration<'_>,
 ) -> Result<ChildState> {
     let mut spec = spec.clone();
-    let mut inherited = listeners.to_vec();
+    let mut inherited = match registration {
+        ChildRegistration::Leader { listeners } => listeners.to_vec(),
+        ChildRegistration::Member { .. } => Vec::new(),
+    };
     let device_uuids = turnstile::resolve_device_uuids(&spec.launch.devices);
     let registered_turnstile = if !device_uuids.is_empty()
         && let Some(hub) = turnstiles
@@ -1487,27 +1703,66 @@ fn spawn_child(
         None
     };
 
-    let (ipc, theirs) = UnixStream::pair().context("making the sanitizer's socket pair")?;
-    let process = spawn_process(
-        &spec,
-        program,
-        section,
-        Some(theirs.as_raw_fd()),
-        &inherited,
-    )?;
-    drop(theirs);
-    let gate = Arc::new(ChildGate::new(process.pid));
-    Ok(ChildState {
-        child: process.child,
-        pid: process.pid,
-        gate,
-        ipc,
-        _lifeline: process.lifeline,
-        stderr: process.stderr,
-        section: section.cloned(),
-        members: None,
-        turnstile: registered_turnstile,
-    })
+    match registration {
+        ChildRegistration::Leader { .. } => {
+            let (ipc, theirs) = UnixStream::pair().context("making the sanitizer's socket pair")?;
+            let process = spawn_process(
+                &spec,
+                program,
+                section,
+                Some(theirs.as_raw_fd()),
+                &inherited,
+            )?;
+            drop(theirs);
+            let gate = Arc::new(ChildGate::new(process.pid));
+            Ok(ChildState {
+                handle: ChildHandle::Leader {
+                    child: process.child,
+                    ipc,
+                    members: None,
+                },
+                pid: process.pid,
+                gate,
+                _lifeline: process.lifeline,
+                stderr: process.stderr,
+                section: section.cloned(),
+                turnstile: registered_turnstile,
+            })
+        }
+        ChildRegistration::Member {
+            instance,
+            leader_link,
+        } => {
+            let process = spawn_process(&spec, program, section, None, &inherited)?;
+            let pid = process.pid;
+            let gate = Arc::new(ChildGate::new(pid));
+            let reaper = spawn_member_reaper(
+                process.child,
+                pid,
+                instance,
+                Arc::clone(&gate),
+                section.cloned(),
+            )?;
+            tracing::info!(
+                instance,
+                pid,
+                leader = leader_link,
+                "started the sanitizer member on this host"
+            );
+            Ok(ChildState {
+                handle: ChildHandle::Member {
+                    instance,
+                    reaper: Some(reaper),
+                },
+                pid,
+                gate,
+                _lifeline: process.lifeline,
+                stderr: process.stderr,
+                section: section.cloned(),
+                turnstile: registered_turnstile,
+            })
+        }
+    }
 }
 
 struct Spawned {

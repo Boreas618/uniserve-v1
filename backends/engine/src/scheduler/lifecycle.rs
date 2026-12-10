@@ -136,7 +136,7 @@ impl Scheduler {
     /// `Resume`: the scheduler forms batches again and admits again; the placements it was given
     /// while paused launch their answer now.
     pub(super) fn resume(&mut self) {
-        if !self.handoff.holders.is_empty() {
+        if self.handoff.has_holders() {
             self.handoff.holders_until = self
                 .policy
                 .config
