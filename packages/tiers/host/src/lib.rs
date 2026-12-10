@@ -1,6 +1,6 @@
 //! The storage tier of host memory (`Tier` at `"host"`): the shared blocks the base moves off
-//! the devices, kept by their key in a byte-bounded LRU cache in the instance's memory, and copied
-//! back into a block the base allocates when a request maps their key again.
+//! the devices, kept by their key in a byte-bounded O(1) LRU cache in the instance's memory, and
+//! copied back into a block the base allocates when a request maps their key again.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -9,33 +9,117 @@ use hlse::tensor::Tensor;
 use hlse::tier::{Key, Tier};
 use hlse::{Error, Result, base, register};
 
-/// Default byte budget for the in-instance host tier cache (256 MiB), keeping memory usage
-/// strictly bounded well below the 4 GiB `wasm32` linear-memory limit.
-pub const DEFAULT_CAPACITY_BYTES: usize = 256 * 1024 * 1024;
-
-struct Entry {
+struct Node {
+    key: Key,
     bytes: Vec<u8>,
-    last_used: u64,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
+/// Intrusive index-slab doubly-linked LRU store: `head` is the most recently used entry and
+/// `tail` is the least recently used eviction victim. Every lookup, touch, insertion, and
+/// eviction runs in O(1) list operations (plus `BTreeMap` key index lookup) with no full-table
+/// scan and no monotonic clock counter.
 struct Store {
-    blocks: BTreeMap<Key, Entry>,
+    index: BTreeMap<Key, usize>,
+    nodes: Vec<Option<Node>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     used_bytes: usize,
-    tick: u64,
 }
 
 impl Store {
     const fn new() -> Self {
         Self {
-            blocks: BTreeMap::new(),
+            index: BTreeMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             used_bytes: 0,
-            tick: 0,
         }
     }
 
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
+    /// Detaches `slot` from the doubly-linked list without freeing the node.
+    fn unlink(&mut self, slot: usize) {
+        let (prev, next) = {
+            let Some(node) = self.nodes[slot].as_mut() else {
+                return;
+            };
+            (node.prev.take(), node.next.take())
+        };
+        match prev {
+            Some(p) => {
+                if let Some(node) = self.nodes[p].as_mut() {
+                    node.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(node) = self.nodes[n].as_mut() {
+                    node.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+    }
+
+    /// Attaches a detached `slot` at the MRU head of the doubly-linked list.
+    fn push_front(&mut self, slot: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes[slot].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        match old_head {
+            Some(h) => {
+                if let Some(node) = self.nodes[h].as_mut() {
+                    node.prev = Some(slot);
+                }
+            }
+            None => self.tail = Some(slot),
+        }
+        self.head = Some(slot);
+    }
+
+    /// Promotes `slot` to the MRU head in O(1).
+    fn touch(&mut self, slot: usize) {
+        if self.head == Some(slot) {
+            return;
+        }
+        self.unlink(slot);
+        self.push_front(slot);
+    }
+
+    /// Removes and frees `slot`, updating `used_bytes`.
+    fn remove_slot(&mut self, slot: usize) -> Option<Node> {
+        self.unlink(slot);
+        let node = self.nodes[slot].take()?;
+        self.used_bytes = self.used_bytes.saturating_sub(node.bytes.len());
+        self.free.push(slot);
+        Some(node)
+    }
+
+    /// Removes the LRU victim at `tail` in O(1).
+    fn evict_lru(&mut self) -> bool {
+        let Some(victim) = self.tail else {
+            return false;
+        };
+        if let Some(node) = self.remove_slot(victim) {
+            self.index.remove(&node.key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn get_and_touch(&mut self, key: &Key) -> Option<&[u8]> {
+        let &slot = self.index.get(key)?;
+        self.touch(slot);
+        self.nodes[slot].as_ref().map(|node| node.bytes.as_slice())
     }
 
     fn insert(&mut self, key: Key, bytes: Vec<u8>, max_bytes: usize) -> Result<()> {
@@ -46,45 +130,45 @@ impl Store {
             )));
         }
 
-        if let Some(old) = self.blocks.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(old.bytes.len());
+        if let Some(old_slot) = self.index.remove(&key) {
+            self.remove_slot(old_slot);
         }
 
-        // Evict least-recently-used entries until the incoming block fits within the budget.
         while self.used_bytes.saturating_add(incoming) > max_bytes {
-            let Some((&victim, _)) = self.blocks.iter().min_by_key(|(_, entry)| entry.last_used)
-            else {
+            if !self.evict_lru() {
                 break;
-            };
-            if let Some(removed) = self.blocks.remove(&victim) {
-                self.used_bytes = self.used_bytes.saturating_sub(removed.bytes.len());
             }
         }
 
-        let tick = self.next_tick();
-        self.used_bytes = self.used_bytes.saturating_add(incoming);
-        self.blocks.insert(
+        let node = Node {
             key,
-            Entry {
-                bytes,
-                last_used: tick,
-            },
-        );
+            bytes,
+            prev: None,
+            next: None,
+        };
+        let slot = match self.free.pop() {
+            Some(reused) => {
+                self.nodes[reused] = Some(node);
+                reused
+            }
+            None => {
+                let fresh = self.nodes.len();
+                self.nodes.push(Some(node));
+                fresh
+            }
+        };
+        self.push_front(slot);
+        self.index.insert(key, slot);
+        self.used_bytes = self.used_bytes.saturating_add(incoming);
         Ok(())
     }
 }
 
-/// The blocks the host cache holds, by key, bounded to `max_bytes` with LRU eviction.
+/// The blocks the host cache holds, by key, bounded to `max_bytes` with O(1) LRU eviction.
 /// A module's instance runs one call at a time, so the store is borrowed by one call at a time.
 pub struct HostCache {
     max_bytes: usize,
     store: RefCell<Store>,
-}
-
-impl Default for HostCache {
-    fn default() -> Self {
-        Self::with_capacity(DEFAULT_CAPACITY_BYTES)
-    }
 }
 
 impl HostCache {
@@ -109,7 +193,7 @@ impl HostCache {
 
 impl Tier for HostCache {
     fn holds(&self, key: &Key) -> bool {
-        self.store.borrow().blocks.contains_key(key)
+        self.store.borrow().index.contains_key(key)
     }
 
     fn get(&self, key: &Key, block: &mut Tensor) -> Result<()> {
@@ -117,13 +201,10 @@ impl Tier for HostCache {
         // releasing the `RefCell` borrow before invoking `base::copy`.
         let host = {
             let mut store = self.store.borrow_mut();
-            let tick = store.next_tick();
-            let entry = store
-                .blocks
-                .get_mut(key)
+            let bytes = store
+                .get_and_touch(key)
                 .ok_or_else(|| Error::new("the host tier holds no block of this key"))?;
-            entry.last_used = tick;
-            Tensor::from_bytes(&entry.bytes, &block.shape(), block.dtype())?
+            Tensor::from_bytes(bytes, &block.shape(), block.dtype())?
         };
         base::copy(block.handle(), host.handle())
     }
@@ -134,9 +215,9 @@ impl Tier for HostCache {
     }
 }
 
-/// Registers the host cache tier at `"host"`.
-pub fn register() {
-    register::tier("host", HostCache::default());
+/// Registers the host cache tier at `"host"` with the explicit byte capacity `max_bytes`.
+pub fn register(max_bytes: usize) {
+    register::tier("host", HostCache::with_capacity(max_bytes));
 }
 
 #[cfg(test)]
@@ -148,36 +229,56 @@ mod tests {
     }
 
     #[test]
-    fn evicts_least_recently_used_blocks_at_capacity() {
+    fn evicts_least_recently_used_blocks_in_o1_order() {
         let mut store = Store::new();
         store.insert(key(1), vec![1; 4], 8).unwrap();
         store.insert(key(2), vec![2; 4], 8).unwrap();
         assert_eq!(store.used_bytes, 8);
 
-        // Touch key(1) so key(2) becomes the LRU victim.
-        let tick = store.next_tick();
-        store.blocks.get_mut(&key(1)).unwrap().last_used = tick;
+        // Touch key(1) so key(2) becomes the LRU tail victim.
+        assert_eq!(store.get_and_touch(&key(1)), Some(&[1u8; 4][..]));
 
         store.insert(key(3), vec![3; 4], 8).unwrap();
-        assert!(store.blocks.contains_key(&key(1)));
-        assert!(!store.blocks.contains_key(&key(2)));
-        assert!(store.blocks.contains_key(&key(3)));
+        assert!(store.index.contains_key(&key(1)));
+        assert!(!store.index.contains_key(&key(2)));
+        assert!(store.index.contains_key(&key(3)));
+        assert_eq!(store.used_bytes, 8);
+
+        // Next eviction drops key(1) because key(3) is newer.
+        store.insert(key(4), vec![4; 4], 8).unwrap();
+        assert!(!store.index.contains_key(&key(1)));
+        assert!(store.index.contains_key(&key(3)));
+        assert!(store.index.contains_key(&key(4)));
         assert_eq!(store.used_bytes, 8);
     }
 
     #[test]
-    fn overwrites_account_bytes_and_reject_oversized_blocks() {
+    fn overwrites_account_bytes_reuse_slots_and_reject_oversized_blocks() {
         let mut store = Store::new();
         store.insert(key(1), vec![0; 6], 8).unwrap();
         assert_eq!(store.used_bytes, 6);
 
-        // Replacing an existing key reclaims its previous size before checking capacity.
-        store.insert(key(1), vec![0; 8], 8).unwrap();
+        // Replacing an existing key reclaims its previous size and reuses its slab slot.
+        store.insert(key(1), vec![7; 8], 8).unwrap();
         assert_eq!(store.used_bytes, 8);
+        assert_eq!(store.nodes.len(), 1);
+        assert_eq!(store.get_and_touch(&key(1)), Some(&[7u8; 8][..]));
 
         let err = store.insert(key(2), vec![0; 9], 8).unwrap_err();
         assert!(err.to_string().contains("exceeds capacity"));
-        assert!(store.blocks.contains_key(&key(1)));
+        assert!(store.index.contains_key(&key(1)));
         assert_eq!(store.used_bytes, 8);
+
+        // Inserting a block larger than multiple small blocks evicts them in LRU order.
+        let mut multi = Store::new();
+        multi.insert(key(1), vec![1; 3], 9).unwrap();
+        multi.insert(key(2), vec![2; 3], 9).unwrap();
+        multi.insert(key(3), vec![3; 3], 9).unwrap();
+        multi.insert(key(4), vec![4; 6], 9).unwrap();
+        assert!(!multi.index.contains_key(&key(1)));
+        assert!(!multi.index.contains_key(&key(2)));
+        assert!(multi.index.contains_key(&key(3)));
+        assert!(multi.index.contains_key(&key(4)));
+        assert_eq!(multi.used_bytes, 9);
     }
 }

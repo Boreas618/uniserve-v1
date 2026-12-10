@@ -98,13 +98,15 @@ pub struct ServerSettings {
     /// `directory_period_ms`. Unset on the leader's node, whose server holds the directory. The
     /// leader's daemon states it for every node from its own server's endpoint.
     pub directory: Option<service::Endpoint>,
-    /// The deployment's other hosts, whose Transfer Servers this server's keeps a staging for on
-    /// each GPU their exposures reach ([`STAGING_BYTES`](crate::protocol::STAGING_BYTES) at most
-    /// for each): every GPU's quota states the room those stagings may still take
-    /// (`Quota::transfer_staging`), which an engine's division
-    /// of the GPU leaves free. The deployment's daemon states it from the deployment's `hosts`,
-    /// one less than their number. Default 0, a deployment of one host.
+    /// The deployment's other hosts, whose Transfer Servers this server keeps staging buffers for
+    /// on each GPU their exposures reach (at most `peer_staging_bytes` each): every GPU's quota
+    /// states the room those stagings may still take (`Quota::transfer_staging`), which an
+    /// engine's division of the GPU leaves free. The deployment's daemon states it from the
+    /// deployment's `hosts`, one less than their number. Default 0, a deployment of one host.
     pub peer_hosts: u32,
+    /// Per-peer transfer staging cap on each exposed end, in bytes. When unset, staging is
+    /// bounded only by the host's available device/host quota.
+    pub peer_staging_bytes: Option<u64>,
     /// How often the server reports its node's pages to the cluster directory, in milliseconds:
     /// what the directory states of a node lags its pages by up to this period. Default 1000.
     pub directory_period_ms: u64,
@@ -137,6 +139,7 @@ impl Default for ServerSettings {
             shoot_down_s: 60,
             directory: None,
             peer_hosts: 0,
+            peer_staging_bytes: None,
             directory_period_ms: 1000,
             handoff_transports: vec![hlse::kv::Transport::Nixl],
         }
@@ -216,6 +219,7 @@ impl ServerSettings {
             shoot_down_s: _,
             directory: _,
             peer_hosts: _,
+            peer_staging_bytes: _,
             directory_period_ms: _,
             handoff_transports: _,
         } = self;

@@ -325,7 +325,9 @@ impl Arenas {
     pub(crate) fn restore(image: &LedgerSnapshot) -> (res: Option<Arenas>)
         ensures
             match res {
-                Some(m) => m.wf() && ledger_state(m.view()) == image.state(),
+                Some(m) => m.wf()
+                    && ledger_state(m.view()) == image.state()
+                    && forall|idx: u32, h: Held| !m.unheld_contains_spec(idx, h),
                 None => true,
             },
     {
@@ -339,6 +341,7 @@ impl Arenas {
                 forall|x: int| 0 <= x < a ==> {
                     &&& arena_wf((#[trigger] arenas@[x]).held@, arenas@[x].bytes)
                     &&& arena_state(arenas@[x].view()) == arena_snapshot_state(image.arenas@[x])
+                    &&& forall|h: Held| !arenas@[x].held.unheld_contains_spec(h)
                 },
                 forall|x: int, y: int|
                     #![trigger arenas@[x], arenas@[y]]

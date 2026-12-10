@@ -45,10 +45,9 @@ use super::{
 
 /// The snapshot formats this build reads, of which it writes the newest.
 ///
-/// Format 17 adds `Region::immutable_partner` (15-field `Region`) and `Snapshot::unpublished`,
-/// superseding format 16 so older binaries are refused during version negotiation rather than
-/// failing mid-deserialization.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(17, 17);
+/// Format 18 adds `Region::target_units` (16-field `Region`), superseding format 17 so older
+/// binaries are refused during version negotiation rather than failing mid-deserialization.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(18, 18);
 
 verus! {
 
@@ -1009,6 +1008,8 @@ fn ledgers_from_snapshot(
                 &&& map.wf()
                 &&& forall|q: LedgerId|
                     #[trigger] map.dom_spec().contains(q) ==> map.map_view()[q].wf()
+                &&& forall|q: LedgerId, idx: u32, h: super::arena::Held|
+                    map.dom_spec().contains(q) ==> !(#[trigger] map.map_view()[q].unheld_contains_spec(idx, h))
                 &&& ledgers_state(map.map_view()) == pairs_map(snapshot_ledgers_pairs(ledgers@))
             }
             Err(_) => true,
@@ -1021,6 +1022,8 @@ fn ledgers_from_snapshot(
             0 <= i <= ledgers@.len(),
             map.wf(),
             forall|q: LedgerId| #[trigger] map.dom_spec().contains(q) ==> map.map_view()[q].wf(),
+            forall|q: LedgerId, idx: u32, h: super::arena::Held|
+                map.dom_spec().contains(q) ==> !(#[trigger] map.map_view()[q].unheld_contains_spec(idx, h)),
             ledgers_state(map.map_view())
                 =~= pairs_map(snapshot_ledgers_pairs(ledgers@).subrange(0, i as int)),
         decreases ledgers@.len() - i,
@@ -1526,10 +1529,14 @@ fn restore_cross_ledger_publish_pins(ledgers: &mut DenseMap<LedgerId, Arenas>)
         old(ledgers).wf(),
         forall|q: LedgerId|
             #[trigger] old(ledgers).dom_spec().contains(q) ==> old(ledgers).map_view()[q].wf(),
+        forall|q: LedgerId, idx: u32, h: super::arena::Held|
+            old(ledgers).dom_spec().contains(q) ==> !(#[trigger] old(ledgers).map_view()[q].unheld_contains_spec(idx, h)),
     ensures
         final(ledgers).wf(),
         forall|q: LedgerId|
             #[trigger] final(ledgers).dom_spec().contains(q) ==> final(ledgers).map_view()[q].wf(),
+        forall|q: LedgerId, idx: u32, h: super::arena::Held|
+            final(ledgers).dom_spec().contains(q) ==> !(#[trigger] final(ledgers).map_view()[q].unheld_contains_spec(idx, h)),
         ledgers_state(final(ledgers).map_view()) == ledgers_state(old(ledgers).map_view()),
 {
     let ghost orig = old(ledgers).map_view();
@@ -1566,6 +1573,8 @@ fn restore_cross_ledger_publish_pins(ledgers: &mut DenseMap<LedgerId, Arenas>)
         invariant
             ledgers.wf(),
             forall|q: LedgerId| #[trigger] ledgers.dom_spec().contains(q) ==> ledgers.map_view()[q].wf(),
+            forall|q: LedgerId, idx: u32, h: super::arena::Held|
+                ledgers.dom_spec().contains(q) ==> !(#[trigger] ledgers.map_view()[q].unheld_contains_spec(idx, h)),
             ledgers_state(ledgers.map_view()) == ledgers_state(orig),
             0 <= pi <= pins@.len(),
         decreases pins@.len() - pi,
@@ -2072,6 +2081,30 @@ impl BufferPool {
         let imports = pairs_into_map(raw_imports);
         let imported_sources = pairs_into_map(raw_imported_sources);
         let imported_by_block = build_imported_by_block(&imported_sources)?;
+        let mut imported_by_client_region: DenseMap<(ClientId, u8), Vec<ImportSourceKey>> = DenseMap::new();
+        let mut ic_i: usize = 0;
+        while ic_i < imported_sources.len()
+            invariant
+                imported_sources.wf(),
+                imported_by_client_region.wf(),
+                0 <= ic_i <= imported_sources.keys_spec().len(),
+            decreases imported_sources.keys_spec().len() - ic_i,
+        {
+            let ik = *imported_sources.key_at(ic_i);
+            let ibid = *imported_sources.val_at(ic_i);
+            if ibid < blocks.len() {
+                if let Some(b) = &blocks[ibid] {
+                    let bkey = (ik.client, b.region());
+                    let mut list = match imported_by_client_region.remove(&bkey) {
+                        Some(v) => v,
+                        None => Vec::new(),
+                    };
+                    list.push(ik);
+                    let _ = imported_by_client_region.insert(bkey, list);
+                }
+            }
+            ic_i = ic_i + 1;
+        }
         let borrows = pairs_into_map(raw_borrows);
         let mut ledgers = ledgers_from_snapshot(&raw_ledgers)?;
         restore_cross_ledger_publish_pins(&mut ledgers);
@@ -2232,6 +2265,7 @@ impl BufferPool {
                 imports,
                 imported_sources,
                 imported_by_block,
+                imported_by_client_region,
                 borrows,
                 traces: DenseMap::new(),
             },
@@ -2271,8 +2305,10 @@ impl BufferPool {
         pool.verify_regions_covered()?;
         pool.validate_roles()?;
         proof {
+            reveal(super::extents_unheld_sound);
             lemma_same_state(pool, restored);
         }
+        pool.sync_all_unheld_flags();
         Ok(pool)
     }
 }
@@ -2662,6 +2698,7 @@ impl BufferPool {
                     returned: r.returned.clone(),
                     free_units: r.free_units,
                     immutable_partner: r.immutable_partner,
+                    target_units: r.target_units,
                 })
                 .collect(),
             spaces: self.topology.spaces.clone(),

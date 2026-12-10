@@ -5,11 +5,11 @@ use vstd::prelude::*;
 use crate::storage::Page;
 
 use super::super::util::vec_reverse;
-#[cfg(verus_keep_ghost)]
-use super::extents;
 use super::invariants::*;
 use super::types::*;
 use super::{Arenas, BlockId, QueueId};
+#[cfg(verus_keep_ghost)]
+use super::{extents, unheld_monotone};
 
 verus! {
 
@@ -600,6 +600,7 @@ impl Arenas {
                 old(self).publish_demand_counts.map_view(),
             ),
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
             final(self).all_flight_pages == old(self).all_flight_pages,
@@ -649,6 +650,7 @@ impl Arenas {
                 old(self).publish_demand_counts.map_view(),
             ),
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
             final(self).all_flight_pages == old(self).all_flight_pages,
@@ -776,6 +778,7 @@ impl Arenas {
                 old(self).publish_demand_counts.map_view(),
             ),
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
             final(self).all_flight_pages == old(self).all_flight_pages,
@@ -933,6 +936,7 @@ impl Arenas {
                 old(self).publish_demand_counts.map_view(),
             ),
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
             final(self).all_flight_pages == old(self).all_flight_pages,
@@ -993,6 +997,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::Step { stamp, queue, demands }),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         let ghost input = Input::Step { stamp, queue, demands };
@@ -1003,6 +1008,7 @@ impl Arenas {
             while d < demands.len()
                 invariant
                     0 <= d <= demands@.len(),
+                    self.arenas@ == old(self).arenas@,
                     self.outputs.wf(),
                     self.pending.wf(),
                     self.pending_publishes.wf(),
@@ -1407,6 +1413,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::Answered(ans)),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         let ghost input = Input::Answered(ans);
@@ -1476,6 +1483,7 @@ impl Arenas {
                 forall|b: int, x: Held|
                     0 <= b < p ==> (#[trigger] self.view().arenas[b].held.contains(x) <==> (pre.arenas[b].held.contains(x)
                         || temp@[b]@.contains(x))),
+                unheld_monotone(*old(self), *self),
             decreases self.arenas@.len() - p,
         {
             let ghost cur = self.view();
@@ -1502,6 +1510,17 @@ impl Arenas {
                 assert forall|x: Held| #[trigger] next.arenas[p as int].held.contains(x) <==> (pre.arenas[p as int].held.contains(x)
                     || temp@[p as int]@.contains(x)) by {};
                 assert forall|b: int| 0 <= b < pre.arenas.len() && b != p implies #[trigger] next.arenas[b] == cur.arenas[b] by {};
+                assert(unheld_monotone(*old(self), *self)) by {
+                    assert forall|idx: u32, h: Held| self.unheld_contains_spec(idx, h)
+                        implies old(self).unheld_contains_spec(idx, h) by {
+                        let a = choose|a: int| 0 <= a < self.arenas@.len()
+                            && self.arenas@[a].index == idx
+                            && self.arenas@[a].held.unheld_contains_spec(h);
+                        if a == p as int {
+                            assert(self.arenas@[p as int].held.unheld_contains_spec(h));
+                        }
+                    };
+                };
             }
             p = p + 1;
         }
@@ -1523,6 +1542,7 @@ impl Arenas {
                 self.names.wf(),
                 self.view() == (ArenasView { outputs: self.view().outputs, ..m }),
                 merged(pre, m, temp@),
+                unheld_monotone(*old(self), *self),
                 super::seq_extends(m.outputs, self.view().outputs),
                 placed_staged(pre, temp@, all),
                 rest@.len() <= all.len(),

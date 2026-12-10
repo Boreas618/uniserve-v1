@@ -383,11 +383,7 @@ impl<'c, 'r> Draft<'c, 'r> {
                 Ok(out)
             };
 
-        let workers = if cells.len() >= 1024 {
-            std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8))
-        } else {
-            1
-        };
+        let workers = super::worker_count(cells.len());
         let copies = if workers <= 1 {
             expand(&cells, &spaces)?
         } else {

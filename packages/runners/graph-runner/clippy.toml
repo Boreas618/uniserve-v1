@@ -4,8 +4,7 @@
 # does not tell its type parameters apart, so it answers a decision lent to
 # it from the candidates' views alone. Clippy reads only the nearest
 # `clippy.toml`, so every package carries this one in its own directory.
-# It states the workspace's `[workspace.metadata.rules]` and is generated
-# from them (`python3 -I tools/ownership/rules.py --write`; `just rules`
+# It states the workspace's `[workspace.metadata.rules]` (`just rules`
 # checks).
 disallowed-methods = [
   { path = "std::time::Instant::now", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },

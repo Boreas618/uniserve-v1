@@ -377,7 +377,7 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
         }
         Request::Evict { keys: named } => format!("evict ks={}", keys(named)),
         Request::List => "list".into(),
-        Request::Resize { .. } => "resize".into(),
+        Request::SetTarget { .. } => "set_target".into(),
         Request::Load {
             owner,
             class,

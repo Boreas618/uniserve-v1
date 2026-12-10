@@ -883,11 +883,10 @@ pub enum Request {
         deadline: u64,
     },
     List,
-    /// The quota of arena `arena` changed: it takes `bytes`, which it does when it grows, and when
-    /// it shrinks once no page it holds reaches past them (`Completion::Resized`). A shrink first
-    /// evicts the cached blocks with a page past `bytes` that nothing but the cache holds: the
-    /// asking queue pair's ranks map no unit past them.
-    Resize {
+    /// Declarative monotonic target capacity for arena `arena`: persists `bytes` as the arena's
+    /// target quota, growing immediately when `bytes` exceeds the current size and converging
+    /// incrementally from tail leaves downwards when `bytes` shrinks (`Completion::Resized`).
+    SetTarget {
         arena: u32,
         bytes: u64,
     },
@@ -1075,9 +1074,12 @@ pub enum Completion {
         pages: Vec<Page>,
     },
     /// A request's pages found no room once the allocator migrated, or a region no units: the
-    /// owner's whose context it grew, if any. Nothing of it is held.
+    /// owner whose context it grew, if any, together with any rolled-back pages released
+    /// atomically by this shortage so they are never split into an isolated `Freed` packet.
+    /// Nothing of it is held.
     Shortage {
         owner: Option<OwnerId>,
+        rollback_pages: Vec<Page>,
     },
     /// The lend of the queue pair's owner `owner` ended (`Request::Lend`): its importer gave it
     /// back or its lease passed, and the pool released the owner as a `Detach` releases it. Only

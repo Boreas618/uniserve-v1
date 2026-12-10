@@ -1918,8 +1918,35 @@ impl BufferPool {
         if (region as usize) >= self.topology.regions.len() {
             return;
         }
-        self.evict_region_fast(region, 0, true, false);
         self.close_region_and_return_quota(region);
+        let mut next_offset: u64 = 0;
+        let mut paged_done = false;
+        let mut np_cursor: usize = 0;
+        let mut done = false;
+        while !done
+            invariant
+                self.inv(),
+                super::keeps_held(*old(self), *self),
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+            decreases if done { 0nat } else { 1nat },
+        {
+            let (d, o, pd, nc, _) = self.close_region_slice(
+                region,
+                next_offset,
+                paged_done,
+                np_cursor,
+                usize::MAX,
+            );
+            done = d;
+            next_offset = o;
+            paged_done = pd;
+            np_cursor = nc;
+            if !done {
+                break;
+            }
+        }
     }
 
     /// Retires the host region `region` when no open session names it: closes it as a session's
@@ -3632,6 +3659,13 @@ impl BufferPool {
                                 assert(before.dom().contains(q));
                             }
                         };
+                        super::lemma_extents_unheld_sound_monotone_ledgers(
+                            before,
+                            self.paging.ledgers.map_view(),
+                            self.paging.places.map_view(),
+                            self.store.blocks@,
+                            self.store.cache.vals_spec(),
+                        );
                     }
                 }
             }
@@ -3652,6 +3686,13 @@ impl BufferPool {
                                 assert(before.dom().contains(q));
                             }
                         };
+                        super::lemma_extents_unheld_sound_monotone_ledgers(
+                            before,
+                            self.paging.ledgers.map_view(),
+                            self.paging.places.map_view(),
+                            self.store.blocks@,
+                            self.store.cache.vals_spec(),
+                        );
                     }
                 }
             }
@@ -5210,6 +5251,14 @@ impl BufferPool {
                 self.store.trial_keys,
                 key,
                 new_entry,
+            );
+            super::lemma_extents_unheld_sound_cache_update(
+                self.paging.ledgers.map_view(),
+                self.paging.places.map_view(),
+                self.store.blocks@,
+                pre_cache,
+                self.store.cache.vals_spec(),
+                i as int,
             );
             assert forall|q: int| 0 <= q < new_entry.device@.len()
             implies (exists|d2: int| 0 <= d2 < pre_map[key].device@.len()

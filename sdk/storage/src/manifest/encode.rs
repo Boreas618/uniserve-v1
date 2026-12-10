@@ -447,11 +447,11 @@ impl<'a> CanonicalHasher<'a> {
             } = pool_bw;
             let Pool { kind, links } = pool;
             match kind {
-                PoolKind::Grace { numa_node } => {
+                PoolKind::HostNode { numa_node } => {
                     self.put_u8(0);
                     self.put_varint(u64::from(*numa_node));
                 }
-                PoolKind::C2c { gpu } => {
+                PoolKind::HostPort { gpu } => {
                     self.put_u8(1);
                     self.put_raw(gpu);
                 }
@@ -785,7 +785,7 @@ mod tests {
             task_ns: 250_000,
             pools: vec![PoolBandwidth {
                 pool: Pool {
-                    kind: PoolKind::Grace { numa_node: 0 },
+                    kind: PoolKind::HostNode { numa_node: 0 },
                     links: vec![Link {
                         source: LinkEnd::Host,
                         destination: LinkEnd::Device { gpu: gpu0 },

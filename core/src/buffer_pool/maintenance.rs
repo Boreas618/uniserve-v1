@@ -1,7 +1,7 @@
 //! Unified bounded-step maintenance for [`super::BufferPool`].
 //!
 //! O(N) cache, imported-source, and batch-key operations (`Request::List`, shrinking
-//! `Request::Resize`, batch `Request::Evict`, `commit_update`, `roll_back`, and region eviction)
+//! `Request::SetTarget`, batch `Request::Evict`, `commit_update`, `roll_back`, and region eviction)
 //! all execute through one internal FIFO maintenance queue ([`BufferPool::active_maintenance`] +
 //! [`BufferPool::pending_maintenance`]) with zero new public types.
 //!
@@ -12,7 +12,7 @@
 
 use vstd::prelude::*;
 
-use crate::collections::{DenseMap, FifoQueue};
+use crate::collections::FifoQueue;
 #[cfg(verus_keep_ghost)]
 use crate::collections::{lemma_seq_sum_at, seq_sum};
 use crate::key::Key;
@@ -33,17 +33,18 @@ verus! {
 /// Holds no [`BlockId`] references (only IDs, keys, and scan indices), so it never participates
 /// in reference-count balance or role exclusivity invariants.
 pub(crate) enum Maintenance {
-    /// Bounded eviction of tail cached/imported blocks before finishing a shrinking `Resize`.
-    ShrinkResize {
-        queue: QueueId,
+    /// Bounded declarative reverse tail-leaf convergence for a shrinking `Request::SetTarget`
+    /// (or internal region contraction): walks arena leaves from tail to head via `upper_cursor`
+    /// without pre-materializing candidate vectors, evicting unheld cached/imported blocks past
+    /// `target_bytes` and attempting arena contraction on completion.
+    ConvergeTarget {
+        queue: Option<QueueId>,
         id: RequestId,
         arena: u32,
-        bytes: u64,
         region: u8,
-        candidates: Vec<BlockId>,
-        non_paged_keys: Vec<Key>,
-        in_non_paged: bool,
-        index: usize,
+        target_bytes: u64,
+        target_units: u32,
+        upper_cursor: Option<u64>,
     },
     /// Bounded `Request::List` scan across `self.store.cache`.
     List {
@@ -62,19 +63,7 @@ pub(crate) enum Maintenance {
         next_index: usize,
         evicted: Vec<Key>,
     },
-    /// Bounded cache/imported eviction for `region` (`whole_region` evicts both device and host
-    /// copies in `region`; otherwise evicts paged blocks reaching past `(region, bytes)`).
-    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
-    EvictRegion {
-        region: u8,
-        bytes: u64,
-        whole_region: bool,
-        candidates: Vec<BlockId>,
-        non_paged_keys: Vec<Key>,
-        in_non_paged: bool,
-        index: usize,
-    },
-    /// Bounded cursor-based eviction of a closed region without upfront candidate collection.
+    /// Bounded cursor-based eviction of a region without upfront candidate collection.
     ///
     /// Advances paged blocks directly through the arena extent tree via `next_offset` in
     /// `O(log N + budget)` and non-paged/host keys directly through `non_paged_keys[region]`,
@@ -84,6 +73,7 @@ pub(crate) enum Maintenance {
         next_offset: u64,
         paged_done: bool,
         non_paged_cursor: usize,
+        require_closed: bool,
     },
     /// Bounded sweep of unheld copies whose rolled-back trial epoch left `self.topology.trial`.
     RollBackSweep { index: usize },
@@ -96,11 +86,10 @@ impl Maintenance {
     /// when `client` closes.
     pub(crate) fn belongs_to_client(&self, client: ClientId) -> bool {
         match self {
-            Maintenance::ShrinkResize { queue, .. } => queue.0 == client,
+            Maintenance::ConvergeTarget { queue: Some(q), .. } => q.0 == client,
+            Maintenance::ConvergeTarget { queue: None, .. } => false,
             Maintenance::List { queue, .. } => queue.0 == client,
             Maintenance::Evict { queue, .. } => queue.0 == client,
-            #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
-            Maintenance::EvictRegion { .. } => false,
             Maintenance::CloseRegion { .. }
             | Maintenance::RollBackSweep { .. }
             | Maintenance::CommitUpdate { .. } => false,
@@ -110,7 +99,7 @@ impl Maintenance {
     /// Whether this maintenance item is a pending bounded close eviction for `region`.
     pub(crate) fn is_close_region(&self, target: u8) -> bool {
         match self {
-            Maintenance::CloseRegion { region, .. } => *region == target,
+            Maintenance::CloseRegion { region, require_closed: true, .. } => *region == target,
             _ => false,
         }
     }
@@ -213,8 +202,8 @@ impl BufferPool {
         }
         self.workload.pending_maintenance = kept;
         if (region as usize) < self.topology.regions.len() {
-            self.evict_region_fast(region, 0, true, true);
             self.close_region_and_return_quota(region);
+            let _ = self.close_region_slice(region, 0, false, 0, usize::MAX);
         }
     }
 
@@ -431,264 +420,184 @@ impl BufferPool {
         (ci >= self.store.cache.len(), ci, consumed)
     }
 
-    /// Collects the candidate paged block IDs (in `O(log N + |tail|)` from the arena's extent
-    /// tree) and non-paged/host cache keys (in `O(|entries_in_region|)` from
-    /// `self.store.non_paged_keys`) that may reside in `region` past `bytes` (or anywhere in
-    /// `region` when `whole_region == true`).
-    pub(crate) fn collect_region_evict_candidates(
-        &self,
-        region: u8,
-        bytes: u64,
-        whole_region: bool,
-    ) -> (Vec<BlockId>, Vec<Key>)
-        requires
-            self.inv(),
-    {
-        let mut paged_blocks: Vec<BlockId> = Vec::new();
-        if let Some(lidx) = self.arena_ledger(region) {
-            proof {
-                self.paging.ledgers.lemma_map_view_at(lidx as int);
-            }
-            if let Some(ext) = self.paging.ledgers.val_at(lidx).arena_extents(region as u32) {
-                let bound = if whole_region { 0u64 } else { bytes };
-                let tail = ext.held_past(bound);
-                let mut seen: DenseMap<BlockId, ()> = DenseMap::new();
-                let mut i: usize = 0;
-                while i < tail.len()
-                    invariant
-                        self.inv(),
-                        seen.wf(),
-                        0 <= i <= tail@.len(),
-                    decreases tail@.len() - i,
-                {
-                    let h = tail[i];
-                    if let super::arena::Hold::Live(_) = h.hold {
-                        let place = (region as u32, h.offset);
-                        if let Some(bid_ref) = self.paging.places.get(&place) {
-                            let bid = *bid_ref as BlockId;
-                            if seen.find(&bid).is_none() {
-                                let _ = seen.insert(bid, ());
-                                paged_blocks.push(bid);
-                            }
-                        }
-                    }
-                    i = i + 1;
-                }
-            }
-        }
-        let non_paged_keys = if whole_region {
-            self.store.non_paged_keys_of(region)
-        } else {
-            Vec::new()
-        };
-        (paged_blocks, non_paged_keys)
-    }
-
-    /// Bounded eviction slice over pre-collected candidate paged blocks (`candidates`) and
-    /// non-paged/host cache keys (`non_paged_keys`) for `region`.
+    /// Reverse tail-leaf bounded eviction slice for declarative target convergence (`SetTarget`).
     ///
-    /// - Re-validates every candidate against live cache / `imported_sources` state on execution
-    ///   so online requests interleaving across yields remain sound.
-    /// - When `flush_due` is set and at least one entry was evicted, flushes `return_due()` while
-    ///   shielding `unpublished` retries.
+    /// Walks arena extent leaves strictly backwards from `upper_cursor` (tail leaf first) down to
+    /// `target_bytes`, returning up to `budget` entries in `O(log N + budget)` with zero upfront
+    /// candidate vector collection, evicting unheld cached and imported blocks and flushing due
+    /// retirements while shielding `unpublished` retries.
     ///
-    /// Returns `(done, next_in_non_paged, next_index, consumed)`.
+    /// Returns `(done, next_upper_cursor, consumed)`.
     #[verifier::spinoff_prover]
-    pub(crate) fn evict_region_candidates_slice(
+    pub(crate) fn converge_target_slice(
         &mut self,
-        (region, bytes, whole_region): (u8, u64, bool),
-        candidates: &Vec<BlockId>,
-        non_paged_keys: &Vec<Key>,
-        (start_in_np, start_index): (bool, usize),
+        region: u8,
+        target_bytes: u64,
+        upper_cursor: Option<u64>,
         budget: usize,
-        flush_due: bool,
-    ) -> (res: (bool, bool, usize, usize))
+    ) -> (res: (bool, Option<u64>, usize))
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
             held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
-            !flush_due ==> final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).topology.sessions == old(self).topology.sessions,
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
-            res.3 <= budget,
+            res.2 <= budget,
     {
-        let mut in_np = start_in_np;
-        let mut index = start_index;
-        let mut consumed: usize = 0;
+        let mut batch: Vec<super::arena::Held> = Vec::new();
+        let mut has_more = false;
+        let mut next_upper: Option<u64> = None;
+        if let Some(lidx) = self.arena_ledger(region) {
+            proof {
+                self.paging.ledgers.lemma_map_view_at(lidx as int);
+            }
+            if let Some(ext) = self.paging.ledgers.val_at(lidx).arena_extents(region as u32) {
+                let (b, more, cursor) =
+                    ext.tail_past_bounded(target_bytes, upper_cursor, budget, false);
+                batch = b;
+                has_more = more;
+                next_upper = cursor;
+            }
+        }
         let mut any_evicted = false;
-        let imp_bytes = if whole_region { 0u64 } else { bytes };
-
-        if !in_np {
-            while consumed < budget && index < candidates.len()
-                invariant
-                    self.inv(),
-                    held_eq(self._ghost_held@, old(self)._ghost_held@),
-                    self._ghost_priv@ == old(self)._ghost_priv@,
-                    self._ghost_commit@ == old(self)._ghost_commit@,
-                    keeps_outputs(*old(self), *self),
-                    self.workload.now == old(self).workload.now,
-                    self.topology.regions@.len() == old(self).topology.regions@.len(),
-                    self.topology.sessions == old(self).topology.sessions,
-                    regions_units_le(old(self).topology.regions@, self.topology.regions@),
-                    consumed <= budget,
-                decreases budget - consumed,
-            {
-                let bid = candidates[index];
-                if let Some(key) = self.store.cached(bid) {
-                    let blk_region = self.store.region(bid);
-                    let matched = if whole_region {
-                        if self.store.paged(bid) {
-                            self.block_has_page_in(bid, region as u32)
-                                || (blk_region == region
-                                    && !self.block_published_elsewhere(bid, region as u32))
-                        } else {
-                            blk_region == region
+        let mut i: usize = 0;
+        while i < batch.len()
+            invariant
+                self.inv(),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.topology.sessions == old(self).topology.sessions,
+                regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                batch@.len() <= budget,
+                0 <= i <= batch@.len(),
+            decreases batch@.len() - i,
+        {
+            let h = batch[i];
+            if let super::arena::Hold::Live(_) = h.hold {
+                let place = (region as u32, h.offset);
+                let bid_opt: Option<BlockId> = match self.paging.places.get(&place) {
+                    Some(bid_ref) => Some(*bid_ref as BlockId),
+                    None => None,
+                };
+                if let Some(bid) = bid_opt {
+                    if let Some(key) = self.store.cached(bid) {
+                        let blk_region = self.store.region(bid);
+                        if self.reaches_past(bid, region as u32, target_bytes)
+                            && self.evict_in(&key, blk_region)
+                        {
+                            any_evicted = true;
                         }
-                    } else {
-                        self.reaches_past(bid, region as u32, bytes)
-                    };
-                    if matched && self.evict_in(&key, blk_region) {
-                        any_evicted = true;
                     }
-                }
-                if let Some(imp_key) = self.handoffs.imported_source_key(bid) {
-                    if self.store.refs(bid) == 1 && self.reaches_past(bid, region as u32, imp_bytes) {
-                        if let Some(imp_idx) = self.handoffs.imported_sources.find(&imp_key) {
-                            if *self.handoffs.imported_sources.val_at(imp_idx) == bid {
-                                proof {
-                                    self.handoffs.imported_sources.lemma_wf_lens();
-                                    self.handoffs.imported_sources.lemma_map_view_at(imp_idx as int);
-                                    lemma_seq_sum_at(
-                                        self.handoffs.imported_sources.vals_spec(),
-                                        imp_idx as int,
-                                        f_bid_count(bid),
-                                    );
-                                    assert(block_refs_ok_fields(
-                                        self.store.blocks@,
-                                        self._ghost_held@,
-                                        self.store.cache.vals_spec(),
-                                        self.workload.owners.vals_spec(),
-                                        self.workload.groups.vals_spec(),
-                                        self.store.holds.vals_spec(),
-                                        self.handoffs.borrows.vals_spec(),
-                                        self.paging.placing.vals_spec(),
-                                        self.workload.copies.vals_spec(),
-                                        self.handoffs.imported_sources.vals_spec(),
-                                        bid,
-                                    ));
-                                    lemma_subcounts_from_principal_refs(
-                                        self.store.cache.vals_spec(),
-                                        self.workload.owners.vals_spec(),
-                                        self.workload.groups.vals_spec(),
-                                        self.workload.copies.vals_spec(),
-                                        bid,
-                                    );
-                                    assert(seq_sum(
-                                        self.workload.owners.vals_spec(),
-                                        f_owner_shared_refs(bid),
-                                    ) == 0);
-                                }
-                                if let Some(rm) = self.imported_sources_remove(&imp_key) {
-                                    self.reclaim(rm);
-                                    any_evicted = true;
+                    if let Some(imp_key) = self.handoffs.imported_source_key(bid) {
+                        if self.store.refs(bid) == 1
+                            && self.reaches_past(bid, region as u32, target_bytes)
+                        {
+                            if let Some(imp_idx) = self.handoffs.imported_sources.find(&imp_key) {
+                                if *self.handoffs.imported_sources.val_at(imp_idx) == bid {
+                                    proof {
+                                        self.handoffs.imported_sources.lemma_wf_lens();
+                                        self.handoffs.imported_sources.lemma_map_view_at(imp_idx as int);
+                                        lemma_seq_sum_at(
+                                            self.handoffs.imported_sources.vals_spec(),
+                                            imp_idx as int,
+                                            f_bid_count(bid),
+                                        );
+                                        assert(block_refs_ok_fields(
+                                            self.store.blocks@,
+                                            self._ghost_held@,
+                                            self.store.cache.vals_spec(),
+                                            self.workload.owners.vals_spec(),
+                                            self.workload.groups.vals_spec(),
+                                            self.store.holds.vals_spec(),
+                                            self.handoffs.borrows.vals_spec(),
+                                            self.paging.placing.vals_spec(),
+                                            self.workload.copies.vals_spec(),
+                                            self.handoffs.imported_sources.vals_spec(),
+                                            bid,
+                                        ));
+                                        lemma_subcounts_from_principal_refs(
+                                            self.store.cache.vals_spec(),
+                                            self.workload.owners.vals_spec(),
+                                            self.workload.groups.vals_spec(),
+                                            self.workload.copies.vals_spec(),
+                                            bid,
+                                        );
+                                        assert(seq_sum(
+                                            self.workload.owners.vals_spec(),
+                                            f_owner_shared_refs(bid),
+                                        ) == 0);
+                                    }
+                                    if let Some(rm) = self.imported_sources_remove(&imp_key) {
+                                        self.reclaim(rm);
+                                        any_evicted = true;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                index = index + 1;
-                consumed = consumed + 1;
             }
-            if index >= candidates.len() {
-                in_np = true;
-                index = 0;
-            }
+            i = i + 1;
         }
-
-        if in_np {
-            while consumed < budget && index < non_paged_keys.len()
-                invariant
-                    self.inv(),
-                    held_eq(self._ghost_held@, old(self)._ghost_held@),
-                    self._ghost_priv@ == old(self)._ghost_priv@,
-                    self._ghost_commit@ == old(self)._ghost_commit@,
-                    keeps_outputs(*old(self), *self),
-                    self.workload.now == old(self).workload.now,
-                    self.topology.regions@.len() == old(self).topology.regions@.len(),
-                    self.topology.sessions == old(self).topology.sessions,
-                    regions_units_le(old(self).topology.regions@, self.topology.regions@),
-                    consumed <= budget,
-                decreases budget - consumed,
-            {
-                let key = non_paged_keys[index];
-                let mut matches: usize = 0;
-                if let Some(cidx) = self.store.cache_find(&key) {
-                    proof {
-                        self.store.cache.lemma_wf_lens();
-                    }
-                    let entry = self.store.cache.val_at(cidx);
-                    if let Some((hid, _, _)) = entry.host {
-                        if self.store.region(hid) == region {
-                            matches = matches + 1;
-                        }
-                    }
-                    let mut d: usize = 0;
-                    while d < entry.device.len()
-                        invariant
-                            self.inv(),
-                            cidx < self.store.cache.vals_spec().len(),
-                            entry == self.store.cache.vals_spec()[cidx as int],
-                            0 <= d <= entry.device@.len(),
-                        decreases entry.device@.len() - d,
-                    {
-                        let id = entry.device[d].0;
-                        if !self.store.paged(id) && self.store.region(id) == region {
-                            if matches < usize::MAX {
-                                matches = matches + 1;
-                            }
-                        }
-                        d = d + 1;
-                    }
-                }
-                let mut m: usize = 0;
-                while m < matches
-                    invariant
-                        self.inv(),
-                        held_eq(self._ghost_held@, old(self)._ghost_held@),
-                        self._ghost_priv@ == old(self)._ghost_priv@,
-                        self._ghost_commit@ == old(self)._ghost_commit@,
-                        keeps_outputs(*old(self), *self),
-                        self.workload.now == old(self).workload.now,
-                        self.topology.regions@.len() == old(self).topology.regions@.len(),
-                        self.topology.sessions == old(self).topology.sessions,
-                        regions_units_le(old(self).topology.regions@, self.topology.regions@),
-                        0 <= m <= matches,
-                    decreases matches - m,
-                {
-                    if self.evict_in(&key, region) {
-                        any_evicted = true;
-                    }
-                    m = m + 1;
-                }
-                index = index + 1;
-                consumed = consumed + 1;
-            }
-        }
-
-        if flush_due && any_evicted {
+        if any_evicted {
             let saved = self.take_unpublished();
             self.return_due();
             self.restore_unpublished(saved);
         }
+        (!has_more, next_upper, batch.len())
+    }
 
-        let done = in_np && index >= non_paged_keys.len();
-        (done, in_np, index, consumed)
+    /// Runs up to `budget` reverse tail-leaf convergence entries for `region` toward
+    /// `(target_bytes, target_units)` inline and queues any remainder as
+    /// [`Maintenance::ConvergeTarget`] without blocking on unbounded scans.
+    pub(crate) fn converge_target_budgeted(
+        &mut self,
+        region: u8,
+        target_bytes: u64,
+        target_units: u32,
+        budget: usize,
+    )
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+    {
+        if (region as usize) >= self.topology.regions.len() {
+            return;
+        }
+        let (done, next_upper, _) =
+            self.converge_target_slice(region, target_bytes, None, budget);
+        if !done {
+            proof {
+                reveal(super::pending_maintenance_wf);
+            }
+            self.workload.pending_maintenance.push_back(Maintenance::ConvergeTarget {
+                queue: None,
+                id: RequestId(0),
+                arena: region as u32,
+                region,
+                target_bytes,
+                target_units,
+                upper_cursor: next_upper,
+            });
+        }
     }
 
     /// Cursor-based bounded eviction slice for a closed region: scans at most `budget` entries
@@ -936,42 +845,6 @@ impl BufferPool {
         (done, cur_offset, cur_paged_done, cur_np_cursor, consumed)
     }
 
-    /// Evicts all unheld cached and imported blocks in `region` past `bytes` (or the entire
-    /// region when `whole_region == true`) in `O(log N + |blocks_in_region|)` without scanning
-    /// unrelated cache entries.
-    pub(crate) fn evict_region_fast(
-        &mut self,
-        region: u8,
-        bytes: u64,
-        whole_region: bool,
-        flush_due: bool,
-    )
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
-            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
-            !flush_due ==> final(self)._ghost_priv@ == old(self)._ghost_priv@,
-            final(self)._ghost_commit@ == old(self)._ghost_commit@,
-            keeps_outputs(*old(self), *final(self)),
-            final(self).workload.now == old(self).workload.now,
-            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
-            final(self).topology.sessions == old(self).topology.sessions,
-            regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
-    {
-        let (candidates, non_paged_keys) =
-            self.collect_region_evict_candidates(region, bytes, whole_region);
-        let _ = self.evict_region_candidates_slice(
-            (region, bytes, whole_region),
-            &candidates,
-            &non_paged_keys,
-            (false, 0),
-            usize::MAX,
-            flush_due,
-        );
-    }
-
     /// Bounded sweep of unheld copies whose trial epoch was removed from `self.topology.trial`,
     /// scanning only `self.store.trial_keys` (O(1) no-op in non-trial steady state).
     /// Returns `(done, next_index, consumed, any_evicted)`.
@@ -1158,9 +1031,9 @@ impl BufferPool {
         (index >= self.store.trial_keys.len(), index, consumed)
     }
 
-    /// O(1) check whether `Request::Resize { arena, bytes }` is a ledger-owned shrink owned by
-    /// `queue` whose tail eviction should run through bounded maintenance.
-    fn resize_shrink_region(&self, queue: QueueId, arena: u32, bytes: u64) -> Option<u8>
+    /// O(1) check whether `Request::SetTarget { arena, bytes }` is a ledger-owned shrink owned by
+    /// `queue` whose tail convergence should run through bounded reverse-leaf maintenance.
+    fn set_target_shrink_region(&self, queue: QueueId, arena: u32, bytes: u64) -> Option<(u8, u32)>
         requires
             self.inv(),
     {
@@ -1185,7 +1058,7 @@ impl BufferPool {
         if lessee.0 != queue.0 || lessee.1 != queue.1 {
             return None;
         }
-        Some(region)
+        Some((region, wanted))
     }
 
     /// Advances one [`Maintenance`] item by at most `budget` entries. Returns `(remaining_item,
@@ -1206,49 +1079,48 @@ impl BufferPool {
             res.1 <= budget,
     {
         match item {
-            Maintenance::ShrinkResize {
+            Maintenance::ConvergeTarget {
                 queue,
                 id,
                 arena,
-                bytes,
                 region,
-                candidates,
-                non_paged_keys,
-                in_non_paged,
-                index,
+                target_bytes,
+                target_units,
+                upper_cursor,
             } => {
-                if self.topology.sessions_find(queue.0).is_none() {
-                    return (None, 0);
-                }
-                let (done, next_in_np, next_index, consumed) = self.evict_region_candidates_slice(
-                    (region, bytes, false),
-                    &candidates,
-                    &non_paged_keys,
-                    (in_non_paged, index),
-                    budget,
-                    true,
-                );
-                if done {
-                    let result = self.resize_inner(queue, id, arena, bytes, false);
-                    match result {
-                        Ok(Some(completion)) => self.complete(queue, id, completion),
-                        Ok(None) => {}
-                        Err(cause) => self.complete(queue, id, Completion::Refused { cause }),
+                if let Some(q) = queue {
+                    if self.topology.sessions_find(q.0).is_none() {
+                        return (None, 0);
                     }
-                    self.settle();
+                }
+                let (done, next_upper, consumed) =
+                    self.converge_target_slice(region, target_bytes, upper_cursor, budget);
+                if done {
+                    match queue {
+                        Some(q) => {
+                            let result = self.set_target_inner(q, id, arena, target_bytes);
+                            match result {
+                                Ok(Some(completion)) => self.complete(q, id, completion),
+                                Ok(None) => {}
+                                Err(cause) => self.complete(q, id, Completion::Refused { cause }),
+                            }
+                            self.settle();
+                        }
+                        None => {
+                            let _ = self.try_finish_target_shrink(region, target_bytes, target_units);
+                        }
+                    }
                     (None, consumed)
                 } else {
                     (
-                        Some(Maintenance::ShrinkResize {
+                        Some(Maintenance::ConvergeTarget {
                             queue,
                             id,
                             arena,
-                            bytes,
                             region,
-                            candidates,
-                            non_paged_keys,
-                            in_non_paged: next_in_np,
-                            index: next_index,
+                            target_bytes,
+                            target_units,
+                            upper_cursor: next_upper,
                         }),
                         consumed,
                     )
@@ -1337,49 +1209,15 @@ impl BufferPool {
                     )
                 }
             }
-            #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
-            Maintenance::EvictRegion {
-                region,
-                bytes,
-                whole_region,
-                candidates,
-                non_paged_keys,
-                in_non_paged,
-                index,
-            } => {
-                let (done, next_in_np, next_index, consumed) = self.evict_region_candidates_slice(
-                    (region, bytes, whole_region),
-                    &candidates,
-                    &non_paged_keys,
-                    (in_non_paged, index),
-                    budget,
-                    true,
-                );
-                if done {
-                    (None, consumed)
-                } else {
-                    (
-                        Some(Maintenance::EvictRegion {
-                            region,
-                            bytes,
-                            whole_region,
-                            candidates,
-                            non_paged_keys,
-                            in_non_paged: next_in_np,
-                            index: next_index,
-                        }),
-                        consumed,
-                    )
-                }
-            }
             Maintenance::CloseRegion {
                 region,
                 next_offset,
                 paged_done,
                 non_paged_cursor,
+                require_closed,
             } => {
                 if (region as usize) >= self.topology.regions.len()
-                    || !self.topology.regions[region as usize].is_closed()
+                    || (require_closed && !self.topology.regions[region as usize].is_closed())
                 {
                     return (None, 0);
                 }
@@ -1394,6 +1232,7 @@ impl BufferPool {
                             next_offset: cur_offset,
                             paged_done: cur_paged_done,
                             non_paged_cursor: cur_np_cursor,
+                            require_closed,
                         }),
                         consumed,
                     )
@@ -1520,6 +1359,7 @@ impl BufferPool {
             next_offset: 0,
             paged_done: !has_paged,
             non_paged_cursor: 0,
+            require_closed: true,
         };
         self.run_or_enqueue_maintenance_consumed(item, budget)
     }
@@ -1639,7 +1479,7 @@ impl BufferPool {
     /// Submits a queue-pair request with bounded maintenance work `budget`.
     ///
     /// - Fast-path online requests always complete immediately in O(1).
-    /// - O(N) maintenance requests (`Request::List`, ledger-owned shrinking `Request::Resize`,
+    /// - O(N) maintenance requests (`Request::List`, ledger-owned shrinking `Request::SetTarget`,
     ///   batch `Request::Evict`) validate R1 request numbering in O(1) at call time, advance up
     ///   to `budget` entries inline (`0` = enqueue without scanning), and queue any remainder for
     ///   [`Self::step_maintenance`].
@@ -1697,24 +1537,21 @@ impl BufferPool {
                 };
                 self.run_or_enqueue_maintenance(item, budget);
             }
-            Request::Resize { arena, bytes } => {
-                if let Some(region) = self.resize_shrink_region(queue, arena, bytes) {
-                    let (candidates, non_paged_keys) =
-                        self.collect_region_evict_candidates(region, bytes, false);
-                    let item = Maintenance::ShrinkResize {
-                        queue,
+            Request::SetTarget { arena, bytes } => {
+                if let Some((region, target_units)) = self.set_target_shrink_region(queue, arena, bytes) {
+                    self.set_region_target_units(region, Some(target_units));
+                    let item = Maintenance::ConvergeTarget {
+                        queue: Some(queue),
                         id,
                         arena,
-                        bytes,
                         region,
-                        candidates,
-                        non_paged_keys,
-                        in_non_paged: false,
-                        index: 0,
+                        target_bytes: bytes,
+                        target_units,
+                        upper_cursor: None,
                     };
                     self.run_or_enqueue_maintenance(item, budget);
                 } else {
-                    let result = self.resize_inner(queue, id, arena, bytes, true);
+                    let result = self.set_target_inner(queue, id, arena, bytes);
                     match result {
                         Ok(Some(completion)) => self.complete(queue, id, completion),
                         Ok(None) => {}
@@ -1822,19 +1659,43 @@ impl BufferPool {
         if (region as usize) >= self.topology.regions.len() {
             return;
         }
-        let whole_region = bytes == 0;
-        let (candidates, non_paged_keys) =
-            self.collect_region_evict_candidates(region, bytes, whole_region);
-        let item = Maintenance::EvictRegion {
-            region,
-            bytes,
-            whole_region,
-            candidates,
-            non_paged_keys,
-            in_non_paged: false,
-            index: 0,
-        };
-        self.run_or_enqueue_maintenance(item, budget);
+        if bytes == 0 {
+            let has_paged = match self.arena_ledger(region) {
+                Some(lidx) => {
+                    proof {
+                        self.paging.ledgers.lemma_map_view_at(lidx as int);
+                    }
+                    match self.paging.ledgers.val_at(lidx).arena_extents(region as u32) {
+                        Some(ext) => !ext.is_empty(),
+                        None => false,
+                    }
+                }
+                None => false,
+            };
+            let has_np = self.store.non_paged_region_len(region) > 0;
+            if !has_paged && !has_np {
+                return;
+            }
+            let item = Maintenance::CloseRegion {
+                region,
+                next_offset: 0,
+                paged_done: !has_paged,
+                non_paged_cursor: 0,
+                require_closed: false,
+            };
+            self.run_or_enqueue_maintenance(item, budget);
+        } else {
+            let item = Maintenance::ConvergeTarget {
+                queue: None,
+                id: RequestId(0),
+                arena: region as u32,
+                region,
+                target_bytes: bytes,
+                target_units: self.topology.regions[region as usize].units(),
+                upper_cursor: None,
+            };
+            self.run_or_enqueue_maintenance(item, budget);
+        }
     }
 }
 

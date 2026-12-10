@@ -2512,4 +2512,380 @@ pub(crate) fn sync_immutable_partners(
 }
 
 
+/// Spec predicate: block `bid` is device-cached inside `cache`.
+pub(crate) open spec fn block_cached_device_fields(cache: Seq<Entry>, bid: BlockId) -> bool {
+    exists|ci: int, di: int|
+        0 <= ci < cache.len()
+            && 0 <= di < cache[ci].device@.len()
+            && (#[trigger] cache[ci].device@[di]).0 == bid
+}
+
+/// Spec predicate: block `bid` is live, device-cached, and held only by its cache entry (`refs <= 1`).
+pub(crate) open spec fn block_unheld_cached_fields(
+    blocks: Seq<Option<Block>>,
+    cache: Seq<Entry>,
+    bid: BlockId,
+) -> bool {
+    (bid as int) < blocks.len()
+        && blocks[bid as int].is_some()
+        && blocks[bid as int].unwrap().refs <= 1
+        && block_cached_device_fields(cache, bid)
+}
+
+/// Spec predicate: `b`'s page table lists a `Location::Page` at `(arena, offset)`.
+pub(crate) open spec fn block_lists_place(b: Block, arena: u32, offset: u64) -> bool {
+    match b.paged {
+        Some(p) => exists|pi: int|
+            0 <= pi < p.pages@.len()
+                && match #[trigger] p.pages@[pi] {
+                    crate::storage::Location::Page(pg) => pg.arena == arena && pg.offset == offset,
+                    crate::storage::Location::Tier(_) => false,
+                },
+        None => false,
+    }
+}
+
+/// Opaque soundness invariant linking per-leaf `Extents` unheld-cached flags to `BufferPool`
+/// state: every range marked unheld in any arena extent tree is a live page whose reverse `places`
+/// entry names an unheld device-cached block that lists that page in its `PageTable`.
+#[verifier::opaque]
+pub(crate) open spec fn extents_unheld_sound(
+    ledgers: Map<LedgerId, super::arena::Arenas>,
+    places: Map<(u32, u64), u64>,
+    blocks: Seq<Option<Block>>,
+    cache: Seq<Entry>,
+) -> bool {
+    forall|q: LedgerId, idx: u32, h: super::arena::Held|
+        ledgers.dom().contains(q)
+            && (#[trigger] ledgers[q].unheld_contains_spec(idx, h)) ==> {
+            &&& super::arena::extents::is_live(h.hold)
+            &&& idx <= 255
+            &&& places.dom().contains((idx, h.offset))
+            &&& {
+                let bid = places[(idx, h.offset)] as BlockId;
+                &&& block_unheld_cached_fields(blocks, cache, bid)
+                &&& block_lists_place(blocks[bid as int].unwrap(), idx, h.offset)
+            }
+        }
+}
+
+/// Frame lemma: [`extents_unheld_sound`] is preserved whenever `ledgers` only shrinks or preserves
+/// its unheld flags (e.g. `Arenas::take`, `Arenas::flush_retired`, ledger removal, or inserting a
+/// fresh ledger with zero unheld flags) while `places`, `blocks`, and `cache` stay unchanged.
+pub(crate) proof fn lemma_extents_unheld_sound_monotone_ledgers(
+    pre_ledgers: Map<LedgerId, super::arena::Arenas>,
+    post_ledgers: Map<LedgerId, super::arena::Arenas>,
+    places: Map<(u32, u64), u64>,
+    blocks: Seq<Option<Block>>,
+    cache: Seq<Entry>,
+)
+    requires
+        extents_unheld_sound(pre_ledgers, places, blocks, cache),
+        forall|q: LedgerId, idx: u32, h: super::arena::Held|
+            post_ledgers.dom().contains(q)
+                && (#[trigger] post_ledgers[q].unheld_contains_spec(idx, h))
+                ==> pre_ledgers.dom().contains(q) && pre_ledgers[q].unheld_contains_spec(idx, h),
+    ensures
+        extents_unheld_sound(post_ledgers, places, blocks, cache),
+{
+    reveal(extents_unheld_sound);
+}
+
+/// Frame lemma: [`extents_unheld_sound`] is preserved across a repoint that clears all unheld
+/// flags for `bid`, `from`, and optional `to_place`, updates `places` at `from` / `to_place`, and
+/// modifies only `blocks[bid]`.
+pub(crate) proof fn lemma_extents_unheld_sound_repoint(
+    ledgers: Map<LedgerId, super::arena::Arenas>,
+    pre_places: Map<(u32, u64), u64>,
+    post_places: Map<(u32, u64), u64>,
+    pre_blocks: Seq<Option<Block>>,
+    post_blocks: Seq<Option<Block>>,
+    cache: Seq<Entry>,
+    bid: BlockId,
+    from_place: (u32, u64),
+    to_place: Option<(u32, u64)>,
+)
+    requires
+        extents_unheld_sound(ledgers, pre_places, pre_blocks, cache),
+        post_blocks.len() == pre_blocks.len(),
+        forall|b: int| 0 <= b < pre_blocks.len() && b != bid as int
+            ==> post_blocks[b] == pre_blocks[b],
+        forall|p: (u32, u64)| p != from_place && to_place != Some(p) ==> (
+            post_places.dom().contains(p) == pre_places.dom().contains(p)
+                && (pre_places.dom().contains(p) ==> post_places[p] == pre_places[p])
+        ),
+        forall|q: LedgerId, idx: u32, h: super::arena::Held|
+            ledgers.dom().contains(q)
+                && (#[trigger] ledgers[q].unheld_contains_spec(idx, h))
+                ==> (idx, h.offset) != from_place
+                    && to_place != Some((idx, h.offset))
+                    && pre_places.dom().contains((idx, h.offset))
+                    && pre_places[(idx, h.offset)] as BlockId != bid,
+    ensures
+        extents_unheld_sound(ledgers, post_places, post_blocks, cache),
+{
+    reveal(extents_unheld_sound);
+    assert forall|q: LedgerId, idx: u32, h: super::arena::Held|
+        ledgers.dom().contains(q)
+            && (#[trigger] ledgers[q].unheld_contains_spec(idx, h))
+    implies {
+        &&& super::arena::extents::is_live(h.hold)
+        &&& idx <= 255
+        &&& post_places.dom().contains((idx, h.offset))
+        &&& {
+            let b2 = post_places[(idx, h.offset)] as BlockId;
+            &&& block_unheld_cached_fields(post_blocks, cache, b2)
+            &&& block_lists_place(post_blocks[b2 as int].unwrap(), idx, h.offset)
+        }
+    } by {
+        let p = (idx, h.offset);
+        assert(pre_places.dom().contains(p));
+        assert(post_places.dom().contains(p));
+        assert(post_places[p] == pre_places[p]);
+        let b2 = pre_places[p] as BlockId;
+        assert(b2 != bid);
+        assert(post_blocks[b2 as int] == pre_blocks[b2 as int]);
+    };
+}
+
+/// Frame lemma: [`extents_unheld_sound`] is preserved when `blocks` changes only fields outside
+/// `is_some`, `refs <= 1`, and `paged` (or decreases `refs`, or allocates into `None` slots).
+pub(crate) proof fn lemma_extents_unheld_sound_blocks_monotone(
+    ledgers: Map<LedgerId, super::arena::Arenas>,
+    places: Map<(u32, u64), u64>,
+    pre_blocks: Seq<Option<Block>>,
+    post_blocks: Seq<Option<Block>>,
+    cache: Seq<Entry>,
+)
+    requires
+        extents_unheld_sound(ledgers, places, pre_blocks, cache),
+        pre_blocks.len() <= post_blocks.len(),
+        forall|b: int| 0 <= b < pre_blocks.len() && pre_blocks[b].is_some() ==> {
+            &&& post_blocks[b].is_some()
+            &&& (pre_blocks[b].unwrap().refs <= 1 ==> post_blocks[b].unwrap().refs <= 1)
+            &&& post_blocks[b].unwrap().paged == pre_blocks[b].unwrap().paged
+        },
+    ensures
+        extents_unheld_sound(ledgers, places, post_blocks, cache),
+{
+    reveal(extents_unheld_sound);
+    assert forall|q: LedgerId, idx: u32, h: super::arena::Held|
+        ledgers.dom().contains(q)
+            && (#[trigger] ledgers[q].unheld_contains_spec(idx, h))
+    implies {
+        &&& super::arena::extents::is_live(h.hold)
+        &&& idx <= 255
+        &&& places.dom().contains((idx, h.offset))
+        &&& {
+            let bid = places[(idx, h.offset)] as BlockId;
+            &&& block_unheld_cached_fields(post_blocks, cache, bid)
+            &&& block_lists_place(post_blocks[bid as int].unwrap(), idx, h.offset)
+        }
+    } by {
+        let bid = places[(idx, h.offset)] as BlockId;
+        assert(pre_blocks[bid as int].is_some());
+        assert(post_blocks[bid as int].is_some());
+        assert(post_blocks[bid as int].unwrap().paged == pre_blocks[bid as int].unwrap().paged);
+    };
+}
+
+/// Frame lemma: [`extents_unheld_sound`] is preserved when `cache` appends a new entry.
+pub(crate) proof fn lemma_extents_unheld_sound_cache_push(
+    ledgers: Map<LedgerId, super::arena::Arenas>,
+    places: Map<(u32, u64), u64>,
+    blocks: Seq<Option<Block>>,
+    pre_cache: Seq<Entry>,
+    post_cache: Seq<Entry>,
+)
+    requires
+        extents_unheld_sound(ledgers, places, blocks, pre_cache),
+        pre_cache.len() <= post_cache.len(),
+        forall|i: int| 0 <= i < pre_cache.len() ==> #[trigger] post_cache[i] == pre_cache[i],
+    ensures
+        extents_unheld_sound(ledgers, places, blocks, post_cache),
+{
+    reveal(extents_unheld_sound);
+    assert forall|q: LedgerId, idx: u32, h: super::arena::Held|
+        ledgers.dom().contains(q)
+            && (#[trigger] ledgers[q].unheld_contains_spec(idx, h))
+    implies {
+        &&& super::arena::extents::is_live(h.hold)
+        &&& idx <= 255
+        &&& places.dom().contains((idx, h.offset))
+        &&& {
+            let bid = places[(idx, h.offset)] as BlockId;
+            &&& block_unheld_cached_fields(blocks, post_cache, bid)
+            &&& block_lists_place(blocks[bid as int].unwrap(), idx, h.offset)
+        }
+    } by {
+        let bid = places[(idx, h.offset)] as BlockId;
+        let (ci, di) = choose|ci: int, di: int|
+            0 <= ci < pre_cache.len()
+                && 0 <= di < pre_cache[ci].device@.len()
+                && (#[trigger] pre_cache[ci].device@[di]).0 == bid;
+        assert(post_cache[ci] == pre_cache[ci]);
+        assert(post_cache[ci].device@[di].0 == bid);
+    };
+}
+
+/// Frame lemma: [`extents_unheld_sound`] is preserved when `cache` updates entry `cidx` while
+/// retaining every existing device block ID at its previous index in `device`.
+pub(crate) proof fn lemma_extents_unheld_sound_cache_update(
+    ledgers: Map<LedgerId, super::arena::Arenas>,
+    places: Map<(u32, u64), u64>,
+    blocks: Seq<Option<Block>>,
+    pre_cache: Seq<Entry>,
+    post_cache: Seq<Entry>,
+    cidx: int,
+)
+    requires
+        extents_unheld_sound(ledgers, places, blocks, pre_cache),
+        0 <= cidx < pre_cache.len(),
+        post_cache.len() == pre_cache.len(),
+        forall|i: int| 0 <= i < pre_cache.len() && i != cidx ==> #[trigger] post_cache[i] == pre_cache[i],
+        pre_cache[cidx].device@.len() <= post_cache[cidx].device@.len(),
+        forall|d: int| 0 <= d < pre_cache[cidx].device@.len()
+            ==> (#[trigger] post_cache[cidx].device@[d]).0 == pre_cache[cidx].device@[d].0,
+    ensures
+        extents_unheld_sound(ledgers, places, blocks, post_cache),
+{
+    reveal(extents_unheld_sound);
+    assert forall|q: LedgerId, idx: u32, h: super::arena::Held|
+        ledgers.dom().contains(q)
+            && (#[trigger] ledgers[q].unheld_contains_spec(idx, h))
+    implies {
+        &&& super::arena::extents::is_live(h.hold)
+        &&& idx <= 255
+        &&& places.dom().contains((idx, h.offset))
+        &&& {
+            let bid = places[(idx, h.offset)] as BlockId;
+            &&& block_unheld_cached_fields(blocks, post_cache, bid)
+            &&& block_lists_place(blocks[bid as int].unwrap(), idx, h.offset)
+        }
+    } by {
+        let bid = places[(idx, h.offset)] as BlockId;
+        let (ci, di) = choose|ci: int, di: int|
+            0 <= ci < pre_cache.len()
+                && 0 <= di < pre_cache[ci].device@.len()
+                && (#[trigger] pre_cache[ci].device@[di]).0 == bid;
+        if ci != cidx {
+            assert(post_cache[ci] == pre_cache[ci]);
+        }
+        assert(post_cache[ci].device@[di].0 == bid);
+    };
+}
+
+/// Frame lemma: [`extents_unheld_sound`] is preserved when evicting one device/host copy at
+/// `(cidx, dev_at)` after `clear_block_unheld(left)` has cleared any unheld flags for `left`.
+pub(crate) proof fn lemma_extents_unheld_sound_cache_evict(
+    ledgers: Map<LedgerId, super::arena::Arenas>,
+    places: Map<(u32, u64), u64>,
+    blocks: Seq<Option<Block>>,
+    pre_cache: Seq<Entry>,
+    mid_cache: Seq<Entry>,
+    post_cache: Seq<Entry>,
+    cidx: int,
+    dev_at: Option<usize>,
+    left: BlockId,
+    empty: bool,
+)
+    requires
+        extents_unheld_sound(ledgers, places, blocks, pre_cache),
+        0 <= cidx < pre_cache.len(),
+        mid_cache.len() == pre_cache.len(),
+        forall|i: int| 0 <= i < pre_cache.len() && i != cidx ==> #[trigger] mid_cache[i] == pre_cache[i],
+        match dev_at {
+            Some(at) => {
+                &&& (at as int) < pre_cache[cidx].device@.len()
+                &&& pre_cache[cidx].device@[at as int].0 == left
+                &&& mid_cache[cidx].device@ =~= pre_cache[cidx].device@.remove(at as int)
+                &&& forall|q: LedgerId, idx: u32, h: super::arena::Held|
+                    ledgers.dom().contains(q)
+                        && (#[trigger] ledgers[q].unheld_contains_spec(idx, h))
+                        ==> places.dom().contains((idx, h.offset))
+                            && places[(idx, h.offset)] as BlockId != left
+            }
+            None => mid_cache[cidx].device@ == pre_cache[cidx].device@,
+        },
+        empty ==> {
+            &&& mid_cache[cidx].device@.len() == 0
+            &&& post_cache == if cidx == mid_cache.len() - 1 {
+                mid_cache.drop_last()
+            } else {
+                mid_cache.update(cidx, mid_cache.last()).drop_last()
+            }
+        },
+        !empty ==> post_cache == mid_cache,
+    ensures
+        extents_unheld_sound(ledgers, places, blocks, post_cache),
+{
+    reveal(extents_unheld_sound);
+    assert forall|q: LedgerId, idx: u32, h: super::arena::Held|
+        ledgers.dom().contains(q)
+            && (#[trigger] ledgers[q].unheld_contains_spec(idx, h))
+    implies {
+        &&& super::arena::extents::is_live(h.hold)
+        &&& idx <= 255
+        &&& places.dom().contains((idx, h.offset))
+        &&& {
+            let b = places[(idx, h.offset)] as BlockId;
+            &&& block_unheld_cached_fields(blocks, post_cache, b)
+            &&& block_lists_place(blocks[b as int].unwrap(), idx, h.offset)
+        }
+    } by {
+        let b = places[(idx, h.offset)] as BlockId;
+        let (ci, di) = choose|ci: int, di: int|
+            0 <= ci < pre_cache.len()
+                && 0 <= di < pre_cache[ci].device@.len()
+                && (#[trigger] pre_cache[ci].device@[di]).0 == b;
+        if empty {
+            assert(ci != cidx) by {
+                if ci == cidx {
+                    match dev_at {
+                        Some(at) => {
+                            if di == at as int {
+                                assert(b == left);
+                                assert(false);
+                            } else {
+                                assert(mid_cache[cidx].device@.len() > 0);
+                                assert(false);
+                            }
+                        }
+                        None => {
+                            assert(mid_cache[cidx].device@.len() > 0);
+                            assert(false);
+                        }
+                    }
+                }
+            };
+            if ci < post_cache.len() {
+                assert(post_cache[ci] == mid_cache[ci]);
+                assert(mid_cache[ci] == pre_cache[ci]);
+                assert(post_cache[ci].device@[di].0 == b);
+            } else {
+                assert(ci == pre_cache.len() - 1);
+                assert(post_cache[cidx] == mid_cache[ci]);
+                assert(mid_cache[ci] == pre_cache[ci]);
+                assert(post_cache[cidx].device@[di].0 == b);
+            }
+        } else {
+            if ci != cidx {
+                assert(post_cache[ci] == pre_cache[ci]);
+                assert(post_cache[ci].device@[di].0 == b);
+            } else {
+                match dev_at {
+                    Some(at) => {
+                        assert(di != at as int);
+                        let nd = if di < at as int { di } else { di - 1 };
+                        assert(post_cache[cidx].device@[nd].0 == b);
+                    }
+                    None => {
+                        assert(post_cache[cidx].device@[di].0 == b);
+                    }
+                }
+            }
+        }
+    };
+}
+
 } // verus!

@@ -23,9 +23,9 @@
 //! `NO_COLOR` is set to a non-empty value, with no terminal detection, so redirected output also
 //! carries escape sequences.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fmt, io, process};
 
@@ -190,8 +190,11 @@ const FLUSH: Duration = Duration::from_secs(2);
 /// counted, and the count is written once the writer catches up.
 struct NonBlocking {
     lines: SyncSender<Vec<u8>>,
-    /// Lines sent and not yet written.
-    pending: AtomicU64,
+    /// Lines sent and not yet written, guarded so [`flush`] blocks on [`Self::flushed`] instead
+    /// of polling with sleeps.
+    pending: Mutex<u64>,
+    /// Notified whenever [`Self::pending`] drops to zero.
+    flushed: Condvar,
     /// Lines dropped since the last count was written.
     dropped: AtomicU64,
 }
@@ -225,10 +228,22 @@ impl NonBlocking {
         let (lines, received) = std::sync::mpsc::sync_channel(capacity);
         let writer = Self {
             lines,
-            pending: AtomicU64::new(0),
+            pending: Mutex::new(0),
+            flushed: Condvar::new(),
             dropped: AtomicU64::new(0),
         };
         (writer, received)
+    }
+
+    fn decrement_pending(&self) {
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = guard.saturating_sub(1);
+        if *guard == 0 {
+            self.flushed.notify_all();
+        }
     }
 
     /// Writes every line `received` carries to `out`, each whole, until no sender is left.
@@ -244,17 +259,23 @@ impl NonBlocking {
                     process::id()
                 );
             }
-            self.pending.fetch_sub(1, Ordering::Release);
+            self.decrement_pending();
         }
     }
 
     /// Hands `line` to the writer, or drops and counts it when the writer is [`LINES`] behind.
     fn send(&self, line: Vec<u8>) {
-        self.pending.fetch_add(1, Ordering::Acquire);
+        {
+            let mut guard = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = guard.saturating_add(1);
+        }
         match self.lines.try_send(line) {
             Ok(()) => {}
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                self.pending.fetch_sub(1, Ordering::Release);
+                self.decrement_pending();
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -307,9 +328,24 @@ pub fn flush() {
     let Some(writer) = WRITER.get() else {
         return;
     };
-    let began = Instant::now();
-    while writer.pending.load(Ordering::Acquire) > 0 && began.elapsed() < FLUSH {
-        std::thread::sleep(Duration::from_millis(1));
+    let deadline = Instant::now() + FLUSH;
+    let mut guard = writer
+        .pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *guard > 0 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let (next, timed_out) = writer
+            .flushed
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = next;
+        if timed_out.timed_out() {
+            break;
+        }
     }
 }
 
@@ -630,12 +666,14 @@ mod writer_tests {
         let NonBlocking {
             lines,
             pending,
+            flushed,
             dropped,
         } = writer;
         drop(lines);
         let writer = NonBlocking {
             lines: std::sync::mpsc::sync_channel(0).0,
             pending,
+            flushed,
             dropped,
         };
         let mut written = Vec::new();
@@ -645,6 +683,6 @@ mod writer_tests {
         assert!(one < two, "{text}");
         assert!(text.contains("1 lines were dropped"), "{text}");
         assert!(!text.contains("three"), "{text}");
-        assert_eq!(writer.pending.load(Ordering::Acquire), 0);
+        assert_eq!(*crate::lock(&writer.pending), 0);
     }
 }

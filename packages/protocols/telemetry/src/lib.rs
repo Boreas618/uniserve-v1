@@ -88,8 +88,9 @@ impl Handler for Prometheus {
 /// Magic header and version tag for [`OtlpExporter`] checkpoint snapshots.
 const CHECKPOINT_MAGIC: [u8; 4] = *b"OTLP";
 const CHECKPOINT_VERSION: u8 = 1;
-/// Maximum consecutive-failure backoff multiplier (`2^4 = 16x` base period).
-const MAX_BACKOFF_SHIFT: u32 = 4;
+
+/// Wire payload stored by [`OtlpExporter`] through [`hlse::encode_checkpoint`].
+type OtlpCheckpoint = (i64, u64, u64);
 
 /// The OTLP/HTTP exporter of the deployment's series and events: registered as a periodic
 /// [`Controller`] (completely off the inference/probe hot path), pushing unexported observations
@@ -115,7 +116,9 @@ impl OtlpExporter {
     /// Returns the effective interval before the next push, applying bounded exponential backoff
     /// after consecutive collector failures.
     fn effective_period_ns(&self) -> u64 {
-        let shift = self.consecutive_failures.min(MAX_BACKOFF_SHIFT);
+        let shift = self
+            .consecutive_failures
+            .min(self.config.max_backoff_shift.min(63));
         self.config.period_ns.saturating_mul(1u64 << shift)
     }
 
@@ -195,26 +198,18 @@ impl OtlpExporter {
 
 impl Checkpointable for OtlpExporter {
     fn save(&mut self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + 1 + 8 * 3);
-        out.extend_from_slice(&CHECKPOINT_MAGIC);
-        out.push(CHECKPOINT_VERSION);
-        out.extend_from_slice(&self.cursor.from_ns.to_le_bytes());
-        out.extend_from_slice(&self.cursor.after_event_id.to_le_bytes());
-        out.extend_from_slice(&self.last_push_ns.to_le_bytes());
-        out
+        let payload: OtlpCheckpoint = (
+            self.cursor.from_ns,
+            self.cursor.after_event_id,
+            self.last_push_ns,
+        );
+        hlse::encode_checkpoint(CHECKPOINT_MAGIC, CHECKPOINT_VERSION, &payload)
     }
 
     fn restore(&mut self, state: Vec<u8>) {
-        if state.len() != 29 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
-            return;
-        }
-        let Ok(from_ns) = state[5..13].try_into().map(i64::from_le_bytes) else {
-            return;
-        };
-        let Ok(after_event_id) = state[13..21].try_into().map(u64::from_le_bytes) else {
-            return;
-        };
-        let Ok(last_push_ns) = state[21..29].try_into().map(u64::from_le_bytes) else {
+        let Some((from_ns, after_event_id, last_push_ns)) =
+            hlse::decode_checkpoint::<OtlpCheckpoint>(CHECKPOINT_MAGIC, CHECKPOINT_VERSION, &state)
+        else {
             return;
         };
         self.cursor.from_ns = from_ns;
@@ -231,7 +226,11 @@ impl Controller for OtlpExporter {
 
     fn tune(&mut self, _options: &Options) -> Option<Options> {
         let points = rows::<StatRow>(hlse::base::observation_stats(&[]), "stats")?;
-        let read = hlse::base::observation_events(&[], self.cursor.after_event_id, 65_536);
+        let read = hlse::base::observation_events(
+            &[],
+            self.cursor.after_event_id,
+            self.config.event_batch_limit,
+        );
         let events = rows::<EventRow>(read, "events")?;
         self.push_if_due(Instant::now().as_nanos(), &points, &events);
         None
@@ -462,17 +461,31 @@ mod tests {
 
     #[test]
     fn an_otlp_endpoint_names_a_plain_http_collector() {
-        let cfg =
-            OtlpConfig::parse_endpoint("http://127.0.0.1:4318/v1/metrics", "prod", 5_000_000_000)
-                .expect("parse endpoint");
+        let cfg = OtlpConfig::parse_endpoint(
+            "http://127.0.0.1:4318/v1/metrics",
+            "prod",
+            5_000_000_000,
+            Duration::from_secs(5),
+        )
+        .expect("parse endpoint");
         assert_eq!(cfg.address, "127.0.0.1:4318");
         assert_eq!(cfg.deployment, "prod");
         assert_eq!(cfg.period_ns, 5_000_000_000);
 
-        let default_port = OtlpConfig::parse_endpoint("otel-collector", "dev", 1_000).unwrap();
+        let default_port =
+            OtlpConfig::parse_endpoint("otel-collector", "dev", 1_000, Duration::from_secs(5))
+                .unwrap();
         assert_eq!(default_port.address, "otel-collector:4318");
-        assert!(OtlpConfig::parse_endpoint("   ", "dev", 1_000).is_err());
-        assert!(OtlpConfig::parse_endpoint("https://collector:4318", "dev", 1_000).is_err());
+        assert!(OtlpConfig::parse_endpoint("   ", "dev", 1_000, Duration::from_secs(5)).is_err());
+        assert!(
+            OtlpConfig::parse_endpoint(
+                "https://collector:4318",
+                "dev",
+                1_000,
+                Duration::from_secs(5),
+            )
+            .is_err()
+        );
     }
 
     /// The series of one counter at `time`, and one event `id`.
@@ -519,7 +532,8 @@ mod tests {
             Some(http::Response::new(status).to_http1_bytes())
         });
 
-        let config = OtlpConfig::parse_endpoint("collector", "dev", 10).unwrap();
+        let config =
+            OtlpConfig::parse_endpoint("collector", "dev", 10, Duration::from_secs(5)).unwrap();
         let mut exporter = OtlpExporter::new(config);
         let (points, events) = observations(100, 1);
 
@@ -563,7 +577,8 @@ mod tests {
             Some(http::Response::new(status).to_http1_bytes())
         });
 
-        let config = OtlpConfig::parse_endpoint("collector", "dev", 10).unwrap();
+        let config =
+            OtlpConfig::parse_endpoint("collector", "dev", 10, Duration::from_secs(5)).unwrap();
         let mut exporter = OtlpExporter::new(config.clone());
         let (points, events) = observations(100, 7);
 

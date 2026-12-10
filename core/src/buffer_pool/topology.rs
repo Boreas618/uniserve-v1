@@ -634,6 +634,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < final(self).store.blocks@.len() ==>

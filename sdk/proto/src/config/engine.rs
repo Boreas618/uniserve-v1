@@ -13,8 +13,8 @@ use super::device::{
 use super::media::{MediaConfig, VideoConfig};
 use super::serving::{
     ContextKind, DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_CHECKPOINT_INTERVAL,
-    DEFAULT_LEASE, DEFAULT_PREFETCH_TIMEOUT_BASE, DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
-    KvCacheConfig, KvEventsConfig, LoadConfig, ProfilingConfig, SpeculativeConfig, WriteProtection,
+    DEFAULT_LEASE, KvCacheConfig, KvEventsConfig, LoadConfig, ProfilingConfig, SpeculativeConfig,
+    WriteProtection,
 };
 use super::values::{self, positive};
 use super::worker_group::{WorkerGroupConfig, WorkerGroupRole};
@@ -248,16 +248,15 @@ pub struct SchedulerConfig {
     #[serde(skip)]
     #[reload(epoch)]
     pub block_tokens: u32,
-    /// The time a copy may take whatever its size, resolved from
-    /// `kv_cache_config.prefetch_timeout_base`.
+    /// Optional base copy timeout resolved from `kv_cache_config.prefetch_timeout_base`.
     #[serde(skip)]
     #[reload(step)]
-    pub prefetch_timeout_base: Duration,
-    /// The time a copy may take for every 1024 tokens it moves, resolved from
+    pub prefetch_timeout_base: Option<Duration>,
+    /// Optional per-1024-token copy timeout resolved from
     /// `kv_cache_config.prefetch_timeout_per_ki_token`.
     #[serde(skip)]
     #[reload(step)]
-    pub prefetch_timeout_per_ki_token: Duration,
+    pub prefetch_timeout_per_ki_token: Option<Duration>,
     /// How often the scheduler reports its statistics, resolved from
     /// `worker_config.report_period`, which each step's snapshot carries ([`Tuning`]).
     #[serde(skip)]
@@ -304,8 +303,8 @@ impl Default for SchedulerConfig {
             starvation_timeout: DEFAULT_STARVATION_TIMEOUT,
             prefetch_min_tokens: DEFAULT_PREFETCH_MIN_TOKENS,
             block_tokens: DEFAULT_BLOCK_SIZE,
-            prefetch_timeout_base: DEFAULT_PREFETCH_TIMEOUT_BASE,
-            prefetch_timeout_per_ki_token: DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
+            prefetch_timeout_base: None,
+            prefetch_timeout_per_ki_token: None,
             report_period: DEFAULT_REPORT_PERIOD,
             lease: DEFAULT_LEASE,
             storage: None,
@@ -314,16 +313,26 @@ impl Default for SchedulerConfig {
 }
 
 impl SchedulerConfig {
-    /// How long a copy of `tokens` tokens may take before the scheduler gives it up: `base`, plus
-    /// `per_ki_token` for every 1024 tokens.
-    pub fn copy_timeout_for(base: Duration, per_ki_token: Duration, tokens: u32) -> Duration {
-        let share = per_ki_token.saturating_mul(tokens) / 1024;
-        base.saturating_add(share)
+    /// Computes the copy timeout for `tokens` tokens when either `base` or `per_ki_token` is
+    /// configured; returns `None` when both are unset so callers derive deadlines from measured
+    /// link bandwidth.
+    pub fn copy_timeout_for(
+        base: Option<Duration>,
+        per_ki_token: Option<Duration>,
+        tokens: u32,
+    ) -> Option<Duration> {
+        if base.is_none() && per_ki_token.is_none() {
+            return None;
+        }
+        let share = per_ki_token
+            .unwrap_or(Duration::ZERO)
+            .saturating_mul(tokens)
+            / 1024;
+        Some(base.unwrap_or(Duration::ZERO).saturating_add(share))
     }
 
-    /// How long a copy of `tokens` tokens may take before the scheduler gives it up:
-    /// `prefetch_timeout_base`, and `prefetch_timeout_per_ki_token` for every 1024 tokens.
-    pub fn copy_timeout(&self, tokens: u32) -> Duration {
+    /// Optional configured copy timeout for `tokens` tokens (`None` when runtime-derived).
+    pub fn copy_timeout(&self, tokens: u32) -> Option<Duration> {
         Self::copy_timeout_for(
             self.prefetch_timeout_base,
             self.prefetch_timeout_per_ki_token,
@@ -1131,9 +1140,9 @@ pub struct Tuning {
     pub prefix_caching: bool,
     /// Whether the schedulers offload pages to the host tier (`kv_cache_config.host_tier`).
     pub host_tier: bool,
-    /// The bytes the copies started with one batch move together over a group's ranks
-    /// (`worker_config.copy_budget`).
-    pub copy_budget: u64,
+    /// Optional per-step byte cap for copies started alongside a forward batch
+    /// (`worker_config.copy_budget`). `None` derives dynamically from measured bandwidth.
+    pub copy_budget: Option<u64>,
     /// How often each process and scheduler reports (`worker_config.report_period`).
     pub report_period: Duration,
     /// How long a job may stay in flight before it is reported stalled
@@ -1158,10 +1167,11 @@ pub struct Tuning {
     pub prefetch_min_tokens: u32,
     /// Wasmtime fuel per call into the deployment's schedule (`scheduler_config.schedule_fuel`).
     pub schedule_fuel: NonZeroU64,
-    /// Base copy timeout before giving up (`kv_cache_config.prefetch_timeout_base`).
-    pub prefetch_timeout_base: Duration,
-    /// Additional copy timeout per 1024 tokens (`kv_cache_config.prefetch_timeout_per_ki_token`).
-    pub prefetch_timeout_per_ki_token: Duration,
+    /// Optional base copy timeout before giving up (`kv_cache_config.prefetch_timeout_base`).
+    pub prefetch_timeout_base: Option<Duration>,
+    /// Optional additional copy timeout per 1024 tokens
+    /// (`kv_cache_config.prefetch_timeout_per_ki_token`).
+    pub prefetch_timeout_per_ki_token: Option<Duration>,
     /// Maximum prefill-to-decode KV handoff lease (`kv_cache_config.lease`).
     pub lease: Duration,
     /// Sliding-window offload alignment interval (`kv_cache_config.boundary_interval`).
@@ -1224,7 +1234,7 @@ impl Tuning {
                 .collect(),
             prefix_caching: self.prefix_caching,
             host_tier: self.host_tier,
-            copy_budget: self.copy_budget,
+            copy_budget: self.copy_budget.unwrap_or(0),
             report_period_ms: millis(self.report_period),
             watchdog_timeout_ms: millis(self.watchdog_timeout),
             sanitizer: Some(crate::request::wire::SanitizerConfig {
@@ -1246,8 +1256,8 @@ impl Tuning {
             starvation_timeout_ms: Some(millis(self.starvation_timeout)),
             prefetch_min_tokens: Some(self.prefetch_min_tokens),
             schedule_fuel: Some(self.schedule_fuel.get()),
-            prefetch_timeout_base_ms: Some(millis(self.prefetch_timeout_base)),
-            prefetch_timeout_per_ki_token_ms: Some(millis(self.prefetch_timeout_per_ki_token)),
+            prefetch_timeout_base_ms: self.prefetch_timeout_base.map(millis),
+            prefetch_timeout_per_ki_token_ms: self.prefetch_timeout_per_ki_token.map(millis),
             lease_ms: Some(millis(self.lease)),
             boundary_interval: Some(self.boundary_interval.get()),
             checkpoint_interval: Some(self.checkpoint_interval.get()),
@@ -1284,7 +1294,7 @@ impl Tuning {
             queue_depths,
             prefix_caching: command.prefix_caching,
             host_tier: command.host_tier,
-            copy_budget: command.copy_budget,
+            copy_budget: (command.copy_budget > 0).then_some(command.copy_budget),
             report_period: Duration::from_millis(command.report_period_ms),
             watchdog_timeout: Duration::from_millis(command.watchdog_timeout_ms),
             sanitizer: match command.sanitizer.as_ref() {
@@ -1315,12 +1325,10 @@ impl Tuning {
                 .prefetch_min_tokens
                 .unwrap_or(DEFAULT_PREFETCH_MIN_TOKENS),
             schedule_fuel,
-            prefetch_timeout_base: command
-                .prefetch_timeout_base_ms
-                .map_or(DEFAULT_PREFETCH_TIMEOUT_BASE, Duration::from_millis),
+            prefetch_timeout_base: command.prefetch_timeout_base_ms.map(Duration::from_millis),
             prefetch_timeout_per_ki_token: command
                 .prefetch_timeout_per_ki_token_ms
-                .map_or(DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, Duration::from_millis),
+                .map(Duration::from_millis),
             lease: command
                 .lease_ms
                 .map_or(DEFAULT_LEASE, Duration::from_millis),
@@ -1428,8 +1436,8 @@ mod tests {
         step_policies.scheduler.schedule_fuel = NonZeroU64::new(50_000_000).unwrap();
         step_policies.scheduler.starvation_timeout = Duration::from_secs(12);
         step_policies.scheduler.prefetch_min_tokens = 512;
-        step_policies.kv_cache.prefetch_timeout_base = Duration::from_millis(500);
-        step_policies.kv_cache.prefetch_timeout_per_ki_token = Duration::from_millis(100);
+        step_policies.kv_cache.prefetch_timeout_base = Some(Duration::from_millis(500));
+        step_policies.kv_cache.prefetch_timeout_per_ki_token = Some(Duration::from_millis(100));
         step_policies.kv_cache.lease = Duration::from_secs(15);
         step_policies.kv_cache.boundary_interval = NonZeroU32::new(32).unwrap();
         step_policies.kv_cache.checkpoint_interval = NonZeroU32::new(128).unwrap();
