@@ -317,7 +317,17 @@ impl Waiter {
                 ..
             } => {
                 let freed = baseline.saturating_sub(server.device_total_usage(*location));
-                if freed >= *bytes {
+                let waiting_only_on_transfer = server
+                    .reclaim
+                    .queue
+                    .pending_on(*location)
+                    .first()
+                    .and_then(|&head_id| server.reclaim.queue.pending_bytes(head_id))
+                    == Some(0);
+                if freed >= *bytes
+                    || (waiting_only_on_transfer
+                        && !server.awaiting_transfer_context_release(*location))
+                {
                     server.clear_client_held(client);
                     server.respond(client, request_id, Response::ReclaimSettled { freed }, &[]);
                     WaiterOutcome::Replied(client)
@@ -390,6 +400,10 @@ pub(super) struct Coordinator {
     pending: BTreeMap<u64, PendingPayload>,
     /// GPUs where device storage or reservations were freed since the last drain.
     freed_gpus: BTreeSet<LocationId>,
+    /// GPUs where an explicit `Event::Reclaim` has been sent to the Transfer Server requesting it
+    /// to yield its `StorageTag::TransferContext` when idle; cleared once `TransferContext`
+    /// settles to `0` on that GPU or the Transfer Server disconnects.
+    transfer_reclaim_in_flight: BTreeSet<LocationId>,
     timer: Timer,
     pending_deadline: Duration,
 }
@@ -401,6 +415,7 @@ impl Coordinator {
             next_req: 1,
             pending: BTreeMap::new(),
             freed_gpus: BTreeSet::new(),
+            transfer_reclaim_in_flight: BTreeSet::new(),
             timer: Timer::new()?,
             pending_deadline: DEFAULT_PENDING_DEADLINE,
         })
@@ -543,7 +558,7 @@ impl Server {
 
     /// Cleans up any device windows, pending entries, or overruns owned by a lost Transfer Server.
     pub(super) fn reclaim_transfer_server_gone(&mut self) {
-        let overrun_gpus: BTreeSet<LocationId> = self
+        let mut wake_gpus: BTreeSet<LocationId> = self
             .reclaim
             .queue
             .overruns()
@@ -551,12 +566,13 @@ impl Server {
             .filter(|ov| ov.owner == WindowOwner::TransferServer)
             .map(|ov| ov.gpu)
             .collect();
+        wake_gpus.extend(std::mem::take(&mut self.reclaim.transfer_reclaim_in_flight));
         self.reclaim
             .pending
             .retain(|_, entry| !entry.waiter.is_transfer_server());
         self.reclaim.arm_timer();
         self.step_reclaim(ReclaimInput::TransferServerGone);
-        for loc in overrun_gpus {
+        for loc in wake_gpus {
             self.on_gpu_space_freed(loc);
         }
     }
@@ -586,10 +602,93 @@ impl Server {
         }
     }
 
+    /// Total physical bytes currently accounted to the Transfer Server's CUDA primary context on
+    /// `location` (booked ledger reservation plus any unabsorbed driver overrun).
+    pub(super) fn transfer_context_bytes_on(&self, location: LocationId) -> u64 {
+        let Some(item) = StorageTag::TransferContext.slot_id() else {
+            return 0;
+        };
+        let booked = self.current_booked(WindowOwner::TransferServer, location, item);
+        let overrun: u64 = self
+            .reclaim
+            .queue
+            .overruns()
+            .iter()
+            .filter(|ov| {
+                ov.owner == WindowOwner::TransferServer && ov.gpu == location && ov.item == item
+            })
+            .map(|ov| ov.bytes)
+            .sum();
+        booked.saturating_add(overrun)
+    }
+
+    /// Sends an explicit memory-pressure [`Event::Reclaim`] to the Transfer Server on `location`
+    /// when it currently holds `StorageTag::TransferContext > 0` there (deduplicated per GPU until
+    /// `TransferContext` settles to `0` or the Transfer Server disconnects).
+    ///
+    /// Returns `true` when `TransferContext > 0` on `location` and a pressure release is active.
+    pub(super) fn request_transfer_context_release(
+        &mut self,
+        location: LocationId,
+        bytes: u64,
+    ) -> bool {
+        if bytes == 0 {
+            return false;
+        }
+        let Some(transfer_client) = self.transfers.client else {
+            return false;
+        };
+        if self.transfer_context_bytes_on(location) == 0 {
+            self.reclaim.transfer_reclaim_in_flight.remove(&location);
+            return false;
+        }
+        let Some(gpu) = self.store.names.gpu(location) else {
+            return false;
+        };
+        if self.reclaim.transfer_reclaim_in_flight.insert(location) {
+            self.connections
+                .push_event(transfer_client, Event::Reclaim { gpu, bytes }, Vec::new());
+        }
+        true
+    }
+
+    /// Whether an explicit pressure release of `StorageTag::TransferContext` is currently in
+    /// flight on `location` with non-zero bytes still accounted to the Transfer Server.
+    fn awaiting_transfer_context_release(&self, location: LocationId) -> bool {
+        self.transfers.client.is_some()
+            && self.reclaim.transfer_reclaim_in_flight.contains(&location)
+            && self.transfer_context_bytes_on(location) > 0
+    }
+
+    /// Whether a waiter owned by `owner` with no reclaimable engine epoch targets can wait for
+    /// the Transfer Server to yield its idle `StorageTag::TransferContext` to satisfy `shortfall`.
+    fn can_wait_for_transfer_context(
+        &self,
+        location: LocationId,
+        owner: WindowOwner,
+        shortfall: u64,
+    ) -> bool {
+        if owner == WindowOwner::TransferServer || !self.awaiting_transfer_context_release(location)
+        {
+            return false;
+        }
+        let ctx = self.transfer_context_bytes_on(location);
+        ctx > 0
+            && shortfall <= ctx
+            && self
+                .store
+                .names
+                .gpu(location)
+                .is_some_and(|gpu| !self.transfer_session_pins_gpu(gpu))
+    }
+
     /// Called whenever storage or reservations are freed on `location`: absorbs any driver
     /// overruns into [`DeviceStorage`] first, notifies [`ReclaimQueue`] of any target epoch that
     /// no longer holds memory on `location`, and wakes FIFO pending requests on `location`.
     pub(super) fn on_gpu_space_freed(&mut self, location: LocationId) {
+        if self.transfer_context_bytes_on(location) == 0 {
+            self.reclaim.transfer_reclaim_in_flight.remove(&location);
+        }
         self.absorb_overruns(location);
         let holders: BTreeSet<(DeploymentId, u64)> = self
             .store
@@ -783,8 +882,13 @@ impl Server {
                 bytes: overrun,
                 targets,
             });
+            self.request_transfer_context_release(location, overrun);
         } else {
             self.clear_overrun(owner, location, iid);
+        }
+
+        if self.transfer_context_bytes_on(location) == 0 {
+            self.reclaim.transfer_reclaim_in_flight.remove(&location);
         }
 
         // Exit the exclusive window and promote any queued window waiter / retry pending entries.
@@ -857,8 +961,25 @@ impl Server {
         if bytes == 0 {
             return Ok(Handling::ok(Response::ReclaimSettled { freed: 0 }));
         }
+        let asked_transfer = if owner != WindowOwner::TransferServer {
+            self.request_transfer_context_release(location, bytes)
+        } else {
+            false
+        };
         let targets = self.reclaim_targets(location, caller, true);
         if targets.is_empty() {
+            if asked_transfer && !self.transfer_session_pins_gpu(gpu) {
+                let baseline = self.device_total_usage(location);
+                let waiter = Waiter::Reclaim {
+                    location,
+                    bytes,
+                    baseline,
+                    is_transfer: false,
+                };
+                return Ok(self
+                    .enqueue_pending((id, request_id), owner, caller, Vec::new(), 0, waiter)
+                    .unwrap_or_else(|| Handling::ok(Response::ReclaimSettled { freed: 0 })));
+            }
             return Ok(Handling::ok(Response::ReclaimSettled { freed: 0 }));
         }
         let baseline = self.device_total_usage(location);
@@ -1033,11 +1154,18 @@ impl Server {
             return self.enqueue_pending((id, request_id), owner, caller, Vec::new(), 0, waiter);
         }
 
+        if owner != WindowOwner::TransferServer {
+            self.request_transfer_context_release(location, shortfall);
+        }
         let targets = self.reclaim_targets(location, caller, false);
         if targets.is_empty() {
-            // If a window, earlier waiter, or overrun is active, queue as a zero-shortfall FIFO
-            // waiter and re-check (or promote/refuse) once it reaches the head.
-            if window_busy || pending_ahead || overrun_ahead {
+            // If a window, earlier waiter, overrun, or in-flight TransferContext release is active,
+            // queue as a zero-shortfall FIFO waiter and re-check once it reaches the head.
+            if window_busy
+                || pending_ahead
+                || overrun_ahead
+                || self.can_wait_for_transfer_context(location, owner, shortfall)
+            {
                 return self.enqueue_pending(
                     (id, request_id),
                     owner,
@@ -1092,9 +1220,16 @@ impl Server {
             if shortfall == 0 {
                 plan.push((loc, needed_bytes, 0, Vec::new()));
             } else {
+                if owner != WindowOwner::TransferServer {
+                    self.request_transfer_context_release(loc, shortfall);
+                }
                 let targets = self.reclaim_targets(loc, caller, false);
                 if targets.is_empty() {
-                    if window_busy || pending_ahead || overrun_ahead {
+                    if window_busy
+                        || pending_ahead
+                        || overrun_ahead
+                        || self.can_wait_for_transfer_context(loc, owner, shortfall)
+                    {
                         plan.push((loc, needed_bytes, 0, Vec::new()));
                     } else {
                         return None;
@@ -1986,12 +2121,17 @@ impl Server {
     /// has a positive shortfall. Returns `true` if `head_id` was removed (refused synchronously)
     /// so the caller should advance to the next queued entry.
     fn promote_head_if_needed(&mut self, location: LocationId, head_id: u64) -> bool {
-        let Some((add_bytes, in_quota, caller, proposed_limit)) =
+        let Some((add_bytes, in_quota, caller, owner, proposed_limit)) =
             self.reclaim.pending.get(&head_id).and_then(|p| {
                 let (add, iq) = p.waiter.promotion_need(self, p.client)?;
                 let caller = p.waiter.caller(self, p.client);
+                let owner = if p.waiter.is_transfer_server() {
+                    WindowOwner::TransferServer
+                } else {
+                    WindowOwner::Proc(p.client)
+                };
                 let proposed_limit = p.waiter.proposed_limit();
-                Some((add, iq, caller, proposed_limit))
+                Some((add, iq, caller, owner, proposed_limit))
             })
         else {
             return false;
@@ -2001,7 +2141,13 @@ impl Server {
         if shortfall == 0 {
             return false;
         }
+        if owner != WindowOwner::TransferServer {
+            self.request_transfer_context_release(location, shortfall);
+        }
         let targets = self.reclaim_targets(location, caller, false);
+        if targets.is_empty() && self.can_wait_for_transfer_context(location, owner, shortfall) {
+            return false;
+        }
         self.step_reclaim(ReclaimInput::Promote {
             id: head_id,
             bytes: shortfall,
@@ -2017,6 +2163,7 @@ impl Server {
         if shortfall == 0 {
             return;
         }
+        self.request_transfer_context_release(location, shortfall);
         let Some(gpu) = self.store.names.gpu(location) else {
             return;
         };

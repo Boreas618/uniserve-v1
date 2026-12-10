@@ -1019,15 +1019,9 @@ fn await_release(nvml: &Nvml, client: &mut ::storage::Client, device: DeviceId, 
     }
 }
 
-/// The Transfer Server holds a GPU's CUDA context only while a task
-/// needs the GPU: none once it started; while a task copies into the
-/// GPU, the context is retained and settled via its measurement window
-/// (`WindowBegin` / `WindowEnd`) at its observed NVML driver-context
-/// bytes; once the task ended, neither the context (NVML lists the
-/// process on the GPU no more) nor its reservation remains. A following
-/// task on the GPU retains it again. An explicit session starts it as it
-/// opens and keeps it between tasks until its last owner closes or
-/// disconnects.
+/// The Transfer Server keeps a GPU's CUDA context resident while live device resources or
+/// explicit sessions exist on that GPU (avoiding per-RPC teardown/re-retain thrashing), and
+/// releases it immediately once all resources and sessions on the GPU end.
 #[test]
 #[ignore = "requires a CUDA device"]
 fn a_gpu_releases_transfer_contexts_after_tasks_and_sessions_end() {
@@ -1058,10 +1052,6 @@ fn a_gpu_releases_transfer_contexts_after_tasks_and_sessions_end() {
         ],
     );
     let destination = created[1].device();
-    // The Transfer Server held the GPU's context to create the device storage: it lets the
-    // context go, and its reservation, once the creation ended.
-    await_release(&nvml, &mut head, first, pid);
-    assert_eq!(reserved_context(&mut head, gpu), None);
     // The quota states the bandwidth from host storage to the GPU the
     // Transfer Server reported.
     let quotas = head.usage(vec![gpu]).unwrap().quotas;
@@ -1104,12 +1094,13 @@ fn a_gpu_releases_transfer_contexts_after_tasks_and_sessions_end() {
         end_of(&mut worker, task),
         (bytes as u64, TaskStatus::Complete)
     );
-    await_release(&nvml, &mut head, first, pid);
+    // Live given allocation on `first` keeps the Transfer Server context warm across sequential
+    // copies without tearing down and re-retaining between tasks.
+    assert_eq!(reserved_context(&mut head, gpu), Some(copy_context));
+    assert!(holds_context(&nvml, first, pid));
     assert_eq!(device_bytes(destination), source_bytes);
 
-    // An operation's session starts the context as it opens, before any
-    // task uses the GPU; two independent operations share the settled
-    // context and reservation until the last session closes.
+    // An operation's session also keeps the context resident alongside live allocations.
     let session = worker.open_session(vec![gpu]).unwrap();
     let other_session = head.open_session(vec![gpu]).unwrap();
     let session_context = await_context(&nvml, &mut head, first, pid);
@@ -1127,21 +1118,14 @@ fn a_gpu_releases_transfer_contexts_after_tasks_and_sessions_end() {
     worker.close_session(session).unwrap();
     assert_eq!(reserved_context(&mut head, gpu), Some(session_context));
     head.close_session(other_session).unwrap();
-    await_release(&nvml, &mut head, first, pid);
 
-    // Connection closure also retires its session, after task holds.
-    worker.open_session(vec![gpu]).unwrap();
-    let task = worker
-        .copy(
-            vec![span(tensor_region(1), 0, tensor_region(2), 0, tail)],
-            Priority::Warming,
-            3,
-        )
-        .unwrap();
-    assert_eq!(end_of(&mut worker, task), (tail, TaskStatus::Complete));
-    assert!(reserved_context(&mut head, gpu).is_some_and(|reserved| reserved > 0));
+    // Closing the worker and releasing the last deployment storage drops all resource ownership
+    // on `first`, immediately releasing the Transfer Server's context and settling its quota to 0.
+    drop(created);
     drop(worker);
+    head.unclaim(0, vec![scope("text", 0)]).unwrap();
     await_release(&nvml, &mut head, first, pid);
+    assert_eq!(reserved_context(&mut head, gpu), None);
 }
 
 /// When the Transfer Server retains a GPU's CUDA context inside a measurement window
@@ -1193,10 +1177,9 @@ fn a_quota_without_room_for_the_context_records_an_overrun_and_reclaims_until_re
         ],
     );
     let destination = created[1].device();
-    // The Transfer Server held the GPU's context to create the device storage: it lets the
-    // context go, and its reservation, once the creation ended.
-    await_release(&nvml, &mut head, first, pid);
-    // The deployment's quota leaves room for only half the calibrated context size.
+    // The deployment's quota leaves room for only half the calibrated context size. If the
+    // Transfer Server still holds a resident context from fabric-backed storage creation, the
+    // tight quota reservation triggers explicit pressure release so `worker.reserve` succeeds.
     let headroom = context / 2;
     let quota = granularity as u64 + 4096 + headroom;
     let total = 1 << 40;

@@ -4189,3 +4189,131 @@ fn multi_gpu_derive_exhaustion_on_one_gpu_cancels_siblings_and_replies_once() {
 
     target_thread.join().unwrap();
 }
+
+/// Regression test (`#1722`): when an idle Transfer Server holds `StorageTag::TransferContext`
+/// on a GPU with no older reclaimable engine epoch, quota pressure from a worker reservation or
+/// explicit `Request::RequestReclaim` emits `Event::Reclaim` to the Transfer Server, holds the
+/// caller until the Transfer Server settles `WindowEnd(StorageTag::TransferContext, 0)`, and
+/// admits/settles the caller immediately once the context yields.
+#[test]
+fn quota_pressure_emits_reclaim_to_transfer_server_and_admits_once_context_releases() {
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{
+        ContextBytes, Event, Link, LinkBandwidth, LinkEnd, Request as ServerRequest,
+    };
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let meas_id = transfer
+        .submit(
+            &ServerRequest::Measured {
+                links: vec![LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Host,
+                        destination: LinkEnd::Host,
+                    },
+                    bytes_per_second: 1 << 30,
+                }],
+                ends: Vec::new(),
+                reads: Vec::new(),
+                contexts: vec![ContextBytes {
+                    gpu: GPU,
+                    bytes: 400,
+                }],
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+                granularities: vec![(GPU, 1)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(meas_id, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    head.publish(vec![1]).unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Process, 400)])
+        .unwrap();
+
+    // Transfer Server retains its primary context (400 B -> total usage 800 / 1000).
+    let settle_transfer_ctx = |transfer: &mut ::storage::Client, bytes: u64| {
+        let wb = transfer
+            .submit(&ServerRequest::WindowBegin { gpu: GPU }, &[])
+            .unwrap();
+        assert!(matches!(
+            transfer.wait_response(wb, None, Some(deadline)).unwrap(),
+            ::storage::client::Wait::Done(_)
+        ));
+        let we = transfer
+            .submit(
+                &ServerRequest::WindowEnd {
+                    gpu: GPU,
+                    total: 2000,
+                    tag: StorageTag::TransferContext,
+                    bytes,
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(
+            transfer.wait_response(we, None, Some(deadline)).unwrap(),
+            ::storage::client::Wait::Done(_)
+        ));
+    };
+    settle_transfer_ctx(&mut transfer, 400);
+
+    let await_reclaim = |transfer: &mut ::storage::Client| loop {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+                break (gpu, bytes);
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected Event::Reclaim on Transfer Server, got {other:?}"),
+        }
+    };
+
+    // 1) Worker requests 500 B (`400 + 400 + 500 = 1300 > 1000`, shortfall `300 <= 400`).
+    //    No older epoch exists, so Storage Server asks Transfer Server to yield its context.
+    let worker_thread = std::thread::spawn(move || {
+        worker
+            .reserve(GPU, 2000, None, vec![(StorageTag::Private, 500)])
+            .expect("reservation must succeed once Transfer Server yields its idle context");
+        worker
+    });
+    assert_eq!(await_reclaim(&mut transfer), (GPU, 300));
+
+    // Transfer Server releases its context -> settles `TransferContext = 0` -> worker unblocks.
+    settle_transfer_ctx(&mut transfer, 0);
+    let mut worker = worker_thread.join().unwrap();
+    let quota = quota_of(&mut worker);
+    assert_eq!(quota.usage(), 900);
+
+    // 2) Shrink `Private` to 100 B (usage 500 / 1000), let Transfer Server re-retain its context
+    //    cleanly (usage 900 / 1000, no overrun), then issue explicit `RequestReclaim(600)`:
+    //    Storage Server emits `Event::Reclaim(600)` to Transfer Server, waits for `WindowEnd(0)`,
+    //    and reports the exact 400 B freed even though `600 > 400`.
+    worker
+        .reserve(GPU, 2000, None, vec![(StorageTag::Private, 100)])
+        .unwrap();
+    settle_transfer_ctx(&mut transfer, 400);
+    let reclaim_thread = std::thread::spawn(move || {
+        let freed = worker.request_reclaim(GPU, 600).unwrap();
+        (worker, freed)
+    });
+    assert_eq!(await_reclaim(&mut transfer), (GPU, 600));
+    settle_transfer_ctx(&mut transfer, 0);
+    let (_worker, freed) = reclaim_thread.join().unwrap();
+    assert_eq!(freed, 400);
+}
