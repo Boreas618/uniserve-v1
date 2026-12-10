@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hlse_core::graph_lease::{
-    BipartiteGate, BucketId, CaptureCoordinator, GenId, GraphId, GraphLifecycle, GraphState,
-    GroupMode, LockRank, Phase, RangeId, RunnerId, StreamItemKind, ThreadLockState,
+    BipartiteGate, BucketId, BucketRole, CaptureCoordinator, GenId, GraphId, GraphLifecycle,
+    GraphState, GroupMode, LockRank, Phase, RangeId, RunnerId, StreamItemKind, ThreadLockState,
 };
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep, numbered_ids};
 
@@ -186,16 +186,16 @@ fn assert_lifecycle_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
     assert_eq!(lc.next_gen.unwrap_or(0), tla.get("nextGen").as_u64(), "{ctx}: nextGen");
     assert_eq!(lc.kept_gen.unwrap_or(0), tla.get("keptGen").as_u64(), "{ctx}: keptGen");
 
-    let check_bset = |name: &str, got_map: &hlse_core::collections::DenseMap<BucketId, bool>| {
-        let exp: BTreeSet<BucketId> = as_str_set(tla.get(name)).iter().map(|b| ids.buckets[b]).collect();
-        let got: BTreeSet<BucketId> = got_map.keys().iter().copied().collect();
-        assert_eq!(got, exp, "{ctx}: {name}");
-    };
-    check_bset("examined", &lc.examined);
-    check_bset("pending", &lc.pending);
-    check_bset("switched", &lc.switched);
-    check_bset("held", &lc.held);
-    check_bset("unexamined", &lc.unexamined);
+    for (b_str, &b_id) in &ids.buckets {
+        let got_role = match lc.roles.get(&b_id) {
+            None => "none",
+            Some(BucketRole::Pending) => "pending",
+            Some(BucketRole::Held) => "held",
+            Some(BucketRole::Switched) => "switched",
+            Some(BucketRole::Unexamined) => "unexamined",
+        };
+        assert_eq!(got_role, tla.get("role").tla_fn_get(b_str).as_str(), "{ctx}: role[{b_str}]");
+    }
 
     let exp_active: BTreeSet<(BucketId, GenId)> = tla
         .get("active")
