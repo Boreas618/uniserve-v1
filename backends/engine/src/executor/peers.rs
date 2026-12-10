@@ -47,10 +47,11 @@
 //! **The orderly end.** The scheduler node's process ending is what ends the epoch's processes
 //! on every host: its daemon then releases what the epoch's engines asked for, and every other
 //! node's daemon ends the peers. So after its `Close` the scheduler node waits for each peer to
-//! close its connection ([`Remote::end_epoch`]), within [`PEER_CLOSE`], and a peer keeps its
-//! connection until the last step of its own orderly close ([`Upstream::close`] keeps it, its
-//! drop closes it): a peer that ends in order has destroyed its communicators, released its
-//! storage and reset its devices' contexts before the scheduler node's process can end.
+//! close its connection ([`Remote::end_epoch`]), bounded by `worker_config.join_timeout`, and a
+//! peer keeps its connection until the last step of its own orderly close ([`Upstream::close`]
+//! keeps it, its drop closes it): a peer that ends in order has destroyed its communicators,
+//! released its storage and reset its devices' contexts before the scheduler node's process can
+//! end.
 
 use std::collections::HashMap;
 use std::os::fd::AsRawFd as _;
@@ -68,23 +69,11 @@ use super::messages::{
 };
 use storage::runtime::{Open, Opened};
 
+use crate::process::control::host::CancelSignal;
 use crate::worker::Watermark;
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState, Waker};
 use crate::worker::{Error, Result};
 use service::lock;
-
-/// How long the scheduler node's orderly end waits, after its `Close`, for a peer to close its
-/// connection at the end of its own orderly close (module documentation).
-///
-/// The peer's close is the scheduler node's, without schedulers: it joins its workers, whose jobs
-/// have all ended once the scheduler node's schedulers stopped, and each worker destroys its
-/// communicators; it releases its weight binding and its session with its host's buffer pool;
-/// and it resets its devices' primary contexts, which gives back every device allocation the
-/// process made. Measured on GB200 hosts the whole close takes 4 to 7 seconds (four MiniMax-H3
-/// ranks of an eight-rank block, Qwen3-30B-A3B at tensor degree two), the contexts' reset
-/// most of it. A minute bounds it with an order of magnitude to spare; a peer that has not closed
-/// by then waits on a device or a host that does not respond, and the daemons end it.
-pub const PEER_CLOSE: Duration = Duration::from_secs(60);
 
 /// Recorded peer-loss reason and whether only orderly `Closing` frames were observed.
 /// Protected by one mutex so abrupt `lose()` always overrides `peer_closing()` atomically.
@@ -107,10 +96,13 @@ pub struct Liveness {
     state: Mutex<LivenessState>,
     /// The scheduler node closed this peer's link in order.
     closed: AtomicBool,
-    /// This engine slot entered orderly shutdown (`StopEpoch` / `Input::Terminate`), shared with
-    /// [`crate::process::control::host`] so `EngineHost` flips it synchronously before queuing
-    /// `Input::Terminate` and eliminates the wakeup race with peer socket closes.
-    shutting_down: Arc<AtomicBool>,
+    /// Shared epoch cancellation primitive triggered synchronously on `StopEpoch` / `SIGTERM` /
+    /// `Shutdown` so simultaneous peer disconnects during orderly teardown are never classified as
+    /// abrupt peer loss.
+    cancel: Arc<CancelSignal>,
+    /// Configured bound (`worker_config.join_timeout`) for waiting on peers to close their
+    /// connections after `MainProcessRequest::Close`.
+    close_timeout: Duration,
     /// Called once, on the link thread that lost or closed its link, after the reason is
     /// recorded: it only signals the control thread.
     callback: Waker,
@@ -119,32 +111,40 @@ pub struct Liveness {
 impl Liveness {
     /// Liveness that calls `callback` when a link is first lost or closed.
     pub fn new(callback: Waker) -> Arc<Self> {
-        Self::with_shutdown(callback, Arc::new(AtomicBool::new(false)))
+        Self::with_cancel(callback, Arc::new(CancelSignal::default()), Duration::ZERO)
     }
 
-    /// Liveness sharing a host-level `shutting_down` flag flipped synchronously when `EngineHost`
-    /// begins stopping this epoch slot (`StopEpoch` / host `SIGTERM`).
-    pub(crate) fn with_shutdown(callback: Waker, shutting_down: Arc<AtomicBool>) -> Arc<Self> {
+    /// Liveness sharing the epoch's [`CancelSignal`] and configured peer close timeout
+    /// (`worker_config.join_timeout`).
+    pub(crate) fn with_cancel(
+        callback: Waker,
+        cancel: Arc<CancelSignal>,
+        close_timeout: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             lost: AtomicBool::new(false),
             state: Mutex::new(LivenessState::default()),
             closed: AtomicBool::new(false),
-            shutting_down,
+            cancel,
+            close_timeout,
             callback,
         })
     }
 
-    /// Marks that this engine slot began orderly shutdown so simultaneous peer socket closes
-    /// during multi-host epoch retirement are logged as orderly teardown rather than a peer loss
-    /// error.
-    pub(crate) fn begin_shutdown(&self) {
-        self.shutting_down.store(true, Ordering::Release);
+    /// Configured bound for waiting on peers during orderly `PeerLinks::close_links`.
+    pub(crate) fn close_timeout(&self) -> Duration {
+        self.close_timeout
     }
 
-    /// Whether this engine slot has already entered orderly shutdown (set either synchronously by
-    /// `EngineHost` on `StopEpoch` or by the control thread on `Input::Terminate`).
+    /// Marks that this epoch began orderly shutdown so simultaneous peer socket closes during
+    /// multi-host epoch retirement are logged as orderly teardown rather than a peer loss error.
+    pub(crate) fn begin_shutdown(&self) {
+        self.cancel.trigger();
+    }
+
+    /// Whether this epoch has already entered orderly shutdown.
     pub(crate) fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
+        self.cancel.is_cancelled()
     }
 
     /// The first reason a link was lost, once one was.
@@ -185,7 +185,7 @@ impl Liveness {
     /// thread and still notifies the control thread so an unexpected lone peer `SIGTERM` during
     /// active serving fails the epoch cleanly.
     pub(super) fn peer_closing(&self, reason: String) {
-        if self.shutting_down.load(Ordering::Acquire) {
+        if self.cancel.is_cancelled() {
             tracing::info!(
                 %reason,
                 "a peer link closed in order while this engine was already shutting down"
@@ -218,7 +218,7 @@ impl Liveness {
     /// the control thread that waits on a device whose collective waits for the lost process's
     /// ranks) leaves the process to its daemon, which ends the failure domain it replaces.
     pub(super) fn lose(&self, reason: String) {
-        if self.shutting_down.load(Ordering::Acquire) {
+        if self.cancel.is_cancelled() {
             tracing::info!(
                 %reason,
                 "a peer link closed while this engine was already shutting down in order"
@@ -681,8 +681,8 @@ impl Remote {
 
     /// Ends the epoch on the peer: sends the `Close`, which the peer reads as the epoch's end and
     /// ends in order on, and has the link wait up to `bound` from now for the peer to close the
-    /// connection, which it does at the end of its own orderly close ([`PEER_CLOSE`]). Returns at
-    /// once; [`Remote::close`] waits for the link. A second call changes nothing.
+    /// connection, which it does at the end of its own orderly close. Returns at once;
+    /// [`Remote::close`] waits for the link. A second call changes nothing.
     pub fn end_epoch(&self, bound: Duration) {
         if self.closing.swap(true, Ordering::AcqRel) {
             return;
@@ -979,30 +979,33 @@ fn fault(error: Error) -> Arc<Fault> {
 mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use service::Connection;
 
     use super::{Liveness, Remote};
     use crate::executor::messages::{FromPeer, MainProcessResponse};
+    use crate::process::control::host::CancelSignal;
 
     #[test]
     fn begin_shutdown_suppresses_peer_loss_during_orderly_retirement() {
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = Arc::clone(&wakes);
-        let shutting_down = Arc::new(AtomicBool::new(false));
-        let liveness = Liveness::with_shutdown(
+        let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
+        let liveness = Liveness::with_cancel(
             Arc::new(move || {
                 wakes_cb.fetch_add(1, Ordering::AcqRel);
             }),
-            Arc::clone(&shutting_down),
+            Arc::clone(&cancel),
+            Duration::from_secs(10),
         );
 
-        // Flipping the host-shared shutdown flag synchronously (as `EngineHost::StopEpoch` does
-        // before queuing `Input::Terminate`) suppresses both abrupt and orderly peer disconnects.
-        shutting_down.store(true, Ordering::Release);
+        // Triggering the epoch cancel signal synchronously (as `StopEpoch` does before queuing
+        // `Input::Terminate`) suppresses both abrupt and orderly peer disconnects.
+        cancel.trigger();
         assert!(liveness.is_shutting_down());
+        assert_eq!(liveness.close_timeout(), Duration::from_secs(10));
         liveness.lose("rank 4's engine process: the peer closed the connection".to_owned());
         liveness.peer_closing("rank 4's engine process closed its link in order".to_owned());
         assert_eq!(liveness.lost(), None);

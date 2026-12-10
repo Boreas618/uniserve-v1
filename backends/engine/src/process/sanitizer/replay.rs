@@ -37,10 +37,6 @@ use super::poison;
 /// Number of teacher-forced follow-up decode steps replayed after the captured step (`D = 4`).
 pub(crate) const FOLLOWUP_DECODE_STEPS: usize = 4;
 
-/// Default maximum tokens per prefix-reconstruction chunk when the deployment does not state a
-/// smaller chunked-prefill limit.
-const DEFAULT_PREFILL_CHUNK: u32 = 512;
-
 /// Context length reached through the captured step (excluding follow-up decode steps).
 pub(crate) fn captured_len(row: &ReplayRow) -> usize {
     row.prefix_tokens.len() + row.step_tokens.len()
@@ -73,6 +69,7 @@ pub(crate) struct ReplayRing {
     max_host_bytes: usize,
     state: Mutex<RingState>,
     changed: Condvar,
+    waiter_entered: Condvar,
 }
 
 #[cfg(test)]
@@ -81,6 +78,7 @@ struct RingState {
     batches: VecDeque<ReplayBatch>,
     host_bytes: usize,
     next_seq: u64,
+    waiters: usize,
 }
 
 #[cfg(test)]
@@ -91,7 +89,18 @@ impl ReplayRing {
             max_host_bytes: max_host_bytes.max(1),
             state: Mutex::new(RingState::default()),
             changed: Condvar::new(),
+            waiter_entered: Condvar::new(),
         }
+    }
+
+    /// Blocks until at least one caller is actively parked inside [`Self::snapshot_or_wait`].
+    pub(crate) fn wait_for_waiter(&self) {
+        let state = service::lock(&self.state);
+        drop(
+            self.waiter_entered
+                .wait_while(state, |s| s.waiters == 0)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
     }
 
     /// Records a real serving batch into host RAM, evicting oldest entries if needed to stay
@@ -156,10 +165,13 @@ impl ReplayRing {
                     timeout.as_secs()
                 );
             }
-            let (next, _) = self
+            state.waiters += 1;
+            self.waiter_entered.notify_all();
+            let (mut next, _) = self
                 .changed
                 .wait_timeout(state, left)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            next.waiters -= 1;
             state = next;
         }
     }
@@ -263,7 +275,7 @@ impl ReplayShape {
 
     /// Maximum prefill chunk length used during prefix reconstruction.
     pub(crate) fn chunk_size(&self) -> u32 {
-        self.max_prefill_chunk.clamp(1, DEFAULT_PREFILL_CHUNK)
+        self.max_prefill_chunk.max(1)
     }
 }
 
@@ -1039,37 +1051,8 @@ pub(crate) fn trim_row_to_cap(row: &ReplayRow, cap: usize) -> ReplayRow {
     }
 }
 
-/// Per-row real prefix cap applied when selecting a fresh `GoldenRef` batch from `ReplayBuffer`.
-///
-/// Bounding newly-selected long prompts (e.g. 2K–128K traffic) to a contiguous trailing window
-/// of `48` real tokens (preserving exact `step_tokens` and `D = 4` real `followup_tokens`, never
-/// synthesizing tokens) keeps a 4-row (`B = 4 -> B/2 = 2`) `GoldenRef` portable across tighter
-/// cross-layout successors under `sanitizer_config.memory_limit = 2GiB` (such as cross-host
-/// 8-rank `TP4 -> TP8`, where a `4 x 128` batched-prefill activation region overflows the
-/// ~355 MiB post-NCCL budget and would force `B = 4 -> B = 2` calibration collapse), while
-/// preserving per-row suffix diversity and chat turn boundaries and leaving short prompts
-/// (`<= 48` tokens/row) completely untouched.
-pub(crate) const PORTABLE_GOLDEN_ROW_TOKENS: usize = 48;
-
 fn trim_rows_to_cap(rows: &[ReplayRow], cap: usize) -> Vec<ReplayRow> {
     rows.iter().map(|row| trim_row_to_cap(row, cap)).collect()
-}
-
-/// Bounds each row's trimmable real prefix length in newly-selected `ReplayBuffer` batches to at
-/// most `max_row_tokens` while preserving exact `seq`, `step_tokens`, and `D = 4` real
-/// `followup_tokens`. Rows already within `max_row_tokens` are untouched.
-pub(crate) fn cap_fresh_batches(
-    batches: Vec<ReplayBatch>,
-    max_row_tokens: usize,
-) -> Vec<ReplayBatch> {
-    let cap = max_row_tokens.max(1);
-    batches
-        .into_iter()
-        .map(|batch| ReplayBatch {
-            seq: batch.seq,
-            rows: trim_rows_to_cap(&batch.rows, cap),
-        })
-        .collect()
 }
 
 /// Whether `narrowed` is a strict non-empty verbatim row-prefix subset of `full` (same `seq` and

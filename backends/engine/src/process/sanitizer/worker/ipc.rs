@@ -5,7 +5,7 @@ use std::net::TcpListener;
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 
@@ -156,6 +156,7 @@ fn listen(
     frames: &Frames,
     progress: &Arc<Progress>,
     leader: &Arc<OnceLock<Arc<Leader>>>,
+    diagnose_timeout: Duration,
 ) -> Result<(
     std::sync::mpsc::Receiver<Incoming>,
     std::sync::mpsc::Sender<Incoming>,
@@ -173,7 +174,7 @@ fn listen(
                         let mut standings = progress.report();
                         let silent = match leader.get() {
                             Some(leader) => {
-                                let (members, silent) = leader.diagnose();
+                                let (members, silent) = leader.diagnose(diagnose_timeout);
                                 standings.extend(members);
                                 silent
                             }
@@ -249,7 +250,8 @@ pub(super) fn connect_ipc_and_peers(
             // SAFETY: the parent engine created the socketpair exclusively for this process.
             let frames = Frames::new(unsafe { UnixStream::from_raw_fd(ipc) });
             let leader: Arc<OnceLock<Arc<Leader>>> = Arc::default();
-            let (requests, request_tx) = listen(&frames, progress, &leader)?;
+            let diagnose_timeout = spec.launch.engine_config.sanitizer.timeout.min(join);
+            let (requests, request_tx) = listen(&frames, progress, &leader, diagnose_timeout)?;
             let peers = match role {
                 Role::Leader {
                     instance,

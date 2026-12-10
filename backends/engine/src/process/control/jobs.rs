@@ -8,24 +8,64 @@
 //! `FormatJob`, `Notify`, `/metrics`, `/admin/query`) free of per-RPC OS thread creation while
 //! isolating observability scrapes and query statements from token streaming.
 
+use std::marker::PhantomData;
+use std::num::NonZeroUsize;
+
 use anyhow::{Context as _, Result};
 use crossbeam_channel::{Receiver, Sender};
 
 use super::MainProcess;
 use super::host::SlotContext;
 
-/// Number of persistent worker threads handling concurrent `HandleBytes` and `FormatEvents` RPCs.
-pub(in crate::process) const WORK_POOL_THREADS: usize = 16;
-
-/// Number of threads, and of `HandlerHost` instances, that execute `/admin/query` statements.
+/// Derives `(work_threads, query_threads)` for an epoch's persistent inference RPC (`WorkPool`)
+/// and `/admin/query` (`QueryPool`) worker pools from typed [`proto::config::WorkerConfig`], the
+/// epoch's local rank count, cgroup-aware host CPU budget, and host available memory relative to
+/// [`registry::Budget::MODEL`]'s linear memory ceiling.
 ///
-/// A statement runs as long as its tables take to read, with no bound but the rows it reads, so
-/// statements execute apart from the admin thread that serves `/metrics` and every other admin
-/// route: a long statement delays none of them. Statements execute concurrently, each in an
-/// instance of its own (an instance runs one call at a time, and its memory grows up to the
-/// handler's budget, 1 GiB); four bound what concurrent statements hold, in instances and in the
-/// daemon's cursors, while a statement waits only behind four that are already running.
-pub(in crate::process) const QUERY_POOL_THREADS: usize = 4;
+/// When `worker.host_threads` is explicitly configured, `work` honors that value directly; when
+/// unset, `work` scales with `local_ranks * worker.host_queue_depth` bounded by cgroup CPUs and
+/// available host memory so high-core hosts (144–256 CPUs) do not spawn dozens of redundant Wasm
+/// stores per epoch. `query` is bounded by `worker.host_queue_depth`, `work`, and available memory
+/// slots for `Budget::MODEL.memory`.
+pub(in crate::process) fn pool_thread_counts(
+    worker: &proto::config::WorkerConfig,
+    local_ranks: usize,
+) -> (usize, usize) {
+    let cpu_budget = crate::process::topology::ranks::host_threads(worker.host_threads)
+        .map_or_else(
+            |_| std::thread::available_parallelism().map_or(1, |cpus| (cpus.get() / 2).max(1)),
+            NonZeroUsize::get,
+        );
+    let memory_slots = platform::host::available_memory().ok().map(|avail| {
+        let per_instance = registry::Budget::MODEL.memory.max(1) as u64;
+        usize::try_from((avail / per_instance).max(1)).unwrap_or(usize::MAX)
+    });
+    pool_thread_counts_for(worker, local_ranks, cpu_budget, memory_slots)
+}
+
+fn pool_thread_counts_for(
+    worker: &proto::config::WorkerConfig,
+    local_ranks: usize,
+    cpu_budget: usize,
+    memory_slots: Option<usize>,
+) -> (usize, usize) {
+    let queue_depth = worker.host_queue_depth.get();
+    let work = match worker.host_threads {
+        Some(stated) => stated.get(),
+        None => {
+            let rank_target = local_ranks.max(1).saturating_mul(queue_depth);
+            let cpu_bounded = rank_target.min(cpu_budget.max(1));
+            memory_slots
+                .map_or(cpu_bounded, |slots| cpu_bounded.min(slots.max(1)))
+                .max(1)
+        }
+    };
+    let query_base = queue_depth.min(work);
+    let query = memory_slots
+        .map_or(query_base, |slots| query_base.min(slots.max(1)))
+        .max(1);
+    (work, query)
+}
 
 /// Execution lane on which a background [`Job`] runs off the control thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +166,7 @@ impl ControlHandle {
 /// Persistent worker lanes and completion channel owned by [`MainProcess`].
 ///
 /// Dropping the queue closes every pool channel and joins all persistent worker threads so
-/// retiring one `EpochSlot` inside a multi-slot `EngineHost` leaves zero leaked OS threads.
+/// retiring one epoch inside a multi-epoch [`super::host::Process`] leaves zero leaked OS threads.
 pub(crate) struct JobQueue {
     completed: (Sender<Done>, Receiver<Done>),
     operations: Option<Sender<Task>>,
@@ -161,21 +201,27 @@ impl Drop for JobQueue {
 
 impl JobQueue {
     /// Starts the serialized operations thread and persistent worker pools bound to `context`.
-    pub(crate) fn with_context(context: SlotContext) -> Result<Self> {
+    pub(crate) fn with_context(
+        context: SlotContext,
+        work_threads: usize,
+        query_threads: usize,
+    ) -> Result<Self> {
+        let work_threads = work_threads.max(1);
+        let query_threads = query_threads.max(1);
         let completed = crossbeam_channel::unbounded::<Done>();
-        let mut handles = Vec::with_capacity(2 + WORK_POOL_THREADS + QUERY_POOL_THREADS);
+        let mut handles = Vec::with_capacity(2 + work_threads + query_threads);
         let (operations, op_handles) = spawn_pool("operations", 1, &completed.0, &context)
             .context("starting the operations thread")?;
         handles.extend(op_handles);
         let (work_pool, work_handles) =
-            spawn_pool("work-pool", WORK_POOL_THREADS, &completed.0, &context)
+            spawn_pool("work-pool", work_threads, &completed.0, &context)
                 .context("starting the engine work pool")?;
         handles.extend(work_handles);
         let (admin_pool, admin_handles) = spawn_pool("admin-pool", 1, &completed.0, &context)
             .context("starting the engine admin pool")?;
         handles.extend(admin_handles);
         let (query_pool, query_handles) =
-            spawn_pool("query-pool", QUERY_POOL_THREADS, &completed.0, &context)
+            spawn_pool("query-pool", query_threads, &completed.0, &context)
                 .context("starting the engine query pool")?;
         handles.extend(query_handles);
         Ok(Self {
@@ -288,8 +334,8 @@ impl JobQueue {
     }
 
     /// Spawns `job` on a named detached thread bound to this queue's [`SlotContext`] and returns
-    /// its [`JoinHandle`](std::thread::JoinHandle) so callers such as `StartJob` can join orderly
-    /// unwind before retiring an `EpochSlot`.
+    /// its [`JoinHandle`](std::thread::JoinHandle) so callers such as rank startup can join
+    /// orderly unwind before retiring an epoch.
     ///
     /// # Errors
     ///
@@ -409,6 +455,52 @@ where
     }
 }
 
+/// Closure-backed [`Job`] for one-off control dispatches without defining single-use wrapper
+/// structs.
+pub(crate) struct FnJob<W, F, O> {
+    lane: Lane,
+    work: W,
+    finish: F,
+    _output: PhantomData<fn() -> O>,
+}
+
+impl<W, F, O> FnJob<W, F, O>
+where
+    W: FnOnce() -> O + Send + 'static,
+    F: FnOnce(O, &mut MainProcess) + Send + 'static,
+    O: Send + 'static,
+{
+    pub(crate) fn new(lane: Lane, work: W, finish: F) -> Self {
+        Self {
+            lane,
+            work,
+            finish,
+            _output: PhantomData,
+        }
+    }
+}
+
+impl<W, F, O> Job for FnJob<W, F, O>
+where
+    W: FnOnce() -> O + Send + 'static,
+    F: FnOnce(O, &mut MainProcess) + Send + 'static,
+    O: Send + 'static,
+{
+    type Output = (O, F);
+
+    fn lane(&self) -> Lane {
+        self.lane
+    }
+
+    fn run(self) -> Self::Output {
+        ((self.work)(), self.finish)
+    }
+
+    fn finish((output, finish): Self::Output, proc: &mut MainProcess) {
+        finish(output, proc);
+    }
+}
+
 /// Fire-and-forget maintenance job (`NOTIFY = false`) executed off the control thread without
 /// waking the control loop on completion.
 pub(crate) struct SilentJob<F> {
@@ -418,10 +510,11 @@ pub(crate) struct SilentJob<F> {
 
 impl<F: FnOnce() + Send + 'static> SilentJob<F> {
     pub(crate) fn serial(work: F) -> Self {
-        Self {
-            lane: Lane::Serial,
-            work,
-        }
+        Self::on(Lane::Serial, work)
+    }
+
+    pub(crate) fn on(lane: Lane, work: F) -> Self {
+        Self { lane, work }
     }
 }
 
@@ -470,7 +563,7 @@ mod tests {
 
     #[test]
     fn serial_lane_preserves_fifo_order_and_silent_jobs_skip_notifications() {
-        let queue = JobQueue::with_context(SlotContext::default()).expect("job queue starts");
+        let queue = JobQueue::with_context(SlotContext::default(), 1, 1).expect("job queue starts");
         let log = Arc::new(Mutex::new(Vec::new()));
 
         // Silent job runs first on the serial lane without emitting a completion.
@@ -504,7 +597,7 @@ mod tests {
 
     #[test]
     fn detached_lane_and_control_handle_deliver_completions() {
-        let queue = JobQueue::with_context(SlotContext::default()).expect("job queue starts");
+        let queue = JobQueue::with_context(SlotContext::default(), 1, 1).expect("job queue starts");
         let ran = Arc::new(Mutex::new(Vec::new()));
 
         let ran_detached = Arc::clone(&ran);
@@ -529,7 +622,7 @@ mod tests {
 
     #[test]
     fn dropping_job_queue_joins_all_pool_threads() {
-        let queue = JobQueue::with_context(SlotContext::default()).expect("job queue starts");
+        let queue = JobQueue::with_context(SlotContext::default(), 1, 1).expect("job queue starts");
         let sentinel = Arc::new(());
         let carried = Arc::clone(&sentinel);
         queue
@@ -540,5 +633,25 @@ mod tests {
         drop(queue);
         // Once `JobQueue::drop` returns, every pool thread has finished its queued work and exited.
         assert_eq!(Arc::strong_count(&sentinel), 1);
+    }
+
+    #[test]
+    fn pool_thread_counts_bound_high_core_hosts_and_honor_explicit_config() {
+        let mut worker = proto::config::WorkerConfig::default();
+        // Default host_queue_depth = 4, host_threads = None.
+        // 144-core host (cgroup budget = 72) with 1 local GPU stays compact instead of spawning 72.
+        assert_eq!(pool_thread_counts_for(&worker, 1, 72, Some(256)), (4, 4));
+        // 4 local GPUs scales linearly with local ranks * queue depth, bounded by cgroup CPUs.
+        assert_eq!(pool_thread_counts_for(&worker, 4, 72, Some(256)), (16, 4));
+        // Tight host memory budget relative to `Budget::MODEL.memory` clamps both pools.
+        assert_eq!(pool_thread_counts_for(&worker, 4, 72, Some(2)), (2, 2));
+        // Tight cgroup CPU budget clamps both pools.
+        assert_eq!(pool_thread_counts_for(&worker, 4, 3, Some(256)), (3, 3));
+        // Explicit `worker.host_threads` is honored directly for `work`, while `query` stays
+        // bounded by `host_queue_depth`, `work`, and memory slots.
+        worker.host_threads = Some(NonZeroUsize::new(6).unwrap());
+        assert_eq!(pool_thread_counts_for(&worker, 1, 6, Some(256)), (6, 4));
+        worker.host_threads = Some(NonZeroUsize::new(2).unwrap());
+        assert_eq!(pool_thread_counts_for(&worker, 4, 2, Some(256)), (2, 2));
     }
 }

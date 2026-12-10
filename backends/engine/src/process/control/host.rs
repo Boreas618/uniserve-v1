@@ -1,36 +1,40 @@
-//! Resident multi-epoch `EngineHost` supervisor and per-slot execution context.
+//! Resident multi-epoch engine `Process` supervisor and per-epoch execution context.
 //!
 //! A single `hlse engine` OS process owns one pluggable hardware [`DeviceRuntime`] (resident
 //! primary contexts, coarse physical [`platform::runtime::SlabPool`], and intra-process
-//! [`platform::runtime::CopyEngine`]) and hosts one or more concurrent logical `EpochSlot`s
+//! [`platform::runtime::CopyEngine`]) and hosts one or more concurrent logical [`Epoch`]s
 //! multiplexed over the daemon's `--host-control` Unix socketpair (`proto::process::ToHost` /
 //! `proto::process::FromHost`).
 //!
 //! Invariants enforced here:
-//! - Every slot runs in an isolated [`SlotContext`] binding its own [`ops::SourceScope`] and
-//!   [`DeviceRuntime`] reference across its control thread, job pools, rank startup threads, and
-//!   schedulers.
-//! - Non-last slot exit drops only that slot's state (returning its `SlabLease`s to `SlabPool`),
+//! - `HostHello` is delivered over `--host-control` immediately before CUDA runtime initialization
+//!   so the daemon knows the process is live without waiting on driver init.
+//! - Every epoch runs in an isolated [`SlotContext`] binding its own [`ops::SourceScope`],
+//!   [`CancelSignal`], and [`DeviceRuntime`] reference across its control thread, job pools, rank
+//!   startup threads, and schedulers.
+//! - Active epochs and model signatures are keyed by `(deployment, epoch, engine_id)` so distinct
+//!   launches never overwrite or prematurely erase one another's metadata.
+//! - Non-last epoch exit drops only that epoch's state (returning its `SlabLease`s to `SlabPool`),
 //!   and never shuts down or resets the shared [`DeviceRuntime`].
-//! - Last active slot exit sets `exiting = true`, refuses any racing `SpawnEpoch` with a non-empty
-//!   error so the daemon falls back to spawning a fresh host, shuts down pooled resources, and
-//!   calls `DeviceRuntime::reset_devices_on_exit` cleanly.
+//! - Last active epoch exit sets `exiting = true`, refuses any racing `SpawnEpoch` with a
+//!   non-empty error so the daemon falls back to spawning a fresh host, shuts down pooled
+//!   resources, and calls `DeviceRuntime::reset_devices_on_exit` cleanly.
 //! - Only a true sticky fault (`Input::Faulted`, `FaultKind::Device`, `Report::Stalled`,
 //!   `FaultKind::Operations`, unexpected peer loss while active, sanitizer memory-tampering
-//!   `poison_tampered_bytes > 0`, unhealthy `DeviceRuntime`, or failed slot teardown leaving a
+//!   `poison_tampered_bytes > 0`, unhealthy `DeviceRuntime`, or failed epoch teardown leaving a
 //!   wedged `Engine`) sends `EpochExited { sticky_fault: true }`, states shared memory for
-//!   `/dev/shm/nccl-*` cleanup, and terminates the host immediately without waiting on potentially
-//!   wedged device threads. Non-sticky failures (such as candidate sanitizer numerical refusal or
-//!   start/promotion quota failures) close only that slot cleanly so co-resident serving slots stay
-//!   live without interruption.
+//!   `/dev/shm/nccl-*` cleanup, and terminates the process immediately without waiting on
+//!   potentially wedged device threads. Non-sticky failures (such as candidate sanitizer numerical
+//!   refusal or start/promotion quota failures) close only that epoch cleanly so co-resident
+//!   serving epochs stay live without interruption.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Seek as _, SeekFrom};
-use std::os::fd::{IntoRawFd as _, OwnedFd};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::{Context as _, Result, bail};
@@ -47,14 +51,113 @@ use service::{Connection, lock};
 use super::{Input, state_shared_memory};
 use crate::storage::pool::local_copy::DeviceBufferRegistry;
 
-/// Weights and KV-encoding identity of one active epoch slot hosted in this `EngineHost`.
+/// Single event-driven cancellation primitive shared by an epoch's control loop, peer liveness,
+/// rank startup, and host-group collectives.
+///
+/// Triggering sets the atomic flag, increments the non-blocking `eventfd` (delivering an immediate
+/// level-triggered `POLLIN` wakeup to every `poll`/`wait_until` waiter), and notifies every
+/// `Condvar` waiter.
+pub(crate) struct CancelSignal {
+    cancelled: AtomicBool,
+    wake_fd: Option<OwnedFd>,
+    state: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl Default for CancelSignal {
+    fn default() -> Self {
+        // SAFETY: `eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)` is a valid Linux syscall; negative
+        // return values leave `wake_fd` as `None` without panicking.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        let wake_fd = (fd >= 0).then(|| {
+            // SAFETY: `fd` is a newly created valid file descriptor owned exclusively here.
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        });
+        Self {
+            cancelled: AtomicBool::new(false),
+            wake_fd,
+            state: Mutex::new(false),
+            condvar: Condvar::new(),
+        }
+    }
+}
+
+impl CancelSignal {
+    /// Creates a new [`CancelSignal`] backed by a non-blocking `eventfd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error if `eventfd(2)` fails.
+    pub(crate) fn new() -> std::io::Result<Self> {
+        // SAFETY: `eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)` is a valid Linux syscall.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd >= 0` is a newly created valid file descriptor owned exclusively here.
+        let wake_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(Self {
+            cancelled: AtomicBool::new(false),
+            wake_fd: Some(wake_fd),
+            state: Mutex::new(false),
+            condvar: Condvar::new(),
+        })
+    }
+
+    /// Whether cancellation has been triggered.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Raw pollable `eventfd` descriptor that becomes level-triggered readable (`POLLIN`) once
+    /// [`Self::trigger`] fires.
+    pub(crate) fn wake_fd(&self) -> Option<RawFd> {
+        self.wake_fd.as_ref().map(OwnedFd::as_raw_fd)
+    }
+
+    /// Triggers cancellation once, waking every `poll`/`wait_until` and `Condvar` waiter.
+    pub(crate) fn trigger(&self) {
+        if !self.cancelled.swap(true, Ordering::AcqRel) {
+            if let Some(fd) = &self.wake_fd {
+                let one: u64 = 1;
+                // SAFETY: `fd` is a valid non-blocking eventfd owned by `self` and `&one` is an
+                // initialized 8-byte counter increment as required by `eventfd(2)`.
+                let _ = unsafe {
+                    libc::write(
+                        fd.as_raw_fd(),
+                        std::ptr::from_ref(&one).cast::<libc::c_void>(),
+                        std::mem::size_of::<u64>(),
+                    )
+                };
+            }
+            *lock(&self.state) = true;
+            self.condvar.notify_all();
+        }
+    }
+
+    /// Blocks the calling thread on the internal `Condvar` until [`Self::trigger`] fires.
+    #[cfg(test)]
+    pub(crate) fn wait(&self) {
+        let state = lock(&self.state);
+        drop(
+            self.condvar
+                .wait_while(state, |cancelled| !*cancelled)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+}
+
+/// Unique identity of one hosted epoch instance inside [`Process`]: `(deployment, epoch, engine)`.
+type EpochKey = (String, u64, u64);
+
+/// Weights and KV-encoding identity of one active epoch hosted in this [`Process`].
 ///
 /// Cross-layout shared-prefix seeding (`scheduler::prefix_seed`) requires two coexisting epochs to
 /// match identically on weights (`model`, `base`, `lora_path`, `locks`, `dtype`) and KV storage
 /// element types (`kv_dtype`, `kv_dtypes`) with `prefix_caching == true` before promoting
 /// resharded prefix blocks into the target's prefix cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SlotModelSignature {
+pub(crate) struct ModelSignature {
     model: String,
     base: Option<String>,
     lora_path: Option<String>,
@@ -68,7 +171,7 @@ pub(crate) struct SlotModelSignature {
     prefix_caching: bool,
 }
 
-impl SlotModelSignature {
+impl ModelSignature {
     pub(crate) fn of(config: &EngineConfig) -> Self {
         Self {
             model: config.model.model.clone(),
@@ -99,85 +202,121 @@ impl SlotModelSignature {
     }
 }
 
-type SlotModelMap = Arc<Mutex<HashMap<(String, u64), SlotModelSignature>>>;
+type EpochModelMap = Arc<Mutex<HashMap<EpochKey, ModelSignature>>>;
 
 /// Returns `true` iff both `pred_epoch` and `target_epoch` of `deployment` are registered in the
-/// active `EngineHost`'s [`SlotContext`] with identical model weights and KV-cache element
+/// active [`Process`]'s [`SlotContext`] with identical model weights and KV-cache element
 /// encodings and `target_epoch` has prefix caching enabled.
 pub(crate) fn slots_prefix_compatible(
     deployment: &str,
     pred_epoch: u64,
     target_epoch: u64,
 ) -> bool {
-    let Some(slot_models) = CURRENT_SLOT.with(|cell| cell.borrow().slot_models.clone()) else {
+    let Some(epoch_models) = CURRENT_CONTEXT.with(|cell| cell.borrow().epoch_models.clone()) else {
         return false;
     };
-    let models = lock(&slot_models);
-    let Some(pred) = models.get(&(deployment.to_owned(), pred_epoch)) else {
-        return false;
-    };
-    let Some(target) = models.get(&(deployment.to_owned(), target_epoch)) else {
-        return false;
-    };
-    target.prefix_caching && pred.same_weights_and_kv_encoding(target)
+    let models = lock(&epoch_models);
+    let pred = models
+        .iter()
+        .find(|((dep, ep, _), _)| dep == deployment && *ep == pred_epoch)
+        .map(|(_, sig)| sig);
+    let target = models
+        .iter()
+        .find(|((dep, ep, _), _)| dep == deployment && *ep == target_epoch)
+        .map(|(_, sig)| sig);
+    match (pred, target) {
+        (Some(pred), Some(target)) => {
+            target.prefix_caching && pred.same_weights_and_kv_encoding(target)
+        }
+        _ => false,
+    }
 }
 
 thread_local! {
-    /// Per-thread logical slot context inherited explicitly across every thread spawned for an
-    /// `EpochSlot` (`JobQueue`, rank loaders, schedulers).
-    static CURRENT_SLOT: RefCell<SlotContext> = RefCell::new(SlotContext::default());
+    /// Per-thread epoch execution context inherited explicitly across every thread spawned for an
+    /// epoch (`JobQueue`, rank loaders, schedulers).
+    static CURRENT_CONTEXT: RefCell<SlotContext> = RefCell::new(SlotContext::default());
 }
 
-/// Cloneable thread-local slot context propagated from an `EpochSlot`'s control thread into every
-/// worker, loader, scheduler, and job-pool thread belonging to that slot.
+/// Cloneable thread-local execution context propagated from an epoch's control thread into every
+/// worker, loader, scheduler, and job-pool thread belonging to that epoch.
 #[derive(Clone, Default)]
 pub(crate) struct SlotContext {
     pub(crate) source_scope: Option<ops::SourceScope>,
     pub(crate) runtime: Option<Arc<dyn DeviceRuntime>>,
     pub(crate) device_buffers: Option<Arc<DeviceBufferRegistry>>,
-    pub(crate) shutting_down: Option<Arc<AtomicBool>>,
-    slot_models: Option<SlotModelMap>,
+    pub(crate) cancel: Option<Arc<CancelSignal>>,
+    epoch_models: Option<EpochModelMap>,
+    /// Epoch-scoped strong references to opened [`weights::Checkpoint`] handles so sequential
+    /// loads inside one epoch share mmaps/FDs via the weak checkpoint table and drop them
+    /// automatically when the epoch exits.
+    checkpoints: Option<Arc<Mutex<Vec<Arc<weights::Checkpoint>>>>>,
 }
 
 /// RAII guard restoring the calling thread's previous [`SlotContext`] and [`ops::SourceScope`] on
 /// drop.
-pub(crate) struct SlotContextGuard {
+pub(crate) struct ContextGuard {
     previous: SlotContext,
     _source: Option<ops::ScopeGuard>,
 }
 
-impl Drop for SlotContextGuard {
+impl Drop for ContextGuard {
     fn drop(&mut self) {
         let previous = std::mem::take(&mut self.previous);
-        CURRENT_SLOT.with(|cell| {
+        CURRENT_CONTEXT.with(|cell| {
             *cell.borrow_mut() = previous;
         });
     }
 }
 
 impl SlotContext {
-    /// Captures the calling thread's active slot context (inheriting `ops::current_scope()` when
-    /// unset on the slot context itself).
+    /// Captures the calling thread's active execution context (inheriting `ops::current_scope()`
+    /// when unset on the context itself).
     pub(crate) fn current() -> Self {
-        let mut ctx = CURRENT_SLOT.with(|cell| cell.borrow().clone());
+        let mut ctx = CURRENT_CONTEXT.with(|cell| cell.borrow().clone());
         if ctx.source_scope.is_none() {
             ctx.source_scope = ops::current_scope();
         }
         ctx
     }
 
-    /// Enters this slot context on the calling thread until the returned guard is dropped.
-    pub(crate) fn enter(&self) -> SlotContextGuard {
+    /// Initializes a fresh epoch-owned checkpoint retention slot on this context so opened
+    /// checkpoints remain live for the duration of the epoch and drop automatically on exit.
+    pub(crate) fn with_checkpoint_scope(mut self) -> Self {
+        self.checkpoints = Some(Arc::new(Mutex::new(Vec::new())));
+        self
+    }
+
+    /// Retains `checkpoint` for the lifetime of the active epoch (deduplicated by pointer
+    /// identity); outside an epoch context this is a no-op so standalone opens drop immediately.
+    pub(crate) fn retain_checkpoint(checkpoint: &Arc<weights::Checkpoint>) {
+        CURRENT_CONTEXT.with(|cell| {
+            let borrowed = cell.borrow();
+            let Some(retained) = &borrowed.checkpoints else {
+                return;
+            };
+            let mut guard = lock(retained);
+            if !guard
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, checkpoint))
+            {
+                guard.push(Arc::clone(checkpoint));
+            }
+        });
+    }
+
+    /// Enters this context on the calling thread until the returned guard is dropped.
+    pub(crate) fn enter(&self) -> ContextGuard {
         let source_guard = self.source_scope.as_ref().map(ops::SourceScope::enter);
-        let previous = CURRENT_SLOT.with(|cell| cell.replace(self.clone()));
-        SlotContextGuard {
+        let previous = CURRENT_CONTEXT.with(|cell| cell.replace(self.clone()));
+        ContextGuard {
             previous,
             _source: source_guard,
         }
     }
 
     /// Spawns `work` inside `scope` while inheriting this [`SlotContext`] (including its
-    /// [`ops::SourceScope`], [`DeviceRuntime`], and resident [`DeviceBufferRegistry`]).
+    /// [`ops::SourceScope`], [`DeviceRuntime`], [`CancelSignal`], and [`DeviceBufferRegistry`]).
     pub(crate) fn spawn_scoped<'scope, 'env, F, T>(
         &self,
         scope: &'scope std::thread::Scope<'scope, 'env>,
@@ -217,18 +356,23 @@ impl SlotContext {
 
 /// Returns the active [`DeviceRuntime`] bound to the calling thread's [`SlotContext`], if any.
 pub(crate) fn current_runtime() -> Option<Arc<dyn DeviceRuntime>> {
-    CURRENT_SLOT.with(|cell| cell.borrow().runtime.clone())
+    CURRENT_CONTEXT.with(|cell| cell.borrow().runtime.clone())
 }
 
-/// Returns the resident `EngineHost`'s shared [`DeviceBufferRegistry`] bound to the calling
+/// Returns the resident [`Process`]'s shared [`DeviceBufferRegistry`] bound to the calling
 /// thread's [`SlotContext`], if any.
 pub(crate) fn current_device_buffers() -> Option<Arc<DeviceBufferRegistry>> {
-    CURRENT_SLOT.with(|cell| cell.borrow().device_buffers.clone())
+    CURRENT_CONTEXT.with(|cell| cell.borrow().device_buffers.clone())
+}
+
+/// Returns the active [`CancelSignal`] bound to the calling thread's [`SlotContext`], if any.
+pub(crate) fn current_cancel() -> Option<Arc<CancelSignal>> {
+    CURRENT_CONTEXT.with(|cell| cell.borrow().cancel.clone())
 }
 
 /// Returns `true` when the calling thread executes under an owning [`DeviceRuntime`] managed by
-/// `EngineHost` (in which case individual epoch teardown must leave device context resets and
-/// reclaim discard to `EngineHost` on last-slot exit).
+/// [`Process`] (in which case individual epoch teardown leaves device context resets and reclaim
+/// discard to [`Process`] on last-epoch exit).
 pub(crate) fn has_runtime() -> bool {
     current_runtime().is_some()
 }
@@ -239,23 +383,18 @@ pub(crate) fn runtime_healthy() -> bool {
     current_runtime().is_none_or(|runtime| runtime.health().is_healthy())
 }
 
-/// Returns `true` when the calling thread belongs to an `EpochSlot` whose orderly shutdown
+/// Returns `true` when the calling thread belongs to an epoch whose orderly shutdown
 /// (`StopEpoch`, `SIGTERM`, or `Shutdown`) has begun.
 pub(crate) fn slot_shutting_down() -> bool {
-    CURRENT_SLOT.with(|cell| {
+    CURRENT_CONTEXT.with(|cell| {
         cell.borrow()
-            .shutting_down
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
+            .cancel
+            .as_deref()
+            .is_some_and(CancelSignal::is_cancelled)
     })
 }
 
-/// Returns `true` when the calling thread has a slot shutdown flag attached to its [`SlotContext`].
-pub(crate) fn has_slot_shutdown() -> bool {
-    CURRENT_SLOT.with(|cell| cell.borrow().shutting_down.is_some())
-}
-
-/// Unpacked payload delivered for one logical `EpochSlot` (either the initial `--launch` slot or a
+/// Unpacked payload delivered for one logical epoch (either the initial `--launch` epoch or a
 /// subsequent `ToHost::SpawnEpoch` frame).
 pub(crate) struct SpawnPayload {
     pub(crate) launch: EngineArgs,
@@ -266,7 +405,7 @@ pub(crate) struct SpawnPayload {
 }
 
 impl SpawnPayload {
-    /// Creates a payload for the initial `--launch` slot (whose world listeners, if any, were
+    /// Creates a payload for the initial `--launch` epoch (whose world listeners, if any, were
     /// already inherited via `launch.world.inherited` by the daemon).
     pub(crate) fn initial(launch: EngineArgs) -> Self {
         Self {
@@ -278,7 +417,7 @@ impl SpawnPayload {
     }
 
     /// Commits any attached `SCM_RIGHTS` world listener fds into `launch.world.inherited` right
-    /// before launching the slot thread so validation failures never leak descriptors.
+    /// before launching the epoch thread so validation failures never leak descriptors.
     pub(crate) fn into_parts(mut self) -> (EngineArgs, Option<Connection>, Option<Connection>) {
         if self.inherited_world.len() == 2
             && let Some(world) = self.launch.world.as_mut()
@@ -295,38 +434,39 @@ impl SpawnPayload {
     }
 }
 
-/// Running handle for one active `EpochSlot` tracked by `EngineHost`.
-pub(crate) struct SlotHandle {
+/// Running handle for one active epoch tracked by [`Process`].
+pub(crate) struct Epoch {
     pub(crate) inbox: Sender<Input>,
-    /// Flipped synchronously by `EngineHost` before queuing [`Input::Terminate`] so the slot's
-    /// [`crate::executor::peers::Liveness`] suppresses spurious peer-loss errors during the
-    /// microsecond wakeup window between `StopEpoch` delivery and `Control` polling its inbox.
-    pub(crate) shutting_down: Arc<AtomicBool>,
+    /// Shared event-driven cancellation primitive triggered synchronously before queuing
+    /// [`Input::Terminate`] so peer liveness suppresses spurious disconnects and in-flight host
+    /// collectives unwind immediately via `eventfd`.
+    pub(crate) cancel: Arc<CancelSignal>,
     pub(crate) thread: JoinHandle<()>,
 }
 
-/// Terminal notification delivered by an `EpochSlot` thread when its `MainProcess` finishes.
-pub(crate) struct SlotDone {
+/// Terminal notification delivered by an epoch thread when its control loop finishes.
+pub(crate) struct EpochExit {
+    pub(crate) deployment: String,
     pub(crate) engine: u64,
     pub(crate) epoch: u64,
     pub(crate) code: i32,
     pub(crate) reason: String,
     pub(crate) sticky_fault: bool,
-    /// Started `Engine` kept alive (never dropped on a sticky fault) until the host exits via
+    /// Started `Engine` kept alive (never dropped on a sticky fault) until the process exits via
     /// `_exit(1)` so wedged worker/device threads are never joined during fault teardown.
     pub(crate) wedged_engine: Option<Box<super::Engine>>,
 }
 
-/// Failure outcome returned by [`run_with_runtime`].
-pub(crate) struct HostFault {
+/// Failure outcome returned by [`Process::run_with_runtime`].
+pub(crate) struct ProcessFault {
     pub(crate) reason: String,
     pub(crate) sticky_fault: bool,
     pub(crate) _wedged_engine: Option<Box<super::Engine>>,
 }
 
-impl std::fmt::Debug for HostFault {
+impl std::fmt::Debug for ProcessFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HostFault")
+        f.debug_struct("ProcessFault")
             .field("reason", &self.reason)
             .field("sticky_fault", &self.sticky_fault)
             .field("has_wedged_engine", &self._wedged_engine.is_some())
@@ -334,10 +474,10 @@ impl std::fmt::Debug for HostFault {
     }
 }
 
-enum HostEvent {
+enum ProcessEvent {
     Control(ToHost, Vec<OwnedFd>),
     ControlClosed,
-    SlotDone(SlotDone),
+    EpochExited(EpochExit),
     Terminate,
 }
 
@@ -479,480 +619,616 @@ fn send_from_host(control_writer: &mut Option<Connection>, kind: from_host::Kind
     }
 }
 
-/// Runs the resident `EngineHost` event loop over an already-opened [`DeviceRuntime`] and a
-/// pluggable slot spawner.
-///
-/// Used directly by [`run_host`] in production and by pure-CPU unit tests with `MockRuntime` +
-/// `UnixStream::pair()`.
-pub(crate) fn run_with_runtime<F>(
-    runtime: Arc<dyn DeviceRuntime>,
-    initial_launch: EngineArgs,
+/// Paired reader and writer halves of `--host-control` after `HostHello` has been delivered.
+struct GreetedControl {
+    reader: Connection,
+    writer: Connection,
+}
+
+/// Splits `host_control` and delivers `HostHello` immediately so the daemon observes host
+/// liveness before CUDA primary context retention or device runtime initialization runs.
+fn greet_control(
     host_control: Option<Connection>,
-    install_sigterm: bool,
-    mut spawn_slot: F,
-) -> std::result::Result<(), HostFault>
-where
-    F: FnMut(
-        SpawnPayload,
-        Arc<dyn DeviceRuntime>,
-        ops::SourceScope,
-        Sender<SlotDone>,
-    ) -> Result<SlotHandle>,
-{
-    let device_buffers = Arc::new(DeviceBufferRegistry::new());
-    let slot_models: SlotModelMap = Arc::new(Mutex::new(HashMap::new()));
-    let _runtime_scope = {
-        let mut ctx = SlotContext::current();
-        ctx.runtime = Some(Arc::clone(&runtime));
-        ctx.device_buffers = Some(Arc::clone(&device_buffers));
-        ctx.slot_models = Some(Arc::clone(&slot_models));
-        ctx.enter()
+    initial_engine: u64,
+) -> std::result::Result<Option<GreetedControl>, ProcessFault> {
+    let Some(control) = host_control else {
+        return Ok(None);
     };
-    let (events_tx, events_rx): (Sender<HostEvent>, Receiver<HostEvent>) =
-        crossbeam_channel::unbounded();
-
-    let _sigterm_watch = if install_sigterm {
-        let tx = events_tx.clone();
-        match service::SignalWatch::once(libc::SIGTERM, "host-sigterm-watch", move || {
-            let _ = tx.send(HostEvent::Terminate);
-        }) {
-            Ok(watch) => Some(watch),
-            Err(error) => {
-                tracing::warn!(%error, "failed to install host SIGTERM watcher");
-                None
-            }
-        }
-    } else {
-        None
+    let mut writer = control.writer().map_err(|error| ProcessFault {
+        reason: format!("duplicating --host-control socket writer: {error}"),
+        sticky_fault: false,
+        _wedged_engine: None,
+    })?;
+    let hello = FromHost {
+        kind: Some(from_host::Kind::Hello(HostHello {
+            oldest: proto::ENGINE_INTERFACE.oldest(),
+            newest: proto::ENGINE_INTERFACE.newest(),
+            build: builder::sysroot::engine_build(),
+            initial_engine,
+        })),
     };
+    if let Err(error) = writer.deliver(&hello) {
+        tracing::warn!(%error, "sending HostHello over --host-control failed");
+    }
+    Ok(Some(GreetedControl {
+        reader: control,
+        writer,
+    }))
+}
 
-    let (slot_done_tx, slot_done_rx): (Sender<SlotDone>, Receiver<SlotDone>) =
-        crossbeam_channel::unbounded();
-    let forward_tx = events_tx.clone();
-    let slot_done_forwarder = std::thread::Builder::new()
-        .name("host-slot-done".to_owned())
-        .spawn(move || {
-            for done in slot_done_rx {
-                if forward_tx.send(HostEvent::SlotDone(done)).is_err() {
-                    return;
+/// Resident OS-process supervisor owning the shared [`DeviceRuntime`] and multiplexing one or
+/// more concurrent [`Epoch`] instances over `--host-control`.
+pub(crate) struct Process;
+
+impl Process {
+    /// Runs the resident [`Process`] event loop over an already-opened [`DeviceRuntime`] and a
+    /// pluggable epoch spawner.
+    ///
+    /// Used directly by pure-CPU unit tests with `MockRuntime` + `UnixStream::pair()`.
+    #[cfg(test)]
+    pub(crate) fn run_with_runtime<F>(
+        runtime: Arc<dyn DeviceRuntime>,
+        initial_launch: EngineArgs,
+        host_control: Option<Connection>,
+        install_sigterm: bool,
+        spawn_epoch: F,
+    ) -> std::result::Result<(), ProcessFault>
+    where
+        F: FnMut(
+            SpawnPayload,
+            Arc<dyn DeviceRuntime>,
+            ops::SourceScope,
+            Sender<EpochExit>,
+        ) -> Result<Epoch>,
+    {
+        let greeted = greet_control(host_control, initial_launch.engine)?;
+        Self::run_with_greeted_control(
+            runtime,
+            initial_launch,
+            greeted,
+            install_sigterm,
+            spawn_epoch,
+        )
+    }
+
+    /// Runs the resident [`Process`] event loop over a pre-greeted `--host-control` channel and
+    /// an already-opened [`DeviceRuntime`].
+    fn run_with_greeted_control<F>(
+        runtime: Arc<dyn DeviceRuntime>,
+        initial_launch: EngineArgs,
+        greeted_control: Option<GreetedControl>,
+        install_sigterm: bool,
+        mut spawn_epoch: F,
+    ) -> std::result::Result<(), ProcessFault>
+    where
+        F: FnMut(
+            SpawnPayload,
+            Arc<dyn DeviceRuntime>,
+            ops::SourceScope,
+            Sender<EpochExit>,
+        ) -> Result<Epoch>,
+    {
+        let device_buffers = Arc::new(DeviceBufferRegistry::new());
+        let epoch_models: EpochModelMap = Arc::new(Mutex::new(HashMap::new()));
+        let _runtime_scope = {
+            let mut ctx = SlotContext::current();
+            ctx.runtime = Some(Arc::clone(&runtime));
+            ctx.device_buffers = Some(Arc::clone(&device_buffers));
+            ctx.epoch_models = Some(Arc::clone(&epoch_models));
+            ctx.enter()
+        };
+        let (events_tx, events_rx): (Sender<ProcessEvent>, Receiver<ProcessEvent>) =
+            crossbeam_channel::unbounded();
+
+        let _sigterm_watch = if install_sigterm {
+            let tx = events_tx.clone();
+            match service::SignalWatch::once(libc::SIGTERM, "host-sigterm-watch", move || {
+                let _ = tx.send(ProcessEvent::Terminate);
+            }) {
+                Ok(watch) => Some(watch),
+                Err(error) => {
+                    tracing::warn!(%error, "failed to install process SIGTERM watcher");
+                    None
                 }
             }
-        })
-        .map_err(|error| HostFault {
-            reason: format!("spawning host slot-done forwarder thread: {error}"),
-            sticky_fault: false,
-            _wedged_engine: None,
-        })?;
-
-    let mut slots: HashMap<u64, SlotHandle> = HashMap::new();
-    let mut slot_deployments: HashMap<u64, String> = HashMap::new();
-    let initial_engine = initial_launch.engine;
-    let initial_deployment = initial_launch.deployment.clone();
-    let initial_epoch = initial_launch.epoch;
-    lock(&slot_models).insert(
-        (initial_deployment.clone(), initial_epoch),
-        SlotModelSignature::of(&initial_launch.engine_config),
-    );
-    let initial_scope = ops::SourceScope::new();
-    let initial_handle = spawn_slot(
-        SpawnPayload::initial(initial_launch),
-        Arc::clone(&runtime),
-        initial_scope,
-        slot_done_tx.clone(),
-    )
-    .map_err(|error| {
-        lock(&slot_models).remove(&(initial_deployment.clone(), initial_epoch));
-        HostFault {
-            reason: format!("spawning initial epoch slot {initial_engine}: {error:#}"),
-            sticky_fault: false,
-            _wedged_engine: None,
-        }
-    })?;
-    slots.insert(initial_engine, initial_handle);
-    slot_deployments.insert(initial_engine, initial_deployment);
-
-    let mut control_writer: Option<Connection> = None;
-    let mut control_reader: Option<JoinHandle<()>> = None;
-    if let Some(mut control) = host_control {
-        let mut writer = control.writer().map_err(|error| HostFault {
-            reason: format!("duplicating --host-control socket writer: {error}"),
-            sticky_fault: false,
-            _wedged_engine: None,
-        })?;
-        let hello = FromHost {
-            kind: Some(from_host::Kind::Hello(HostHello {
-                oldest: proto::ENGINE_INTERFACE.oldest(),
-                newest: proto::ENGINE_INTERFACE.newest(),
-                build: builder::sysroot::engine_build(),
-                initial_engine,
-            })),
+        } else {
+            None
         };
-        if let Err(error) = writer.deliver(&hello) {
-            tracing::warn!(%error, "sending HostHello over --host-control failed");
-        }
-        control_writer = Some(writer);
 
-        let reader_tx = events_tx.clone();
-        let reader = std::thread::Builder::new()
-            .name("host-control-reader".to_owned())
+        let (epoch_exit_tx, epoch_exit_rx): (Sender<EpochExit>, Receiver<EpochExit>) =
+            crossbeam_channel::unbounded();
+        let forward_tx = events_tx.clone();
+        let exit_forwarder = std::thread::Builder::new()
+            .name("host-epoch-exit".to_owned())
             .spawn(move || {
-                loop {
-                    match control.recv_next_with::<ToHost>() {
-                        Ok((message, fds)) => {
-                            if reader_tx.send(HostEvent::Control(message, fds)).is_err() {
-                                return;
-                            }
-                        }
-                        Err(error) => {
-                            tracing::info!(
-                                %error,
-                                "host-control reader stopped; active epoch slots continue until \
-                                 natural exit"
-                            );
-                            let _ = reader_tx.send(HostEvent::ControlClosed);
-                            return;
-                        }
+                for done in epoch_exit_rx {
+                    if forward_tx.send(ProcessEvent::EpochExited(done)).is_err() {
+                        return;
                     }
                 }
             })
-            .map_err(|error| HostFault {
-                reason: format!("spawning host-control reader thread: {error}"),
+            .map_err(|error| ProcessFault {
+                reason: format!("spawning epoch-exit forwarder thread: {error}"),
                 sticky_fault: false,
                 _wedged_engine: None,
             })?;
-        control_reader = Some(reader);
-    }
 
-    let mut exiting = false;
-    let mut sticky_faulted = false;
+        let (mut control_writer, control_reader_conn) = match greeted_control {
+            Some(GreetedControl { reader, writer }) => (Some(writer), Some(reader)),
+            None => (None, None),
+        };
 
-    while let Ok(event) = events_rx.recv() {
-        match event {
-            HostEvent::ControlClosed => {
-                // Daemon hot-restart closes the control socket while serving epochs stay live:
-                // stop accepting new SpawnEpochs, never kill active slots.
-                control_writer = None;
-            }
-            HostEvent::Terminate => {
-                tracing::info!(
-                    active_slots = slots.len(),
-                    "EngineHost received SIGTERM; broadcasting orderly stop to all active slots"
+        let mut epochs: HashMap<EpochKey, Epoch> = HashMap::new();
+        let initial_engine = initial_launch.engine;
+        let initial_key: EpochKey = (
+            initial_launch.deployment.clone(),
+            initial_launch.epoch,
+            initial_engine,
+        );
+        lock(&epoch_models).insert(
+            initial_key.clone(),
+            ModelSignature::of(&initial_launch.engine_config),
+        );
+        let initial_scope = ops::SourceScope::new();
+        let initial_epoch = match spawn_epoch(
+            SpawnPayload::initial(initial_launch),
+            Arc::clone(&runtime),
+            initial_scope,
+            epoch_exit_tx.clone(),
+        ) {
+            Ok(epoch) => epoch,
+            Err(error) => {
+                lock(&epoch_models).remove(&initial_key);
+                let reason = format!("spawning initial epoch {initial_engine}: {error:#}");
+                send_from_host(
+                    &mut control_writer,
+                    from_host::Kind::EpochExited(EpochExited {
+                        engine: initial_engine,
+                        code: 1,
+                        reason: reason.clone(),
+                        sticky_fault: false,
+                    }),
                 );
-                exiting = true;
-                for slot in slots.values() {
-                    slot.shutting_down.store(true, Ordering::Release);
-                    let _ = slot.inbox.send(Input::Terminate);
+                if let Some(writer) = control_writer.take() {
+                    writer.shutdown();
                 }
+                drop(control_reader_conn);
+                drop(epoch_exit_tx);
+                let _ = exit_forwarder.join();
+                return Err(ProcessFault {
+                    reason,
+                    sticky_fault: false,
+                    _wedged_engine: None,
+                });
             }
-            HostEvent::Control(message, fds) => match message.kind {
-                Some(to_host::Kind::SpawnEpoch(req)) => {
-                    let request_id = req.request_id;
-                    let engine = req.engine;
-                    if exiting || sticky_faulted {
-                        drop(fds);
-                        send_from_host(
-                            &mut control_writer,
-                            from_host::Kind::EpochSpawned(EpochSpawned {
-                                request_id,
-                                engine,
-                                error: "host is exiting and cannot accept new epoch slots"
-                                    .to_owned(),
-                            }),
-                        );
-                        continue;
+        };
+        epochs.insert(initial_key, initial_epoch);
+
+        let mut control_reader: Option<JoinHandle<()>> = None;
+        if let Some(mut reader) = control_reader_conn {
+            let reader_tx = events_tx.clone();
+            let thread = std::thread::Builder::new()
+                .name("host-control-reader".to_owned())
+                .spawn(move || {
+                    loop {
+                        match reader.recv_next_with::<ToHost>() {
+                            Ok((message, fds)) => {
+                                if reader_tx.send(ProcessEvent::Control(message, fds)).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                tracing::info!(
+                                    %error,
+                                    "host-control reader stopped; active epochs continue until \
+                                     natural exit"
+                                );
+                                let _ = reader_tx.send(ProcessEvent::ControlClosed);
+                                return;
+                            }
+                        }
                     }
-                    let health = runtime.health();
-                    if !health.is_healthy() {
-                        sticky_faulted = true;
-                        drop(fds);
-                        send_from_host(
-                            &mut control_writer,
-                            from_host::Kind::EpochSpawned(EpochSpawned {
-                                request_id,
-                                engine,
-                                error: format!("host device runtime has sticky fault: {health:?}"),
-                            }),
-                        );
-                        continue;
+                })
+                .map_err(|error| ProcessFault {
+                    reason: format!("spawning host-control reader thread: {error}"),
+                    sticky_fault: false,
+                    _wedged_engine: None,
+                })?;
+            control_reader = Some(thread);
+        }
+
+        let mut exiting = false;
+        let mut sticky_faulted = false;
+
+        while let Ok(event) = events_rx.recv() {
+            match event {
+                ProcessEvent::ControlClosed => {
+                    // Daemon hot-restart closes the control socket while serving epochs stay live:
+                    // stop accepting new SpawnEpochs, never kill active epochs.
+                    control_writer = None;
+                }
+                ProcessEvent::Terminate => {
+                    tracing::info!(
+                        active_epochs = epochs.len(),
+                        "engine process received SIGTERM; broadcasting orderly stop to active epochs"
+                    );
+                    exiting = true;
+                    for epoch in epochs.values() {
+                        epoch.cancel.trigger();
+                        let _ = epoch.inbox.send(Input::Terminate);
                     }
-                    let payload = match parse_spawn_epoch(req, fds) {
-                        Ok(payload) => payload,
-                        Err(error) => {
+                }
+                ProcessEvent::Control(message, fds) => match message.kind {
+                    Some(to_host::Kind::SpawnEpoch(req)) => {
+                        let request_id = req.request_id;
+                        let engine = req.engine;
+                        if exiting || sticky_faulted {
+                            drop(fds);
                             send_from_host(
                                 &mut control_writer,
                                 from_host::Kind::EpochSpawned(EpochSpawned {
                                     request_id,
                                     engine,
-                                    error: format!("{error:#}"),
+                                    error: "process is exiting and cannot accept new epochs"
+                                        .to_owned(),
                                 }),
                             );
                             continue;
                         }
-                    };
-                    let target_engine = payload.launch.engine;
-                    if slots.contains_key(&target_engine) {
-                        send_from_host(
-                            &mut control_writer,
-                            from_host::Kind::EpochSpawned(EpochSpawned {
-                                request_id,
-                                engine: target_engine,
-                                error: format!(
-                                    "epoch slot {target_engine} is already active in this host"
-                                ),
-                            }),
-                        );
-                        continue;
-                    }
-
-                    let target_deployment = payload.launch.deployment.clone();
-                    let target_epoch = payload.launch.epoch;
-                    let target_sig = SlotModelSignature::of(&payload.launch.engine_config);
-                    lock(&slot_models)
-                        .insert((target_deployment.clone(), target_epoch), target_sig);
-                    let scope = ops::SourceScope::new();
-                    match spawn_slot(payload, Arc::clone(&runtime), scope, slot_done_tx.clone()) {
-                        Ok(handle) => {
-                            slots.insert(target_engine, handle);
-                            slot_deployments.insert(target_engine, target_deployment);
-                            send_from_host(
-                                &mut control_writer,
-                                from_host::Kind::EpochSpawned(EpochSpawned {
-                                    request_id,
-                                    engine: target_engine,
-                                    error: String::new(),
-                                }),
-                            );
-                        }
-                        Err(error) => {
-                            lock(&slot_models).remove(&(target_deployment, target_epoch));
-                            send_from_host(
-                                &mut control_writer,
-                                from_host::Kind::EpochSpawned(EpochSpawned {
-                                    request_id,
-                                    engine: target_engine,
-                                    error: format!("{error:#}"),
-                                }),
-                            );
-                        }
-                    }
-                }
-                Some(to_host::Kind::StopEpoch(stop)) => {
-                    if let Some(slot) = slots.get(&stop.engine) {
-                        tracing::info!(
-                            engine = stop.engine,
-                            reason = %stop.reason,
-                            "stopping epoch slot inside EngineHost"
-                        );
-                        slot.shutting_down.store(true, Ordering::Release);
-                        let _ = slot.inbox.send(Input::Terminate);
-                    } else {
-                        tracing::debug!(
-                            engine = stop.engine,
-                            "ignoring StopEpoch for already-exited slot"
-                        );
-                    }
-                }
-                None => {}
-            },
-            HostEvent::SlotDone(done) => {
-                let removed = slots.remove(&done.engine);
-                if let Some(deployment) = slot_deployments.remove(&done.engine) {
-                    lock(&slot_models).remove(&(deployment.clone(), done.epoch));
-                    crate::scheduler::prefix_seed::unregister_epoch(&deployment, done.epoch);
-                }
-
-                let health = runtime.health();
-                let is_sticky = done.sticky_fault || !health.is_healthy();
-                if is_sticky {
-                    let reason = if !done.reason.is_empty() {
-                        done.reason
-                    } else {
-                        format!("host runtime entered sticky gpu fault: {health:?}")
-                    };
-                    let code = if done.code != 0 { done.code } else { 1 };
-                    send_from_host(
-                        &mut control_writer,
-                        from_host::Kind::EpochExited(EpochExited {
-                            engine: done.engine,
-                            code,
-                            reason: reason.clone(),
-                            sticky_fault: true,
-                        }),
-                    );
-                    if let Some(writer) = control_writer.take() {
-                        writer.shutdown();
-                    }
-                    state_shared_memory();
-                    // Do not join potentially wedged slot threads or call `reset_devices_on_exit`
-                    // on a sticky device fault; return immediately so the host process exits.
-                    return Err(HostFault {
-                        reason,
-                        sticky_fault: true,
-                        _wedged_engine: done.wedged_engine,
-                    });
-                }
-
-                if let Some(handle) = removed {
-                    let _ = handle.thread.join();
-                }
-                if done.code != 0 && !slots.is_empty() {
-                    tracing::warn!(
-                        engine = done.engine,
-                        epoch = done.epoch,
-                        remaining_slots = slots.len(),
-                        reason = %done.reason,
-                        "failed epoch slot retired cleanly without tainting EngineHost; active \
-                         sibling slots continue serving"
-                    );
-                }
-                send_from_host(
-                    &mut control_writer,
-                    from_host::Kind::EpochExited(EpochExited {
-                        engine: done.engine,
-                        code: done.code,
-                        reason: done.reason.clone(),
-                        sticky_fault: false,
-                    }),
-                );
-
-                if slots.is_empty() {
-                    // Reject any SpawnEpoch already queued in `events_rx` before closing the
-                    // control channel so the daemon immediately falls back to spawning a fresh
-                    // host without racing on EOF.
-                    while let Ok(queued) = events_rx.try_recv() {
-                        if let HostEvent::Control(
-                            ToHost {
-                                kind: Some(to_host::Kind::SpawnEpoch(req)),
-                            },
-                            fds,
-                        ) = queued
-                        {
+                        let health = runtime.health();
+                        if !health.is_healthy() {
+                            sticky_faulted = true;
                             drop(fds);
                             send_from_host(
                                 &mut control_writer,
                                 from_host::Kind::EpochSpawned(EpochSpawned {
-                                    request_id: req.request_id,
-                                    engine: req.engine,
-                                    error: "host is exiting after last epoch slot retired"
-                                        .to_owned(),
+                                    request_id,
+                                    engine,
+                                    error: format!("device runtime has sticky fault: {health:?}"),
                                 }),
+                            );
+                            continue;
+                        }
+                        let payload = match parse_spawn_epoch(req, fds) {
+                            Ok(payload) => payload,
+                            Err(error) => {
+                                send_from_host(
+                                    &mut control_writer,
+                                    from_host::Kind::EpochSpawned(EpochSpawned {
+                                        request_id,
+                                        engine,
+                                        error: format!("{error:#}"),
+                                    }),
+                                );
+                                continue;
+                            }
+                        };
+                        let target_engine = payload.launch.engine;
+                        if epochs.keys().any(|(_, _, id)| *id == target_engine) {
+                            send_from_host(
+                                &mut control_writer,
+                                from_host::Kind::EpochSpawned(EpochSpawned {
+                                    request_id,
+                                    engine: target_engine,
+                                    error: format!(
+                                        "epoch {target_engine} is already active in this process"
+                                    ),
+                                }),
+                            );
+                            continue;
+                        }
+
+                        let target_key: EpochKey = (
+                            payload.launch.deployment.clone(),
+                            payload.launch.epoch,
+                            target_engine,
+                        );
+                        let target_sig = ModelSignature::of(&payload.launch.engine_config);
+                        lock(&epoch_models).insert(target_key.clone(), target_sig);
+                        let scope = ops::SourceScope::new();
+                        match spawn_epoch(
+                            payload,
+                            Arc::clone(&runtime),
+                            scope,
+                            epoch_exit_tx.clone(),
+                        ) {
+                            Ok(handle) => {
+                                epochs.insert(target_key, handle);
+                                send_from_host(
+                                    &mut control_writer,
+                                    from_host::Kind::EpochSpawned(EpochSpawned {
+                                        request_id,
+                                        engine: target_engine,
+                                        error: String::new(),
+                                    }),
+                                );
+                            }
+                            Err(error) => {
+                                lock(&epoch_models).remove(&target_key);
+                                send_from_host(
+                                    &mut control_writer,
+                                    from_host::Kind::EpochSpawned(EpochSpawned {
+                                        request_id,
+                                        engine: target_engine,
+                                        error: format!("{error:#}"),
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    Some(to_host::Kind::StopEpoch(stop)) => {
+                        if let Some(epoch) = epochs
+                            .iter()
+                            .find(|((_, _, id), _)| *id == stop.engine)
+                            .map(|(_, epoch)| epoch)
+                        {
+                            tracing::info!(
+                                engine = stop.engine,
+                                reason = %stop.reason,
+                                "stopping epoch inside resident engine process"
+                            );
+                            epoch.cancel.trigger();
+                            let _ = epoch.inbox.send(Input::Terminate);
+                        } else {
+                            tracing::debug!(
+                                engine = stop.engine,
+                                "ignoring StopEpoch for already-exited epoch"
                             );
                         }
                     }
-                    if let Some(writer) = control_writer.take() {
-                        writer.shutdown();
-                    }
-                    if let Err(error) = runtime.shutdown() {
-                        tracing::warn!(%error, "DeviceRuntime::shutdown reported an error");
-                    }
-                    // SAFETY: every active epoch slot has exited and its control/worker/scheduler
-                    // threads have joined; no device work remains in this process.
-                    if let Err(error) = unsafe { runtime.reset_devices_on_exit() } {
-                        tracing::warn!(
-                            %error,
-                            "DeviceRuntime::reset_devices_on_exit reported an error"
+                    None => {}
+                },
+                ProcessEvent::EpochExited(done) => {
+                    let key: EpochKey = (done.deployment, done.epoch, done.engine);
+                    let removed = epochs.remove(&key);
+                    lock(&epoch_models).remove(&key);
+
+                    let health = runtime.health();
+                    let is_sticky = done.sticky_fault || !health.is_healthy();
+                    if is_sticky {
+                        let reason = if !done.reason.is_empty() {
+                            done.reason
+                        } else {
+                            format!("device runtime entered sticky gpu fault: {health:?}")
+                        };
+                        let code = if done.code != 0 { done.code } else { 1 };
+                        send_from_host(
+                            &mut control_writer,
+                            from_host::Kind::EpochExited(EpochExited {
+                                engine: done.engine,
+                                code,
+                                reason: reason.clone(),
+                                sticky_fault: true,
+                            }),
                         );
-                    }
-                    drop(slot_done_tx);
-                    drop(events_tx);
-                    if let Some(reader) = control_reader.take() {
-                        let _ = reader.join();
-                    }
-                    let _ = slot_done_forwarder.join();
-                    if done.code != 0 {
-                        return Err(HostFault {
-                            reason: done.reason,
-                            sticky_fault: false,
+                        if let Some(writer) = control_writer.take() {
+                            writer.shutdown();
+                        }
+                        state_shared_memory();
+                        // Do not join potentially wedged epoch threads or call
+                        // `reset_devices_on_exit` on a sticky device fault; return immediately so
+                        // the process exits.
+                        return Err(ProcessFault {
+                            reason,
+                            sticky_fault: true,
                             _wedged_engine: done.wedged_engine,
                         });
                     }
-                    return Ok(());
+
+                    if let Some(handle) = removed {
+                        let _ = handle.thread.join();
+                    }
+                    if done.code != 0 && !epochs.is_empty() {
+                        tracing::warn!(
+                            engine = done.engine,
+                            epoch = done.epoch,
+                            remaining_epochs = epochs.len(),
+                            reason = %done.reason,
+                            "failed epoch retired cleanly without tainting process; active \
+                             sibling epochs continue serving"
+                        );
+                    }
+                    send_from_host(
+                        &mut control_writer,
+                        from_host::Kind::EpochExited(EpochExited {
+                            engine: done.engine,
+                            code: done.code,
+                            reason: done.reason.clone(),
+                            sticky_fault: false,
+                        }),
+                    );
+
+                    if epochs.is_empty() {
+                        // Reject any SpawnEpoch already queued in `events_rx` before closing the
+                        // control channel so the daemon immediately falls back to spawning a fresh
+                        // host without racing on EOF.
+                        while let Ok(queued) = events_rx.try_recv() {
+                            if let ProcessEvent::Control(
+                                ToHost {
+                                    kind: Some(to_host::Kind::SpawnEpoch(req)),
+                                },
+                                fds,
+                            ) = queued
+                            {
+                                drop(fds);
+                                send_from_host(
+                                    &mut control_writer,
+                                    from_host::Kind::EpochSpawned(EpochSpawned {
+                                        request_id: req.request_id,
+                                        engine: req.engine,
+                                        error: "process is exiting after last epoch retired"
+                                            .to_owned(),
+                                    }),
+                                );
+                            }
+                        }
+                        if let Some(writer) = control_writer.take() {
+                            writer.shutdown();
+                        }
+                        if let Err(error) = runtime.shutdown() {
+                            tracing::warn!(%error, "DeviceRuntime::shutdown reported an error");
+                        }
+                        // SAFETY: every active epoch has exited and its control/worker/scheduler
+                        // threads have joined; no device work remains in this process.
+                        if let Err(error) = unsafe { runtime.reset_devices_on_exit() } {
+                            tracing::warn!(
+                                %error,
+                                "DeviceRuntime::reset_devices_on_exit reported an error"
+                            );
+                        }
+                        drop(epoch_exit_tx);
+                        drop(events_tx);
+                        if let Some(reader) = control_reader.take() {
+                            let _ = reader.join();
+                        }
+                        let _ = exit_forwarder.join();
+                        if done.code != 0 {
+                            return Err(ProcessFault {
+                                reason: done.reason,
+                                sticky_fault: false,
+                                _wedged_engine: done.wedged_engine,
+                            });
+                        }
+                        return Ok(());
+                    }
                 }
             }
         }
+
+        Ok(())
     }
 
-    Ok(())
-}
-
-/// Runs the production resident `EngineHost` session for `initial_launch` and optional
-/// `--host-control` Unix socketpair `host_control`, returning the terminal outcome without
-/// terminating the OS process.
-///
-/// `command::serve` owns the fast `libc::_exit` boundary so library callers and tests receive a
-/// normal `Result`. On error, the tuple carries `(reason, sticky_fault, wedged_engine)`.
-pub(crate) fn run_host_session(
-    initial_launch: EngineArgs,
-    host_control: Option<Connection>,
-) -> std::result::Result<(), (String, bool, Option<Box<super::Engine>>)> {
-    // A deployment that checks its device interface checks every device operation of the
-    // process, so the ledger starts before the first one.
-    if initial_launch.engine_config.worker.device_check
-        && let Err(error) = platform::trace::check_device_interface()
-            .context("checking the device interface (`worker_config.device_check`)")
+    /// Runs a session using a custom runtime opener so tests can observe that `HostHello` is
+    /// delivered on `--host-control` strictly before device runtime initialization begins.
+    fn run_session_with<R, F>(
+        initial_launch: EngineArgs,
+        host_control: Option<Connection>,
+        install_sigterm: bool,
+        open_runtime: R,
+        spawn_epoch: F,
+    ) -> std::result::Result<(), (String, bool, Option<Box<super::Engine>>)>
+    where
+        R: FnOnce(&EngineArgs) -> Result<Arc<dyn DeviceRuntime>>,
+        F: FnMut(
+            SpawnPayload,
+            Arc<dyn DeviceRuntime>,
+            ops::SourceScope,
+            Sender<EpochExit>,
+        ) -> Result<Epoch>,
     {
-        return Err((format!("{error:#}"), false, None));
+        // Send `HostHello` over `--host-control` immediately before opening CUDA/device runtimes
+        // so the daemon learns host liveness without waiting on driver context retention.
+        let mut greeted = greet_control(host_control, initial_launch.engine)
+            .map_err(|fault| (fault.reason, fault.sticky_fault, fault._wedged_engine))?;
+
+        let runtime = match open_runtime(&initial_launch) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let reason = format!("{error:#}");
+                if let Some(control) = greeted.as_mut() {
+                    let frame = FromHost {
+                        kind: Some(from_host::Kind::EpochExited(EpochExited {
+                            engine: initial_launch.engine,
+                            code: 1,
+                            reason: reason.clone(),
+                            sticky_fault: false,
+                        })),
+                    };
+                    let _ = control.writer.deliver(&frame);
+                    control.writer.shutdown();
+                }
+                return Err((reason, false, None));
+            }
+        };
+
+        Self::run_with_greeted_control(
+            runtime,
+            initial_launch,
+            greeted,
+            install_sigterm,
+            spawn_epoch,
+        )
+        .map_err(|fault| (fault.reason, fault.sticky_fault, fault._wedged_engine))
     }
-    // Every media probe of the process holds to the deployment's bound, whichever request asks.
-    crate::package::media::configure_probes(&initial_launch.engine_config.media);
 
-    let runtime =
-        open_host_runtime(&initial_launch).map_err(|e| (format!("{e:#}"), false, None))?;
+    /// Runs the production resident engine [`Process`] session for `initial_launch` and optional
+    /// `--host-control` Unix socketpair `host_control`, returning the terminal outcome without
+    /// terminating the OS process.
+    ///
+    /// `command::serve` owns the fast `libc::_exit` boundary so library callers and tests receive
+    /// a normal `Result`. On error, the tuple carries `(reason, sticky_fault, wedged_engine)`.
+    pub(crate) fn run_session(
+        initial_launch: EngineArgs,
+        host_control: Option<Connection>,
+    ) -> std::result::Result<(), (String, bool, Option<Box<super::Engine>>)> {
+        // A deployment that checks its device interface checks every device operation of the
+        // process, so the ledger starts before the first one.
+        if initial_launch.engine_config.worker.device_check
+            && let Err(error) = platform::trace::check_device_interface()
+                .context("checking the device interface (`worker_config.device_check`)")
+        {
+            return Err((format!("{error:#}"), false, None));
+        }
+        // Every media probe of the process holds to the deployment's bound, whichever request asks.
+        crate::package::media::configure_probes(&initial_launch.engine_config.media);
 
-    run_with_runtime(
-        runtime,
-        initial_launch,
-        host_control,
-        true,
-        |payload, runtime, source_scope, done_tx| {
-            let (launch, req_conn, proc_conn) = payload.into_parts();
-            let engine = launch.engine;
-            let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded();
-            let slot_inbox = inbox_tx.clone();
-            let shutting_down = Arc::new(AtomicBool::new(false));
-            let slot_shutting_down = Arc::clone(&shutting_down);
-            let mut slot_ctx = SlotContext::current();
-            slot_ctx.source_scope = Some(source_scope);
-            slot_ctx.runtime = Some(runtime);
-            slot_ctx.shutting_down = Some(Arc::clone(&slot_shutting_down));
-            let thread = std::thread::Builder::new()
-                .name(format!("epoch-slot-{engine}"))
-                .spawn(move || {
-                    let done = super::run_slot(
-                        launch,
-                        (req_conn, proc_conn),
-                        slot_ctx,
-                        (inbox_tx, inbox_rx),
-                        slot_shutting_down,
-                    );
-                    let _ = done_tx.send(done);
+        Self::run_session_with(
+            initial_launch,
+            host_control,
+            true,
+            open_host_runtime,
+            |payload, runtime, source_scope, done_tx| {
+                let (launch, req_conn, proc_conn) = payload.into_parts();
+                let engine = launch.engine;
+                let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded();
+                let epoch_inbox = inbox_tx.clone();
+                let cancel = Arc::new(
+                    CancelSignal::new()
+                        .with_context(|| format!("creating cancel signal for epoch {engine}"))?,
+                );
+                let epoch_cancel = Arc::clone(&cancel);
+                let mut ctx = SlotContext::current().with_checkpoint_scope();
+                ctx.source_scope = Some(source_scope);
+                ctx.runtime = Some(runtime);
+                ctx.cancel = Some(Arc::clone(&epoch_cancel));
+                let thread = std::thread::Builder::new()
+                    .name(format!("epoch-{engine}"))
+                    .spawn(move || {
+                        let done = super::run_epoch(
+                            launch,
+                            (req_conn, proc_conn),
+                            ctx,
+                            (inbox_tx, inbox_rx),
+                            epoch_cancel,
+                        );
+                        let _ = done_tx.send(done);
+                    })
+                    .with_context(|| format!("spawning epoch {engine} thread"))?;
+                Ok(Epoch {
+                    inbox: epoch_inbox,
+                    cancel,
+                    thread,
                 })
-                .with_context(|| format!("spawning epoch slot {engine} thread"))?;
-            Ok(SlotHandle {
-                inbox: slot_inbox,
-                shutting_down,
-                thread,
-            })
-        },
-    )
-    .map_err(|fault| (fault.reason, fault.sticky_fault, fault._wedged_engine))
+            },
+        )
+    }
 }
 
-/// Runs the production resident `EngineHost` for `initial_launch` and optional `--host-control`
-/// Unix socketpair `host_control`.
+/// Runs the production resident engine [`Process`] for `initial_launch` and optional
+/// `--host-control` Unix socketpair `host_control`.
 ///
 /// # Errors
 ///
-/// Returns an error when runtime initialization fails or the host exits on a slot or device fault.
-/// Library callers always receive a normal `Result`; the `hlse engine` binary command owns fast
-/// `libc::_exit` termination in [`crate::command`].
+/// Returns an error when runtime initialization fails or the process exits on an epoch or device
+/// fault. Library callers always receive a normal `Result`; the `hlse engine` binary command owns
+/// fast `libc::_exit` termination in [`crate::command`].
 pub fn run_host(initial_launch: EngineArgs, host_control: Option<Connection>) -> Result<()> {
-    match run_host_session(initial_launch, host_control) {
+    match Process::run_session(initial_launch, host_control) {
         Ok(()) => Ok(()),
         Err((reason, true, wedged_engine)) => {
             tracing::error!(
                 error = %reason,
-                "EngineHost encountered a sticky device/slot fault"
+                "engine process encountered a sticky device or epoch fault"
             );
             service::exit_reason::state(&reason);
             state_shared_memory();
@@ -1088,48 +1364,55 @@ mod tests {
         launch1.engine_config.kv_cache.prefix_caching = true;
 
         let (ctx_tx, ctx_rx) = crossbeam_channel::unbounded::<SlotContext>();
+        let (leased_tx, leased_rx) = crossbeam_channel::unbounded::<u64>();
         let rt_host = Arc::clone(&rt_dyn);
         let host_thread = std::thread::spawn(move || {
-            run_with_runtime(
+            Process::run_with_runtime(
                 rt_host,
                 launch1,
                 Some(host_conn),
                 false,
                 move |payload, runtime, scope, done_tx| {
                     let (launch, _, _) = payload.into_parts();
+                    let deployment = launch.deployment.clone();
                     let engine = launch.engine;
                     let epoch = launch.epoch;
                     let (tx, rx) = crossbeam_channel::unbounded();
-                    let shutting_down = Arc::new(AtomicBool::new(false));
-                    let slot_shutting_down = Arc::clone(&shutting_down);
-                    let mut slot_ctx = SlotContext::current();
-                    slot_ctx.source_scope = Some(scope);
-                    slot_ctx.runtime = Some(Arc::clone(&runtime));
-                    let _ = ctx_tx.send(slot_ctx.clone());
+                    let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
+                    let epoch_cancel = Arc::clone(&cancel);
+                    let mut ctx = SlotContext::current();
+                    ctx.source_scope = Some(scope);
+                    ctx.runtime = Some(Arc::clone(&runtime));
+                    ctx.cancel = Some(Arc::clone(&epoch_cancel));
+                    let _ = ctx_tx.send(ctx.clone());
+                    let leased_tx = leased_tx.clone();
                     let thread = std::thread::spawn(move || {
-                        let _ctx = slot_ctx.enter();
+                        let _ctx = ctx.enter();
                         assert!(has_runtime());
                         assert!(current_device_buffers().is_some());
                         assert!(ops::current_scope().is_some());
-                        // Lease one physical slab for this epoch slot; dropping the lease on slot
+                        // Lease one physical slab for this epoch; dropping the lease on epoch
                         // exit returns it to `SlabPool` with zero driver deallocations.
                         let _lease = runtime
                             .slab_pool()
                             .acquire_slabs(EpochId(epoch), DeviceId(0), 1)
-                            .expect("acquire slab for epoch slot");
-                        // Wait until StopEpoch sends Input::Terminate; `shutting_down` must
-                        // already be set synchronously by `EngineHost` before the wakeup arrives.
+                            .expect("acquire slab for epoch");
+                        let _ = leased_tx.send(engine);
+                        // Wait until StopEpoch sends Input::Terminate; `cancel` must already be
+                        // triggered synchronously by `Process` before the wakeup arrives.
                         while let Ok(input) = rx.recv() {
                             if matches!(input, Input::Terminate) {
                                 assert!(
-                                    slot_shutting_down.load(Ordering::Acquire),
-                                    "EngineHost must flip shutting_down synchronously before \
-                                     queuing Input::Terminate"
+                                    epoch_cancel.is_cancelled(),
+                                    "Process must trigger cancel synchronously before queuing \
+                                     Input::Terminate"
                                 );
+                                assert!(slot_shutting_down());
                                 break;
                             }
                         }
-                        let _ = done_tx.send(SlotDone {
+                        let _ = done_tx.send(EpochExit {
+                            deployment,
                             engine,
                             epoch,
                             code: 0,
@@ -1138,9 +1421,9 @@ mod tests {
                             wedged_engine: None,
                         });
                     });
-                    Ok(SlotHandle {
+                    Ok(Epoch {
                         inbox: tx,
-                        shutting_down,
+                        cancel,
                         thread,
                     })
                 },
@@ -1160,7 +1443,7 @@ mod tests {
             other => panic!("expected HostHello, got {other:?}"),
         }
 
-        // 2. Spawn EpochSlot 2 via sealed memfd over SCM_RIGHTS.
+        // 2. Spawn Epoch 2 via sealed memfd over SCM_RIGHTS.
         let mut launch2 = test_launch(2, 20);
         launch2.deployment = "test-deployment-coexist".to_owned();
         launch2.engine_config.kv_cache.prefix_caching = true;
@@ -1197,13 +1480,13 @@ mod tests {
             other => panic!("expected EpochSpawned, got {other:?}"),
         }
 
-        // Wait briefly for both slots to hold their leased slabs.
-        for _ in 0..100 {
-            if rt.slab_pool().stats(DeviceId(0)).leased_slabs == 2 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // Wait deterministically for both epochs to hold their leased slabs.
+        let _ = leased_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first epoch leased slab");
+        let _ = leased_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second epoch leased slab");
         assert_eq!(rt.slab_pool().stats(DeviceId(0)).leased_slabs, 2);
         assert_eq!(
             rt.slab_pool().epoch_bytes(EpochId(10), DeviceId(0)),
@@ -1213,19 +1496,19 @@ mod tests {
             rt.slab_pool().epoch_bytes(EpochId(20), DeviceId(0)),
             slab_bytes
         );
-        // Outside the host's SlotContext, neither runtime nor slot_models leak globally.
+        // Outside the process's SlotContext, neither runtime nor epoch models leak globally.
         assert!(!has_runtime());
         assert!(!slots_prefix_compatible("test-deployment-coexist", 10, 20));
         let host_ctx = ctx_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("host slot context");
+            .expect("process epoch context");
         {
             let _entered = host_ctx.enter();
             assert!(slots_prefix_compatible("test-deployment-coexist", 10, 20));
         }
         assert!(!rt.was_reset());
 
-        // 3. Stop Slot 1 (non-last): runtime MUST NOT reset; Slot 1's slab returns to free list.
+        // 3. Stop Epoch 1 (non-last): runtime MUST NOT reset; Epoch 1's slab returns to free list.
         daemon
             .deliver(&ToHost {
                 kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
@@ -1249,7 +1532,7 @@ mod tests {
         }
         assert!(
             !rt.was_reset(),
-            "non-last slot exit must NEVER reset DeviceRuntime"
+            "non-last epoch exit must NEVER reset DeviceRuntime"
         );
         assert_eq!(rt.slab_pool().epoch_bytes(EpochId(10), DeviceId(0)), 0);
         assert_eq!(
@@ -1262,7 +1545,7 @@ mod tests {
             assert!(!slots_prefix_compatible("test-deployment-coexist", 10, 20));
         }
 
-        // 4. Stop Slot 2 (last): runtime MUST reset cleanly and host thread exits Ok(()).
+        // 4. Stop Epoch 2 (last): runtime MUST reset cleanly and process thread exits Ok(()).
         daemon
             .deliver(&ToHost {
                 kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
@@ -1287,9 +1570,9 @@ mod tests {
 
         host_thread
             .join()
-            .expect("join host thread")
-            .expect("host exited cleanly");
-        assert!(rt.was_reset(), "last slot exit MUST reset DeviceRuntime");
+            .expect("join process thread")
+            .expect("process exited cleanly");
+        assert!(rt.was_reset(), "last epoch exit MUST reset DeviceRuntime");
         assert_eq!(rt.slab_pool().stats(DeviceId(0)).total_slabs, 0);
     }
 
@@ -1304,13 +1587,14 @@ mod tests {
         let fault_rt = Arc::clone(&rt);
         let rt_host = Arc::clone(&rt_dyn);
         let host_thread = std::thread::spawn(move || {
-            run_with_runtime(
+            Process::run_with_runtime(
                 rt_host,
                 test_launch(1, 10),
                 Some(host_conn),
                 false,
                 move |payload, _runtime, _scope, done_tx| {
                     let (launch, _, _) = payload.into_parts();
+                    let deployment = launch.deployment.clone();
                     let engine = launch.engine;
                     let epoch = launch.epoch;
                     let (tx, rx) = crossbeam_channel::unbounded();
@@ -1318,7 +1602,8 @@ mod tests {
                     let thread = std::thread::spawn(move || {
                         let _ = rx.recv();
                         fault_rt.inject_fault(DeviceId(0), "synthetic CUDA illegal address");
-                        let _ = done_tx.send(SlotDone {
+                        let _ = done_tx.send(EpochExit {
+                            deployment,
                             engine,
                             epoch,
                             code: 1,
@@ -1327,9 +1612,9 @@ mod tests {
                             wedged_engine: None,
                         });
                     });
-                    Ok(SlotHandle {
+                    Ok(Epoch {
                         inbox: tx,
-                        shutting_down: Arc::new(AtomicBool::new(false)),
+                        cancel: Arc::new(CancelSignal::new().expect("cancel signal")),
                         thread,
                     })
                 },
@@ -1341,7 +1626,7 @@ mod tests {
             .expect("recv HostHello")
             .expect("HostHello");
 
-        // Trigger the slot fault via StopEpoch wakeup.
+        // Trigger the epoch fault via StopEpoch wakeup.
         daemon
             .deliver(&ToHost {
                 kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
@@ -1367,8 +1652,8 @@ mod tests {
 
         let fault = host_thread
             .join()
-            .expect("join host thread")
-            .expect_err("sticky fault must return Err(HostFault)");
+            .expect("join process thread")
+            .expect_err("sticky fault must return Err(ProcessFault)");
         assert!(fault.sticky_fault);
         assert!(
             !rt.was_reset(),
@@ -1381,29 +1666,33 @@ mod tests {
         let rt = mock_runtime();
         let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
         let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut daemon_probe = daemon_sock.try_clone().expect("clone daemon socket");
         let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
         let host_conn = Connection::new(host_sock).expect("host Connection");
 
-        let release_slot1 = Arc::new(AtomicBool::new(false));
-        let release_slot1_child = Arc::clone(&release_slot1);
+        let release_epoch1 = Arc::new(CancelSignal::new().expect("release signal"));
+        let release_epoch1_child = Arc::clone(&release_epoch1);
 
         let rt_host = Arc::clone(&rt_dyn);
         let host_thread = std::thread::spawn(move || {
-            run_with_runtime(
+            Process::run_with_runtime(
                 rt_host,
                 test_launch(1, 10),
                 Some(host_conn),
                 false,
                 move |payload, _runtime, _scope, done_tx| {
                     let (launch, _, _) = payload.into_parts();
+                    let deployment = launch.deployment.clone();
                     let engine = launch.engine;
                     let epoch = launch.epoch;
                     let (tx, _rx) = crossbeam_channel::unbounded();
-                    let release = Arc::clone(&release_slot1_child);
+                    let release = Arc::clone(&release_epoch1_child);
+                    let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
                     let thread = std::thread::spawn(move || {
                         if engine == 2 {
                             // Clean start failure before Engine existed (e.g. claim refused).
-                            let _ = done_tx.send(SlotDone {
+                            let _ = done_tx.send(EpochExit {
+                                deployment,
                                 engine,
                                 epoch,
                                 code: 1,
@@ -1413,10 +1702,9 @@ mod tests {
                             });
                             return;
                         }
-                        while !release.load(Ordering::Acquire) {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        let _ = done_tx.send(SlotDone {
+                        release.wait();
+                        let _ = done_tx.send(EpochExit {
+                            deployment,
                             engine,
                             epoch,
                             code: 0,
@@ -1425,9 +1713,9 @@ mod tests {
                             wedged_engine: None,
                         });
                     });
-                    Ok(SlotHandle {
+                    Ok(Epoch {
                         inbox: tx,
-                        shutting_down: Arc::new(AtomicBool::new(false)),
+                        cancel,
                         thread,
                     })
                 },
@@ -1439,7 +1727,7 @@ mod tests {
             .expect("recv HostHello")
             .expect("HostHello");
 
-        // Spawn Slot 2 (inline JSON fallback), which fails cleanly without sticky fault.
+        // Spawn Epoch 2 (inline JSON fallback), which fails cleanly without sticky fault.
         let launch2 = test_launch(2, 20);
         daemon
             .deliver(&ToHost {
@@ -1476,20 +1764,38 @@ mod tests {
             other => panic!("expected clean EpochExited(2), got {other:?}"),
         }
 
-        // Simulate daemon hot-restart closing `--host-control` while Slot 1 is still active.
+        // Simulate daemon hot-restart closing `--host-control` while Epoch 1 is still active:
+        // half-closing the write side delivers EOF to `host-control-reader`, which causes the
+        // process loop to process `ControlClosed` and drop `control_writer` (closing our read end).
+        daemon_probe
+            .shutdown(std::net::Shutdown::Write)
+            .expect("half-close daemon write side");
         drop(daemon);
-        std::thread::sleep(Duration::from_millis(25));
+        daemon_probe
+            .set_nonblocking(false)
+            .expect("restore blocking mode on probe");
+        daemon_probe
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let mut eof_buf = [0_u8; 1];
+        assert_eq!(
+            daemon_probe
+                .read(&mut eof_buf)
+                .expect("wait for writer close"),
+            0,
+            "Process must drop control_writer after ControlClosed"
+        );
         assert!(
             !rt.was_reset(),
-            "closing --host-control must not kill active Slot 1 or reset DeviceRuntime"
+            "closing --host-control must not kill active Epoch 1 or reset DeviceRuntime"
         );
 
-        // Now let Slot 1 retire cleanly.
-        release_slot1.store(true, Ordering::Release);
+        // Now let Epoch 1 retire cleanly.
+        release_epoch1.trigger();
         host_thread
             .join()
-            .expect("join host")
-            .expect("clean host exit");
+            .expect("join process")
+            .expect("clean process exit");
         assert!(rt.was_reset());
     }
 
@@ -1558,13 +1864,14 @@ mod tests {
 
         let rt_host = Arc::clone(&rt_dyn);
         let host_thread = std::thread::spawn(move || {
-            run_with_runtime(
+            Process::run_with_runtime(
                 rt_host,
                 test_launch(1, 10),
                 Some(host_conn),
                 false,
                 |payload, _runtime, _scope, done_tx| {
                     let (launch, _, _) = payload.into_parts();
+                    let deployment = launch.deployment.clone();
                     let engine = launch.engine;
                     let epoch = launch.epoch;
                     let (tx, rx) = crossbeam_channel::unbounded();
@@ -1574,7 +1881,8 @@ mod tests {
                                 break;
                             }
                         }
-                        let _ = done_tx.send(SlotDone {
+                        let _ = done_tx.send(EpochExit {
+                            deployment,
                             engine,
                             epoch,
                             code: 0,
@@ -1583,9 +1891,9 @@ mod tests {
                             wedged_engine: None,
                         });
                     });
-                    Ok(SlotHandle {
+                    Ok(Epoch {
                         inbox: tx,
-                        shutting_down: Arc::new(AtomicBool::new(false)),
+                        cancel: Arc::new(CancelSignal::new().expect("cancel signal")),
                         thread,
                     })
                 },
@@ -1648,7 +1956,7 @@ mod tests {
             other => panic!("expected sticky-fault EpochSpawned refusal, got {other:?}"),
         }
 
-        // Stop Slot 1 -> because runtime health is sticky faulted, host exits with sticky_fault=true.
+        // Stop Epoch 1 -> because runtime health is sticky faulted, process exits with sticky_fault=true.
         daemon
             .deliver(&ToHost {
                 kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
@@ -1670,17 +1978,17 @@ mod tests {
         }
         let fault = host_thread
             .join()
-            .expect("join host")
-            .expect_err("sticky host fault");
+            .expect("join process")
+            .expect_err("sticky process fault");
         assert!(fault.sticky_fault);
     }
 
-    /// End-to-end resident `EngineHost` regression for `#1466`: when a co-resident candidate slot
+    /// End-to-end resident `Process` regression for `#1466`: when a co-resident candidate epoch
     /// (`epoch=4`) has already installed its started `Engine` and is refused by the sanitizer with
     /// a numerical bound failure (`poison_tampered_bytes == 0`), `MainProcess::sanitized` +
     /// `MainProcess::end` closes only the candidate `Engine` cleanly, emits
-    /// `EpochExited { code: 1, sticky_fault: false }`, keeps the serving predecessor slot
-    /// (`epoch=3`) and `EngineHost` alive, and lets `EngineHost` accept a subsequent hot update.
+    /// `EpochExited { code: 1, sticky_fault: false }`, keeps the serving predecessor epoch
+    /// (`epoch=3`) and `Process` alive, and lets `Process` accept a subsequent hot update.
     #[test]
     fn candidate_sanitizer_refusal_keeps_serving_slot_alive_and_accepts_next_update() {
         let rt = mock_runtime();
@@ -1690,36 +1998,37 @@ mod tests {
         let host_conn = Connection::new(host_sock).expect("host Connection");
 
         let candidate_closed = Arc::new(AtomicBool::new(false));
-        let candidate_closed_slot = Arc::clone(&candidate_closed);
+        let candidate_closed_epoch = Arc::clone(&candidate_closed);
         let next_update_served = Arc::new(AtomicBool::new(false));
-        let next_update_slot = Arc::clone(&next_update_served);
+        let next_update_epoch = Arc::clone(&next_update_served);
 
         let rt_host = Arc::clone(&rt_dyn);
         let host_thread = std::thread::spawn(move || {
-            run_with_runtime(
+            Process::run_with_runtime(
                 rt_host,
                 test_launch(1, 3),
                 Some(host_conn),
                 false,
                 move |payload, runtime, scope, done_tx| {
                     let (launch, _, _) = payload.into_parts();
+                    let deployment = launch.deployment.clone();
                     let engine = launch.engine;
                     let epoch = launch.epoch;
                     let (tx, rx) = crossbeam_channel::unbounded();
-                    let shutting_down = Arc::new(AtomicBool::new(false));
-                    let slot_ctx = SlotContext {
+                    let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
+                    let ctx = SlotContext {
                         source_scope: Some(scope),
                         runtime: Some(runtime),
-                        shutting_down: Some(Arc::clone(&shutting_down)),
+                        cancel: Some(Arc::clone(&cancel)),
                         ..SlotContext::default()
                     };
-                    let candidate_closed = Arc::clone(&candidate_closed_slot);
-                    let next_update = Arc::clone(&next_update_slot);
+                    let candidate_closed = Arc::clone(&candidate_closed_epoch);
+                    let next_update = Arc::clone(&next_update_epoch);
                     let thread = std::thread::spawn(move || {
-                        let _guard = slot_ctx.enter();
+                        let _guard = ctx.enter();
                         if engine == 2 {
                             // Exercise the real `MainProcess::sanitized` -> `MainProcess::end`
-                            // path with a started `Engine` installed on the candidate slot.
+                            // path with a started `Engine` installed on the candidate epoch.
                             let (eng_req, _dm_req) = UnixStream::pair().unwrap();
                             let (eng_proc, _dm_proc) = UnixStream::pair().unwrap();
                             let mut cand_launch = launch;
@@ -1743,10 +2052,11 @@ mod tests {
                                 }),
                             ));
                             main.sanitized(Ok(Some(super::super::tests::sanitizer_refusal(0))));
-                            let ending = main.shutdown.take_ending().expect("ending error");
+                            let ending = main.take_ending().expect("ending error");
                             let failed = main.end(ending).expect_err("candidate refused");
                             let sticky_fault = failed.sticky_fault || failed.engine.is_some();
-                            let _ = done_tx.send(SlotDone {
+                            let _ = done_tx.send(EpochExit {
+                                deployment,
                                 engine,
                                 epoch,
                                 code: 1,
@@ -1760,7 +2070,8 @@ mod tests {
                             next_update.store(true, Ordering::Release);
                         }
                         let _ = rx.recv();
-                        let _ = done_tx.send(SlotDone {
+                        let _ = done_tx.send(EpochExit {
+                            deployment,
                             engine,
                             epoch,
                             code: 0,
@@ -1769,9 +2080,9 @@ mod tests {
                             wedged_engine: None,
                         });
                     });
-                    Ok(SlotHandle {
+                    Ok(Epoch {
                         inbox: tx,
-                        shutting_down,
+                        cancel,
                         thread,
                     })
                 },
@@ -1783,7 +2094,7 @@ mod tests {
             .expect("recv HostHello")
             .expect("HostHello");
 
-        // Spawn candidate Slot 2 (`epoch=4`), which hits a numerical sanitizer refusal.
+        // Spawn candidate Epoch 2 (`epoch=4`), which hits a numerical sanitizer refusal.
         let launch2 = test_launch(2, 4);
         daemon
             .deliver(&ToHost {
@@ -1825,10 +2136,10 @@ mod tests {
         );
         assert!(
             !rt.was_reset(),
-            "serving predecessor Slot 1 must keep EngineHost and DeviceRuntime alive"
+            "serving predecessor Epoch 1 must keep Process and DeviceRuntime alive"
         );
 
-        // EngineHost remains healthy and immediately accepts a subsequent hot update (Slot 3).
+        // Process remains healthy and immediately accepts a subsequent hot update (Epoch 3).
         let launch3 = test_launch(3, 5);
         daemon
             .deliver(&ToHost {
@@ -1851,7 +2162,7 @@ mod tests {
             Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. })) if error.is_empty()
         ));
 
-        // Stop Slot 3 and Slot 1 cleanly.
+        // Stop Epoch 3 and Epoch 1 cleanly.
         for engine in [3_u64, 1_u64] {
             daemon
                 .deliver(&ToHost {
@@ -1877,8 +2188,210 @@ mod tests {
         assert!(next_update_served.load(Ordering::Acquire));
         host_thread
             .join()
-            .expect("join host")
-            .expect("clean host exit");
+            .expect("join process")
+            .expect("clean process exit");
         assert!(rt.was_reset());
+    }
+
+    #[test]
+    fn host_hello_is_sent_before_runtime_opens() {
+        let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
+        let host_conn = Connection::new(host_sock).expect("host Connection");
+        let (allow_open_tx, allow_open_rx) = crossbeam_channel::bounded::<()>(1);
+        let rt = mock_runtime();
+
+        let host_thread = std::thread::spawn(move || {
+            Process::run_session_with(
+                test_launch(42, 7),
+                Some(host_conn),
+                false,
+                move |_launch| {
+                    // Block runtime initialization until the test has already received HostHello.
+                    allow_open_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("HostHello arrived before runtime init completed");
+                    Ok(rt as Arc<dyn DeviceRuntime>)
+                },
+                |payload, _runtime, _scope, done_tx| {
+                    let (launch, _, _) = payload.into_parts();
+                    let deployment = launch.deployment.clone();
+                    let engine = launch.engine;
+                    let epoch = launch.epoch;
+                    let (tx, _rx) = crossbeam_channel::unbounded();
+                    let thread = std::thread::spawn(move || {
+                        let _ = done_tx.send(EpochExit {
+                            deployment,
+                            engine,
+                            epoch,
+                            code: 0,
+                            reason: String::new(),
+                            sticky_fault: false,
+                            wedged_engine: None,
+                        });
+                    });
+                    Ok(Epoch {
+                        inbox: tx,
+                        cancel: Arc::new(CancelSignal::new().expect("cancel signal")),
+                        thread,
+                    })
+                },
+            )
+        });
+
+        // HostHello MUST arrive while `open_runtime` is still blocked on `allow_open_rx`.
+        let hello: FromHost = daemon
+            .recv(Duration::from_secs(5))
+            .expect("recv HostHello before runtime open")
+            .expect("HostHello frame");
+        assert!(matches!(
+            hello.kind,
+            Some(from_host::Kind::Hello(HostHello {
+                initial_engine: 42,
+                ..
+            }))
+        ));
+        allow_open_tx.send(()).expect("release runtime init");
+
+        let exited: FromHost = daemon
+            .recv(Duration::from_secs(5))
+            .expect("recv EpochExited")
+            .expect("EpochExited");
+        assert!(matches!(
+            exited.kind,
+            Some(from_host::Kind::EpochExited(EpochExited {
+                engine: 42,
+                code: 0,
+                ..
+            }))
+        ));
+        let result = host_thread.join().expect("join process");
+        assert!(result.is_ok(), "expected clean session exit");
+    }
+
+    #[test]
+    fn same_epoch_distinct_engines_do_not_erase_each_others_model_signature() {
+        let rt = mock_runtime();
+        let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
+        let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
+        let host_conn = Connection::new(host_sock).expect("host Connection");
+        let (ctx_tx, ctx_rx) = crossbeam_channel::unbounded::<SlotContext>();
+
+        let mut launch1 = test_launch(1, 10);
+        launch1.engine_config.kv_cache.prefix_caching = true;
+
+        let host_thread = std::thread::spawn(move || {
+            Process::run_with_runtime(
+                rt_dyn,
+                launch1,
+                Some(host_conn),
+                false,
+                move |payload, runtime, scope, done_tx| {
+                    let (launch, _, _) = payload.into_parts();
+                    let deployment = launch.deployment.clone();
+                    let engine = launch.engine;
+                    let epoch = launch.epoch;
+                    let (tx, rx) = crossbeam_channel::unbounded();
+                    let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
+                    let mut ctx = SlotContext::current();
+                    ctx.source_scope = Some(scope);
+                    ctx.runtime = Some(runtime);
+                    ctx.cancel = Some(Arc::clone(&cancel));
+                    let _ = ctx_tx.send(ctx);
+                    let thread = std::thread::spawn(move || {
+                        let _ = rx.recv();
+                        let _ = done_tx.send(EpochExit {
+                            deployment,
+                            engine,
+                            epoch,
+                            code: 0,
+                            reason: String::new(),
+                            sticky_fault: false,
+                            wedged_engine: None,
+                        });
+                    });
+                    Ok(Epoch {
+                        inbox: tx,
+                        cancel,
+                        thread,
+                    })
+                },
+            )
+        });
+
+        let _hello: FromHost = daemon
+            .recv(Duration::from_secs(5))
+            .expect("HostHello")
+            .expect("HostHello");
+
+        // Spawn a second engine (id=2) with the SAME `(deployment, epoch=10)` and a target epoch
+        // (id=3, epoch=11).
+        for (req_id, engine, epoch) in [(1, 2_u64, 10_u64), (2, 3_u64, 11_u64)] {
+            let mut launch = test_launch(engine, epoch);
+            launch.engine_config.kv_cache.prefix_caching = true;
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
+                        request_id: req_id,
+                        engine,
+                        inherited_count: 0,
+                        has_req_fd: false,
+                        has_proc_fd: false,
+                        launch: serde_json::to_vec(&launch).expect("json"),
+                    })),
+                })
+                .expect("send SpawnEpoch");
+            let ack: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("ack")
+                .expect("ack");
+            assert!(matches!(
+                ack.kind,
+                Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. })) if error.is_empty()
+            ));
+        }
+
+        let ctx = ctx_rx.recv_timeout(Duration::from_secs(5)).expect("ctx");
+
+        // Stop engine 1 of epoch 10: engine 2 of epoch 10 is still active, so prefix compatibility
+        // between epoch 10 and epoch 11 MUST remain true until engine 2 also exits.
+        daemon
+            .deliver(&ToHost {
+                kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
+                    engine: 1,
+                    reason: "retire first engine".to_owned(),
+                })),
+            })
+            .expect("stop 1");
+        let _ex1: FromHost = daemon
+            .recv(Duration::from_secs(5))
+            .expect("ex1")
+            .expect("ex1");
+        {
+            let _entered = ctx.enter();
+            assert!(slots_prefix_compatible("test-deployment", 10, 11));
+        }
+
+        // Stopping engine 2 removes the last active key for epoch 10.
+        for engine in [2_u64, 3_u64] {
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
+                        engine,
+                        reason: "retire".to_owned(),
+                    })),
+                })
+                .expect("stop");
+            let _ex: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("ex")
+                .expect("ex");
+        }
+        {
+            let _entered = ctx.enter();
+            assert!(!slots_prefix_compatible("test-deployment", 10, 11));
+        }
+        host_thread.join().expect("join").expect("clean exit");
     }
 }

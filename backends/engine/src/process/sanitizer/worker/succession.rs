@@ -135,7 +135,6 @@ impl Session {
             return Ok(Duration::ZERO);
         }
         let began = Instant::now();
-        let pause = self.inter_step_pause;
 
         // Matched-sample `B/2 + B/2` half-batches (or `T/2 + T/2` split for `B == 1`) on pinned
         // Gen 0 `GoldenRef`, teacher-forced onto `golden_outputs` so `eps_nat` measures
@@ -164,7 +163,6 @@ impl Session {
                 &half_forced,
                 ReplayRun {
                     phase,
-                    pause,
                     verify_poison: false,
                 },
             )
@@ -379,7 +377,6 @@ impl Session {
 
         let suite_began = Instant::now();
         let forced_results = if rerun {
-            let pause = self.inter_step_pause;
             Some(
                 run_replay_suites(
                     &mut self.ranks,
@@ -388,7 +385,6 @@ impl Session {
                     Some(&forced_skeleton),
                     ReplayRun {
                         phase: "succeed_cross_epoch",
-                        pause,
                         verify_poison: true,
                     },
                 )

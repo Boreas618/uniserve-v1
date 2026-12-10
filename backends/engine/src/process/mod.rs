@@ -8,8 +8,8 @@
 //!   bucket shapes, and meta-device placement description.
 //! - [`updates`]: generation, program, epoch, and memory-reclaim update orchestration, wasm
 //!   controllers, and candidate verification.
-//! - [`sanitizer`]: on-demand colocated sanitizer, `ReplayBuffer`, `NumericGate`, `PoisonPool`,
-//!   and latency-backed jitter pacing.
+//! - [`sanitizer`]: on-demand colocated sanitizer, `ReplayBuffer`, `NumericGate`, and
+//!   `PoisonPool`.
 
 pub(crate) mod control;
 pub(crate) mod ingress;

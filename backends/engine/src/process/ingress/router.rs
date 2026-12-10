@@ -43,7 +43,7 @@ use registry::{Budget as Fuel, Module, Registry};
 use service::lock;
 use tracing::warn;
 
-use crate::process::control::jobs::WORK_POOL_THREADS;
+use crate::process::control::jobs::pool_thread_counts;
 use crate::scheduler::Fault;
 use hlse::decision::Brand;
 use hlse::interface::Stub;
@@ -54,9 +54,6 @@ use hlse::schedule::{Budget, Group, Schedule as _};
 /// The interface and key the schedule is registered under.
 const INTERFACE: &str = "Schedule";
 const KEY: &str = "schedule";
-
-/// The prompt pages remembered per `(replica, scheduler)`, oldest evicted first.
-const PREFIX_PAGES: usize = 1 << 16;
 
 /// One serving scheduler slot passed from the leader daemon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,13 +189,6 @@ pub(in crate::process) fn objects(
     objects
 }
 
-/// Maximum distinct `(replica, scheduler)` slots retained in the prefix table before absent
-/// departed slots are evicted so long-running scale-outs never grow memory unboundedly.
-const MAX_PREFIX_SLOTS: usize = 256;
-
-/// Number of route calls a slot may be absent from `slots` before its prefix table is pruned.
-const PREFIX_PRUNE_ABSENCE: u64 = 4096;
-
 /// The registry a router routes with, of one generation's modules, paired with its dedicated
 /// per-instance [`Host`] so concurrent `WorkPool` threads never clobber each other's routing
 /// inputs.
@@ -285,8 +275,8 @@ struct SchedulePool {
 /// `Schedule::pick` in parallel without serializing on a single `Mutex<Router>`.
 pub(super) struct RouterCore {
     pool: Mutex<SchedulePool>,
-    prefixes: RwLock<HashMap<(u32, u32), (Prefixes, u64)>>,
-    route_seq: AtomicU64,
+    pool_cap: usize,
+    prefixes: RwLock<HashMap<(u32, u32), Prefixes>>,
     /// By the leader's waiter number, the requests whose routing answers routed nothing so far.
     waits: Mutex<HashMap<u64, Wait>>,
     /// The routing answers the interface refused since [`Router::take_refusals`] last took them.
@@ -300,16 +290,21 @@ impl Default for RouterCore {
         Self::new(
             Arc::new(crate::stats::Store::new()),
             Arc::new(registry::Unreachable),
+            pool_thread_counts(&proto::config::WorkerConfig::default(), 1).0,
         )
     }
 }
 
 impl RouterCore {
-    fn new(store: Arc<crate::stats::Store>, egress: Arc<dyn registry::Egress>) -> Self {
+    fn new(
+        store: Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
+        pool_cap: usize,
+    ) -> Self {
         Self {
             pool: Mutex::new(SchedulePool::default()),
+            pool_cap: pool_cap.max(1),
             prefixes: RwLock::new(HashMap::new()),
-            route_seq: AtomicU64::new(0),
             waits: Mutex::new(HashMap::new()),
             refusals: AtomicU64::new(0),
             store,
@@ -325,12 +320,13 @@ pub(in crate::process) struct Router {
 }
 
 impl Router {
-    pub(in crate::process) fn new(
+    pub(in crate::process) fn with_pool_cap(
         store: Arc<crate::stats::Store>,
         egress: Arc<dyn registry::Egress>,
+        pool_cap: usize,
     ) -> Self {
         Self {
-            core: Arc::new(RouterCore::new(store, egress)),
+            core: Arc::new(RouterCore::new(store, egress, pool_cap)),
         }
     }
     /// Returns a lock-free handle to the concurrent routing core so `WorkPool` threads release
@@ -397,6 +393,20 @@ impl Router {
     ) -> Option<(usize, usize)> {
         self.core.route(config, packages, request, slots, waiter)
     }
+
+    #[cfg(test)]
+    fn route_at(
+        &mut self,
+        config: &EngineConfig,
+        packages: (&Package, Option<&Package>),
+        request: &GenerationRequest,
+        slots: &[Slot],
+        waiter: Option<u64>,
+        now: u64,
+    ) -> Option<(usize, usize)> {
+        self.core
+            .route_at(config, packages, request, slots, waiter, now)
+    }
 }
 
 impl RouterCore {
@@ -432,7 +442,7 @@ impl RouterCore {
 
     fn checkin(&self, epoch: u64, served: Served) {
         let mut pool = lock(&self.pool);
-        if pool.epoch == epoch && pool.idle.len() < WORK_POOL_THREADS {
+        if pool.epoch == epoch && pool.idle.len() < self.pool_cap {
             let mut served = served;
             if pool.deployment_taken_down && served.registry.resolves_in_deployment(INTERFACE, KEY)
             {
@@ -455,6 +465,25 @@ impl RouterCore {
         slots: &[Slot],
         waiter: Option<u64>,
     ) -> Option<(usize, usize)> {
+        self.route_at(
+            config,
+            packages,
+            request,
+            slots,
+            waiter,
+            registry::clock::now(),
+        )
+    }
+
+    fn route_at(
+        &self,
+        config: &EngineConfig,
+        packages: (&Package, Option<&Package>),
+        request: &GenerationRequest,
+        slots: &[Slot],
+        waiter: Option<u64>,
+        now: u64,
+    ) -> Option<(usize, usize)> {
         if slots.is_empty() {
             return None;
         }
@@ -470,7 +499,7 @@ impl RouterCore {
                 .map(|slot| {
                     prefixes
                         .get(&slot.key)
-                        .map_or(0, |(prefix, _)| prefix.hit(&chain))
+                        .map_or(0, |prefix| prefix.hit(&chain))
                         .saturating_mul(page)
                 })
                 .collect()
@@ -490,7 +519,7 @@ impl RouterCore {
         let prompt = u32::try_from(request.prompt_token_ids.len()).unwrap_or(u32::MAX);
         let fields = Fields {
             priority: request.priority,
-            arrived_at: registry::clock::now(),
+            arrived_at: now,
             prompt,
             generated,
             computed: if continues {
@@ -527,7 +556,7 @@ impl RouterCore {
                 return None;
             };
             let bound = config.scheduler.starvation_timeout;
-            if !self.starved(waiter, bound, room(slots, prompt))
+            if !self.starved_at(waiter, bound, room(slots, prompt), now)
                 || !self.take_down(epoch, &mut served, waiter)
             {
                 if keep_served {
@@ -573,26 +602,31 @@ impl RouterCore {
             crate::reaper::reap(served);
         }
 
-        let seq = self.route_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let configured_pages = (config.model.max_model_len as usize / page as usize)
+            .max(1)
+            .saturating_mul(config.max_running_requests.get());
         {
             let mut prefixes = self
                 .prefixes
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for index in [first, decode] {
-                let entry = prefixes.entry(slots[index].key).or_default();
-                entry.0.insert(&chain);
-                entry.1 = seq;
+                let slot = slots[index];
+                let entry = prefixes.entry(slot.key).or_default();
+                let observed_pages = slot
+                    .free
+                    .and_then(|free| usize::try_from(free / u64::from(page)).ok());
+                entry.insert(&chain, observed_pages, configured_pages);
             }
-            // Periodically prune departed `(replica, scheduler)` entries so long-running scale
-            // changes never leak prefix tables unboundedly.
+            // Every route call delivers the authoritative live `(replica, scheduler)` set from
+            // the leader daemon; prune any departed slot immediately rather than waiting on a
+            // synthetic cap or call-count window.
             if prefixes.len() > slots.len()
-                && (prefixes.len() > MAX_PREFIX_SLOTS || seq.is_multiple_of(PREFIX_PRUNE_ABSENCE))
+                || prefixes
+                    .keys()
+                    .any(|key| !slots.iter().any(|slot| slot.key == *key))
             {
-                let live: HashSet<(u32, u32)> = slots.iter().map(|slot| slot.key).collect();
-                prefixes.retain(|key, (_, last_seen)| {
-                    live.contains(key) || seq.saturating_sub(*last_seen) < PREFIX_PRUNE_ABSENCE
-                });
+                prefixes.retain(|key, _| slots.iter().any(|slot| slot.key == *key));
             }
         }
         Some((first, decode))
@@ -610,9 +644,8 @@ impl RouterCore {
         }
     }
 
-    /// Whether the request of waiter number `waiter` has waited with room past `bound`.
-    fn starved(&self, waiter: u64, bound: std::time::Duration, room: bool) -> bool {
-        let now = registry::clock::now();
+    /// Whether the request of waiter number `waiter` has waited with room past `bound` at `now`.
+    fn starved_at(&self, waiter: u64, bound: std::time::Duration, room: bool, now: u64) -> bool {
         let bound = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
         let mut waits = lock(&self.waits);
         waits.retain(|&waiting, wait| waiting == waiter || now.saturating_sub(wait.asked) <= bound);
@@ -874,6 +907,8 @@ fn chain(tokens: &[u32], page: u32) -> Vec<u64> {
 struct Prefixes {
     held: HashSet<u64>,
     order: VecDeque<u64>,
+    /// Largest free KV page count reported for this slot (upper bound on resident cache pages).
+    peak_free_pages: usize,
 }
 
 impl Prefixes {
@@ -885,13 +920,27 @@ impl Prefixes {
         u32::try_from(held).unwrap_or(u32::MAX)
     }
 
-    fn insert(&mut self, chain: &[u64]) {
+    fn insert(
+        &mut self,
+        chain: &[u64],
+        observed_free_pages: Option<usize>,
+        configured_pages: usize,
+    ) {
+        if let Some(free) = observed_free_pages {
+            self.peak_free_pages = self.peak_free_pages.max(free);
+        }
+        let capacity = if self.peak_free_pages > 0 {
+            self.peak_free_pages
+        } else {
+            configured_pages
+        }
+        .max(1);
         for &page in chain {
             if self.held.insert(page) {
                 self.order.push_back(page);
             }
         }
-        while self.order.len() > PREFIX_PAGES {
+        while self.order.len() > capacity {
             if let Some(oldest) = self.order.pop_front() {
                 self.held.remove(&oldest);
             }
@@ -990,7 +1039,7 @@ mod tests {
     #[test]
     fn prefixes_track_leading_prompt_pages() {
         let mut held = Prefixes::default();
-        held.insert(&chain(&(0..64).collect::<Vec<_>>(), 16));
+        held.insert(&chain(&(0..64).collect::<Vec<_>>(), 16), None, 64);
 
         let longer: Vec<u32> = (0..80).collect();
         assert_eq!(held.hit(&chain(&longer, 16)), 4);
@@ -1075,16 +1124,36 @@ mod tests {
         let packages = (&config.builtins, Some(&deployment));
 
         // Within the bound the request is placed nowhere, asked again and again.
-        for _ in 0..2 {
-            let routed = router.route(&config, packages, &request(1, 40), &slots(&[0, 0]), Some(1));
+        for now_ms in [0_u64, 100] {
+            let routed = router.route_at(
+                &config,
+                packages,
+                &request(1, 40),
+                &slots(&[0, 0]),
+                Some(1),
+                now_ms * 1_000_000,
+            );
             assert_eq!(routed, None);
         }
 
         // Past it, the request is routed, and so is the next one at once.
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let starved = router.route(&config, packages, &request(1, 40), &slots(&[0, 0]), Some(1));
+        let starved = router.route_at(
+            &config,
+            packages,
+            &request(1, 40),
+            &slots(&[0, 0]),
+            Some(1),
+            250 * 1_000_000,
+        );
         assert!(starved.is_some());
-        let next = router.route(&config, packages, &request(2, 40), &slots(&[0, 0]), Some(2));
+        let next = router.route_at(
+            &config,
+            packages,
+            &request(2, 40),
+            &slots(&[0, 0]),
+            Some(2),
+            250 * 1_000_000,
+        );
         assert!(next.is_some());
     }
 
@@ -1104,19 +1173,32 @@ mod tests {
         }];
 
         assert_eq!(
-            router.route(&config, packages, &request(7, 40), &full, Some(7)),
+            router.route_at(&config, packages, &request(7, 40), &full, Some(7), 0),
             None
         );
-        std::thread::sleep(std::time::Duration::from_millis(150));
         assert_eq!(
-            router.route(&config, packages, &request(7, 40), &full, Some(7)),
+            router.route_at(
+                &config,
+                packages,
+                &request(7, 40),
+                &full,
+                Some(7),
+                150 * 1_000_000,
+            ),
             None
         );
 
         // Once a slot has room, the request's wait counts from then on.
         let roomy = slots(&[0]);
         assert_eq!(
-            router.route(&config, packages, &request(7, 40), &roomy, Some(7)),
+            router.route_at(
+                &config,
+                packages,
+                &request(7, 40),
+                &roomy,
+                Some(7),
+                150 * 1_000_000,
+            ),
             None
         );
     }
@@ -1141,12 +1223,11 @@ mod tests {
         let prompt = request(7, 4 * page);
 
         assert_eq!(
-            router.route(&config, packages, &prompt, &short, Some(7)),
+            router.route_at(&config, packages, &prompt, &short, Some(7), 0),
             None
         );
-        std::thread::sleep(std::time::Duration::from_millis(150));
         assert_eq!(
-            router.route(&config, packages, &prompt, &short, Some(7)),
+            router.route_at(&config, packages, &prompt, &short, Some(7), 150 * 1_000_000,),
             None
         );
     }
@@ -1168,27 +1249,70 @@ mod tests {
 
         // The first request waits with room past the bound, asked again within it.
         assert_eq!(
-            router.route(&config, packages, &waiting, &roomy, Some(1)),
+            router.route_at(&config, packages, &waiting, &roomy, Some(1), 0),
             None
         );
-        std::thread::sleep(std::time::Duration::from_millis(120));
         assert_eq!(
-            router.route(&config, packages, &waiting, &roomy, Some(1)),
+            router.route_at(
+                &config,
+                packages,
+                &waiting,
+                &roomy,
+                Some(1),
+                120 * 1_000_000,
+            ),
             None
         );
-        std::thread::sleep(std::time::Duration::from_millis(120));
 
         // The one that arrives now starts its own wait.
         assert_eq!(
-            router.route(&config, packages, &arriving, &roomy, Some(2)),
+            router.route_at(
+                &config,
+                packages,
+                &arriving,
+                &roomy,
+                Some(2),
+                240 * 1_000_000,
+            ),
             None
         );
         // The first one starved: the built-in schedule routes it.
         assert!(
             router
-                .route(&config, packages, &waiting, &roomy, Some(1))
+                .route_at(
+                    &config,
+                    packages,
+                    &waiting,
+                    &roomy,
+                    Some(1),
+                    240 * 1_000_000,
+                )
                 .is_some()
         );
+    }
+
+    #[test]
+    fn departed_slots_are_pruned_immediately_from_prefix_table() {
+        let mut router = Router::default();
+        let config = testkit::serving::launch().engine_config;
+        let packages = (&config.builtins, None);
+        let two_slots = slots(&[0, 5]);
+
+        let routed = router.route(&config, packages, &request(1, 64), &two_slots, Some(1));
+        assert_eq!(routed, Some((0, 0)));
+        assert!(router.core.prefixes.read().unwrap().contains_key(&(0, 0)));
+
+        // Scale down to slot (1, 0) alone: departed slot (0, 0) is pruned immediately.
+        let survivor = [Slot {
+            key: (1, 0),
+            running: 0,
+            free: None,
+        }];
+        let routed2 = router.route(&config, packages, &request(2, 64), &survivor, Some(2));
+        assert_eq!(routed2, Some((0, 0)));
+        let prefixes = router.core.prefixes.read().unwrap();
+        assert!(!prefixes.contains_key(&(0, 0)));
+        assert!(prefixes.contains_key(&(1, 0)));
     }
 
     /// Opaque handler-defined `GenerationRequest::extras` flow into the router's `Schedule::pick`

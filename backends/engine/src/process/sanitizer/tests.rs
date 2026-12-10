@@ -1,6 +1,6 @@
 //! Behavioral tests for the colocated `Sanitizer`, `PoisonPool` (`0x7FC0_0000`), matched-sample
-//! `B/2 + B/2` self-calibrated `NumericGate`, exact outside-quota memory ledger, colocated jitter
-//! `SanitizerPacer`, and on-demand orderly teardown protocol.
+//! `B/2 + B/2` self-calibrated `NumericGate`, exact outside-quota memory ledger, and on-demand
+//! orderly teardown protocol.
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -300,7 +300,7 @@ fn empty_replay_ring_waits_for_real_traffic_and_never_synthesizes() {
     // Once real traffic arrives on another thread, the waiting sanitizer wakes up and receives it.
     let producer = Arc::clone(&ring);
     let handle = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(25));
+        producer.wait_for_waiter();
         producer.record_batch(sample_multi_row_batch(0, 2).rows)
     });
     let batches = ring
@@ -929,99 +929,7 @@ fn half_batches_preserve_original_poison_pool_slots_for_asymmetric_lengths() {
 }
 
 // =========================================================================
-// 5. Colocated Jitter Pacing
-// =========================================================================
-
-#[test]
-fn sanitizer_pacer_narrows_and_paces_after_sustained_2x_p99() {
-    let mut pacer = SanitizerPacer::default();
-    let t0 = Instant::now();
-
-    // Establish steady-state live P99 = 10 ms.
-    for _ in 0..32 {
-        pacer.record_steady_step(Duration::from_millis(10));
-    }
-    assert_eq!(pacer.live_p99(), Some(Duration::from_millis(10)));
-    assert_eq!(
-        pacer.pacing(8192),
-        Pacing {
-            replay_tokens: 8192,
-            inter_step_pause: Duration::ZERO,
-        }
-    );
-
-    assert!(!pacer.is_throttled());
-    assert_eq!(pacer.latest_ratio(), None);
-    assert!((pacer.tolerance() - (JITTER_RATIO - 1.0)).abs() < 1e-12);
-
-    // Below 2x P99 (19 ms) never triggers even after > 3 s.
-    assert_eq!(pacer.evaluate(&(Duration::from_millis(19), t0)), None);
-    assert_eq!(
-        pacer.evaluate(&(
-            Duration::from_millis(19),
-            t0 + JITTER_SUSTAINED + Duration::from_secs(1),
-        )),
-        None
-    );
-    assert!(!pacer.is_throttled());
-    assert!((pacer.latest_ratio().unwrap() - 1.9).abs() < 1e-9);
-    assert_eq!(pacer.pacing(8192).replay_tokens, 8192);
-    assert_eq!(pacer.pacing(8192).inter_step_pause, Duration::ZERO);
-
-    // Sustained > 2x P99 (25 ms > 2.0 * 10 ms) for <= 3 s does NOT trigger yet.
-    assert_eq!(pacer.evaluate(&(Duration::from_millis(25), t0)), None);
-    assert_eq!(
-        pacer.evaluate(&(
-            Duration::from_millis(25),
-            t0 + JITTER_SUSTAINED - Duration::from_millis(50),
-        )),
-        None
-    );
-    assert!(!pacer.is_throttled());
-    assert_eq!(pacer.pacing(8192).replay_tokens, 8192);
-
-    // Sustained > 2x P99 past 3 s halves 8192 -> 4096 (floored at MIN_NARROWED_REPLAY_TOKENS = 512)
-    // and adds an inter-step yield pause.
-    let action = pacer.evaluate(&(
-        Duration::from_millis(25),
-        t0 + JITTER_SUSTAINED + Duration::from_millis(10),
-    ));
-    assert!(matches!(action, Some((Backoff::Yield, ratio)) if (ratio - 2.5).abs() < 1e-9));
-    assert!(pacer.is_throttled());
-    assert!((pacer.latest_ratio().unwrap() - 2.5).abs() < 1e-9);
-    let narrowed = pacer.pacing(8192);
-    assert_eq!(narrowed.replay_tokens, 4096);
-    assert!(narrowed.replay_tokens >= MIN_NARROWED_REPLAY_TOKENS);
-    assert_eq!(narrowed.inter_step_pause, BASE_INTER_STEP_PAUSE);
-
-    // Sustained calm steps below threshold decay the escalation back to zero.
-    let t_calm = t0 + JITTER_SUSTAINED + Duration::from_secs(1);
-    assert_eq!(pacer.evaluate(&(Duration::from_millis(10), t_calm)), None);
-    assert_eq!(
-        pacer.evaluate(&(Duration::from_millis(10), t_calm + CALM_DECAY_WINDOW)),
-        None
-    );
-    assert!(!pacer.is_throttled());
-    assert_eq!(pacer.escalations(), 0);
-    assert_eq!(pacer.pacing(8192).replay_tokens, 8192);
-    assert_eq!(pacer.pacing(8192).inter_step_pause, Duration::ZERO);
-
-    // Steady-state idle steps also decay escalations after STEADY_DECAY_STEPS calm steps.
-    let t_spike2 = t_calm + CALM_DECAY_WINDOW + Duration::from_secs(1);
-    let _ = pacer.evaluate(&(Duration::from_millis(30), t_spike2));
-    let _ = pacer.evaluate(&(
-        Duration::from_millis(30),
-        t_spike2 + JITTER_SUSTAINED + Duration::from_millis(10),
-    ));
-    assert_eq!(pacer.escalations(), 1);
-    for _ in 0..STEADY_DECAY_STEPS {
-        pacer.record_steady_step(Duration::from_millis(10));
-    }
-    assert_eq!(pacer.escalations(), 0);
-}
-
-// =========================================================================
-// 6. On-Demand Lifecycle, Pinned Gen 0, Cross-Host Shutdown Relay & IPC
+// 5. On-Demand Lifecycle, Pinned Gen 0, Cross-Host Shutdown Relay & IPC
 // =========================================================================
 
 #[test]
@@ -1285,7 +1193,6 @@ fn ipc_protocol_frame_roundtrip_handles_diagnose_verify_and_orderly_shutdown() {
             stated: Box::new(default_graph_options()),
             golden: Box::new(default_graph_options()),
             tolerance: DEFAULT_TOLERANCE,
-            inter_step_pause_ms: 0,
         },
     )
     .unwrap();
@@ -2427,106 +2334,6 @@ fn multi_row_calibration_halves_interleave_rows_and_split_prefill_chunks() {
 }
 
 #[test]
-fn cap_fresh_batches_bounds_long_prefixes_for_cross_layout_portability_and_preserves_short_rows() {
-    use super::replay::{PORTABLE_GOLDEN_ROW_TOKENS, cap_fresh_batches};
-
-    // 1. Long prompts with an identical shared leading prefix and distinct suffixes + turn
-    // boundaries (mirroring cross-host `TP4 -> TP8` `c8 x 8192` and `128K` shared-prefix traffic)
-    // keep their contiguous trailing `PORTABLE_GOLDEN_ROW_TOKENS` window so rows remain distinct,
-    // preserve `<|im_end|><|im_start|>assistant` boundaries, and share identical `batch_digest`
-    // across layouts.
-    let shared_head = vec![42_u32; 1_800];
-    let long_batch = ReplayBatch {
-        seq: 209_167,
-        rows: [165_usize, 322, 480]
-            .iter()
-            .enumerate()
-            .map(|(i, &tail_len)| {
-                let mut prefix = shared_head.clone();
-                prefix.extend((0..tail_len).map(|t| ((i * 5 + t) % 15 + 1) as u32));
-                sample_row(
-                    i as u64 + 1,
-                    &prefix,
-                    &[9],
-                    &[1, 2, 3, 4],
-                    ReplayKind::Decode,
-                )
-            })
-            .collect(),
-    };
-    let capped = cap_fresh_batches(vec![long_batch.clone()], PORTABLE_GOLDEN_ROW_TOKENS);
-    assert_eq!(capped.len(), 1);
-    assert_eq!(capped[0].seq, long_batch.seq);
-    assert_eq!(capped[0].rows.len(), 3);
-    for (orig, trimmed) in long_batch.rows.iter().zip(&capped[0].rows) {
-        assert_eq!(trimmed.prefix_tokens.len(), PORTABLE_GOLDEN_ROW_TOKENS);
-        assert_eq!(
-            trimmed.prefix_tokens.as_slice(),
-            &orig.prefix_tokens[orig.prefix_tokens.len() - PORTABLE_GOLDEN_ROW_TOKENS..]
-        );
-        assert_eq!(trimmed.step_tokens, orig.step_tokens);
-        assert_eq!(trimmed.followup_tokens, orig.followup_tokens);
-    }
-    // Distinct trailing suffixes must NOT collapse into identical shared-prefix fragments.
-    assert_ne!(
-        capped[0].rows[0].prefix_tokens,
-        capped[0].rows[1].prefix_tokens
-    );
-    assert_ne!(
-        capped[0].rows[1].prefix_tokens,
-        capped[0].rows[2].prefix_tokens
-    );
-    // Re-applying the cap is idempotent so a successor reading the published batch gets the exact
-    // same `batch_digest`.
-    let recapped = cap_fresh_batches(capped.clone(), PORTABLE_GOLDEN_ROW_TOKENS);
-    assert_eq!(batch_digest(&recapped[0]), batch_digest(&capped[0]));
-
-    // 1b. Long `Prefill` rows with shared leading records and distinct trailing questions + chat
-    // turn boundaries keep the exact trailing `PORTABLE_GOLDEN_ROW_TOKENS` suffix.
-    let prefill_long = ReplayBatch {
-        seq: 209_018,
-        rows: (0..3_usize)
-            .map(|i| {
-                let mut toks = shared_head.clone();
-                toks.extend((0..200).map(|t| ((i * 3 + t) % 15 + 1) as u32));
-                // Sentinel chat-template turn-end tokens at the tail.
-                toks.extend_from_slice(&[100 + i as u32, 200, 201, 202]);
-                sample_row(i as u64 + 1, &[], &toks, &[], ReplayKind::Prefill)
-            })
-            .collect(),
-    };
-    let prefill_capped = cap_fresh_batches(vec![prefill_long.clone()], PORTABLE_GOLDEN_ROW_TOKENS);
-    for (orig, trimmed) in prefill_long.rows.iter().zip(&prefill_capped[0].rows) {
-        assert!(trimmed.prefix_tokens.is_empty());
-        assert_eq!(trimmed.step_tokens.len(), PORTABLE_GOLDEN_ROW_TOKENS);
-        assert_eq!(
-            trimmed.step_tokens.as_slice(),
-            &orig.step_tokens[orig.step_tokens.len() - PORTABLE_GOLDEN_ROW_TOKENS..]
-        );
-    }
-    assert_ne!(
-        prefill_capped[0].rows[0].step_tokens,
-        prefill_capped[0].rows[1].step_tokens
-    );
-
-    // 2. Short prompts (`<= PORTABLE_GOLDEN_ROW_TOKENS`, e.g. Sanitizer 6/6) are completely
-    // untouched with byte-identical `batch_digest`.
-    let short_batch = ReplayBatch {
-        seq: 1_608,
-        rows: [30_usize, 33, 31, 29]
-            .iter()
-            .enumerate()
-            .map(|(i, &len)| {
-                let toks: Vec<u32> = (0..len).map(|t| ((i + t) % 15 + 1) as u32).collect();
-                sample_row(i as u64 + 1, &[], &toks, &[5, 6, 7, 8], ReplayKind::Prefill)
-            })
-            .collect(),
-    };
-    let short_capped = cap_fresh_batches(vec![short_batch.clone()], PORTABLE_GOLDEN_ROW_TOKENS);
-    assert_eq!(batch_digest(&short_capped[0]), batch_digest(&short_batch));
-}
-
-#[test]
 fn project_published_row_prefix_matches_narrowed_subset_and_detects_fault() {
     use super::numeric_gate::{CalibrationBaseline, GateTally, Verdict, evaluate_gate};
     use super::replay::{ReplayPlan, SuiteOutputs, is_verbatim_row_prefix};
@@ -2704,162 +2511,6 @@ fn project_published_row_prefix_matches_narrowed_subset_and_detects_fault() {
 }
 
 #[test]
-fn watch_intra_step_pacing_drains_at_collective_boundaries_and_launch_stride() {
-    use super::worker::{
-        COLOCATED_DUTY_MULTIPLIER, COLOCATED_INTER_STEP_PAUSE,
-        COLOCATED_INTRA_STEP_COLLECTIVE_MIN_LAUNCHES, COLOCATED_INTRA_STEP_ESCALATED_MIN_CAP,
-        COLOCATED_INTRA_STEP_LAUNCH_STRIDE, COLOCATED_INTRA_STEP_MAX_YIELD,
-        COLOCATED_INTRA_STEP_MIN_YIELD, effective_inter_step_pause, effective_intra_step_pace,
-    };
-
-    // Colocated baseline pacing is always non-zero even before `SanitizerPacer` escalates, and
-    // scales monotonically under escalation while staying bounded.
-    assert_eq!(
-        effective_inter_step_pause(Duration::ZERO),
-        COLOCATED_INTER_STEP_PAUSE
-    );
-    assert_eq!(
-        effective_inter_step_pause(Duration::from_millis(5)),
-        COLOCATED_INTER_STEP_PAUSE
-    );
-    assert_eq!(
-        effective_inter_step_pause(Duration::from_millis(50)),
-        Duration::from_millis(50)
-    );
-
-    let base = effective_intra_step_pace(Duration::ZERO);
-    assert_eq!(base.duty_multiplier, COLOCATED_DUTY_MULTIPLIER);
-    assert_eq!(base.min_yield, COLOCATED_INTRA_STEP_MIN_YIELD);
-    assert_eq!(base.max_yield, COLOCATED_INTRA_STEP_MAX_YIELD);
-    assert_eq!(
-        base.collective_min_launches,
-        COLOCATED_INTRA_STEP_COLLECTIVE_MIN_LAUNCHES
-    );
-    assert_eq!(base.launch_stride, COLOCATED_INTRA_STEP_LAUNCH_STRIDE);
-
-    // Closed-loop `(8 * dt).clamp(8ms, 200ms)` caps sanitizer GPU duty cycle at <= 11.1%.
-    assert_eq!(
-        base.yield_for(Duration::from_micros(500)),
-        Duration::from_millis(8)
-    );
-    assert_eq!(
-        base.yield_for(Duration::from_millis(10)),
-        Duration::from_millis(80)
-    );
-    assert_eq!(
-        base.yield_for(Duration::from_millis(20)),
-        Duration::from_millis(160)
-    );
-    assert_eq!(
-        base.yield_for(Duration::from_millis(30)),
-        Duration::from_millis(200)
-    );
-
-    let escalated = effective_intra_step_pace(Duration::from_millis(40));
-    assert!(escalated.min_yield > base.min_yield);
-    assert!(escalated.min_yield <= COLOCATED_INTRA_STEP_ESCALATED_MIN_CAP);
-    assert_eq!(escalated.max_yield, COLOCATED_INTRA_STEP_MAX_YIELD);
-
-    let capped = effective_intra_step_pace(Duration::from_secs(10));
-    assert_eq!(capped.min_yield, COLOCATED_INTRA_STEP_ESCALATED_MIN_CAP);
-
-    // Unarmed `Watch` records operators for diagnostics without triggering any stream drain.
-    let progress = Progress::default();
-    let watch = progress.watch(0);
-    for idx in 0..100 {
-        assert!(!watch.record_launch_and_should_pace("all_reduce", &format!("all_reduce/{idx}")));
-    }
-    assert_eq!(watch.pace_events(), 0);
-    assert_eq!(
-        progress.report()[0].operator.as_deref(),
-        Some("all_reduce/99")
-    );
-
-    // Armed `Watch` drains on every collective boundary (`collective_min_launches = 1`) and falls
-    // back to `launch_stride = 8` for TP1 / non-collective sequences, resets on new steps, and
-    // automatically disarms when the RAII guard drops.
-    let pace = effective_intra_step_pace(Duration::ZERO);
-    {
-        let mut guard = watch.pace_guard(Some(pace), None);
-        watch.step("step 1/5".to_owned());
-
-        // Non-collective launches accumulate until collective or stride.
-        assert!(!watch.record_launch_and_should_pace("rms_norm", "rms_norm/0"));
-        assert!(!watch.record_launch_and_should_pace("linear", "linear/0"));
-        // Every collective boundary drains immediately (`collective_min_launches = 1`).
-        assert!(
-            watch.record_launch_and_should_pace(
-                "all_reduce_add_rms_norm",
-                "all_reduce_add_rms_norm/0"
-            )
-        );
-        assert_eq!(watch.pace_events(), 1);
-        assert!(watch.record_launch_and_should_pace("all_reduce", "all_reduce/1"));
-        assert_eq!(watch.pace_events(), 2);
-
-        // Non-collective launches (TP1 path) still drain cleanly at `launch_stride = 8`.
-        for idx in 0..7 {
-            assert!(!watch.record_launch_and_should_pace("linear", &format!("linear/{idx}")));
-        }
-        assert!(watch.record_launch_and_should_pace("linear", "linear/7"));
-        assert_eq!(watch.pace_events(), 3);
-
-        // Starting a new step resets the launch counter cleanly.
-        for idx in 0..5 {
-            assert!(!watch.record_launch_and_should_pace("linear", &format!("pre/{idx}")));
-        }
-        watch.step("step 2/5".to_owned());
-        for idx in 0..7 {
-            assert!(!watch.record_launch_and_should_pace("linear", &format!("post/{idx}")));
-        }
-        assert_eq!(watch.pace_events(), 3);
-        assert!(watch.record_launch_and_should_pace("linear", "post/7"));
-        assert_eq!(watch.pace_events(), 4);
-        guard.finish();
-    }
-
-    // After guard drop, pacing is disarmed cleanly.
-    for idx in 0..20 {
-        assert!(
-            !watch.record_launch_and_should_pace("all_reduce", &format!("all_reduce/post/{idx}"))
-        );
-    }
-    assert_eq!(watch.pace_events(), 4);
-
-    // Cross-rank host `RankBarrier` aligns all ranks and shares the wave's max `dt`, and dropping
-    // an unfinished `PaceGuard` aborts peers immediately without hanging.
-    let barrier = super::progress::RankBarrier::new(3);
-    let results: Vec<Duration> = std::thread::scope(|scope| {
-        let dts = [
-            Duration::from_millis(3),
-            Duration::from_millis(11),
-            Duration::from_millis(7),
-        ];
-        let handles: Vec<_> = dts
-            .into_iter()
-            .map(|dt| {
-                let b = Arc::clone(&barrier);
-                scope.spawn(move || b.align(dt, Duration::from_secs(1)))
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    assert_eq!(results, vec![Duration::from_millis(11); 3]);
-
-    let abort_barrier = super::progress::RankBarrier::new(2);
-    let abort_watch = progress.watch(1);
-    std::thread::scope(|scope| {
-        let b = Arc::clone(&abort_barrier);
-        let waiter = scope.spawn(move || b.align(Duration::from_millis(2), Duration::from_secs(5)));
-        std::thread::sleep(Duration::from_millis(10));
-        // Unfinished guard drop simulates early rank error -> wakes peer immediately.
-        let _guard = abort_watch.pace_guard(Some(pace), Some(Arc::clone(&abort_barrier)));
-        drop(_guard);
-        assert_eq!(waiter.join().unwrap(), Duration::from_millis(2));
-    });
-}
-
-#[test]
 fn select_fitting_batch_prefers_lighter_dense_batch_over_heavier_compact_batch() {
     use crate::runner::buckets::Bucket;
 
@@ -2994,108 +2645,6 @@ fn select_fitting_batch_prefers_lighter_dense_batch_over_heavier_compact_batch()
             "lighter dense-capable batch must beat heavier compact-only batch"
         );
     }
-}
-
-#[test]
-fn select_batch_with_lazy_headroom_reserves_headroom_without_shrinking_rows() {
-    use super::poison::build_compact_poison_layout;
-    use super::worker::{LAZY_CUBIN_FIRST_FORWARD_HEADROOM, select_batch_with_lazy_headroom};
-
-    let kv_fields = vec![
-        StateField {
-            name: "keys".to_owned(),
-            dtype: DType::BF16,
-            dims: vec![2, 64],
-        },
-        StateField {
-            name: "values".to_owned(),
-            dtype: DType::BF16,
-            dims: vec![2, 64],
-        },
-    ];
-    let kv = ContextLayout::appended_planes("kv", (0, 0), 10, kv_fields);
-    let gdn_layer = vec![StateField {
-        name: "recurrent".to_owned(),
-        dtype: DType::F32,
-        dims: vec![8, 128, 128],
-    }];
-    let gdn = ContextLayout::overwritten("gdn", 0, vec![gdn_layer; 30]);
-    let layout = CacheLayout::new(&[kv, gdn], 16, DType::BF16).unwrap();
-    let shape = ReplayShape {
-        max_model_len: 1024,
-        prefill: std::borrow::Cow::Borrowed("prefill"),
-        decode: std::borrow::Cow::Borrowed("decode"),
-        decode_rows: 8,
-        drafts: 0,
-        max_prefill_chunk: 512,
-        vocabulary: 32,
-        expert_union: false,
-    };
-    let unit = crate::storage::pool::layout::MAX_ALIGN;
-    let batch_4 = ReplayBatch {
-        seq: 500,
-        rows: (0..4)
-            .map(|row| {
-                let toks: Vec<u32> = (0..48).map(|t| ((row + t) % 15 + 1) as u32).collect();
-                sample_row(
-                    row as u64 + 1,
-                    &[],
-                    &toks,
-                    &[5, 6, 7, 8],
-                    ReplayKind::Prefill,
-                )
-            })
-            .collect(),
-    };
-    let plan_4 = CalibratedPlan::build(&batch_4, &shape, layout.positions).unwrap();
-    let compact_4 = build_compact_poison_layout(&layout, &plan_4.full.pages)
-        .total_bytes
-        .div_ceil(unit)
-        * unit;
-    let non_arena_4 = 10 * unit;
-    let required_4 = non_arena_4 + compact_4;
-
-    // Plenty of room: reserves the full 64 MiB lazy headroom while keeping all 4 rows.
-    let generous_avail = required_4 + LAZY_CUBIN_FIRST_FORWARD_HEADROOM + 4 * unit;
-    let (picked, sizing_avail) = select_batch_with_lazy_headroom(
-        std::slice::from_ref(&batch_4),
-        &layout,
-        &shape,
-        BatchLimits {
-            max_replay_tokens: 8192,
-            max_rows_cap: None,
-            avail_bytes: generous_avail,
-            prefer_verbatim: false,
-        },
-        LAZY_CUBIN_FIRST_FORWARD_HEADROOM,
-        |_, _| non_arena_4,
-    )
-    .expect("4-row batch must fit with lazy headroom");
-    assert_eq!(picked.rows.len(), 4);
-    assert_eq!(
-        sizing_avail,
-        generous_avail - LAZY_CUBIN_FIRST_FORWARD_HEADROOM
-    );
-
-    // Tight budget (only 2 MiB above compact 4-row minimum): subtracting 64 MiB would collapse
-    // 4 rows -> 2 rows, so the helper preserves all 4 rows rather than shrinking calibration.
-    let tight_avail = required_4 + unit;
-    let (picked_tight, sizing_tight) = select_batch_with_lazy_headroom(
-        std::slice::from_ref(&batch_4),
-        &layout,
-        &shape,
-        BatchLimits {
-            max_replay_tokens: 8192,
-            max_rows_cap: None,
-            avail_bytes: tight_avail,
-            prefer_verbatim: false,
-        },
-        LAZY_CUBIN_FIRST_FORWARD_HEADROOM,
-        |_, _| non_arena_4,
-    )
-    .expect("4-row batch must still fit on tight budget");
-    assert_eq!(picked_tight.rows.len(), 4);
-    assert_eq!(sizing_tight, tight_avail);
 }
 
 #[test]
@@ -3444,4 +2993,66 @@ fn published_layout_distinguishes_expert_parallel_and_expert_union_topologies() 
         dep4.layout,
         dep8.layout
     );
+}
+
+#[test]
+fn child_gate_blocks_post_reap_kill_and_orderly_shutdown_reaps_cleanly() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    let spawn_state = |script: &str, piped_stdin: bool| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(script)
+            .stdin(if piped_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the test child in its own
+        // process group so `kill_group(-pid, ...)` cannot affect the test runner.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().expect("spawn test child");
+        let pid = child.id() as i32;
+        let (ipc, _peer) = UnixStream::pair().unwrap();
+        let (life, _life_peer) = UnixStream::pair().unwrap();
+        let gate = Arc::new(super::ChildGate::new(pid));
+        let state = super::ChildState {
+            child,
+            pid,
+            gate: Arc::clone(&gate),
+            ipc,
+            _lifeline: OwnedFd::from(life),
+            stderr: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            section: None,
+            members: None,
+        };
+        (state, gate)
+    };
+
+    // 1. A child that exits cleanly finishes orderly_shutdown promptly and marks the gate reaped,
+    // after which `kill_if_alive` is a strict no-op (preventing PID-reuse kills).
+    let (mut quick, quick_gate) = spawn_state("exit 0", false);
+    quick.orderly_shutdown(Duration::from_secs(2));
+    assert!(*service::lock(&quick_gate.reaped));
+    assert!(super::child_exited_nowait(quick.pid));
+    quick_gate.kill_if_alive(None);
+
+    // 2. An unresponsive child blocked on an open stdin pipe that ignores SIGTERM is escalated and
+    // reaped once the timeout elapses, leaving the gate marked reaped and zero zombie behind.
+    let (mut stuck, stuck_gate) = spawn_state("trap '' TERM; exec cat", true);
+    stuck.orderly_shutdown(Duration::from_millis(50));
+    assert!(*service::lock(&stuck_gate.reaped));
+    assert!(super::child_exited_nowait(stuck.pid));
+    stuck_gate.kill_if_alive(None);
 }

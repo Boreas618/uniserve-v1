@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow};
 use half::{bf16, f16};
@@ -20,14 +20,13 @@ use super::super::numeric_gate::CalibrationBaseline;
 #[cfg(test)]
 use super::super::numeric_gate::{GateMetrics, GateTally, Verdict, evaluate_gate};
 use super::super::poison::{POISON_WORD, PoisonLayout, PoisonTampering, verify_poison_slice};
-use super::super::progress::{IntraStepPace, RankBarrier, Watch};
+use super::super::progress::Watch;
 #[cfg(test)]
 use super::super::replay::CalibratedPlan;
 use super::super::replay::{
     ReplayBatch, ReplayPlan, ReplayShape, ReplayStep, StepOutputs, SuiteOutputs,
 };
 use super::candidate::Candidate;
-use super::pacing::{effective_inter_step_pause, effective_intra_step_pace_for};
 use super::rank::{GoldenRank, PinnedReadback, reset_region, spawn_rank};
 
 pub(super) type RankSuiteResult = (Option<SuiteOutputs>, Option<PoisonTampering>);
@@ -36,7 +35,6 @@ pub(super) type RankSuiteResult = (Option<SuiteOutputs>, Option<PoisonTampering>
 #[derive(Clone, Copy)]
 pub(super) struct ReplayRun {
     pub(super) phase: &'static str,
-    pub(super) pause: Duration,
     pub(super) verify_poison: bool,
 }
 
@@ -70,11 +68,6 @@ pub(super) fn run_replay_suites_with_forced(
     forced_per_rank: &[Option<SuiteOutputs>],
     run: ReplayRun,
 ) -> Result<Vec<RankSuiteResult>> {
-    let barrier = (ranks.len() > 1).then(|| RankBarrier::new(ranks.len()));
-    let multi_host = ranks
-        .iter()
-        .any(|rank| rank.model_runner.world_size() > ranks.len());
-    let intra_pace = effective_intra_step_pace_for(run.pause, multi_host);
     let mut candidate_iter = candidates.map(|slice| slice.iter_mut());
 
     std::thread::scope(|scope| {
@@ -84,19 +77,10 @@ pub(super) fn run_replay_suites_with_forced(
             .enumerate()
             .map(|(index, (rank, forced))| {
                 let candidate = candidate_iter.as_mut().and_then(Iterator::next);
-                let barrier = barrier.clone();
                 spawn_rank(scope, index, move || {
                     reported(
                         index,
-                        run_replay_suite(
-                            index,
-                            rank,
-                            candidate,
-                            plan,
-                            forced.as_ref(),
-                            run,
-                            (intra_pace, barrier),
-                        ),
+                        run_replay_suite(index, rank, candidate, plan, forced.as_ref(), run),
                     )
                 })
             })
@@ -129,10 +113,7 @@ fn run_replay_suite(
     plan: &ReplayPlan,
     forced: Option<&SuiteOutputs>,
     run: ReplayRun,
-    pacing: (IntraStepPace, Option<Arc<RankBarrier>>),
 ) -> Result<RankSuiteResult> {
-    let (intra_pace, barrier) = pacing;
-    let mut pace_guard = rank.watch.pace_guard(Some(intra_pace), barrier);
     let (runner, union_owner, region, kernels) = match candidate {
         Some(candidate) => {
             let kernels = Arc::clone(&candidate.kernels);
@@ -166,11 +147,8 @@ fn run_replay_suite(
         watch: &rank.watch,
         rank_index,
         phase: run.phase,
-        pause: effective_inter_step_pause(run.pause),
-        intra_pace,
     };
     let outputs = run_replay_steps(&mut side, plan, forced)?;
-    pace_guard.finish();
     let tampering = if run.verify_poison {
         side.verify_poison()?
     } else {
@@ -242,8 +220,6 @@ struct RankSide<'a> {
     watch: &'a Arc<Watch>,
     rank_index: usize,
     phase: &'static str,
-    pause: Duration,
-    intra_pace: IntraStepPace,
 }
 
 /// Metadata for a single replay step's async DMA copies queued into a rank's reusable
@@ -266,15 +242,10 @@ impl ReplaySide for RankSide<'_> {
             .iter()
             .map(|r| (r.offset, r.bytes))
             .collect();
-        let prep_began = Instant::now();
         service::lock(self.cache).poison_arena(self.stream, POISON_WORD, &active_runs)?;
         reset_region(self.region, self.stream)?;
         self.runner
             .start_probe_slots(&plan.steps[0].columns, &plan.active_slots)?;
-        let prep_yield = self.intra_pace.yield_for(prep_began.elapsed());
-        if !prep_yield.is_zero() {
-            std::thread::sleep(prep_yield);
-        }
         Ok(())
     }
 
@@ -283,9 +254,6 @@ impl ReplaySide for RankSide<'_> {
         let total = plan.steps.len();
         self.watch
             .step(format!("step {}/{total} ({})", index + 1, step.label));
-        // Align all local ranks immediately before entering the GPU step so every rank enters
-        // layer 0's first NVLS collective on the same microsecond (eliminating open_candidate skew).
-        self.watch.align_before_step();
         let began = Instant::now();
         let bucket = &plan.buckets[step.bucket];
         match self.union_owner.as_deref_mut() {
@@ -332,14 +300,6 @@ impl ReplaySide for RankSide<'_> {
                 elapsed_ms = began.elapsed().as_millis() as u64,
                 "sanitizer replay step completed"
             );
-        }
-        // Closed-loop inter-step pacing yield: respects both the baseline inter-step pause and
-        // the `<= 20%` duty-cycle yield for the step's trailing chunk since the last intra-step
-        // drain.
-        let tail_yield = self.intra_pace.yield_for(self.watch.active_tail_elapsed());
-        let step_pause = self.pause.max(tail_yield);
-        if !step_pause.is_zero() {
-            std::thread::sleep(step_pause);
         }
         Ok(Some(outputs))
     }

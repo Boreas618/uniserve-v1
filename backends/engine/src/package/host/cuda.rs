@@ -1,42 +1,27 @@
-//! CUDA device operations ([`HostOps`]) and runtime-backed step operations for [`TensorHost`].
-
-pub(super) mod compare;
+//! Direct CUDA checkpoint, tensor, collective, context, and module operations on [`Runtime`].
 
 use hlse::checkpoint::Layout;
-use hlse::mesh::{Axis, DeviceMesh, Split};
-use hlse::progress::Acceptance;
-use ops::family::ExpertShape;
+use hlse::mesh::{Axis, Split};
 use platform::nccl::{Fill, Reservation};
 use registry::{Access, Argument, Handles, ObjectEntry, Objects, koid};
 use tensor::{DType, Device, Shape, Tensor};
-use weights::WeightLoader as _;
+use weights::{CheckpointLoader, WeightKey, WeightLoader as _};
 
 use super::super::compute::{Issue, Reach};
-use super::backends::{HostOps, ModuleOp, TensorMeta};
-use super::derived::{RecordedArg, RecordedSource, ViewOp, bytes_origin};
-use super::files::{host_tensor, read_bytes_of};
+use super::derived::{self, RecordedArg, RecordedSource, ViewOp, bytes_origin};
+use super::files::{self, host_tensor, read_bytes_of};
 use super::{
-    FIELD, PAGES, Slot, StoredRead, TensorHost, adopt_slot, contiguous_strides, derive_slot,
-    is_cuda_device, lend_slot, rebind_slot, slot_ref,
+    FIELD, PAGES, Runtime, Slot, adopt_slot, contiguous_strides, derive_slot, is_cuda_device,
+    lend_slot, read_type, rebind_slot, slot_ref,
 };
 
-/// The most host threads one draw of normal values transforms its groups on
-/// (`TensorHost::tensor_normal`).
-const NOISE_THREADS: usize = 16;
-
-/// The name of every constant a package copies from the host into device storage while it opens
-/// (`TensorHost::copy`).
 const OPEN_CONSTANT: &str = "open.const";
-
-/// The producer every constant a package copies from the host while it opens names in its
-/// key's provenance.
 pub(crate) const OPEN_PRODUCER: &str = "package::open";
 
 pub(super) fn axis_of(code: u32) -> Result<Axis, String> {
     Axis::of(code).ok_or_else(|| format!("no mesh axis has the code {code}"))
 }
 
-/// The fill of a symmetric buffer whose code (`collective::Fill::code`) is `code`.
 fn fill_of(code: (u32, u32)) -> Result<Fill, String> {
     match hlse::compute::collective::Fill::of(code) {
         Some(hlse::compute::collective::Fill::Zero) => Ok(Fill::Zero),
@@ -46,81 +31,190 @@ fn fill_of(code: (u32, u32)) -> Result<Fill, String> {
     }
 }
 
-impl HostOps for TensorHost {
-    fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String> {
-        self.weights.read_file(name)
+fn cache_key(name: String, pinned: Option<DType>, layout: Layout) -> String {
+    let mut key = name;
+    if let Some(dtype) = pinned {
+        key = format!("{key} as {dtype:?}");
+    }
+    if layout != Layout::ROW_MAJOR {
+        key = format!("{key} in {layout:?}");
+    }
+    key
+}
+
+impl Runtime {
+    pub(super) fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String> {
+        if self.files.load_format() == "dummy" {
+            return Ok(false);
+        }
+        if let Some(held) = self.weights.holds.get(name) {
+            return Ok(*held);
+        }
+        let held = files::holds(self.loader()?.checkpoint(), name);
+        self.weights.holds.insert(name.to_owned(), held);
+        Ok(held)
     }
 
-    fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String> {
-        self.weights.checkpoint_holds(name)
-    }
-
-    fn checkpoint_tensor(
+    pub(super) fn checkpoint_tensor(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         name: &str,
-        split: (u32, Split),
+        (axis, split): (u32, Split),
         dtype: DType,
         layout: Layout,
     ) -> Result<u32, String> {
-        TensorHost::checkpoint_tensor(self, handles, name, split, dtype, layout)
+        if self.files.load_format() == "dummy" {
+            return Err(format!(
+                "load_format = \"dummy\" does not read checkpoint weight `{name}`"
+            ));
+        }
+        let read_name = match split.parts {
+            1 => name.to_owned(),
+            parts => format!("{name} axis {axis} part {} of {parts}", split.index),
+        };
+        let (tensor, origin) = self.load_cached(
+            read_name,
+            (None, dtype),
+            layout,
+            |checkpoint| match split.parts {
+                1 => files::extents(checkpoint, name)
+                    .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`")),
+                _ => {
+                    let (mut dims, stored) = files::extents(checkpoint, name)
+                        .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+                    let (_, selection) = files::shard(name, &dims, (axis, split))?;
+                    for (axis, runs) in selection {
+                        dims[axis as usize] = runs.iter().map(|(_, len)| *len as usize).sum();
+                    }
+                    Ok((dims, stored))
+                }
+            },
+            |loader, pinned, _shape, layout| match split.parts {
+                1 => files::read_tensor(loader, name, pinned, layout),
+                _ => files::read_shard(loader, name, (axis, split), pinned, layout),
+            },
+        )?;
+        let slot = match origin {
+            Some(origin) => Slot::Opened(tensor, origin),
+            None => Slot::Bound(tensor),
+        };
+        Ok(adopt_slot(handles, slot, Access::Read))
     }
 
-    fn checkpoint_select(
+    pub(super) fn checkpoint_select(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         parts: &[hlse::base::Part],
-        target: (&[usize], DType),
+        (shape, dtype): (&[usize], DType),
         layout: Layout,
     ) -> Result<u32, String> {
-        TensorHost::checkpoint_select(self, handles, parts, target, layout)
+        if self.files.load_format() == "dummy" {
+            return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
+        }
+        let stated = Some(shape).filter(|shape| !shape.is_empty());
+        let (tensor, origin) = self.load_cached(
+            format!("{parts:?}"),
+            (stated, dtype),
+            layout,
+            |checkpoint| {
+                let (stage, staged_parts) = files::staged(checkpoint, parts)?;
+                let (dims, _) = files::concatenated(&staged_parts, |name| {
+                    files::extents(stage, name).map(|(dims, _)| dims)
+                })?;
+                let (first, _) = staged_parts.first().ok_or("a read of no parts")?;
+                let (_, stored) = files::extents(stage, first)
+                    .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
+                Ok((dims, stored))
+            },
+            |loader, pinned, shape, layout| {
+                files::read_select(loader, parts, pinned, (shape, layout))
+            },
+        )?;
+        let slot = match origin {
+            Some(origin) => Slot::Opened(tensor, origin),
+            None => Slot::Bound(tensor),
+        };
+        Ok(adopt_slot(handles, slot, Access::Read))
     }
 
-    fn checkpoint_mesh(&self, block: &str) -> Result<DeviceMesh, String> {
-        self.weights.checkpoint_mesh(block)
+    fn load_cached(
+        &mut self,
+        read_name: String,
+        (shape, dtype): (Option<&[usize]>, DType),
+        layout: Layout,
+        extents_fn: impl FnOnce(&weights::Checkpoint) -> Result<(Vec<usize>, DType), String>,
+        read_fn: impl FnOnce(
+            &CheckpointLoader<'_>,
+            Option<DType>,
+            &[usize],
+            Layout,
+        ) -> Result<(Tensor, WeightKey), String>,
+    ) -> Result<(Tensor, Option<[u8; 32]>), String> {
+        let (dims, stored) = if let Some(found) = self.weights.extents.get(&read_name) {
+            found.clone()
+        } else {
+            let found = extents_fn(self.loader()?.checkpoint())?;
+            self.weights
+                .extents
+                .insert(read_name.clone(), found.clone());
+            found
+        };
+        let target = read_type(stored, dtype);
+        let pinned = (target != stored).then_some(target);
+        let shape = shape.map_or(dims, <[usize]>::to_vec);
+        let held = layout.extents(&shape);
+
+        let key = cache_key(read_name, pinned, layout);
+        let (tensor, origin) = if let Some(tensor) = self.weights.tensors.get(&key) {
+            let origin = self
+                .opening
+                .as_ref()
+                .and_then(|opening| opening.origins.get(&key).copied());
+            (tensor.clone(), origin)
+        } else {
+            let (tensor, weight_key) = read_fn(self.loader()?, pinned, &shape, layout)?;
+            let origin = derived::weight_origin(&weight_key);
+            self.weights.tensors.insert(key.clone(), tensor.clone());
+            if let Some(opening) = self.opening.as_mut() {
+                opening.origins.insert(key, origin);
+            }
+            (tensor, Some(origin))
+        };
+        if tensor.dims() != held {
+            let reshaped = tensor
+                .reshape(Shape::from(held.clone()))
+                .map_err(|error| format!("viewing a read as {held:?}: {error}"))?;
+            return Ok((reshaped, origin));
+        }
+        Ok((tensor, origin))
     }
 
-    fn checkpoint_format(&self) -> &str {
-        self.weights.load_format()
-    }
-
-    fn checkpoint_drafts(&self) -> u32 {
-        self.weights.drafts()
-    }
-
-    fn checkpoint_acceptance(&self) -> &Acceptance {
-        self.weights.acceptance()
-    }
-
-    fn tensor_meta(
+    pub(super) fn tensor_meta(
         &self,
         handles: &Handles<ObjectEntry>,
         handle: u32,
-    ) -> Result<TensorMeta, String> {
+    ) -> Result<(Vec<usize>, Vec<usize>, usize, DType), String> {
         match slot_ref(handles, handle) {
-            Some(Slot::Bound(tensor) | Slot::Opened(tensor, _)) => Ok(TensorMeta {
-                shape: tensor.dims().to_vec(),
-                strides: tensor.stride().to_vec(),
-                offset: tensor.layout().start_offset(),
-                dtype: tensor.dtype(),
-            }),
-            Some(Slot::Pending(pending)) => Ok(TensorMeta {
-                shape: pending.meta.dims().to_vec(),
-                strides: pending.meta.stride().to_vec(),
-                offset: pending.meta.layout().start_offset(),
-                dtype: pending.meta.dtype(),
-            }),
-            Some(Slot::Declared { shape, dtype }) => Ok(TensorMeta {
-                shape: shape.clone(),
-                strides: contiguous_strides(shape),
-                offset: 0,
-                dtype: *dtype,
-            }),
+            Some(Slot::Bound(tensor) | Slot::Opened(tensor, _)) => Ok((
+                tensor.dims().to_vec(),
+                tensor.stride().to_vec(),
+                tensor.layout().start_offset(),
+                tensor.dtype(),
+            )),
+            Some(Slot::Pending(pending)) => Ok((
+                pending.meta.dims().to_vec(),
+                pending.meta.stride().to_vec(),
+                pending.meta.layout().start_offset(),
+                pending.meta.dtype(),
+            )),
+            Some(Slot::Declared { shape, dtype }) => {
+                Ok((shape.clone(), contiguous_strides(shape), 0, *dtype))
+            }
             None => Err(format!("no tensor is named {handle}")),
         }
     }
 
-    fn tensor_view(
+    pub(super) fn tensor_view(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         handle: u32,
@@ -148,13 +242,17 @@ impl HostOps for TensorHost {
                 format!("viewing tensor {handle} as another element type: {error}")
             }),
         })?;
-        if is_reshape {
-            self.step.propagate_index_plane(handles, handle, view);
+        if is_reshape
+            && let Some(plane) =
+                koid(handles, handle).and_then(|of| self.index_planes.get(&of).cloned())
+            && let Some(view_id) = koid(handles, view)
+        {
+            self.index_planes.insert(view_id, plane);
         }
         Ok(view)
     }
 
-    fn tensor_read_bytes(
+    pub(super) fn tensor_read_bytes(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         handle: u32,
@@ -163,27 +261,18 @@ impl HostOps for TensorHost {
         read_bytes_of(&bound)
     }
 
-    fn tensor_copy(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        to: u32,
-        from: u32,
-    ) -> Result<(), String> {
-        self.copy(handles, to, from)
-    }
-
-    fn tensor_all_reduce(
+    pub(super) fn tensor_all_reduce(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
         handle: u32,
     ) -> Result<(), String> {
         let x = self.storage(handles, handle)?;
-        self.along(axis, || ops::collective::all_reduce(&x))
+        self.along(axis, || ::ops::collective::all_reduce(&x))
             .map_err(|error| format!("all_reduce: {error}"))
     }
 
-    fn tensor_all_gather(
+    pub(super) fn tensor_all_gather(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -194,11 +283,11 @@ impl HostOps for TensorHost {
             self.resolve_tensor(handles, send)?,
             self.storage(handles, receive)?,
         );
-        self.along(axis, || ops::collective::all_gather(&send, &receive))
+        self.along(axis, || ::ops::collective::all_gather(&send, &receive))
             .map_err(|error| format!("all_gather: {error}"))
     }
 
-    fn tensor_all_to_all(
+    pub(super) fn tensor_all_to_all(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -209,11 +298,11 @@ impl HostOps for TensorHost {
             self.resolve_tensor(handles, send)?,
             self.storage(handles, receive)?,
         );
-        self.along(axis, || ops::collective::all_to_all(&send, &receive))
+        self.along(axis, || ::ops::collective::all_to_all(&send, &receive))
             .map_err(|error| format!("all_to_all: {error}"))
     }
 
-    fn tensor_start_all_to_all(
+    pub(super) fn tensor_start_all_to_all(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -226,14 +315,14 @@ impl HostOps for TensorHost {
         );
         let mut started = 0;
         self.along(axis, || {
-            started = ops::collective::start_all_to_all(&send, &receive)?;
+            started = ::ops::collective::start_all_to_all(&send, &receive)?;
             Ok(())
         })
         .map_err(|error| format!("start_all_to_all: {error}"))?;
         u32::try_from(started).map_err(|_| format!("collective {started} has no handle"))
     }
 
-    fn tensor_start_gather_rows(
+    pub(super) fn tensor_start_gather_rows(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -244,14 +333,14 @@ impl HostOps for TensorHost {
         let gathered = self.storage(handles, handle)?;
         let mut started = 0;
         self.along(axis, || {
-            started = ops::collective::start_gather_rows(&gathered, own, first, count)?;
+            started = ::ops::collective::start_gather_rows(&gathered, own, first, count)?;
             Ok(())
         })
         .map_err(|error| format!("start_gather_rows: {error}"))?;
         u32::try_from(started).map_err(|_| format!("collective {started} has no handle"))
     }
 
-    fn tensor_broadcast(
+    pub(super) fn tensor_broadcast(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -264,7 +353,7 @@ impl HostOps for TensorHost {
             .map_err(|error| format!("broadcast: {error}"))?;
         let mut received = None;
         self.along(axis, || {
-            received = Some(ops::collective::broadcast(&x, u64::from(root))?);
+            received = Some(::ops::collective::broadcast(&x, u64::from(root))?);
             Ok(())
         })
         .map_err(|error| format!("broadcast: {error}"))?;
@@ -272,63 +361,59 @@ impl HostOps for TensorHost {
         Ok(adopt_slot(handles, Slot::Bound(received), Access::Write))
     }
 
-    fn tensor_dispatch(
-        &mut self,
+    pub(super) fn tensor_context_content(
+        &self,
         handles: &mut Handles<ObjectEntry>,
-        axis: Axis,
-        tensors: (u32, u32, u32),
-    ) -> Result<Vec<u32>, String> {
-        self.dispatch(handles, axis, tensors)
-    }
-
-    fn tensor_combine(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        axis: Axis,
-        tensors: (u32, u32),
-    ) -> Result<(), String> {
-        self.combine(handles, axis, tensors)
-    }
-
-    fn tensor_context_field(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: u32,
-        layer: u64,
-        name: &str,
-    ) -> Result<(Vec<u32>, Vec<u64>), String> {
-        self.context_field(handles, handle, layer, name)
-    }
-
-    fn tensor_context_pages(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: u32,
-        layer: u64,
-        name: &str,
-    ) -> Result<(Vec<u32>, Vec<u64>), String> {
-        self.context_pages(handles, handle, layer, name)
-    }
-
-    fn tensor_context_content(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: u32,
+        present: u32,
     ) -> Result<Vec<(String, u32)>, String> {
-        self.step.content_fields(handles, handle)
+        let identity = koid(handles, present);
+        let Some((_, fields)) = self
+            .content
+            .iter()
+            .find(|(lent, _)| Some(*lent) == identity)
+        else {
+            return Ok(Vec::new());
+        };
+        let fields = fields.clone();
+        Ok(fields
+            .into_iter()
+            .map(|(name, tensor, access)| (name, lend_slot(handles, Slot::Bound(tensor), access)))
+            .collect())
     }
 
-    fn device_temporary(
+    pub(super) fn device_temporary(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         shape: &[u64],
         element_dtype: DType,
     ) -> Result<u32, String> {
         let dims: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
-        if let Some(handle) =
-            self.weights
-                .allocate_open_temporary(handles, dims.clone(), element_dtype)?
-        {
+        if let Some(opening) = self.opening.as_mut() {
+            let seq = opening.next_tensor;
+            opening.next_tensor += 1;
+            let key = format!("open_tensor_{seq}");
+            if let Some(cached) = self.weights.tensors.get(&key).cloned() {
+                return Ok(adopt_slot(handles, Slot::Bound(cached), Access::Write));
+            }
+            if opening.loader.is_some() {
+                let pending = opening
+                    .derived
+                    .new_buffer(&dims, element_dtype, Some(key))?;
+                return Ok(adopt_slot(
+                    handles,
+                    Slot::Pending(Box::new(pending)),
+                    Access::Write,
+                ));
+            }
+            let handle = adopt_slot(
+                handles,
+                Slot::Declared {
+                    shape: dims,
+                    dtype: element_dtype,
+                },
+                Access::Write,
+            );
+            opening.tensor_handles.insert(handle, key);
             return Ok(handle);
         }
         Ok(adopt_slot(
@@ -341,7 +426,7 @@ impl HostOps for TensorHost {
         ))
     }
 
-    fn device_host(
+    pub(super) fn device_host(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         shape: &[u64],
@@ -349,211 +434,33 @@ impl HostOps for TensorHost {
         bytes: &[u8],
     ) -> Result<u32, String> {
         let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
-        if let Some(handle) =
-            self.weights
-                .allocate_open_host(handles, &shape, element_dtype, bytes)?
-        {
-            return Ok(handle);
+        if let Some(opening) = self.opening.as_mut() {
+            let seq = opening.next_tensor;
+            opening.next_tensor += 1;
+            let key = format!("open_tensor_{seq}");
+            let origin = bytes_origin(b"host", element_dtype, &shape, bytes);
+            if let Some(cached) = self.weights.tensors.get(&key).cloned() {
+                return Ok(adopt_slot(
+                    handles,
+                    Slot::Opened(cached, origin),
+                    Access::Write,
+                ));
+            }
+            let made = host_tensor(&shape, element_dtype, bytes)?;
+            self.weights.tensors.insert(key, made.clone());
+            return Ok(adopt_slot(
+                handles,
+                Slot::Opened(made, origin),
+                Access::Write,
+            ));
         }
         let made = host_tensor(&shape, element_dtype, bytes)?;
         Ok(adopt_slot(handles, Slot::Bound(made), Access::Write))
     }
 
-    fn device_normal(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        shapes: &[Vec<u64>],
-        seed: u64,
-    ) -> Result<Vec<u32>, String> {
-        self.tensor_normal(handles, shapes, seed)
-    }
-
-    fn device_compile_module(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        source: &[u8],
-    ) -> Result<u32, String> {
-        self.compile_module(handles, source)
-    }
-
-    fn device_routed(&mut self, block: &str, _shape: ExpertShape) -> Vec<u32> {
-        self.order.get(block).cloned().unwrap_or_default()
-    }
-
-    fn device_wait(&self, axis: Axis, work: u32) -> Result<(), String> {
-        self.along(axis, || ops::collective::finish(work as usize))
-            .map_err(|error| format!("wait: {error}"))
-    }
-
-    fn device_live_rows(&mut self, handles: &mut Handles<ObjectEntry>) -> u32 {
-        match self.step.live_tokens(&self.mesh) {
-            Some(live) => lend_slot(handles, Slot::Bound(live), Access::Read),
-            None => 0,
-        }
-    }
-
-    fn device_expert_load(&mut self, handles: &mut Handles<ObjectEntry>, block: &str) -> u32 {
-        match ops::moe::layer_load(block) {
-            Some(load) => lend_slot(handles, Slot::Bound(load), Access::Write),
-            None => 0,
-        }
-    }
-
-    fn device_symmetric(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        axis: Axis,
-        name: &str,
-        spec: (u64, u64, (u32, u32)),
-    ) -> Result<Option<(Vec<u32>, u64, u64)>, String> {
-        self.symmetric(handles, axis, name, spec)
-    }
-
-    fn device_sampling(&mut self, handles: &mut Handles<ObjectEntry>) -> Option<Vec<u32>> {
-        self.step.sampling(handles)
-    }
-
-    fn device_token_history(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        _width: u32,
-        _fill: u32,
-    ) -> Result<u32, String> {
-        let history = self
-            .step
-            .batch()?
-            .token_history
-            .clone()
-            .ok_or_else(|| "the step lends no token history".to_owned())?;
-        Ok(lend_slot(handles, Slot::Bound(history), Access::Read))
-    }
-
-    fn device_finish(&self, started: u32) -> Result<(), String> {
-        ops::compute::finish(started as usize)
-            .map_err(|error| format!("finishing a started launch: {error}"))
-    }
-
-    fn device_symmetric_ranks(&self, axis: Axis) -> Result<Option<u64>, String> {
-        let mut ranks = None;
-        self.along(axis, || {
-            ranks = ops::collective::symmetric_ranks();
-            Ok(())
-        })?;
-        Ok(ranks)
-    }
-
-    fn device_loads_modules(&self) -> Result<bool, String> {
-        ops::compute::loads_modules().map_err(|error| error.to_string())
-    }
-
-    fn module_call(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        module: u32,
-        axis: Option<Axis>,
-        grid: [u64; 3],
-        arguments: &[Argument],
-        mode: ModuleOp,
-    ) -> Result<u64, String> {
-        match (mode, axis) {
-            (ModuleOp::Plan, _) => {
-                let held = handles
-                    .check(module, Objects::MODULE_INTERFACE, Access::Read)
-                    .map_err(|fault| fault.to_string())?
-                    .downcast_ref::<ops::compute::Module>()
-                    .cloned()
-                    .ok_or_else(|| format!("no module is named {module}"))?;
-                let active_device = active_device();
-                super::super::compute::plan(&held, arguments, |handle, written| {
-                    self.operand(handles, (handle, written), active_device.as_ref())
-                })
-            }
-            (ModuleOp::Launch, None) => self
-                .issue_module(
-                    handles,
-                    module,
-                    grid,
-                    arguments,
-                    (Issue::Launch, Reach::Rank),
-                )
-                .map(|_| 0),
-            (ModuleOp::Start, None) => self
-                .issue_module(
-                    handles,
-                    module,
-                    grid,
-                    arguments,
-                    (Issue::Start, Reach::Rank),
-                )
-                .map(|v| v as u64),
-            (ModuleOp::Launch, Some(axis)) => self
-                .issue_along(handles, (module, axis), grid, arguments, Issue::Launch)
-                .map(|_| 0),
-            (ModuleOp::Start, Some(axis)) => self
-                .issue_along(handles, (module, axis), grid, arguments, Issue::Start)
-                .map(|v| v as u64),
-        }
-    }
-}
-
-impl TensorHost {
-    pub(super) fn checkpoint_tensor(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        name: &str,
-        (axis, split): (u32, Split),
-        dtype: DType,
-        layout: Layout,
-    ) -> Result<u32, String> {
-        if self.weights.load_format() == "dummy" {
-            return Err(format!(
-                "load_format = \"dummy\" does not read checkpoint weight `{name}`"
-            ));
-        }
-        let read = match split.parts {
-            1 => StoredRead::Whole(name.to_owned()),
-            _ => StoredRead::Shard(name.to_owned(), axis, split),
-        };
-        self.adopt_read(handles, read, (None, dtype), layout)
-    }
-
-    fn adopt_read(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        read: StoredRead,
-        (shape, dtype): (Option<&[usize]>, DType),
-        layout: Layout,
-    ) -> Result<u32, String> {
-        let (tensor, origin) = self.weights.load_read(&read, (shape, dtype), layout)?;
-        let slot = match origin {
-            Some(origin) => Slot::Opened(tensor, origin),
-            None => Slot::Bound(tensor),
-        };
-        Ok(adopt_slot(handles, slot, Access::Read))
-    }
-
-    fn checkpoint_select(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        parts: &[hlse::base::Part],
-        (shape, dtype): (&[usize], DType),
-        layout: Layout,
-    ) -> Result<u32, String> {
-        if self.weights.load_format() == "dummy" {
-            return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
-        }
-        let stated = Some(shape).filter(|shape| !shape.is_empty());
-        self.adopt_read(
-            handles,
-            StoredRead::Select(parts.to_vec()),
-            (stated, dtype),
-            layout,
-        )
-    }
-
     /// A host F32 tensor of each of `shapes`, holding in turn the normal draws of one generator
-    /// seeded with `seed` (`hlse::noise`).
-    fn tensor_normal(
+    /// seeded with `seed` (`hlse::noise`). Parallelism derives directly from hardware CPU count.
+    pub(super) fn tensor_normal(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         shapes: &[Vec<u64>],
@@ -561,7 +468,11 @@ impl TensorHost {
     ) -> Result<Vec<u32>, String> {
         let mut generator = hlse::noise::Mt19937::new(seed);
         let mut drawn = Vec::with_capacity(shapes.len());
-        let track_origin = self.weights.has_loader();
+        let track_origin = self
+            .opening
+            .as_ref()
+            .is_some_and(|opening| opening.loader.is_some());
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         for shape in shapes {
             let shape: Vec<usize> = shape
                 .iter()
@@ -582,9 +493,6 @@ impl TensorHost {
             let mut values = generator.uniforms(count);
             let tail = generator.tail(count);
             hlse::noise::transform(&mut values, tail.as_ref(), |groups| {
-                let threads = std::thread::available_parallelism()
-                    .map_or(1, std::num::NonZeroUsize::get)
-                    .min(NOISE_THREADS);
                 let share = groups.len().div_ceil(threads).max(1);
                 std::thread::scope(|scope| {
                     for part in groups.chunks_mut(share) {
@@ -610,8 +518,49 @@ impl TensorHost {
         Ok(drawn)
     }
 
-    /// Applies a pure view transformation to `tensor`, preserving pending open-time buffers and
-    /// cryptographic origin digests whenever the view shares storage with its source.
+    pub(super) fn device_live_rows(&mut self, handles: &mut Handles<ObjectEntry>) -> u32 {
+        match self
+            .step
+            .as_ref()
+            .and_then(|step| step.live_tokens(&self.mesh))
+        {
+            Some(live) => lend_slot(handles, Slot::Bound(live), Access::Read),
+            None => 0,
+        }
+    }
+
+    pub(super) fn device_sampling(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+    ) -> Option<Vec<u32>> {
+        self.step.as_ref()?.sampling(handles)
+    }
+
+    pub(super) fn device_token_history(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+    ) -> Result<u32, String> {
+        let step = self
+            .step
+            .as_ref()
+            .ok_or_else(|| "no batch is lent outside a forward".to_owned())?;
+        let history = step
+            .batch()?
+            .token_history
+            .clone()
+            .ok_or_else(|| "the step lends no token history".to_owned())?;
+        Ok(lend_slot(handles, Slot::Bound(history), Access::Read))
+    }
+
+    pub(super) fn device_symmetric_ranks(&self, axis: Axis) -> Result<Option<u64>, String> {
+        let mut ranks = None;
+        self.along(axis, || {
+            ranks = ::ops::collective::symmetric_ranks();
+            Ok(())
+        })?;
+        Ok(ranks)
+    }
+
     fn derive_view(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -642,49 +591,41 @@ impl TensorHost {
             };
             return derive_slot(handles, tensor, slot);
         }
-        let base = self.storage_or_read(handles, tensor)?;
+        let base = if matches!(slot_ref(handles, tensor), Some(Slot::Declared { .. })) {
+            self.storage(handles, tensor)?
+        } else {
+            self.resolve_tensor(handles, tensor)?
+        };
         let viewed = apply(&base)?;
         derive_slot(handles, tensor, Slot::Bound(viewed))
     }
 
-    /// Returns a bound `Tensor` for `handle`, materializing a `Declared` writable slot on
-    /// demand.
-    fn storage_or_read(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: u32,
-    ) -> Result<Tensor, String> {
-        if matches!(slot_ref(handles, handle), Some(Slot::Declared { .. })) {
-            return self.storage(handles, handle);
-        }
-        self.resolve_tensor(handles, handle)
-    }
-
-    fn copy(
+    pub(super) fn copy(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         to: u32,
         from: u32,
     ) -> Result<(), String> {
-        if self.step.matches_kept_rows(handles, to) {
+        if matches!(self.rows, Some((present, _)) if Some(present) == koid(handles, to)) {
             let _ = self.resolve_tensor(handles, from)?;
-            self.step.record_kept_rows(from);
+            if let Some((_, kept)) = &mut self.rows {
+                *kept = Some(from);
+            }
             return Ok(());
         }
-        // During trap-recovery reload (`is_opening && !has_loader`), a cached device tensor
-        // returned by `device_temporary` already holds the initialized bytes from the original
-        // `open`; avoid overwriting it.
-        if self.weights.is_opening()
-            && !self.weights.has_loader()
+        let has_loader = self
+            .opening
+            .as_ref()
+            .is_some_and(|opening| opening.loader.is_some());
+        if self.opening.is_some()
+            && !has_loader
             && let Some(dst) = slot_ref(handles, to).and_then(Slot::as_bound)
             && is_cuda_device(dst.device())
         {
             return Ok(());
         }
 
-        // Open-time pending destination: publish pristine host->device copies as retained
-        // constants immediately, and record provenance-tracked copies lazily for `finalize_open`.
-        if self.weights.has_loader()
+        if has_loader
             && let Some(Slot::Pending(to_pending)) = slot_ref(handles, to)
             && to_pending.as_bound().is_none()
         {
@@ -692,9 +633,9 @@ impl TensorHost {
             let to_shape = to_pending.meta.dims().to_vec();
             let to_dtype = to_pending.meta.dtype();
             let pristine = self
-                .weights
-                .session_mut()
-                .is_some_and(|session| session.derived.is_pristine(to_pending.buffer));
+                .opening
+                .as_mut()
+                .is_some_and(|opening| opening.derived.is_pristine(to_pending.buffer));
 
             let from_slot = slot_ref(handles, from).cloned();
             match from_slot {
@@ -715,7 +656,6 @@ impl TensorHost {
                     let bytes = read_bytes_of(&typed)?;
                     let origin = bytes_origin(b"const", to_dtype, typed.dims(), &bytes);
                     let published = self
-                        .weights
                         .loader()?
                         .constant(
                             OPEN_CONSTANT,
@@ -725,8 +665,14 @@ impl TensorHost {
                             OPEN_PRODUCER,
                         )
                         .map_err(|error| format!("publish constant: {error}"))?;
-                    self.weights
-                        .bind_derived_direct(to_pending.buffer, published.clone(), origin);
+                    if let Some(opening) = self.opening.as_mut() {
+                        opening.derived.bind_direct(
+                            to_pending.buffer,
+                            published.clone(),
+                            origin,
+                            &mut self.weights.tensors,
+                        );
+                    }
                     return rebind_slot(handles, to, Slot::Opened(published, origin));
                 }
                 Some(Slot::Opened(src, origin)) => {
@@ -736,9 +682,9 @@ impl TensorHost {
                             src.dims()
                         ));
                     }
-                    if ops::compute::device().ok().flatten().is_none() {
+                    if ::ops::compute::device().ok().flatten().is_none() {
                         let meta_src = if matches!(src.device(), Device::Cpu) {
-                            ops::meta_tensor(src.shape().clone(), to_dtype)
+                            ::ops::meta_tensor(src.shape().clone(), to_dtype)
                                 .map_err(|error| error.to_string())?
                         } else {
                             src.to_dtype(to_dtype)
@@ -746,8 +692,8 @@ impl TensorHost {
                         };
                         run_copy_strided(&meta_src, &to_pending.meta)?;
                     }
-                    if let Some(session) = self.weights.session_mut() {
-                        session.derived.record_copy(
+                    if let Some(opening) = self.opening.as_mut() {
+                        opening.derived.record_copy(
                             RecordedSource::Bound {
                                 tensor: src,
                                 origin,
@@ -767,15 +713,15 @@ impl TensorHost {
                             from_pending.meta.dims()
                         ));
                     }
-                    if ops::compute::device().ok().flatten().is_none() {
+                    if ::ops::compute::device().ok().flatten().is_none() {
                         let meta_src = from_pending
                             .meta
                             .to_dtype(to_dtype)
                             .map_err(|error| format!("copy to dtype: {error}"))?;
                         run_copy_strided(&meta_src, &to_pending.meta)?;
                     }
-                    if let Some(session) = self.weights.session_mut() {
-                        session.derived.record_copy(
+                    if let Some(opening) = self.opening.as_mut() {
+                        opening.derived.record_copy(
                             RecordedSource::Pending {
                                 buffer: from_pending.buffer,
                                 meta: from_pending.meta,
@@ -814,7 +760,7 @@ impl TensorHost {
 
         if declared
             && matches!(src.device(), Device::Cpu)
-            && let Ok(loader) = self.weights.loader()
+            && let Ok(loader) = self.loader()
         {
             let typed = src
                 .to_dtype(element)
@@ -849,14 +795,18 @@ impl TensorHost {
         run_copy_strided(&src, &dst)
     }
 
-    fn context_field(
+    pub(super) fn context_field(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         present: u32,
         layer: u64,
         name: &str,
     ) -> Result<(Vec<u32>, Vec<u64>), String> {
-        let (batch, row, dtype) = self.step.recurrent(handles, present, layer, name)?;
+        let step = self
+            .step
+            .as_ref()
+            .ok_or_else(|| "no batch is lent outside a forward".to_owned())?;
+        let (batch, row, dtype) = step.recurrent(handles, present, layer, name)?;
         let (Some(offsets), Some(lengths), Some(pages), Some(checkpoints), Some(kept)) = (
             &batch.state_offsets,
             &batch.state_lens,
@@ -880,7 +830,7 @@ impl TensorHost {
         let pages = field_row(pages)?;
         let kept = field_row(kept)?;
         let token_pages = batch.token_pages.as_ref().map(field_row).transpose()?;
-        let arena = self.step.arena(dtype)?;
+        let arena = step.arena(dtype)?;
         let lent = [
             offsets.clone(),
             lengths.clone(),
@@ -890,11 +840,9 @@ impl TensorHost {
             arena,
         ];
 
-        // Lock-free atomic check on normal serving steps; only snapshots overwritten pages when
-        // a diagnostic comparison candidate is actively running.
         if self.compare.is_active() {
             self.compare.save_overwritten_field(
-                self.step.overwritten(),
+                &step.overwritten,
                 handles,
                 present,
                 name,
@@ -920,14 +868,18 @@ impl TensorHost {
         Ok((lent, vec![page, span]))
     }
 
-    fn context_pages(
+    pub(super) fn context_pages(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         present: u32,
         layer: u64,
         name: &str,
     ) -> Result<(Vec<u32>, Vec<u64>), String> {
-        let (batch, pages, _) = self.step.pages(handles, present)?;
+        let step = self
+            .step
+            .as_ref()
+            .ok_or_else(|| "no batch is lent outside a forward".to_owned())?;
+        let (batch, pages, _) = step.pages(handles, present)?;
         let layer = layer as usize;
         let (view, written, scales) = pages
             .field(layer, name)
@@ -967,21 +919,24 @@ impl TensorHost {
         if ratio > 1
             && let Some(keys) = koid(handles, lent[0])
         {
-            self.step.record_index_plane(keys, slots, ratio);
+            self.index_planes.insert(keys, (slots, ratio));
         }
         Ok((lent, numbers))
     }
 
-    fn transport_along(&self, axis: Axis) -> Result<ops::ExpertExchange, String> {
+    fn transport_along(&self, axis: Axis) -> Result<::ops::ExpertExchange, String> {
         if axis != Axis::Experts {
             return Err(format!(
                 "routes are dispatched and combined along the expert axis, not {axis:?}"
             ));
         }
-        self.step.exchange().cloned()
+        let step = self.step.as_ref().ok_or_else(|| {
+            "a forward that exchanges its routes is lent no expert exchange".to_owned()
+        })?;
+        step.exchange().cloned()
     }
 
-    fn exchanged_rows(tokens: usize, exchange: &ops::ExpertExchange) -> Result<u32, String> {
+    fn exchanged_rows(tokens: usize, exchange: &::ops::ExpertExchange) -> Result<u32, String> {
         u32::try_from(tokens)
             .ok()
             .filter(|tokens| *tokens <= exchange.rank_rows)
@@ -993,7 +948,7 @@ impl TensorHost {
             })
     }
 
-    fn dispatch(
+    pub(super) fn dispatch(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -1005,25 +960,28 @@ impl TensorHost {
             self.resolve_tensor(handles, ids)?,
             self.resolve_tensor(handles, weights)?,
         );
-        let live = self.step.live_tokens(&self.mesh);
+        let live = self
+            .step
+            .as_ref()
+            .and_then(|step| step.live_tokens(&self.mesh));
 
         let operand =
-            |tensor: &Tensor| ops::operand(tensor).map_err(|error| format!("dispatch: {error}"));
+            |tensor: &Tensor| ::ops::operand(tensor).map_err(|error| format!("dispatch: {error}"));
         let hidden_rows = hidden
             .dims()
             .first()
             .copied()
             .ok_or_else(|| "dispatch: scalar hidden tensor has no row dimension".to_owned())?;
-        ops::collective::expert_exchange(ops::moe::ExchangeArgs {
+        ::ops::collective::expert_exchange(::ops::moe::ExchangeArgs {
             tokens: Self::exchanged_rows(hidden_rows, &exchange)?,
             state: operand(&hidden)?,
             ids: operand(&ids)?,
             weights: operand(&weights)?,
             live: live.as_ref().map(operand).transpose()?,
-            ..exchange.launch(ops::moe::exchange::Mode::Dispatch)
+            ..exchange.launch(::ops::moe::exchange::Mode::Dispatch)
         })
         .map_err(|error| format!("dispatch: {error}"))?;
-        self.step.record_launch();
+        self.launched += 1;
 
         let received = exchange.received();
         let view = |tensor: &Tensor| {
@@ -1044,7 +1002,7 @@ impl TensorHost {
             .collect())
     }
 
-    fn combine(
+    pub(super) fn combine(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -1052,7 +1010,7 @@ impl TensorHost {
     ) -> Result<(), String> {
         let exchange = self.transport_along(axis)?;
         let operand =
-            |tensor: &Tensor| ops::operand(tensor).map_err(|error| format!("combine: {error}"));
+            |tensor: &Tensor| ::ops::operand(tensor).map_err(|error| format!("combine: {error}"));
 
         let sums = self.resolve_tensor(handles, sums)?;
         if operand(&sums)?.address() != operand(&exchange.combined)?.address() {
@@ -1062,24 +1020,27 @@ impl TensorHost {
         }
 
         let out = self.storage(handles, out)?;
-        let live = self.step.live_tokens(&self.mesh);
+        let live = self
+            .step
+            .as_ref()
+            .and_then(|step| step.live_tokens(&self.mesh));
         let out_rows = out
             .dims()
             .first()
             .copied()
             .ok_or_else(|| "combine: scalar output tensor has no row dimension".to_owned())?;
-        ops::collective::expert_exchange(ops::moe::ExchangeArgs {
+        ::ops::collective::expert_exchange(::ops::moe::ExchangeArgs {
             tokens: Self::exchanged_rows(out_rows, &exchange)?,
             live: live.as_ref().map(operand).transpose()?,
             out: operand(&out)?,
-            ..exchange.launch(ops::moe::exchange::Mode::Combine)
+            ..exchange.launch(::ops::moe::exchange::Mode::Combine)
         })
         .map_err(|error| format!("combine: {error}"))?;
-        self.step.record_launch();
+        self.launched += 1;
         Ok(())
     }
 
-    fn compile_module(
+    pub(super) fn compile_module(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         message: &[u8],
@@ -1093,7 +1054,7 @@ impl TensorHost {
             handles
                 .check(handle, Objects::MODULE_INTERFACE, Access::Read)
                 .ok()
-                .and_then(ObjectEntry::downcast_ref::<ops::compute::Module>)
+                .and_then(ObjectEntry::downcast_ref::<::ops::compute::Module>)
                 .is_some_and(|named| named.key() == module.key())
         });
         if let Some(handle) = own {
@@ -1115,10 +1076,28 @@ impl TensorHost {
         Ok(handle)
     }
 
+    pub(super) fn plan_module(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        module: u32,
+        arguments: &[Argument],
+    ) -> Result<u64, String> {
+        let held = handles
+            .check(module, Objects::MODULE_INTERFACE, Access::Read)
+            .map_err(|fault| fault.to_string())?
+            .downcast_ref::<::ops::compute::Module>()
+            .cloned()
+            .ok_or_else(|| format!("no module is named {module}"))?;
+        let active_device = active_device();
+        super::super::compute::plan(&held, arguments, |handle, written| {
+            self.operand(handles, (handle, written), active_device.as_ref())
+        })
+    }
+
     fn try_record_launch(
         &mut self,
         handles: &Handles<ObjectEntry>,
-        module: &ops::compute::Module,
+        module: &::ops::compute::Module,
         grid: [u64; 3],
         arguments: &[Argument],
     ) -> Result<bool, String> {
@@ -1174,8 +1153,8 @@ impl TensorHost {
             return Ok(false);
         }
 
-        if ops::compute::device().ok().flatten().is_none() {
-            let meta_device = ops::meta();
+        if ::ops::compute::device().ok().flatten().is_none() {
+            let meta_device = ::ops::meta();
             super::super::compute::launch(
                 module,
                 grid,
@@ -1197,15 +1176,15 @@ impl TensorHost {
             )?;
         }
 
-        if let Some(session) = self.weights.session_mut() {
-            session
+        if let Some(opening) = self.opening.as_mut() {
+            opening
                 .derived
                 .record_launch(module.clone(), grid, recorded)?;
         }
         Ok(true)
     }
 
-    fn issue_module(
+    pub(super) fn issue_module(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         module: u32,
@@ -1213,15 +1192,18 @@ impl TensorHost {
         arguments: &[Argument],
         (issue, reach): (Issue, Reach),
     ) -> Result<usize, String> {
-        self.step.record_launch();
+        self.launched += 1;
         let held = handles
             .check(module, Objects::MODULE_INTERFACE, Access::Read)
             .map_err(|fault| fault.to_string())?
-            .downcast_ref::<ops::compute::Module>()
+            .downcast_ref::<::ops::compute::Module>()
             .cloned()
             .ok_or_else(|| format!("no module is named {module}"))?;
 
-        if self.weights.has_loader()
+        if self
+            .opening
+            .as_ref()
+            .is_some_and(|opening| opening.loader.is_some())
             && issue == Issue::Launch
             && self.try_record_launch(handles, &held, grid, arguments)?
         {
@@ -1260,7 +1242,7 @@ impl TensorHost {
         Ok(tensor)
     }
 
-    fn issue_along(
+    pub(super) fn issue_along(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         (module, axis): (u32, Axis),
@@ -1272,7 +1254,7 @@ impl TensorHost {
         let mut issued_value = 0;
         let mut failed = None;
         let mut collective = || {
-            ops::collective::issue(|| {
+            ::ops::collective::issue(|| {
                 match self.issue_module(handles, module, grid, arguments, (issue, Reach::Axis)) {
                     Ok(value) => issued_value = value,
                     Err(error) => failed = Some(error),
@@ -1282,7 +1264,7 @@ impl TensorHost {
         };
         let issued = match position {
             Some(position) => {
-                ops::collective::along(position, collective).and_then(|issued| issued)
+                ::ops::collective::along(position, collective).and_then(|issued| issued)
             }
             None => collective(),
         };
@@ -1293,7 +1275,7 @@ impl TensorHost {
         Ok(issued_value)
     }
 
-    fn symmetric(
+    pub(super) fn symmetric(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -1308,8 +1290,8 @@ impl TensorHost {
         };
         let mut found = Ok(None);
         self.along(axis, || {
-            found = ops::collective::symmetric(name, reservation)
-                .map(|window| window.zip(ops::collective::split()));
+            found = ::ops::collective::symmetric(name, reservation)
+                .map(|window| window.zip(::ops::collective::split()));
             Ok(())
         })?;
         let found = found.map_err(|error| {
@@ -1319,17 +1301,17 @@ impl TensorHost {
             return Ok(None);
         };
 
-        let device = match ops::compute::device() {
-            Ok(Some(id)) => Some(ops::cuda(id.0 as usize)),
+        let device = match ::ops::compute::device() {
+            Ok(Some(id)) => Some(::ops::cuda(id.0 as usize)),
             _ => None,
         };
         let lend = |lease: &platform::Lease, address: u64, bytes: usize| {
             let lent = match &device {
                 Some(device) => lease
                     .narrow(address, bytes as u64)
-                    .map_err(ops::Error::from)
-                    .and_then(|lease| ops::retained(&lease, bytes, DType::U8, device)),
-                None => ops::meta_at(address, bytes, DType::U8),
+                    .map_err(::ops::Error::from)
+                    .and_then(|lease| ::ops::retained(&lease, bytes, DType::U8, device)),
+                None => ::ops::meta_at(address, bytes, DType::U8),
             };
             lent.map_err(|error| format!("lending symmetric buffer `{name}`: {error}"))
         };
@@ -1351,21 +1333,18 @@ impl TensorHost {
     }
 }
 
-/// The device the installed context launches on, a meta device under a meta context; `None`
-/// when no context is installed.
 pub(super) fn active_device() -> Option<Device> {
-    match ops::compute::device() {
-        Ok(Some(id)) => Some(ops::cuda(id.0 as usize)),
-        Ok(None) => Some(ops::meta()),
+    match ::ops::compute::device() {
+        Ok(Some(id)) => Some(::ops::cuda(id.0 as usize)),
+        Ok(None) => Some(::ops::meta()),
         Err(_) => None,
     }
 }
 
-/// Invokes the registered `CopyStrided` operator from `src` into `dst`.
 pub(super) fn run_copy_strided(src: &Tensor, dst: &Tensor) -> Result<(), String> {
-    let dst_op = ops::operand(dst).map_err(|error| error.to_string())?;
-    let src_op = ops::operand(src).map_err(|error| error.to_string())?;
-    ops::call::<ops::copy_strided::CopyStrided>(ops::copy_strided::Args {
+    let dst_op = ::ops::operand(dst).map_err(|error| error.to_string())?;
+    let src_op = ::ops::operand(src).map_err(|error| error.to_string())?;
+    ::ops::call::<::ops::copy_strided::CopyStrided>(::ops::copy_strided::Args {
         source: src_op,
         destination: dst_op,
     })

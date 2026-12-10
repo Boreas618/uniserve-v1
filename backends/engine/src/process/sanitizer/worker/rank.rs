@@ -24,8 +24,7 @@ use super::super::progress::Watch;
 use super::super::replay::SuiteOutputs;
 use super::ipc::Failure;
 use super::memory::{
-    SANITIZER_UNIT, SANITIZER_VMM_GRANULARITY, measure_nvml, reserve_outside,
-    sanitizer_cache_config,
+    SANITIZER_UNIT, measure_nvml, reserve_outside, sanitizer_cache_config, vmm_granularity,
 };
 
 /// Spawns a scoped child thread named `name` that captures and enters the parent thread's active
@@ -282,10 +281,11 @@ fn open_sanitizer_rank(
     let step = step::ModelRunner::step_counts(&config, !layout.fields.is_empty());
     let cache_config = sanitizer_cache_config(
         model_runner,
+        device,
         Arc::clone(&layout),
         (units, SANITIZER_UNIT),
         step,
-    );
+    )?;
     let kv_fixed_bytes = cache_config.fixed_bytes();
     let kv_total_bytes = arena_bytes.saturating_add(kv_fixed_bytes);
     tracing::info!(
@@ -325,9 +325,8 @@ fn open_sanitizer_rank(
     // granularity (zero headroom and no inflation from unselected ReplayBuffer batches).
     let inputs = step::ModelRunner::input_bytes(&config, text.model.as_ref())?;
     let graph_peak = text.profiles.region_bytes_for(inputs, selected_buckets);
-    let region_bytes = (graph_peak as usize)
-        .max(1)
-        .next_multiple_of(SANITIZER_VMM_GRANULARITY);
+    let granularity = vmm_granularity(device)?;
+    let region_bytes = (graph_peak as usize).max(1).next_multiple_of(granularity);
     let slot_bytes = step::ModelRunner::slot_bytes(&config, text.model.as_ref())?;
     booked = booked.saturating_add((region_bytes as u64).saturating_add(slot_bytes));
     reserve_outside(client, device, booked, memory_limit)?;

@@ -21,7 +21,7 @@ use proto::config::Tuning;
 use service::{Connection, lock};
 
 use super::MainProcess;
-use super::jobs::{Job, Lane, OperatedJob};
+use super::jobs::{FnJob, Lane, OperatedJob};
 use super::lifecycle::{self, Lifecycle};
 pub(in crate::process) use super::program::{Instances, ProgramReady, program_applied};
 use crate::executor::messages::{RankOperation, RankReports};
@@ -208,6 +208,8 @@ impl MainProcess {
         now: Instant,
         in_flight: &mut Vec<Option<(Instant, Option<BatchId>)>>,
     ) {
+        self.requests
+            .reap_closed_front_finished(now, self.launch.engine_config.worker.join_timeout);
         if now >= self.telemetry.next_metrics {
             self.metrics();
             self.telemetry.next_metrics = now + self.launch.engine_config.worker.report_period;
@@ -310,7 +312,7 @@ impl MainProcess {
         }
     }
 
-    /// Fails the epoch and marks the fault as sticky, forcing immediate `EngineHost` termination
+    /// Fails the epoch and marks the fault as sticky, forcing immediate process termination
     /// without attempting in-process `Engine::close` teardown.
     ///
     /// Escalates `sticky_fault` even if a non-sticky failure already transitioned the lifecycle to
@@ -321,7 +323,7 @@ impl MainProcess {
         reason: String,
         report: proto::process::Report,
     ) {
-        self.shutdown.sticky_fault = true;
+        self.sticky_fault = true;
         self.fail(reason, report);
     }
 
@@ -329,18 +331,19 @@ impl MainProcess {
     /// holds ends as migratable, the daemon receives `report`, and the control loop ends.
     ///
     /// Failures classified as sticky (`report_requires_sticky_fault` or [`Self::fail_sticky`])
-    /// unwind without blocking on teardown and terminate `EngineHost`; non-sticky failures (such
-    /// as candidate sanitizer numerical rejections or recoverable start/promotion failures) close
-    /// only this slot cleanly so co-resident serving slots continue uninterrupted. A failure after
-    /// the first changes nothing more except escalating `sticky_fault` if a sticky report arrives.
+    /// unwind without blocking on teardown and terminate the process; non-sticky failures (such as
+    /// candidate sanitizer numerical rejections or recoverable start/promotion failures) close
+    /// only this epoch cleanly so co-resident serving epochs continue uninterrupted. A failure
+    /// after the first changes nothing more except escalating `sticky_fault` if a sticky report
+    /// arrives.
     pub(in crate::process) fn fail(&mut self, reason: String, report: proto::process::Report) {
         if report_requires_sticky_fault(&report) {
-            self.shutdown.sticky_fault = true;
+            self.sticky_fault = true;
         }
         if self.lifecycle == Lifecycle::Failed {
             return;
         }
-        tracing::error!(%reason, sticky_fault = self.shutdown.sticky_fault, "the epoch fails");
+        tracing::error!(%reason, sticky_fault = self.sticky_fault, "the epoch fails");
         self.lifecycle = Lifecycle::Failed;
         self.sync_cold_capture_idle();
         // A front reads its frames in order: told first that this engine failed, a daemon holds
@@ -353,7 +356,7 @@ impl MainProcess {
         }));
         self.lose();
         self.report(report);
-        self.shutdown.fail(reason);
+        self.ending = Some(Err(anyhow::anyhow!(reason)));
     }
 
     /// A batch computed non-finite logits for `requests`: each is reported, and a generation on
@@ -448,14 +451,10 @@ impl MainProcess {
 
     /// `ReadSpans`: one page of every process's spans, this one's and its peers', that ended at
     /// or after `since` (`service::span::Pager`), with the epoch that qualifies their batch ids.
-    /// Pages are capped well below `proto::SPAN_PAGE_BYTES` (1 MiB) and served from a bounded
-    /// snapshot captured once on the first page so live token events on the shared front socket
-    /// are not blocked behind multi-megabyte synchronous writes or repeated ring scans.
+    /// Pages are bounded by `proto::SPAN_PAGE_BYTES` and served from a bounded snapshot captured
+    /// once on the first page so live token events on the shared front socket are not blocked
+    /// behind repeated ring scans.
     pub(in crate::process) fn read_spans(&mut self, front: usize, id: u64, since: u64) {
-        /// Page budget for `ReadSpans` responses on the shared request socket so live token
-        /// frames interleave with sub-millisecond jitter.
-        const STREAM_SPAN_PAGE_BYTES: usize = 1 << 20;
-
         let Some(binding) = self
             .engine
             .as_ref()
@@ -468,7 +467,7 @@ impl MainProcess {
         // `handler` process: its pages leave them out.
         let handler_spans = self.links.agreed.0 >= proto::HANDLER_SPANS;
         let pager = Arc::clone(&self.telemetry.span_pager);
-        let page_bytes = STREAM_SPAN_PAGE_BYTES.min(proto::SPAN_PAGE_BYTES);
+        let page_bytes = proto::SPAN_PAGE_BYTES;
         self.dispatch(OperatedJob::new(
             Lane::Detached("work"),
             front,
@@ -829,16 +828,28 @@ impl MainProcess {
                     Err(error) => return self.operated(front, id, Err(error)),
                 };
                 let wait = self.launch.engine_config.worker.join_timeout;
-                self.dispatch(LowerFractionsJob {
-                    front,
-                    id,
-                    schedulers,
-                    head,
-                    binding,
-                    config: Box::new(config),
-                    fractions,
-                    wait,
-                });
+                let config = Box::new(config);
+                self.dispatch(FnJob::new(
+                    Lane::Serial,
+                    move || {
+                        let lowered = operations::set_shares(
+                            &schedulers,
+                            &head,
+                            &binding,
+                            &fractions,
+                            true,
+                            wait,
+                        );
+                        (config, lowered)
+                    },
+                    move |(config, result), proc| {
+                        // A relaunch of this process's ranks divides the shares it serves with.
+                        if result.is_ok() {
+                            proc.launch.engine_config = *config;
+                        }
+                        proc.operated(front, id, result.map(|()| None));
+                    },
+                ));
             }
             Ok(wire::CacheChange::Unspecified) | Err(_) => {
                 let error = anyhow::anyhow!("a cache change that states no change");
@@ -901,47 +912,6 @@ pub(in crate::process) fn device_fractions(
     Ok(fractions)
 }
 
-/// Lowers per-GPU quota shares on the serialized operations thread and updates the engine's
-/// stored launch config on success.
-struct LowerFractionsJob {
-    front: usize,
-    id: u64,
-    schedulers: Vec<Sender<Message>>,
-    head: StorageClient,
-    binding: Arc<WeightBinding>,
-    config: Box<proto::config::EngineConfig>,
-    fractions: BTreeMap<u32, f64>,
-    wait: std::time::Duration,
-}
-
-impl Job for LowerFractionsJob {
-    type Output = (usize, u64, Box<proto::config::EngineConfig>, Result<()>);
-
-    fn lane(&self) -> Lane {
-        Lane::Serial
-    }
-
-    fn run(self) -> Self::Output {
-        let lowered = operations::set_shares(
-            &self.schedulers,
-            &self.head,
-            &self.binding,
-            &self.fractions,
-            true,
-            self.wait,
-        );
-        (self.front, self.id, self.config, lowered)
-    }
-
-    fn finish((front, id, config, result): Self::Output, proc: &mut MainProcess) {
-        // A relaunch of this process's ranks divides the shares it serves with.
-        if result.is_ok() {
-            proc.launch.engine_config = *config;
-        }
-        proc.operated(front, id, result.map(|()| None));
-    }
-}
-
 /// Why an operation is refused while the engine starts.
 pub(in crate::process) fn starting() -> anyhow::Error {
     anyhow::anyhow!("the engine is starting and holds nothing to operate on yet")
@@ -999,8 +969,8 @@ fn rank_reports(reports: RankReports) -> Option<wire::operated::Reports> {
 }
 
 /// Returns whether `report` indicates a fault that may have poisoned a GPU context or left
-/// workers, collectives, or the operations lane wedged, requiring immediate `EngineHost` exit
-/// without attempting in-process slot teardown.
+/// workers, collectives, or the operations lane wedged, requiring immediate process exit without
+/// attempting in-process epoch teardown.
 ///
 /// Candidate-epoch rejections and recoverable failures (`FaultKind::Start`, `Promote`, `Drain`,
 /// `Commit`, `Rollback`, `Release`, `Scheduler`, `Weights`, `Work`, and orderly `ProcessExit`)
