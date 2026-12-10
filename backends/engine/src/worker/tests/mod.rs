@@ -1504,14 +1504,14 @@ fn closing_a_worker_drains_stashed_graphs_before_teardown_and_cancels_waiters() 
 }
 
 #[test]
-fn unplanned_cold_capture_waits_for_idle_and_yields_to_prepare() {
+fn cold_warmup_captures_active_decode_tiers_and_prepares_without_cold_storm() {
     use crate::runner::buckets::WarmupProfile;
 
     let log = Log::default();
     let kernels = serving();
     let mut runner = LoggingRunner::new("cold", "decode", Arc::clone(&kernels), &log);
-    // 10 buckets (> HOT_STARTUP_PASSTHROUGH = 8): 5 greedy decode (warmed synchronously under
-    // Cold) + 5 sampled decode (left uncaptured and unplanned for background cold capture).
+    // 5 greedy decode buckets (warmed synchronously under Cold) + 5 sampled decode buckets
+    // (left uncaptured until demanded by traffic).
     runner.buckets = vec![
         Bucket::decode(16, true),
         Bucket::decode(8, true),
@@ -1529,72 +1529,40 @@ fn unplanned_cold_capture_waits_for_idle_and_yields_to_prepare() {
     let worker = spawn(vec![Box::new(runner)], &kernels, &watermark, 0, &[DEVICE]);
 
     // Foreground warm-up captures only the 5 greedy decode buckets.
-    output_of(
-        &worker
-            .warm_up(crate::runner::buckets::WarmupProfile::Cold)
-            .unwrap(),
+    output_of(&worker.warm_up(WarmupProfile::Cold).unwrap());
+    let warmed = captures(&log);
+    assert_eq!(warmed.len(), 5, "{warmed:?}");
+    assert!(
+        warmed.iter().all(|entry| entry.contains("decode_greedy")),
+        "cold startup must not capture sampled buckets: {warmed:?}"
     );
-    assert_eq!(captures(&log).len(), 5);
     lock(&log).clear();
 
-    // Mark serving busy BEFORE queuing cold capture: unplanned cold buckets must pause without
-    // running `ops::plan` / capture while serving is active.
-    worker.set_serving_idle(false);
-    worker.warm_up_cold().unwrap();
-    // Flush the worker queue (`Job::CaptureCold` has been submitted to the capture thread).
-    output_of(&worker.control("fence", Box::new(|_| Ok(()))).unwrap());
-    assert!(
-        captures(&log).is_empty(),
-        "unplanned cold buckets must not capture while serving is busy: {:?}",
-        captures(&log)
-    );
-
-    // Flipping back to idle wakes the parked cold capture and captures all 5 remaining buckets.
-    worker.set_serving_idle(true);
-    let deadline = std::time::Instant::now() + LONG;
-    while captures(&log).len() < 5 && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert_eq!(
-        captures(&log).len(),
-        5,
-        "unplanned cold buckets should complete once serving becomes idle"
-    );
-
-    // Also verify a parked cold capture yields immediately to a new generation's `prepare()`
-    // without blocking when serving remains busy.
-    let log2 = Log::default();
-    let mut runner2 = LoggingRunner::new("cold2", "decode", Arc::clone(&kernels), &log2);
-    runner2.buckets = vec![
-        Bucket::decode(16, true),
-        Bucket::decode(8, true),
-        Bucket::decode(4, true),
-        Bucket::decode(2, true),
-        Bucket::decode(1, true),
-        Bucket::decode(16, false),
-        Bucket::decode(8, false),
-        Bucket::decode(4, false),
-        Bucket::decode(2, false),
-        Bucket::decode(1, false),
-    ];
-    runner2.graphs.profile_run(&runner2).unwrap();
-    let watermark2 = Watermark::new(GROUP, 1, Vec::new());
-    let worker2 = spawn(vec![Box::new(runner2)], &kernels, &watermark2, 0, &[DEVICE]);
-    output_of(&worker2.warm_up(WarmupProfile::Cold).unwrap());
-    worker2.set_serving_idle(false);
-    worker2.warm_up_cold().unwrap();
-    output_of(&worker2.control("fence", Box::new(|_| Ok(()))).unwrap());
-
-    // Generation 2 cancels the parked generation-1 cold capture and finishes promptly while busy.
+    // Generation 2 prepares only the captured active working set without pulling in uncaptured
+    // sampled buckets.
     output_of(
-        &worker2
+        &worker
             .prepare(
                 replacing(&kernels, 2, "elementwise_binary"),
                 Change::Kernels,
             )
             .unwrap(),
     );
-    output_of(&worker2.ready(2, None));
+    let (order, _) = worker
+        .order(2)
+        .expect("prepared generation records its bucket order");
+    assert_eq!(order.len(), 5);
+    assert!(
+        order.iter().all(|(_, bucket)| bucket.mode.is_greedy()),
+        "prepare must examine only captured greedy buckets: {order:?}"
+    );
+    output_of(&worker.ready(2, None));
+    let prepared = captures(&log);
+    assert!(!prepared.is_empty());
+    assert!(
+        prepared.iter().all(|entry| entry.contains("decode_greedy")),
+        "prepare must never capture uncaptured sampled buckets: {prepared:?}"
+    );
 }
 
 #[test]

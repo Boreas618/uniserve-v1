@@ -40,17 +40,7 @@ const SM_COPY_CALL: &str = "batched_sm_copy";
 /// Threads per thread block for [`KERNEL_NAME`].
 const THREADS_PER_BLOCK: u32 = 256;
 
-/// Target thread blocks per SM to saturate HBM3e bandwidth across all multiprocessors (4 CTAs/SM
-/// × 152 SMs = 608 CTAs on GB200).
-const CTAS_PER_SM: u32 = 4;
-
-/// Lower and upper bounds on target CTAs per launch so small and very large GPUs both stay
-/// balanced without oversubscribing grid dimensions.
-const MIN_TARGET_CTAS: u32 = 128;
-const MAX_TARGET_CTAS: u32 = 1024;
-
-/// Default capacity of [`SmCopier`]'s mirrored pinned/device descriptor staging ring (256 KiB,
-/// holding 10,922 [`SmCopyDesc`] entries).
+/// Default capacity of [`SmCopier`]'s mirrored pinned/device descriptor staging ring (`256 KiB`).
 pub const DEFAULT_SM_COPY_RING_BYTES: usize = 256 << 10;
 
 /// Maximum byte span per emitted [`SmCopyDesc`] slice when staging heterogeneous batches (e.g.
@@ -208,16 +198,15 @@ pub(crate) fn sm_copy_launch_config_capped(
     Ok((config, blocks_per_desc))
 }
 
-/// Computes the target CTA count for a GPU with `multiprocessors` SMs.
-const fn target_ctas_for_sms(multiprocessors: u32) -> u32 {
-    let scaled = multiprocessors.saturating_mul(CTAS_PER_SM);
-    if scaled < MIN_TARGET_CTAS {
-        MIN_TARGET_CTAS
-    } else if scaled > MAX_TARGET_CTAS {
-        MAX_TARGET_CTAS
+/// Computes the hardware-resident target CTA count from queried SM count and occupancy.
+const fn target_ctas_from_occupancy(multiprocessors: u32, blocks_per_sm: u32) -> u32 {
+    let per_sm = if blocks_per_sm == 0 { 1 } else { blocks_per_sm };
+    let sms = if multiprocessors == 0 {
+        1
     } else {
-        scaled
-    }
+        multiprocessors
+    };
+    sms.saturating_mul(per_sm)
 }
 
 /// Reusable per-device staging copier executing [`SmCopyBatch`]es on a caller-specified stream
@@ -259,7 +248,10 @@ impl SmCopier {
         let handle = Device::new(device)?;
         let library = Library::load(&handle, BATCHED_SM_COPY_PTX)?;
         let kernel = library.kernel(KERNEL_NAME)?;
-        let target_ctas = target_ctas_for_sms(device.multiprocessors()?);
+        let blocks_per_sm = kernel
+            .max_active_blocks_per_multiprocessor(THREADS_PER_BLOCK, 0)
+            .unwrap_or(1);
+        let target_ctas = target_ctas_from_occupancy(device.multiprocessors()?, blocks_per_sm);
         let host_ring = Arc::new(PinnedBuffer::new(device, ring_bytes)?);
         Ok(Self {
             device,
@@ -576,24 +568,23 @@ mod tests {
 
     #[test]
     fn sm_copy_launch_config_disables_pdl_and_saturates_grid() {
-        // GB200 has 152 SMs -> 608 target CTAs.
-        let target = target_ctas_for_sms(152);
-        assert_eq!(target, 608);
+        let target = target_ctas_from_occupancy(128, 4);
+        assert_eq!(target, 512);
 
-        // Single 61.4 MiB copy gets all 608 CTAs.
+        // Single copy saturates the hardware occupancy grid.
         let (cfg, bpd) = sm_copy_launch_config(1, target).unwrap();
-        assert_eq!(bpd, 608);
-        assert_eq!(cfg.grid, [608, 1, 1]);
+        assert_eq!(bpd, 512);
+        assert_eq!(cfg.grid, [512, 1, 1]);
         assert_eq!(cfg.block, [256, 1, 1]);
         assert!(
             !cfg.pdl,
             "PDL must never be enabled on cross-alias SM copies"
         );
 
-        // 31 x 2 MiB batch gets ceil(608 / 31) = 20 CTAs/desc -> 620 CTAs.
+        // 31-entry batch gets ceil(512 / 31) = 17 CTAs/desc -> 527 CTAs.
         let (cfg, bpd) = sm_copy_launch_config(31, target).unwrap();
-        assert_eq!(bpd, 20);
-        assert_eq!(cfg.grid, [620, 1, 1]);
+        assert_eq!(bpd, 17);
+        assert_eq!(cfg.grid, [527, 1, 1]);
         assert!(!cfg.pdl);
 
         // Large descriptor count >= target gets 1 CTA/desc.
@@ -608,7 +599,7 @@ mod tests {
         assert_eq!(cfg.grid, [192, 1, 1]);
         assert!(!cfg.pdl);
 
-        // Tiny metadata-only batch (10 B) launches 1 CTA/desc instead of 608.
+        // Tiny metadata-only batch (10 B) launches 1 CTA/desc.
         let (cfg, bpd) = sm_copy_launch_config_capped(2, target, Some(10)).unwrap();
         assert_eq!(bpd, 1);
         assert_eq!(cfg.grid, [2, 1, 1]);

@@ -691,7 +691,6 @@ pub(crate) fn load_ranks_with_hook(
     // One join target list for the union, which `spawn` fills with its members' workers.
     let targets: Members = Arc::default();
     let meetings = meetings(&model_runners)?;
-    let barriers = step_barriers(&model_runners)?;
     // When all local ranks belong to one symmetric tensor-parallel text group (no pipeline split,
     // no sequence split and no expert union), every rank has identical model, cache layout,
     // buckets, and kernel keys. Profile once on rank 0 with bounded parallelism instead of
@@ -718,12 +717,7 @@ pub(crate) fn load_ranks_with_hook(
 
     let ranks = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(count);
-        for (index, ((model_runner, meets), step_barrier)) in model_runners
-            .into_iter()
-            .zip(meetings)
-            .zip(barriers)
-            .enumerate()
-        {
+        for (index, (model_runner, meets)) in model_runners.into_iter().zip(meetings).enumerate() {
             let host = hosts[index]
                 .take()
                 .context("a rank of this process has no member of the host group")?;
@@ -760,7 +754,7 @@ pub(crate) fn load_ranks_with_hook(
                         model_runner,
                         host,
                         union,
-                        (meets, step_barrier),
+                        meets,
                         (backing, profilers, profile_role),
                         (index, host_share),
                         weights_loaded,
@@ -1144,7 +1138,7 @@ fn load_rank(
     model_runner: ModelRunner,
     host: HostGroup,
     union: Option<(HostGroup, Members)>,
-    (meets, step_barrier): (Vec<Option<Meet>>, Option<Arc<ops::collective::StepBarrier>>),
+    meets: Vec<Option<Meet>>,
     (backing, profilers, profile_role): (Backing<'_>, usize, ProfileRole<SharedProfile>),
     host_share: (usize, crate::storage::derive::host::HostShare),
     weights_loaded: Option<Arc<WeightsLoadedHook>>,
@@ -1191,14 +1185,13 @@ fn load_rank(
                 platform::private::StorageTag::Process,
             )
             .context("settling initial driver process bytes on device")?;
-            // If startup context preload deferred on OOM (or did not run), retain the primary
-            // context inside a measured window with OOM reclaim retry before NCCL or weights.
+            // If startup context preload did not retain the primary context yet, retain it inside
+            // an exclusive measured window before NCCL or weights.
             let context = if initial == 0 {
-                let (ctx, _) =
-                    platform::private::measure_process_with_oom_retry(device, 256 << 20, || {
-                        platform::PrimaryContext::retain(device)
-                    })
-                    .context("retaining CUDA primary context with measured reclaim retry")?;
+                let (ctx, _) = platform::private::measure_process(device, || {
+                    platform::PrimaryContext::retain(device)
+                })
+                .context("retaining CUDA primary context inside measured window")?;
                 Some(ctx)
             } else {
                 None
@@ -1263,15 +1256,8 @@ fn load_rank(
         let group_idx = match model_runner.parallel_groups()? {
             Some(collective) => {
                 let idx = collective.member.map(|(index, _)| index);
-                groups_guard.group = group_over(
-                    &host,
-                    device,
-                    &collective,
-                    client.is_some(),
-                    meet,
-                    step_barrier,
-                )
-                .context("forming the worker group's communicator")?;
+                groups_guard.group = group_over(&host, device, &collective, client.is_some(), meet)
+                    .context("forming the worker group's communicator")?;
                 idx
             }
             None => None,
@@ -1283,20 +1269,13 @@ fn load_rank(
         let mut block_checks: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
         for kind in model_runner.block_collectives()? {
             let idx = kind.collective.member.map(|(index, _)| index);
-            let formed = group_over(
-                &host,
-                device,
-                &kind.collective,
-                client.is_some(),
-                None,
-                None,
-            )
-            .with_context(|| {
-                format!(
-                    "forming the communicator of block `{}` along the {:?} axis",
-                    kind.block, kind.axis
-                )
-            })?;
+            let formed = group_over(&host, device, &kind.collective, client.is_some(), None)
+                .with_context(|| {
+                    format!(
+                        "forming the communicator of block `{}` along the {:?} axis",
+                        kind.block, kind.axis
+                    )
+                })?;
             let axis_slot = formed.map(|formed| {
                 let slot = groups_guard.block_axes.len();
                 groups_guard
@@ -1739,36 +1718,29 @@ fn load_rank(
     // 2. Compile and host-stage the rank's model kernels (`compiler.prepare_load`, zero CUDA
     //    calls, coalesced across local ranks by `StageCache`) on a scoped thread concurrently with
     //    `WeightStore` setup, `offload`, and `derive::derive`.
-    // 3. Load the newly staged CUDA images on `device` inside `measure_process_with_oom_retry`
+    // 3. Load the newly staged CUDA images on `device` inside `measure_process`
     //    (`finish_load_ref`) right before `load_model_weights`.
     let built = &model_runner.launch.engine_config;
     let sources = crate::modules::sources(&built.builtins, built.package.as_ref(), None)
         .context("reading the kernel sources of the weights' conversions")?;
     let converter = if let Some(global_compiler) = crate::modules::kernels::compiler() {
         let mut converter_error: Option<anyhow::Error> = None;
-        let (converter, _converter_bytes) =
-            platform::private::measure_process_with_oom_retry(device, 64 << 20, || {
-                match Converter::new(global_compiler, &sources, device).map(Arc::new) {
-                    Ok(converter) => Ok(converter),
-                    Err(error) => {
-                        let anyhow_error = anyhow::Error::from(error);
-                        if let Some(platform_err) = anyhow_error.downcast_ref::<platform::Error>()
-                            && platform_err.is_out_of_memory()
-                        {
-                            return Err(platform_err.clone());
-                        }
-                        converter_error = Some(anyhow_error);
-                        Err(platform::Error::InvalidArgument(
-                            "non-OOM converter kernel load failure".to_owned(),
-                        ))
-                    }
+        let (converter, _converter_bytes) = platform::private::measure_process(device, || {
+            match Converter::new(global_compiler, &sources, device).map(Arc::new) {
+                Ok(converter) => Ok(converter),
+                Err(error) => {
+                    converter_error = Some(anyhow::Error::from(error));
+                    Err(platform::Error::InvalidArgument(
+                        "converter kernel load failure".to_owned(),
+                    ))
                 }
-            })
-            .map_err(|error| {
-                converter_error
-                    .unwrap_or_else(|| anyhow::Error::new(error))
-                    .context("loading the gather of runs of the weights' conversions")
-            })?;
+            }
+        })
+        .map_err(|error| {
+            converter_error
+                .unwrap_or_else(|| anyhow::Error::new(error))
+                .context("loading the gather of runs of the weights' conversions")
+        })?;
         Some(converter)
     } else {
         None
@@ -1906,28 +1878,22 @@ fn load_rank(
     let modules = match (compiler, prepared_modules) {
         (Some(compiler), Some(prepared)) if prepared.needs_load() => {
             let mut load_error: Option<anyhow::Error> = None;
-            let (modules, _modules_bytes) =
-                platform::private::measure_process_with_oom_retry(device, 64 << 20, || {
-                    match compiler.finish_load_ref(&prepared) {
-                        Ok(modules) => Ok(modules),
-                        Err(error) => {
-                            if let Some(platform_err) = error.downcast_ref::<platform::Error>()
-                                && platform_err.is_out_of_memory()
-                            {
-                                return Err(platform_err.clone());
-                            }
-                            load_error = Some(error);
-                            Err(platform::Error::InvalidArgument(
-                                "non-OOM kernel load failure".to_owned(),
-                            ))
-                        }
+            let (modules, _modules_bytes) = platform::private::measure_process(device, || {
+                match compiler.finish_load_ref(&prepared) {
+                    Ok(modules) => Ok(modules),
+                    Err(error) => {
+                        load_error = Some(error);
+                        Err(platform::Error::InvalidArgument(
+                            "kernel load failure".to_owned(),
+                        ))
                     }
-                })
-                .map_err(|error| {
-                    load_error
-                        .unwrap_or_else(|| anyhow::Error::new(error))
-                        .context("loading the rank's kernels")
-                })?;
+                }
+            })
+            .map_err(|error| {
+                load_error
+                    .unwrap_or_else(|| anyhow::Error::new(error))
+                    .context("loading the rank's kernels")
+            })?;
             modules
         }
         (Some(compiler), Some(prepared)) => compiler
@@ -2263,11 +2229,8 @@ fn plan_load(
     let mut used = crate::runner::graphs::FirstUses::new();
     let mut reached = std::collections::HashMap::new();
     let mut planned = ops::plan::Planned::default();
-    // Do NOT hold `driver_gate::enter_background` across `graphs.plan`: workspace growth inside
-    // `VirtualPool` calls `StorageClient::reserve_tag` (a blocking Storage Server RPC that may
-    // trigger in-process `SwitchReclaim`). Native plan invocations inside `ops::plan` acquire
-    // Tier-1 `enter_plan` (capture exclusion) and yield once to active serving collectives without
-    // holding Tier-2 `driver_gate` across multi-millisecond vendor planning.
+    // Native plan calls inside `ops::plan` acquire `driver_gate::enter_plan` for capture
+    // exclusion without holding any process-wide serialization lock across workspace growth RPCs.
     for bucket in &buckets {
         check_slot_alive()?;
         let first = graphs.first_uses(bucket, None, kernels, &used)?;
@@ -2666,7 +2629,6 @@ pub(crate) fn group_over(
     collective: &Collective,
     communicates: bool,
     meet: Option<Meet>,
-    step_barrier: Option<Arc<ops::collective::StepBarrier>>,
 ) -> Result<Option<Arc<ops::Group>>> {
     let communicator = communicator_over(host, device, collective, communicates)?;
 
@@ -2682,46 +2644,9 @@ pub(crate) fn group_over(
             if let Some(meet) = meet {
                 group = group.with_meet(meet);
             }
-            if let Some(barrier) = step_barrier {
-                group = group.with_step_barrier(barrier);
-            }
             Ok(Arc::new(group))
         })
         .transpose()
-}
-
-/// Per rank of `model_runners`: a lock-free per-step spin-barrier shared across local ranks of
-/// each text tensor-parallel group (`local.len() > 1`), used right before `cuGraphLaunch` to
-/// eliminate Layer-0 cross-rank launch stagger.
-pub(crate) fn step_barriers(
-    model_runners: &[ModelRunner],
-) -> Result<Vec<Option<Arc<ops::collective::StepBarrier>>>> {
-    let groups: Vec<Option<usize>> = model_runners
-        .iter()
-        .map(|mr| {
-            Ok(mr
-                .parallel_groups()?
-                .and_then(|collective| collective.member.map(|(group, _)| group)))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let mut barriers: Vec<Option<Arc<ops::collective::StepBarrier>>> = vec![None; groups.len()];
-    for (index, group) in groups.iter().enumerate() {
-        if group.is_none() || barriers[index].is_some() {
-            continue;
-        }
-        let local: Vec<usize> = (0..groups.len())
-            .filter(|other| groups[*other] == *group)
-            .collect();
-        if local.len() <= 1 {
-            continue;
-        }
-        let barrier = Arc::new(ops::collective::StepBarrier::new(local.len()));
-        for member in local {
-            barriers[member] = Some(Arc::clone(&barrier));
-        }
-    }
-    Ok(barriers)
 }
 
 /// Per rank of `model_runners`, this process's, in their order: the host meeting of each of its
@@ -2864,28 +2789,16 @@ fn communicator_over(
             let initialized = if all_local {
                 platform::Communicator::init_local(device, size, member, &id)
             } else {
-                struct SubgroupExchange<'a> {
-                    host: &'a HostGroup,
-                    members: &'a [usize],
-                }
-                impl platform::HostExchange for SubgroupExchange<'_> {
-                    fn all_gather(&self, send: &[u8]) -> platform::Result<Vec<u8>> {
-                        let total =
-                            send.len().checked_mul(self.members.len()).ok_or_else(|| {
-                                platform::Error::InvalidArgument(
-                                    "host exchange buffer length overflow".to_owned(),
-                                )
-                            })?;
-                        let mut records = vec![0u8; total];
-                        self.host
-                            .all_gather_subgroup(self.members, send, &mut records)
-                            .map_err(|err| platform::Error::InvalidArgument(err.to_string()))?;
-                        Ok(records)
-                    }
-                }
-                let exchange = SubgroupExchange {
-                    host,
-                    members: group,
+                let exchange = |send: &[u8]| -> platform::Result<Vec<u8>> {
+                    let total = send.len().checked_mul(group.len()).ok_or_else(|| {
+                        platform::Error::InvalidArgument(
+                            "host exchange buffer length overflow".to_owned(),
+                        )
+                    })?;
+                    let mut records = vec![0u8; total];
+                    host.all_gather_subgroup(group, send, &mut records)
+                        .map_err(|err| platform::Error::InvalidArgument(err.to_string()))?;
+                    Ok(records)
                 };
                 platform::Communicator::init_with_exchange(device, size, member, &exchange, &id)
             };

@@ -30,21 +30,17 @@
 //! the worker calls it last during shutdown.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use crate::driver::driver;
 use crate::sys::cuda as sys;
-use crate::{Error, Result, lock};
+use crate::{DeviceId, Error, Result, lock};
 
 type Release = Box<dyn FnOnce() -> Result<()> + Send>;
-
-/// Interval between non-blocking `Point::poll` passes when unfinished parked work is waiting
-/// while `cuda-reclaim-park` stays responsive to incoming `Park`/`Flush`/`Shutdown` messages.
-const PARK_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Unfinished device work parked until all of its recorded stream points complete.
 struct ParkedWork {
@@ -120,63 +116,113 @@ struct ReclaimerWorker {
     release_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// Polls every pending parked entry non-blockingly, releasing entries whose points have all
-/// completed and quarantining any entry whose point reported a device fault.
-fn poll_parked(
-    pending: &mut Vec<ParkedWork>,
-    discarding: &impl Fn() -> bool,
-    record_failure: &impl Fn(Error),
+/// Waits for every point in `work` via blocking `cuEventSynchronize` (kernel interrupt wakeup,
+/// zero polling) and drops `work.held` once all points pass, quarantining `work.held` on device
+/// fault.
+fn wait_parked_item(
+    work: ParkedWork,
+    discarding: &(impl Fn() -> bool + ?Sized),
+    record_failure: &(impl Fn(Error) + ?Sized),
 ) {
-    let mut still_pending = Vec::with_capacity(pending.len());
-    'items: for ParkedWork { points, held } in pending.drain(..) {
-        if discarding() {
-            drop(held);
-            continue;
-        }
-        let mut remaining = Vec::with_capacity(points.len());
-        for point in points {
-            match point.poll() {
-                Ok(Ok(_observed)) => {}
-                Ok(Err(not_ready)) => remaining.push(not_ready),
-                Err(error) => {
-                    quarantine(held);
-                    record_failure(error);
-                    continue 'items;
-                }
-            }
-        }
-        if remaining.is_empty() {
-            drop(held);
-        } else {
-            still_pending.push(ParkedWork {
-                points: remaining,
-                held,
-            });
+    let ParkedWork { points, held } = work;
+    if discarding() {
+        drop(held);
+        return;
+    }
+    for point in points {
+        if let Err(error) = point.wait() {
+            quarantine(held);
+            record_failure(error);
+            return;
         }
     }
-    *pending = still_pending;
+    drop(held);
 }
 
-/// Blocks on any remaining parked entries before answering a `Flush` barrier so every release
-/// chained from dropping a parked entry's leases completes before `flush()` returns.
+/// Immediately drops `work.held` if every point has already passed non-blockingly, returning
+/// `Some(remaining_work)` only when at least one GPU point is still in flight.
+fn try_complete_parked(
+    work: ParkedWork,
+    discarding: &(impl Fn() -> bool + ?Sized),
+    record_failure: &(impl Fn(Error) + ?Sized),
+) -> Option<ParkedWork> {
+    let ParkedWork { points, held } = work;
+    if discarding() {
+        drop(held);
+        return None;
+    }
+    let mut remaining = Vec::with_capacity(points.len());
+    for point in points {
+        match point.poll() {
+            Ok(Ok(_observed)) => {}
+            Ok(Err(not_ready)) => remaining.push(not_ready),
+            Err(error) => {
+                quarantine(held);
+                record_failure(error);
+                return None;
+            }
+        }
+    }
+    if remaining.is_empty() {
+        drop(held);
+        None
+    } else {
+        Some(ParkedWork {
+            points: remaining,
+            held,
+        })
+    }
+}
+
+/// One per-device blocking event waiter thread: sleeps in `cuEventSynchronize` (interrupt-driven,
+/// zero polling) so long-running work on one GPU never head-of-line blocks another GPU's parks.
+struct DeviceParkLane {
+    sender: Sender<ParkMessage>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl DeviceParkLane {
+    fn spawn(
+        base_name: &str,
+        device: DeviceId,
+        discarding: Arc<dyn Fn() -> bool + Send + Sync>,
+        record_failure: Arc<dyn Fn(Error) + Send + Sync>,
+        init_thread: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Self> {
+        let (sender, receiver) = mpsc::channel::<ParkMessage>();
+        let handle = thread::Builder::new()
+            .name(format!("{base_name}-park-d{}", device.0))
+            .spawn(move || {
+                ON_PARK_RECLAIMER.set(true);
+                init_thread();
+                while let Ok(message) = receiver.recv() {
+                    match message {
+                        ParkMessage::Park(work) => {
+                            wait_parked_item(work, &*discarding, &*record_failure);
+                        }
+                        ParkMessage::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                        ParkMessage::Shutdown => break,
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            sender,
+            handle: Some(handle),
+        })
+    }
+}
+
+/// Blocks on any remaining parked entries inline (used only when no background worker exists).
 fn drain_parked_blocking(
     pending: &mut Vec<ParkedWork>,
     discarding: &impl Fn() -> bool,
     record_failure: &impl Fn(Error),
 ) {
-    'items: for ParkedWork { points, held } in pending.drain(..) {
-        if discarding() {
-            drop(held);
-            continue;
-        }
-        for point in points {
-            if let Err(error) = point.wait() {
-                quarantine(held);
-                record_failure(error);
-                continue 'items;
-            }
-        }
-        drop(held);
+    for work in pending.drain(..) {
+        wait_parked_item(work, discarding, record_failure);
     }
 }
 
@@ -187,57 +233,79 @@ impl ReclaimerWorker {
         record_failure: impl Fn(Error) + Send + Sync + 'static,
         init_thread: impl Fn() + Send + Sync + 'static,
     ) -> Option<Self> {
-        let discarding_flag = Arc::new(discarding_flag);
-        let record_failure = Arc::new(record_failure);
-        let init_thread = Arc::new(init_thread);
+        let discarding_flag: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(discarding_flag);
+        let record_failure: Arc<dyn Fn(Error) + Send + Sync> = Arc::new(record_failure);
+        let init_thread: Arc<dyn Fn() + Send + Sync> = Arc::new(init_thread);
 
         let (park_sender, park_receiver) = mpsc::channel::<ParkMessage>();
+        let park_name = name.to_owned();
         let park_discarding = Arc::clone(&discarding_flag);
         let park_record = Arc::clone(&record_failure);
         let park_init = Arc::clone(&init_thread);
         let park_handle = thread::Builder::new()
             .name(format!("{name}-park"))
             .spawn(move || {
-                // Deliberately keep `ON_RECLAIMER = false` on the park thread so heavy resource
+                // Deliberately keep `ON_RECLAIMER = false` on park threads so heavy resource
                 // drops triggered by releasing parked `held` leases enqueue asynchronously onto
                 // the release thread instead of stalling event reaping.
                 ON_PARK_RECLAIMER.set(true);
                 park_init();
-                let mut pending_parks: Vec<ParkedWork> = Vec::new();
-                let discarding = || park_discarding();
-                let record = |error| park_record(error);
-                loop {
-                    let next = if pending_parks.is_empty() {
-                        park_receiver.recv().ok()
-                    } else {
-                        match park_receiver.recv_timeout(PARK_POLL_INTERVAL) {
-                            Ok(message) => Some(message),
-                            Err(RecvTimeoutError::Timeout) => {
-                                poll_parked(&mut pending_parks, &discarding, &record);
-                                continue;
-                            }
-                            Err(RecvTimeoutError::Disconnected) => None,
-                        }
-                    };
-                    let Some(message) = next else {
-                        break;
-                    };
+                let mut lanes: HashMap<DeviceId, DeviceParkLane> = HashMap::new();
+                while let Ok(message) = park_receiver.recv() {
                     match message {
                         ParkMessage::Park(work) => {
-                            pending_parks.push(work);
-                            poll_parked(&mut pending_parks, &discarding, &record);
+                            let Some(pending) =
+                                try_complete_parked(work, &*park_discarding, &*park_record)
+                            else {
+                                continue;
+                            };
+                            let device = pending.points[0].device();
+                            let lane = lanes.entry(device).or_insert_with(|| {
+                                DeviceParkLane::spawn(
+                                    &park_name,
+                                    device,
+                                    Arc::clone(&park_discarding),
+                                    Arc::clone(&park_record),
+                                    Arc::clone(&park_init),
+                                )
+                                .unwrap_or_else(|| {
+                                    DeviceParkLane {
+                                        sender: mpsc::channel().0,
+                                        handle: None,
+                                    }
+                                })
+                            });
+                            if let Err(mpsc::SendError(ParkMessage::Park(work))) =
+                                lane.sender.send(ParkMessage::Park(pending))
+                            {
+                                wait_parked_item(work, &*park_discarding, &*park_record);
+                            }
                         }
                         ParkMessage::Flush(done) => {
-                            drain_parked_blocking(&mut pending_parks, &discarding, &record);
+                            let mut waiters = Vec::with_capacity(lanes.len());
+                            for lane in lanes.values() {
+                                if lane.handle.is_none() {
+                                    continue;
+                                }
+                                let (tx, rx) = mpsc::sync_channel(1);
+                                if lane.sender.send(ParkMessage::Flush(tx)).is_ok() {
+                                    waiters.push(rx);
+                                }
+                            }
+                            for rx in waiters {
+                                let _ = rx.recv();
+                            }
                             let _ = done.send(());
                         }
                         ParkMessage::Shutdown => break,
                     }
-                    if !pending_parks.is_empty() {
-                        poll_parked(&mut pending_parks, &discarding, &record);
+                }
+                for mut lane in lanes.into_values() {
+                    let _ = lane.sender.send(ParkMessage::Shutdown);
+                    if let Some(handle) = lane.handle.take() {
+                        let _ = handle.join();
                     }
                 }
-                drop(pending_parks);
             })
             .ok()?;
 
@@ -580,6 +648,7 @@ pub fn flush() -> Result<()> {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
     use super::*;
 

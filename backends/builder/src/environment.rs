@@ -137,12 +137,11 @@ impl Environment {
             return Ok(environment);
         }
 
-        // The project's own `.venv`, whatever environment the caller runs in: `uv run` names its
-        // own project's environment in `VIRTUAL_ENV`, and `UV_PROJECT_ENVIRONMENT` would move
-        // this project's.
-        // Bound `uv sync` to a wall-clock ceiling so a stalled network/registry fetch never hangs
-        // engine startup indefinitely, without introducing polling sleeps.
-        const SYNC_TIMEOUT: Duration = Duration::from_secs(600);
+        // Default concurrency scales with available host parallelism while keeping background
+        // environment sync restrained beside serving workloads.
+        let concurrency = default_sync_concurrency();
+        let limits = EnvironmentLimits::default();
+        let sync_timeout = limits.sync_timeout;
         let sync = |reinstall: &[String]| -> Result<()> {
             let mut command = Command::new(uv);
             command
@@ -155,8 +154,8 @@ impl Environment {
                 )
                 .env_remove("VIRTUAL_ENV")
                 .env_remove("UV_PROJECT_ENVIRONMENT")
-                .env("RAYON_NUM_THREADS", "4")
-                .env("UV_CONCURRENT_INSTALLS", "4")
+                .env("RAYON_NUM_THREADS", concurrency.to_string())
+                .env("UV_CONCURRENT_INSTALLS", concurrency.to_string())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
             // SAFETY: `lower_child_priority` executes only async-signal-safe Linux syscalls
@@ -179,7 +178,7 @@ impl Environment {
             std::thread::spawn(move || {
                 let _ = tx.send(child.wait_with_output());
             });
-            let synced = match rx.recv_timeout(SYNC_TIMEOUT) {
+            let synced = match rx.recv_timeout(sync_timeout) {
                 Ok(output) => output.map_err(|error| {
                     missing(format!(
                         "the compile environment cannot be created: waiting for {} failed \
@@ -196,7 +195,7 @@ impl Environment {
                         "{} sync --locked --project {} timed out after {}s",
                         uv.display(),
                         project.display(),
-                        SYNC_TIMEOUT.as_secs()
+                        sync_timeout.as_secs()
                     )));
                 }
             };
@@ -292,21 +291,31 @@ impl Environment {
     /// [`Error::Toolchain`] naming why the environment cannot describe itself: its program
     /// cannot be run, fails, runs past its limits, or prints no description.
     pub fn describe(&self) -> Result<Toolchain> {
+        let limits = EnvironmentLimits::default();
+        self.describe_with_limits(limits)
+    }
+
+    /// As [`Self::describe`], using explicit wall-clock and memory limits.
+    pub fn describe_with_limits(&self, limits: EnvironmentLimits) -> Result<Toolchain> {
         let missing = |message: String| Error::Toolchain {
             kind: None,
             message,
         };
-        let described = Child::new(&self.program, DESCRIBE_TIMEOUT, DESCRIBE_MEMORY)
-            .args(["toolchain", "--json"])
-            .stdout(Sink::Capture)
-            .stderr(Sink::Capture)
-            .run()
-            .map_err(|error| {
-                missing(format!(
-                    "the compile environment cannot be run ({}: {error})",
-                    self.program.display()
-                ))
-            })?;
+        let described = Child::new(
+            &self.program,
+            limits.describe_timeout,
+            limits.describe_memory,
+        )
+        .args(["toolchain", "--json"])
+        .stdout(Sink::Capture)
+        .stderr(Sink::Capture)
+        .run()
+        .map_err(|error| {
+            missing(format!(
+                "the compile environment cannot be run ({}: {error})",
+                self.program.display()
+            ))
+        })?;
         if !described.success() {
             return Err(missing(format!(
                 "{PROGRAM} toolchain --json ended with {:?}: {}",
@@ -356,13 +365,36 @@ impl Environment {
     }
 }
 
-/// The wall-clock limit of describing the environment: its program imports the environment's
-/// compilers once, which takes seconds.
-const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Resource bounds for environment synchronization and toolchain discovery, derived from host
+/// resources by default and overridable by callers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnvironmentLimits {
+    pub sync_timeout: Duration,
+    pub describe_timeout: Duration,
+    pub describe_memory: u64,
+}
 
-/// The memory limit of describing the environment, whose program imports Triton, the CuTe DSL
-/// and the CUDA bindings.
-const DESCRIBE_MEMORY: u64 = 8 << 30;
+impl Default for EnvironmentLimits {
+    fn default() -> Self {
+        // Reserve at most half of currently available host RAM for describing the Python
+        // toolchain so small hosts never get an impossible ceiling and large hosts are bounded.
+        let describe_memory =
+            crate::child::available_memory().map_or(0, |avail| (avail / 2).max(1));
+        Self {
+            sync_timeout: Duration::from_secs(600),
+            describe_timeout: Duration::from_secs(300),
+            describe_memory,
+        }
+    }
+}
+
+/// Derives background `uv sync` parallelism from available host CPUs without saturating a host.
+fn default_sync_concurrency() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    (cpus / 4).max(1)
+}
 
 /// A toolchain entry of the environment's description: what the host has, or why it has none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

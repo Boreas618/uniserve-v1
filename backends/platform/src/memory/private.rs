@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 pub use hlse_core::device_storage::{QuotaClass, StorageTag};
 
@@ -33,9 +33,6 @@ use crate::{DeviceId, DevicePtr, DeviceRange, Error, Lease, Nvml, PrimaryContext
 /// Sub-allocation alignment within a private VMM segment, matching CUDA's guaranteed alignment for
 /// linear allocations (`cuMemAlloc`).
 pub const ALIGNMENT: usize = 256;
-
-/// Default maximum retry attempts on CUDA OOM inside [`measure_process_with_oom_retry`].
-const MAX_OOM_ATTEMPTS: usize = 6;
 
 /// Per-device accounting backend for private VMM pre-booking, cross-process exclusive measurement
 /// windows, and OOM reclaim.
@@ -199,10 +196,6 @@ struct DeviceEntry {
     /// Short-lived leaf lock protecting cumulative private VMM budget state and registered backend
     /// handle (never held across `StorageAccounting` RPCs).
     accounting: Mutex<AccountingState>,
-    /// Owned per-device window lock (eliminates `Box::leak` static mutexes while keeping
-    /// [`LocalWindowGuard`] free of self-referential lifetimes).
-    window_held: Mutex<bool>,
-    window_wake: Condvar,
     /// Leaf lock protecting the segment free lists (never held across CUDA calls or RPCs).
     region: Mutex<RegionState>,
 }
@@ -221,8 +214,6 @@ impl DeviceEntry {
                 token: 0,
                 backend: None,
             }),
-            window_held: Mutex::new(false),
-            window_wake: Condvar::new(),
             region: Mutex::new(RegionState {
                 granularity: None,
                 segments: Vec::new(),
@@ -246,6 +237,8 @@ static REGISTRY: LazyLock<Mutex<BTreeMap<i32, Arc<DeviceEntry>>>> = LazyLock::ne
     crate::context::on_reset(clear_registry);
     Mutex::new(BTreeMap::new())
 });
+static DEVICE_WINDOWS: LazyLock<Mutex<BTreeMap<i32, &'static Mutex<()>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
 static SHARED_NVML: LazyLock<Mutex<Option<Arc<Nvml>>>> = LazyLock::new(|| {
     crate::context::on_reset(clear_shared_nvml);
     Mutex::new(None)
@@ -415,31 +408,14 @@ pub fn request_reclaim(device: DeviceId, bytes: u64) -> Result<bool> {
 /// Acquires the process-local exclusive device window lock for `device` (without contacting the
 /// Storage Server). Used around local `cuMemCreate` calls so they never race an active
 /// [`MeasuredWindow`] on the same device.
-pub fn lock_device_window(device: DeviceId) -> LocalWindowGuard {
-    let entry = entry_for(device);
-    let mut held = lock(&entry.window_held);
-    while *held {
-        held = entry
-            .window_wake
-            .wait(held)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-    }
-    *held = true;
-    drop(held);
-    LocalWindowGuard { entry }
-}
-
-/// Process-local lock guard returned by [`lock_device_window`].
-pub struct LocalWindowGuard {
-    entry: Arc<DeviceEntry>,
-}
-
-impl Drop for LocalWindowGuard {
-    fn drop(&mut self) {
-        let mut held = lock(&self.entry.window_held);
-        *held = false;
-        self.entry.window_wake.notify_one();
-    }
+pub fn lock_device_window(device: DeviceId) -> MutexGuard<'static, ()> {
+    let mutex: &'static Mutex<()> = {
+        let mut windows = lock(&DEVICE_WINDOWS);
+        windows
+            .entry(device.0)
+            .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+    };
+    lock(mutex)
 }
 
 /// Exact physical bytes on `device` currently mapped by `PrivateRegion` segments and live
@@ -887,7 +863,7 @@ pub struct MeasuredWindow {
     backend: Option<Arc<dyn StorageAccounting>>,
     settled: bool,
     // Keep the local device lock held for the full window lifetime.
-    _local: LocalWindowGuard,
+    _local: MutexGuard<'static, ()>,
 }
 
 impl MeasuredWindow {
@@ -1048,52 +1024,24 @@ pub fn settle_initial_driver_bytes(device: DeviceId, tag: StorageTag) -> Result<
     Ok(initial)
 }
 
-/// Runs `op` inside `device`'s exclusive [`MeasuredWindow`] for [`StorageTag::Process`], settling
-/// the exact measured NVML delta into the device's shared `process_bytes` total and retrying on
-/// CUDA OOM with doubling reclaim requests. Returns `(output, positive_measured_delta_bytes)`.
-pub fn measure_process_with_oom_retry<T, F>(
-    device: DeviceId,
-    initial_reclaim_bytes: u64,
-    mut op: F,
-) -> Result<(T, u64)>
+/// Runs `op` once inside `device`'s exclusive [`MeasuredWindow`] for [`StorageTag::Process`],
+/// settling the exact measured NVML delta into the device's shared `process_bytes` total without
+/// reactive OOM retry loops. Returns `(output, positive_measured_delta_bytes)`.
+pub fn measure_process<T, F>(device: DeviceId, op: F) -> Result<(T, u64)>
 where
-    F: FnMut() -> Result<T>,
+    F: FnOnce() -> Result<T>,
 {
-    let mut reclaim_bytes = initial_reclaim_bytes.max(1);
-    for attempt in 0..MAX_OOM_ATTEMPTS {
-        let prior = process_bytes(device);
-        let window = MeasuredWindow::enter(device, StorageTag::Process, prior)?;
-        match op() {
-            Ok(value) => {
-                let (_settled, delta) = window.settle_observed()?;
-                let added = u64::try_from(delta).unwrap_or(0);
-                return Ok((value, added));
-            }
-            Err(err) if err.is_out_of_memory() && attempt + 1 < MAX_OOM_ATTEMPTS => {
-                drop(window);
-                let backend = lock(&entry_for(device).accounting).backend.clone();
-                let Some(backend) = backend else {
-                    return Err(err);
-                };
-                if !backend.reclaim(device, reclaim_bytes)? {
-                    return Err(err);
-                }
-                let _ = crate::reclaim::flush();
-                reclaim_bytes = reclaim_bytes.saturating_mul(2);
-            }
-            Err(err) => {
-                drop(window);
-                return Err(err);
-            }
-        }
-    }
-    unreachable!("MAX_OOM_ATTEMPTS > 0")
+    let prior = process_bytes(device);
+    let window = MeasuredWindow::enter(device, StorageTag::Process, prior)?;
+    let value = op()?;
+    let (_settled, delta) = window.settle_observed()?;
+    let added = u64::try_from(delta).unwrap_or(0);
+    Ok((value, added))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn free_list_allocates_coalesces_and_empties_completely() {
@@ -1238,43 +1186,30 @@ mod tests {
     }
 
     #[test]
-    fn measured_window_exits_on_oom_doubles_reclaim_and_retries() {
+    fn measure_process_settles_window_on_success_and_exits_cleanly_on_error() {
         let dev = DeviceId(9_002);
-        let backend = Arc::new(MockAccounting::new(u64::MAX, vec![true, true]));
+        let backend = Arc::new(MockAccounting::new(u64::MAX, Vec::new()));
         let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
         set_process_bytes(dev, 500);
 
-        let attempts = AtomicUsize::new(0);
-        let (out, added) = measure_process_with_oom_retry(dev, 1024, || {
-            let n = attempts.fetch_add(1, Ordering::AcqRel);
-            if n < 2 {
-                Err(Error::Driver {
-                    call: "cuGraphInstantiateWithParams",
-                    code: sys::CUDA_ERROR_OUT_OF_MEMORY as i32,
-                    name: "CUDA_ERROR_OUT_OF_MEMORY",
-                    message: "out of memory",
-                })
-            } else {
-                Ok(42_u32)
-            }
+        let err = measure_process::<u32, _>(dev, || {
+            Err(Error::Driver {
+                call: "cuGraphInstantiateWithParams",
+                code: sys::CUDA_ERROR_OUT_OF_MEMORY as i32,
+                name: "CUDA_ERROR_OUT_OF_MEMORY",
+                message: "out of memory",
+            })
         })
-        .unwrap();
+        .unwrap_err();
+        assert!(err.is_out_of_memory());
 
+        let (out, added) = measure_process(dev, || Ok(42_u32)).unwrap();
         assert_eq!(out, 42);
         assert_eq!(added, 0);
         assert_eq!(process_bytes(dev), 500);
         assert_eq!(
             *backend.events.lock().unwrap(),
-            vec![
-                "begin",
-                "end:Process:500",
-                "reclaim:1024",
-                "begin",
-                "end:Process:500",
-                "reclaim:2048",
-                "begin",
-                "end:Process:500",
-            ]
+            vec!["begin", "end:Process:500", "begin", "end:Process:500"]
         );
     }
 

@@ -140,17 +140,13 @@ impl Executable {
     }
 
     /// Instantiates or renews the executable on `device` inside `device`'s exclusive per-GPU
-    /// measurement window (with doubling-segment reclaim retry on CUDA OOM) and records its
-    /// first-instantiation latency and exact per-process NVML memory delta in `costs`.
+    /// measurement window and records its first-instantiation latency and exact per-process NVML
+    /// memory delta in `costs`.
     pub(super) fn refresh_costs(
         &mut self,
         device: platform::DeviceId,
         costs: &mut super::Costs,
     ) -> Result<()> {
-        /// Initial reclaim request on CUDA OOM during graph instantiation (64 MiB, doubled per
-        /// attempt inside `measure_process_with_oom_retry`).
-        const INITIAL_GRAPH_RECLAIM_BYTES: u64 = 64 << 20;
-
         let renewals = crate::profiling::graph_renewals();
         if !self.needs_refresh() {
             return Ok(());
@@ -158,27 +154,21 @@ impl Executable {
         let first = self.renewed().is_none();
         let began = std::time::Instant::now();
         let mut instantiate_error: Option<tensor::Error> = None;
-        let (refreshed, delta_bytes) = platform::private::measure_process_with_oom_retry(
-            device,
-            INITIAL_GRAPH_RECLAIM_BYTES,
-            || match self.recording.instantiate() {
+        let (refreshed, delta_bytes) =
+            platform::private::measure_process(device, || match self.recording.instantiate() {
                 Ok(()) => Ok(true),
                 Err(err) => {
-                    if let Some(platform_err) = find_platform_oom(&err) {
-                        return Err(platform_err);
-                    }
                     instantiate_error = Some(err);
                     Err(platform::Error::InvalidArgument(
                         "graph instantiation failed".to_owned(),
                     ))
                 }
-            },
-        )
-        .map_err(|err| {
-            instantiate_error
-                .map(Error::from)
-                .unwrap_or_else(|| Error::from(err))
-        })?;
+            })
+            .map_err(|err| {
+                instantiate_error
+                    .map(Error::from)
+                    .unwrap_or_else(|| Error::from(err))
+            })?;
         if refreshed {
             self.renewals = Some(renewals);
             if first {
@@ -237,18 +227,4 @@ pub(crate) fn kernels_of(
         }
     }
     Ok(held)
-}
-
-/// Walks a `tensor::Error` source chain to extract a CUDA OOM `platform::Error` if present.
-fn find_platform_oom(err: &(dyn std::error::Error + 'static)) -> Option<platform::Error> {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(source) = current {
-        if let Some(platform_err) = source.downcast_ref::<platform::Error>()
-            && platform_err.is_out_of_memory()
-        {
-            return Some(platform_err.clone());
-        }
-        current = source.source();
-    }
-    None
 }

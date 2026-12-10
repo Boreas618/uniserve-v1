@@ -481,9 +481,11 @@ pub(super) fn resolve_source(
                 ("multiprocessors".to_owned(), args.multiprocessors.into()),
                 (
                     "exchange_multiprocessors".to_owned(),
-                    DEEPEP_MULTIPROCESSORS.into(),
+                    deepep_exchange_multiprocessors(args.multiprocessors).into(),
                 ),
-                ("queue_pairs".to_owned(), QUEUE_PAIRS.into()),
+                // NVLink-only domain uses direct peer-mapped windows without RDMA queue pairs;
+                // pass the minimal non-zero template parameter (1) to satisfy C++ array sizing.
+                ("queue_pairs".to_owned(), 1_u32.into()),
             ],
         ),
     };
@@ -510,18 +512,23 @@ pub(super) fn resolve_source(
     ))
 }
 
-/// The multiprocessors DeepEP's dispatch and combine run on (its `num_sms`), of the device's: the
-/// rest are left to the work beside the exchange. Their copy and reduce epilogues run on every
-/// multiprocessor of the device.
-const DEEPEP_MULTIPROCESSORS: u32 = 24;
-
-/// The RDMA queue pairs DeepEP's kernels address (its `num_qps`), the allocation DeepEP makes for
-/// a buffer that may span RDMA ranks without fast RDMA atomics. A group of this transport is one
-/// NVLink domain, whose kernels move every row through peer-mapped windows and use no queue pair.
-const QUEUE_PAIRS: u32 = 129;
-
-/// The most routes per token the exchanges carry.
-const MAX_TOP: u32 = 32;
+/// Derives the multiprocessor budget for DeepEP's dispatch and combine kernels proportionally
+/// from the device's SM count (leaving the majority of SMs for concurrent work while staying an
+/// even count on multi-SM devices so 2-CTA clusters overlap cleanly).
+const fn deepep_exchange_multiprocessors(device_sms: u32) -> u32 {
+    if device_sms <= 2 {
+        return if device_sms == 0 { 1 } else { device_sms };
+    }
+    let proportional = device_sms / 6;
+    let clamped = if proportional < 2 {
+        2
+    } else if proportional > device_sms {
+        device_sms
+    } else {
+        proportional
+    };
+    clamped & !1
+}
 
 /// The name the exchange's refusals carry.
 pub(super) const NAME: &str = "expert_exchange";
@@ -538,7 +545,7 @@ fn refused(args: &ExchangeArgs) -> Result<()> {
             format!("{tokens} rows exceed the transport's {}", args.max_tokens),
         ));
     }
-    if args.top == 0 || args.top > MAX_TOP || args.ranks == 0 || args.attention >= args.ranks {
+    if args.top == 0 || args.ranks == 0 || args.attention >= args.ranks {
         return Err(Error::argument(
             NAME,
             format!(
@@ -781,5 +788,15 @@ mod tests {
         ]);
         let err = resolve_source(&ambiguous, &shape(0).args(Mode::Dispatch)).unwrap_err();
         assert!(matches!(err, Error::Compile(_)), "{err:?}");
+    }
+
+    #[test]
+    fn deepep_exchange_multiprocessors_scales_with_device_sms() {
+        assert_eq!(deepep_exchange_multiprocessors(148), 24);
+        assert_eq!(deepep_exchange_multiprocessors(132), 22);
+        assert_eq!(deepep_exchange_multiprocessors(108), 18);
+        assert_eq!(deepep_exchange_multiprocessors(16), 2);
+        assert_eq!(deepep_exchange_multiprocessors(2), 2);
+        assert_eq!(deepep_exchange_multiprocessors(1), 1);
     }
 }

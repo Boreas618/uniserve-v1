@@ -52,10 +52,6 @@ use crate::abi::Word;
 use crate::base::{Captured, Error, Result, hold};
 use crate::kernel::Arg;
 
-/// The slots a stack streams through: the layer a launch reads, the layer before it whose reads
-/// may still be queued, and two layers copied ahead.
-pub const SLOTS: usize = 4;
-
 /// One copy that fills part of a layer's slot: `bytes` from the registered host address `source`
 /// to byte `offset` of the layer's address range. The source names a place in host memory the
 /// stack's owner leases ([`Stack::new`]), through whose lease the copy reads it.
@@ -81,6 +77,8 @@ pub struct Stack {
     base: u64,
     /// The bytes of each layer's address range, and of each slot.
     extent: u64,
+    /// Number of physical device slots this stack streams through (`>= 1`, `<= layers.len()`).
+    slots: usize,
     /// Per layer, in the stack's order, the copies that fill its slot.
     layers: Vec<Vec<Part>>,
     /// The lease of the stack's address range, which every copy's destination narrows.
@@ -92,23 +90,34 @@ pub struct Stack {
 
 impl Stack {
     /// The stack of `layers`, each the copies that fill its slot, whose address ranges lie
-    /// `extent` bytes apart from `base` and map the [`SLOTS`] physical slots in turn. `held` are
-    /// the leases of that address range and of the host memory the copies read.
+    /// `extent` bytes apart from `base` and map `slots` physical slots in turn. `held` are the
+    /// leases of that address range and of the host memory the copies read.
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] when the stack holds fewer layers than slots, its ranges overflow
-    /// the address space or lie outside every lease of `held`, or a copy lies outside its
-    /// layer's range or reads host memory outside every lease of `held`.
-    pub fn new(base: u64, extent: u64, layers: Vec<Vec<Copy>>, held: Vec<Lease>) -> Result<Self> {
+    /// [`Error::Unsupported`] when `slots == 0`, the stack holds fewer layers than `slots`, its
+    /// ranges overflow the address space or lie outside every lease of `held`, or a copy lies
+    /// outside its layer's range or reads host memory outside every lease of `held`.
+    pub fn new(
+        base: u64,
+        extent: u64,
+        slots: usize,
+        layers: Vec<Vec<Copy>>,
+        held: Vec<Lease>,
+    ) -> Result<Self> {
         let refuse = |reason: String| Error::Unsupported {
             operation: "an offloaded layer stack",
             reason,
         };
 
-        if layers.len() < SLOTS {
+        if slots == 0 {
+            return Err(refuse(
+                "an offloaded layer stack requires at least one physical slot".to_owned(),
+            ));
+        }
+        if layers.len() < slots {
             return Err(refuse(format!(
-                "{} layers stream through {SLOTS} slots; a stack holds at least as many layers \
+                "{} layers stream through {slots} slots; a stack holds at least as many layers \
                  as slots",
                 layers.len()
             )));
@@ -168,6 +177,7 @@ impl Stack {
         Ok(Self {
             base,
             extent,
+            slots,
             layers: parts,
             range,
             held,
@@ -177,6 +187,11 @@ impl Stack {
     /// The first byte of layer 0's address range.
     pub fn base(&self) -> u64 {
         self.base
+    }
+
+    /// The number of physical device slots this stack streams through.
+    pub fn slots(&self) -> usize {
+        self.slots
     }
 
     /// The layer whose address range holds `address`, when one does.
@@ -389,12 +404,21 @@ impl Ring {
         if self.live.contains(&layer) {
             return Ok(None);
         }
-        if let Some(&newest) = self.live.last()
-            && layer != (newest + 1) % self.layers
-        {
-            // Another layer starts a new pass: every read of the previous one, complete or not,
-            // is queued already, and each copy waits for the reads of the slot it fills.
+        if self.slots == 1 {
+            // Single-slot streaming has no concurrent neighbor slot: each new layer waits on the
+            // prior layer's read event on slot 0 before overwriting it.
             self.live.clear();
+        } else if let Some(&newest) = self.live.last() {
+            if layer != (newest + 1) % self.layers {
+                // Another layer starts a new pass: every read of the previous one, complete or not,
+                // is queued already, and each copy waits for the reads of the slot it fills.
+                self.live.clear();
+            } else {
+                // Sequential advance from `newest` to `layer`: any earlier layer already had its
+                // slot read event recorded before `newest` began; only `newest` stays concurrently
+                // live with `layer`.
+                self.live.retain(|&live_layer| live_layer == newest);
+            }
         }
         let slot = layer % self.slots;
         if self.occupied(slot) {
@@ -408,11 +432,15 @@ impl Ring {
             self.loaded[slot] = Some(layer);
             copies.push(layer);
         }
-        self.live = match self.live.last() {
-            Some(&newest) => vec![newest, layer],
-            None => vec![layer],
+        self.live = if self.slots == 1 {
+            vec![layer]
+        } else {
+            match self.live.last() {
+                Some(&newest) => vec![newest, layer],
+                None => vec![layer],
+            }
         };
-        for following in (layer + 1..self.layers).take(self.slots - 2) {
+        for following in (layer + 1..self.layers).take(self.slots.saturating_sub(2)) {
             let target = following % self.slots;
             if self.loaded[target] != Some(following) && !self.occupied(target) {
                 self.loaded[target] = Some(following);
@@ -428,6 +456,8 @@ impl Ring {
 pub(crate) struct Streaming {
     /// The stack this state streams, by its first address.
     base: u64,
+    /// Number of physical device slots this stack streams through.
+    slots: usize,
     /// Weak identity of the stack instance currently streamed so hot-replacing a stack at the
     /// same `base` resets the ring cleanly.
     stack: Weak<Stack>,
@@ -468,16 +498,18 @@ impl Drop for Streaming {
 
 impl Streaming {
     fn new(stack: &Arc<Stack>, compute: &Stream) -> Result<Self> {
+        let slots = stack.slots();
         let event = || CudaEvent::new(EventFlags::default());
         Ok(Self {
             base: stack.base,
+            slots,
             stack: Arc::downgrade(stack),
             held_captured: false,
             copy: compute.fork()?,
-            ring: Ring::new(stack.layer_count(), SLOTS),
-            ready: (0..SLOTS).map(|_| event()).collect(),
-            read: (0..SLOTS).map(|_| event()).collect(),
-            reads: vec![false; SLOTS],
+            ring: Ring::new(stack.layer_count(), slots),
+            ready: (0..slots).map(|_| event()).collect(),
+            read: (0..slots).map(|_| event()).collect(),
+            reads: vec![false; slots],
             fork: event(),
             forked: false,
             claimed: None,
@@ -519,7 +551,7 @@ impl Streaming {
 
         let result = (|| -> Result<()> {
             for copied in copies {
-                let slot = copied % SLOTS;
+                let slot = copied % self.slots;
                 if !self.forked {
                     let eager = claim(self.base, compute)?;
                     if eager {
@@ -555,7 +587,7 @@ impl Streaming {
                 self.pending = true;
             }
 
-            compute.wait_event(&self.ready[layer % SLOTS])?;
+            compute.wait_event(&self.ready[layer % self.slots])?;
             Ok(())
         })();
 
@@ -570,7 +602,7 @@ impl Streaming {
 
     /// Records that the launch just queued on `compute` read `layer`'s slot.
     fn after(&mut self, layer: usize, compute: &Stream) -> Result<()> {
-        let slot = layer % SLOTS;
+        let slot = layer % self.slots;
         self.read[slot].record(compute)?;
         self.reads[slot] = true;
         Ok(())
@@ -603,9 +635,17 @@ fn state<'a>(
         Some(index) => {
             if !states[index].matches(stack) {
                 // The stack at this base was hot-replaced; join any prior copies and start a fresh
-                // ring for the replacement stack's layer count and host sources.
+                // ring for the replacement stack's layer count, slot count, and host sources.
                 states[index].join(compute)?;
-                states[index].ring = Ring::new(stack.layer_count(), SLOTS);
+                let slots = stack.slots();
+                if states[index].slots != slots {
+                    let event = || CudaEvent::new(EventFlags::default());
+                    states[index].slots = slots;
+                    states[index].ready = (0..slots).map(|_| event()).collect();
+                    states[index].read = (0..slots).map(|_| event()).collect();
+                    states[index].reads = vec![false; slots];
+                }
+                states[index].ring = Ring::new(stack.layer_count(), slots);
                 states[index].stack = Arc::downgrade(stack);
                 states[index].held_captured = false;
             }
@@ -766,14 +806,14 @@ mod tests {
             offset: 0,
             bytes: 32,
         });
-        assert!(Stack::new(1 << 40, 1 << 21, layers, held()).is_err());
+        assert!(Stack::new(1 << 40, 1 << 21, 4, layers, held()).is_err());
     }
 
     /// A stack whose address range lies in no lease is refused.
     #[test]
     fn a_stack_outside_its_leases_is_refused() {
-        assert!(Stack::new(1 << 41, 1 << 21, vec![vec![]; 8], held()).is_err());
-        assert!(Stack::new(1 << 40, 1 << 21, vec![vec![]; 17], held()).is_err());
+        assert!(Stack::new(1 << 41, 1 << 21, 4, vec![vec![]; 8], held()).is_err());
+        assert!(Stack::new(1 << 40, 1 << 21, 4, vec![vec![]; 17], held()).is_err());
     }
 
     /// A launch's address names its layer by the layer's range; addresses outside every range
@@ -781,7 +821,7 @@ mod tests {
     #[test]
     fn an_address_names_the_layer_whose_range_holds_it() {
         let layers = vec![vec![]; 8];
-        let stack = Stack::new(1 << 40, 1 << 21, layers, held()).unwrap();
+        let stack = Stack::new(1 << 40, 1 << 21, 4, layers, held()).unwrap();
         assert_eq!(stack.layer_of(1 << 40), Some(0));
         assert_eq!(stack.layer_of((1 << 40) + 3 * (1 << 21) + 4096), Some(3));
         assert_eq!(stack.layer_of((1 << 40) + 8 * (1 << 21)), None);
@@ -789,8 +829,24 @@ mod tests {
     }
 
     #[test]
-    fn a_stack_of_fewer_layers_than_slots_is_refused() {
-        assert!(Stack::new(1 << 40, 1 << 21, vec![vec![]; SLOTS - 1], held()).is_err());
+    fn a_stack_of_fewer_layers_than_slots_or_zero_slots_is_refused() {
+        assert!(Stack::new(1 << 40, 1 << 21, 0, vec![vec![]; 4], held()).is_err());
+        assert!(Stack::new(1 << 40, 1 << 21, 4, vec![vec![]; 3], held()).is_err());
+        // Small stacks stream cleanly with 1 or 2 slots.
+        assert_eq!(
+            Stack::new(1 << 40, 1 << 21, 1, vec![vec![]; 2], held())
+                .unwrap()
+                .slots(),
+            1
+        );
+        assert_eq!(
+            copies(3, 1, &[0, 1, 2]),
+            vec![Some(vec![0]), Some(vec![1]), Some(vec![2])]
+        );
+        assert_eq!(
+            copies(4, 2, &[0, 1, 2, 3]),
+            vec![Some(vec![0]), Some(vec![1]), Some(vec![2]), Some(vec![3])]
+        );
     }
 
     #[test]
@@ -802,6 +858,6 @@ mod tests {
         };
         let mut layers = vec![vec![]; 8];
         layers[2].push(copy);
-        assert!(Stack::new(1 << 40, 1 << 21, layers, held()).is_err());
+        assert!(Stack::new(1 << 40, 1 << 21, 4, layers, held()).is_err());
     }
 }

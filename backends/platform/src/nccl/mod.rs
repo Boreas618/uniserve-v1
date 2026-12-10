@@ -33,17 +33,6 @@ use crate::{DeviceId, Error, Lease, PrimaryContext, Result, Stream};
 /// overrides this attribute.
 const GRAPH_USAGE_ONE_GRAPH: i32 = 1;
 
-/// Host-side byte exchange across every rank of one communicator group.
-///
-/// Multi-host MNNVL fabric setup uses this to exchange capability metadata, 64-byte
-/// `CUmemFabricHandle` descriptors, and all-or-nothing consensus over CPU sockets without
-/// launching GPU collectives on devices concurrently serving a co-resident epoch.
-pub trait HostExchange {
-    /// Gathers `send` (identical byte length on every rank of the communicator group) in
-    /// communicator-rank order `0..size`, returning `size * send.len()` bytes.
-    fn all_gather(&self, send: &[u8]) -> Result<Vec<u8>>;
-}
-
 /// The 128-byte rendezvous token every rank of a communicator initializes
 /// with. Rank 0 creates it and the caller hands it to the other ranks.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -247,7 +236,8 @@ impl Communicator {
     }
 
     /// Joins communicator `id` as `rank` of `size` on `device`, conducting multi-host MNNVL
-    /// fabric multicast setup over `exchange` (CPU sockets) instead of GPU NCCL collectives.
+    /// fabric multicast setup over `exchange` (CPU-socket all-gather gathering `send` in rank
+    /// order `0..size`, returning `size * send.len()` bytes) instead of GPU NCCL collectives.
     ///
     /// Avoiding GPU collective launches during fabric setup eliminates cross-node AB-BA deadlocks
     /// when a co-resident epoch is simultaneously running multi-node collectives on the same GPUs.
@@ -255,7 +245,7 @@ impl Communicator {
         device: DeviceId,
         size: i32,
         rank: i32,
-        exchange: &dyn HostExchange,
+        exchange: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
         id: &UniqueId,
     ) -> Result<Self> {
         let mut comm = Self::init_nccl(device, size, rank, id)?;

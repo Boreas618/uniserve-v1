@@ -57,7 +57,7 @@ use crate::moe::exchange::Mode;
 use crate::{Error, Result};
 
 pub use crate::base::Meet;
-pub use crate::context::{Group, Member, StepBarrier};
+pub use crate::context::{Group, Member};
 
 /// One rank's place in a partition of ranks, as a module's load and deployment split read it.
 ///

@@ -7,11 +7,6 @@ use crate::driver::{ContextScope, Handle, driver, in_context};
 use crate::sys::cuda as sys;
 use crate::{DeviceId, Error, Event, Lease, PrimaryContext, Recording, Result, lock};
 
-/// Target SM count for the process-local background CUDA Green Context partition used by
-/// non-capture background compute (e.g. co-resident weight conversion waves). Aligned upward to
-/// the device's `smCoscheduledAlignment` (`8` SMs on Hopper/Blackwell).
-const BACKGROUND_GREEN_CTX_TARGET_SMS: u32 = 8;
-
 /// An owned CUDA Green Context (`CUgreenCtx`) carving a small SM partition for pure non-capture
 /// background kernels on one device.
 ///
@@ -45,8 +40,9 @@ impl Drop for GreenContext {
     }
 }
 
-/// Computes the aligned background SM partition request (`minCount`) from a device's
-/// `CUdevSmResource` metadata (`smCount`, `minSmPartitionSize`, `smCoscheduledAlignment`).
+/// Computes the minimum driver-aligned background SM partition request (`minCount`) from a
+/// device's `CUdevSmResource` metadata (`smCount`, `minSmPartitionSize`,
+/// `smCoscheduledAlignment`).
 ///
 /// Returns `None` when the device lacks enough SMs to carve an isolated background partition
 /// while leaving at least half the GPU available for live serving.
@@ -54,7 +50,6 @@ const fn background_green_ctx_sm_count(
     total_sms: u32,
     min_partition: u32,
     alignment: u32,
-    target_sms: u32,
 ) -> Option<u32> {
     if total_sms == 0 {
         return None;
@@ -65,16 +60,11 @@ const fn background_green_ctx_sm_count(
     } else {
         min_partition
     };
-    let desired = if target_sms > floor {
-        target_sms
-    } else {
-        floor
-    };
-    let rem = desired % step;
+    let rem = floor % step;
     let aligned = if rem == 0 {
-        desired
+        floor
     } else {
-        match desired.checked_add(step - rem) {
+        match floor.checked_add(step - rem) {
             Some(value) => value,
             None => return None,
         }
@@ -122,14 +112,7 @@ fn background_green_context(device: DeviceId) -> Result<Option<Arc<GreenContext>
     let created = {
         let _gate = crate::driver_gate::enter_driver_op("cuGreenCtxCreate");
         driver
-            .create_green_context_sm_partition(dev_handle, |total, min_part, align| {
-                background_green_ctx_sm_count(
-                    total,
-                    min_part,
-                    align,
-                    BACKGROUND_GREEN_CTX_TARGET_SMS,
-                )
-            })
+            .create_green_context_sm_partition(dev_handle, background_green_ctx_sm_count)
             .map(|(raw, sm_count)| {
                 Arc::new(GreenContext {
                     raw,
@@ -528,16 +511,16 @@ mod idle_pool_tests {
         use super::background_green_ctx_sm_count;
 
         // GB200 (148 SMs, min=8, align=8) and H100 (132 SMs, min=8, align=8).
-        assert_eq!(background_green_ctx_sm_count(148, 8, 8, 8), Some(8));
-        assert_eq!(background_green_ctx_sm_count(132, 8, 8, 8), Some(8));
+        assert_eq!(background_green_ctx_sm_count(148, 8, 8), Some(8));
+        assert_eq!(background_green_ctx_sm_count(132, 8, 8), Some(8));
         // A100 (108 SMs, min=4, align=2).
-        assert_eq!(background_green_ctx_sm_count(108, 4, 2, 8), Some(8));
-        // Unaligned request rounds up to coscheduling alignment.
-        assert_eq!(background_green_ctx_sm_count(148, 8, 8, 6), Some(8));
-        assert_eq!(background_green_ctx_sm_count(148, 8, 8, 10), Some(16));
-        // Tiny devices where 8 SMs exceeds half the GPU decline partitioning cleanly.
-        assert_eq!(background_green_ctx_sm_count(12, 8, 8, 8), None);
-        assert_eq!(background_green_ctx_sm_count(0, 8, 8, 8), None);
+        assert_eq!(background_green_ctx_sm_count(108, 4, 2), Some(4));
+        // Unaligned minimum rounds up to coscheduling alignment.
+        assert_eq!(background_green_ctx_sm_count(148, 6, 8), Some(8));
+        assert_eq!(background_green_ctx_sm_count(148, 10, 8), Some(16));
+        // Tiny devices where the minimum partition exceeds half the GPU decline partitioning.
+        assert_eq!(background_green_ctx_sm_count(12, 8, 8), None);
+        assert_eq!(background_green_ctx_sm_count(0, 8, 8), None);
     }
 }
 
@@ -1419,6 +1402,8 @@ mod tests {
 pub struct Point {
     /// Shared only with [`Watch`]es, which wait for it and never record it again.
     event: std::sync::Arc<CudaEvent>,
+    /// Device whose stream recorded this point.
+    device: DeviceId,
 }
 
 /// A handle that waits for a [`Point`] from another thread or value: it observes the point's
@@ -1483,7 +1468,13 @@ impl Point {
         event.record(stream)?;
         Ok(Self {
             event: std::sync::Arc::new(event),
+            device: stream.device(),
         })
+    }
+
+    /// Device whose stream recorded this point.
+    pub(crate) fn device(&self) -> DeviceId {
+        self.device
     }
 
     /// A handle that waits for this point elsewhere ([`Watch`]).
@@ -1505,6 +1496,7 @@ impl Point {
         event.record(stream)?;
         Ok(Self {
             event: std::sync::Arc::new(event),
+            device: stream.device(),
         })
     }
 

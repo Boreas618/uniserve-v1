@@ -58,6 +58,7 @@ pub mod ledger;
 mod memory;
 pub mod nccl;
 mod nvml;
+pub mod observability;
 pub mod reclaim;
 mod regions;
 pub mod runtime;
@@ -69,7 +70,6 @@ pub use context::{DeviceGuard, PrimaryContext};
 pub use device::{
     Device, DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, MemoryInfo,
 };
-pub use driver_gate::{SlowOpSink, set_slow_op_sink};
 pub use error::{Error, Result};
 pub use graph::{
     Capture, CaptureMode, CaptureNode, Graph, GraphExec, GraphNode, GraphNodeKind, Retarget, fence,
@@ -81,21 +81,24 @@ pub use kernel::native::NativeLibrary;
 pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, PinnedBuffer};
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
-    CopyBatch, CopyRecorder, DEFAULT_SM_COPY_RING_BYTES, Pitched, PitchedBatch, SmCopier,
-    SmCopyBatch, SmCopyDesc, copy, copy_from_host, copy_to_host, fill_rows_u32, fill_u8, fill_u32,
+    COPY_BATCH_CAPACITY, CopyBatch, CopyRecorder, DEFAULT_SM_COPY_RING_BYTES, Pitched,
+    PitchedBatch, SmCopier, SmCopyBatch, SmCopyDesc, copy, copy_from_host, copy_to_host,
+    fill_rows_u32, fill_u8, fill_u32,
 };
 pub use memory::lease::{
     Access, Completed, Drained, Event, EventState, Keeper, Lease, Lender, Memory, Pending,
     ReadOnly, ReadWrite, Recording, WeakLease,
 };
+pub use memory::pinned::PinnedSlabArena;
 pub use memory::pool::{Budget, PoolKind};
 pub use memory::private;
 pub use memory::vmm::{
     DualMapping, DualView, HandleType, PhysicalAllocation, Protection, ReleasedSegments,
     SegmentKind, SegmentedMapping, ShareableHandle, created_bytes,
 };
-pub use nccl::{Communicator, DataType, HostExchange, SymmetricHeap, SymmetricWindow, UniqueId};
+pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory, Traffic, UtilizationSample};
+pub use observability::{SlowOpSink, SlowOpThresholds, set_slow_op_sink, set_slow_op_thresholds};
 pub use stream::{
     CaptureStatus, CudaEvent, EventFlags, Observed, Point, Quiet, Stream, WaitValue, Watch, quiesce,
 };
@@ -142,7 +145,6 @@ mod tests {
         shared::<Lease<ReadOnly>>();
         shared::<Lease<ReadWrite>>();
         shared::<Nvml>();
-        shared::<driver_gate::StepBarrier>();
         shared::<runtime::PhysicalSlab>();
         shared::<runtime::SlabPool>();
         shared::<runtime::SlabLease>();
