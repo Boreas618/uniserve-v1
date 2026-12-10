@@ -1343,3 +1343,86 @@ fn dual_arena_import_naming_immutable_or_carried_ro_page_enters_read_only() {
             .all(|u| !u.writable && !u.reset)
     );
 }
+
+#[test]
+fn attach_and_detach_host_regions_admit_and_remove_dynamic_host_copies() {
+    const TEMP_HOST: u8 = 5;
+    let mut tables = PageTable::new(GROUP, &[(ARENA, 8192)], &[2, 1]);
+    attach(&mut tables, 1, 3);
+
+    let store = Request::Store {
+        group: GROUP,
+        keys: keys(1),
+        tier: ::storage::runtime::Medium::Host,
+    };
+    let stored = Completion::Copy {
+        group: GROUP,
+        keys: keys(1),
+        from: kv_block(ARENA, 0),
+        to: vec![arena_page(TEMP_HOST, 8192, 8192)],
+        encodings: None,
+        parts: vec![1],
+    };
+    let load = Request::Load {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        keys: keys(1),
+    };
+    let loaded = Completion::Copy {
+        group: GROUP,
+        keys: keys(1),
+        from: vec![arena_page(TEMP_HOST, 8192, 8192)],
+        to: kv_block(ARENA, 1 << 20),
+        encodings: None,
+        parts: Vec::new(),
+    };
+
+    // Before `attach_host_regions`, TEMP_HOST is not mapped by this rank: `Store` queues 0 local
+    // page copies and `Load` from unmapped TEMP_HOST into mapped ARENA is rejected.
+    tables
+        .map(u32::MAX, RequestId(1), Some(&store), &stored)
+        .unwrap();
+    let (empty_before, _) = tables.queued_copies().next().expect("queued empty copy");
+    assert!(empty_before.pages.is_empty());
+    tables.start_copy().unwrap();
+    assert!(tables.map(3, RequestId(2), Some(&load), &loaded).is_err());
+
+    // After dynamically attaching TEMP_HOST with part bit 0, `map` admits both device->host
+    // `Store` and host->device `Load` copies over TEMP_HOST.
+    tables.attach_host_regions(&[(TEMP_HOST, 8192)], &[(TEMP_HOST, Some(0))]);
+    tables
+        .map(u32::MAX, RequestId(3), Some(&store), &stored)
+        .unwrap();
+    let (queued, bytes) = tables.queued_copies().next().expect("queued host store");
+    assert_eq!(bytes, 8192);
+    assert_eq!(
+        queued.pages,
+        vec![
+            (
+                arena_page(ARENA, 0, 4096),
+                arena_page(TEMP_HOST, 8192, 4096)
+            ),
+            (
+                arena_page(ARENA, 4096, 4096),
+                arena_page(TEMP_HOST, 12288, 4096)
+            ),
+        ]
+    );
+    tables.start_copy().unwrap();
+
+    tables.map(3, RequestId(4), Some(&load), &loaded).unwrap();
+    let (queued_load, _) = tables.queued_copies().next().expect("queued host load");
+    assert_eq!(queued_load.pages.len(), 2);
+    tables.start_copy().unwrap();
+
+    // After detaching TEMP_HOST, `Store` queues 0 local page copies and `Load` is rejected again.
+    tables.detach_host_regions(&[TEMP_HOST]);
+    tables
+        .map(u32::MAX, RequestId(5), Some(&store), &stored)
+        .unwrap();
+    let (empty_after, _) = tables.queued_copies().next().expect("queued empty copy");
+    assert!(empty_after.pages.is_empty());
+    tables.start_copy().unwrap();
+    assert!(tables.map(3, RequestId(6), Some(&load), &loaded).is_err());
+}

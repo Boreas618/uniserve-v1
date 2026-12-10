@@ -32,6 +32,49 @@ impl StorageClient {
         self.list_raw().map_err(|error| storage_error(what, error))
     }
 
+    /// Attaches or extends a temporary switch-time host region on this head's open buffer pool
+    /// session (`Request::AttachHost`), returning `(region_number, active_units, limit_units)`.
+    pub(crate) fn attach_host_with_limit(
+        &self,
+        attach: storage::runtime::HostAttachment,
+    ) -> anyhow::Result<(u8, u32, u32)> {
+        match self
+            .inner
+            .transport
+            .request(&Request::AttachHost(attach))
+            .map_err(|error| anyhow::anyhow!("attaching a switch-time host region: {error}"))?
+            .0
+        {
+            Response::HostAttached {
+                region,
+                units,
+                limit,
+            } => Ok((region, units, limit)),
+            other => Err(anyhow::Error::new(unexpected_response(
+                "attach_host",
+                &other,
+            ))),
+        }
+    }
+
+    /// Detaches a temporary switch-time host region from this head's open buffer pool session
+    /// (`Request::DetachHost`), returning whether the region was retired by the last holder.
+    pub(crate) fn detach_host(&self, region: String) -> anyhow::Result<bool> {
+        match self
+            .inner
+            .transport
+            .request(&Request::DetachHost { region })
+            .map_err(|error| anyhow::anyhow!("detaching a switch-time host region: {error}"))?
+            .0
+        {
+            Response::HostDetached { retired } => Ok(retired),
+            other => Err(anyhow::Error::new(unexpected_response(
+                "detach_host",
+                &other,
+            ))),
+        }
+    }
+
     fn list_raw(&self) -> storage::Result<storage::Listing> {
         match self.inner.transport.request(&Request::List)?.0 {
             Response::Listing(listing) => Ok(*listing),

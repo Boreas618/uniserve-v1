@@ -424,6 +424,16 @@ pub(super) fn release_region_tail(
             keep_owned,
             bounded_mapped,
         )?;
+        // Return any physical slabs parked back into `SlabPool`'s free list by releasing pooled
+        // `kv_rw` / local segments straight to CUDA so cross-process `TransferServer` never OOMs.
+        let _ = ctx.binding.release_free_slabs_for_gpu(ctx.gpu, u64::MAX);
+        for &touched_gpu in &candidate.touched_gpus {
+            if touched_gpu != ctx.gpu {
+                let _ = ctx
+                    .binding
+                    .release_free_slabs_for_gpu(touched_gpu, u64::MAX);
+            }
+        }
         ctx.binding.place_peers(ctx.head, Some(&candidate.groups))?;
         if let Some(peer_region) = dual_peer {
             sync_dual_pool_capacity(ctx.binding, inbox, candidate, peer_region)?;
@@ -515,9 +525,10 @@ pub(super) fn partial_release_from(
     }
 }
 
-/// Demotes unheld cached tail blocks past `kept` (offloading into the pre-registered permanent
-/// host tier when `host_tier = true`, or reclaiming superseded checkpoints in place; never creates
-/// or attaches temporary host regions when `host_tier = false`). Returns `Ok(false)` when the
+/// Demotes unheld cached tail blocks past `kept` to host DRAM: uses the pre-registered permanent
+/// host tier when `host_tier = true`, or lazily attaches a temporary canonical switch-time host
+/// region via `Request::AttachHost` + `Message::AttachHost` when `host_tier = false` so unheld
+/// cached blocks are preserved in host memory rather than discarded. Returns `Ok(false)` when the
 /// reclaim has been lifted.
 pub(super) fn offload_tail_unheld(
     ctx: &ReleaseContext<'_>,
@@ -531,6 +542,19 @@ pub(super) fn offload_tail_unheld(
     }
     if tail.reach <= kept || tail.past_unowned == 0 {
         return Ok(true);
+    }
+
+    if let Err(error) = super::host::ensure_switch_host_attached(ctx, tail) {
+        tracing::warn!(
+            gpu = %platform::DeviceUuid(ctx.gpu),
+            region,
+            kept,
+            %error,
+            "attaching switch-time host region for KV offload failed; continuing reclaim"
+        );
+    }
+    if ctx.is_cancelled() {
+        return Ok(false);
     }
 
     let offload_started = Instant::now();

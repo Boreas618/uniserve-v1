@@ -331,6 +331,10 @@ pub(crate) enum DataOperation {
     /// rank once the draining epoch will execute no further forward step (`running == 0 &&
     /// in_flight == 0`), settling Storage Server private/process accounting immediately.
     ReleaseStepPages,
+    /// Minimum number of leading 1-based request slots whose `column = 1` step pages are
+    /// currently pre-mapped across this peer's ranks of `groups` (`u32::MAX` when none of those
+    /// ranks uses chunked step pages). Responds with [`OperatedReply::Count`].
+    MappedStepSlots { groups: Vec<GroupId> },
     /// Suspends the graph pools and releases every segment. Returns every rank's segment table.
     Sleep,
     /// Suspends the graph pools.
@@ -387,6 +391,15 @@ pub(crate) enum DataOperation {
     /// Queries reclaim context (`host_link_bytes_per_second`, `shared_cache_segments`,
     /// `has_other_epoch`) for `gpu` from the peer's local Storage Server head connection.
     ReclaimGpuInfo { gpu: [u8; 16] },
+    /// Attaches temporary switch-time host regions on the peer's local Storage Server and maps
+    /// their parts on every local rank (`WeightBinding::attach_temporary_host_parts`).
+    AttachHost {
+        attachments: Vec<storage::runtime::HostAttachment>,
+        entries: Vec<(u8, String, u64, u8)>,
+    },
+    /// Detaches temporary switch-time host regions from every local rank and the peer's local
+    /// Storage Server (`WeightBinding::detach_temporary_host_parts`).
+    DetachHost { names: Vec<String> },
     /// Reports switch reclaim progress or exhaustion for `gpu` to the peer's local Storage Server
     /// head connection (`Request::Reclaimed`).
     ReportReclaimed { gpu: [u8; 16], exhausted: bool },
@@ -496,7 +509,7 @@ pub(crate) enum OperatedReply {
     Unit,
     /// Boolean reply (`AwaitModules`, `AwaitPrepare`).
     Bool(bool),
-    /// Unsigned count reply (`GrowStepPages`).
+    /// Unsigned count reply (`GrowStepPages`, `MappedStepSlots`).
     Count(u32),
     /// Freed CUDA device ordinals and bytes per device (`ReleaseStepPages`).
     StepReleased { devices: Vec<u32>, bytes: u64 },
@@ -505,7 +518,8 @@ pub(crate) enum OperatedReply {
     /// Per-rank KV segment tables (`CreateSegments`, `SegmentTables`, `Sleep`).
     Tables(Vec<Option<CacheTable>>),
     /// Per rank whose units the scheduler node states, its host's Storage Server endpoint and
-    /// where it keeps its part of its arena's units (`Places`).
+    /// where it keeps its part of its arena's or temporary host region's units (`Places`,
+    /// `AttachHost`).
     Places(Vec<(String, Place)>),
     /// What a region's ranks hold and have room for (`FittingSegments`).
     Reach(Option<SegmentReach>),
@@ -1072,6 +1086,9 @@ mod link_tests {
             },
             DataOperation::GrowStepPages,
             DataOperation::ReleaseStepPages,
+            DataOperation::MappedStepSlots {
+                groups: vec![GroupId(0)],
+            },
             DataOperation::Sleep,
             DataOperation::SuspendGraphs,
             DataOperation::RestoreGraphs,
@@ -1081,6 +1098,13 @@ mod link_tests {
             DataOperation::CommitExperts { order },
             DataOperation::ServingOrder,
             DataOperation::ReclaimGpuInfo { gpu: [7; 16] },
+            DataOperation::AttachHost {
+                attachments: Vec::new(),
+                entries: vec![(0, "host kv 0 deadbeef".to_owned(), 4096, 3)],
+            },
+            DataOperation::DetachHost {
+                names: vec!["host kv 0 deadbeef".to_owned()],
+            },
             DataOperation::ReportReclaimed {
                 gpu: [7; 16],
                 exhausted: false,

@@ -225,12 +225,13 @@ pub(in crate::process::updates) fn ask_resizes(
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<(Resizing, bool)> {
-    let (mut targets, pairs, mut wait_before_resume) = {
+    let (mut targets, pairs, slot_regions, mut wait_before_resume) = {
         let (open, opened) = session(head)?;
         let kv = kv_regions(&open);
         let dual_mutable = dual_mutable_regions(&open);
         let pairs = dual_pairs(&open, &opened);
         let mut wait_before_resume = false;
+        let mut slot_regions = Vec::new();
 
         let mut targets = Vec::new();
         for (scheduler, number) in scheduler_regions(&open, &opened) {
@@ -267,11 +268,60 @@ pub(in crate::process::updates) fn ask_resizes(
                 if active > units {
                     wait_before_resume = true;
                 }
+            } else if open
+                .groups
+                .iter()
+                .any(|group| usize::from(group.slots) == index)
+            {
+                let active = head
+                    .server_region_state(&stated.name)
+                    .ok()
+                    .and_then(|(_, units, _)| units)
+                    .unwrap_or_else(|| opened.regions.get(index).map_or(0, |&(_, u)| u));
+                slot_regions.push((scheduler, number, active, groups_of(&open, index)));
             }
             targets.push((scheduler, number, units, max_served));
         }
-        (targets, pairs, wait_before_resume)
+        (targets, pairs, slot_regions, wait_before_resume)
     };
+
+    // Bound every group's `slots` region to the leading request slots whose `column = 1` step
+    // pages are pre-mapped off the hot path across all local and peer ranks: if a rollback or
+    // drain previously released all step pages (`mapped_step_slots == 0`), attempt one
+    // off-hotpath pre-map first; whatever fits becomes the authoritative slot ceiling so
+    // `BufferPool` and `Scheduler` never schedule a batch onto an unmapped step-page slot.
+    let mut mapped_by_region = Vec::with_capacity(slot_regions.len());
+    let mut needs_grow = false;
+    for (_, _, _, groups) in &slot_regions {
+        let mapped = binding.mapped_step_slots(groups)?;
+        if mapped == 0 {
+            needs_grow = true;
+        }
+        mapped_by_region.push(mapped);
+    }
+    if needs_grow {
+        if let Err(error) = binding.grow_step_pages() {
+            tracing::warn!(
+                %error,
+                "off-hotpath step-page pre-mapping before slot resize encountered an error"
+            );
+        }
+        for (mapped, (_, _, _, groups)) in mapped_by_region.iter_mut().zip(&slot_regions) {
+            *mapped = binding.mapped_step_slots(groups)?;
+        }
+    }
+    for ((scheduler, number, active, _), mapped_slots) in
+        slot_regions.into_iter().zip(mapped_by_region)
+    {
+        for (sched, region_num, units, _) in &mut targets {
+            if *sched == scheduler && *region_num == number {
+                *units = (*units).min(mapped_slots);
+                if active > *units {
+                    wait_before_resume = true;
+                }
+            }
+        }
+    }
 
     // For single-pool dual-arena pairs, report active session sharing (`RegionSessions`) and total
     // physical capacity (`ro + rw + free`) via `Message::PoolCapacity` FIRST, then bound `kv_rw`

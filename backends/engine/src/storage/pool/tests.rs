@@ -777,128 +777,6 @@ fn dual_arena_sync_host_accepts_imported_blocks_moved_to_immutable_and_direct_ro
     );
 }
 
-/// Regression for MNNVL `E06` 29.9s + Fig2 `#2` 150.3ms `segments.rs:953` `Mutex<KvStorage>`
-/// contention: `KvStorage::sync_tables_unlocked` releases `Mutex<KvStorage>` BEFORE entering
-/// `StepGrowHandle::map_to`, so concurrent readers (`segments.rs:953` `dual_pool_units`) acquire
-/// `Mutex<KvStorage>` immediately even while `map_to` blocks on Storage Server / CUDA VMM.
-#[test]
-fn sync_tables_unlocked_maps_step_chunks_outside_cache_mutex() {
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
-
-    use proto::config::WriteProtection;
-    use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId};
-
-    use crate::storage::pool::step::{STEP_CHUNK_SLOTS, StepCounts};
-
-    let layout = hybrid_gpu_layout();
-    let unit_bytes = super::layout::MAX_ALIGN;
-    let slots = STEP_CHUNK_SLOTS * 2 + 4;
-    let spares_per_slot = 3u32;
-    let config = super::KvCacheConfig {
-        layout: Arc::clone(&layout),
-        units: 4,
-        unit_bytes,
-        slots,
-        width: 4,
-        segments: None,
-        workspace_bytes: 1 << 20,
-        step: StepCounts {
-            pages: slots * spares_per_slot,
-        },
-        queue_depth: 2,
-        write_protection: WriteProtection::Off,
-    };
-    let cache = KvStorage::meta_with_step_chunks(config, Some(1)).expect("meta chunked cache");
-    let handle = cache.step_grow_handle().expect("chunked step handle");
-    assert!(
-        handle.total_chunks() >= 3,
-        "expected >= 3 step chunks for {slots} slots"
-    );
-    assert_eq!(handle.mapped_chunks(), 1);
-
-    let target_slot = STEP_CHUNK_SLOTS + 1;
-    assert!(
-        cache.pending_step_grow(target_slot).is_some(),
-        "slot in chunk 2 must report pending step grow before sync"
-    );
-
-    let (ovw_class, ovw) = layout.overwritten().next().unwrap();
-    let mut host = super::PageTable::new(GroupId(0), &[(0, unit_bytes)], &[1, 1]);
-    host.map(
-        target_slot,
-        RequestId(1),
-        Some(&Request::Attach {
-            owner: OwnerId(1),
-            group: GroupId(0),
-        }),
-        &Completion::Attached { slot: target_slot },
-    )
-    .expect("attach slot");
-    let page = Page {
-        arena: 0,
-        offset: 0,
-        bytes: ovw.bytes,
-    };
-    host.map(
-        target_slot,
-        RequestId(2),
-        Some(&Request::Grow {
-            group: GroupId(0),
-            stamp: 1,
-            items: vec![(OwnerId(1), vec![(ovw_class, 16)])],
-        }),
-        &Completion::Place {
-            owner: OwnerId(1),
-            through: 16,
-            blocks: vec![(ovw_class, 0, vec![page])],
-        },
-    )
-    .expect("map overwritten slot into host table");
-
-    let cache = Arc::new(Mutex::new(cache));
-    let gate = handle.lock_gate();
-    let cache_bg = Arc::clone(&cache);
-    let worker =
-        std::thread::spawn(move || KvStorage::sync_tables_unlocked(&cache_bg, &host, None));
-
-    // Wait deterministically until `sync_tables_unlocked` has dropped `Mutex<KvStorage>` and
-    // entered `StepGrowHandle::map_to` (parked on `gate`).
-    let entered = Instant::now();
-    while handle.foreground_waiters() == 0 {
-        assert!(
-            entered.elapsed() < Duration::from_secs(2),
-            "sync_tables_unlocked never entered StepGrowHandle::map_to"
-        );
-        std::hint::spin_loop();
-    }
-
-    // Prove `Mutex<KvStorage>` is completely unlocked while `map_to` is blocked!
-    {
-        let probe = cache
-            .try_lock()
-            .expect("Mutex<KvStorage> must NOT be held while StepGrowHandle::map_to blocks");
-        assert_eq!(probe.step_grow_handle().unwrap().mapped_chunks(), 1);
-    }
-
-    drop(gate);
-    worker
-        .join()
-        .expect("worker thread joined")
-        .expect("sync_tables_unlocked succeeds");
-    assert_eq!(
-        handle.mapped_chunks(),
-        2,
-        "sync_tables_unlocked must map chunk 2 for slot {target_slot}"
-    );
-    assert!(
-        service::lock(&cache)
-            .pending_step_grow(target_slot)
-            .is_none(),
-        "steady-state fast path sees mapped_chunks >= needed after sync"
-    );
-}
-
 /// Hybrid full-attention + gated-delta layout used by the Layer 3 GPU tests.
 fn hybrid_gpu_layout() -> std::sync::Arc<super::CacheLayout> {
     let kv_field = |name: &str| StateField {
@@ -1332,12 +1210,14 @@ fn off_mode_disables_kv_and_table_dual_mapping_on_gpu() {
     );
 }
 
-/// `KvStorage::sync_entries` leaves deferred step-page chunks unmapped during appended KV precopy
-/// and overwritten clears (`pages: &[]`), and demand-maps chunks monotonically as overwritten
-/// request slots past the mapped prefix become active while `KvCacheConfig::fixed_bytes` preserves
-/// the full reserved step-page budget for capacity division.
+/// `KvStorage::sync_entries` NEVER performs on-demand step-page VMM mapping on the inference
+/// worker hot path: it accepts appended KV precopy, overwritten clears (`pages: &[]`), and
+/// overwritten placements within already pre-mapped slots (`1..=mapped_step_slots()`), explicitly
+/// refuses any unmapped overwritten slot with `Error::Invalid` without mutating `mapped_chunks()`
+/// or `extent().step_end()`, and succeeds with zero hot-path mapping once chunks are pre-mapped
+/// off the hot path via `StepGrowHandle::map_to`.
 #[test]
-fn sync_entries_demand_maps_step_chunks_only_on_overwritten_placements() {
+fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premapped_slots() {
     use proto::config::WriteProtection;
 
     let layout = hybrid_gpu_layout();
@@ -1367,6 +1247,7 @@ fn sync_entries_demand_maps_step_chunks_only_on_overwritten_placements() {
     let chunk_lengths = handle.chunk_lengths().to_vec();
     assert_eq!(chunk_lengths.len(), 3, "20 slots -> 3 chunks (8, 8, 4)");
     assert_eq!(handle.mapped_chunks(), 1);
+    assert_eq!(cache.mapped_step_slots(), 8);
     let (step_start, step_end) = cache.steps();
     assert_eq!(cache.extent().step_end(), step_start + chunk_lengths[0]);
 
@@ -1383,7 +1264,7 @@ fn sync_entries_demand_maps_step_chunks_only_on_overwritten_placements() {
         bytes: ovw.bytes,
     }];
 
-    // Pre-copy / appended KV writes for slot 18 MUST NOT demand-map step chunks.
+    // Pre-copy / appended KV writes for slot 18 MUST NOT touch or map step chunks.
     cache
         .sync_entries(
             [PendingEntry {
@@ -1400,7 +1281,7 @@ fn sync_entries_demand_maps_step_chunks_only_on_overwritten_placements() {
         .unwrap();
     assert_eq!(handle.mapped_chunks(), 1);
 
-    // Clearing an overwritten slot (`pages: &[]`) MUST NOT demand-map step chunks.
+    // Clearing an overwritten slot (`pages: &[]`) MUST NOT require mapped step chunks.
     cache
         .sync_entries(
             [PendingEntry {
@@ -1417,7 +1298,7 @@ fn sync_entries_demand_maps_step_chunks_only_on_overwritten_placements() {
         .unwrap();
     assert_eq!(handle.mapped_chunks(), 1);
 
-    // Overwritten placement in slot 5 (within chunk 0: slots 1..=8) keeps 1 chunk mapped.
+    // Overwritten placement in pre-mapped slot 5 (chunk 0: slots 1..=8) succeeds with 0 mapping.
     cache
         .sync_entries(
             [PendingEntry {
@@ -1434,7 +1315,39 @@ fn sync_entries_demand_maps_step_chunks_only_on_overwritten_placements() {
         .unwrap();
     assert_eq!(handle.mapped_chunks(), 1);
 
-    // Overwritten placement in slot 10 (chunk 1: slots 9..=16) demand-maps chunk 1.
+    // Overwritten placement in unmapped slot 10 (chunk 1: slots 9..=16) MUST be refused cleanly
+    // with `Error::Invalid` and ZERO stealth mapping on the hot path.
+    let err = cache
+        .sync_entries(
+            [PendingEntry {
+                imported: false,
+                slot: 10,
+                class: ovw_class,
+                position: 0,
+                pages: &state_page,
+                reset: false,
+                writable: true,
+            }],
+            None,
+        )
+        .expect_err("hot path must refuse unmapped overwritten slot without demand-mapping");
+    assert!(
+        matches!(err, crate::error::Error::Invalid(_)),
+        "expected Error::Invalid for unmapped step slot, got {err:?}"
+    );
+    assert_eq!(handle.mapped_chunks(), 1);
+    assert_eq!(cache.extent().step_end(), step_start + chunk_lengths[0]);
+
+    // Pre-map chunk 1 off the hot path (`16` slots covered): slot 10 now succeeds with zero
+    // hot-path mapping while slot 19 (`> 16`) is still refused.
+    assert_eq!(handle.map_to(2, None).unwrap(), 1);
+    assert_eq!(handle.mapped_chunks(), 2);
+    assert_eq!(cache.mapped_step_slots(), 16);
+    assert_eq!(
+        cache.extent().step_end(),
+        step_start + chunk_lengths[0] + chunk_lengths[1]
+    );
+
     cache
         .sync_entries(
             [PendingEntry {
@@ -1450,14 +1363,9 @@ fn sync_entries_demand_maps_step_chunks_only_on_overwritten_placements() {
         )
         .unwrap();
     assert_eq!(handle.mapped_chunks(), 2);
-    assert_eq!(
-        cache.extent().step_end(),
-        step_start + chunk_lengths[0] + chunk_lengths[1]
-    );
 
-    // Overwritten placement in slot 19 (chunk 2: slots 17..=20) demand-maps through the full span.
-    cache
-        .sync_entries(
+    assert!(matches!(
+        cache.sync_entries(
             [PendingEntry {
                 imported: false,
                 slot: 19,
@@ -1468,19 +1376,43 @@ fn sync_entries_demand_maps_step_chunks_only_on_overwritten_placements() {
                 writable: true,
             }],
             None,
-        )
-        .unwrap();
-    assert_eq!(handle.mapped_chunks(), 3);
+        ),
+        Err(crate::error::Error::Invalid(_))
+    ));
+    assert_eq!(handle.mapped_chunks(), 2);
+
+    // Pre-mapping chunk 2 covers all 20 slots; releasing idle step pages drops `mapped_step_slots`
+    // to 0 so even slot 1 is refused until off-hotpath pre-mapping restores chunks before resume.
+    assert_eq!(handle.map_to(3, None).unwrap(), 1);
+    assert_eq!(cache.mapped_step_slots(), 20);
     assert_eq!(cache.extent().step_end(), step_end);
 
-    // Releasing idle step pages on drain resets mapped chunks to 0; a subsequent active slot
-    // placement on rollback transparently re-maps only the needed leading chunks.
     let (released_chunks, released_bytes) = handle.release_all().unwrap();
     assert_eq!(released_chunks, 3);
     assert_eq!(released_bytes, full_step_bytes);
     assert_eq!(handle.mapped_chunks(), 0);
+    assert_eq!(cache.mapped_step_slots(), 0);
     assert_eq!(cache.extent().step_end(), step_start);
 
+    assert!(matches!(
+        cache.sync_entries(
+            [PendingEntry {
+                imported: false,
+                slot: 1,
+                class: ovw_class,
+                position: 0,
+                pages: &state_page,
+                reset: false,
+                writable: true,
+            }],
+            None,
+        ),
+        Err(crate::error::Error::Invalid(_))
+    ));
+    assert_eq!(handle.mapped_chunks(), 0);
+
+    assert_eq!(handle.map_to(2, None).unwrap(), 2);
+    assert_eq!(cache.mapped_step_slots(), 16);
     cache
         .sync_entries(
             [PendingEntry {
@@ -1496,8 +1428,4 @@ fn sync_entries_demand_maps_step_chunks_only_on_overwritten_placements() {
         )
         .unwrap();
     assert_eq!(handle.mapped_chunks(), 2);
-    assert_eq!(
-        cache.extent().step_end(),
-        step_start + chunk_lengths[0] + chunk_lengths[1]
-    );
 }

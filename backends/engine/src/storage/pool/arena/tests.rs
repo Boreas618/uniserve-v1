@@ -657,8 +657,9 @@ fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
         "unmapped chunk 1 must be rejected"
     );
 
-    // Demand-map up to 3 chunks: chunks 0..3 accessible, chunk 3 still refused.
-    assert!(arena.ensure_step_chunks(3, None).unwrap().is_none());
+    // Off-hotpath pre-mapping up to 3 chunks: chunks 0..3 accessible, chunk 3 still refused.
+    let handle = arena.step_grow_handle().unwrap();
+    assert_eq!(handle.map_to(3, None).unwrap(), 2);
     assert_eq!(extent.step_end(), step_start + 3 * chunk);
     assert_eq!(arena.classify_range(step_start, 3 * chunk), Some(false));
     assert_eq!(
@@ -667,9 +668,8 @@ fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
         "unmapped chunk 3 must remain rejected"
     );
 
-    // Off-worker background handle maps remaining chunk 3 cleanly.
-    let handle = arena.step_grow_handle().unwrap();
-    let (mapped_now, _) = handle.map_to(4, None, true).unwrap();
+    // Pre-mapping remaining chunk 3 covers the full span cleanly.
+    let mapped_now = handle.map_to(4, None).unwrap();
     assert_eq!(mapped_now, 1);
     assert_eq!(handle.mapped_chunks(), 4);
     assert_eq!(extent.step_end(), step_start + 4 * chunk);
@@ -729,8 +729,8 @@ fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
     // Repeat release is an idempotent no-op.
     assert_eq!(handle.release_all().unwrap(), (0, 0));
 
-    // Re-mapping on demand after rollback restores access monotonically.
-    assert!(arena.ensure_step_chunks(2, None).unwrap().is_none());
+    // Re-mapping off the hot path after rollback restores access monotonically.
+    assert_eq!(handle.map_to(2, None).unwrap(), 2);
     assert_eq!(handle.mapped_chunks(), 2);
     assert_eq!(extent.step_end(), step_start + 2 * chunk);
     assert_eq!(arena.classify_range(step_start, 2 * chunk), Some(false));
@@ -1049,9 +1049,9 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
 
 /// Regression for MNNVL `E02`/`E04`/`E06` 60s `split.rs:498` self-deadlock:
 /// `StepGrowHandle::release_all_within` MUST NOT hold `StepChunkState::gate` while awaiting
-/// `Extent::wait_all_returned`, so a concurrent foreground `map_to(..., wait = false)` completes
-/// immediately instead of deadlocking behind an in-flight lease, and once the lease drops
-/// `release_all_within` unmaps every mapped chunk cleanly.
+/// `Extent::wait_all_returned`, must never transiently zero `step_end()` / `mapped_chunks()`
+/// while a live lease exists, yields concurrent off-hotpath `map_to` cleanly, and unmaps every
+/// mapped chunk once the lease drops.
 #[test]
 fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
     use std::sync::atomic::Ordering;
@@ -1102,7 +1102,7 @@ fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
     started.wait();
 
     // Wait deterministically until `release_all_within` has dropped `gate` and parked in
-    // `Extent::wait_all_returned` before testing concurrent foreground and background `map_to`.
+    // `Extent::wait_all_returned` before testing concurrent off-hotpath `map_to`.
     let wait_enter = std::time::Instant::now();
     while !handle.is_waiting_for_leases() {
         assert!(
@@ -1114,23 +1114,17 @@ fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
     assert_eq!(handle.mapped_chunks(), 1);
     assert_eq!(extent.step_end(), step_base + chunk);
 
-    // Background growth (`wait = true`) must yield cleanly rather than fighting `release_all`.
-    assert!(matches!(
-        handle.map_to(4, None, true).expect("background yield"),
-        (0, None)
-    ));
-
-    // Foreground `map_to` acquires `gate` immediately without deadlocking behind `release_all`.
+    // Off-hotpath pre-mapping must yield cleanly without deadlocking behind `release_all`.
     let map_started = std::time::Instant::now();
-    let (mapped_now, _) = handle
-        .map_to(3, None, false)
-        .expect("foreground map_to must acquire gate immediately without deadlocking");
-    assert_eq!(mapped_now, 2);
-    assert_eq!(handle.mapped_chunks(), 3);
-    assert_eq!(extent.step_end(), step_base + 3 * chunk);
+    assert_eq!(
+        handle
+            .map_to(4, None)
+            .expect("off-hotpath map_to yields while release_all is active"),
+        0
+    );
     assert!(
         map_started.elapsed() < Duration::from_millis(500),
-        "foreground map_to stalled behind release_all: {:?}",
+        "map_to stalled behind release_all: {:?}",
         map_started.elapsed()
     );
 
@@ -1141,15 +1135,14 @@ fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
         "step_end() and mapped_chunks() must never dip to zero while a forward lease is live"
     );
 
-    // Dropping the live forward lease wakes `release_all_within` immediately and unmaps all 3
-    // chunks cleanly.
+    // Dropping the live forward lease wakes `release_all_within` immediately and unmaps chunk 0.
     drop(lease);
     let (released_chunks, released_bytes) = releaser
         .join()
         .expect("releaser thread joined")
         .expect("release_all succeeds once lease returns");
-    assert_eq!(released_chunks, 3);
-    assert_eq!(released_bytes, 3 * chunk);
+    assert_eq!(released_chunks, 1);
+    assert_eq!(released_bytes, chunk);
     assert_eq!(handle.mapped_chunks(), 0);
     assert_eq!(extent.step_end(), step_base);
 }

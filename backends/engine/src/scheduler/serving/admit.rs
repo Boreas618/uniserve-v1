@@ -939,10 +939,15 @@ impl Scheduler {
         root.finish()
     }
 
-    /// The requests a group holds at once: its slots, within the deployment's running requests.
-    pub(super) fn slots(&self, index: usize) -> u32 {
+    /// The requests a group holds at once: its pre-mapped step-page slots, bounded by both its
+    /// configured slot capacity and the deployment's running-request limit.
+    pub(in crate::scheduler) fn slots(&self, index: usize) -> u32 {
         let running = u32::try_from(self.policy.config.max_running_requests).unwrap_or(u32::MAX);
-        self.groups[index].capacity.slots.min(running)
+        self.groups[index]
+            .capacity
+            .slots
+            .min(self.groups[index].mapped_slots)
+            .min(running)
     }
 
     /// The schedule's `reject`, lent the waiting requests: those it names end as rejected.
