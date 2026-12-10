@@ -149,6 +149,13 @@ pub(crate) enum MainProcessRequest {
     /// [`MainProcessResponse::Operated`], or with [`MainProcessResponse::Error`] when the
     /// operation failed.
     Data { operation: DataOperation },
+    /// Explicitly aborts multi-host epoch startup before or during the initial session rendezvous
+    /// so every peer exits its session wait immediately with the scheduler node's failure reason.
+    CancelStart { reason: String },
+    /// Explicitly cancels an in-flight generation preparation on the peer (`PeerModules`), handled
+    /// out-of-band on the peer link thread so it wakes both a blocked `peer-operations` waiter
+    /// (`AwaitModules` / `AwaitPrepare`) and the peer's preparation thread immediately.
+    CancelPrepare { generation: u64, reason: String },
     /// Requests orderly worker shutdown.
     Close,
 }
@@ -210,6 +217,21 @@ impl MainProcessRequest {
     /// Constructs the request that runs `operation` on the process's ranks.
     pub(crate) fn data(operation: DataOperation) -> Self {
         Self::Data { operation }
+    }
+
+    /// Constructs a startup-cancellation notification carrying the scheduler node's `reason`.
+    pub(crate) fn cancel_start(reason: impl Into<String>) -> Self {
+        Self::CancelStart {
+            reason: reason.into(),
+        }
+    }
+
+    /// Constructs an out-of-band generation-preparation cancellation notification for `generation`.
+    pub(crate) fn cancel_prepare(generation: u64, reason: impl Into<String>) -> Self {
+        Self::CancelPrepare {
+            generation,
+            reason: reason.into(),
+        }
     }
 
     /// Constructs a worker-shutdown request.
@@ -1155,6 +1177,8 @@ mod link_tests {
                 key: (0, crate::runner::buckets::Bucket::decode(8, true)),
                 install: true,
             },
+            MainProcessRequest::cancel_start("scheduler node rank load failed"),
+            MainProcessRequest::cancel_prepare(2, "scheduler node prepare failed"),
             MainProcessRequest::close(),
         ];
         fixtures.extend(operations().into_iter().map(MainProcessRequest::data));

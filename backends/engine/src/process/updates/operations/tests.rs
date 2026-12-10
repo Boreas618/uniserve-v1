@@ -295,7 +295,6 @@ fn a_boundary_resumes_every_scheduler_after_its_work_failed() {
 #[test]
 fn peer_modules_stage_load_cancel_and_close_cleanly() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
 
     let modules = Arc::new(super::PeerModules::default());
     let ran = Arc::new(AtomicBool::new(false));
@@ -313,7 +312,7 @@ fn peer_modules_stage_load_cancel_and_close_cleanly() {
         )
     });
 
-    assert!(modules.await_staged(2, Duration::from_secs(5)).unwrap());
+    assert!(modules.await_staged(2).unwrap());
     assert!(!ran.load(Ordering::Acquire));
     modules.run_load(2).unwrap();
     assert!(ran.load(Ordering::Acquire));
@@ -321,22 +320,29 @@ fn peer_modules_stage_load_cancel_and_close_cleanly() {
 
     // Generation 3 finishes without needing CUDA loads.
     modules.finish_early(3, Ok(()));
-    assert!(!modules.await_staged(3, Duration::from_secs(5)).unwrap());
+    assert!(!modules.await_staged(3).unwrap());
 
-    // Generation 4 is cancelled while waiting, waking the stager with an error.
+    // Generation 4 is cancelled while waiting, waking the stager with an error carrying the reason.
     let cancel_modules = Arc::clone(&modules);
     let cancelled_stager =
         std::thread::spawn(move || cancel_modules.stage_and_wait(4, Box::new(|| Ok(()))));
-    assert!(modules.await_staged(4, Duration::from_secs(5)).unwrap());
-    modules.cancel(4);
-    assert!(cancelled_stager.join().unwrap().is_err());
+    assert!(modules.await_staged(4).unwrap());
+    modules.cancel(4, "leader prepare aborted");
+    let cancel_err = cancelled_stager.join().unwrap().unwrap_err();
+    assert!(
+        format!("{cancel_err:#}").contains("leader prepare aborted"),
+        "{cancel_err:#}"
+    );
 
-    // Closing wakes a blocked `await_staged` with an error.
+    // Closing wakes a blocked `await_staged` with an error carrying the close reason.
     let close_modules = Arc::clone(&modules);
-    let waiter = std::thread::spawn(move || close_modules.await_staged(5, Duration::from_secs(30)));
-    std::thread::sleep(Duration::from_millis(20));
-    modules.close();
-    assert!(waiter.join().unwrap().is_err());
+    let waiter = std::thread::spawn(move || close_modules.await_staged(5));
+    modules.close("upstream link closed");
+    let close_err = waiter.join().unwrap().unwrap_err();
+    assert!(
+        format!("{close_err:#}").contains("upstream link closed"),
+        "{close_err:#}"
+    );
 }
 
 #[test]
@@ -877,7 +883,7 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
     use crate::executor::messages::PeerReclaim;
     use crate::executor::peers::{Liveness, Remote, accept, register};
     use crate::executor::route::Route;
-    use crate::executor::upstream::Upstream;
+    use crate::executor::upstream::{PeerCancelHooks, Upstream};
 
     // Two distinct Storage Servers modeling the scheduler host (`head_server`) and a peer host
     // (`peer_server`).
@@ -930,14 +936,20 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
             Arc::new(crate::profiling::kernel_records::KernelRecords::new()),
             None,
         ),
-        Duration::from_secs(30),
     );
 
     let peer_thread = std::thread::spawn(move || {
         let channel = register(&address, 4, 1, Duration::from_secs(5)).expect("peer register");
         let route = Arc::new(Route::new(Vec::new(), Vec::new(), Vec::new()).unwrap());
         let liveness = Liveness::new(Arc::new(|| {}));
-        Upstream::serve(channel, route, liveness, peer_operate).expect("peer upstream")
+        Upstream::serve(
+            channel,
+            route,
+            liveness,
+            peer_operate,
+            PeerCancelHooks::default(),
+        )
+        .expect("peer upstream")
     });
     let (accepted_rank, channel) = accept(&listener, 1, 1, Duration::from_secs(5))
         .expect("accept peer")

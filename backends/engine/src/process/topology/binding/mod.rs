@@ -98,7 +98,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use self::ledger::QuotaLedger;
 #[cfg(test)]
 use self::ledger::ledger_unaccounted_step;
-use self::mesh::{PeerMesh, both, collect_replies, expect_unit, joined_tables};
+use self::mesh::{
+    PeerMesh, both, collect_replies, collect_replies_fail_fast, expect_unit, joined_tables,
+};
 use crate::executor::messages::{
     AdapterReport, DataOperation, ExpertAllocation, OperatedReply, RankOperation, RankReports,
 };
@@ -947,20 +949,37 @@ impl WeightBinding {
         self.mesh.has_peers()
     }
 
+    /// Broadcasts an out-of-band cancellation for generation `generation` to every peer process so
+    /// peers parked in `PeerModules` (`await_staged` / `await_prepare` / `stage_*_and_wait`) wake
+    /// immediately when the scheduler node or another peer fails, discards, or rolls back.
+    pub(crate) fn cancel_peer_prepare(&self, generation: u64, reason: &str) {
+        if self.mesh.is_empty() {
+            return;
+        }
+        self.mesh.notify_peers(|| {
+            crate::executor::messages::MainProcessRequest::cancel_prepare(generation, reason)
+        });
+    }
+
     /// Waits for every peer to finish compiling and reading generation `generation`'s modules from
     /// disk off-boundary, returning whether any peer needs a CUDA driver load inside the scheduler
-    /// node's batch boundary.
+    /// node's batch boundary. Fails fast on the first peer error and immediately cancels all other
+    /// peers' waits for `generation`.
     pub(crate) fn await_peer_modules(&self, generation: u64) -> Result<bool> {
         if self.mesh.is_empty() {
             return Ok(false);
         }
         let responses = self.ask_peers(None, || DataOperation::AwaitModules { generation })?;
-        Ok(collect_replies(responses, |reply| match reply {
+        match collect_replies_fail_fast(responses, |reply| match reply {
             OperatedReply::Bool(needs) => Ok(needs),
             other => Err(other),
-        })?
-        .into_iter()
-        .any(|needs| needs))
+        }) {
+            Ok(flags) => Ok(flags.into_iter().any(|needs| needs)),
+            Err(error) => {
+                self.cancel_peer_prepare(generation, &error.to_string());
+                Err(error)
+            }
+        }
     }
 
     /// Loads previously staged modules for generation `generation` on every peer while the
@@ -975,18 +994,23 @@ impl WeightBinding {
 
     /// Waits for every peer to finish off-boundary preparation staging for generation `generation`,
     /// returning whether any peer needs to run worker preparation inside the scheduler node's
-    /// quiescent batch boundary.
+    /// quiescent batch boundary. Fails fast on the first peer error and immediately cancels all
+    /// other peers' waits for `generation`.
     pub(crate) fn await_peer_prepare(&self, generation: u64) -> Result<bool> {
         if self.mesh.is_empty() {
             return Ok(false);
         }
         let responses = self.ask_peers(None, || DataOperation::AwaitPrepare { generation })?;
-        Ok(collect_replies(responses, |reply| match reply {
+        match collect_replies_fail_fast(responses, |reply| match reply {
             OperatedReply::Bool(needs) => Ok(needs),
             other => Err(other),
-        })?
-        .into_iter()
-        .any(|needs| needs))
+        }) {
+            Ok(flags) => Ok(flags.into_iter().any(|needs| needs)),
+            Err(error) => {
+                self.cancel_peer_prepare(generation, &error.to_string());
+                Err(error)
+            }
+        }
     }
 
     /// Runs previously staged worker preparation (and any combined CUDA module load) for

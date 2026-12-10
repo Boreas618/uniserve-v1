@@ -138,7 +138,7 @@ fn an_update_target_that_exits_before_it_dials_ends_its_join_with_the_update() {
         let (abandon, abandoned) = Cancel::new().unwrap();
         let joining = tokio::task::spawn_blocking(move || {
             control
-                .join_target(&[(host, 5)], 5, Box::new(|_| {}), &abandoned)
+                .join_target(&[(host, 5)], 5, Box::new(|_| {}), &abandoned, RETURNS)
                 .map(drop)
         });
         // The update ended: its follower lets go of the join.
@@ -170,7 +170,7 @@ fn closing_the_request_socket_ends_every_wait_for_a_dial() {
         let abandoned = abandoned.clone();
         spawn(move || {
             control
-                .join_target(&[(host, 7)], 7, Box::new(|_| {}), &abandoned)
+                .join_target(&[(host, 7)], 7, Box::new(|_| {}), &abandoned, RETURNS)
                 .map(drop)
         })
     };
@@ -185,10 +185,13 @@ fn closing_the_request_socket_ends_every_wait_for_a_dial() {
             .expect_err("an engine that never dialled was accepted");
         assert!(format!("{error:#}").contains("closed"), "{error:#}");
     }
-    let refused =
-        leader
-            .control
-            .join_target(&[(leader.host(), 10)], 10, Box::new(|_| {}), &abandoned);
+    let refused = leader.control.join_target(
+        &[(leader.host(), 10)],
+        10,
+        Box::new(|_| {}),
+        &abandoned,
+        RETURNS,
+    );
     assert!(refused.is_err(), "a closed request socket awaited a dial");
 }
 
@@ -205,7 +208,13 @@ fn a_wait_takes_its_engine_whatever_other_engines_dial_first() {
             let abandoned = abandoned.clone();
             spawn(move || {
                 control
-                    .join_target(&[(host, engine)], engine, Box::new(|_| {}), &abandoned)
+                    .join_target(
+                        &[(host, engine)],
+                        engine,
+                        Box::new(|_| {}),
+                        &abandoned,
+                        RETURNS,
+                    )
                     .map(drop)
             })
         })
@@ -238,7 +247,7 @@ fn an_update_target_world_welcomes_its_peer_while_its_scheduler_node_starts() {
     let world = [(host.clone(), 7), (host.clone(), 8)];
     let join = spawn(move || {
         control
-            .join_target(&world, 7, Box::new(|_| {}), &abandoned)
+            .join_target(&world, 7, Box::new(|_| {}), &abandoned, RETURNS)
             .map(|client| {
                 client
                     .processes()
@@ -284,6 +293,7 @@ fn parked() -> wire::State {
             ..Default::default()
         }),
         error: String::new(),
+        stage: String::new(),
     }
 }
 

@@ -298,6 +298,7 @@ fn undefined_state() -> wire::from_engine::Kind {
         state: 99,
         info: None,
         error: String::new(),
+        stage: String::new(),
     })
 }
 
@@ -425,6 +426,7 @@ async fn an_engine_that_states_its_failure_has_ended_only_once_its_process_was_r
             state: wire::EngineState::Failed as i32,
             info: None,
             error: "a fatal worker error".to_owned(),
+            stage: String::new(),
         };
         link.deliver(&wire::FromEngine {
             kind: Some(wire::from_engine::Kind::State(failed)),
@@ -565,6 +567,7 @@ async fn state_announcement_transfers_live_atomic_pages_over_unix_socket() {
                 stats_period_ms: 1000,
             }),
             error: String::new(),
+            stage: String::new(),
         })),
     };
     link.send_with(&frame, &[fd]).unwrap();
@@ -676,6 +679,7 @@ async fn the_page_seeds_an_engine_states_again_replace_the_ones_it_started_with(
             ..wire::EngineInfo::default()
         }),
         error: String::new(),
+        stage: String::new(),
     };
     link.deliver(&wire::FromEngine {
         kind: Some(wire::from_engine::Kind::State(switched)),

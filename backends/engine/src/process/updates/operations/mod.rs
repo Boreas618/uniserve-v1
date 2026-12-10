@@ -522,12 +522,11 @@ pub(crate) fn operator(
         Arc<crate::profiling::kernel_records::KernelRecords>,
         Option<Arc<crate::probes::Probing>>,
     ),
-    module_wait: Duration,
 ) -> Operate {
     Box::new(move |operation| {
         operate(
             (&binding, &workers),
-            (&peer_modules, &sanitizer, &hosts, &*tuning, module_wait),
+            (&peer_modules, &sanitizer, &hosts, &*tuning),
             (&nvtx_ranges, &kernel_records, probing.as_deref()),
             operation,
         )
@@ -543,12 +542,11 @@ pub(crate) fn operator(
 /// What the operation fails with.
 fn operate(
     (binding, workers): (&Arc<WeightBinding>, &[std::sync::Weak<Worker>]),
-    (peer_modules, sanitizer, hosts, tuning, module_wait): (
+    (peer_modules, sanitizer, hosts, tuning): (
         &Arc<PeerModules>,
         &SanitizerMember,
         &StorageClient,
         &ArcSwap<Tuning>,
-        Duration,
     ),
     (nvtx_ranges, kernel_records, probing): (
         &std::sync::atomic::AtomicBool,
@@ -565,14 +563,14 @@ fn operate(
     };
     let reply = match operation {
         Operation::AwaitModules { generation } => {
-            OperatedReply::Bool(peer_modules.await_staged(generation, module_wait)?)
+            OperatedReply::Bool(peer_modules.await_staged(generation)?)
         }
         Operation::LoadModules { generation } => {
             peer_modules.run_load(generation)?;
             OperatedReply::Unit
         }
         Operation::AwaitPrepare { generation } => {
-            OperatedReply::Bool(peer_modules.await_prepare(generation, module_wait)?)
+            OperatedReply::Bool(peer_modules.await_prepare(generation)?)
         }
         Operation::PrepareWorkers { generation } => {
             peer_modules.run_prepare(generation)?;

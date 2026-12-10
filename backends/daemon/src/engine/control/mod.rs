@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use proto::admin::NodeUsage;
@@ -544,50 +545,245 @@ impl EngineControl {
     /// on their process links, so these connections carry only requests once they serve; the
     /// scheduler node's client holds its peers'. `stats` receives its schedulers' statistics.
     ///
-    /// Every engine is welcomed before any start is awaited, as a start of this control's own
-    /// welcomes its world ([`Self::start`]): an engine starts nothing before its welcome, and the
-    /// scheduler node's start waits for every peer of a world that spans hosts to register on the
-    /// world's peer channel, so a peer left unwelcomed until the scheduler node parked would hold
-    /// both starts until the world's join bound failed them. The starts are then awaited
-    /// together, and the first that fails or whose link closes ends the join.
-    ///
-    /// The update supervises its targets' processes on a connection of its own, so this daemon
-    /// is not told here of a target that exits before it dials: the update is, and abandons
-    /// itself, and its follower then cancels `abandoned`, which ends the wait for the dial. The
-    /// start itself has no bound: an engine loads its ranks, its package's module and captures
-    /// its graphs before it states that it parked, and one that exits meanwhile closes its
-    /// request link, which ends the wait ([`await_starts`]).
+    /// Dialing, welcoming, and awaiting startup run inside a single event-driven poll loop so:
+    /// - every engine is welcomed as soon as it dials (letting peers register with the scheduler
+    ///   node in any dial order without deadlocking);
+    /// - a failure or link close on any already-welcomed host ends the join immediately without
+    ///   waiting for remaining hosts to dial;
+    /// - `abandoned` and [`Self::close`] cancel the join immediately at every stage (pre-dial and
+    ///   post-dial), releasing the blocking thread without leaks;
+    /// - each engine must either dial within `progress_bound` or emit periodic
+    ///   `EngineState::Starting` progress frames at least once per `progress_bound` (resetting its
+    ///   deadline on every progress report so healthy long startups never falsely time out while
+    ///   silent or hung engines fail predictably).
     ///
     /// # Errors
     ///
     /// Fails when `abandoned` is cancelled or the request socket closes ([`Self::close`]) before
-    /// every engine dialled, and when an engine speaks no version of the engine interface this
-    /// daemon speaks, fails to start, or exits before it stated that it parked.
+    /// every engine joins, when an engine speaks no version of the engine interface this daemon
+    /// speaks, fails to start, exits before it states that it parked, or stays silent without
+    /// connecting or reporting startup progress past `progress_bound`.
     pub fn join_target(
         &self,
         processes: &[(String, u64)],
         epoch: u64,
         stats: StatsSink,
         abandoned: &Cancellation,
+        progress_bound: Duration,
     ) -> anyhow::Result<EngineClient> {
-        let mut links = Vec::with_capacity(processes.len());
-        for (_, engine) in processes {
-            let (reader, mut writer, hello) =
-                self.accept(*engine, Exits::Unreported, Some(abandoned))?;
-            let version = welcome(&mut writer, &hello, *engine, self.window.current())?;
-            links.push((reader, writer, hello, version));
-        }
+        anyhow::ensure!(!processes.is_empty(), "a target of no engine");
 
-        let mut readers: Vec<&mut Connection> =
-            links.iter_mut().map(|(reader, ..)| reader).collect();
-        let started = await_starts(&mut readers, processes)?;
+        let mut woken = Waker::new().context("creating the target join's wake")?;
+        // Register every engine before taking from the request socket so dials filed by another
+        // concurrent join wake this loop instead of sleeping on a socket the dial already left.
+        let mut awaiting: Vec<Option<Awaiting<'_>>> = processes
+            .iter()
+            .map(|(_, engine)| Some(Awaiting::register(&self.incoming, *engine, woken.wake())))
+            .collect();
+
+        let started_at = Instant::now();
+        let mut slots: Vec<TargetSlot> = (0..processes.len())
+            .map(|_| TargetSlot::Dialing { since: started_at })
+            .collect();
+
+        loop {
+            anyhow::ensure!(
+                !self.closed.is_cancelled(),
+                "this daemon's request socket closed before every target engine joined: the \
+                 daemon serves its deployment no more"
+            );
+            anyhow::ensure!(
+                !abandoned.is_cancelled(),
+                "the wait for the update's target engines was abandoned: what awaited them ended"
+            );
+
+            // Accept any newly dialled target engine and welcome it at once so multi-host peers
+            // can proceed into `meet()` regardless of dial order.
+            for (index, (_, engine)) in processes.iter().enumerate() {
+                if !matches!(slots[index], TargetSlot::Dialing { .. }) {
+                    continue;
+                }
+                if let Some((reader, mut writer, hello)) = self.take(*engine)? {
+                    let version = welcome(&mut writer, &hello, *engine, self.window.current())?;
+                    awaiting[index] = None;
+                    slots[index] = TargetSlot::Starting {
+                        reader,
+                        writer,
+                        hello,
+                        version,
+                        last_progress: Instant::now(),
+                        stage: String::new(),
+                    };
+                }
+            }
+
+            // Drain every already-welcomed target's state stream so an early failure or link close
+            // on one host fails the whole world immediately, even while another host still dials.
+            for (index, (host, engine)) in processes.iter().enumerate() {
+                let mut completed = None;
+                if let TargetSlot::Starting {
+                    reader,
+                    last_progress,
+                    stage,
+                    ..
+                } = &mut slots[index]
+                {
+                    while let Some((message, descriptors)) = reader
+                        .try_recv_with::<wire::FromEngine>()
+                        .with_context(|| format!("engine {engine} on {host} as it started"))?
+                    {
+                        let Some(wire::from_engine::Kind::State(state)) = message.kind else {
+                            continue;
+                        };
+                        if state.state == wire::EngineState::Starting as i32 {
+                            *last_progress = Instant::now();
+                            if !state.stage.is_empty() && state.stage != *stage {
+                                tracing::info!(
+                                    engine,
+                                    host,
+                                    stage = %state.stage,
+                                    "update target startup progress"
+                                );
+                                *stage = state.stage;
+                            }
+                            continue;
+                        }
+                        let live_pages = super::client::open_live_pages(&state, &descriptors);
+                        if let Some((info, ended)) = start_state(state)
+                            .with_context(|| format!("engine {engine} on {host}"))?
+                        {
+                            completed = Some(super::client::ReadyEngine {
+                                info,
+                                state: ended,
+                                live_pages,
+                            });
+                            break;
+                        }
+                    }
+                }
+                if let Some(ready) = completed {
+                    let previous = std::mem::replace(
+                        &mut slots[index],
+                        TargetSlot::Dialing { since: started_at },
+                    );
+                    if let TargetSlot::Starting {
+                        reader,
+                        writer,
+                        hello,
+                        version,
+                        ..
+                    } = previous
+                    {
+                        slots[index] = TargetSlot::Ready {
+                            reader,
+                            writer,
+                            hello,
+                            version,
+                            ready,
+                        };
+                    }
+                }
+            }
+
+            if slots
+                .iter()
+                .all(|slot| matches!(slot, TargetSlot::Ready { .. }))
+            {
+                break;
+            }
+
+            anyhow::ensure!(
+                !self.closed.is_cancelled(),
+                "this daemon's request socket closed before every target engine joined: the \
+                 daemon serves its deployment no more"
+            );
+            anyhow::ensure!(
+                !abandoned.is_cancelled(),
+                "the wait for the update's target engines was abandoned: what awaited them ended"
+            );
+
+            let now = Instant::now();
+            let mut earliest_deadline: Option<Instant> = None;
+            let mut any_dialing = false;
+            let mut descriptors = vec![self.closed.poll_fd(), abandoned.poll_fd()];
+
+            for (index, slot) in slots.iter().enumerate() {
+                let (host, engine) = &processes[index];
+                match slot {
+                    TargetSlot::Dialing { since } => {
+                        any_dialing = true;
+                        let due = *since + progress_bound;
+                        anyhow::ensure!(
+                            now < due,
+                            "engine {engine} on {host} did not connect to the daemon's request \
+                             socket within {progress_bound:?}"
+                        );
+                        earliest_deadline =
+                            Some(earliest_deadline.map_or(due, |prev| prev.min(due)));
+                    }
+                    TargetSlot::Starting {
+                        reader,
+                        last_progress,
+                        stage,
+                        ..
+                    } => {
+                        let due = *last_progress + progress_bound;
+                        if now >= due {
+                            if stage.is_empty() {
+                                anyhow::bail!(
+                                    "engine {engine} on {host} reported no startup progress for \
+                                     {progress_bound:?}"
+                                );
+                            }
+                            anyhow::bail!(
+                                "engine {engine} on {host} reported no startup progress for \
+                                 {progress_bound:?} (last stage: {stage})"
+                            );
+                        }
+                        earliest_deadline =
+                            Some(earliest_deadline.map_or(due, |prev| prev.min(due)));
+                        descriptors.extend(reader.poll_fds());
+                    }
+                    TargetSlot::Ready { .. } => {}
+                }
+            }
+
+            if any_dialing {
+                descriptors.push(readable(self.requests.as_raw_fd()));
+                descriptors.push(woken.poll_fd());
+                descriptors.extend(
+                    self.attaching
+                        .as_ref()
+                        .map(|attaching| readable(attaching.as_raw_fd())),
+                );
+            }
+
+            let timeout = earliest_deadline.map(|due| due.saturating_duration_since(now));
+            service::wait_ready(&mut descriptors, timeout)?;
+            woken.drain();
+        }
+        drop(awaiting);
 
         let mut clients = Vec::with_capacity(processes.len());
         let mut sinks = std::iter::once(stats);
-        for (((reader, writer, hello, version), ready), (host, engine)) in
-            links.into_iter().zip(started).zip(processes)
-        {
-            tracing::info!(engine, host, build = %hello.build, version, "the update's target joined this daemon");
+        for (slot, (host, engine)) in slots.into_iter().zip(processes) {
+            let TargetSlot::Ready {
+                reader,
+                writer,
+                hello,
+                version,
+                ready,
+            } = slot
+            else {
+                unreachable!("join_target exited its wait loop with a non-ready slot");
+            };
+            tracing::info!(
+                engine,
+                host,
+                build = %hello.build,
+                version,
+                "the update's target joined this daemon"
+            );
             // A peer holds no scheduler, so it reports no statistics.
             let sink = sinks.next().unwrap_or_else(|| Box::new(|_| {}));
             // The update supervises the process on a connection of its own; this daemon's
@@ -1442,59 +1638,28 @@ pub(crate) fn start_state(state: wire::State) -> anyhow::Result<Option<(EngineIn
     Ok(Some((info.try_into()?, ended)))
 }
 
-/// Reads the request links `readers` of the engines `engines` (by host and launch number, in the
-/// links' order), which this daemon welcomed, until each engine states how its start ended, and
-/// returns that in the same order: the state, parked or serving, with what the engine serves. The
-/// wait blocks on every link at once, so the first start that fails or link that closes ends it
-/// whichever engine it is.
-///
-/// # Errors
-///
-/// When a start failed, with the engine's reason; when a link fails or closes before its engine
-/// stated how its start ended; and as [`start_state`] refuses a state.
-fn await_starts(
-    readers: &mut [&mut Connection],
-    engines: &[(String, u64)],
-) -> anyhow::Result<Vec<super::client::ReadyEngine>> {
-    let mut started: Vec<Option<super::client::ReadyEngine>> =
-        (0..readers.len()).map(|_| None).collect();
-    loop {
-        for (index, reader) in readers.iter_mut().enumerate() {
-            let (host, engine) = &engines[index];
-            while started[index].is_none() {
-                let frame = reader
-                    .try_recv_with::<wire::FromEngine>()
-                    .with_context(|| format!("engine {engine} on {host} as it started"))?;
-                let Some((message, descriptors)) = frame else {
-                    break;
-                };
-                if let Some(wire::from_engine::Kind::State(state)) = message.kind {
-                    let live_pages = super::client::open_live_pages(&state, &descriptors);
-                    if let Some((info, ended)) =
-                        start_state(state).with_context(|| format!("engine {engine} on {host}"))?
-                    {
-                        started[index] = Some(super::client::ReadyEngine {
-                            info,
-                            state: ended,
-                            live_pages,
-                        });
-                    }
-                }
-            }
-        }
-        if started.iter().all(Option::is_some) {
-            return Ok(started.into_iter().flatten().collect());
-        }
-
-        // A state, or a close, on any link still starting ends the wait.
-        let mut descriptors = Vec::new();
-        for (index, reader) in readers.iter().enumerate() {
-            if started[index].is_none() {
-                descriptors.extend(reader.poll_fds());
-            }
-        }
-        service::wait_ready(&mut descriptors, None)?;
-    }
+/// Lifecycle state of one engine process inside [`EngineControl::join_target`].
+enum TargetSlot {
+    /// Waiting for the engine process to connect to the daemon's request socket and send `Hello`.
+    Dialing { since: Instant },
+    /// Welcomed on the request socket; waiting for `Parked` or `Serving` while observing
+    /// `Starting` progress frames against `progress_bound`.
+    Starting {
+        reader: Connection,
+        writer: Connection,
+        hello: wire::Hello,
+        version: u32,
+        last_progress: Instant,
+        stage: String,
+    },
+    /// Reported `Parked` or `Serving` with its initial [`super::client::ReadyEngine`] metadata.
+    Ready {
+        reader: Connection,
+        writer: Connection,
+        hello: wire::Hello,
+        version: u32,
+        ready: super::client::ReadyEngine,
+    },
 }
 
 /// Waits until every process of a world reported that it serves, or that it stands by when
@@ -1554,6 +1719,9 @@ fn await_started(
                         // their storage is free once it has.
                         await_exit(reader, &mut controls[index]);
                         anyhow::bail!("the engine on {host} failed to start: {}", state.error);
+                    }
+                    Ok(wire::EngineState::Starting) if !state.stage.is_empty() => {
+                        tracing::debug!(engine, host, stage = %state.stage, "engine startup progress");
                     }
                     _ => {}
                 }
