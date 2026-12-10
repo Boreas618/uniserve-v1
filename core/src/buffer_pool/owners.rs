@@ -2607,6 +2607,59 @@ impl BufferPool {
         }))
     }
 
+    /// Proves that removing a `Held::Private(b)` entry at `at2` from sorted table `pre_tbl` while
+    /// keeping `owner_table_priv_refs(nt, b) == owner_table_priv_refs(pre_tbl, b)` implies `b`
+    /// appeared at least twice in `pre_tbl` (contradicting unique private ownership).
+    proof fn lemma_removed_priv_table_contradiction(
+        pre_tbl: Seq<(u32, Held)>,
+        nt: Seq<(u32, Held)>,
+        at: u32,
+        end: u32,
+        at2: u32,
+        b2: BlockId,
+    )
+        requires
+            table_sorted(pre_tbl),
+            table_sorted(nt),
+            at <= at2 && at2 < end,
+            table_lookup_spec(pre_tbl, at2) == Some(Held::Private(b2)),
+            forall|p: u32|
+                table_lookup_spec(nt, p)
+                    == if at <= p && p < end { None } else { table_lookup_spec(pre_tbl, p) },
+            owner_table_priv_refs(nt, b2) == owner_table_priv_refs(pre_tbl, b2),
+        ensures
+            owner_table_priv_refs(pre_tbl, b2) >= 2,
+    {
+        let j = choose|k: int| 0 <= k < pre_tbl.len() && (#[trigger] pre_tbl[k]).0 == at2;
+        assert(pre_tbl[j].1 == Held::Private(b2));
+        lemma_seq_sum_at(pre_tbl, j, f_held_priv_refs(b2));
+        assert(table_lookup_spec(nt, at2).is_none());
+        assert(owner_table_priv_refs(nt, b2) >= 1);
+        if forall|m: int| 0 <= m < nt.len() ==> f_held_priv_refs(b2)(#[trigger] nt[m]) == 0 {
+            lemma_seq_sum_zero(nt, f_held_priv_refs(b2));
+        }
+        let m = choose|m: int| 0 <= m < nt.len() && f_held_priv_refs(b2)(#[trigger] nt[m]) > 0;
+        let p2 = nt[m].0;
+        assert(table_lookup_spec(nt, p2) == Some(Held::Private(b2))) by {
+            let m2 = choose|k: int| 0 <= k < nt.len() && (#[trigger] nt[k]).0 == p2;
+            if m2 < m {
+                assert(nt[m2].0 < nt[m].0);
+            } else if m < m2 {
+                assert(nt[m].0 < nt[m2].0);
+            }
+        };
+        assert(p2 != at2);
+        assert(table_lookup_spec(pre_tbl, p2) == Some(Held::Private(b2)));
+        let j2 = choose|k: int| 0 <= k < pre_tbl.len() && (#[trigger] pre_tbl[k]).0 == p2;
+        assert(pre_tbl[j2].1 == Held::Private(b2));
+        assert(j2 != j);
+        if j < j2 {
+            crate::collections::lemma_seq_sum_two_at(pre_tbl, j, j2, f_held_priv_refs(b2));
+        } else {
+            crate::collections::lemma_seq_sum_two_at(pre_tbl, j2, j, f_held_priv_refs(b2));
+        }
+    }
+
     /// Removes positions `at..at + count` from `owner`'s table of `class` and transfers their
     /// block references into `ghost_held`, returning the removed entries.
     #[verifier::spinoff_prover]
@@ -2934,32 +2987,15 @@ impl BufferPool {
                                 assert(seq_sum(removed@, |h: Held| match h { Held::Private(id) if id == b2 => 1nat, _ => 0nat }) == 0);
                                 if (dq.0, oid) == (client, owner) && c2 == class && at <= at2 && at2 < end {
                                     assert(table_lookup_spec(pre_tbl, at2) == Some(Held::Private(b2)));
-                                    let j = choose|j: int| 0 <= j < pre_tbl.len() && pre_tbl[j].0 == at2;
-                                    assert(pre_tbl[j].1 == Held::Private(b2));
-                                    lemma_seq_sum_at(pre_tbl, j, f_held_priv_refs(b2));
                                     assert(owner_table_priv_refs(new_owner.tables@[class as int]@, b2) == owner_table_priv_refs(pre_tbl, b2));
-                                    assert(table_lookup_spec(new_owner.tables@[class as int]@, at2).is_none());
-                                    let nt = new_owner.tables@[class as int]@;
-                                    assert(owner_table_priv_refs(nt, b2) >= 1);
-                                    if forall|m: int| 0 <= m < nt.len() ==> f_held_priv_refs(b2)(#[trigger] nt[m]) == 0 {
-                                        lemma_seq_sum_zero(nt, f_held_priv_refs(b2));
-                                    }
-                                    let m = choose|m: int| 0 <= m < nt.len() && f_held_priv_refs(b2)(#[trigger] nt[m]) > 0;
-                                    let p2 = nt[m].0;
-                                    assert(table_lookup_spec(nt, p2) == Some(Held::Private(b2))) by {
-                                        let m2 = choose|k: int| 0 <= k < nt.len() && nt[k].0 == p2;
-                                        if m2 < m { assert(nt[m2].0 < nt[m].0); }
-                                        else if m < m2 { assert(nt[m].0 < nt[m2].0); }
-                                    };
-                                    assert(p2 != at2);
-                                    assert(table_lookup_spec(pre_tbl, p2) == Some(Held::Private(b2)));
-                                    let j2 = choose|k: int| 0 <= k < pre_tbl.len() && pre_tbl[k].0 == p2;
-                                    assert(j2 != j);
-                                    if j < j2 {
-                                        crate::collections::lemma_seq_sum_two_at(pre_tbl, j, j2, f_held_priv_refs(b2));
-                                    } else {
-                                        crate::collections::lemma_seq_sum_two_at(pre_tbl, j2, j, f_held_priv_refs(b2));
-                                    }
+                                    Self::lemma_removed_priv_table_contradiction(
+                                        pre_tbl,
+                                        new_owner.tables@[class as int]@,
+                                        at,
+                                        end,
+                                        at2,
+                                        b2,
+                                    );
                                     lemma_seq_sum_at(pre_owner.tables@, class as int, f_owner_table_priv_refs(b2));
                                     lemma_seq_sum_at(pre_owners, oidx as int, f_owner_priv_refs(b2));
                                 }
