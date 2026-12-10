@@ -242,12 +242,15 @@ impl EpochLoop {
             Ok(Some(stated)) if stated != self.generations.options => Some(stated),
             Ok(_) => None,
             Err(reason) => {
-                if let Some(peer_modules) = self
-                    .engine
-                    .as_ref()
-                    .and_then(|engine| engine.peers.peer_modules.as_ref())
-                {
-                    peer_modules.finish_early(generation, Err(reason.clone()));
+                if let Some(engine) = self.engine.as_ref() {
+                    if let Some(peer_modules) = engine.peers.peer_modules.as_ref() {
+                        peer_modules.finish_early(generation, Err(reason.clone()));
+                    } else {
+                        engine
+                            .execution
+                            .binding
+                            .cancel_peer_prepare(generation, &reason);
+                    }
                 }
                 lifecycle::prepare_ended(&mut self.generations.update, generation);
                 return self.report(lifecycle::tagged(
@@ -313,6 +316,8 @@ impl EpochLoop {
                     let reason = format!("decoding Prepare.replay_batches failed: {error}");
                     if let Some(peer_modules) = peer_modules.as_ref() {
                         peer_modules.finish_early(generation, Err(reason.clone()));
+                    } else {
+                        binding.cancel_peer_prepare(generation, &reason);
                     }
                     lifecycle::prepare_ended(&mut self.generations.update, generation);
                     return self.report(lifecycle::tagged(
@@ -628,7 +633,12 @@ impl EpochLoop {
             return;
         };
         if let Some(peer_modules) = &engine.peers.peer_modules {
-            peer_modules.cancel(generation);
+            peer_modules.cancel(generation, "generation discarded on peer");
+        } else {
+            engine
+                .execution
+                .binding
+                .cancel_peer_prepare(generation, "generation discarded on scheduler node");
         }
         let schedulers = engine.inboxes();
         let workers = engine.execution.workers.clone();

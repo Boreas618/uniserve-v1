@@ -75,6 +75,48 @@ use super::updates::{epoch, generation, operations};
 /// runs on a thread of its own while the control thread serves.
 pub type Start = Box<dyn FnOnce(&EngineArgs) -> Result<Engine> + Send>;
 
+/// Reports startup stage transitions from the rank-start thread back to [`EpochLoop`] and carries
+/// a non-blocking cancellation receiver that closes immediately when the epoch ends or cancels.
+#[derive(Clone)]
+pub(crate) struct StartProgress {
+    inbox: Option<Sender<Input>>,
+    cancelled: Receiver<()>,
+}
+
+impl StartProgress {
+    pub(crate) fn new(inbox: Sender<Input>, cancelled: Receiver<()>) -> Self {
+        Self {
+            inbox: Some(inbox),
+            cancelled,
+        }
+    }
+
+    /// Detached progress handle for standalone unit tests that invoke `start::start` without an
+    /// [`EpochLoop`] control thread.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        let (_tx, rx) = crossbeam_channel::bounded(0);
+        Self {
+            inbox: None,
+            cancelled: rx,
+        }
+    }
+
+    /// Announces that startup has entered `stage` so [`EpochLoop`] immediately emits an
+    /// `EngineState::Starting` progress frame on every request front.
+    pub(crate) fn stage(&self, stage: &'static str) {
+        if let Some(inbox) = &self.inbox {
+            let _ = inbox.send(Input::StartProgress(stage));
+        }
+    }
+
+    /// Channel that becomes ready (closed) the moment [`EpochLoop`] cancels or ends startup, so
+    /// multi-host startup `Select` waits wake immediately without polling.
+    pub(crate) fn cancelled(&self) -> &Receiver<()> {
+        &self.cancelled
+    }
+}
+
 /// What reaches the control thread's inbox.
 pub(crate) enum Input {
     /// A frame of the request interface from front `.0`, with the condition media that came with
@@ -90,6 +132,8 @@ pub(crate) enum Input {
     LinkClosed(String),
     /// The worker of rank `.0` of the started epoch found a sticky error on its device's context.
     Faulted(usize),
+    /// The rank-start thread entered startup stage `.0` (`EngineState::Starting` progress).
+    StartProgress(&'static str),
     /// The supervising daemon sent `SIGTERM` so this process ends its workers and destroys its
     /// communicators in order before exiting.
     Terminate,
@@ -212,6 +256,7 @@ pub(super) fn run_epoch(
                 state: wire::EngineState::Failed as i32,
                 info: None,
                 error: format!("{error:#}"),
+                stage: String::new(),
             };
             let _ = daemon::send(&mut requests, from_engine::Kind::State(failed), None);
             return host::EpochExit {
@@ -246,8 +291,10 @@ pub(super) fn run_epoch(
     let start_store = Arc::clone(&main.telemetry.store);
     let start_egress: Arc<dyn registry::Egress> =
         Arc::clone(&main.links.egress_relay) as Arc<dyn registry::Egress>;
+    let start_progress = main.start_progress();
     let start: Start = Box::new(move |launch| {
         let ctx = host::EpochContext::current();
+        start_progress.stage("loading_schedule");
         // Load the schedule wasm module on a background thread while the ranks initialize their
         // communicators, profile models, and warm up graphs so schedule instantiation adds zero
         // wall-clock startup latency.
@@ -286,6 +333,7 @@ pub(super) fn run_epoch(
             (schedule, slices),
             liveness,
             (Arc::clone(&start_store), Arc::clone(&start_egress)),
+            start_progress,
         )
     });
 
@@ -490,6 +538,13 @@ pub(crate) struct EpochLoop {
     /// in-flight rank startup and `HostGroup` collectives unwind immediately when `StopEpoch`,
     /// `SIGTERM`, or `Shutdown` arrives.
     pub(in crate::process) cancel: Arc<CancelSignal>,
+    /// Current startup stage label reported in `EngineState::Starting` progress frames.
+    pub(in crate::process) start_stage: &'static str,
+    /// Sender dropped when startup ends, fails, or is cancelled so multi-host startup `Select`
+    /// waits wake immediately.
+    pub(in crate::process) start_cancel_tx: Option<Sender<()>>,
+    /// Paired receiver cloned into [`StartProgress`].
+    start_cancel_rx: Receiver<()>,
     /// Join handle for the active rank-start thread while [`Lifecycle::Starting`], joined on
     /// orderly shutdown so a cancelled startup releases communicators and accounting guards before
     /// this epoch reports `EpochExited`.
@@ -535,6 +590,7 @@ impl EpochLoop {
 
         let report_period = launch.engine_config.worker.report_period;
         let watchdog_timeout = launch.engine_config.worker.watchdog_timeout;
+        let join_timeout = launch.engine_config.worker.join_timeout;
         let options = launch.engine_config.graph_options();
 
         let store = Arc::new(crate::stats::Store::new());
@@ -546,7 +602,9 @@ impl EpochLoop {
             work_threads,
             query_threads,
         );
-        let telemetry = telemetry::Telemetry::new(store, watchdog_timeout, report_period)?;
+        let telemetry =
+            telemetry::Telemetry::new(store, watchdog_timeout, report_period, join_timeout)?;
+        let (start_cancel_tx, start_cancel_rx) = crossbeam_channel::bounded(0);
 
         Ok(Self {
             inbox,
@@ -565,20 +623,33 @@ impl EpochLoop {
             terminated: false,
             sticky_fault: false,
             cancel,
+            start_stage: "starting",
+            start_cancel_tx: Some(start_cancel_tx),
+            start_cancel_rx,
             start_handle: None,
             start_result: Arc::new(Mutex::new(None)),
         })
     }
 
+    /// Returns a [`StartProgress`] handle bound to this control loop's inbox and startup
+    /// cancellation channel.
+    pub(in crate::process) fn start_progress(&self) -> StartProgress {
+        StartProgress::new(self.inbox.0.clone(), self.start_cancel_rx.clone())
+    }
+
     /// Requests an orderly shutdown if no failure is already recorded.
     pub(in crate::process) fn request_orderly(&mut self) {
         self.cancel.trigger();
+        self.start_cancel_tx = None;
+        self.telemetry.next_start_progress = None;
         self.ending.get_or_insert(Ok(()));
     }
 
     /// Marks `SIGTERM` termination so active requests leave as lost during orderly close.
     pub(in crate::process) fn request_terminate(&mut self) {
         self.cancel.trigger();
+        self.start_cancel_tx = None;
+        self.telemetry.next_start_progress = None;
         self.terminated = true;
         self.ending.get_or_insert(Ok(()));
     }
@@ -786,6 +857,12 @@ impl EpochLoop {
                 }
             }
             Input::Faulted(rank) => self.faulted(rank),
+            Input::StartProgress(stage) => {
+                if self.lifecycle == Lifecycle::Starting {
+                    self.start_stage = stage;
+                    self.report_start_progress(Instant::now());
+                }
+            }
             Input::Terminate => {
                 tracing::info!("received SIGTERM; shutting down the engine in order");
                 self.request_terminate();
@@ -967,6 +1044,8 @@ impl EpochLoop {
     /// exits immediately without hanging on wedged device or collective threads ([`Failed`]).
     pub(in crate::process) fn end(mut self, ending: Result<()>) -> std::result::Result<(), Failed> {
         self.cancel.trigger();
+        self.start_cancel_tx = None;
+        self.telemetry.next_start_progress = None;
         // Stop the head reclaim watcher before closing the engine so it releases its weak ref
         // and socket fd cleanly before `Engine::close` tears down the session.
         self.storage.stop_reclaim_watch();
@@ -1124,6 +1203,7 @@ impl EpochLoop {
             state: wire::EngineState::Draining as i32,
             info: None,
             error: String::new(),
+            stage: String::new(),
         }));
         let Some(engine) = self.engine.as_ref() else {
             return;
@@ -1936,5 +2016,95 @@ mod tests {
             NonZeroUsize::new(512)
         );
         assert_eq!(peer_member.launch_config().sanitizer.tolerance, 3.5);
+    }
+
+    /// While `Lifecycle::Starting`, `EpochLoop` must emit `EngineState::Starting` frames carrying
+    /// stage names on stage transitions (`StartProgress::stage`), periodically at the
+    /// `worker_config`-derived `start_progress_period` (without hardcoded constants), and wake
+    /// `StartProgress::cancelled()` immediately when orderly shutdown is requested.
+    #[test]
+    fn starting_epoch_emits_stage_transitions_and_periodic_starting_progress() {
+        use std::time::Duration;
+
+        let (engine_requests, daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut launch = testkit::serving::launch();
+        launch.engine_config.worker.join_timeout = Duration::from_millis(200);
+        launch.engine_config.worker.report_period = None;
+
+        let inbox = crossbeam_channel::unbounded();
+        let inbox_tx = inbox.0.clone();
+        let main = EpochLoop::new_with_inbox(
+            Connection::new(engine_requests).unwrap(),
+            std::num::NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch,
+            inbox,
+        )
+        .unwrap();
+        assert_eq!(
+            main.telemetry.start_progress_period,
+            Duration::from_millis(50)
+        );
+        let progress = main.start_progress();
+
+        let (advance_tx, advance_rx) = crossbeam_channel::bounded::<()>(1);
+        let (cancelled_tx, cancelled_rx) = crossbeam_channel::bounded::<bool>(1);
+        let start: Start = Box::new(move |_| {
+            progress.stage("meeting_peers");
+            advance_rx.recv().unwrap();
+            progress.stage("loading_ranks");
+            let saw_cancel = progress
+                .cancelled()
+                .recv_timeout(Duration::from_secs(2))
+                .is_err();
+            let _ = cancelled_tx.send(saw_cancel);
+            Err(anyhow::anyhow!("cancelled during test start"))
+        });
+
+        let control_thread = std::thread::spawn(move || main.serve(start, Vec::new()));
+        let mut daemon = Connection::new(daemon_requests).unwrap();
+
+        let recv_starting = |daemon: &mut Connection| -> wire::State {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let frame = daemon
+                    .recv::<wire::FromEngine>(left)
+                    .expect("read daemon frame")
+                    .expect("expected Starting state frame before deadline");
+                if let Some(from_engine::Kind::State(state)) = frame.kind
+                    && state.state == wire::EngineState::Starting as i32
+                {
+                    return state;
+                }
+            }
+        };
+
+        // 1. First stage transition emits `Starting { stage: "meeting_peers" }`.
+        let first = recv_starting(&mut daemon);
+        assert_eq!(first.stage, "meeting_peers");
+
+        // 2. Advance to `"loading_ranks"` and confirm both the transition frame and a subsequent
+        //    periodic heartbeat carrying `"loading_ranks"`.
+        advance_tx.send(()).unwrap();
+        let mut saw_loading = 0_u32;
+        while saw_loading < 2 {
+            let state = recv_starting(&mut daemon);
+            if state.stage == "loading_ranks" {
+                saw_loading += 1;
+            }
+        }
+
+        // 3. Requesting termination must close `progress.cancelled()` immediately.
+        inbox_tx.send(Input::Terminate).unwrap();
+        assert!(
+            cancelled_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("start thread must observe progress.cancelled() immediately"),
+            "progress.cancelled() must disconnect when shutdown starts"
+        );
+        let _ = control_thread.join().unwrap();
     }
 }

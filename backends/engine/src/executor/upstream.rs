@@ -25,6 +25,31 @@ use crate::worker::{Error, Result};
 pub(crate) type Operate =
     Box<dyn FnMut(DataOperation) -> std::result::Result<OperatedReply, String> + Send>;
 
+/// Out-of-band rendezvous hooks invoked directly on [`Upstream`]'s link thread so generation
+/// prepare cancellations and link disconnects wake blocked peer waiters immediately without
+/// queuing behind `peer-operations`.
+#[derive(Clone, Default)]
+pub(crate) struct PeerCancelHooks {
+    /// Invoked immediately on [`MainProcessRequest::CancelPrepare`].
+    pub(crate) on_cancel_prepare: Option<Arc<dyn Fn(u64, String) + Send + Sync>>,
+    /// Invoked immediately when the upstream link closes or breaks for any reason.
+    pub(crate) on_disconnect: Option<Arc<dyn Fn(String) + Send + Sync>>,
+}
+
+impl PeerCancelHooks {
+    fn cancel_prepare(&self, generation: u64, reason: String) {
+        if let Some(hook) = &self.on_cancel_prepare {
+            hook(generation, reason);
+        }
+    }
+
+    fn disconnect(&self, reason: String) {
+        if let Some(hook) = &self.on_disconnect {
+            hook(reason);
+        }
+    }
+}
+
 /// A data plane's operation, with the number of the request that carried it.
 type Operation = (u64, DataOperation);
 
@@ -71,11 +96,13 @@ impl Upstream {
             route,
             liveness,
             Box::new(|_| Err("this peer runs no operation".to_owned())),
+            PeerCancelHooks::default(),
         )
     }
 
     /// Serves the scheduler node's requests arriving on `channel` with `route`, this process's
-    /// ranks, running each data plane's operation with `operate`; a close of the connection
+    /// ranks, running each data plane's operation with `operate` and delivering out-of-band
+    /// generation cancellation / link-disconnect events through `hooks`; a close of the connection
     /// marks `liveness` lost, and the scheduler node's orderly close marks it closed.
     ///
     /// Five threads: the link, which owns the connection and hands every job to the ranks in
@@ -98,6 +125,7 @@ impl Upstream {
         route: Arc<Route>,
         liveness: Arc<Liveness>,
         mut operate: Operate,
+        hooks: PeerCancelHooks,
     ) -> Result<Self> {
         // Keep already-spawned threads in an RAII rollback guard so if any later thread fails to
         // spawn, the channels close first and earlier threads are joined instead of leaked.
@@ -200,7 +228,7 @@ impl Upstream {
                         route.as_ref(),
                         lanes,
                         &responded,
-                        (&liveness, &closing, &link_lost),
+                        (&liveness, &closing, &link_lost, &hooks),
                     )
                 })
                 .map_err(|error| Error::transport_source("starting the peer link", error))?
@@ -357,7 +385,7 @@ fn upstream_link(
     route: &Route,
     lanes: DispatchLanes<'_>,
     responded: &Receiver<FromPeer>,
-    (liveness, closing, link_lost): (&Liveness, &AtomicBool, &AtomicBool),
+    (liveness, closing, link_lost, hooks): (&Liveness, &AtomicBool, &AtomicBool, &PeerCancelHooks),
 ) -> Option<Connection> {
     let DispatchLanes {
         waiting,
@@ -370,6 +398,7 @@ fn upstream_link(
     } = lanes;
     let failure = loop {
         if closing.load(Ordering::Acquire) {
+            hooks.disconnect("the peer closed its link to the scheduler node".to_owned());
             let sent = channel.send(&FromPeer {
                 id: 0,
                 response: MainProcessResponse::Closing,
@@ -537,6 +566,17 @@ fn upstream_link(
                     }
                     continue;
                 }
+                MainProcessRequest::CancelPrepare { generation, reason } => {
+                    // Deliver out-of-band directly on the link thread so a peer-operations thread
+                    // currently blocked in `PeerModules::await_staged` / `await_prepare` and any
+                    // parked peer preparation thread wake immediately.
+                    hooks.cancel_prepare(generation, reason);
+                    continue;
+                }
+                MainProcessRequest::CancelStart { reason } => {
+                    failed = Some(format!("the scheduler node cancelled startup: {reason}"));
+                    break;
+                }
                 // The session was read before this thread owned the connection.
                 MainProcessRequest::Session { .. } => (
                     None,
@@ -545,11 +585,11 @@ fn upstream_link(
                     )),
                 ),
                 MainProcessRequest::Close => {
-                    // Two-phase orderly shutdown (Phase 1): acknowledge immediately that this
-                    // peer stopped accepting new batches and initiated orderly teardown so the
-                    // scheduler node and all peers close their worker queues and enter collective
-                    // transport release concurrently, while keeping the TCP connection open until
-                    // Phase 2 finishes and `Upstream` drops at Step 9.
+                    // Two-phase orderly shutdown (Phase 1): wake any blocked peer prepare waiters
+                    // immediately, acknowledge that this peer stopped accepting new batches and
+                    // initiated orderly teardown, and keep the TCP connection open until Phase 2
+                    // finishes and `Upstream` drops at Step 9.
+                    hooks.disconnect("the scheduler node closed the epoch".to_owned());
                     let sent = channel.send(&FromPeer {
                         id,
                         response: MainProcessResponse::CloseAck,
@@ -597,6 +637,7 @@ fn upstream_link(
         }
     };
 
+    hooks.disconnect(failure.clone());
     if !closing.load(Ordering::Acquire) {
         link_lost.store(true, Ordering::Release);
         liveness.lose(failure);
@@ -890,7 +931,7 @@ mod tests {
         let (remote, peer) = linked(1, 5, liveness, move |mut channel| {
             // The session is the first request after the registration, read before any thread
             // owns the connection.
-            let (id, open, opened) = session(&mut channel).expect("the relayed session");
+            let (id, open, opened) = session(&mut channel, None).expect("the relayed session");
             assert_eq!((open, opened), relayed);
 
             let (created, places, capacities) = held;
@@ -1186,6 +1227,7 @@ mod tests {
                 Arc::new(route),
                 Arc::clone(&peer_liveness),
                 operate,
+                PeerCancelHooks::default(),
             )
             .expect("the peer serves");
 
@@ -1407,8 +1449,14 @@ mod tests {
                 DataOperation::ReportReclaimed { .. } => Ok(OperatedReply::Unit),
                 other => Err(format!("unexpected op {other:?}")),
             });
-            Upstream::serve(channel, Arc::new(route), peer_liveness, operate)
-                .expect("the peer serves")
+            Upstream::serve(
+                channel,
+                Arc::new(route),
+                peer_liveness,
+                operate,
+                PeerCancelHooks::default(),
+            )
+            .expect("the peer serves")
         });
 
         let (accepted, channel) = accept(&listener, 1, 7, LONG)
@@ -1596,5 +1644,138 @@ mod tests {
             "upstream.close() must return promptly"
         );
         remote.close();
+    }
+
+    /// Verifies every startup cancellation and disconnect path across `peers::session` and
+    /// `peers::accept`:
+    /// 1. Leader `Remote::abort_start(reason)` delivers `CancelStart` and wakes `peers::session`
+    ///    immediately with the leader's reason;
+    /// 2. Leader TCP disconnect wakes `peers::session` immediately;
+    /// 3. Local `CancelSignal::trigger()` interrupts `peers::session` even while the leader keeps
+    ///    the socket silently open;
+    /// 4. When `peers::accept` is cancelled after accepting peer 1 while waiting for peer 2,
+    ///    `accept` sends `CancelStart` to peer 1 so peer 1's `peers::session` wakes immediately.
+    #[test]
+    fn peers_session_and_accept_abort_on_cancel_start_disconnect_and_cancel_signal() {
+        use crate::process::control::host::{CancelSignal, EpochContext};
+
+        // 1. `Remote::abort_start` delivers `CancelStart { reason }` to `peers::session`.
+        {
+            let (listener, address) = listener();
+            let (head_liveness, _) = self::liveness();
+            let (peer_done_tx, peer_done_rx) = crossbeam_channel::bounded(1);
+            let peer = std::thread::spawn(move || {
+                let mut channel = register(&address, 1, 10, LONG).expect("peer registers");
+                let cancel = CancelSignal::new().expect("cancel signal");
+                let res = session(&mut channel, Some(&cancel));
+                let _ = peer_done_tx.send(res);
+            });
+            let (rank, channel) = accept(&listener, 1, 10, LONG)
+                .expect("leader accepts")
+                .pop()
+                .expect("one peer");
+            let remote = Remote::spawn(rank, channel, head_liveness).expect("spawn remote");
+            remote.abort_start("leader OOM during weight load");
+            let err = peer_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("peers::session must wake immediately on CancelStart")
+                .expect_err("CancelStart must fail peers::session");
+            assert!(
+                err.to_string().contains("leader OOM during weight load"),
+                "{err}"
+            );
+            peer.join().unwrap();
+        }
+
+        // 2. Leader TCP disconnect wakes `peers::session` immediately.
+        {
+            let (listener, address) = listener();
+            let (peer_done_tx, peer_done_rx) = crossbeam_channel::bounded(1);
+            let peer = std::thread::spawn(move || {
+                let mut channel = register(&address, 2, 11, LONG).expect("peer registers");
+                let cancel = CancelSignal::new().expect("cancel signal");
+                let res = session(&mut channel, Some(&cancel));
+                let _ = peer_done_tx.send(res);
+            });
+            let accepted = accept(&listener, 1, 11, LONG).expect("leader accepts");
+            drop(accepted);
+            let err = peer_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("peers::session must wake immediately on disconnect")
+                .expect_err("disconnect must fail peers::session");
+            assert!(!err.to_string().is_empty());
+            peer.join().unwrap();
+        }
+
+        // 3. Local `CancelSignal::trigger()` interrupts `peers::session` while leader stays silent.
+        {
+            let (listener, address) = listener();
+            let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
+            let peer_cancel = Arc::clone(&cancel);
+            let (registered_tx, registered_rx) = crossbeam_channel::bounded(1);
+            let (peer_done_tx, peer_done_rx) = crossbeam_channel::bounded(1);
+            let peer = std::thread::spawn(move || {
+                let mut channel = register(&address, 3, 12, LONG).expect("peer registers");
+                let _ = registered_tx.send(());
+                let res = session(&mut channel, Some(peer_cancel.as_ref()));
+                let _ = peer_done_tx.send(res);
+            });
+            let _held = accept(&listener, 1, 12, LONG).expect("leader accepts");
+            registered_rx.recv_timeout(LONG).unwrap();
+            cancel.trigger();
+            let err = peer_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("peers::session must wake immediately on CancelSignal")
+                .expect_err("CancelSignal must fail peers::session");
+            assert!(err.to_string().contains("cancelled"), "{err}");
+            peer.join().unwrap();
+        }
+
+        // 4. `accept` aborted after peer 1 joins notifies peer 1 with `CancelStart`.
+        {
+            let (listener, address) = listener();
+            let accept_cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
+            let (peer1_registered_tx, peer1_registered_rx) = crossbeam_channel::bounded(1);
+            let (peer1_done_tx, peer1_done_rx) = crossbeam_channel::bounded(1);
+            let (accept_done_tx, accept_done_rx) = crossbeam_channel::bounded(1);
+
+            let leader_cancel = Arc::clone(&accept_cancel);
+            let leader = std::thread::spawn(move || {
+                let mut ctx = EpochContext::default();
+                ctx.cancel = Some(leader_cancel);
+                let _guard = ctx.enter();
+                let res = accept(&listener, 2, 13, Duration::from_secs(30));
+                let _ = accept_done_tx.send(res.map(|v| v.len()));
+            });
+
+            let peer1 = std::thread::spawn(move || {
+                let mut channel = register(&address, 4, 13, LONG).expect("peer 1 registers");
+                let _ = peer1_registered_tx.send(());
+                let res = session(&mut channel, None);
+                let _ = peer1_done_tx.send(res);
+            });
+
+            peer1_registered_rx.recv_timeout(LONG).unwrap();
+            accept_cancel.trigger();
+
+            let accept_err = accept_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("accept must exit immediately when cancelled")
+                .expect_err("cancelled accept must fail");
+            assert!(accept_err.to_string().contains("cancelled"), "{accept_err}");
+
+            let peer1_err = peer1_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("peer 1 waiting in session must wake when accept aborts")
+                .expect_err("aborted peer 1 session must fail");
+            assert!(
+                peer1_err.to_string().contains("aborted")
+                    || peer1_err.to_string().contains("cancelled"),
+                "{peer1_err}"
+            );
+
+            leader.join().unwrap();
+            peer1.join().unwrap();
+        }
     }
 }

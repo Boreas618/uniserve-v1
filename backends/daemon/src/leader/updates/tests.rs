@@ -988,6 +988,7 @@ fn target_engine(
             state: state as i32,
             info: Some(wire_info()),
             error: String::new(),
+            stage: String::new(),
         })
     };
     send(&mut link, state(wire::EngineState::Parked));
@@ -3755,5 +3756,423 @@ async fn program_swap_set_transfer_rpc_failure_reverts_wal_and_aborts_failed_sou
         "failed SetTransfer RPC must revert WAL transfer flag back to false"
     );
 
+    leader.shutdown().await.unwrap();
+}
+
+/// Applies a live `Epoch` update (number `1`) to `updater` so `updater.phase_of(1)` is
+/// `Some(Phase::Preparing)` while `EpochFollow::join_targets` runs.
+fn apply_preparing_epoch_update(
+    updater: &crate::updates::Updater,
+    epochs: &crate::epoch::Epochs,
+    options: &Config,
+    host: &str,
+    targets: &[(proto::config::EngineArgs, Vec<(String, u64)>)],
+) {
+    let serving = Epoch::of(options.clone()).expect("serving config resolves");
+    let recorded = epochs.record(
+        1,
+        crate::epoch::EpochRecord {
+            config: serving.engine.clone(),
+            previous: None,
+            status: proto::admin::EpochState::Serving,
+            generation: Some(1),
+        },
+    );
+    updater.adopt_records(Vec::new());
+    let mut target = serving.clone();
+    target.engine.package = Some(proto::config::Package {
+        directory: "/deployment".to_owned(),
+        digest: "next".to_owned(),
+        kernels: proto::config::Kernels::new(),
+    });
+    let mut record = epochs.get(1).expect("serving record");
+    record.generation = None;
+    let nodes = vec![Node::new(
+        host.to_owned(),
+        0,
+        PREDECESSOR,
+        PREDECESSOR,
+        vec![proto::process::Scope {
+            group: "model".to_owned(),
+            rank: 0,
+        }],
+        target.engine.layout(),
+        1,
+    )];
+    let launches = targets
+        .iter()
+        .map(|(launch, _)| (launch.clone(), Vec::new()))
+        .collect();
+    let switch = EpochSwitch {
+        epoch: 2,
+        record,
+        launches,
+        recompute: false,
+        complete: false,
+        share: core::WHOLE,
+        relaunch: false,
+        target_layouts: vec![target.engine.layout(); targets.len()],
+        bystanders: Vec::new(),
+    };
+    let update = Update::epoch(
+        1,
+        target,
+        recorded,
+        "engine".to_owned(),
+        nodes,
+        switch,
+        Duration::ZERO,
+    );
+    updater.apply(update).expect("update 1 applies");
+    assert_eq!(updater.phase_of(1), Some(Phase::Preparing));
+}
+
+/// Reproduces `HANDOFF.md:210-217` on the daemon side (`follow.rs::join_targets` +
+/// `EngineControl::join_target`):
+/// When target replica 0 fails startup while target replica 1 stays connected without finishing,
+/// `join_targets` must fail fast, roll back the update, and cancel replica 1's wait instead of
+/// blocking indefinitely in `join_all` / `await_starts`.
+#[tokio::test(flavor = "multi_thread")]
+async fn join_targets_fails_fast_when_one_replica_fails_and_abandons_hanging_sibling() {
+    use proto::request::wire::{self, from_engine};
+
+    let options = Config::default();
+    let host = crate::config::leader_host(&options);
+    let epochs = Arc::new(crate::epoch::Epochs::default());
+    let (mut engines, link) =
+        crate::test_support::Engines::link(testkit::process::Refusals::default());
+    engines.serve(PREDECESSOR);
+    let processes = crate::supervision::processes::Processes::new(
+        Arc::clone(&epochs),
+        "deployment".to_owned(),
+        link,
+        crate::test_support::recorder(),
+    );
+    let updater = Arc::new(crate::updates::Updater::new(Arc::clone(&epochs), processes));
+    let leader = crate::test_support::scripted_leader();
+
+    let directory = tempfile::tempdir().unwrap();
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let control = Arc::new(
+        EngineControl::new(
+            &directory.path().join("requests.sock"),
+            supervision.endpoint.to_string(),
+            host.clone(),
+            "deployment".to_owned(),
+        )
+        .unwrap(),
+    );
+
+    let dial_and_welcome = |path: &std::path::Path, engine: u64| {
+        let mut conn =
+            service::Connection::connect(&service::Endpoint::unix(path)).expect("connect");
+        conn.deliver(&wire::Hello {
+            oldest: proto::ENGINE_INTERFACE.oldest(),
+            newest: proto::ENGINE_INTERFACE.newest(),
+            build: proto::BUILD.to_owned(),
+            engine,
+            interface: proto::process::Interface::Requests as i32,
+            abi_identity: hlse::abi::IDENTITY.to_owned(),
+        })
+        .expect("hello");
+        let welcome: wire::Welcome = conn
+            .recv(Duration::from_secs(5))
+            .expect("welcome recv")
+            .expect("welcome frame");
+        assert!(welcome.refusal.is_none());
+        conn
+    };
+
+    let requests_0 = directory.path().join("requests.sock");
+    let requests_1 = directory.path().join("requests.sock");
+    let (t1_started_tx, t1_started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_1_tx, release_1_rx) = std::sync::mpsc::channel::<()>();
+
+    // Target replica 1 dials, reports Starting, and hangs silently keeping its socket open.
+    let t1 = std::thread::spawn(move || {
+        let mut conn = dial_and_welcome(&requests_1, 21);
+        send(
+            &mut conn,
+            from_engine::Kind::State(wire::State {
+                state: wire::EngineState::Starting as i32,
+                info: None,
+                error: String::new(),
+                stage: "loading_ranks".to_owned(),
+            }),
+        );
+        let _ = t1_started_tx.send(());
+        let _ = release_1_rx.recv();
+        drop(conn);
+    });
+    // Target replica 0 fails startup once replica 1 is parked mid-Starting, proving `join_targets`
+    // fails fast and cancels replica 1's post-dial wait immediately.
+    let t0 = std::thread::spawn(move || {
+        t1_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("replica 1 reached Starting");
+        let mut conn = dial_and_welcome(&requests_0, 20);
+        send(
+            &mut conn,
+            from_engine::Kind::State(wire::State {
+                state: wire::EngineState::Failed as i32,
+                info: None,
+                error: "rank 0 startup failed".to_owned(),
+                stage: String::new(),
+            }),
+        );
+    });
+
+    let launch = proto::config::EngineArgs::new(
+        crate::config::engine_config(&options).expect("engine config"),
+    );
+    let targets = vec![
+        (launch.clone(), vec![(host.clone(), 20)]),
+        (launch, vec![(host.clone(), 21)]),
+    ];
+    apply_preparing_epoch_update(&updater, &epochs, &options, &host, &targets);
+    let target = EpochTarget {
+        control: Arc::clone(&control),
+        targets,
+        moved: vec![0],
+        config: Box::new(options),
+        epoch: 2,
+        keep: false,
+        raised_fractions: Vec::new(),
+    };
+    let follow =
+        follow::EpochFollow::new(Arc::clone(&leader.replicas), &leader.replicas()[0], target);
+    let mut phases = updater.watch();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        follow.join_targets(&updater, 1, &mut phases),
+    )
+    .await;
+
+    let _ = release_1_tx.send(());
+    t0.join().unwrap();
+    t1.join().unwrap();
+    leader.shutdown().await.unwrap();
+
+    let joined = result.expect("join_targets must fail fast instead of hanging on sibling replica");
+    assert!(joined.is_none());
+}
+
+/// Reproduces `HANDOFF.md:210-217` on the daemon side: when a target engine dials, reports
+/// `Starting`, and then stalls without reporting further startup progress past
+/// `worker_config.join_timeout`, `join_targets` must abort instead of hanging indefinitely.
+#[tokio::test(flavor = "multi_thread")]
+async fn join_targets_times_out_silent_engine_without_startup_progress() {
+    use proto::request::wire::{self, from_engine};
+
+    let mut options = Config::default();
+    options.engine.worker.join_timeout = Duration::from_millis(200);
+    let host = crate::config::leader_host(&options);
+    let epochs = Arc::new(crate::epoch::Epochs::default());
+    let (mut engines, link) =
+        crate::test_support::Engines::link(testkit::process::Refusals::default());
+    engines.serve(PREDECESSOR);
+    let processes = crate::supervision::processes::Processes::new(
+        Arc::clone(&epochs),
+        "deployment".to_owned(),
+        link,
+        crate::test_support::recorder(),
+    );
+    let updater = Arc::new(crate::updates::Updater::new(Arc::clone(&epochs), processes));
+    let leader = crate::test_support::scripted_leader();
+
+    let directory = tempfile::tempdir().unwrap();
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let control = Arc::new(
+        EngineControl::new(
+            &directory.path().join("requests.sock"),
+            supervision.endpoint.to_string(),
+            host.clone(),
+            "deployment".to_owned(),
+        )
+        .unwrap(),
+    );
+
+    let requests = directory.path().join("requests.sock");
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let target_thread = std::thread::spawn(move || {
+        let mut conn =
+            service::Connection::connect(&service::Endpoint::unix(&requests)).expect("connect");
+        conn.deliver(&wire::Hello {
+            oldest: proto::ENGINE_INTERFACE.oldest(),
+            newest: proto::ENGINE_INTERFACE.newest(),
+            build: proto::BUILD.to_owned(),
+            engine: 30,
+            interface: proto::process::Interface::Requests as i32,
+            abi_identity: hlse::abi::IDENTITY.to_owned(),
+        })
+        .expect("hello");
+        let _welcome: wire::Welcome = conn
+            .recv(Duration::from_secs(5))
+            .expect("welcome")
+            .expect("welcome frame");
+        send(
+            &mut conn,
+            from_engine::Kind::State(wire::State {
+                state: wire::EngineState::Starting as i32,
+                info: None,
+                error: String::new(),
+                stage: "loading_ranks".to_owned(),
+            }),
+        );
+        let _ = release_rx.recv();
+        drop(conn);
+    });
+
+    let launch = proto::config::EngineArgs::new(
+        crate::config::engine_config(&options).expect("engine config"),
+    );
+    let targets = vec![(launch, vec![(host.clone(), 30)])];
+    apply_preparing_epoch_update(&updater, &epochs, &options, &host, &targets);
+    let target = EpochTarget {
+        control: Arc::clone(&control),
+        targets,
+        moved: vec![0],
+        config: Box::new(options),
+        epoch: 2,
+        keep: false,
+        raised_fractions: Vec::new(),
+    };
+    let follow =
+        follow::EpochFollow::new(Arc::clone(&leader.replicas), &leader.replicas()[0], target);
+    let mut phases = updater.watch();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        follow.join_targets(&updater, 1, &mut phases),
+    )
+    .await;
+
+    let _ = release_tx.send(());
+    target_thread.join().unwrap();
+    leader.shutdown().await.unwrap();
+
+    let joined = result.expect("join_targets must fail once silent startup exceeds join_timeout");
+    assert!(joined.is_none());
+}
+
+/// Healthy long startups that emit periodic `EngineState::Starting` progress frames within each
+/// `worker_config.join_timeout` window must succeed even when total startup wall time exceeds
+/// `join_timeout`.
+#[tokio::test(flavor = "multi_thread")]
+async fn join_targets_succeeds_across_join_timeout_when_engine_reports_starting_progress() {
+    use proto::request::wire::{self, from_engine};
+
+    let mut options = Config::default();
+    options.engine.worker.join_timeout = Duration::from_millis(160);
+    let host = crate::config::leader_host(&options);
+    let epochs = Arc::new(crate::epoch::Epochs::default());
+    let (mut engines, link) =
+        crate::test_support::Engines::link(testkit::process::Refusals::default());
+    engines.serve(PREDECESSOR);
+    let processes = crate::supervision::processes::Processes::new(
+        Arc::clone(&epochs),
+        "deployment".to_owned(),
+        link,
+        crate::test_support::recorder(),
+    );
+    let updater = Arc::new(crate::updates::Updater::new(Arc::clone(&epochs), processes));
+    let leader = crate::test_support::scripted_leader();
+
+    let directory = tempfile::tempdir().unwrap();
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let control = Arc::new(
+        EngineControl::new(
+            &directory.path().join("requests.sock"),
+            supervision.endpoint.to_string(),
+            host.clone(),
+            "deployment".to_owned(),
+        )
+        .unwrap(),
+    );
+
+    let requests = directory.path().join("requests.sock");
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let target_thread = std::thread::spawn(move || {
+        let mut conn =
+            service::Connection::connect(&service::Endpoint::unix(&requests)).expect("connect");
+        conn.deliver(&wire::Hello {
+            oldest: proto::ENGINE_INTERFACE.oldest(),
+            newest: proto::ENGINE_INTERFACE.newest(),
+            build: proto::BUILD.to_owned(),
+            engine: 31,
+            interface: proto::process::Interface::Requests as i32,
+            abi_identity: hlse::abi::IDENTITY.to_owned(),
+        })
+        .expect("hello");
+        let welcome: wire::Welcome = conn
+            .recv(Duration::from_secs(5))
+            .expect("welcome")
+            .expect("welcome frame");
+        assert!(welcome.refusal.is_none());
+
+        // Emit 5 stage progress updates spaced 55 ms apart (~275 ms total > 160 ms join_timeout),
+        // proving each `Starting` frame resets the silent-startup deadline.
+        let stages = [
+            "meeting_peers",
+            "loading_ranks",
+            "opening_session",
+            "warming_up",
+            "settling_storage",
+        ];
+        for stage in stages {
+            send(
+                &mut conn,
+                from_engine::Kind::State(wire::State {
+                    state: wire::EngineState::Starting as i32,
+                    info: None,
+                    error: String::new(),
+                    stage: stage.to_owned(),
+                }),
+            );
+            if done_rx.recv_timeout(Duration::from_millis(55)).is_ok() {
+                return;
+            }
+        }
+        send(
+            &mut conn,
+            from_engine::Kind::State(wire::State {
+                state: wire::EngineState::Parked as i32,
+                info: Some(wire_info()),
+                error: String::new(),
+                stage: String::new(),
+            }),
+        );
+        let _ = done_rx.recv();
+        drop(conn);
+    });
+
+    let launch = proto::config::EngineArgs::new(
+        crate::config::engine_config(&options).expect("engine config"),
+    );
+    let targets = vec![(launch, vec![(host.clone(), 31)])];
+    apply_preparing_epoch_update(&updater, &epochs, &options, &host, &targets);
+    let target = EpochTarget {
+        control: Arc::clone(&control),
+        targets,
+        moved: vec![0],
+        config: Box::new(options),
+        epoch: 2,
+        keep: false,
+        raised_fractions: Vec::new(),
+    };
+    let follow =
+        follow::EpochFollow::new(Arc::clone(&leader.replicas), &leader.replicas()[0], target);
+    let mut phases = updater.watch();
+    let joined = tokio::time::timeout(
+        Duration::from_secs(3),
+        follow.join_targets(&updater, 1, &mut phases),
+    )
+    .await
+    .expect("healthy startup with progress must not hang");
+
+    let clients = joined.expect("healthy startup reporting progress past join_timeout must join");
+    assert_eq!(clients.len(), 1);
+    drop(clients);
+    let _ = done_tx.send(());
+    target_thread.join().unwrap();
     leader.shutdown().await.unwrap();
 }

@@ -15,8 +15,9 @@ use super::planes::{EpochTransition, ExecutionPlane, Observability, PeerLinks, S
 use crate::batch::{Generations, Numerics};
 use crate::executor::messages::{FromPeer, MainProcessResponse};
 use crate::executor::peers::{Liveness, Remote};
-use crate::executor::upstream::Upstream;
+use crate::executor::upstream::{PeerCancelHooks, Upstream};
 use crate::parallel::{Rendezvous, SERVING};
+use crate::process::control::StartProgress;
 use crate::process::sanitizer::SanitizerMember;
 use crate::process::topology::binding::{Target as LoadTarget, WeightBinding};
 use crate::process::topology::ranks::{
@@ -59,83 +60,121 @@ pub(super) fn start_peer(
         Arc<AtomicBool>,
         Arc<crate::profiling::kernel_records::KernelRecords>,
     ),
+    progress: &StartProgress,
 ) -> Result<Engine> {
-    let (id, open, opened) = crate::executor::peers::session(&mut channel)?;
+    progress.stage("awaiting_session");
+    let (id, open, opened) =
+        crate::executor::peers::session(&mut channel, Some(liveness.cancel().as_ref()))?;
 
-    // The parts of the session's host regions lie on this host, created by its Storage Server,
-    // which follows the epoch's processes for the session's close as for any session.
-    let hosts = StorageClient::connect_head(
-        Path::new(&storage.socket),
-        &launch.deployment,
-        launch.epoch,
-        launch.engine,
-        storage.claim,
-    )?;
-    hosts.open_hosts(&open)?;
-
-    // What attaches to the graphs precedes opening ranks and spawning workers, as on the scheduler
-    // node.
-    let (probing, markers) = if launch.engine_config.device.device != DeviceKind::Meta {
-        let (probing, markers) = instrument(
-            launch,
-            model_runner,
-            crate::modules::kernels::compiler(),
-            &store,
-            &egress,
+    let prepared = (|| -> Result<_> {
+        progress.stage("opening_session");
+        // The parts of the session's host regions lie on this host, created by its Storage Server,
+        // which follows the epoch's processes for the session's close as for any session.
+        let hosts = StorageClient::connect_head(
+            Path::new(&storage.socket),
+            &launch.deployment,
+            launch.epoch,
+            launch.engine,
+            storage.claim,
         )?;
-        (Some(probing), markers)
-    } else {
-        (None, None)
+        hosts.open_hosts(&open)?;
+
+        // What attaches to the graphs precedes opening ranks and spawning workers, as on the
+        // scheduler node.
+        let (probing, markers) = if launch.engine_config.device.device != DeviceKind::Meta {
+            let (probing, markers) = instrument(
+                launch,
+                model_runner,
+                crate::modules::kernels::compiler(),
+                &store,
+                &egress,
+            )?;
+            (Some(probing), markers)
+        } else {
+            (None, None)
+        };
+        let host_parts = Arc::new(crate::storage::pool::host_pages::HostParts::default());
+        let created = open_ranks_with(&mut ranks, &open, &opened, markers.as_ref(), &store)?;
+        // The scheduler node states where the ranks keep their units at its own host's buffer
+        // pool, naming this host's Storage Server.
+        let endpoint = storage.tcp.clone().unwrap_or_default();
+        let places = bind(
+            &mut ranks,
+            &open,
+            &opened,
+            Placing::Head(&endpoint),
+            &host_parts,
+        )?;
+
+        // A peer holds no queue pair: its ended sequences reach the scheduler node over its link.
+        let (route, workers) = spawn_with(
+            &mut ranks,
+            (&open, &opened),
+            &|_| Ok(Vec::new()),
+            Vec::new(),
+            markers.clone(),
+            Arc::clone(&nvtx_ranges),
+        )?;
+        // Until the engine holds the workers, a failure of the start closes all their queues
+        // before any worker is joined: an expert union's workers end together (`Closing`).
+        let closing = crate::worker::Closing::new(&workers);
+        progress.stage("warming_up");
+        warm_up(&workers, warmup_profile(launch))?;
+
+        let streams: Vec<(&'static str, platform::Stream)> = ranks
+            .iter()
+            .flat_map(|rank| rank.streams.iter().cloned())
+            .collect();
+        let counters = if streams.is_empty() {
+            None
+        } else {
+            Counters::start(&streams)
+        };
+        // The kernels' records, which the counters' kernel record carries, once the counters run.
+        kernel_records.set(launch.engine_config.profiling.kernel_records.as_deref());
+
+        let mut capacities = capacities(&ranks, &open, (&[], Vec::new()))?;
+        served(&mut capacities, (&ranks, &workers), &open)?;
+        let binding = weight_binding(launch, model_runner, &ranks, &workers, Vec::new())?;
+        // The first rank this peer holds orders its member among the sandbox's others.
+        let first_rank = ranks
+            .iter()
+            .map(|rank| rank.model_runner.rank())
+            .min()
+            .context("a peer holds no rank")?;
+        drop(ranks);
+
+        Ok((
+            hosts, probing, markers, created, endpoint, places, route, workers, closing, streams,
+            counters, capacities, binding, first_rank,
+        ))
+    })();
+    let (
+        hosts,
+        probing,
+        markers,
+        created,
+        endpoint,
+        places,
+        route,
+        workers,
+        closing,
+        streams,
+        counters,
+        capacities,
+        binding,
+        first_rank,
+    ) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let _ = channel.send(&FromPeer {
+                id,
+                response: MainProcessResponse::failed(format!("{error:#}"), &[], 0),
+            });
+            let _ = channel.try_flush();
+            return Err(error);
+        }
     };
-    let host_parts = Arc::new(crate::storage::pool::host_pages::HostParts::default());
-    let created = open_ranks_with(&mut ranks, &open, &opened, markers.as_ref(), &store)?;
-    // The scheduler node states where the ranks keep their units at its own host's buffer pool,
-    // naming this host's Storage Server.
-    let endpoint = storage.tcp.clone().unwrap_or_default();
-    let places = bind(
-        &mut ranks,
-        &open,
-        &opened,
-        Placing::Head(&endpoint),
-        &host_parts,
-    )?;
-
-    // A peer holds no queue pair: its ended sequences reach the scheduler node over its link.
-    let (route, workers) = spawn_with(
-        &mut ranks,
-        (&open, &opened),
-        &|_| Ok(Vec::new()),
-        Vec::new(),
-        markers.clone(),
-        Arc::clone(&nvtx_ranges),
-    )?;
-    // Until the engine holds the workers, a failure of the start closes all their queues before
-    // any worker is joined: an expert union's workers end together (`Closing`).
-    let closing = crate::worker::Closing::new(&workers);
-    warm_up(&workers, warmup_profile(launch))?;
-
-    let streams: Vec<(&'static str, platform::Stream)> = ranks
-        .iter()
-        .flat_map(|rank| rank.streams.iter().cloned())
-        .collect();
-    let counters = if streams.is_empty() {
-        None
-    } else {
-        Counters::start(&streams)
-    };
-    // The kernels' records, which the counters' kernel record carries, once the counters run.
-    kernel_records.set(launch.engine_config.profiling.kernel_records.as_deref());
-
-    let mut capacities = capacities(&ranks, &open, (&[], Vec::new()))?;
-    served(&mut capacities, (&ranks, &workers), &open)?;
-    let binding = weight_binding(launch, model_runner, &ranks, &workers, Vec::new())?;
-    // The first rank this peer holds orders its member among the sandbox's others.
-    let first_rank = ranks
-        .iter()
-        .map(|rank| rank.model_runner.rank())
-        .min()
-        .context("a peer holds no rank")?;
-    drop(ranks);
 
     let placed = MainProcessResponse::Placed {
         endpoint,
@@ -181,9 +220,24 @@ pub(super) fn start_peer(
             Arc::clone(&kernel_records),
             probing.clone(),
         ),
-        launch.engine_config.builder.timeout,
     );
-    let upstream = Upstream::serve(channel, Arc::clone(&route), Arc::clone(&liveness), operate)?;
+    let cancel_modules = Arc::clone(&peer_modules);
+    let disconnect_modules = Arc::clone(&peer_modules);
+    let cancel_hooks = PeerCancelHooks {
+        on_cancel_prepare: Some(Arc::new(move |generation, reason| {
+            cancel_modules.cancel(generation, reason);
+        })),
+        on_disconnect: Some(Arc::new(move |reason| {
+            disconnect_modules.close(reason);
+        })),
+    };
+    let upstream = Upstream::serve(
+        channel,
+        Arc::clone(&route),
+        Arc::clone(&liveness),
+        operate,
+        cancel_hooks,
+    )?;
 
     let peer_hosts = hosts.clone();
     let session: Box<dyn FnOnce() -> Result<()> + Send> = Box::new(move || hosts.close());

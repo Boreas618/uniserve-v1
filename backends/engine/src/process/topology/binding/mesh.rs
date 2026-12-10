@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use service::lock;
 use storage::runtime::GroupId;
 
-use crate::executor::messages::{DataOperation, OperatedReply};
+use crate::executor::messages::{DataOperation, MainProcessRequest, OperatedReply};
 use crate::executor::peers::{PendingResponse, Remote, operated};
 use crate::storage::pool::info::CacheTable;
 use crate::worker::{Error, Result};
@@ -56,6 +56,14 @@ impl PeerMesh {
             })
             .map(|(_, remote)| Ok((remote.rank(), remote.operate(operation())?)))
             .collect()
+    }
+
+    /// Broadcasts a non-blocking one-way notification frame (such as
+    /// [`MainProcessRequest::CancelPrepare`]) to every peer link without awaiting a response.
+    pub(super) fn notify_peers(&self, request: impl Fn() -> MainProcessRequest) {
+        for (_, remote) in &self.remotes {
+            remote.notify(request());
+        }
     }
 
     /// Records that `gpu` belongs to the remote peer process whose first rank is `remote_rank`.
@@ -126,6 +134,66 @@ pub(super) fn collect_replies<T>(
         Some(error) => Err(error),
         None => Ok(values),
     }
+}
+
+/// Collects every peer's typed reply concurrently using [`crossbeam_channel::Select`], returning
+/// immediately on the first peer failure or link close without waiting for slower peers.
+///
+/// # Errors
+///
+/// The first peer's failure, link close, or unexpected [`OperatedReply`] variant.
+pub(super) fn collect_replies_fail_fast<T>(
+    responses: Vec<(u32, PendingResponse)>,
+    extract: impl Fn(OperatedReply) -> std::result::Result<T, OperatedReply>,
+) -> Result<Vec<T>> {
+    if responses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut values: Vec<Option<T>> = (0..responses.len()).map(|_| None).collect();
+    let mut pending: Vec<usize> = (0..responses.len()).collect();
+
+    while !pending.is_empty() {
+        let ready = {
+            let mut select = crossbeam_channel::Select::new();
+            for &idx in &pending {
+                select.recv(&responses[idx].1);
+            }
+            let oper = select.select();
+            let pos = oper.index();
+            let idx = pending[pos];
+            let rank = responses[idx].0;
+            let received = oper
+                .recv(&responses[idx].1)
+                .map_err(|_| Error::State("the peer link ended before it responded"))?;
+            let reply = match received {
+                Ok(crate::executor::messages::MainProcessResponse::Operated { reply }) => reply,
+                Ok(other) => {
+                    return Err(Error::transport(format!(
+                        "rank {rank}'s engine process responded to an operation with {:?}",
+                        other.kind()
+                    )));
+                }
+                Err(reason) => {
+                    return Err(Error::transport(format!(
+                        "rank {rank}'s engine process failed the operation: {reason}"
+                    )));
+                }
+            };
+            let value = extract(reply).map_err(|other| {
+                Error::Invalid(format!(
+                    "rank {rank}'s engine process responded to an operation with unexpected reply \
+                     kind `{}`",
+                    other.kind_name()
+                ))
+            })?;
+            (pos, idx, value)
+        };
+        let (pos, idx, value) = ready;
+        values[idx] = Some(value);
+        pending.swap_remove(pos);
+    }
+
+    Ok(values.into_iter().flatten().collect())
 }
 
 /// Expects every peer in `responses` to acknowledge an operation with [`OperatedReply::Unit`].

@@ -256,6 +256,9 @@ message State {
   EngineInfo info = 2;
   // Why the engine failed, when it did.
   string error = 3;
+  // Optional startup stage reported alongside `ENGINE_STATE_STARTING` so the
+  // daemon observes live startup progress while ranks load and warm up.
+  string stage = 5;
 }
 
 // Where an engine is in its life, as it announces it on every request link.

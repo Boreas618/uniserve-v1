@@ -438,7 +438,7 @@ impl Replica {
 ///
 /// Decomposes the 6 stages of an epoch transition (preparation throttling, target join, pre-switch
 /// wait, target activation, trial/rollback loop, and finalization/drain) into focused methods.
-struct EpochFollow {
+pub(super) struct EpochFollow {
     replicas: Arc<Replicas>,
     control: Arc<EngineControl>,
     targets: Vec<(proto::config::EngineArgs, Vec<(String, u64)>)>,
@@ -466,7 +466,7 @@ struct EpochFollow {
 }
 
 impl EpochFollow {
-    fn new(replicas: Arc<Replicas>, first: &Arc<Replica>, target: EpochTarget) -> Self {
+    pub(super) fn new(replicas: Arc<Replicas>, first: &Arc<Replica>, target: EpochTarget) -> Self {
         let EpochTarget {
             control,
             targets,
@@ -600,9 +600,9 @@ impl EpochFollow {
         guard
     }
 
-    /// Concurrently joins every target replica's engine world, cancelling waits if the update ends
-    /// before all targets dial in.
-    async fn join_targets(
+    /// Concurrently joins every target replica's engine world, failing fast and abandoning
+    /// sibling waits on the first replica failure or if the update ends before all targets join.
+    pub(super) async fn join_targets(
         &self,
         updater: &Arc<crate::updates::Updater>,
         number: u64,
@@ -621,46 +621,54 @@ impl EpochFollow {
                 return None;
             }
         };
-        let joining = self.targets.iter().zip(&self.observers).enumerate().map(
-            |(index, (target, observer))| {
-                let ordinal = self
-                    .previous
-                    .get(index)
-                    .map_or(index, |replica| replica.ordinal());
-                let sink = stats_sink(Arc::clone(observer), self.recorder.clone(), ordinal);
-                let (control, processes, epoch) =
-                    (Arc::clone(&self.control), target.1.clone(), self.epoch);
-                let abandoned = abandoned.clone();
-                tokio::task::spawn_blocking(move || {
-                    control.join_target(&processes, epoch, sink, &abandoned)
-                })
-            },
-        );
-        let joined = tokio::select! {
-            joined = futures::future::join_all(joining) => joined,
-            () = Replica::ended(updater, number, phases) => {
-                info!(
-                    epoch = self.epoch,
-                    "the update ended before its targets joined; the waits for their dials end \
-                     with it"
-                );
-                abandon.cancel();
-                self.restore_serving(Vec::new()).await;
-                return None;
-            }
-        };
-        drop(abandon);
-        let mut clients: Vec<Arc<EngineClient>> = Vec::with_capacity(self.targets.len());
-        for joined in joined {
-            let reason = match joined {
-                Ok(Ok(client)) => {
-                    clients.push(Arc::new(client));
+        let progress_bound = self.config.engine.worker.join_timeout;
+        let mut joining = tokio::task::JoinSet::new();
+        for (index, (target, observer)) in self.targets.iter().zip(&self.observers).enumerate() {
+            let ordinal = self
+                .previous
+                .get(index)
+                .map_or(index, |replica| replica.ordinal());
+            let sink = stats_sink(Arc::clone(observer), self.recorder.clone(), ordinal);
+            let (control, processes, epoch) =
+                (Arc::clone(&self.control), target.1.clone(), self.epoch);
+            let abandoned = abandoned.clone();
+            joining.spawn_blocking(move || {
+                let joined =
+                    control.join_target(&processes, epoch, sink, &abandoned, progress_bound);
+                (index, joined)
+            });
+        }
+
+        let mut clients: Vec<Option<Arc<EngineClient>>> = vec![None; self.targets.len()];
+        loop {
+            let next = tokio::select! {
+                next = joining.join_next() => next,
+                () = Replica::ended(updater, number, phases) => {
+                    info!(
+                        epoch = self.epoch,
+                        "the update ended before its targets joined; the waits for their dials \
+                         and starts end with it"
+                    );
+                    abandon.cancel();
+                    while joining.join_next().await.is_some() {}
+                    self.restore_serving(Vec::new()).await;
+                    return None;
+                }
+            };
+            let Some(outcome) = next else {
+                break;
+            };
+            let reason = match outcome {
+                Ok((index, Ok(client))) => {
+                    clients[index] = Some(Arc::new(client));
                     continue;
                 }
-                Ok(Err(error)) => format!("the update's target did not join: {error:#}"),
+                Ok((_, Err(error))) => format!("the update's target did not join: {error:#}"),
                 Err(error) => format!("joining the update's target ended: {error}"),
             };
             warn!(epoch = self.epoch, "{reason}");
+            abandon.cancel();
+            while joining.join_next().await.is_some() {}
             updater.rollback(proto::admin::Failure::new(
                 proto::admin::FailureKind::PrepareFailed,
                 reason,
@@ -668,7 +676,18 @@ impl EpochFollow {
             self.restore_serving(Vec::new()).await;
             return None;
         }
-        Some(clients)
+        drop(abandon);
+        let clients: Option<Vec<Arc<EngineClient>>> = clients.into_iter().collect();
+        if clients.is_none() {
+            let reason = "joining the update's targets missed a replica client".to_owned();
+            warn!(epoch = self.epoch, "{reason}");
+            updater.rollback(proto::admin::Failure::new(
+                proto::admin::FailureKind::PrepareFailed,
+                reason,
+            ));
+            self.restore_serving(Vec::new()).await;
+        }
+        clients
     }
 
     /// Waits until the deployment serves `self.epoch`, restarting any target lost before switch

@@ -46,6 +46,11 @@ impl EpochLoop {
             state: self.lifecycle.state() as i32,
             info,
             error: String::new(),
+            stage: if self.lifecycle == Lifecycle::Starting {
+                self.start_stage.to_owned()
+            } else {
+                String::new()
+            },
         };
         tracing::info!(state = ?self.lifecycle.state(), "stating what this engine is");
         let kind = from_engine::Kind::State(state);
@@ -182,9 +187,25 @@ impl EpochLoop {
         self.broadcast(&from_engine::Kind::Metrics(metrics));
     }
 
-    /// The watchdog's rule at `now` and the metrics' second: a job a worker has been inside
-    /// for the stall bound is a stall, which fails the epoch. A change of the ranks' weights that
-    /// failed part of the way fails it too.
+    /// Emits an `EngineState::Starting` progress frame carrying [`Self::start_stage`] on every
+    /// live request front and schedules the next periodic startup heartbeat.
+    pub(in crate::process) fn report_start_progress(&mut self, now: Instant) {
+        if self.lifecycle != Lifecycle::Starting {
+            self.telemetry.next_start_progress = None;
+            return;
+        }
+        self.broadcast(&from_engine::Kind::State(wire::State {
+            state: wire::EngineState::Starting as i32,
+            info: None,
+            error: String::new(),
+            stage: self.start_stage.to_owned(),
+        }));
+        self.telemetry.next_start_progress = Some(now + self.telemetry.start_progress_period);
+    }
+
+    /// The watchdog's rule at `now`, periodic startup progress while starting, and the metrics'
+    /// second: a job a worker has been inside for the stall bound is a stall, which fails the
+    /// epoch. A change of the ranks' weights that failed part of the way fails it too.
     pub(in crate::process) fn watch(
         &mut self,
         now: Instant,
@@ -192,6 +213,14 @@ impl EpochLoop {
     ) {
         self.requests
             .reap_closed_front_finished(now, self.launch.engine_config.worker.join_timeout);
+        if self.lifecycle == Lifecycle::Starting
+            && self
+                .telemetry
+                .next_start_progress
+                .is_some_and(|due| now >= due)
+        {
+            self.report_start_progress(now);
+        }
         if self.telemetry.next_metrics.is_some_and(|due| now >= due) {
             self.metrics();
             let period = self
@@ -334,6 +363,8 @@ impl EpochLoop {
         }
         tracing::error!(%reason, sticky_fault = self.sticky_fault, "the epoch fails");
         self.lifecycle = Lifecycle::Failed;
+        self.start_cancel_tx = None;
+        self.telemetry.next_start_progress = None;
         // A front reads its frames in order: told first that this engine failed, a daemon holds
         // the requests that then leave it until another engine serves. Told after, it would
         // submit them again to this engine, which still reads as serving, and lose them with it.
@@ -341,6 +372,7 @@ impl EpochLoop {
             state: wire::EngineState::Failed as i32,
             info: None,
             error: reason.clone(),
+            stage: String::new(),
         }));
         self.lose();
         self.report(report);
@@ -733,6 +765,11 @@ impl EpochLoop {
             state: self.lifecycle.state() as i32,
             info: self.links.announced.clone(),
             error: String::new(),
+            stage: if self.lifecycle == Lifecycle::Starting {
+                self.start_stage.to_owned()
+            } else {
+                String::new()
+            },
         };
         let kind = from_engine::Kind::State(state);
         let pages = if self.links.announced.is_some() {

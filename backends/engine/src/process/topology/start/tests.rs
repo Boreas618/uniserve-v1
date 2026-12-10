@@ -83,6 +83,7 @@ fn start_on_meta(server: &StorageServer, launch: &EngineArgs) -> Engine {
             Arc::new(crate::stats::Store::new()),
             Arc::new(registry::Unreachable),
         ),
+        crate::process::control::StartProgress::detached(),
     )
     .unwrap()
 }
@@ -354,6 +355,7 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
             Arc::new(crate::stats::Store::new()),
             Arc::new(registry::Unreachable),
         ),
+        crate::process::control::StartProgress::detached(),
     )
     .unwrap();
     assert_eq!(engine.schedulers.served.kernels(), FIRST_GENERATION);
@@ -495,6 +497,7 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
             Arc::new(crate::stats::Store::new()),
             Arc::new(registry::Unreachable),
         ),
+        crate::process::control::StartProgress::detached(),
     )
     .unwrap();
     let (open, opened) = session(&serving);
@@ -517,6 +520,7 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
             Arc::new(crate::stats::Store::new()),
             Arc::new(registry::Unreachable),
         ),
+        crate::process::control::StartProgress::detached(),
     )
     .unwrap();
     let (standby_open, standby_opened) = session(&standby);
@@ -648,6 +652,7 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
             Arc::new(crate::stats::Store::new()),
             Arc::new(registry::Unreachable),
         ),
+        crate::process::control::StartProgress::detached(),
     )
     .unwrap();
 
