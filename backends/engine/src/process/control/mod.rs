@@ -1181,7 +1181,15 @@ impl EpochLoop {
                 front,
                 id = req.id,
                 slots = req.slots.len(),
+                held = ?req.held,
                 "an engine command (Route)"
+            ),
+            Kind::SetTransfer(req) => tracing::debug!(
+                front,
+                id = req.id,
+                handoff = req.handoff.len(),
+                keep = req.keep.len(),
+                "an engine command (SetTransfer)"
             ),
             Kind::Notify(req) => tracing::debug!(
                 front,
@@ -1297,6 +1305,7 @@ impl EpochLoop {
             }
             Kind::Tune(tune) => self.tune(front, &tune),
             Kind::HoldSanitizer(hold) => self.hold_sanitizer(front, &hold),
+            Kind::SetTransfer(set_transfer) => self.set_transfer(front, set_transfer),
             Kind::ResizeCache(resize) => self.resize_cache(front, &resize),
             Kind::CommitExperts(commit) => {
                 self.storage.prepared_experts.clear();
@@ -1339,6 +1348,72 @@ impl EpochLoop {
                 }));
             }
         }
+    }
+
+    /// Updates `transfer` on active generation requests owned by this engine after a committed
+    /// program swap, grouping by owning scheduler and waiting for each scheduler to apply the
+    /// change on `Lane::WorkPool` without blocking the control thread.
+    fn set_transfer(&mut self, front: usize, req: wire::SetTransfer) {
+        use crate::scheduler::Message;
+        use proto::request::RequestId;
+
+        if let Some(refusal) = self.lifecycle.boundary_refusal() {
+            return self.operated(front, req.id, Err(anyhow::anyhow!(refusal)));
+        }
+        let Some(engine) = self.engine.as_ref() else {
+            return self.operated(front, req.id, Err(starting()));
+        };
+        let inboxes = engine.inboxes();
+        let mut by_scheduler: BTreeMap<usize, (Vec<RequestId>, Vec<RequestId>)> = BTreeMap::new();
+        for raw in req.handoff {
+            let id = RequestId(raw);
+            if let Some(stream) = self.requests.streams.get(&id) {
+                by_scheduler
+                    .entry(stream.scheduler())
+                    .or_default()
+                    .0
+                    .push(id);
+            }
+        }
+        for raw in req.keep {
+            let id = RequestId(raw);
+            if let Some(stream) = self.requests.streams.get(&id) {
+                by_scheduler
+                    .entry(stream.scheduler())
+                    .or_default()
+                    .1
+                    .push(id);
+            }
+        }
+        let mut targets = Vec::with_capacity(by_scheduler.len());
+        for (scheduler, (handoff, keep)) in by_scheduler {
+            if let Some(inbox) = inboxes.get(scheduler) {
+                targets.push((inbox.clone(), handoff, keep));
+            }
+        }
+        if targets.is_empty() {
+            return self.operated(front, req.id, Ok(None));
+        }
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+            let mut replies = Vec::with_capacity(targets.len());
+            for (inbox, handoff, keep) in targets {
+                let (reply, answered) = crossbeam_channel::bounded(1);
+                if inbox
+                    .send(Message::SetTransfer {
+                        handoff,
+                        keep,
+                        reply,
+                    })
+                    .is_ok()
+                {
+                    replies.push(answered);
+                }
+            }
+            for answered in replies {
+                let _ = answered.recv();
+            }
+            Ok(None)
+        }));
     }
 
     /// Takes every step value of the engine's snapshot that this control thread, the request

@@ -3952,3 +3952,475 @@ fn shortage_rollback_pages_deallocates_and_forwards_freed_to_executor() {
         "atomic Shortage rollback_pages must deallocate pages in scheduler allocator"
     );
 }
+
+/// Helper that drives pool `Attach`/`Take`/`Grow` requests for active requests in a dual-arena
+/// scheduler until a batch is submitted or `rounds` elapse, returning any `Request::Lend` owner
+/// ids observed along the way.
+fn pump_pool_for_transfer(
+    sched: &mut Scheduler,
+    pool: &mut QueuePair,
+    stamped: &Arc<Mutex<Vec<Request>>>,
+    rounds: usize,
+) -> Vec<OwnerId> {
+    let mut lent = Vec::new();
+    for _ in 0..rounds {
+        sched.step();
+        flush_stamped(sched, stamped);
+        let reqs = drain_requests(pool);
+        if reqs.is_empty() {
+            break;
+        }
+        for (id, req) in reqs {
+            match req {
+                Request::Attach { .. } => {
+                    push_completion(pool, id, Completion::Attached { slot: 0 });
+                }
+                Request::Take { .. } => {
+                    push_completion(pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                Request::Grow { items, .. } => {
+                    for (owner, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        push_completion(
+                            pool,
+                            id,
+                            Completion::Place {
+                                owner,
+                                through,
+                                blocks: Vec::new(),
+                            },
+                        );
+                    }
+                }
+                Request::Commit { .. } => {
+                    push_completion(pool, id, Completion::Committed);
+                }
+                Request::Lend { owner, .. } => {
+                    lent.push(owner);
+                    push_completion(pool, id, Completion::Done);
+                }
+                Request::Release { .. } | Request::Detach { .. } => {
+                    push_completion(pool, id, Completion::Done);
+                }
+                _ => {}
+            }
+        }
+    }
+    lent
+}
+
+fn gen_req(id: u64, prompt_len: usize, transfer: bool) -> proto::request::Request {
+    proto::request::Request::Generation(Box::new(proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(id),
+        trace: 0,
+        prompt_token_ids: vec![7; prompt_len],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 16,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer,
+        lend: None,
+        extras: Default::default(),
+    }))
+}
+
+fn complete_batch_with_token(batch: ScheduleOutput, committed: u32, token: u32) -> Message {
+    let calls = batch
+        .requests
+        .iter()
+        .map(|_| crate::batch::CallOutput {
+            status: crate::batch::CallStatus::Ok,
+            error_code: None,
+            error_message: None,
+            tokens: vec![token],
+            committed,
+            token_logprobs: Vec::new(),
+            prompt_logprobs: Vec::new(),
+            media_output: None,
+        })
+        .collect();
+    Message::Output(
+        batch,
+        Ok(BatchOutput {
+            calls,
+            timing: TimingCounters::default(),
+            forward_stats: None,
+        }),
+    )
+}
+
+/// Builds a CPU scheduler with full prefill + decode buckets and a handoff transport so
+/// `SetTransfer` tests drive real prefill/decode batches and `Input::Lend` completions cleanly.
+fn make_transfer_scheduler() -> DualSchedulerFixture {
+    let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-rw".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 64,
+                limit: 128,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots 1".to_owned(),
+                tier: Medium::Device,
+                space: "slots 1".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 4,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(PAGE, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![Group {
+            id: group_id,
+            memory: "memory".to_owned(),
+            slots: 16,
+            regions: vec![vec![0], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    let opened = Opened {
+        regions: vec![(0, 64), (1, 4)],
+        segments: vec![Segments::default(), Segments::default()],
+        limits: vec![128, 4],
+        registers: vec![Registers { completed: vec![0] }],
+        session: 1,
+        version: Some(runtime::VERSIONS.newest()),
+        transports: vec![storage::runtime::TransportCode(1)],
+    };
+
+    let mut cap = capacity();
+    cap.call_window = 1;
+    cap.kv_cache = Some(proto::config::KvCacheConfig {
+        block_size: std::num::NonZeroU32::new(16),
+        host_tier: false,
+        ..proto::config::KvCacheConfig::default()
+    });
+    cap.cache_groups = vec![(crate::batch::cache::ContextPolicy::append(), 16)];
+    cap.functions.insert("prefill".to_owned(), 16);
+    cap.functions.insert("decode".to_owned(), 16);
+    cap.buckets = CapturedShapes::from(vec![
+        Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+        Shape::prefill(16, 64, StepMode::PREFILL_WRITE),
+        Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
+        Shape::decode(16, true),
+        Shape::decode(16, false),
+    ]);
+    let group_cfg = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        1,
+        1,
+        1,
+        BTreeMap::new(),
+    )
+    .remove(0);
+
+    let (out_tx, out_rx) = crossbeam_channel::unbounded();
+    let executor = RecordingExecutor::default();
+    let stamped = Arc::clone(&executor.stamped);
+    let mapped = Arc::clone(&executor.mapped);
+    let submitted = Arc::clone(&executor.submitted);
+    let sched = Scheduler::new(
+        SchedulerConfig::default(),
+        GenerationLimits {
+            features: proto::request::GenerationFeatures::UNDERSTANDING,
+            ..GenerationLimits::default()
+        },
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(group_cfg, cap)],
+        built_in(),
+        Box::new(executor),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("transfer test scheduler builds on CPU");
+    DualSchedulerFixture {
+        sched,
+        pool,
+        outputs: out_rx,
+        stamped,
+        mapped,
+        submitted,
+    }
+}
+
+/// `Message::SetTransfer` with `handoff` triggers `Input::Lend` cleanly for both:
+/// 1. an active `gen > 0` decode currently idle in `Serving` (`in_flight == 0`), lending
+///    immediately and emitting `Event::Migratable { cause: Handoff }` with zero `Serving` refusals;
+/// 2. an active `gen > 0` decode with a step in flight (`in_flight > 0`), letting the in-flight
+///    step finish cleanly and lending immediately at the next step boundary with zero extra steps.
+#[test]
+fn set_transfer_handoff_lends_idle_and_in_flight_decodes_with_zero_refusals() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        outputs: out_rx,
+        submitted,
+        stamped,
+        ..
+    } = make_transfer_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // --- Part 1: Idle `gen > 0` decode (`in_flight == 0`) lends immediately on `SetTransfer`. ---
+    let idle_id = proto::request::RequestId(101);
+    sched.apply(Message::AddRequest(
+        gen_req(idle_id.0, 16, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let prefill_batch = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("prefill batch submitted");
+    // Pause before finishing the prefill so no follow-up decode batch launches automatically;
+    // the request finishes with `gen = 1, in_flight = 0` and sits idle in `Serving`.
+    sched.lifecycle.paused = true;
+    sched.apply(complete_batch_with_token(prefill_batch, 16, 42));
+    let lent_before = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 4);
+    assert!(lent_before.is_empty(), "must not lend while transfer=false");
+    let view = sched
+        .serving
+        .view(idle_id.0)
+        .expect("idle request running in Serving");
+    assert_eq!(view.generated, 1);
+    assert_eq!(view.in_flight, 0);
+
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::SetTransfer {
+        handoff: vec![idle_id],
+        keep: Vec::new(),
+        reply: reply_tx,
+    });
+    reply_rx
+        .recv()
+        .expect("SetTransfer reply delivered immediately");
+    let lent_after = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 6);
+    assert_eq!(
+        lent_after.len(),
+        1,
+        "idle gen>0 decode must issue Request::Lend immediately upon SetTransfer(handoff)"
+    );
+    assert_eq!(
+        sched.serving.refusals(),
+        0,
+        "SetTransfer must produce zero Serving refusals"
+    );
+    let mut saw_handoff_event = false;
+    while let Ok(out) = out_rx.try_recv() {
+        if let Output::Events(events) = out {
+            for (id, ev) in events {
+                if id == idle_id
+                    && matches!(
+                        ev,
+                        proto::request::Event::Migratable {
+                            cause: MigrationCause::Handoff,
+                            lend: Some(_),
+                            ..
+                        }
+                    )
+                {
+                    saw_handoff_event = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_handoff_event,
+        "completed Request::Lend must emit Event::Migratable(Handoff) with Lend payload"
+    );
+
+    // --- Part 2: In-flight `gen > 0` decode (`in_flight > 0`) lends on step completion. ---
+    sched.lifecycle.paused = false;
+    let busy_id = proto::request::RequestId(102);
+    sched.apply(Message::AddRequest(
+        gen_req(busy_id.0, 16, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let prefill2 = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("second prefill batch");
+    sched.apply(complete_batch_with_token(prefill2, 16, 43));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let decode_in_flight = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("decode batch in flight");
+    let busy_view = sched
+        .serving
+        .view(busy_id.0)
+        .expect("busy request running in Serving");
+    assert_eq!(busy_view.generated, 1);
+    assert!(busy_view.in_flight > 0, "decode step must be in flight");
+
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::SetTransfer {
+        handoff: vec![busy_id],
+        keep: Vec::new(),
+        reply: reply_tx,
+    });
+    reply_rx.recv().expect("SetTransfer reply delivered");
+    let lent_mid_step = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 4);
+    assert!(
+        lent_mid_step.is_empty(),
+        "must not lend while decode batch is still in flight"
+    );
+    assert_eq!(sched.serving.refusals(), 0);
+
+    // Finishing the in-flight decode step triggers `hands_off()` immediately with no extra batch.
+    sched.apply(complete_batch_with_token(decode_in_flight, 1, 44));
+    let lent_on_boundary = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 6);
+    assert_eq!(
+        lent_on_boundary.len(),
+        1,
+        "in-flight decode must lend immediately at its step boundary"
+    );
+    assert!(
+        submitted.lock().unwrap().is_empty(),
+        "no further decode batch may launch after transfer=true"
+    );
+    assert_eq!(sched.serving.refusals(), 0);
+}
+
+/// `Message::SetTransfer` handles in-flight `gen == 0` prefills in both directions:
+/// 1. `handoff` marks a `transfer = false` in-flight prefill as `transfer = true` so it lends
+///    automatically upon sampling its first token;
+/// 2. `keep` marks a `transfer = true` in-flight prefill as `transfer = false` (and releases any
+///    transfer hold) so it continues decoding locally with zero `Request::Lend`.
+#[test]
+fn set_transfer_marks_in_flight_prefill_for_first_token_lend_and_keep_cancels_transfer() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        submitted,
+        stamped,
+        ..
+    } = make_transfer_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // 1. In-flight prefill (`gen == 0`, initially `transfer = false`) marked `handoff` lends at
+    //    its first token.
+    let prefill_handoff_id = proto::request::RequestId(201);
+    sched.apply(Message::AddRequest(
+        gen_req(prefill_handoff_id.0, 16, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let prefill_batch = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("in-flight prefill batch");
+    let view = sched.serving.view(prefill_handoff_id.0).unwrap();
+    assert_eq!(view.generated, 0);
+    assert!(view.in_flight > 0);
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::SetTransfer {
+        handoff: vec![prefill_handoff_id],
+        keep: Vec::new(),
+        reply: tx,
+    });
+    rx.recv().unwrap();
+
+    sched.apply(complete_batch_with_token(prefill_batch, 16, 51));
+    let lent = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 6);
+    assert_eq!(
+        lent.len(),
+        1,
+        "gen==0 in-flight prefill marked handoff must lend immediately upon first token"
+    );
+    assert!(
+        submitted.lock().unwrap().is_empty(),
+        "must not launch a local decode step after lending at first token"
+    );
+    assert_eq!(sched.serving.refusals(), 0);
+
+    // 2. In-flight prefill (`gen == 0`, initially `transfer = true`) marked `keep` stays resident
+    //    and launches local decode steps after its first token with zero `Request::Lend`.
+    let prefill_keep_id = proto::request::RequestId(202);
+    sched.apply(Message::AddRequest(
+        gen_req(prefill_keep_id.0, 16, true),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let prefill_batch2 = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("second in-flight prefill batch");
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::SetTransfer {
+        handoff: Vec::new(),
+        keep: vec![prefill_keep_id],
+        reply: tx,
+    });
+    rx.recv().unwrap();
+
+    sched.apply(complete_batch_with_token(prefill_batch2, 16, 52));
+    let lent_keep = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    assert!(
+        lent_keep.is_empty(),
+        "gen==0 in-flight prefill flipped to keep must NOT lend after first token"
+    );
+    assert!(
+        !submitted.lock().unwrap().is_empty(),
+        "kept request must continue launching local decode steps"
+    );
+    assert_eq!(sched.serving.refusals(), 0);
+}

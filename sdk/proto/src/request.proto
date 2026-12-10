@@ -524,7 +524,24 @@ message EngineCommand {
     // (`HoldSanitizer`); responded with no reports. Sent on a connection whose
     // agreed version is `proto::SANITIZER_HOLDS` or later.
     HoldSanitizer hold_sanitizer = 43;
+    // Update the `transfer` handoff policy on active requests after a program
+    // swap (`SetTransfer`); responded with no reports. Sent on a connection
+    // whose agreed version is `proto::LIVE_TRANSFER` or later.
+    SetTransfer set_transfer = 44;
   }
+}
+
+// Updates `transfer` on active generation requests owned by this engine after a
+// live program swap: requests in `handoff` mark `transfer = true` (and lend
+// immediately when idle past their prompt); requests in `keep` mark
+// `transfer = false` so they stay resident. Unknown or already-ended request
+// identifiers are ignored cleanly.
+message SetTransfer {
+  uint64 id = 1;
+  // Engine request identifiers (`Accepted.engine_request`) to mark for handoff.
+  repeated uint64 handoff = 2;
+  // Engine request identifiers (`Accepted.engine_request`) to keep resident.
+  repeated uint64 keep = 3;
 }
 
 // The step values of configuration revision `revision`
@@ -764,6 +781,12 @@ message Route {
   // submission, so the router counts each request's wait for a route under
   // this number.
   uint64 waiter = 4;
+  // When set, index into `slots` currently holding this live request: asks the
+  // installed `Schedule::pick` where its decode phase (`generated >= 1`,
+  // `computed >= prompt`, `pending = 1`) should run without mutating prefix
+  // tables or waiter starvation state. Sent on a connection whose agreed
+  // version is `proto::LIVE_TRANSFER` or later.
+  optional uint32 held = 5;
 }
 
 // Indices into `Route.slots` chosen by the deployment's `Schedule::pick`:

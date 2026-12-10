@@ -36,6 +36,7 @@ use super::prepare::{
 };
 use super::replica::{Ended, EpochTarget, Replica, apply_program, take};
 use super::replicas::Replicas;
+use super::wal::Wal;
 use crate::config::{Config, Stated};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
@@ -309,6 +310,7 @@ async fn replicate_built_modules(
 async fn swap_programs(
     updates: Arc<crate::updates::Updater>,
     replicas: Arc<Replicas>,
+    wal: Arc<Wal>,
     number: u64,
     target: Program,
     built: Built,
@@ -331,6 +333,11 @@ async fn swap_programs(
         // is no longer active (or went on as a generation's) it asks nothing more, and the
         // programs its end asked of the standbys were taken above.
         if !updates.swaps_program(number) {
+            if updates.phase_of(number) == Some(Phase::Committed) {
+                let epoch = replicas.advance_program_epoch();
+                let active = wal.clear_decodes_and_snapshot_active();
+                replicas.reevaluate_transfers(epoch, &wal, active).await;
+            }
             return;
         }
         tokio::select! {
@@ -1090,6 +1097,7 @@ impl Leader {
             tokio::spawn(swap_programs(
                 Arc::clone(&self.updates),
                 Arc::clone(&self.replicas),
+                Arc::clone(&self.wal),
                 number,
                 Program::of(&next.engine),
                 built,
