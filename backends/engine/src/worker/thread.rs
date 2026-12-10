@@ -678,6 +678,14 @@ impl Thread {
                 self.captured(generation, key)?;
                 Ok(done)
             }
+            Job::InstallCold {
+                generation,
+                key,
+                install,
+            } => {
+                self.install_cold(generation, key, install)?;
+                Ok(done)
+            }
             Job::SwitchBuckets(number, keys) => {
                 self.switch_buckets(number, &keys)?;
                 Ok(done)
@@ -864,14 +872,11 @@ impl Thread {
         // stamped it with.
         self.runners[index].graphs().stamp(batch.kernels);
 
-        // If a batch hits an uncaptured bucket, capture it on demand on this rank's capture thread
-        // before entering `start()` / `execute()` so all TP ranks enter `Graphs::replay` and
-        // `LaunchBarrier` in lockstep.
-        if forwards(&batch)
-            && !empty(&batch)
-            && let Err(error) = self.ensure_captured(index, &batch)
-        {
-            return Err(self.failed(error, sequence, copies.copies));
+        // If a batch hits an uncaptured cold bucket, schedule deduplicated asynchronous background
+        // capture + off-thread instantiation and execute this step immediately via non-blocking
+        // eager (`LaunchBarrier::enter_consensus` / `Graphs::eager`).
+        if forwards(&batch) && !empty(&batch) {
+            self.enqueue_cold_captures(index, &batch);
         }
 
         // A numbered batch whose work runs on beyond its runner's call (host work on a thread
@@ -1370,36 +1375,124 @@ impl Thread {
             .ok_or(Error::State("the worker's capture thread has stopped"))
     }
 
-    /// Ensures every bucket needed to replay `batch` on runner `index` is installed before `start`/
-    /// `execute`. If a cold bucket has not yet been captured by background warm-up, captures it on
-    /// demand via `Capturer::capture_now`.
-    fn ensure_captured(&mut self, index: usize, batch: &ScheduleOutput) -> Result<bool> {
+    /// Flushes any LRU or `evict_unused*` graph evictions from `graphs` into `readiness` so
+    /// cross-rank `ColdReady` never mistakes an evicted bucket for still-ready. Zero-lock when no
+    /// eviction occurred since the previous drain.
+    fn sync_evicted(
+        readiness: &capture::Readiness,
+        index: usize,
+        graphs: &crate::runner::graphs::Graphs,
+    ) {
+        for (generation, evicted) in graphs.take_evicted() {
+            readiness.mark_evicted(generation, &(index, evicted));
+        }
+    }
+
+    /// Schedules deduplicated asynchronous background capture + off-thread instantiation for any
+    /// uncaptured cold bucket(s) required by `batch` without blocking the serving worker thread.
+    fn enqueue_cold_captures(&mut self, index: usize, batch: &ScheduleOutput) {
+        Self::sync_evicted(&self.readiness, index, self.runners[index].graphs());
+        if let Some((_, reshaped)) = self.runners[index].reshaped() {
+            Self::sync_evicted(&self.readiness, index, reshaped);
+        }
         let missing = self.runners[index].missing_buckets(batch);
         if missing.is_empty() {
-            return Ok(false);
+            return;
         }
+        let capturer = match self.capturer() {
+            Ok(capturer) => capturer,
+            Err(error) => {
+                let reason = error.to_string();
+                for (bucket, target_gen) in missing {
+                    self.readiness
+                        .fail_cold_capture(target_gen, &(index, bucket), reason.clone());
+                }
+                return;
+            }
+        };
         let serving_gen = self.serving().ok();
         for (bucket, target_gen) in missing {
-            let kernels = self.kernels.get(&target_gen).cloned().ok_or_else(|| {
-                Error::Invariant(format!(
-                    "on-demand capture for bucket {bucket} names generation {target_gen}, which \
-                     the worker does not hold"
-                ))
-            })?;
+            let key = (index, bucket);
+            let Some(kernels) = self.kernels.get(&target_gen).cloned() else {
+                let reason = format!(
+                    "cold bucket {} names generation {target_gen}, which the worker does not hold",
+                    key.1
+                );
+                tracing::warn!(
+                    device = ?self.device,
+                    runner = index,
+                    bucket = %key.1,
+                    generation = target_gen,
+                    "cold bucket names generation not held by worker; running eagerly"
+                );
+                self.readiness.fail_cold_capture(target_gen, &key, reason);
+                continue;
+            };
             let serving = serving_gen
                 .as_ref()
                 .filter(|s| s.number() != target_gen)
                 .cloned();
-            let key = (index, bucket.clone());
-            let graph =
-                self.capturer()?
-                    .capture_now(target_gen, kernels, serving, key.clone(), false)?;
-            self.runners[index]
-                .graphs()
-                .install_on_demand(&bucket, target_gen, graph)?;
-            self.readiness.ready(target_gen, key);
+            if let Err(error) =
+                capturer.enqueue_cold_capture(target_gen, kernels, serving, key, false)
+            {
+                tracing::warn!(
+                    device = ?self.device,
+                    runner = index,
+                    generation = target_gen,
+                    %error,
+                    "failed to schedule background cold capture; step will run eagerly"
+                );
+            }
         }
-        Ok(true)
+    }
+
+    /// Installs (when `install == true`) or discards (when `install == false`) an asynchronously
+    /// captured, pre-instantiated cold bucket graph for `(number, key)`.
+    fn install_cold(&mut self, number: u64, key: Key, install: bool) -> Result<()> {
+        if !install {
+            self.readiness.discard_cold(number, &key);
+            return Ok(());
+        }
+        let Some(graph) = self.readiness.take_cold_for_install(number, &key) else {
+            return Ok(());
+        };
+        let (index, bucket) = key.clone();
+        let runner = self.runners.get(index).ok_or_else(|| {
+            Error::Invariant(format!(
+                "cold capture names runner {index}, and the worker holds {}",
+                self.runners.len()
+            ))
+        })?;
+        let installed = match runner.reshaped() {
+            Some((shaped, graphs)) if shaped == number => {
+                let res = graphs.install_on_demand(&bucket, number, graph);
+                Self::sync_evicted(&self.readiness, index, graphs);
+                res
+            }
+            _ => {
+                let graphs = runner.graphs();
+                let res = graphs.install_on_demand(&bucket, number, graph);
+                Self::sync_evicted(&self.readiness, index, graphs);
+                res
+            }
+        };
+        match installed {
+            Ok(()) => {
+                self.readiness.ready(number, key);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    device = ?self.device,
+                    runner = index,
+                    %bucket,
+                    generation = number,
+                    %error,
+                    "dropping stale cold-captured graph that no longer matches serving \
+                     generation"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Warms up: hands the active startup buckets of each runner to the capture thread under the
@@ -1461,10 +1554,19 @@ impl Thread {
     ///   that profiled them; every other bucket keeps its graph.
     fn prepare(&mut self, next: &Arc<Generation>, change: Change) -> Result<()> {
         let number = next.number();
-        // Cancel any still-running background cold capture of an older serving generation through
-        // `CaptureCoordinator` so it stops before this generation's preparation starts and cannot
-        // install stale graphs later.
+        // Cancel any still-running background cold capture of an older serving generation and
+        // pause cold captures for `< number` while `number` prepares. If preparation fails before
+        // publishing `number`, restore cold capture eligibility for the serving generation.
         self.capturer()?.cancel_background_older_than(number);
+        let result = self.prepare_inner(next, change);
+        if result.is_err() {
+            self.readiness.resume_cold_after_rollback(number);
+        }
+        result
+    }
+
+    fn prepare_inner(&mut self, next: &Arc<Generation>, change: Change) -> Result<()> {
+        let number = next.number();
         let serving = self.serving()?;
 
         let (reshape, mut replacement) = match change {
@@ -1631,9 +1733,9 @@ impl Thread {
             // Only evict unused (`uses == 0`) buckets that genuinely require full recapture,
             // preserving unchanged (`Kept`) and zero-recapture (`Nodes`) graphs hot.
             if !captured.is_empty() {
-                let evicted = self.runners[index]
-                    .graphs()
-                    .evict_unused_matching(|bucket| captured.contains(bucket));
+                let graphs = self.runners[index].graphs();
+                let evicted = graphs.evict_unused_matching(|bucket| captured.contains(bucket));
+                Self::sync_evicted(&self.readiness, index, graphs);
                 for bucket in &evicted {
                     captured.remove(bucket);
                     held.remove(bucket);
@@ -1784,6 +1886,7 @@ impl Thread {
             if !needs_recapture.is_empty() {
                 let evicted =
                     graphs.evict_unused_matching(|bucket| needs_recapture.contains(bucket));
+                Self::sync_evicted(&self.readiness, index, graphs);
                 for bucket in &evicted {
                     changed.remove(bucket);
                     retarget_maps.remove(bucket);
@@ -1851,6 +1954,7 @@ impl Thread {
             // only recapture active buckets; evicted buckets capture on demand if ever needed.
             let graphs = runner.graphs();
             let _ = graphs.evict_unused();
+            Self::sync_evicted(&self.readiness, index, graphs);
             let uses = graphs.uses_snapshot();
             let mut held: BTreeMap<Bucket, crate::runner::graphs::Launches> = graphs
                 .held()
@@ -2172,6 +2276,7 @@ impl Thread {
         // capture-thread renewal failure can never leak superseded generations or readiness entries.
         if committed.is_ok() {
             self.kernels.retain(|held, _| *held >= number);
+            self.readiness.commit_generation(number);
             self.readiness.forget(number);
         }
         self.queue.set_functions(self.served_functions());
@@ -2326,6 +2431,7 @@ impl Thread {
         if !serves {
             self.kernels.remove(&number);
             self.readiness.forget(number);
+            self.readiness.resume_cold_after_rollback(number);
         }
         self.queue.set_functions(self.served_functions());
         rolled_back

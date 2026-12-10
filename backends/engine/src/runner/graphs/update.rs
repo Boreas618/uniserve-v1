@@ -347,6 +347,10 @@ pub(super) struct State {
     /// in `Phase::Steady`, the least-recently-used serving graph is deterministically evicted and
     /// parked behind a non-blocking stream event.
     pub(super) max_resident_graphs: Option<usize>,
+    /// `(generation, bucket)` pairs evicted from `graphs` (via `max_resident_graphs` LRU or
+    /// `evict_unused_matching`), drained by `worker::Thread` so `Readiness` does not treat a
+    /// subsequently evicted bucket as already ready for cross-rank cold synchronization.
+    pub(super) evicted_ready: Vec<(u64, Bucket)>,
     /// The input buffer: page-locked for graphs that serve or plan, and made at the first
     /// use over ordinary host memory for graphs that hold no device or capture beside.
     pub(super) buffer: Option<InputBuffer>,
@@ -987,7 +991,8 @@ impl Graphs {
                         let _ = state.lifecycle.return_leases(gid);
                     }
                     state.last_used.remove(&victim);
-                    if let Some(evicted) = state.graphs.remove(&(victim, serving)) {
+                    if let Some(evicted) = state.graphs.remove(&(victim.clone(), serving)) {
+                        state.evicted_ready.push((serving, victim));
                         parked_evicted.push((evicted, launched));
                     }
                 }
@@ -1036,6 +1041,23 @@ impl Graphs {
         // Dense interned bucket ids start at 0, so `BucketId::MAX` is guaranteed un-interned.
         let bid = state.lookup_bucket(bucket).unwrap_or(BucketId::MAX);
         state.lifecycle.needs_capture(bid, state.stamp)
+    }
+
+    /// Drains any `(generation, bucket)` pairs evicted by LRU or `evict_unused_matching` since
+    /// the last call so `Readiness` clears their cold-readiness cache.
+    pub(crate) fn take_evicted(&self) -> Vec<(u64, Bucket)> {
+        std::mem::take(&mut self.state.borrow_mut().evicted_ready)
+    }
+
+    /// Records a meta-graph replay in CPU unit tests, updating `uses` and `last_used` identically
+    /// to GPU `replay` so `evict_unused` and LRU eviction observe realistic usage.
+    #[cfg(test)]
+    pub(crate) fn record_replay(&self, bucket: &Bucket) {
+        let mut state = self.state.borrow_mut();
+        *state.uses.entry(bucket.clone()).or_default() += 1;
+        state.lru_tick = state.lru_tick.saturating_add(1);
+        let tick = state.lru_tick;
+        state.last_used.insert(bucket.clone(), tick);
     }
 
     /// Number of distinct buckets currently holding at least one graph at or below the serving
@@ -1575,6 +1597,7 @@ impl Graphs {
             if state.lifecycle.drop_graph(gid).is_ok() {
                 let _ = state.lifecycle.return_leases(gid);
                 if let Some(graph) = state.graphs.remove(&(bucket.clone(), serving)) {
+                    state.evicted_ready.push((serving, bucket.clone()));
                     dropped.push(graph);
                 }
                 evicted.push(bucket);
@@ -1776,6 +1799,110 @@ impl Graphs {
             (slot, copy_bytes, step),
             launch_permit,
         )
+    }
+
+    /// Issues the step [`Graphs::prepare_inputs`] prepared for `bucket`, choosing deterministically
+    /// across all local collective ranks between CUDA graph replay and eager execution through
+    /// [`super::barrier::LaunchBarrier::enter_consensus`].
+    ///
+    /// When `force_eager` is `false` and `bucket` has an installed graph for the batch's generation
+    /// stamp, this rank votes [`super::barrier::StepExecution::GraphLaunch`] (refreshing any
+    /// invalidated executable before entering the barrier); otherwise it votes
+    /// [`super::barrier::StepExecution::Eager`]. If any local rank in the collective barrier votes
+    /// eager (for example while its background cold capture is still in flight), every rank runs
+    /// eager together under `CAPTURE_PLAN_GATE (Side B) -> GATE (Side A)` without aborting or
+    /// splitting collective modes.
+    pub(crate) fn launch_step(
+        &self,
+        runner: &dyn super::Forward,
+        bucket: &Bucket,
+        force_eager: bool,
+    ) -> Result<Vec<Tensor>> {
+        use super::barrier::StepExecution;
+
+        let cuda = self.cuda()?;
+        let (slot, generation, copy_bytes) = self.take_prepared(bucket)?;
+
+        let mut replay_key = match (force_eager, generation) {
+            (false, Some(generation)) => Some((bucket.clone(), generation)),
+            _ => None,
+        };
+        if let Some(key) = &replay_key
+            && self.replay_needs_refresh(key)?
+        {
+            self.refresh_for_replay(cuda.stream.device(), key)?;
+        }
+        let backend_dev = if replay_key.is_some() {
+            Some(backend(&cuda.stream)?)
+        } else {
+            None
+        };
+
+        let (step, align) = {
+            let mut state = self.state.borrow_mut();
+            (state.step.take(), state.align_step.take())
+        };
+        let barrier = self
+            .launch_barrier
+            .borrow()
+            .as_ref()
+            .map(|(barrier, _)| Arc::clone(barrier));
+        let requested = if replay_key.is_some() {
+            StepExecution::GraphLaunch
+        } else {
+            StepExecution::Eager
+        };
+        let (launch_permit, resolved) = match (align, barrier) {
+            (Some(align), Some(barrier)) => {
+                let (permit, mode) = barrier.enter_consensus(align, requested)?;
+                (Some(permit), mode)
+            }
+            _ => (None, requested),
+        };
+
+        match resolved {
+            StepExecution::GraphLaunch => {
+                let key = replay_key.take().ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "collective launch barrier resolved GraphLaunch for uncaptured bucket \
+                         {bucket}"
+                    ))
+                })?;
+                let backend_dev = backend_dev.ok_or_else(|| {
+                    Error::Invariant("missing CUDA backend device for graph replay".into())
+                })?;
+                self.launch_prepared(
+                    cuda,
+                    &*backend_dev,
+                    key,
+                    (slot, copy_bytes, step),
+                    launch_permit,
+                )
+            }
+            StepExecution::Eager => self.launch_eager_prepared(
+                cuda,
+                runner,
+                bucket,
+                (slot, copy_bytes, step),
+                launch_permit,
+            ),
+        }
+    }
+
+    /// Checks whether `key`'s installed graph executable needs instantiation or renewal without
+    /// consuming step/alignment state.
+    fn replay_needs_refresh(&self, key: &(Bucket, u64)) -> Result<bool> {
+        let state = self.state.borrow();
+        let graph = state.graphs.get(key).ok_or_else(|| {
+            Error::Invariant(format!(
+                "bucket {} has no graph of generation {} to replay",
+                key.0, key.1
+            ))
+        })?;
+        let (Some(executable), true) = (graph.executable.as_ref(), state.buffer.is_some()) else {
+            return Err(Error::State("the graph holds no executable to replay"));
+        };
+        Ok(executable.needs_refresh())
     }
 
     /// Extracts `(needs_refresh, step, align_step)` for `key` while verifying the graph and input
@@ -2092,6 +2219,7 @@ impl State {
             lru_tick: 0,
             last_used: HashMap::new(),
             max_resident_graphs: None,
+            evicted_ready: Vec::new(),
             buffer,
             prepared: None,
             step: None,

@@ -113,6 +113,7 @@ enum Activity {
     Capture,
     Prepare(u64),
     Captured(u64, usize, Bucket),
+    InstallCold(u64, usize, Bucket),
     SwitchBuckets(u64, usize),
     Switch(u64),
     Commit(u64),
@@ -133,6 +134,9 @@ impl Activity {
             Job::Capture { .. } => Self::Capture,
             Job::Prepare(next, _) => Self::Prepare(next.number()),
             Job::Captured { generation, key } => Self::Captured(*generation, key.0, key.1.clone()),
+            Job::InstallCold {
+                generation, key, ..
+            } => Self::InstallCold(*generation, key.0, key.1.clone()),
             Job::SwitchBuckets(number, keys) => Self::SwitchBuckets(*number, keys.len()),
             Job::Switch(number) => Self::Switch(*number),
             Job::Commit(number) => Self::Commit(*number),
@@ -166,6 +170,11 @@ impl Activity {
             Self::Prepare(number) => format!("preparing generation {number}"),
             Self::Captured(generation, runner, bucket) => {
                 format!("installing bucket {bucket} of runner {runner} for generation {generation}")
+            }
+            Self::InstallCold(generation, runner, bucket) => {
+                format!(
+                    "installing cold bucket {bucket} of runner {runner} for generation {generation}"
+                )
             }
             Self::SwitchBuckets(number, count) => {
                 format!("switching {count} buckets to generation {number}")

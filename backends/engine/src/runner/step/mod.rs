@@ -1456,8 +1456,11 @@ impl ModelRunner {
         let shape = Self::effective_shape(batch);
 
         // The deployment's runner decides how the step executes: by a graph it captured, or
-        // now at the smallest prepared shape that holds it. A member of an expert union replays
-        // the capacity class its members agree, which is the base's.
+        // now at the smallest prepared shape that holds it. If the chosen graph bucket is still
+        // cold (background capture in flight), fall back to that prepared bucket so `launch_step`
+        // runs this step eagerly without blocking while subsequent hits replay the graph once
+        // installed. A member of an expert union replays the capacity class its members agree,
+        // which is the base's.
         self.eager.set(false);
         if let Some(decision) = self.decide_policy(batch, &shape, true)? {
             return match decision {
@@ -1466,19 +1469,22 @@ impl ModelRunner {
                         bucket.holds(&shape)
                             && policy::shape(bucket).is_some_and(|held| held == graph)
                     };
-                    match self.active.graphs.select(replays) {
-                        Some(bucket) => Ok(bucket),
-                        // The graph's shape holds the batch and the worker has not captured
-                        // it yet: the base's state, not the runner's choice.
-                        None if self.active.buckets.iter().any(replays) => Err(Error::State(
-                            "the bucket of the graph the runner replays is not captured",
-                        )),
-                        None => Err(Error::Invalid(format!(
-                            "the deployment's runner replays its graph of `{}` at {} tokens and \
-                             {} requests for batch {}, which that graph does not hold",
-                            graph.function, graph.tokens, graph.requests, batch.id.0
-                        ))),
-                    }
+                    // Select deterministically from the static prepared bucket ladder (never from
+                    // the mutable per-rank `Graphs` table) so sibling collective ranks always agree
+                    // on the exact bucket shape while asynchronous cold captures install.
+                    self.active
+                        .buckets
+                        .iter()
+                        .filter(|bucket| replays(bucket))
+                        .min()
+                        .cloned()
+                        .ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "the deployment's runner replays its graph of `{}` at {} tokens \
+                                 and {} requests for batch {}, which that graph does not hold",
+                                graph.function, graph.tokens, graph.requests, batch.id.0
+                            ))
+                        })
                 }
                 Decision::Execute => {
                     self.eager.set(true);
@@ -1499,27 +1505,18 @@ impl ModelRunner {
             };
         }
 
-        self.active
-            .graphs
-            .select(|bucket| bucket.holds(&shape))
-            .ok_or_else(|| {
-                let stated = &self.active.config.buckets;
-
-                match stated.select(&shape) {
-                    Some(bucket) => Error::State(match bucket.is_decode() {
-                        true => "a progress bucket that holds the batch is not captured",
-                        false => "a prefill bucket that holds the batch is not captured",
-                    }),
-                    None => {
-                        let (rows, tokens) = stated.bounds();
-                        Error::Invalid(format!(
-                            "no bucket holds {shape}: the runner's buckets top at {rows} rows \
-                             and {tokens} tokens, and a batch past that bound is admitted as \
-                             smaller ones"
-                        ))
-                    }
-                }
-            })
+        // Always select from the static prepared bucket ladder rather than `Graphs::select`: if a
+        // larger bucket is already warm while a smaller bucket is still capturing asynchronously,
+        // inspecting `Graphs` could pick different bucket sizes on sibling TP ranks and deadlock
+        // NCCL collectives. `Graphs::launch_step` decides Graph vs Eager consensus on the chosen
+        // bucket.
+        self.active.buckets.select(&shape).ok_or_else(|| {
+            let (rows, tokens) = self.active.config.buckets.bounds();
+            Error::Invalid(format!(
+                "no bucket holds {shape}: the runner's buckets top at {rows} rows and {tokens} \
+                 tokens, and a batch past that bound is admitted as smaller ones"
+            ))
+        })
     }
 
     /// The calls of `batch` refused for a staged token whose entry may not be written
@@ -1693,17 +1690,18 @@ impl ModelRunner {
                         batch.id.0
                     ))
                 })?;
-            let bucket = at_capacity(&self.active.graphs, &join_bucket, agreed)?;
+            let bucket = at_capacity(&self.active.buckets, &join_bucket, agreed)?;
             if let (Some(member), Some(stream)) = (self.union.as_mut(), &self.stream) {
                 member.write(agreed.capacity, stream)?;
             }
 
+            let writer = self.writer(&bucket);
             self.active
                 .graphs
-                .prepare_inputs(&*self, &bucket, |columns| self.join_inputs(columns))?;
+                .prepare_inputs(writer, &bucket, |columns| self.join_inputs(columns))?;
 
             let launched = Instant::now();
-            self.active.graphs.replay(&bucket)?;
+            self.active.graphs.launch_step(writer, &bucket, false)?;
             Ok(launched)
         })()
         .inspect_err(|_| self.active.graphs.abort_pending_launch(None))?;
