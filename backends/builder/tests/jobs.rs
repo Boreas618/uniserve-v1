@@ -6,7 +6,8 @@
 
 use std::path::Path;
 
-use builder::{Cache, File, Jobs, Request, Source, Target, Value};
+use builder::{Cache, File, Jobs, Request, Target};
+use hlse::compute::{Source, Value};
 use proto::config::BuilderConfig;
 
 const FILES: &[File] = &[File {
@@ -25,7 +26,7 @@ def scale_kernel(x_ptr, y_ptr, n, factor, BLOCK: tl.constexpr):
 "#,
 }];
 
-const SOURCE: Source = Source::Triton {
+const SOURCE: Source<&'static str, &'static [File]> = Source::Triton {
     files: FILES,
     module: "scale",
     kernel: "scale_kernel",

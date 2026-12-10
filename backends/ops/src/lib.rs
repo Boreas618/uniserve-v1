@@ -34,8 +34,8 @@ pub mod allocator {
 pub mod compute {
     pub(crate) use crate::dispatch::module_named;
     pub use crate::dispatch::{
-        Arg, Constant, File, Module, Named, NamedFile, Source, StagedModule, Value, device, finish,
-        launch, load, load_staged, loads_modules, module_message, request, stage, start, workspace,
+        Arg, Module, StagedModule, device, finish, launch, load, load_staged, loads_modules,
+        module_message, request, stage, start, workspace,
     };
     pub use crate::sources::{Sources, Text};
 }

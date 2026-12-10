@@ -51,30 +51,25 @@ impl Converter {
         sources: &ops::compute::Sources,
         device: DeviceId,
     ) -> Result<Self> {
-        let file = |path: &'static str| -> Result<builder::File<std::borrow::Cow<'static, str>>> {
+        let file = |path: &'static str| -> Result<builder::File<String>> {
             let text = sources
                 .file(PACKAGE, &format!("sequence/gather_runs/{path}"))
                 .map_err(|error| Error::Invalid(format!("the gather of runs' sources: {error}")))?;
             Ok(builder::File {
-                path: path.into(),
-                text: text.text.to_string().into(),
+                path: path.to_owned(),
+                text: text.text.to_string(),
             })
         };
-        let source = builder::Source::Cuda {
+        let source = hlse::compute::Source::Cuda {
             files: vec![file("build.py")?, file("gather_runs.cu")?],
-            module: "build".into(),
+            module: "build".to_owned(),
         };
-        let requests: Vec<(builder::OwnedSource, Vec<builder::OwnedConstant>)> = UNITS
+        let variants: Vec<_> = UNITS
             .iter()
-            .map(|(_, function)| {
-                (
-                    source.clone(),
-                    vec![("function".into(), (*function).into())],
-                )
-            })
+            .map(|(_, function)| vec![("function".to_owned(), (*function).into())])
             .collect();
         let images = compiler
-            .images(device, &requests)
+            .images(device, &source, &variants)
             .map_err(|error| Error::Invalid(format!("compiling the gather of runs: {error:#}")))?;
 
         Ok(Self { images })

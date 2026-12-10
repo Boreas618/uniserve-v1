@@ -517,19 +517,17 @@ impl ModelRunner {
         use crate::profiling::markers::{constants, source};
 
         let source = source(sources)?;
-        let sources = [
-            (source.clone(), constants("stamp")),
-            (source, constants("clock")),
-        ];
+        let variants = [constants("stamp"), constants("clock")];
         let slot_ctx = crate::process::control::host::EpochContext::current();
         let compiled = std::thread::scope(|scope| {
             let handles: Vec<_> = self
                 .devices
                 .iter()
                 .map(|&device| {
-                    let sources = &sources;
+                    let source = &source;
+                    let variants = &variants;
                     slot_ctx.spawn_scoped(scope, move || {
-                        let images = compiler.images(device, sources)?;
+                        let images = compiler.images(device, source, variants)?;
                         let kernels = crate::profiling::markers::Kernels {
                             stamp: Arc::clone(&images[0]),
                             clock: Arc::clone(&images[1]),
