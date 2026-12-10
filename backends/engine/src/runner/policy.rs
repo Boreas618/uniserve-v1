@@ -681,4 +681,41 @@ mod tests {
         let captured = backend.call(&mut handles, 0, 0, &capture(&prepared).unwrap());
         assert!(captured.is_ok(), "{captured:?}");
     }
+
+    #[test]
+    fn large_prefill_above_decode_ladder_stays_policy_captured_and_replayed() {
+        let decode_small = Bucket::decode(1, true);
+        let decode_max = Bucket::strided("verify", 64, 4, true); // 256 tokens
+        let prefill_512 = Bucket::step("prefill", crate::batch::StepMode::PREFILL_GREEDY, 8, 512);
+        let prefill_1024 = Bucket::step("prefill", crate::batch::StepMode::PREFILL_GREEDY, 8, 1024);
+        let buckets = [
+            decode_small,
+            decode_max,
+            prefill_512.clone(),
+            prefill_1024.clone(),
+        ];
+
+        let mut policy = open_policy(buckets.iter());
+        assert!(
+            policy.captures(&prefill_512),
+            "512-token prefill above 256-token decode ladder must remain graph-captured"
+        );
+        assert!(
+            policy.captures(&prefill_1024),
+            "1024-token prefill above 256-token decode ladder must remain graph-captured"
+        );
+
+        let requests = [proto::request::RequestId(1), proto::request::RequestId(2)];
+        let d512 = policy.run("prefill", 512, &requests, 10).unwrap();
+        assert_eq!(
+            d512.of("prefill", 10).unwrap(),
+            Decision::Replay(shape(&prefill_512).unwrap())
+        );
+
+        let d1024 = policy.run("prefill", 1024, &requests, 11).unwrap();
+        assert_eq!(
+            d1024.of("prefill", 11).unwrap(),
+            Decision::Replay(shape(&prefill_1024).unwrap())
+        );
+    }
 }

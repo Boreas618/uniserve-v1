@@ -718,7 +718,7 @@ impl Forward for ModelRunner {
         self.active
             .buckets
             .capture_order()
-            .filter(|bucket| policy.captures(bucket) && !self.prefers_eager(bucket))
+            .filter(|bucket| policy.captures(bucket))
             .cloned()
             .collect()
     }
@@ -728,7 +728,7 @@ impl Forward for ModelRunner {
         self.active
             .buckets
             .capture_order()
-            .filter(|bucket| !policy.captures(bucket) || self.prefers_eager(bucket))
+            .filter(|bucket| !policy.captures(bucket))
             .cloned()
             .chain(self.settle_buckets())
             .collect()
@@ -813,7 +813,6 @@ impl Runner for ModelRunner {
                 && let Some(bucket) = self.active.buckets.iter().find(|bucket| {
                     bucket.holds(&shape) && policy::shape(bucket).is_some_and(|held| held == graph)
                 })
-                && !self.prefers_eager(bucket)
                 && let Some(generation) = self.active.graphs.needs_capture(bucket)
             {
                 return vec![(bucket.clone(), generation)];
@@ -823,7 +822,6 @@ impl Runner for ModelRunner {
 
         if self.union.is_none() {
             if let Some(bucket) = self.active.config.buckets.select(&shape)
-                && !self.prefers_eager(&bucket)
                 && let Some(generation) = self.active.graphs.needs_capture(&bucket)
             {
                 return vec![(bucket, generation)];
