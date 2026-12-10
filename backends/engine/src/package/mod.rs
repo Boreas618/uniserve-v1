@@ -335,6 +335,15 @@ impl CheckpointRegistry {
         key: CheckpointCacheKey,
         open: impl Fn() -> weights::Result<weights::Checkpoint>,
     ) -> weights::Result<Arc<weights::Checkpoint>> {
+        self.resolve_checked(key, open, weights::Checkpoint::is_current)
+    }
+
+    fn resolve_checked(
+        &self,
+        key: CheckpointCacheKey,
+        open: impl Fn() -> weights::Result<weights::Checkpoint>,
+        is_current: impl Fn(&weights::Checkpoint) -> bool,
+    ) -> weights::Result<Arc<weights::Checkpoint>> {
         loop {
             let mut slots = lock(&self.slots);
             // Prune expired weak references opportunistically so retired checkpoints leave no
@@ -347,15 +356,26 @@ impl CheckpointRegistry {
             match slots.get(&key) {
                 Some(CheckpointSlot::Ready(weak)) => {
                     if let Some(existing) = weak.upgrade() {
-                        if existing.is_current() {
+                        let checked = Weak::clone(weak);
+                        // Release the global registry lock before stat'ing shard files on disk so
+                        // concurrent opens and cache hits never stall behind filesystem I/O.
+                        drop(slots);
+                        if is_current(&existing) {
                             return Ok(existing);
                         }
-                        // A shard changed on disk without altering the root/index files: drop the
-                        // stale weak entry and reopen cleanly.
-                        slots.remove(&key);
-                    } else {
-                        slots.remove(&key);
+                        // A shard changed on disk without altering the root/index files: re-lock
+                        // and remove only if the slot still points to the exact stale checkpoint we
+                        // checked, so a concurrently installed fresher checkpoint is never evicted.
+                        let mut slots = lock(&self.slots);
+                        if matches!(
+                            slots.get(&key),
+                            Some(CheckpointSlot::Ready(current)) if Weak::ptr_eq(current, &checked)
+                        ) {
+                            slots.remove(&key);
+                        }
+                        continue;
                     }
+                    slots.remove(&key);
                 }
                 Some(CheckpointSlot::Loading) => {
                     let _guard = self
@@ -1926,6 +1946,155 @@ mod tests {
         // weak registry entry to reclaim its mmaps and file descriptors automatically.
         drop(scope);
         assert!(!super::checkpoint_registry().contains_live(&key));
+    }
+
+    fn write_test_checkpoint(dir: &std::path::Path, bytes: &[u8]) {
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert(
+            "w".to_owned(),
+            safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![bytes.len()], bytes)
+                .unwrap(),
+        );
+        std::fs::write(dir.join("config.json"), r#"{"architectures":["M"]}"#).unwrap();
+        safetensors::serialize_to_file(&tensors, None, &dir.join("model.safetensors")).unwrap();
+    }
+
+    /// `CheckpointRegistry::resolve` must drop the global `slots` mutex before executing
+    /// `is_current()` so concurrent resolves on the same or other checkpoints proceed without
+    /// waiting on filesystem `stat()` calls.
+    #[test]
+    fn checkpoint_registry_checks_freshness_outside_slots_lock() {
+        use std::sync::{Arc, Barrier};
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        write_test_checkpoint(dir_a.path(), &[1, 2, 3, 4]);
+        write_test_checkpoint(dir_b.path(), &[5, 6, 7, 8]);
+
+        let registry = Arc::new(super::CheckpointRegistry::new());
+        let key_a = super::CheckpointCacheKey::of(dir_a.path(), None, None);
+        let key_b = super::CheckpointCacheKey::of(dir_b.path(), None, None);
+
+        // Seed `key_a` and keep a strong reference alive so the next resolve hits `Ready`.
+        let seeded_a = registry
+            .resolve(key_a.clone(), || weights::Checkpoint::open(dir_a.path()))
+            .unwrap();
+
+        let entered_check = Arc::new(Barrier::new(2));
+        let release_check = Arc::new(Barrier::new(2));
+
+        let reg_a = Arc::clone(&registry);
+        let key_a_thread = key_a.clone();
+        let path_a = dir_a.path().to_path_buf();
+        let entered_a = Arc::clone(&entered_check);
+        let release_a = Arc::clone(&release_check);
+        let handle = std::thread::spawn(move || {
+            reg_a
+                .resolve_checked(
+                    key_a_thread,
+                    || weights::Checkpoint::open(&path_a),
+                    |cp| {
+                        entered_a.wait();
+                        release_a.wait();
+                        cp.is_current()
+                    },
+                )
+                .unwrap()
+        });
+
+        // Wait until thread A is inside `is_current()`. If `slots` were still locked, both
+        // resolves below would deadlock before reaching `release_check.wait()`.
+        entered_check.wait();
+        let resolved_b = registry
+            .resolve(key_b, || weights::Checkpoint::open(dir_b.path()))
+            .unwrap();
+        let resolved_a_concurrent = registry
+            .resolve(key_a, || weights::Checkpoint::open(dir_a.path()))
+            .unwrap();
+        release_check.wait();
+
+        let resolved_a = handle.join().unwrap();
+        assert!(Arc::ptr_eq(&seeded_a, &resolved_a));
+        assert!(Arc::ptr_eq(&seeded_a, &resolved_a_concurrent));
+        assert_eq!(resolved_b.read("w").unwrap(), vec![5, 6, 7, 8]);
+    }
+
+    /// When two threads observe a stale checkpoint outside the lock, the thread that loses the
+    /// race must verify `Weak::ptr_eq` after re-locking so it never evicts the fresher checkpoint
+    /// installed concurrently, and instead loops to adopt that fresher checkpoint without reopening.
+    #[test]
+    fn checkpoint_registry_stale_eviction_preserves_concurrent_fresh_slot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        write_test_checkpoint(dir.path(), &[1, 2, 3, 4]);
+
+        let registry = Arc::new(super::CheckpointRegistry::new());
+        let key = super::CheckpointCacheKey::of(dir.path(), None, None);
+        let opens = Arc::new(AtomicUsize::new(0));
+
+        let open_counted = {
+            let opens = Arc::clone(&opens);
+            let path = dir.path().to_path_buf();
+            move || {
+                opens.fetch_add(1, Ordering::SeqCst);
+                weights::Checkpoint::open(&path)
+            }
+        };
+
+        let v1 = registry.resolve(key.clone(), &open_counted).unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // Replace shard on disk so `v1` is stale while keeping `v1` alive (strong_count > 0).
+        write_test_checkpoint(dir.path(), &[9, 8, 7, 6, 5, 4]);
+        let v1_weak = Arc::downgrade(&v1);
+
+        let paused_on_v1 = Arc::new(Barrier::new(2));
+        let v2_installed = Arc::new(Barrier::new(2));
+
+        let reg_a = Arc::clone(&registry);
+        let key_a = key.clone();
+        let opens_a = Arc::clone(&opens);
+        let path_a = dir.path().to_path_buf();
+        let paused_a = Arc::clone(&paused_on_v1);
+        let resume_a = Arc::clone(&v2_installed);
+        let handle = std::thread::spawn(move || {
+            reg_a
+                .resolve_checked(
+                    key_a,
+                    || {
+                        opens_a.fetch_add(1, Ordering::SeqCst);
+                        weights::Checkpoint::open(&path_a)
+                    },
+                    |cp| {
+                        if std::ptr::eq(std::ptr::from_ref(cp), v1_weak.as_ptr()) {
+                            paused_a.wait();
+                            resume_a.wait();
+                            return false;
+                        }
+                        cp.is_current()
+                    },
+                )
+                .unwrap()
+        });
+
+        // Wait until thread A has upgraded `v1`, dropped `slots`, and entered `is_current(v1)`.
+        paused_on_v1.wait();
+
+        // Thread B sees `v1` is stale, evicts `v1`, opens `v2`, and installs `Ready(v2)`.
+        let v2 = registry.resolve(key.clone(), &open_counted).unwrap();
+        assert!(!Arc::ptr_eq(&v1, &v2));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert_eq!(v2.read("w").unwrap(), vec![9, 8, 7, 6, 5, 4]);
+
+        // Now let thread A report `v1` stale: its `Weak::ptr_eq` check must preserve `v2` and
+        // its retry loop must adopt `v2` without triggering a third open.
+        v2_installed.wait();
+        let resolved_a = handle.join().unwrap();
+        assert!(Arc::ptr_eq(&v2, &resolved_a));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert!(registry.contains_live(&key));
     }
 
     #[test]
