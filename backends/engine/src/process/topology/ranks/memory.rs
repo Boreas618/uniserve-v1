@@ -481,25 +481,25 @@ impl ModelRunner {
 }
 
 /// Slab cell byte size matching the built-in slab allocator (`packages/allocators/src/slab`):
-/// the fewest `GRANULARITY` slabs, from those of the largest aligned page size, that every page
+/// the fewest `slab`-byte granules, from those of the largest aligned page size, that every page
 /// size divides to within 1/64.
-fn slab_cell_bytes(sizes: &[u64]) -> u64 {
-    const SLAB: u64 = hlse::allocator::GRANULARITY;
+fn slab_cell_bytes(sizes: &[u64], slab: u64) -> u64 {
+    let slab = slab.max(1);
 
     let Some(&largest) = sizes.iter().max() else {
-        return SLAB;
+        return slab;
     };
     let least = {
-        let base = largest.div_ceil(SLAB);
+        let base = largest.div_ceil(slab);
         (base..base.saturating_add(64))
             .find(|&span| {
-                let bytes = span.saturating_mul(SLAB);
+                let bytes = span.saturating_mul(slab);
                 (bytes % largest).saturating_mul(64) <= bytes
             })
             .unwrap_or(base)
     };
     let fits = |span: u64| {
-        let bytes = span.saturating_mul(SLAB);
+        let bytes = span.saturating_mul(slab);
         sizes
             .iter()
             .all(|&size| (bytes % size).saturating_mul(64) <= bytes)
@@ -507,7 +507,7 @@ fn slab_cell_bytes(sizes: &[u64]) -> u64 {
     let span = (least..=least.saturating_mul(64))
         .find(|&span| fits(span))
         .unwrap_or(least);
-    span.saturating_mul(SLAB)
+    span.saturating_mul(slab)
 }
 
 /// The units an arena of `layout` holds when no capacity is stated: for an arena of no appended
@@ -551,7 +551,7 @@ fn slot_states(
     }
 
     let sizes: Vec<u64> = counts_by_size.keys().copied().collect();
-    let cell = slab_cell_bytes(&sizes);
+    let cell = slab_cell_bytes(&sizes, unit);
     let concurrent = u64::from(slots).saturating_add(1);
     let total_cells: u64 = counts_by_size
         .iter()

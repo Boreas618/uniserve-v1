@@ -521,7 +521,12 @@ fn generation_kernels_runs_worker_prepare_inside_boundary_without_module_load() 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let node = Node::start();
-    let markers = crate::profiling::markers::Markers::new(Vec::new(), Arc::new(drop)).unwrap();
+    let markers = crate::profiling::markers::Markers::with_calibration_interval(
+        Vec::new(),
+        Arc::new(drop),
+        None,
+    )
+    .unwrap();
     // Moving probe points forces `stage_kernels` to emit a `Plan::Kernels` preparation with zero
     // uncached modules (`local_needs_load == false`).
     markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
@@ -755,9 +760,18 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
         vec![(vec![crate::executor::tests::GROUP], Arc::clone(&remote))],
     ));
 
-    let leader_markers =
-        crate::profiling::markers::Markers::new(Vec::new(), Arc::new(drop)).unwrap();
-    let peer_markers = crate::profiling::markers::Markers::new(Vec::new(), Arc::new(drop)).unwrap();
+    let leader_markers = crate::profiling::markers::Markers::with_calibration_interval(
+        Vec::new(),
+        Arc::new(drop),
+        None,
+    )
+    .unwrap();
+    let peer_markers = crate::profiling::markers::Markers::with_calibration_interval(
+        Vec::new(),
+        Arc::new(drop),
+        None,
+    )
+    .unwrap();
     leader_markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
     peer_markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
 

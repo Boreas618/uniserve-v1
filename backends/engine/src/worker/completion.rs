@@ -397,7 +397,7 @@ fn same_request_ignoring_stamps(lhs: &Request, rhs: &Request) -> bool {
         | Request::Restore { .. }
         | Request::Prefetch { .. }
         | Request::List
-        | Request::Resize { .. }
+        | Request::SetTarget { .. }
         | Request::Import { .. }
         | Request::Grow { .. }
         | Request::Reply { .. }

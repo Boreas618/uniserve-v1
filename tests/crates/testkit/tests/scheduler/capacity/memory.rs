@@ -1099,7 +1099,7 @@ fn a_loaded_block_past_where_the_prefix_ends_is_given_back_before_it_is_computed
 fn host_stores_batch_within_copy_budget_without_carrier_storm() {
     let mut harness = Deployment::tokens().host(256).kv_units(256).build();
     // Cap each wave to 3 blocks so a 12-block prompt must be stored in multiple paced waves.
-    harness.tune(|tuning| tuning.copy_budget = 3 * crate::harness::KV_UNIT);
+    harness.tune(|tuning| tuning.copy_budget = Some(3 * crate::harness::KV_UNIT));
 
     let id = harness.submit(token(1, 12 * BLOCK + 1, 8));
     harness.run_until(400, |harness| harness.terminal(id).is_some());

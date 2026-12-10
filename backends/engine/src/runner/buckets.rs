@@ -950,7 +950,7 @@ mod tests {
         )
         .expect("the built-in runner plans default sizes");
         let (rows, tokens) = buckets.bounds();
-        assert_eq!((rows, tokens), (128, 16384));
+        assert_eq!((rows, tokens), (128, 512));
 
         for (function, mode) in [
             ("decode", StepMode::DECODE_GREEDY),

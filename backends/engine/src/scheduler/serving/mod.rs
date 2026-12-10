@@ -53,7 +53,7 @@ mod reserve;
 mod tier;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use hlse_core::Machine as _;
 use hlse_core::serving::{
@@ -541,8 +541,71 @@ impl Scheduler {
         };
         named
             .map(|named| self.end_at_reach(id, view, named))
+            .map(|named| self.fit_mutable_arena(id, home, view, named))
             .map(|named| self.fit_images(id, view, named))
             .map(|(function, positions)| (self.function_number(&function), positions))
+    }
+
+    /// Bounds a single prefill chunk on a dual-arena group (`[rw, ro]`) to at most the blocks that
+    /// physically fit in `rw` at once whenever the request writes full blocks to `ro`: a prompt or
+    /// preempted recomputation longer than `rw` otherwise asks `Grow` for more blocks than `rw`
+    /// holds and livelocks on `Shortage` whenever `ro` is pinned and `rw` cannot expand. Aligning
+    /// the chunk end to `rw`'s block capacity flushes all full blocks to `ro` before the next
+    /// chunk allocates in `rw`.
+    fn fit_mutable_arena(
+        &self,
+        id: RequestId,
+        home: usize,
+        view: hlse_core::serving::RequestView,
+        (function, positions): (String, u32),
+    ) -> (String, u32) {
+        let issued = view.computed.saturating_add(view.in_flight);
+        if issued >= view.prompt || positions <= 1 {
+            return (function, positions);
+        }
+        if !self
+            .requests
+            .get(&id)
+            .is_some_and(|entry| entry.binding.writes)
+        {
+            return (function, positions);
+        }
+        let Some(group) = self.groups.get(home) else {
+            return (function, positions);
+        };
+        let block_size = self.arenas.block_size.max(1);
+        let first_block = issued / block_size;
+        let mut cap = u32::MAX;
+        for &class in &self.arenas.contexts {
+            if self.arenas.overwritten.contains(&class) {
+                continue;
+            }
+            let regs = group.regions(class);
+            if regs.len() != 2 {
+                continue;
+            }
+            let rw = self.arena(regs[0]);
+            let rw_bytes = self.allocator.bytes(rw);
+            let Some(places) = self.class_places(home, class) else {
+                continue;
+            };
+            let block_bytes = places.bytes().get(&rw).copied().unwrap_or(0);
+            if rw_bytes == 0 || block_bytes == 0 {
+                continue;
+            }
+            let rw_blocks = usize::try_from(rw_bytes / block_bytes).unwrap_or(usize::MAX);
+            if rw_blocks == 0 {
+                continue;
+            }
+            let end_token = first_block
+                .saturating_add(rw_blocks)
+                .saturating_mul(block_size);
+            let max_positions = u32::try_from(end_token.saturating_sub(issued))
+                .unwrap_or(u32::MAX)
+                .max(1);
+            cap = cap.min(max_positions);
+        }
+        (function, positions.min(cap))
     }
 
     /// The prompt step `named` of request `id`, asked over `view`, ending at the nearest block
@@ -1088,33 +1151,31 @@ impl Scheduler {
         self.submit_evicts(keys);
     }
 
-    /// Asks the pool again to evict the blocks it kept ([`Scheduler::kept`] and
-    /// [`Scheduler::aside`]); a key still retained is kept again and waits for the next completed
-    /// batch or freed places.
+    /// Re-submits keys the buffer pool kept while an in-flight batch held their releasing stamp.
     pub(super) fn evict_kept(&mut self) {
-        if self.blocks.evicts.kept.is_empty() && self.blocks.evicts.aside.is_empty() {
+        if self.blocks.evicts.kept.is_empty() {
             return;
         }
-        let mut keys = std::mem::take(&mut self.blocks.evicts.kept);
-        keys.append(&mut self.blocks.evicts.aside);
+        let keys = std::mem::take(&mut self.blocks.evicts.kept);
         self.submit_evicts(keys);
     }
 
-    /// Removes keys that `Serving` just learned or committed as live cached blocks from every
-    /// pending eviction retry queue (`pending_evicts`, `kept`, `aside`, `asked_idle`), preventing
-    /// stale `Request::Evict` retries from spamming `BufferPool` or evicting newly re-learned
+    /// Removes keys that `Serving` just learned or committed as live cached blocks from pending
+    /// evictions, preventing stale `Request::Evict` submissions from evicting newly re-learned
     /// blocks.
     pub(super) fn clear_evict_retries<S: std::hash::BuildHasher>(
         &mut self,
         keys: &HashSet<storage::Key, S>,
     ) {
         self.blocks.evicts.clear_retries(keys);
+        self.pair.cancel_held_evicts(|key| keys.contains(key));
     }
 
     /// Single-key variant of [`Self::clear_evict_retries`] for `Completion::Committed` and
     /// `Completion::Duplicate`.
     pub(super) fn clear_evict_retry_key(&mut self, key: &storage::Key) {
         self.blocks.evicts.clear_retry_key(key);
+        self.pair.cancel_held_evicts(|k| k == key);
     }
 
     /// Ends the load at `position` of [`Scheduler::loading`], every block of which the pool
@@ -1515,7 +1576,13 @@ impl Scheduler {
                     self.perform();
                 }
             }
-            (runtime::Request::Grow { items, .. }, Completion::Shortage { owner }) => {
+            (
+                runtime::Request::Grow { items, .. },
+                Completion::Shortage {
+                    owner,
+                    rollback_pages: _,
+                },
+            ) => {
                 let owner = owner.or_else(|| items.first().map(|(owner, _)| *owner));
                 if let Some(owner) = owner {
                     self.grown(owner);
@@ -1808,79 +1875,25 @@ impl Scheduler {
                 }
             }
             (runtime::Request::Evict { keys: asked }, Completion::Evicted { keys }) => {
-                // The machine forgot every key it granted. A key the pool kept is still retained
-                // by a release that waits for the batches it was stamped behind: it is evicted
-                // again once they complete, so that its pages return to the grows.
+                // `Serving` forgot every reclaimed key; any key the pool kept while a batch is
+                // still in flight waits behind a stamped `Release`/`Detach` and is evicted once
+                // that batch completes or pages are freed.
                 let evicted: HashSet<storage::Key> = keys.iter().copied().collect();
-                let kept: Vec<storage::Key> = asked
-                    .iter()
-                    .filter(|key| !evicted.contains(key))
-                    .copied()
-                    .collect();
                 self.count_evicted(keys.len());
                 if !keys.is_empty() {
                     self.wake_short_imports();
+                    self.retry_drain_shrink();
                 }
-                for key in &keys {
-                    self.blocks.evicts.asked_idle.remove(key);
-                }
-                if !kept.is_empty() {
-                    let idle = self.groups.iter().all(|group| group.in_flight == 0);
-                    if idle {
-                        // Nothing is in flight: every stamp a release waits for has completed,
-                        // and the pool reads the groups' completed words before the requests of
-                        // its next turn, so a key asked again now finds its releases done. Each
-                        // key is asked so once per batch completed or places freed; one kept
-                        // again after it is set aside for the next of those ([`Scheduler::aside`]).
-                        let (again, waiting): (Vec<storage::Key>, Vec<storage::Key>) = kept
-                            .into_iter()
-                            .partition(|key| !self.blocks.evicts.asked_idle.contains(key));
-                        if !waiting.is_empty() {
-                            let now = self.clock.now();
-                            let count = waiting.len();
-                            let should_warn = match self.obs.aside_warned {
-                                Some((at, _, _)) => {
-                                    now.saturating_duration_since(at) >= Duration::from_secs(5)
-                                }
-                                None => true,
-                            };
-                            if should_warn {
-                                let suppressed =
-                                    self.obs.aside_warned.map_or(0, |(_, _, count)| count);
-                                tracing::warn!(
-                                    kept = count,
-                                    suppressed,
-                                    "the buffer pool kept blocks the machine gave up with nothing \
-                                     in flight; they wait for a completed batch or freed places"
-                                );
-                                self.obs.aside_warned = Some((now, count, 0));
-                            } else {
-                                if let Some((_, _, suppressed)) = self.obs.aside_warned.as_mut() {
-                                    *suppressed = suppressed.saturating_add(1);
-                                }
-                                tracing::debug!(
-                                    kept = count,
-                                    "the buffer pool kept blocks the machine gave up with nothing \
-                                     in flight; they wait for a completed batch or freed places"
-                                );
-                            }
-                            self.blocks.evicts.aside.extend(waiting);
+                if self.groups.iter().any(|group| group.in_flight > 0) {
+                    for key in asked {
+                        if !evicted.contains(key) && !self.blocks.evicts.kept.contains(key) {
+                            self.blocks.evicts.kept.push(*key);
                         }
-                        if !again.is_empty() {
-                            self.blocks.evicts.asked_idle.extend(again.iter().copied());
-                            self.submit_evicts(again);
-                        }
-                    } else {
-                        self.blocks.evicts.kept.extend(kept);
                     }
                 }
-                // A drain waits for kept blocks before its shrink to nothing; only treat actual
-                // evictions (`!keys.is_empty()`) as immediate retry progress so empty `Evicted`
-                // replies cannot re-enter a tight retry loop.
-                self.retry_drain_shrink(!keys.is_empty());
                 self.respond_to_drain();
             }
-            (runtime::Request::Resize { arena, .. }, Completion::Resized { bytes }) => {
+            (runtime::Request::SetTarget { arena, .. }, Completion::Resized { bytes }) => {
                 // The bytes the allocator was given before this answer, which a shrink the pool
                 // takes short keeps ([`Scheduler::resized`]).
                 let given = self.allocator.bytes(*arena);
@@ -1893,8 +1906,8 @@ impl Scheduler {
             ) => {
                 self.handle_release_done();
             }
-            (runtime::Request::Resize { arena, bytes }, Completion::Refused { cause }) => {
-                self.resize_refused(*arena, *bytes, cause);
+            (runtime::Request::SetTarget { arena, bytes }, Completion::Refused { cause }) => {
+                self.target_refused(*arena, *bytes, cause);
             }
             (_, Completion::Refused { cause }) => {
                 tracing::warn!(?request, ?cause, "the buffer pool refused a request");
@@ -2040,11 +2053,9 @@ impl Scheduler {
                     if req.is_some() {
                         // Dropping a lent owner may drop published shared blocks in `ro` from
                         // `refs == 2` to `refs == 1` (cache-only, no `Completion::Freed`), so
-                        // re-enable the one-shot `evict_past(0)` pass and refresh progress time so
-                        // active handoff imports finish without mid-cutover eviction interference.
+                        // re-enable the one-shot declarative target pass.
                         drain.lent_evicted.clear();
                         drain.lent_shrunk = false;
-                        drain.lent_progress_at = Some(self.clock.now());
                     }
                     req
                 });
@@ -2112,18 +2123,15 @@ impl Scheduler {
             drain.lent_shrunk = false;
         }
         if !pages.is_empty() {
+            self.evict_kept();
             self.wake_short_imports();
-            self.blocks.evicts.asked_idle.clear();
         }
         self.respond_to_drain();
         self.give_back();
         self.approach_bounds(Some(pages));
-        // Freed places may be the last holder of a kept block letting go or the last retiring
-        // page a shrinking drain waits on before its final shrink to zero.
         if !pages.is_empty() {
-            self.evict_kept();
+            self.retry_drain_shrink();
         }
-        self.retry_drain_shrink(!pages.is_empty());
         self.respond_to_drain();
         match answers {
             Ok(answers) => {

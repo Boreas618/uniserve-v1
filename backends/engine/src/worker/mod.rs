@@ -734,6 +734,9 @@ pub(super) fn forwards(batch: &ScheduleOutput) -> bool {
 /// a copy larger than the budget starts alone. The first copy that does not fit waits with every
 /// copy behind it, smaller ones included, so copies start in the order they were queued.
 pub(super) fn admitted(sizes: impl IntoIterator<Item = u64>, budget: u64) -> usize {
+    if budget == 0 {
+        return sizes.into_iter().count();
+    }
     let mut moved: u64 = 0;
     let mut count = 0;
 

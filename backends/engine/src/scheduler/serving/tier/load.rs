@@ -2,13 +2,13 @@
 
 use std::collections::HashSet;
 
-use hlse_core::serving::{Input, Load};
+use hlse_core::serving::Load;
 use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
+use crate::scheduler::Scheduler;
 use crate::scheduler::serving::{Loading, Places};
-use crate::scheduler::{Scheduler, types};
 
 impl Scheduler {
     /// `Load`: the host tier's blocks a waiting request's start reaches are copied into its
@@ -274,9 +274,10 @@ impl Scheduler {
     /// again on this engine. A refused tail took no page of the owner's, so its positions are
     /// not released. A clone the pool answers `Shortage` (no room for the copy's page) took no
     /// page either, and the tail stays cached: the request is preempted the same way and its
-    /// resumption, once its group has room for its record, maps and clones the tail again. Only
-    /// a request the machine cannot preempt, or a tail it does not know, ends as migratable, to
-    /// compute its prefix where the daemon submits it again.
+    /// resumption, once its group has room for its record, maps and clones the tail again. If the
+    /// tail was already forgotten from the catalogue while the clone was in flight (for example,
+    /// locally reclaimed under pressure), the miss records no vanished block and still settles
+    /// through [`Scheduler::map_settled`] so the request computes the tail on this engine.
     ///
     /// The clone is a run of the request's admission map until it is answered whole: a miss of
     /// another run of the map gives back what the request holds only once the copy ended
@@ -367,46 +368,29 @@ impl Scheduler {
         // The tail is a miss the request computes here, settled with the rest of its map.
         // A request that cannot be preempted yet settles the miss once it can
         // ([`Scheduler::map_settled`]).
-        let block = self.blocks.catalogue.id_of(&key);
-        match block {
-            Some(block) => {
-                tracing::warn!(
-                    request = id.0,
-                    %message,
-                    "a request's tail is a miss: it computes the tail again"
-                );
-                // A refused clone took no page at the tail's position; a copy given up holds
-                // the page it was filling, which the preemption releases. A clone short of room
-                // leaves the tail cached, so the machine keeps it and the resumption maps it
-                // again; any other failure forgets it.
-                let unpinned = if refused { at.saturating_add(1) } else { at };
-                let vanished = if short { Vec::new() } else { vec![block] };
-                if let Some(entry) = self.requests.get_mut(&id) {
-                    entry
-                        .binding
-                        .admission
-                        .missing
-                        .push((class, at, unpinned, vanished));
-                }
-                self.map_settled(owner);
-            }
-            _ => {
-                self.migrate_away(id, message);
-                self.perform();
-            }
-        }
-    }
-
-    /// Ends request `id`, a copy for which failed (`message`), as migratable: the machine ends it
-    /// as cancelled, and its terminal tells the daemon to submit it again.
-    fn migrate_away(&mut self, id: RequestId, message: String) {
-        tracing::warn!(request = id.0, %message, "a request's copy failed: it migrates");
+        tracing::warn!(
+            request = id.0,
+            %message,
+            "a request's tail is a miss: it computes the tail again"
+        );
+        // A refused clone took no page at the tail's position; a copy given up holds
+        // the page it was filling, which the preemption releases. A clone short of room
+        // leaves the tail cached, so the machine keeps it and the resumption maps it
+        // again; any other failure forgets it if the machine still knows it (a tail
+        // already forgotten while the clone was in flight needs no second reclaim).
+        let unpinned = if refused { at.saturating_add(1) } else { at };
+        let vanished = if short {
+            Vec::new()
+        } else {
+            self.blocks.catalogue.id_of(&key).into_iter().collect()
+        };
         if let Some(entry) = self.requests.get_mut(&id) {
             entry
-                .delivery
-                .terminal
-                .get_or_insert(types::migratable(proto::request::MigrationCause::Transfer));
+                .binding
+                .admission
+                .missing
+                .push((class, at, unpinned, vanished));
         }
-        self.take(Input::Cancelled { request: id.0 });
+        self.map_settled(owner);
     }
 }

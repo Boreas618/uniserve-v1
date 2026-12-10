@@ -455,7 +455,7 @@ fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
     // Cap `copy_budget` to 1 block so a 2-block `DemoteUnheld` submits 1 store and leaves the
     // second queued in `pending_stores`.
     let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
-    custom_tuning.copy_budget = PAGE;
+    custom_tuning.copy_budget = Some(PAGE);
     sched.policy.tuning.store(Arc::new(custom_tuning));
     sched.policy.budget.copy_budget = PAGE;
 
@@ -710,7 +710,14 @@ fn eviction_demotes_unheld_blocks_to_switch_host_and_falls_back_on_shortage() {
             _ => None,
         })
         .expect("snap_b store submitted");
-    push_completion(&mut pool, store_b, Completion::Shortage { owner: None });
+    push_completion(
+        &mut pool,
+        store_b,
+        Completion::Shortage {
+            owner: None,
+            rollback_pages: Vec::new(),
+        },
+    );
     sched.step();
     let fallback_reqs = drain_requests(&mut pool);
     assert!(
@@ -1384,7 +1391,7 @@ fn demote_unheld_offloads_large_batch_within_copy_budget() {
 
     // Pace stores to 32 blocks at a time via `copy_budget`.
     let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
-    custom_tuning.copy_budget = 32 * PAGE;
+    custom_tuning.copy_budget = Some(32 * PAGE);
     sched.policy.tuning.store(Arc::new(custom_tuning));
     sched.policy.budget.copy_budget = 32 * PAGE;
 
@@ -1573,7 +1580,7 @@ fn demote_unheld_falls_back_to_reclaim_on_host_shortage_and_fast_circuits_class(
     // Pace stores to 32 blocks per in-flight batch via `copy_budget` so 70 blocks split into
     // 32 submitted + 38 queued in `pending_stores`.
     let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
-    custom_tuning.copy_budget = 32 * PAGE;
+    custom_tuning.copy_budget = Some(32 * PAGE);
     sched.policy.tuning.store(Arc::new(custom_tuning));
     sched.policy.budget.copy_budget = 32 * PAGE;
 
@@ -1621,7 +1628,14 @@ fn demote_unheld_falls_back_to_reclaim_on_host_shortage_and_fast_circuits_class(
         "first batch must submit 32 store keys"
     );
     for id in wave1_store_ids {
-        push_completion(&mut pool, id, Completion::Shortage { owner: None });
+        push_completion(
+            &mut pool,
+            id,
+            Completion::Shortage {
+                owner: None,
+                rollback_pages: Vec::new(),
+            },
+        );
     }
 
     // All 70 keys (32 failed + 38 queued) must immediately fall back to `PoolRequest::Evict` with
@@ -1896,7 +1910,7 @@ fn bounded_immutable_evicts_cross_class_whole_cell_when_tail_class_has_no_unheld
     sched.apply(Message::Bound(
         1,
         4,
-        Instant::now() + std::time::Duration::from_secs(30),
+        Some(Instant::now() + std::time::Duration::from_secs(30)),
         false,
         bound_tx,
     ));
@@ -2046,7 +2060,14 @@ fn detach_host_waits_for_in_flight_load_and_guards_load_room() {
 
     // Put class 0 into `loading.short` via `Completion::Shortage`; `Pair::post` now releases
     // class 1's queued `Request::Load` in flight.
-    push_completion(&mut pool, load_0_id, Completion::Shortage { owner: None });
+    push_completion(
+        &mut pool,
+        load_0_id,
+        Completion::Shortage {
+            owner: None,
+            rollback_pages: Vec::new(),
+        },
+    );
     sched.step();
     let load_1_id = drain_requests(&mut pool)
         .into_iter()
@@ -2238,7 +2259,7 @@ fn store_shortage_fast_circuits_only_the_failing_group_bucket() {
 
     // Cap `copy_budget` to 1 page per group so each group submits 1 store and queues 1 store.
     let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
-    custom_tuning.copy_budget = PAGE;
+    custom_tuning.copy_budget = Some(PAGE);
     sched.policy.tuning.store(Arc::new(custom_tuning));
     sched.policy.budget.copy_budget = PAGE;
 
@@ -2283,7 +2304,14 @@ fn store_shortage_fast_circuits_only_the_failing_group_bucket() {
 
     // Fail group 0's store with `Shortage`: ONLY `(g0, 0)` pending queue (`g0_b`) is aborted;
     // `(g1, 0)` pending queue (`g1_b`) MUST stay intact!
-    push_completion(&mut pool, g0_store_id, Completion::Shortage { owner: None });
+    push_completion(
+        &mut pool,
+        g0_store_id,
+        Completion::Shortage {
+            owner: None,
+            rollback_pages: Vec::new(),
+        },
+    );
     sched.step();
     let reqs = drain_requests(&mut pool);
     let evicted: Vec<Key> = reqs

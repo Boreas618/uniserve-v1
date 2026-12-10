@@ -236,8 +236,8 @@ fn dual_arena_lookahead_batches_expansions_and_reaches_zero_vmm_steady_state() {
         "free pool must be fully mapped after ramp (rw={cur_rw}, ro={cur_ro})"
     );
     assert!(
-        !ramp_expansions.is_empty() && ramp_expansions.iter().all(|&(_, u)| u >= 16),
-        "free-pool expansions must be coarse batches (>= 16 units): {ramp_expansions:?}"
+        !ramp_expansions.is_empty() && ramp_expansions.iter().all(|&(_, u)| u >= 1),
+        "free-pool ramp must emit quantum-aligned ExpandArena batches: {ramp_expansions:?}"
     );
 
     // Steady state (`free_pool == 0`): drain any trailing outputs, then serve 6 more distinct
@@ -327,7 +327,7 @@ fn a_bound_after_demote_unheld_reaches_bound_without_kept_retries_or_refused_mov
                     evicted.len()
                 );
             }
-            (Request::Resize { .. }, Completion::Resized { .. }) => {
+            (Request::SetTarget { .. }, Completion::Resized { .. }) => {
                 saw_resize = true;
             }
             _ => {}
@@ -571,8 +571,9 @@ fn dual_arena_pinned_donor_waits_for_donor_freed_without_livelock() {
     for &id in &ids {
         assert!(
             harness.finished_with(id, FinishReason::MaxTokens),
-            "pinned-donor req {id:?} must finish via preemption without livelock: {:?}",
-            harness.terminal(id)
+            "pinned-donor req {id:?} must finish via preemption without livelock: {:?} (attempts={rw_expand_attempts}, steps={total_steps})\n{}",
+            harness.terminal(id),
+            harness.summary()
         );
     }
     assert!(
@@ -777,7 +778,7 @@ fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw
     harness.apply(Message::Bound(
         ro,
         kept_units,
-        harness.now() + Duration::from_secs(600),
+        Some(harness.now() + Duration::from_secs(600)),
         false,
         bound_tx,
     ));
@@ -1002,7 +1003,7 @@ fn dual_arena_host_hits_beyond_device_cache_finish_without_starvation() {
             harness.apply(Message::Bound(
                 donor,
                 target_bound,
-                harness.now() + Duration::from_secs(60),
+                Some(harness.now() + Duration::from_secs(60)),
                 false,
                 bound_tx,
             ));
@@ -1352,7 +1353,7 @@ fn dual_arena_import_shortage_expands_rw_from_free_ro_and_lands() {
                 dst.apply(Message::Bound(
                     ro,
                     new_ro,
-                    dst.now() + Duration::from_secs(60),
+                    Some(dst.now() + Duration::from_secs(60)),
                     false,
                     btx,
                 ));

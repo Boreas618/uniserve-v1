@@ -61,10 +61,9 @@ const FEATURE_BYTES: u32 = 64;
 /// The beginning-of-sequence token of every deployment of the harness.
 pub(crate) const BOS: u32 = 1;
 
-/// The bytes of a unit of each kind of region. A KV unit is one page of a block, and one slab of
-/// the built-in allocator (`allocators::slab::SLAB`), which cuts an arena into slabs of its bytes:
-/// an arena of `n` units holds `n` blocks.
-pub(crate) const KV_UNIT: u64 = allocators::slab::SLAB;
+/// The bytes of a unit of each kind of region. A KV unit is one page of a block and one 2 MiB
+/// arena granule: an arena of `n` units holds `n` blocks.
+pub(crate) const KV_UNIT: u64 = 2 << 20;
 const LATENT_UNIT: u64 = 4096;
 
 mod deployment;

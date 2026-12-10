@@ -666,7 +666,7 @@ fn a_clone_given_up_at_its_bound_is_a_miss_the_request_computes() {
     harness.run(5);
     assert_eq!(harness.events(id).len(), lives + 1, "only its admission");
 
-    harness.advance(proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE * 2);
+    harness.advance(std::time::Duration::from_secs(1));
     harness.run(5);
     let given_up = harness
         .taken()
@@ -745,7 +745,7 @@ fn a_map_missed_during_a_clone_gives_its_tail_back_after_the_copy() {
         requests
             .iter()
             .any(|request| matches!(request, Request::Clone { .. })),
-        "the tail is cloned"
+        "the tail is cloned: {requests:?}"
     );
     let refused: Vec<_> = harness
         .responses()

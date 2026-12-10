@@ -67,7 +67,7 @@ pub(super) enum PeerReturn {
 pub(super) fn return_peer_borrowed_segments(
     ctx: &ReleaseContext<'_>,
     candidate: &mut ReclaimCandidate,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<PeerReturn> {
     if ctx.is_cancelled() {
         return Ok(PeerReturn::Cancelled);

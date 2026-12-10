@@ -71,7 +71,7 @@ impl Scheduler {
             (Some(runtime::Request::Detach { .. }), Completion::Done) => {
                 self.load_room();
             }
-            (Some(runtime::Request::Resize { .. }), Completion::Resized { .. }) => {
+            (Some(runtime::Request::SetTarget { .. }), Completion::Resized { .. }) => {
                 self.load_room();
             }
             (Some(runtime::Request::Finish { copy, .. }), completion)
@@ -380,13 +380,17 @@ impl Scheduler {
                 .get(&group)
                 .copied()
                 .unwrap_or(0);
-            let remaining = self.policy.budget.copy_budget.saturating_sub(in_flight);
-            let by_budget = if in_flight == 0 {
-                usize::try_from(remaining / block_bytes)
-                    .unwrap_or(usize::MAX)
-                    .max(1)
+            let by_budget = if self.policy.budget.copy_budget == 0 {
+                usize::MAX
             } else {
-                usize::try_from(remaining / block_bytes).unwrap_or(usize::MAX)
+                let remaining = self.policy.budget.copy_budget.saturating_sub(in_flight);
+                if in_flight == 0 {
+                    usize::try_from(remaining / block_bytes)
+                        .unwrap_or(usize::MAX)
+                        .max(1)
+                } else {
+                    usize::try_from(remaining / block_bytes).unwrap_or(usize::MAX)
+                }
             };
             let limit = by_budget.min(max_ring_keys);
             if limit == 0 {

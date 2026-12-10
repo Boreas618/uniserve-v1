@@ -31,13 +31,12 @@ impl Scheduler {
             self.submit_queued(index);
         }
         // A batch that completed may be the stamp a kept block's release waited for.
-        self.blocks.evicts.asked_idle.clear();
         self.evict_kept();
         if self.lifecycle.draining.is_some() && self.groups.iter().all(|group| group.in_flight == 0)
         {
             self.flush_deferred_lends();
             self.give_back();
-            self.retry_drain_shrink(true);
+            self.retry_drain_shrink();
             self.respond_to_drain();
         }
         let Some((key, positions)) = self.exec.batches.remove(&batch.id) else {

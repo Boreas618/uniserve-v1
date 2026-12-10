@@ -4,7 +4,6 @@
 //! measurement-window connection ([`ServingAccounting`]), sanitizer shadow accounting
 //! ([`ShadowAccounting`]), and per-slot RAII unregister guard ([`SlotAccountingGuard`]).
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,23 +17,6 @@ use storage::{Segment, StorageTag};
 
 use super::StorageClient;
 use super::transport::FullDuplex;
-
-thread_local! {
-    /// Storage Server `ErrorKind::Quota` refusal detail recorded by the most recent
-    /// `StorageAccounting::charge` on this thread so callers across the closed `platform::Error`
-    /// boundary can re-surface typed `ErrorKind::Quota` without message substring matching.
-    static LAST_QUOTA_REFUSAL: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
-/// Consumes any `ErrorKind::Quota` refusal detail captured by the most recent
-/// [`StorageAccounting::charge`] on this thread.
-pub(crate) fn take_last_quota_refusal() -> Option<String> {
-    LAST_QUOTA_REFUSAL.with(|slot| slot.borrow_mut().take())
-}
-
-fn record_quota_refusal(detail: String) {
-    LAST_QUOTA_REFUSAL.with(|slot| *slot.borrow_mut() = Some(detail));
-}
 
 /// Per-GPU Storage Server reclaim context read in one `usage(vec![gpu])` round-trip.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,12 +111,6 @@ impl ServingAccounting {
 
 impl StorageAccounting for ServingAccounting {
     fn charge(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
-        // Do NOT clear `LAST_QUOTA_REFUSAL` on `Ok(_)`: `platform::private::reserve` calls
-        // `prev_backend.charge(device, committed)` to roll back a multi-round reserve AFTER a
-        // later round's `ErrorKind::Quota` failure on this same thread. Clearing upfront is done
-        // at each outer `allocation.rs` reserve entry and on non-quota `Err` below.
-        // Wave-2 note: once `backends/platform` unlocks, replace this TLS bridge with typed
-        // `platform::Error::Quota`.
         match self.this.inner.transport.reserve(
             self.gpu,
             self.total,
@@ -146,18 +122,11 @@ impl StorageAccounting for ServingAccounting {
             Err(storage::Error::Server {
                 kind: ErrorKind::Quota,
                 message,
-            }) => {
-                let detail = format!(
-                    "the {} storage on {device} does not fit its quota: {message}",
-                    self.tag.name()
-                );
-                record_quota_refusal(detail.clone());
-                Err(platform::Error::InvalidArgument(detail))
-            }
-            Err(error) => {
-                let _ = take_last_quota_refusal();
-                Err(platform::Error::InvalidArgument(error.to_string()))
-            }
+            }) => Err(platform::Error::Quota(format!(
+                "the {} storage on {device} does not fit its quota: {message}",
+                self.tag.name()
+            ))),
+            Err(error) => Err(platform::Error::InvalidArgument(error.to_string())),
         }
     }
 
@@ -439,18 +408,11 @@ impl StorageAccounting for ShadowAccounting {
             Err(storage::Error::Server {
                 kind: ErrorKind::Quota,
                 message,
-            }) => {
-                let detail = format!(
-                    "the {} storage on {device} does not fit its quota: {message}",
-                    StorageTag::Sanitizer.name()
-                );
-                record_quota_refusal(detail.clone());
-                Err(platform::Error::InvalidArgument(detail))
-            }
-            Err(error) => {
-                let _ = take_last_quota_refusal();
-                Err(platform::Error::InvalidArgument(error.to_string()))
-            }
+            }) => Err(platform::Error::Quota(format!(
+                "the {} storage on {device} does not fit its quota: {message}",
+                StorageTag::Sanitizer.name()
+            ))),
+            Err(error) => Err(platform::Error::InvalidArgument(error.to_string())),
         }
     }
 

@@ -1797,7 +1797,7 @@ mod tests {
             kernels: 1,
             schedule: 1,
             revision: 1,
-            copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+            copy_budget: 0,
             shape: BatchShape::step(
                 function,
                 StepMode::DECODE_GREEDY,

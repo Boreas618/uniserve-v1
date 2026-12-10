@@ -116,8 +116,11 @@ fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
     logging::init("Engine", levels, logging::Output::Stdout);
     // After the log's panic report, which it keeps.
     exit_reason::report_panics();
-    // Once the log is up, to report a failure: it starts the C allocator's threads.
-    crate::heap::start();
+    // Once the log is up, to report a failure: size the C allocator's threads to this process's
+    // device worker count instead of probing host CPU cores.
+    let workers =
+        std::num::NonZeroUsize::new(launch.devices.len()).unwrap_or(std::num::NonZeroUsize::MIN);
+    crate::heap::start_for_workers(workers);
     match crate::process::control::host::Process::run_session(launch, host_control) {
         Ok(()) => {
             tracing::info!("engine process ends cleanly after last epoch retired");
@@ -186,7 +189,7 @@ fn sanitizer(
     service::raise_descriptor_limit().context("raising the descriptor limit")?;
     logging::init("Sanitizer", levels, logging::Output::Stderr);
     exit_reason::report_panics();
-    crate::heap::start();
+    crate::heap::start_for_workers(std::num::NonZeroUsize::MIN);
     crate::process::run_sanitizer_worker(spec, ipc)
 }
 
