@@ -6,49 +6,99 @@ use std::ops::Range;
 
 use crate::arena::aligned_size;
 
-use super::{Mirror, SLAB};
+use super::Mirror;
 
 /// The units of `unit` bytes of the run of `size`-byte slots: the fewest, from those `size`
-/// needs, whose bytes it divides to within 1/64.
+/// needs, whose bytes it divides to within 1/64, using overflow-safe `u128` arithmetic and
+/// capping candidate total byte widths at `u64::MAX`.
 pub(super) fn span_of(size: u64, unit: u64) -> usize {
-    let least = size.div_ceil(unit) as usize;
+    let size = u128::from(size.max(1));
+    let unit = u128::from(unit.max(1));
+    let least = size.div_ceil(unit);
 
-    (least..least + 64)
-        .find(|&span| (span as u64 * unit) % size * 64 <= span as u64 * unit)
-        .unwrap_or(least)
+    let chosen = (0u128..64)
+        .filter_map(|delta| {
+            let span = least.checked_add(delta)?;
+            let bytes = span.checked_mul(unit)?;
+            (bytes <= u128::from(u64::MAX)).then_some((span, bytes))
+        })
+        .find(|&(_, bytes)| (bytes % size) * 64 <= bytes)
+        .map_or(least, |(span, _)| span);
+
+    usize::try_from(chosen).unwrap_or(usize::MAX)
 }
 
-/// The bytes of a cell of an arena whose page sizes are `pages` (`(bytes, align)` each): the
-/// fewest slabs, from those of the largest slot's run ([`span_of`]), whose bytes every slot
-/// (`aligned_size(bytes, align)`) divides to within 1/64; one slab when the base states no page.
-/// Every slot of at most 1/64 of a cell fits any cell, so only the slots larger than that decide,
-/// and a cell of 64 times the largest slot's run fits them all.
-pub(super) fn cell_of(pages: &[(u64, u64)]) -> u64 {
-    let Some(largest) = pages
+/// The bytes of a cell of an arena whose page sizes are `pages` (`(bytes, align)` each) and whose
+/// host-reported backing allocation granularity is `granularity`: the fewest slabs, from those of
+/// the largest slot's run, whose bytes every slot (`aligned_size(bytes, align)`) divides to within
+/// 1/64; one slab when the base states no page.
+///
+/// All arithmetic runs in `u128` bounded by `u64::MAX` (never wrapping to `0` or overflowing
+/// 32-bit `usize` on `wasm32`) and tests at most 64 candidate multiples of the largest slot's run
+/// (strictly `O(1)` in `granularity` and page size, keeping WASM fuel bounded).
+///
+/// When the host leaves `granularity` unspecified (`0`), falls back to the largest declared
+/// aligned page size, or `arena_bytes.max(1)` when neither granularity nor page sizes are given.
+pub(super) fn cell_of(pages: &[(u64, u64)], granularity: u64, arena_bytes: u64) -> u64 {
+    let largest = pages
         .iter()
         .filter(|&&(bytes, _)| bytes > 0)
         .map(|&(bytes, align)| aligned_size(bytes, align))
-        .max()
-    else {
-        return SLAB;
-    };
-    let least = span_of(largest, SLAB);
+        .max();
 
-    let fits = |span: usize| {
-        let bytes = span as u64 * SLAB;
+    let slab = u128::from(if granularity > 0 {
+        granularity
+    } else if let Some(largest) = largest {
+        largest
+    } else {
+        arena_bytes.max(1)
+    });
+
+    let Some(largest) = largest else {
+        return slab as u64;
+    };
+    let largest = u128::from(largest);
+    let min_span = largest.div_ceil(slab);
+
+    // Find the smallest `u64`-fitting slab span for `largest` within 1/64 waste (at most 64 steps).
+    let least_span = (0u128..64)
+        .filter_map(|delta| {
+            let span = min_span.checked_add(delta)?;
+            let bytes = span.checked_mul(slab)?;
+            (bytes <= u128::from(u64::MAX)).then_some((span, bytes))
+        })
+        .find(|&(_, bytes)| (bytes % largest) * 64 <= bytes)
+        .map_or(min_span, |(span, _)| span);
+
+    let Some(base_bytes) = least_span
+        .checked_mul(slab)
+        .filter(|&bytes| bytes <= u128::from(u64::MAX))
+    else {
+        return slab as u64;
+    };
+
+    // Every multiple `k * base_bytes` preserves `largest`'s <= 1/64 waste bound, and `k = 64`
+    // guarantees `bytes >= 64 * largest >= 64 * size` for every declared page size, so at most 64
+    // candidates are ever inspected regardless of `granularity`.
+    let fits = |bytes: u128| {
         pages
             .iter()
             .filter(|&&(page_bytes, _)| page_bytes > 0)
             .all(|&(page_bytes, align)| {
-                let size = aligned_size(page_bytes, align);
-                bytes % size * 64 <= bytes
+                let size = u128::from(aligned_size(page_bytes, align).max(1));
+                (bytes % size) * 64 <= bytes
             })
     };
-    let span = (least..=least * 64)
-        .find(|&span| fits(span))
-        .unwrap_or(least);
 
-    span as u64 * SLAB
+    let chosen = (1u128..=64)
+        .filter_map(|mult| {
+            let bytes = base_bytes.checked_mul(mult)?;
+            (bytes <= u128::from(u64::MAX)).then_some(bytes)
+        })
+        .find(|&bytes| fits(bytes))
+        .unwrap_or(base_bytes);
+
+    chosen as u64
 }
 
 /// One run of cells side by side holding slots of one size, as its first cell records it.

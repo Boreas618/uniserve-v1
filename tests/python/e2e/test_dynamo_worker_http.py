@@ -122,11 +122,17 @@ const FILES: &str = r#"{files}"#;
 
 fn main() {
     qwen3::register();
-    let mut settings =
-        dynamo::Settings::new("{etcd}", "{address}", {block_size});
+    let mut settings = dynamo::Settings::new(
+        "{etcd}",
+        "{address}",
+        {block_size},
+        hlse::time::Duration::from_secs({ttl}),
+        hlse::time::Duration::from_secs(5),
+        hlse::time::Duration::from_secs(10),
+        (hlse::time::Duration::from_secs(1), 5),
+    );
     settings.namespace = "{namespace}".to_owned();
     settings.served_model_name = Some("{name}".to_owned());
-    settings.lease_ttl = hlse::time::Duration::from_secs({ttl});
     settings.files = serde_json::from_str(FILES).expect("a JSON object");
     settings.events = {events};
     dynamo::register_with(settings);

@@ -91,7 +91,7 @@ MAIN = "fn main() {\n    qwen36::register();\n}\n"
 SPLIT_MAIN = (
     "fn main() {\n"
     "    qwen36::register();\n"
-    "    schedules::disaggregation::register();\n"
+    "    schedules::disaggregation::register(1.0, 0.5);\n"
     "}\n"
 )
 

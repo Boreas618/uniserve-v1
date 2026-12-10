@@ -17,6 +17,7 @@ fn base() -> Base {
         medium: Medium::Device,
         bytes: 8 * MIB,
         pages: Vec::new(),
+        granularity: 2 * MIB,
     });
     base
 }
@@ -119,12 +120,14 @@ fn dual_arenas_share_kv_and_gated_delta_and_retain_required_checkpoints() {
         medium: Medium::Device,
         bytes: 8 * MIB,
         pages: Vec::new(),
+        granularity: 2 * MIB,
     });
     base.arena(Arena {
         index: 1,
         medium: Medium::Device,
         bytes: 16 * MIB,
         pages: Vec::new(),
+        granularity: 2 * MIB,
     });
     let mut bands = Bands::new(0);
 
