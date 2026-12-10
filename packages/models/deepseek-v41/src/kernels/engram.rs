@@ -9,7 +9,7 @@ use hlse::{Error, Result, register};
 
 use super::{
     ENGRAM_CONTROL_STRIDE_BYTES, ENGRAM_MAX_LAYERS, ENGRAM_SHARDED_MAX_ROWS, HC_ROPE_QUANT_SM100,
-    Param, is_sm100, launch, request_lanes, warps,
+    Param, is_sm10x, launch, request_lanes, warps,
 };
 
 /// Blackwell `sm_100a` native CUDA side-stream Engram lookup, zero-TMEM TP-sharded WKV quarter
@@ -35,7 +35,7 @@ pub(crate) fn engram_mailbox(
     num_layers: usize,
     wkv_out: usize,
 ) -> Result<Option<collective::Symmetric>> {
-    if !is_sm100()? || num_layers == 0 || num_layers > ENGRAM_MAX_LAYERS {
+    if !is_sm10x()? || num_layers == 0 || num_layers > ENGRAM_MAX_LAYERS {
         return Ok(None);
     }
     let region_bytes = num_layers * 2 * ENGRAM_SHARDED_MAX_ROWS * wkv_out * 4;
@@ -384,7 +384,7 @@ impl Kernel<EngramHash> for EngramHashKernel {
         // lends per-request history `[requests, ngram - 1]` (decode has `tokens == requests`).
         let per_token_history = a.history.len() == tokens;
 
-        if is_sm100()?
+        if is_sm10x()?
             && (2..=8).contains(&ngram)
             && a.ids.dtype() == DType::U32
             && a.positions.dtype() == DType::I32
@@ -475,7 +475,7 @@ impl Kernel<EngramLookup> for EngramLookupKernel {
         let (layers, cols) = (a.hashes.shape()[1], a.hashes.shape()[2]);
         let dim = a.table.width();
 
-        if is_sm100()?
+        if is_sm10x()?
             && dim > 0
             && dim.is_multiple_of(32)
             && a.hashes.dtype() == DType::I32
@@ -553,7 +553,7 @@ impl Kernel<EngramGate> for EngramGateKernel {
             return Ok(());
         }
 
-        if is_sm100()?
+        if is_sm10x()?
             && dim == 5120
             && a.h.dtype() == DType::Bf16
             && a.kv.dtype() == DType::Bf16

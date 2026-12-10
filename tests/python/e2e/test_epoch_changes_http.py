@@ -142,13 +142,6 @@ TARGET_LOST = ("process_exit", "process_exit_fault")
 #: a switch, until the target serves the migrated request.
 STREAM_GAP_S = 1800.0
 
-#: How long the statistics a scheduler reports once a second take to include
-#: what came before, in seconds (scaled): two report intervals. A hit is
-#: counted when its admission's responses arrive, before the request computes,
-#: so the counters are read once the report holding the query arrived and
-#: another followed.
-REPORT_SETTLE_S = 2.0
-
 #: How long a request's prefix cache query takes to reach the observation
 #: store, in seconds (scaled): the report that carries it follows within a
 #: second.
@@ -642,13 +635,10 @@ def _query_reported(server: Server, queries: float, what: str) -> None:
 
 
 def _settled_counters(server: Server) -> dict[str, float]:
-    """The counters once the report after the latest one arrived.
-
-    No report states a sequence number or the requests it counts, so the
-    reports of what came before are waited for by their interval.
-    """
-    time.sleep(server.scaled(REPORT_SETTLE_S))
-    return _counters(server)
+    """The prefix cache counters once the scheduler's reports stopped moving."""
+    return admin.settled(
+        server, lambda: _counters(server), "prefix cache counters"
+    )
 
 
 def _found(

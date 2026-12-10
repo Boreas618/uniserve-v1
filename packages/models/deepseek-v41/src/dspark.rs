@@ -37,7 +37,7 @@ use crate::kernels::{
     DsparkPrepareEntries, DsparkPrepareEntriesArgs, DsparkWriteContextAll,
     DsparkWriteContextAllArgs, RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant, RopeHeadsInvQuantArgs,
     SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs, StreamMeanQuantArgs,
-    launch_stream_mean_quant, start_stream_mean_quant,
+    is_sm10x, launch_stream_mean_quant, start_stream_mean_quant,
 };
 use crate::linear::{BlockScaled, Head, quantize_swizzled};
 use crate::moe::Experts;
@@ -182,7 +182,7 @@ impl DraftAttention {
             .forward_quantized(x_codes, x_scales, 1, DType::Bf16)?;
         let mut qr_codes = Tensor::temporary(&[tokens, self.q_lora_rank], DType::Fp8);
         let swizzle_qr_scales = tokens > 16
-            && hlse::compute::properties()?.capability >= (10, 0)
+            && is_sm10x()?
             && self.q_lora_rank == 1280
             && dim == 512
             && rotation.freq.len() == 32
@@ -354,7 +354,7 @@ impl DraftBlock {
         step: &DraftStep<'_>,
     ) -> Result<DraftOut> {
         let (pre_spread, pre_input) = pre;
-        let sm100 = hlse::compute::properties()?.capability >= (10, 0);
+        let sm100 = is_sm10x()?;
         let swizzle_wq_kv =
             sm100 && h.len() > 16 && h.width().is_multiple_of(32) && self.attn.wq_kv.is_fp8();
         let mut attn_spread = streams.spread(&self.attn_connection, &h)?;
@@ -714,7 +714,7 @@ impl Dspark {
         if !self.main_proj.is_fp8()
             || self.hc_mult != 4
             || !hidden.is_multiple_of(1024)
-            || hlse::compute::properties()?.capability < (10, 0)
+            || !is_sm10x()?
         {
             return Ok(None);
         }

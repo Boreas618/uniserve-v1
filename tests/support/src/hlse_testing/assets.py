@@ -20,6 +20,7 @@ reason when the variable is unset.
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 from pathlib import Path
 
@@ -150,16 +151,55 @@ CHECKPOINTS: dict[str, Checkpoint] = {
         kind="dataset",
         directory="MINIMAX_H3_INPUTS",
         unpublished="the MiniMax-H3 protocol's reference media are "
-        "published under no dataset repository: provision them with "
-        "tests/python/e2e/data/minimax_h3/inputs.py and name the directory in "
-        "MINIMAX_H3_INPUTS",
+        "published under no dataset repository: provision them locally and "
+        "name the directory in MINIMAX_H3_INPUTS",
     ),
 }
 
-#: The file a video family reads an adapter's weights from, and the student
-#: contract it reads beside them (``lora``, ``docs/configuration.md``).
+#: The file a video family reads an adapter's weights from
+#: (``lora``, ``docs/configuration.md``).
 ADAPTER_WEIGHTS = "adapter_model.safetensors"
-STUDENT_CONTRACT = "fastvideo_inference.json"
+
+#: JSON keys that distinguish a student inference contract from generic
+#: checkpoint manifests (such as ``config.json`` or ``model_index.json``).
+_INFERENCE_CONTRACT_KEYS = frozenset(
+    {"dmd_denoising_steps", "num_inference_steps", "flow_shift"}
+)
+
+
+def _student_contract_files(student: Checkpoint) -> list[Path]:
+    """Top-level inference contract JSON files published by `student`,
+    resolved from the Hugging Face cache (honouring ``HF_HUB_OFFLINE``).
+    """  # noqa: D205
+    if student.repository is None:
+        pytest.skip(student.unpublished)
+    snapshot = Path(
+        huggingface_hub.snapshot_download(
+            student.repository,
+            revision=student.revision,
+            repo_type=student.kind,
+            allow_patterns=["*.json"],
+        )
+    )
+    root = snapshot / student.folder if student.folder else snapshot
+    contracts: list[Path] = []
+    for candidate in sorted(root.glob("*.json")):
+        if not candidate.is_file():
+            continue
+        try:
+            payload = json.loads(candidate.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and (
+            _INFERENCE_CONTRACT_KEYS & payload.keys()
+        ):
+            contracts.append(candidate)
+    if not contracts:
+        raise FileNotFoundError(
+            f"{student.repository}@{student.revision} contains no student "
+            f"inference contract JSON under {root}"
+        )
+    return contracts
 
 
 def adapter_directory(directory: Path) -> Path:
@@ -168,12 +208,14 @@ def adapter_directory(directory: Path) -> Path:
 
     The adapter release ships its weights alone, and the family reads the
     contract of the student the adapter is trained for beside them, so the
-    directory links both files from the Hugging Face cache, each fetched at
-    its pinned revision.
+    directory links the weights and discovered student contract JSON file(s)
+    from the Hugging Face cache, each fetched at its pinned revision.
     """  # noqa: D205
     directory.mkdir(parents=True, exist_ok=True)
     weights = CHECKPOINTS["fasth3-adapter"].file(ADAPTER_WEIGHTS)
-    contract = CHECKPOINTS["fasth3-adapter-student"].file(STUDENT_CONTRACT)
     (directory / ADAPTER_WEIGHTS).symlink_to(weights)
-    (directory / STUDENT_CONTRACT).symlink_to(contract)
+    for contract in _student_contract_files(
+        CHECKPOINTS["fasth3-adapter-student"]
+    ):
+        (directory / contract.name).symlink_to(contract)
     return directory

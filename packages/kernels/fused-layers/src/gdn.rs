@@ -23,15 +23,15 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
 use layers::ops::{
     DeltaShape, GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs,
-    MATRICES, WINDOW,
+    MATRICES, SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS, WINDOW,
 };
 
 use crate::{expect_contiguous, require_sm10x};
 
-/// The residual streams and their width, the stream gate's rank.
-const STREAMS: usize = 4;
-const HIDDEN: usize = 2560;
-const RANK: usize = 320;
+/// The residual streams and their width, and the stream gate's rank (matching `gdn/weights.cuh`).
+const STREAMS: usize = SPARSE_STREAMS;
+const HIDDEN: usize = SPARSE_HIDDEN;
+const RANK: usize = SPARSE_GATE_RANK;
 const DOWN_ROWS: usize = RANK + STREAMS;
 /// A head's width and the convolution's width.
 const HEAD: usize = 128;

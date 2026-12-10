@@ -93,9 +93,10 @@ def options() -> dict[str, Any]:
     compared across: one context length and the same captured graphs, and
     no speculation (``num_draft_tokens`` unset).
 
-    The checkpoint's weights take about 131 GB of a GB200's 199 GB, beyond
-    the default share of 0.7; a share of 0.95 leaves the rank's request
-    slots, graph pools and KV cache about 58 GB.
+    The NVFP4 weights are large enough that the default 0.70 static share
+    leaves insufficient room on single-rank deployments; raising the static
+    budget leaves room for request slots, graph pools, and KV cache across
+    the 4096-token context length.
     """  # noqa: D205
     return {
         "model": CHECKPOINTS[CHECKPOINT].model,

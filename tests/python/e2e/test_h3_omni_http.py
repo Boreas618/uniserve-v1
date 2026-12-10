@@ -15,7 +15,6 @@ size and the stated frame count.
 
 from __future__ import annotations
 
-import json
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -38,15 +37,18 @@ pytestmark = [
 NAME = "MiniMax-H3-OmniRef"
 SIZE = "1344x768"
 
-#: The MiniMax-H3 workload manifests, by their path in the repository.
-WORKLOADS = Path("tests", "python", "e2e", "data", "minimax_h3")
+#: The synthetic long-prompt shapes served after the three reference kinds, as
+#: ``(id, frames, seed, scene)``: two 10 s clips and two 5 s clips with
+#: ~1000-token prompts exercising both prompt capacity and long-clip denoising.
+LONG_PROMPTS: tuple[tuple[str, int, int, str], ...] = (
+    ("synthetic-river-10s", 243, 2202, "a quiet river valley at dawn"),
+    ("synthetic-studio-10s", 243, 2203, "a sunlit ceramics workshop"),
+    ("synthetic-observatory-5s", 124, 2204, "a hilltop glass observatory"),
+    ("synthetic-courtyard-5s", 124, 1101, "a stone courtyard after rain"),
+)
 
-#: The latency workload's shapes the long requests take, as (prompt tokens,
-#: frames): 10 s and 5 s clips of 1000-token prompts.
-SHAPES = [(1000, 243), (1000, 124)]
-
-#: The latency workload's rows of each shape the test serves.
-ROWS_PER_SHAPE = 2
+#: Beats per synthetic long prompt (~25 words/beat -> ~1000 tokens).
+LONG_PROMPT_BEATS = 34
 
 #: The subject definition that names the picture reference in a prompt.
 SUBJECT = "subject_definitions:\n<Subject 1> is the figure in <Picture 1>.\n\n"
@@ -55,9 +57,18 @@ SUBJECT = "subject_definitions:\n<Subject 1> is the figure in <Picture 1>.\n\n"
 RATE = 48000
 
 
-def _rows(repository: Path, name: str) -> list[dict[str, Any]]:
-    path = repository / WORKLOADS / name
-    return [json.loads(line) for line in path.read_text().splitlines() if line]
+def _long_prompt(scene: str, beats: int = LONG_PROMPT_BEATS) -> str:
+    """Deterministic synthetic ~1000-token scene description for `scene`."""
+    paragraphs = [
+        (
+            f"Beat {index:02d}: <Subject 1> moves steadily across {scene} "
+            "while the camera holds a balanced wide frame, soft diffused "
+            "light shifts over textured surfaces, and calm ambient room "
+            "tone lingers beneath unhurried motion."
+        )
+        for index in range(1, beats + 1)
+    ]
+    return "\n".join(paragraphs)
 
 
 def _picture(path: Path) -> None:
@@ -196,17 +207,6 @@ def test_omni_serves_each_reference_kind_and_long_prompts(
         layout,
     )
 
-    latency = _rows(repository, "fasth3-latency.jsonl")
-    long_prompts = [
-        row
-        for shape in SHAPES
-        for row in [
-            row
-            for row in latency
-            if (row["prompt_len"], row["num_frames"]) == shape
-        ][:ROWS_PER_SHAPE]
-    ]
-
     with (
         deployments.serve(options, **packages.minimax_h3(repository)) as server,
         media.api(server) as api,
@@ -232,15 +232,13 @@ def test_omni_serves_each_reference_kind_and_long_prompts(
             }
             _generate(api, request, 124, tmp_path / f"{name}.mp4")
 
-        for row in long_prompts:
+        for case_id, num_frames, seed, scene in LONG_PROMPTS:
             request = {
                 "model": NAME,
-                "prompt": SUBJECT + row["prompt"],
+                "prompt": SUBJECT + _long_prompt(scene),
                 "size": SIZE,
-                "num_frames": row["num_frames"],
-                "seed": row["seed"],
+                "num_frames": num_frames,
+                "seed": seed,
                 "input_references": [picture],
             }
-            _generate(
-                api, request, row["num_frames"], tmp_path / f"{row['id']}.mp4"
-            )
+            _generate(api, request, num_frames, tmp_path / f"{case_id}.mp4")

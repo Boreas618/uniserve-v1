@@ -246,11 +246,13 @@ def test_a_package_dials_through_the_daemon_and_each_outcome_is_stated(
                 )
                 responses.append(response["choices"][0]["finish_reason"])
             # The probe's counts reach the store with its scheduler's next
-            # statistics, once a second.
+            # statistics report.
+            server.wait_until(
+                lambda: counted(server)["carried"] >= 1,
+                EXCHANGED_S,
+                "the egress probe outcomes were not reported",
+            )
             outcomes = counted(server)
-            while outcomes["carried"] < 1 and time.monotonic() < deadline:
-                time.sleep(1)
-                outcomes = counted(server)
     finally:
         listener.close()
 

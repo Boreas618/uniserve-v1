@@ -2156,18 +2156,21 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
   const bool swizzle = call->swizzle_scales != 0;
   const int64_t n_tiles = call->inter >> 6;
   const int64_t tiles_m = (call->rows + call->bm - 1) / call->bm;
-  // Allow up to `36` `cluster=(1,1,4)` groups (`144` CTAs <= `148` SMs single wave on GB200) so
-  // BS=64 (`rows=256`, `bm=64`, `n_tiles=9`, `tiles_m=4`) runs `144` triple-buffered `STAGES=3`
-  // CTAs (`CHUNK=16`, `75 KiB` SMEM, `128` TMEM cols, `MaxShared`) and co-schedules concurrently
-  // with `16`-CTA `MaxShared` `route_align_sk_16w` with zero carveout drains.
+  const int sms = hlse_device::sm_count(device);
+  if (sms <= 0) {
+    return fail_sh_up(call, "shared_up_native: cannot read the device's multiprocessor count");
+  }
+  // Prefer `cluster=(1,1,4)` DSMEM split-K=4 when the full grid (`4 * n_tiles * tiles_m` CTAs)
+  // fits in a single wave on the active device's multiprocessors, falling back to `cluster=(1,1,2)`
+  // DSMEM split-K=2 when `2 * n_tiles * tiles_m` CTAs fit in a single wave.
   const bool use_c4_dsmem =
       is_split && (call->bm == 32 || call->bm == 64 || call->bm == 128) && (call->rows >= 17) &&
       (call->rows <= 256) && (call->depth >= 512) && ((call->depth & 511) == 0) && (n_tiles > 0) &&
-      (tiles_m > 0) && (n_tiles * tiles_m <= 36);
+      (tiles_m > 0) && (n_tiles * tiles_m * 4LL <= static_cast<int64_t>(sms));
   const bool use_c2_dsmem = !use_c4_dsmem && is_split && (call->bm == 64) && (call->rows >= 129) &&
                             (call->rows <= 256) && (call->depth >= 256) &&
                             ((call->depth & 255) == 0) && (n_tiles > 0) && (tiles_m > 0) &&
-                            (n_tiles * tiles_m <= 74);
+                            (n_tiles * tiles_m * 2LL <= static_cast<int64_t>(sms));
 
   cudaError_t err = cudaSuccess;
   if (use_c4_dsmem) {

@@ -129,6 +129,15 @@ pub(super) const LAMPORT_TWO_SHOT_LOCAL_BYTES: usize = 256;
 pub(super) const LAMPORT_FLAG_SWIZZLE_SCALES: usize = 1 << 8;
 pub(super) const LAMPORT_FLAG_INPUT_F32: usize = 1 << 9;
 pub(super) const LAMPORT_FLAG_SKIP_PUBLISH: usize = 1 << 10;
+/// Per-rank arrival counter stride (`hc_allreduce_lamport_sm100.cu::kArrivalStride`).
+pub(super) const LAMPORT_ARRIVAL_STRIDE: usize = 256;
+/// BF16 row width of the fused HC Lamport collective (`hc_allreduce_lamport_sm100.cu`).
+pub(super) const LAMPORT_ROW_WIDTH: usize = 5120;
+/// M-tile rows of the auxiliary `tcgen05` shared-expert kernels (`shared_overlap_sm100.cu::kTcgen05BM`).
+pub(super) const SHARED_OVERLAP_TCGEN05_BM: usize = 64;
+/// CTA budget of the auxiliary `tcgen05` shared-expert kernels
+/// (`shared_overlap_sm100.cu::kTcgen05CtaBudget`).
+pub(super) const SHARED_OVERLAP_TCGEN05_CTA_BUDGET: usize = 20;
 /// Maximum routed rows folded into an FP32 input (`hc_allreduce_lamport_sm100.cu::kMaxRoutes`).
 pub(super) const LAMPORT_MAX_ROUTES: usize = 6;
 
@@ -221,15 +230,16 @@ pub(super) const HC_ALLREDUCE_LAMPORT_SM100: Source = Source::Cuda {
 ///
 /// Used by launch geometry that fills the machine's slots rather than a fixed program count,
 /// and by kernels whose programs wait on a predecessor only as late as their inputs require.
-pub(super) fn device_sms() -> Result<usize> {
+pub(crate) fn device_sms() -> Result<usize> {
     Ok(usize::try_from(compute::properties()?.multiprocessors)
         .unwrap_or(1)
         .max(1))
 }
 
-/// Whether the active device supports Blackwell (`sm_100+`) `tcgen05` kernels.
-pub(super) fn is_sm100() -> Result<bool> {
-    Ok(compute::properties()?.capability >= (10, 0))
+/// Whether the active device is Blackwell SM10x (compute capability `10.x`), the architecture family
+/// targeted by the `sm_100a` / `tcgen05` native modules.
+pub(crate) fn is_sm10x() -> Result<bool> {
+    Ok(compute::properties()?.capability.0 == 10)
 }
 
 /// The programs, each the function of its operator's name in a module of that name: one source,
@@ -546,6 +556,20 @@ mod tests {
             eval_cuda_expr(cuda_constexpr_rhs(lamport, "kMaxRoutes")),
             LAMPORT_MAX_ROUTES
         );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(lamport, "kArrivalStride")),
+            LAMPORT_ARRIVAL_STRIDE
+        );
+
+        let shared_overlap = include_str!("../../kernels/shared_overlap_sm100.cu");
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(shared_overlap, "kTcgen05BM")),
+            SHARED_OVERLAP_TCGEN05_BM
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(shared_overlap, "kTcgen05CtaBudget")),
+            SHARED_OVERLAP_TCGEN05_CTA_BUDGET
+        );
 
         let router = include_str!("../../kernels/router_overlap_sm100.cu");
         assert_eq!(
@@ -582,5 +606,82 @@ mod tests {
             eval_cuda_expr(cuda_constexpr_rhs(routed, "kRouteRows")),
             ROUTER_RECORD_TOKENS
         );
+    }
+
+    #[test]
+    fn lamport_publish_rows_scale_with_device_sms_and_ring_capacity() {
+        // At 148 SMs (4 ranks): 1-shot cluster ceiling is 148 / 2 = 74 rows (ring holds 102).
+        assert!(lamport_publish_rows_fit(74, 4, 148));
+        assert!(!lamport_publish_rows_fit(75, 4, 148));
+        // Higher-SM devices are not artificially capped at 76: 160 SMs serves up to 80 rows.
+        assert!(lamport_publish_rows_fit(80, 4, 160));
+        assert!(!lamport_publish_rows_fit(81, 4, 160));
+        // Ring per-rank lane capacity still bounds 8-rank groups (4 MiB / 8 / 10240 = 51 rows).
+        assert!(lamport_publish_rows_fit(51, 8, 160));
+        assert!(!lamport_publish_rows_fit(52, 8, 160));
+        // Arrival stride bounds very wide SM counts (256 / 2 = 128, still capped by 102 ring rows).
+        assert!(lamport_publish_rows_fit(102, 4, 512));
+        assert!(!lamport_publish_rows_fit(103, 4, 512));
+        assert!(!lamport_publish_rows_fit(0, 4, 148));
+    }
+
+    #[test]
+    fn grouping_tile_derives_from_held_experts() {
+        // 384 held experts: threshold is 384 * 16 = 6144 routes.
+        assert_eq!(Grouping::new(6144, 384).tile, 16);
+        assert_eq!(Grouping::new(6145, 384).tile, 32);
+        // Smaller expert partition scales proportionally (e.g. 96 held experts -> 1536 routes).
+        assert_eq!(Grouping::new(1536, 96).tile, 16);
+        assert_eq!(Grouping::new(1537, 96).tile, 32);
+    }
+
+    #[test]
+    fn is_sm10x_accepts_sm10x_and_rejects_other_majors() -> Result<()> {
+        use hlse::base::test_objects::{self, Dispatcher};
+        use hlse::compute::Properties;
+        use hlse::interface::{Interface, output};
+        use hlse::objects::Device;
+
+        struct CapDevice(u32, u32, u32);
+        impl Dispatcher for CapDevice {
+            fn call(
+                &mut self,
+                _handle: u32,
+                interface: &str,
+                method: u32,
+                _input: &[u8],
+            ) -> Result<Vec<u8>> {
+                match (
+                    interface,
+                    <dyn Device as Interface>::METHODS
+                        .get(method as usize)
+                        .copied(),
+                ) {
+                    ("Device", Some("properties")) => output(&Properties {
+                        capability: (self.0, self.1),
+                        multiprocessors: self.2,
+                    }),
+                    other => Err(hlse::Error::new(format!("unexpected call {other:?}"))),
+                }
+            }
+
+            fn startup(&mut self, interface: &str) -> Result<u32> {
+                match interface {
+                    "Device" => Ok(u32::MAX),
+                    other => Err(hlse::Error::new(format!("unexpected startup {other}"))),
+                }
+            }
+        }
+
+        for (major, minor, sms, expected) in [
+            (10, 0, 148, true),
+            (10, 3, 160, true),
+            (9, 0, 132, false),
+            (11, 0, 192, false),
+        ] {
+            let (_, res) = test_objects::scope(Box::new(CapDevice(major, minor, sms)), is_sm10x);
+            assert_eq!(res?, expected);
+        }
+        Ok(())
     }
 }

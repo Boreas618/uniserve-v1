@@ -587,14 +587,14 @@ struct LowP {
   uint16_t* inj;           // out: inj[t * inj_stride + j]
   Zero z;                  // accumulator slice of a later kernel to clear
   int acc_stride, inj_stride, T, M;
-  int split_nsm, split_nw, split_nwin, split_ngroup, split_tg;
+  int split_nsm, split_nw, split_nwin, split_ngroup, split_tg, wpitem;
   Sync sy;
   Trace tr;
 };
 constexpr int LOW_THREADS = 256;
 
-// Templated on Coop: Coop=false (T >= 128) keeps 0 SMEM and 86 regs (1 warp per 128-row tile);
-// Coop=true (T <= 64) puts 4 or 8 warps per tile via 4 KB SMEM so 96 CTAs stay busy reducing large split-K.
+// Templated on Coop: Coop=false keeps 0 SMEM and 86 regs (1 warp per 128-row tile);
+// Coop=true puts `p.wpitem` (4 or 8) warps per tile via 4 KB SMEM to saturate SMs on large split-K.
 template <bool Coop>
 __global__ void __launch_bounds__(LOW_THREADS, 1) k_lowop(const __grid_constant__ LowP p) {
 #if GDN_TARGET
@@ -666,7 +666,7 @@ __global__ void __launch_bounds__(LOW_THREADS, 1) k_lowop(const __grid_constant_
     }
   } else {
     __shared__ float4 lsm[8][32];
-    const int wpitem = p.T <= 32 ? 8 : 4;
+    const int wpitem = p.wpitem;
     const int ipc = nwarps_cta / wpitem;
     const int local_item = warp / wpitem;
     const int sub = warp - local_item * wpitem;
@@ -1908,8 +1908,8 @@ __device__ __forceinline__ void route_quant_block(const uint4 v0, const uint4 v1
 // Templated on FuseSh:
 // - FuseSh=false (T > 4): 256 threads, <= 68 regs/thr, 2 CTAs/SM -> BS=64 runs 256 CTAs (1 token/CTA!)
 //   and co-locates cleanly with k_snap + k_expert.
-// - FuseSh=true (T <= 4): S_ROUTER is reduced once into p.acc (split_nsm == 0) so all 148 CTAs read p.acc
-//   directly without 21x redundant split-K re-reductions; warps 4..7 run shw in parallel with warp 0 + warps 1..3.
+// - FuseSh=true (T <= 4): S_ROUTER is reduced once into p.acc (split_nsm == 0) so all CTAs read p.acc
+//   directly without redundant split-K re-reductions; warps 4..7 run shw in parallel with warp 0 + warps 1..3.
 template <bool FuseSh>
 __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __grid_constant__ RouteP p) {
 #if GDN_TARGET
@@ -2847,14 +2847,19 @@ struct Runner {
     const int cgrid = min(2 * nsm, T * HC);
     return go(first ? k_combine<1, true> : k_combine<1, false>, p, cgrid, COMBINE_THREADS, 0, s);
   }
+  // `down_t` (TG=1) keeps the split-K partial buffer inside `PART_BYTES` at `T >= 64`; `down_k`
+  // (TG=3) increases split-K parallelism for smaller batches.
+  int down_tg() const { return T >= 64 ? 1 : 3; }
   int down(int which) {
-    // At T >= 64 use 128-row tiles (TG=1) so the split-K partial buffer stays bounded by PART_BYTES
-    // while keeping full NWd = min(N, 128) tensor-core width. At T <= 8 (fuse_low) run the small
-    // cooperative reducer so 80 CTAs of k_up<true> do not each re-read 148 split-K parts.
+    // At T <= 8 (`fuse_low`), run the small cooperative reducer so `k_up<true>` CTAs do not each
+    // re-read all `nsm` split-K parts.
     const uint8_t* xop = scr + (which ? kL.x2op : kL.x1op);
     const int id = which ? S_DOWN2 : S_DOWN1, a = which ? A_DOWN2 : A_DOWN1;
-    if (T >= 64) return gemm(w<uint8_t>(kW.down_t[which]), xop, acc(a), ACC_STRIDE, DOWN_ROWS, 1, HC * HIDDEN / 16, NWd, N / NWd, id, nullptr, 192 * 1024, true, fuse_low);
-    return gemm(w<uint8_t>(kW.down_k[which]), xop, acc(a), ACC_STRIDE, DOWN_ROWS, 3, HC * HIDDEN / 16, NWd, N / NWd, id, nullptr, 192 * 1024, true, fuse_low);
+    const int tg = down_tg();
+    return gemm(
+        w<uint8_t>(tg == 1 ? kW.down_t[which] : kW.down_k[which]),
+        xop, acc(a), ACC_STRIDE, DOWN_ROWS, tg, HC * HIDDEN / 16, NWd, N / NWd, id, nullptr,
+        192 * 1024, true, fuse_low);
   }
   int lowop(int which) {
     LowP p{};
@@ -2865,7 +2870,7 @@ struct Runner {
     p.inj = reinterpret_cast<uint16_t*>(which ? static_cast<uint8_t*>(call->logits_out) : scr + kL.inj1);
     p.inj_stride = 4;
     p.T = T; p.M = Mu;
-    const int tg = T >= 64 ? 1 : 3;
+    const int tg = down_tg();
     const int ngroup = ((DOWN_ROWS + 127) / 128 + tg - 1) / tg;
     const int nwin = N / NWd;
     const int ncell = ngroup * nwin;
@@ -2875,9 +2880,14 @@ struct Runner {
     p.split_ngroup = ngroup;
     p.split_tg = tg;
     p.tr = Trace{nullptr, which ? S_LOW2 : S_LOW1};
-    const bool use_coop = p.split_nsm > 0 && T <= 64;
-    const int wpitem = use_coop ? (T <= 32 ? 8 : 4) : 1;
-    const int nwarps = T * 3 * wpitem;
+    // Cooperative reduction spawns `T * 3 * wpitem` warps (`LOW_THREADS / 32 = 8` warps/CTA):
+    // use 8 warps/item while that fits in one SM wave (`T * 3 <= nsm`), 4 warps/item while that
+    // fits in one SM wave (`T * 3 <= 2 * nsm`), and single-warp reduction beyond.
+    const int items = T * 3;
+    const bool use_coop = p.split_nsm > 0 && items <= 2 * nsm;
+    const int wpitem = use_coop ? ((items <= nsm) ? 8 : 4) : 1;
+    p.wpitem = wpitem;
+    const int nwarps = items * wpitem;
     const int lgrid = max(1, min(nsm, (nwarps + (LOW_THREADS / 32) - 1) / (LOW_THREADS / 32)));
     if (use_coop) return go(k_lowop<true>, p, lgrid, LOW_THREADS, 0, s);
     return go(k_lowop<false>, p, lgrid, LOW_THREADS, 0, s);
@@ -2994,8 +3004,9 @@ struct Runner {
     return gemm(w<uint8_t>(kW.outproj), scr + kL.oop, acc(A_OUT), ACC_STRIDE, HIDDEN, 1, Z_DIM / 16, NW2, N / NW2, S_OUTPROJ, nullptr, 128 * 1024, split_k, false);
   }
   int router() {
-    // At T <= 4 (fuse_sh), all 148 CTAs of k_route<true> read the shared-expert rows, so reduce once via
-    // k_gemm_reduce_coop instead of 148x redundant split-K reads; for T > 4, k_route<false> reduces directly.
+    // At T <= 4 (`fuse_sh`), all CTAs of `k_route<true>` read the shared-expert rows, so reduce once
+    // via `k_gemm_reduce_coop` instead of redundant per-CTA split-K reads; for T > 4,
+    // `k_route<false>` reduces directly.
     return gemm(w<uint8_t>(kW.router), scr + kL.bin2op, acc(A_ROUTER), ACC_STRIDE, ROUTER_ROWS, 1, HIDDEN / 16, NW2, N / NW2, S_ROUTER, nullptr, 0, true, fuse_sh);
   }
   int route() {

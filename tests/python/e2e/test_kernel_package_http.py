@@ -1004,10 +1004,10 @@ def test_a_kernel_generation_of_a_model_that_opens_with_device_kernels_commits(
     kept after the update began holds by vLLM's near-tie rule to the
     responses of its prompt served before it.
 
-    The checkpoint's weights take about 120 GB of a GB200's memory: the
-    deployment holds 0.85 of it and sizes its arena from what the weights
-    leave, which holds two requests of 8192 positions at once,
-    rather than the fixed arena of the module's other deployments.
+    The deployment sizes its KV arena dynamically from the memory left after
+    loading the checkpoint's weights (omitting a fixed ``kv_cache_config``
+    arena override) so it fits two concurrent 8192-position requests without
+    assuming a fixed GPU capacity.
     """  # noqa: D205
     name = "flash-next-live-kernels"
     sized = {

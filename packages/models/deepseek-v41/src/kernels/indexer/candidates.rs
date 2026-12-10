@@ -7,7 +7,7 @@ use hlse::{Result, register};
 
 use super::sources::{INDEX_SCORE_SM100, RADIX_TOPK_CUDA};
 use crate::kernels::kv::{Place, SourceRows, page_stride};
-use crate::kernels::{Param, device_sms, is_sm100, launch, warps};
+use crate::kernels::{Param, device_sms, is_sm10x, launch, warps};
 
 /// The arguments of [`IndexScoreCandidates`].
 pub struct IndexScoreCandidatesArgs<'a> {
@@ -130,7 +130,7 @@ fn launch_index_score_candidates(
     let pitch = place.tables.width();
 
     let sms = device_sms()?;
-    let sm100 = is_sm100()?;
+    let sm100 = is_sm10x()?;
 
     // Dispatch Blackwell `sm_100a` 14-warp 2-CTAs/SM 2D-TMA page-strided 8-consumer 4-token
     // request-grouped Level-2 candidate indexer (`dsv41_index_score_cand_g4_sm100`, 256 TMEM cols,

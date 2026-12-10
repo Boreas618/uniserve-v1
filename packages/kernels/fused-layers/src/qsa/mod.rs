@@ -132,39 +132,73 @@ const fn expert_segments(shape: SparseShape) -> usize {
     shape.columns.div_ceil(64)
 }
 
-/// Split-K factor for multi-row hyper-connection down projection (`Stage::HyperLow`).
-const fn hc_k_splits(rows: usize) -> usize {
+/// `hc_down` output-row tile count (`ceil((SPARSE_GATE_RANK + SPARSE_STREAMS) / 64) = 6`).
+const HC_DOWN_N_TILES: usize = (SPARSE_GATE_RANK + SPARSE_STREAMS).div_ceil(64);
+
+/// Radix histogram bin count (`select.cuh::kBins`) and valid cluster block count range
+/// (`select.cuh::launch_select_range`: `NV in {1, 2, 4}`, `parts in {2, 4, 8, 16}`).
+const RADIX_BINS: usize = 4096;
+const RADIX_MAX_VECTORS: usize = 4;
+const RADIX_MIN_PARTS: usize = 2;
+const RADIX_MAX_PARTS: usize = 16;
+
+/// Split-K factor for multi-row hyper-connection down projection (`Stage::HyperLow`), chosen from
+/// the compiled CUDA instantiations (`10` for `rows <= 16`, `16` for `17..=32`, and `20` vs `16`
+/// for `rows > 32`) by fitting the `20`-split grid (`6 * 20 * ceil(rows / 64)` CTAs) within the
+/// 2-CTAs/SM co-resident budget of `multiprocessors`.
+const fn hc_k_splits(rows: usize, multiprocessors: usize) -> usize {
     if rows <= 16 {
         10
-    } else if rows > 64 && rows <= 128 {
-        20
-    } else {
+    } else if rows <= 32 {
         16
+    } else {
+        let m_tiles = rows.div_ceil(64);
+        if m_tiles > 1 && HC_DOWN_N_TILES * 20 * m_tiles <= 2 * multiprocessors {
+            20
+        } else {
+            16
+        }
     }
 }
 
-/// Cluster block count for the radix selector (sole planner; CUDA validates and dispatches on it).
-const fn radix_parts(columns: usize, chunk: usize) -> usize {
-    if columns <= 16_384 {
-        4
-    } else if columns <= 32_768 {
-        if chunk <= 8 {
-            8
-        } else if chunk <= 32 {
-            4
-        } else {
-            2
-        }
-    } else if columns <= 65_536 {
-        if chunk <= 8 {
-            16
-        } else if chunk <= 16 {
-            8
-        } else {
-            4
-        }
+/// Cluster block count for the radix selector (sole planner; CUDA validates and dispatches on it),
+/// derived from the selector's per-block column capacity (`1..=4` vectors of `4096` bins) and
+/// single-wave occupancy (`parts * chunk <= multiprocessors`) across `{2, 4, 8, 16}`.
+const fn clamp_usize(value: usize, low: usize, high: usize) -> usize {
+    if value < low {
+        low
+    } else if value > high {
+        high
     } else {
-        16
+        value
+    }
+}
+
+const fn radix_parts(columns: usize, chunk: usize, multiprocessors: usize) -> usize {
+    let min_parts = clamp_usize(
+        columns
+            .div_ceil(RADIX_MAX_VECTORS * RADIX_BINS)
+            .next_power_of_two(),
+        RADIX_MIN_PARTS,
+        RADIX_MAX_PARTS,
+    );
+    let single_vec_parts = clamp_usize(
+        columns.div_ceil(RADIX_BINS).next_power_of_two(),
+        min_parts,
+        RADIX_MAX_PARTS,
+    );
+    let rows = if chunk == 0 { 1 } else { chunk };
+    let per_row_budget = clamp_usize(multiprocessors / rows, RADIX_MIN_PARTS, RADIX_MAX_PARTS);
+    let wave_parts = 1usize << per_row_budget.ilog2();
+    let capped = if wave_parts < single_vec_parts {
+        wave_parts
+    } else {
+        single_vec_parts
+    };
+    if capped < min_parts {
+        min_parts
+    } else {
+        capped
     }
 }
 
@@ -174,12 +208,16 @@ fn rows_of(tokens: usize) -> usize {
 }
 
 /// The splits of a token's selection the attention runs in parallel (sole planner; CUDA validates
-/// and dispatches on `Field::AttentionSplits`): 33 for four rows, 8 up to 64 rows, and 4 beyond.
-const fn splits_of(rows: usize) -> usize {
-    match rows {
-        0..=4 => 33,
-        5..=64 => 8,
-        _ => 4,
+/// and dispatches on `Field::AttentionSplits`): one 64-position tile per split (`ceil(2052 / 64)
+/// = 33`) for four rows, `8` splits while `rows * 8` fits within 4 waves of `multiprocessors`,
+/// and `4` splits beyond.
+const fn splits_of(rows: usize, multiprocessors: usize) -> usize {
+    if rows <= FOUR {
+        SELECTION.div_ceil(64)
+    } else if rows * 8 <= 4 * multiprocessors {
+        8
+    } else {
+        4
     }
 }
 
@@ -505,7 +543,7 @@ fn run_hyper(
     // Run split-K `tcgen05` PDL `hc_down` + `hc_low_reduce` directly in the module for all
     // multi-row steps (`5..=256`), overlapping weight preload with `combine_norm_vector_kernel`
     // and eliminating all non-PDL cuBLASLt GEMM barriers.
-    let k_splits = hc_k_splits(at.rows);
+    let k_splits = hc_k_splits(at.rows, at.multiprocessors);
     let mut partial = Tensor::temporary(&[at.rows, k_splits * 336], DType::F32);
     Launch::new(Stage::HyperLow)
         .step(at.rows, at.tokens, at.multiprocessors)
@@ -565,30 +603,45 @@ mod tests {
 
     #[test]
     fn planners_return_supported_bounds() {
-        assert_eq!(hc_k_splits(8), 10);
-        assert_eq!(hc_k_splits(16), 10);
-        assert_eq!(hc_k_splits(32), 16);
-        assert_eq!(hc_k_splits(64), 16);
-        assert_eq!(hc_k_splits(96), 20);
-        assert_eq!(hc_k_splits(128), 20);
-        assert_eq!(hc_k_splits(256), 16);
+        // Equivalence at 148 SMs plus dynamic scaling on smaller and larger SM counts.
+        assert_eq!(hc_k_splits(8, 148), 10);
+        assert_eq!(hc_k_splits(16, 148), 10);
+        assert_eq!(hc_k_splits(32, 148), 16);
+        assert_eq!(hc_k_splits(64, 148), 16);
+        assert_eq!(hc_k_splits(96, 148), 20);
+        assert_eq!(hc_k_splits(128, 148), 20);
+        assert_eq!(hc_k_splits(256, 148), 16);
+        // Wider SM count (200 SMs -> 400 co-resident slots) keeps 20 splits at 3 M-tiles (360 CTAs).
+        assert_eq!(hc_k_splits(192, 148), 16);
+        assert_eq!(hc_k_splits(192, 200), 20);
 
-        assert_eq!(splits_of(4), 33);
-        assert_eq!(splits_of(64), 8);
-        assert_eq!(splits_of(128), 4);
+        assert_eq!(splits_of(4, 148), 33);
+        assert_eq!(splits_of(64, 148), 8);
+        assert_eq!(splits_of(128, 148), 4);
+        assert_eq!(splits_of(80, 148), 4);
+        assert_eq!(splits_of(80, 160), 8);
+        assert_eq!(splits_of(48, 64), 4);
 
-        for &(columns, chunk) in &[
-            (24_576, 4),
-            (32_768, 32),
-            (32_768, 64),
-            (65_536, 8),
-            (65_536, 16),
-            (65_536, 32),
-            (262_144, 4),
-        ] {
-            let parts = radix_parts(columns, chunk);
-            assert!(matches!(parts, 2 | 4 | 8 | 16));
-            assert!(columns <= 4 * 4096 * parts);
+        for sms in [64, 148, 160, 256] {
+            for &(columns, chunk) in &[
+                (16_384, 4),
+                (24_576, 4),
+                (32_768, 32),
+                (32_768, 64),
+                (65_536, 8),
+                (65_536, 16),
+                (65_536, 32),
+                (262_144, 4),
+            ] {
+                let parts = radix_parts(columns, chunk, sms);
+                assert!(matches!(parts, 2 | 4 | 8 | 16));
+                assert!(columns <= 4 * 4096 * parts);
+            }
         }
+        assert_eq!(radix_parts(32_768, 32, 148), 4);
+        assert_eq!(radix_parts(32_768, 64, 148), 2);
+        assert_eq!(radix_parts(65_536, 8, 148), 16);
+        assert_eq!(radix_parts(65_536, 16, 148), 8);
+        assert_eq!(radix_parts(65_536, 32, 148), 4);
     }
 }

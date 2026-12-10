@@ -7,7 +7,7 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
 
 use super::kv::page_stride;
-use super::{ATTEND_SM100, Param, device_sms, is_sm100, launch, warps};
+use super::{ATTEND_SM100, Param, device_sms, is_sm10x, launch, warps};
 
 const DSPARK_PROPOSE_FILES: &[File] =
     &[hlse::kernel_file!("dspark_propose.py", "dspark_propose.py")];
@@ -83,7 +83,7 @@ impl Kernel<StreamMeanCat> for StreamMeanCatKernel {
         if tokens == 0 {
             return Ok(());
         }
-        if is_sm100()?
+        if is_sm10x()?
             && hc == 4
             && dim.is_multiple_of(8)
             && a.h0.dtype() == DType::Bf16
@@ -155,7 +155,7 @@ impl Kernel<DsparkWriteContext> for DsparkWriteContextKernel {
         let page = a.plane.shape()[1];
         let page_stride = page_stride(a.plane)?;
         let rope = 2 * a.freq.len();
-        if is_sm100()?
+        if is_sm10x()?
             && dim == 512
             && rope == 64
             && a.kv.dtype() == DType::Bf16
@@ -232,7 +232,7 @@ impl Kernel<DsparkBuildBlock> for DsparkBuildBlockKernel {
         if rows == 0 {
             return Ok(());
         }
-        if is_sm100()?
+        if is_sm10x()?
             && a.ids.dtype() == DType::U32
             && a.positions.dtype() == DType::I32
             && a.last.dtype() == DType::U32
@@ -474,7 +474,7 @@ impl Kernel<DsparkPackDrafts> for DsparkPackDraftsKernel {
             return Ok(());
         }
         let hidden_bf16 = a.carry.width();
-        if is_sm100()?
+        if is_sm10x()?
             && a.d1.dtype() == DType::U32
             && a.d2.dtype() == DType::U32
             && a.last.dtype() == DType::U32
@@ -528,7 +528,7 @@ impl Kernel<DsparkPopDraft> for DsparkPopDraftKernel {
             return Ok(());
         }
         let hidden_bf16 = a.carry_in.width();
-        if is_sm100()?
+        if is_sm10x()?
             && a.carry_in.dtype() == DType::Bf16
             && a.out_token.dtype() == DType::U32
             && a.carry_out.dtype() == DType::Bf16
@@ -649,7 +649,7 @@ pub struct StreamMeanQuantArgs<'a> {
 /// `[tokens, hc, dim]` on this device: `sm_100+`, BF16 HC-4 streams, `dim` a multiple of 1024.
 pub fn stream_mean_quant_serves(h: &Tensor) -> Result<bool> {
     let shape = h.shape();
-    Ok(is_sm100()?
+    Ok(is_sm10x()?
         && shape.len() == 3
         && shape[1] == 4
         && shape[2].is_multiple_of(1024)
@@ -754,7 +754,7 @@ impl Kernel<DsparkWriteContextAll> for DsparkWriteContextAllKernel {
         let page_stride = page_stride(a.plane)?;
         let dim = a.kv0.width();
         let rope = 2 * a.freq.len();
-        if is_sm100()?
+        if is_sm10x()?
             && dim == 512
             && rope == 64
             && a.kv0.dtype() == DType::Bf16
@@ -851,7 +851,7 @@ impl Kernel<DsparkPrepareEntries> for DsparkPrepareEntriesKernel {
             return Ok(());
         }
         let max_pages = a.tables.width();
-        if is_sm100()?
+        if is_sm10x()?
             && a.ids.dtype() == DType::U32
             && a.positions.dtype() == DType::I32
             && a.offsets.dtype() == DType::U32
@@ -954,7 +954,7 @@ impl Kernel<DsparkPackProposal3> for DsparkPackProposal3Kernel {
         if rows == 0 {
             return Ok(());
         }
-        if is_sm100()?
+        if is_sm10x()?
             && a.d0.dtype() == DType::U32
             && a.d1.dtype() == DType::U32
             && a.d2.dtype() == DType::U32

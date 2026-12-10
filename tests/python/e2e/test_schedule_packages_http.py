@@ -168,20 +168,30 @@ def _stream(base_url: str, prompt: str, max_tokens: int) -> Stream:
 
 
 def responded_in_order(
-    base_url: str, requests: list[tuple[str, dict[str, Any]]]
+    server: Server,
+    requests: list[tuple[str, dict[str, Any]]],
+    holder: Stream,
 ) -> list[str]:
     """Send `requests`, each a label and the fields of a short greedy response
-    (its ``prompt`` among them), one after another, and return the labels in
-    the order their responses completed.
+    (its ``prompt`` among them), one after another while `holder` occupies the
+    single running slot, waiting for each request to appear in the scheduler's
+    waiting queue before sending the next, then releasing `holder` and
+    returning the labels in the order their responses completed.
     """  # noqa: D205
     order: list[str] = []
     failures: list[str] = []
     lock = threading.Lock()
 
+    def waiting_count() -> float:
+        return sum(
+            sample.value
+            for sample in admin.gauge(server, "hlse_scheduler_waiting_requests")
+        )
+
     def send(label: str, fields: dict[str, Any]) -> None:
         fields = dict(fields)
         try:
-            ask(base_url, fields.pop("prompt"), 8, **fields)
+            ask(server.base_url, fields.pop("prompt"), 8, **fields)
         except httpx.HTTPError as error:
             with lock:
                 failures.append(f"{label}: {error!r}")
@@ -190,14 +200,25 @@ def responded_in_order(
             order.append(label)
 
     threads = []
-    for label, fields in requests:
-        thread = threading.Thread(
-            target=send, args=(label, fields), daemon=True
-        )
-        thread.start()
-        threads.append(thread)
-        # Each arrives after the one before it.
-        time.sleep(0.2)
+    try:
+        for expected, (label, fields) in enumerate(requests, start=1):
+            thread = threading.Thread(
+                target=send, args=(label, fields), daemon=True
+            )
+            thread.start()
+            threads.append(thread)
+            # Wait until the scheduler reports this request in its waiting
+            # queue so arrival order is strictly deterministic.
+            server.wait_until(
+                lambda count=expected, worker=thread: (
+                    waiting_count() >= count or not worker.is_alive()
+                ),
+                REPORTED_S,
+                f"request {label!r} did not enter the waiting queue",
+            )
+    finally:
+        holder.close()
+        holder.join()
     for thread in threads:
         thread.join(chat.COMPLETION_S)
     assert not failures, failures
@@ -205,11 +226,11 @@ def responded_in_order(
 
 
 def holding(base_url: str) -> Stream:
-    """A request that generates for several seconds, once it generates: the
-    request that runs while others arrive and wait.
+    """A request that generates until closed, once it generates: the request
+    that occupies the single running slot while others arrive and wait.
     """  # noqa: D205
     stream = _stream(
-        base_url, "Count from one upwards, one number per line.", 256
+        base_url, "Count from one upwards, one number per line.", 1024
     )
     stream.first_token()
     return stream
@@ -229,13 +250,13 @@ def test_shortest_first_admits_the_shortest_waiting_prompt_first(
     ) as server:
         holder = holding(server.base_url)
         order = responded_in_order(
-            server.base_url,
+            server,
             [
                 (str(records), {"prompt": chat.long_prompt(records)})
                 for records in lengths
             ],
+            holder,
         )
-        holder.join()
 
     record_property(
         "observed", json.dumps({"arrived": lengths, "completed": order})
@@ -256,7 +277,7 @@ def test_priority_serves_waiting_requests_in_priority_order(
     ) as server:
         holder = holding(server.base_url)
         order = responded_in_order(
-            server.base_url,
+            server,
             [
                 (
                     str(priority),
@@ -267,8 +288,8 @@ def test_priority_serves_waiting_requests_in_priority_order(
                 )
                 for priority in priorities
             ],
+            holder,
         )
-        holder.join()
 
     record_property(
         "observed", json.dumps({"arrived": priorities, "completed": order})
@@ -362,8 +383,10 @@ def decoded_during_prefill(server: Server, records: int) -> dict[str, Any]:
     )
     decoding.first_token()
     # The decode is under way, a token a step.
-    while len(decoding.arrivals) < 8:
-        time.sleep(0.05)
+    decoding.wait_for(
+        lambda stream: len(stream.arrivals) >= 8,
+        "the decode stalled before eight tokens",
+    )
 
     prompt = _stream(server.base_url, chat.long_prompt(records), 4)
     sent = prompt.sent

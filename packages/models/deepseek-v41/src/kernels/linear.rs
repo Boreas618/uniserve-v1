@@ -7,7 +7,7 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
 
 use super::hyper::lamport_rings;
-use super::{HC_ROPE_QUANT_SM100, Param, device_sms, is_sm100, launch, warps};
+use super::{HC_ROPE_QUANT_SM100, Param, device_sms, is_sm10x, launch, warps};
 
 /// Self-authored Blackwell `sm_100a` native CUDA `tcgen05` MXFP8 dense/grouped linear library
 /// (host-encoded TMA descriptors, double-buffered TMEM, vectorized PDL split-K reduction).
@@ -55,14 +55,14 @@ impl Kernel<Quantize> for QuantizeKernel {
                     a.scales.dtype().name()
                 )));
             }
-            if !is_sm100()? || a.x.dtype() != DType::Bf16 {
+            if !is_sm10x()? || a.x.dtype() != DType::Bf16 {
                 return Err(Error::new(
                     "quantize pre-swizzled 1D scales require sm_100+ bf16 input",
                 ));
             }
         }
 
-        if is_sm100()? && width.is_multiple_of(32) && a.x.dtype() == DType::Bf16 {
+        if is_sm10x()? && width.is_multiple_of(32) && a.x.dtype() == DType::Bf16 {
             let n_u4 = rows * (width / 8);
             let module = compute::module(
                 HC_ROPE_QUANT_SM100,
@@ -622,7 +622,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
             } else {
                 0usize
             };
-        if is_sm100()?
+        if is_sm10x()?
             && w_scale_block_n == 32
             && columns.is_multiple_of(128)
             && depth.is_multiple_of(128)
@@ -750,7 +750,7 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
                 )));
             }
         }
-        if !is_sm100()? {
+        if !is_sm10x()? {
             if swizzle_scales {
                 return Err(Error::new(
                     "block_linear_quant_sm100 pre-swizzled 1D scales require sm_100+",
@@ -976,13 +976,13 @@ impl Kernel<SwigluQuant> for SwigluQuantKernel {
                     a.scales.dtype().name()
                 )));
             }
-            if !is_sm100()? || a.x.dtype() != DType::Bf16 || a.codes.dtype() != DType::Fp8 {
+            if !is_sm10x()? || a.x.dtype() != DType::Bf16 || a.codes.dtype() != DType::Fp8 {
                 return Err(Error::new(
                     "swiglu_quant pre-swizzled 1D scales require sm_100+ bf16 -> fp8",
                 ));
             }
         }
-        if is_sm100()?
+        if is_sm10x()?
             && (swizzle_scales || rows >= 192)
             && width.is_multiple_of(32)
             && a.x.dtype() == DType::Bf16

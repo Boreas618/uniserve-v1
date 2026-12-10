@@ -51,7 +51,6 @@ from __future__ import annotations
 import json
 import re
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -405,12 +404,25 @@ def test_a_runner_is_replaced_at_a_step_boundary_under_load(
             record = admin.revision(admin.change(server, {}))
 
             # Requests keep completing on the eager runner after the commit,
-            # and no step replays a graph any more. The engines report their
-            # counts about once a second.
-            time.sleep(3)
-            switched = replays(server)
+            # and no step replays a graph any more. Wait for pre-commit replay
+            # reports to settle, serve more requests, and wait for the batch
+            # token counter to confirm post-commit reports landed.
+            switched = admin.settled(
+                server,
+                lambda: replays(server),
+                "graph replays after eager switch",
+            )
+            before_tokens = admin.counter(server, "hlse_batch_tokens_total")
             completed = traffic.completed
             traffic.served(completed + 2 * len(LOOP_PROMPTS))
+            server.wait_until(
+                lambda: (
+                    admin.counter(server, "hlse_batch_tokens_total")
+                    > before_tokens
+                ),
+                30.0,
+                "engine batch tokens did not advance on the eager runner",
+            )
             after = replays(server)
         finally:
             traffic.stop()

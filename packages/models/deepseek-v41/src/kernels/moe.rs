@@ -5,7 +5,10 @@ use hlse::kernel::Kernel;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
 
-use super::{Param, ROUTED_MAX_TOKENS, ROUTER_RECORD_TOKENS, device_sms, is_sm100, launch, warps};
+use super::{
+    Param, ROUTED_MAX_TOKENS, ROUTER_RECORD_TOKENS, SHARED_OVERLAP_TCGEN05_BM,
+    SHARED_OVERLAP_TCGEN05_CTA_BUDGET, device_sms, is_sm10x, launch, warps,
+};
 
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` MXFP4 MoE cubins.
 const MOE_SM100: Source = Source::Cuda {
@@ -73,12 +76,31 @@ fn launch_moe_cuda(
 
 /// Whether the self-authored Blackwell `sm_100a` `tcgen05` MoE kernels serve this expert layout.
 pub fn supports_sm100_moe(held: usize, hidden: usize, intermediate: usize, tile: usize) -> bool {
-    is_sm100().unwrap_or(false)
+    is_sm10x().unwrap_or(false)
         && held <= 512
         && hidden.is_multiple_of(256)
         && intermediate >= 128
         && intermediate.is_multiple_of(64)
         && matches!(tile, 16 | 32)
+}
+
+/// Fixed K-depth contract of `moe_dn_sm100.cu` (`512`-element main TMA box + `64`-element tail
+/// TMA box = `288`-byte FP4 row stride).
+const EXPERT_DOWN_ACCUM_DEPTH: usize = 576;
+
+/// Whether the native Blackwell `ExpertDownAccum` kernel (`moe_dn_sm100.cu`) serves this expert
+/// layout and tile shape.
+pub fn supports_down_accum(
+    held: usize,
+    hidden: usize,
+    intermediate: usize,
+    top: usize,
+    tile: usize,
+) -> bool {
+    tile == SMALL_TILE
+        && intermediate == EXPERT_DOWN_ACCUM_DEPTH
+        && matches!(top, 3 | 6)
+        && supports_sm100_moe(held, hidden, intermediate, tile)
 }
 
 operator! {
@@ -124,10 +146,11 @@ impl Kernel<Route> for RouteKernel {
     }
 }
 
-/// The routes up to which a rank's experts group them in tiles of sixteen slots (decode and
-/// multi-token speculative verification, where TP4 local routes average <= 16 per expert),
-/// beyond which in tiles of thirty-two (large prefills).
-const DECODE_ROUTES: usize = 6144;
+/// Small and large grouped-GEMM M-tile heights: 16 slots when average routes per held expert do
+/// not exceed 16 (avoiding >50% tile padding on decode/verify), and 32 slots once average load
+/// exceeds 16 routes per expert (large prefills).
+const SMALL_TILE: usize = 16;
+const LARGE_TILE: usize = 32;
 
 /// The routes of `routes` routes to `held` experts grouped by expert, each expert's run padded
 /// to whole tiles of `tile` slots: [`Align`]'s output, `held` I32 of scratch, the slots' routes
@@ -137,16 +160,17 @@ pub struct Grouping {
     pub held: usize,
     pub capacity: usize,
     pub tiles: usize,
-    /// The slots of a tile: the rows of a grouped product's tile, sixteen for a decode's
-    /// routes and thirty-two for a prefill's.
+    /// The slots of a tile: the rows of a grouped product's tile, sixteen when average routes per
+    /// held expert do not exceed sixteen and thirty-two above that.
     pub tile: usize,
 }
 
 impl Grouping {
     pub fn new(routes: usize, held: usize) -> Self {
-        let tile = match routes {
-            0..=DECODE_ROUTES => 16,
-            _ => 32,
+        let tile = if routes <= held.saturating_mul(SMALL_TILE) {
+            SMALL_TILE
+        } else {
+            LARGE_TILE
         };
         let active = routes.min(held);
         let tiles = match routes {
@@ -192,7 +216,7 @@ impl Kernel<Align> for AlignKernel {
             return Ok(());
         }
         let grouping = Grouping::new(routes, a.held);
-        if is_sm100()? && a.held <= 512 && matches!(grouping.tile, 16 | 32) {
+        if is_sm10x()? && a.held <= 512 && matches!(grouping.tile, SMALL_TILE | LARGE_TILE) {
             return launch_moe_cuda(
                 &[
                     ("kernel", Value::Text("align_sm100")),
@@ -212,7 +236,15 @@ impl Kernel<Align> for AlignKernel {
             );
         }
 
-        let chunk = if routes > 1024 { 2048 } else { 1024 };
+        // Portable Triton align block size: one 1024-route pass when routes fit, or 2048-route
+        // streaming chunks for larger prefills.
+        const ALIGN_SMALL_CHUNK: usize = 1024;
+        const ALIGN_LARGE_CHUNK: usize = 2048;
+        let chunk = if routes > ALIGN_SMALL_CHUNK {
+            ALIGN_LARGE_CHUNK
+        } else {
+            ALIGN_SMALL_CHUNK
+        };
 
         launch(
             "align",
@@ -229,7 +261,7 @@ impl Kernel<Align> for AlignKernel {
                 ("HELD", Value::from(a.held.next_power_of_two())),
                 ("TOP", Value::from(top)),
                 ("BLOCK_M", Value::from(grouping.tile)),
-                ("CHUNK", Value::Integer(chunk)),
+                ("CHUNK", Value::from(chunk)),
                 warps(8),
                 ("num_stages", Value::Integer(1)),
             ],
@@ -375,16 +407,15 @@ fn launch_sm100_expert_up(a: ExpertUpArgs<'_>, grouping: Grouping, top: usize) -
     };
     let wide_tiles = width.div_ceil(128);
     let sms = device_sms()?;
-    let max_ctas = if grouping.tile == 32 {
+    let max_ctas = if grouping.tile == LARGE_TILE {
         sms
-    } else if (65..=256).contains(&tokens) {
-        // Reserve exact `20` Wave-1 CTA slots for concurrent `<= 20`-CTA `tcgen05` `SharedOverlap`
-        // (`Up+Down` at BS=32 `65..=128` and `Down`-only at BS=64 `129..=256`; `59,392 B` SMEM,
-        // `72r`/`48r`, `128` TMEM cols, `MaxShared` `228 KiB`) on `shared_aux` (`424 + 20 = 444
-        // = 3 * 148` on GB200). Strict `4 * 59,392 = 237,568 B > 233,472 B` enforces `<= 3 CTAs/SM`
-        // (`<= 384/512` TMEM cols) across every `(s, u, d)` tuple with the packed `ExpertUp`
-        // (2 stages at 3 CTAs/SM).
-        (3 * sms).saturating_sub(20).max(sms)
+    } else if tokens > SHARED_OVERLAP_TCGEN05_BM && tokens <= 4 * SHARED_OVERLAP_TCGEN05_BM {
+        // Reserve `SHARED_OVERLAP_TCGEN05_CTA_BUDGET` Wave-1 CTA slots for concurrent `tcgen05`
+        // `SharedOverlap` (`Up+Down` up to 2 M-tiles and `Down`-only up to 4 M-tiles) so
+        // `ExpertUp` (3 CTAs/SM) and `SharedOverlap` co-schedule without overflowing TMEM.
+        (3 * sms)
+            .saturating_sub(SHARED_OVERLAP_TCGEN05_CTA_BUDGET)
+            .max(sms)
     } else {
         3 * sms
     };
@@ -404,13 +435,11 @@ fn launch_sm100_expert_up(a: ExpertUpArgs<'_>, grouping: Grouping, top: usize) -
     // the partial sums over the depth associate, so keeping the 128-column kernels' choice (made
     // on their tile count) keeps every output bit; the fused kernel's grid covers its own tiles.
     let base_ctas_128 = grouping.tiles * width.div_ceil(128);
-    let split_k = if grouping.tile == 16 && tokens <= 32 && k_slabs >= 2 {
-        // At 3 CTAs/SM (`max_ctas = 3 * sms = 444` on GB200), low-to-mid batch sizes (`tokens <=
-        // 32`, i.e. BS=1..8) have `< 2` full waves of `N`-tiles (`120..775` live tasks), creating
-        // severe wave-tail idle time without K-splitting while live `part` writes stay L2-resident
-        // (`<= 3.5 MiB` at BS=8 because empty padding slots are skipped). `split_k = 8` fills 1
-        // wave on DSpark BS=1 (`tokens = 3`); `split_k = 4` matches L2-cold GB200 sweeps across
-        // BS=1..8.
+    let split_k = if grouping.tile == SMALL_TILE && tokens <= 32 && k_slabs >= 2 {
+        // At 3 CTAs/SM (`max_ctas = 3 * sms`), small batches have fewer than two full waves of
+        // `N`-tiles, creating wave-tail idle time without K-splitting while live `part` writes
+        // stay L2-resident (empty padding slots are skipped). `split_k = 8` fills one wave when
+        // `base_ctas_128 * 8 <= max_ctas`, falling back to `4` or `2`.
         if base_ctas_128 * 8 <= max_ctas && k_slabs.is_multiple_of(8) {
             8usize
         } else if k_slabs.is_multiple_of(4) {
@@ -611,7 +640,7 @@ pub fn supports_routed_experts(
     intermediate: usize,
     packed_scales: bool,
 ) -> bool {
-    is_sm100().unwrap_or(false)
+    is_sm10x().unwrap_or(false)
         && (1..=ROUTED_MAX_TOKENS).contains(&tokens)
         && (1..=8).contains(&top)
         && hidden == 5120
@@ -715,7 +744,7 @@ impl Kernel<ExpertUp> for ExpertUpKernel {
                  not as the native kernel's slabs",
             ));
         }
-        let swap_grid = routes > DECODE_ROUTES;
+        let swap_grid = grouping.tile > SMALL_TILE;
         let mut products = Tensor::temporary(&[grouping.capacity, 2 * width], DType::Bf16);
         expert_gemm(ExpertGemm {
             codes: a.codes,
@@ -785,7 +814,7 @@ impl Kernel<ExpertDown> for ExpertDownKernel {
             );
         }
 
-        let swap_grid = routes > DECODE_ROUTES;
+        let swap_grid = grouping.tile > SMALL_TILE;
         expert_gemm(ExpertGemm {
             codes: a.h_codes,
             scales: a.h_scales,
@@ -981,9 +1010,8 @@ impl Kernel<SharedUpSwigluQuant> for SharedUpSwigluQuantKernel {
         let max_ctas = 3 * sms;
 
         // Match `bm` to row count (avoiding wasted padding at `rows <= 16`, using `bm = 64`
-        // for `65..=128`, and using `bm = 128` for `129..=256` when `c4_dsmem` fits `<= 28`
-        // clusters so BS=64 runs `72` triple-buffered `STAGES=3` `MaxShared` CTAs with 2x less
-        // weight TMA, zero carveout drains, and `76` SMs free for concurrent `route_align_sk_16w`).
+        // for `65..=128`, and using `bm = 128` for `129..=256` when `cluster=(1,1,4)` DSMEM
+        // split-K=4 fits in a single wave on the device's multiprocessors).
         let bm = if rows <= 8 {
             8
         } else if rows <= 16 {
@@ -995,7 +1023,7 @@ impl Kernel<SharedUpSwigluQuant> for SharedUpSwigluQuantKernel {
         } else if rows <= 256
             && depth >= 512
             && depth.is_multiple_of(512)
-            && n_tiles * rows.div_ceil(128) <= 28
+            && n_tiles * rows.div_ceil(128) * 4 <= sms
         {
             128
         } else {
