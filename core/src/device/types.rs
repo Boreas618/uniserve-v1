@@ -109,13 +109,11 @@ pub struct LeaseRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RangeRecord {
     pub direct: bool,
-    /// Hardware read-only alias (`ImmutableArena` `ro` / `TableRing` `table_ro`): writes refused.
+    /// Hardware read-only alias (`ImmutableArena` `ro`, retained weights): writes refused;
+    /// reads permitted without a write on this alias because backing was published beforehand.
     pub read_only: bool,
     /// Unmapped `GuardPage` VA boundary: mapping and access permanently refused.
     pub guard: bool,
-    /// `TableRing` slot range (`direct == true`): writes require exclusive ownership (no other
-    /// live read lease on this slot).
-    pub table_slot: bool,
     pub mapping: Mapping,
     /// The number of the range's current or last mapping or placement.
     pub epoch: u64,
@@ -176,9 +174,6 @@ pub enum Rule {
     ReadOnly,
     /// A map or access targeting a permanently unmapped `GuardPage` (`GuardPageIsolation`).
     Guard,
-    /// A write to a `TableRing` slot while another read lease still holds it
-    /// (`NoTableOverwriteWhileLeased`).
-    TableLease,
 }
 
 /// An operation of the interface.

@@ -63,6 +63,16 @@ const RULES: &[(&str, &str, &[&str])] = &[
         &["Unit", "Table", "Stamp"],
     ),
     (
+        "read-only",
+        "a read-only range is read only and never written through the device interface",
+        &["ReadOnly"],
+    ),
+    (
+        "guard",
+        "a guard page range is never mapped, leased, read, or written",
+        &["Guard"],
+    ),
+    (
         "region",
         "a region is mapped only over addresses no held region covers, unmapped only once retired with no lease held, and its backing replaced or given back only while its device is quiet",
         &["Empty", "Overlap", "State", "Device"],
@@ -492,6 +502,8 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("FAIL: 1 operations refused; the first 1:"));
         assert!(text.contains("refused by Order (order:"));
+        assert!(explain("ReadOnly").starts_with("read-only:"));
+        assert!(explain("Guard").starts_with("guard:"));
     }
 
     #[test]

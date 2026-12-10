@@ -11,6 +11,7 @@ use super::physical::PhysicalAllocation;
 use super::range::{VirtualRange, grant_devices};
 use super::release::{ReleasedItem, ReleasedSegments};
 use crate::driver::driver;
+use crate::regions::region_access;
 use crate::{DeviceId, Error, PrimaryContext, Quiet, Result};
 
 /// A reserved virtual range whose segments are physical allocations of
@@ -484,98 +485,99 @@ impl SegmentedMapping {
         let private_reservations = &mut self.private_reservations;
         let default_protection = &mut self.protection;
 
-        self.range.rebind_with(quiet, || {
-            // Unmap all currently mapped segments at natural single-segment granularity; on a
-            // partial unmap failure, still detach and release every segment already unmapped so
-            // `Drop` or retries never double-unmap them.
-            let mut spans = Vec::with_capacity(segments.len());
-            for (index, &(offset, bytes, ref handle, _)) in segments.iter().enumerate() {
-                if handle.is_some() && bytes > 0 {
-                    spans.push((base_addr + offset as u64, bytes, index));
+        self.range
+            .rebind_with(quiet, region_access(protection), || {
+                // Unmap all currently mapped segments at natural single-segment granularity; on a
+                // partial unmap failure, still detach and release every segment already unmapped so
+                // `Drop` or retries never double-unmap them.
+                let mut spans = Vec::with_capacity(segments.len());
+                for (index, &(offset, bytes, ref handle, _)) in segments.iter().enumerate() {
+                    if handle.is_some() && bytes > 0 {
+                        spans.push((base_addr + offset as u64, bytes, index));
+                    }
                 }
-            }
-            let (unmapped_indices, unmap_err) = unmap_spans_until_err(spans, |addr, bytes| {
-                // SAFETY: `[addr, addr + bytes)` is one mapped segment owned by this mapping.
-                driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap")
-            });
-            let mut old_items = Vec::with_capacity(unmapped_indices.len());
-            for index in unmapped_indices {
-                let (offset, bytes, handle, _) = &mut segments[index];
-                if let Some(handle) = handle.take() {
-                    let addr = base_addr + *offset as u64;
-                    *bytes = reserved[index];
-                    crate::trace::release(crate::trace::Range::Address(addr));
-                    crate::trace::unmap(crate::trace::Range::Address(addr));
-                    old_items.push(ReleasedItem::Single {
-                        handle,
-                        created: created[index].take(),
-                        reservation: private_reservations[index].take(),
-                    });
+                let (unmapped_indices, unmap_err) = unmap_spans_until_err(spans, |addr, bytes| {
+                    // SAFETY: `[addr, addr + bytes)` is one mapped segment owned by this mapping.
+                    driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap")
+                });
+                let mut old_items = Vec::with_capacity(unmapped_indices.len());
+                for index in unmapped_indices {
+                    let (offset, bytes, handle, _) = &mut segments[index];
+                    if let Some(handle) = handle.take() {
+                        let addr = base_addr + *offset as u64;
+                        *bytes = reserved[index];
+                        crate::trace::release(crate::trace::Range::Address(addr));
+                        crate::trace::unmap(crate::trace::Range::Address(addr));
+                        old_items.push(ReleasedItem::Single {
+                            handle,
+                            created: created[index].take(),
+                            reservation: private_reservations[index].take(),
+                        });
+                    }
                 }
-            }
-            let old_batch = ReleasedSegments {
-                device,
-                unmap_result: Ok(()),
-                items: old_items,
-            };
-            let release_res = old_batch.release();
-            if let Some(error) = unmap_err {
-                return Err(error);
-            }
-            release_res?;
-
-            // Map every pre-imported segment and grant access per segment.
-            let mut mapped_prefix: Vec<(usize, usize, OwnedAllocationHandle)> =
-                Vec::with_capacity(next_segments.len());
-            let unwind_new = |mapped: &[(usize, usize, OwnedAllocationHandle)]| {
-                for &(offset, bytes, _) in mapped {
-                    let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                    // SAFETY: freshly mapped inside this remap call.
-                    let _ = unsafe { driver.mem_unmap(base_addr + offset as u64, bytes) };
-                }
-            };
-            for ((offset, bytes), handle) in next_segments.into_iter().zip(imported) {
-                let addr = base_addr + offset as u64;
-                let map_res = {
-                    let _op = crate::driver_gate::enter_driver_op("cuMemMap");
-                    driver.check(
-                        // SAFETY: `[addr, addr + bytes)` was unmapped immediately above.
-                        unsafe { driver.mem_map(addr, bytes, 0, handle.raw(), 0) },
-                        "cuMemMap",
-                    )
+                let old_batch = ReleasedSegments {
+                    device,
+                    unmap_result: Ok(()),
+                    items: old_items,
                 };
-                if let Err(error) = map_res {
-                    unwind_new(&mapped_prefix);
+                let release_res = old_batch.release();
+                if let Some(error) = unmap_err {
                     return Err(error);
                 }
-                mapped_prefix.push((offset, bytes, handle));
-            }
-            for &(offset, bytes, _) in &mapped_prefix {
-                if bytes == 0 {
-                    continue;
-                }
-                if let Err(error) =
-                    grant_devices(base_addr + offset as u64, bytes, access, protection)
-                {
-                    unwind_new(&mapped_prefix);
-                    return Err(error);
-                }
-            }
+                release_res?;
 
-            reserved.clear();
-            segments.clear();
-            created.clear();
-            private_reservations.clear();
-            for (offset, bytes, handle) in mapped_prefix {
-                reserved.push(bytes);
-                segments.push((offset, bytes, Some(Arc::new(handle)), protection));
-                created.push(None);
-                private_reservations.push(None);
-                crate::trace::map(crate::trace::Range::Address(base_addr + offset as u64));
-            }
-            *default_protection = protection;
-            Ok(())
-        })?;
+                // Map every pre-imported segment and grant access per segment.
+                let mut mapped_prefix: Vec<(usize, usize, OwnedAllocationHandle)> =
+                    Vec::with_capacity(next_segments.len());
+                let unwind_new = |mapped: &[(usize, usize, OwnedAllocationHandle)]| {
+                    for &(offset, bytes, _) in mapped {
+                        let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                        // SAFETY: freshly mapped inside this remap call.
+                        let _ = unsafe { driver.mem_unmap(base_addr + offset as u64, bytes) };
+                    }
+                };
+                for ((offset, bytes), handle) in next_segments.into_iter().zip(imported) {
+                    let addr = base_addr + offset as u64;
+                    let map_res = {
+                        let _op = crate::driver_gate::enter_driver_op("cuMemMap");
+                        driver.check(
+                            // SAFETY: `[addr, addr + bytes)` was unmapped immediately above.
+                            unsafe { driver.mem_map(addr, bytes, 0, handle.raw(), 0) },
+                            "cuMemMap",
+                        )
+                    };
+                    if let Err(error) = map_res {
+                        unwind_new(&mapped_prefix);
+                        return Err(error);
+                    }
+                    mapped_prefix.push((offset, bytes, handle));
+                }
+                for &(offset, bytes, _) in &mapped_prefix {
+                    if bytes == 0 {
+                        continue;
+                    }
+                    if let Err(error) =
+                        grant_devices(base_addr + offset as u64, bytes, access, protection)
+                    {
+                        unwind_new(&mapped_prefix);
+                        return Err(error);
+                    }
+                }
+
+                reserved.clear();
+                segments.clear();
+                created.clear();
+                private_reservations.clear();
+                for (offset, bytes, handle) in mapped_prefix {
+                    reserved.push(bytes);
+                    segments.push((offset, bytes, Some(Arc::new(handle)), protection));
+                    created.push(None);
+                    private_reservations.push(None);
+                    crate::trace::map(crate::trace::Range::Address(base_addr + offset as u64));
+                }
+                *default_protection = protection;
+                Ok(())
+            })?;
         self.in_flight = vec![false; self.segments.len()];
         Ok(())
     }
@@ -726,35 +728,40 @@ impl SegmentedMapping {
         let segments = &mut self.segments;
         let default_protection = &mut self.protection;
 
-        self.range.rebind_with(quiet, || {
-            let context = PrimaryContext::retain(device)?;
-            let _guard = context.enter()?;
+        self.range
+            .rebind_with(quiet, region_access(protection), || {
+                let context = PrimaryContext::retain(device)?;
+                let _guard = context.enter()?;
 
-            // Issue `cuMemSetAccess` at natural single-segment granularity (releasing
-            // `driver_gate` between segments) so freezing/thawing multi-GiB arenas lets
-            // foreground `collective_submit` preempt cleanly.
-            let (result, stuck_changed) = apply_segment_protections_with(
-                base_addr,
-                &mapped_segs,
-                protection,
-                |addr, bytes, prot| grant_devices(addr, bytes, access, prot),
-            );
-            match result {
-                Ok(()) => {
-                    for seg in segments.iter_mut() {
-                        seg.3 = protection;
+                // Issue `cuMemSetAccess` at natural single-segment granularity (releasing
+                // `driver_gate` between segments) so freezing/thawing multi-GiB arenas lets
+                // foreground `collective_submit` preempt cleanly.
+                let (result, stuck_changed) = apply_segment_protections_with(
+                    base_addr,
+                    &mapped_segs,
+                    protection,
+                    |addr, bytes, prot| grant_devices(addr, bytes, access, prot),
+                );
+                match result {
+                    Ok(()) => {
+                        for seg in segments.iter_mut() {
+                            seg.3 = protection;
+                        }
+                        *default_protection = protection;
+                        Ok(())
                     }
-                    *default_protection = protection;
-                    Ok(())
-                }
-                Err(error) => {
-                    for idx in stuck_changed {
-                        segments[idx].3 = protection;
+                    Err(error) => {
+                        for idx in stuck_changed {
+                            segments[idx].3 = protection;
+                        }
+                        Err(error)
                     }
-                    Err(error)
                 }
-            }
-        })
+            })?;
+        for &(offset, ..) in &mapped_segs {
+            crate::trace::remap(crate::trace::Range::Address(base_addr + offset as u64));
+        }
+        Ok(())
     }
 
     /// Segment `index`'s offset and length, when it is not mapped and not `in_flight`.

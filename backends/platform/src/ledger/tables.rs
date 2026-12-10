@@ -44,14 +44,6 @@ impl TableRegistry {
         }
     }
 
-    pub(super) fn unit_count(&self) -> usize {
-        self.units.len()
-    }
-
-    pub(super) fn entry_count(&self) -> usize {
-        self.entry_streams.len()
-    }
-
     pub(super) fn get_unit(&self, unit_address: u64) -> Option<usize> {
         self.units.get(&unit_address).copied()
     }
