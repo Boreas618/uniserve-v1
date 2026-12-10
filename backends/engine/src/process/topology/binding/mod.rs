@@ -438,18 +438,13 @@ impl ModelStore {
     }
 }
 
-/// Graph pool suspend/restore and deferred cold warm-up lifecycle state owned by [`WeightBinding`].
+/// Graph pool suspend/restore lifecycle state owned by [`WeightBinding`].
 struct GraphLifecycle {
     /// Whether the graph pools are suspended, which only a restore reverses.
     suspended: AtomicBool,
     /// The weights changed while the graph pools were suspended: what the runners derive from
     /// them is computed in the pools, so the restore recomputes it.
     derived_stale: AtomicBool,
-    /// Whether this epoch launched beside a live predecessor: defers background cold bucket
-    /// captures out of `reserve_serving()` until the predecessor's device storage retires.
-    defer_cold: bool,
-    /// Ensures deferred background cold capture is queued at most once per engine lifetime.
-    cold_started: AtomicBool,
 }
 
 impl GraphLifecycle {
@@ -457,8 +452,6 @@ impl GraphLifecycle {
         Self {
             suspended: AtomicBool::new(false),
             derived_stale: AtomicBool::new(false),
-            defer_cold: false,
-            cold_started: AtomicBool::new(false),
         }
     }
 }
@@ -669,13 +662,6 @@ impl WeightBinding {
             ledger,
             serving_guard: Mutex::new(None),
         }
-    }
-
-    /// Defers background cold bucket capture out of [`Self::reserve_serving`] until
-    /// [`Self::warm_up_cold`] is triggered after the predecessor's device storage retires.
-    pub(crate) fn defer_cold_warmup(mut self, defer: bool) -> Self {
-        self.graphs.defer_cold = defer;
-        self
     }
 
     /// Reuses `host_parts` populated during startup rank binding so temporary switch-time host
@@ -919,67 +905,23 @@ impl WeightBinding {
     /// allocations, and the Storage Server's storages in the device's quota, as the ranks start
     /// to serve.
     fn reserve_here(&self) -> Result<()> {
-        let newly_reserved = self
+        let _ = self
             .ledger
             .reserve_here(&self.ranks, |label, work| self.each(label, work))?;
-        if newly_reserved && !self.graphs.defer_cold {
-            self.start_local_warm_up_cold();
-        }
         Ok(())
     }
 
-    /// Queues background cold bucket captures on this process's local workers at most once.
-    fn start_local_warm_up_cold(&self) -> bool {
-        if self.graphs.cold_started.swap(true, Ordering::AcqRel) {
-            return false;
-        }
-        let workers: Vec<Arc<Worker>> = self
-            .ranks
-            .iter()
-            .filter_map(|rank| rank.worker.upgrade())
-            .collect();
-        for worker in workers {
-            if let Err(error) = worker.warm_up_cold() {
-                tracing::warn!(%error, "could not queue background cold warm-up captures");
-            }
-        }
-        true
-    }
-
-    /// Queues deferred background cold bucket captures across this process and every peer once the
-    /// predecessor's device storage has retired. Idempotent across repeated calls.
-    pub(crate) fn warm_up_cold(&self) {
-        if !self.start_local_warm_up_cold() {
-            return;
-        }
-        if self.mesh.has_peers()
-            && let Err(error) = self
-                .ask_peers(None, || DataOperation::WarmUpCold)
-                .and_then(expect_unit)
-        {
-            tracing::warn!(%error, "a peer did not queue background cold warm-up captures");
-        }
-    }
-
-    /// Propagates the head's serving-idle state to this process's local workers without blocking,
-    /// and updates the process-wide live-serving compile concurrency guard.
+    /// Updates the process-wide live-serving compile concurrency guard without blocking.
     pub(crate) fn set_serving_idle_local(&self, idle: bool) {
-        {
-            let mut guard = lock(&self.serving_guard);
-            if idle {
-                *guard = None;
-            } else if guard.is_none() {
-                *guard = Some(crate::modules::kernels::ServingTrafficGuard::enter());
-            }
-        }
-        for rank in &self.ranks {
-            if let Some(worker) = rank.worker.upgrade() {
-                worker.set_serving_idle(idle);
-            }
+        let mut guard = lock(&self.serving_guard);
+        if idle {
+            *guard = None;
+        } else if guard.is_none() {
+            *guard = Some(crate::modules::kernels::ServingTrafficGuard::enter());
         }
     }
 
-    /// Relays the head's serving-idle transition to every peer's workers.
+    /// Relays the head's serving-idle transition to every peer's live-serving compile guard.
     pub(crate) fn set_serving_idle_peers(&self, idle: bool) {
         if self.mesh.is_empty() {
             return;
@@ -991,7 +933,7 @@ impl WeightBinding {
             tracing::warn!(
                 idle,
                 %error,
-                "a peer did not apply serving-idle state for background cold planning"
+                "a peer did not apply serving-idle state for live compile concurrency"
             );
         }
     }
@@ -1240,8 +1182,7 @@ impl WeightBinding {
     }
 
     /// [`Self::instantiate_graphs`] on this process's ranks. Individual `cuGraphInstantiate` calls
-    /// serialize through `platform::driver_gate::enter_background()` inside [`Graphs::instantiate`]
-    /// so co-resident serving collectives retain strict priority without blind sleeping.
+    /// coordinate with serving collectives through `platform::driver_gate::enter_driver_op`.
     fn instantiate_here(&self) -> Result<()> {
         self.each("instantiating the warm-up's graphs", |_, rank| {
             let (number, device) = (rank.rank, rank.device);
@@ -1462,10 +1403,6 @@ impl WeightBinding {
             }
             Op::SettleProcess => {
                 self.settle_process()?;
-                OperatedReply::Unit
-            }
-            Op::WarmUpCold => {
-                self.start_local_warm_up_cold();
                 OperatedReply::Unit
             }
             Op::ServingIdle { idle } => {

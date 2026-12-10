@@ -1204,7 +1204,7 @@ fn single_rank_communicators_run_collectives() {
     let data = DeviceAllocation::linear(DEVICE, 16).unwrap();
     let host = PinnedBuffer::new(DEVICE, 16).unwrap();
     let id = UniqueId::new().unwrap();
-    let mut communicator = Communicator::init(DEVICE, 1, 0, &id).unwrap();
+    let mut communicator = Communicator::init(DEVICE, 1, 0, None, &id).unwrap();
     assert_eq!((communicator.rank(), communicator.size()), (0, 1));
 
     // SAFETY: the buffers outlive the synchronization below.
@@ -2071,7 +2071,8 @@ fn the_sticky_error_probe_returns_from_another_thread() {
 /// back after the exchange.
 fn two_rank_half(rank: i32, id: UniqueId) -> Result<(), String> {
     let device = DeviceId(rank);
-    let mut group = Communicator::init(device, 2, rank, &id).map_err(|error| error.to_string())?;
+    let mut group =
+        Communicator::init(device, 2, rank, None, &id).map_err(|error| error.to_string())?;
     assert_eq!((group.rank(), group.size()), (rank, 2));
 
     let stream = Stream::with_least_priority(device).map_err(|error| error.to_string())?;
@@ -3011,7 +3012,7 @@ fn verify_fabric_rank(device_id: i32, rank: i32, size: i32, id: UniqueId) -> Res
     const COUNT: usize = 4096;
     const GRID: (u32, u32) = (8, 256);
 
-    let mut comm = Communicator::init(DeviceId(device_id), size, rank, &id)
+    let mut comm = Communicator::init(DeviceId(device_id), size, rank, Some(64 << 20), &id)
         .map_err(|e| format!("init: {e}"))?;
     let heap = comm
         .symmetric()

@@ -200,11 +200,6 @@ use crate::storage::context;
 use crate::storage::pool::{BlockCopy, Blocks, PageTable, View};
 use service::lock;
 
-/// The tokens one chunk of a scoring bucket's prompt projection holds: a chunk's logits and
-/// log-probabilities are `[SCORE_ROWS, vocabulary]` FP32 each (39 MB over 151936 tokens), and
-/// the next chunk takes the memory the one before it returned.
-const SCORE_ROWS: usize = 64;
-
 /// The function of a step runner's settle buckets ([`ModelRunner::settle_buckets`]): the settle
 /// of its slots' state rings, which it runs eagerly and states for its profiles alone.
 pub(crate) const SETTLE: &str = "settle";
@@ -366,20 +361,6 @@ impl<T> Trial<T> {
             .take_if(|(kept, _)| *kept == number)
             .map(|(_, value)| value)
     }
-
-    fn for_each_mut(&mut self, mut f: impl FnMut(&mut T)) {
-        if let Some((_, value)) = self.prepared.as_mut() {
-            f(value);
-        }
-        if let Some((_, value)) = self.kept.as_mut() {
-            f(value);
-        }
-    }
-
-    fn any(&self, mut f: impl FnMut(&T) -> bool) -> bool {
-        self.prepared.as_ref().is_some_and(|(_, value)| f(value))
-            || self.kept.as_ref().is_some_and(|(_, value)| f(value))
-    }
 }
 
 /// Async step-readback and lander-thread pipeline owned by [`ModelRunner`].
@@ -411,18 +392,6 @@ impl StepFlight {
         self.readback.as_ref().ok_or(Error::State(
             "the runner's graphs hold no device to read a step from",
         ))
-    }
-
-    fn has_retired(&self) -> bool {
-        self.readback
-            .as_ref()
-            .is_some_and(|readback| lock(readback).has_retired())
-    }
-
-    fn drain_retired(&self) -> usize {
-        self.readback
-            .as_ref()
-            .map_or(0, |readback| lock(readback).drain_retired())
     }
 
     fn ensure_lander(&mut self) -> Result<()> {
@@ -919,6 +888,12 @@ impl ModelRunner {
 
         // Every launch of the graphs leases the arena's held extent until the device ran it.
         graphs.lend_arena(extent.clone());
+        // Bound steady-state on-demand graph cache size uniformly to the runner's declared bucket
+        // set across decode, prefill, and hybrid workloads.
+        let declared_buckets = buckets.iter().count();
+        if declared_buckets > 0 {
+            graphs.set_max_resident_graphs(Some(declared_buckets));
+        }
         let readback = stream
             .as_ref()
             .map(|stream| Arc::new(Mutex::new(Readback::new(stream.device()))));
@@ -1442,8 +1417,33 @@ impl ModelRunner {
         Ok(Some(decision))
     }
 
+    /// Largest token count of any decode/verify bucket declared by this runner (`None` for
+    /// prefill-only runners).
+    pub(super) fn max_decode_tokens(&self) -> Option<u32> {
+        self.active
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.is_decode())
+            .map(|bucket| bucket.tokens)
+            .max()
+    }
+
+    /// Whether `bucket` should execute directly via [`Graphs::eager`] instead of capturing and
+    /// instantiating a CUDA graph: large compute-bound prefills whose token count exceeds the
+    /// runner's decode/verify ladder run eager when on a device outside an expert union, avoiding
+    /// multi-hundred-graph capture and memory explosion while keeping small prefills and decode
+    /// steps graph-captured.
+    pub(super) fn prefers_eager(&self, bucket: &Bucket) -> bool {
+        self.union.is_none()
+            && self.active.graphs.has_device()
+            && bucket.is_prefill()
+            && self
+                .max_decode_tokens()
+                .is_some_and(|max| bucket.tokens > max)
+    }
+
     /// Checks `batch` against what the runner serves and returns the smallest captured bucket
-    /// that holds it.
+    /// that holds it (or the smallest prepared bucket when executing eagerly).
     fn choose(&self, batch: &ScheduleOutput) -> Result<Bucket> {
         let columns = &batch.columns;
         let shape = &batch.shape;
@@ -1497,6 +1497,15 @@ impl ModelRunner {
                         bucket.holds(&shape)
                             && policy::shape(bucket).is_some_and(|held| held == graph)
                     };
+                    if let Some(bucket) = self
+                        .active
+                        .buckets
+                        .iter()
+                        .find(|bucket| replays(bucket) && self.prefers_eager(bucket))
+                    {
+                        self.eager.set(true);
+                        return Ok(bucket.clone());
+                    }
                     match self.active.graphs.select(replays) {
                         Some(bucket) => Ok(bucket),
                         // The graph's shape holds the batch and the worker has not captured
@@ -1528,6 +1537,13 @@ impl ModelRunner {
                         })
                 }
             };
+        }
+
+        if let Some(bucket) = self.active.config.buckets.select(&shape)
+            && self.prefers_eager(&bucket)
+        {
+            self.eager.set(true);
+            return Ok(bucket);
         }
 
         self.active

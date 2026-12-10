@@ -57,7 +57,7 @@ use crate::moe::exchange::Mode;
 use crate::{Error, Result};
 
 pub use crate::base::Meet;
-pub use crate::context::{Group, Member, StepBarrier};
+pub use crate::context::{Group, Member};
 
 /// One rank's place in a partition of ranks, as a module's load and deployment split read it.
 ///
@@ -252,6 +252,33 @@ impl DeferredSymmetric {
             reservation,
         }
     }
+}
+
+/// Computes the exact deduplicated granularity-aligned symmetric buffer demand in bytes per
+/// communicator team (`team_id -> bytes`) from `deferred` reservations collected during profiling.
+pub fn symmetric_demand_bytes(deferred: &[DeferredSymmetric]) -> Result<BTreeMap<usize, usize>> {
+    let mut seen: BTreeMap<usize, std::collections::BTreeSet<(&str, Reservation)>> =
+        BTreeMap::new();
+    let mut heaps: BTreeMap<usize, &SymmetricHeap> = BTreeMap::new();
+    for entry in deferred {
+        let team_id = entry.heap.team_id();
+        heaps.entry(team_id).or_insert(&entry.heap);
+        seen.entry(team_id)
+            .or_default()
+            .insert((entry.name.as_str(), entry.reservation));
+    }
+    let mut totals = BTreeMap::new();
+    for (team_id, entries) in seen {
+        let Some(heap) = heaps.get(&team_id) else {
+            continue;
+        };
+        let mut sum = 0_usize;
+        for (_, reservation) in entries {
+            sum = sum.saturating_add(heap.extent(reservation.bytes)?);
+        }
+        totals.insert(team_id, sum);
+    }
+    Ok(totals)
 }
 
 /// Deduplicates `deferred` reservations and commits every buffer onto its communicator's

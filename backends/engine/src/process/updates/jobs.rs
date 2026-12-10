@@ -860,9 +860,6 @@ pub(in crate::process) fn settle_retired_predecessor(
             binding.refresh_ledger_baseline(&format!(
                 "the retirement of predecessor epoch {predecessor}"
             ));
-            // Predecessor storage has retired and this epoch now owns the GPUs exclusively;
-            // release any deferred background cold bucket captures.
-            binding.warm_up_cold();
             true
         }
         Ok(true) => false,

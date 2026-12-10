@@ -17,36 +17,12 @@
 //! ([`Graph::with_functions`]), instantiated beside the executable of the
 //! template it was copied from.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use crate::driver::{self, Handle};
 use crate::sys::cuda as sys;
 use crate::{DeviceGuard, DeviceId, Error, Function, PrimaryContext, Result, Stream, reclaim};
-
-/// Maximum template graph nodes inspected/updated per `driver_gate` hold in
-/// [`Graph::with_functions`], bounding retargeting latency so foreground serving collectives
-/// interleave cleanly across multi-hundred-node graphs.
-const GRAPH_RETARGET_CHUNK: usize = 16;
-
-/// Process-wide leaf serializer for heavy CUDA graph driver operations
-/// (`cuGraphInstantiateWithFlags`, `cuGraphExecUpdate_v2`, `cuGraphClone`, node retargeting,
-/// `cuGraphExecDestroy`, `cuGraphDestroy`).
-///
-/// Lock order is strictly acyclic:
-/// `background_lane < capture_plan_gate < private::lock_device_window(device) < GRAPH_DRIVER_LOCK < driver_gate < CUDA driver locks`.
-///
-/// Placing `GRAPH_DRIVER_LOCK` below `lock_device_window(device)` and outside `driver_gate`
-/// serializes multi-rank cold/measured graph instantiations (which cannot hold `BACKGROUND_LANE`
-/// across `MeasuredWindow` / OOM reclaim RPCs) and deferred graph/exec destroys without ever
-/// piling up `active_b > 1` on `driver_gate`. Dropping `DriverOpGuard` BEFORE `GRAPH_DRIVER_LOCK`
-/// ensures waiting foreground `collective_submit` wakes ahead of the next queued graph op.
-static GRAPH_DRIVER_LOCK: Mutex<()> = Mutex::new(());
-
-#[track_caller]
-fn enter_graph_op(tag: &'static str) -> impl Drop {
-    crate::driver_gate::enter_serialized_defer_heavy(&GRAPH_DRIVER_LOCK, tag)
-}
 
 /// What a template graph, its executable and its nodes share: the `CUgraph`,
 /// the context it belongs to, and the device.
@@ -92,18 +68,14 @@ impl Drop for Core {
             if reclaim::discarding() {
                 return Ok(());
             }
-            let result = driver::in_context(context.raw(), |driver| {
-                // `enter_graph_op` defers across active process-wide heavy GPU steps outside
-                // `GRAPH_DRIVER_LOCK` and `driver_gate` using one atomic `HeavyDeferBudget`.
-                let _op = enter_graph_op("cuGraphDestroy");
+            driver::in_context(context.raw(), |driver| {
+                let _gate = crate::driver_gate::enter_driver_op("cuGraphDestroy");
                 driver.check(
                     // SAFETY: the graph is owned and destroyed once.
                     unsafe { driver.graph_destroy(raw as Handle) },
                     "cuGraphDestroy",
                 )
-            });
-            std::thread::yield_now();
-            result
+            })
         });
     }
 }
@@ -134,7 +106,7 @@ impl Graph {
         let _context = self.core.context.enter()?;
         let mut raw = std::ptr::null_mut();
         {
-            let _op = enter_graph_op("cuGraphInstantiateWithFlags");
+            let _gate = crate::driver_gate::enter_driver_op("cuGraphInstantiateWithFlags");
             driver.check(
                 // SAFETY: the template graph is live; the driver writes one
                 // executable handle to the local `raw`.
@@ -142,9 +114,6 @@ impl Graph {
                 "cuGraphInstantiateWithFlags",
             )?;
         }
-        // Cooperatively yield after releasing `driver_gate` and `GRAPH_DRIVER_LOCK` so bursts of
-        // background warm-up graph instantiations interleave cleanly with serving collectives.
-        std::thread::yield_now();
         Ok(GraphExec {
             core: Arc::clone(&self.core),
             raw,
@@ -195,7 +164,7 @@ impl Graph {
         let _context = self.core.context.enter()?;
         let mut raw = std::ptr::null_mut();
         {
-            let _op = enter_graph_op("cuGraphClone");
+            let _gate = crate::driver_gate::enter_driver_op("cuGraphClone");
             driver.check(
                 // SAFETY: the template is live; the driver writes the copy's handle to `raw`.
                 unsafe { driver.graph_clone(&mut raw, self.core.raw) },
@@ -213,61 +182,51 @@ impl Graph {
 
         let nodes = self.node_handles()?;
         let mut replaced = 0;
-        let chunks = nodes.chunks(GRAPH_RETARGET_CHUNK);
-        let chunk_count = chunks.len();
-        for (chunk_idx, chunk) in chunks.enumerate() {
-            {
-                let _op = enter_graph_op("Graph::with_functions");
-                for &node in chunk {
-                    let mut kind = 0;
-                    driver.check(
-                        // SAFETY: the node belongs to this live template.
-                        unsafe { (driver.graph_node_get_type)(node, &mut kind) },
-                        "cuGraphNodeGetType",
-                    )?;
-                    if kind != sys::CU_GRAPH_NODE_TYPE_KERNEL {
-                        continue;
-                    }
-                    let mut params = sys::CUDA_KERNEL_NODE_PARAMS::default();
-                    driver.check(
-                        // SAFETY: the node is a kernel node of this live template; the driver
-                        // writes its parameters, whose argument array stays the node's, into
-                        // `params`.
-                        unsafe { (driver.graph_kernel_node_get_params)(node, &mut params) },
-                        "cuGraphKernelNodeGetParams",
-                    )?;
-                    let launched: Handle = params.func.cast();
-                    let Some((_, to)) = functions.iter().find(|(from, _)| from.raw() == launched)
-                    else {
-                        continue;
-                    };
-
-                    let mut copied = std::ptr::null_mut();
-                    driver.check(
-                        // SAFETY: `node` is a node of the template `copy` was cloned from.
-                        unsafe {
-                            (driver.graph_node_find_in_clone)(&mut copied, node, copy.core.raw)
-                        },
-                        "cuGraphNodeFindInClone",
-                    )?;
-                    params.func = to.function.raw().cast();
-                    params.kern = std::ptr::null_mut();
-                    params.blockDimX = to.block[0];
-                    params.blockDimY = to.block[1];
-                    params.blockDimZ = to.block[2];
-                    params.sharedMemBytes = to.shared_memory;
-                    driver.check(
-                        // SAFETY: `copied` is a kernel node of the live copy; the argument array
-                        // is the original node's, which the driver copies, and the function takes
-                        // the same parameters by the caller's guarantee.
-                        unsafe { driver.graph_kernel_node_set_params(copied, &params) },
-                        "cuGraphKernelNodeSetParams",
-                    )?;
-                    replaced += 1;
+        {
+            let _gate = crate::driver_gate::enter_driver_op("Graph::with_functions");
+            for node in nodes {
+                let mut kind = 0;
+                driver.check(
+                    // SAFETY: the node belongs to this live template.
+                    unsafe { (driver.graph_node_get_type)(node, &mut kind) },
+                    "cuGraphNodeGetType",
+                )?;
+                if kind != sys::CU_GRAPH_NODE_TYPE_KERNEL {
+                    continue;
                 }
-            }
-            if chunk_idx + 1 < chunk_count {
-                std::thread::yield_now();
+                let mut params = sys::CUDA_KERNEL_NODE_PARAMS::default();
+                driver.check(
+                    // SAFETY: the node is a kernel node of this live template; the driver writes
+                    // its parameters, whose argument array stays the node's, into `params`.
+                    unsafe { (driver.graph_kernel_node_get_params)(node, &mut params) },
+                    "cuGraphKernelNodeGetParams",
+                )?;
+                let launched: Handle = params.func.cast();
+                let Some((_, to)) = functions.iter().find(|(from, _)| from.raw() == launched)
+                else {
+                    continue;
+                };
+
+                let mut copied = std::ptr::null_mut();
+                driver.check(
+                    // SAFETY: `node` is a node of the template `copy` was cloned from.
+                    unsafe { (driver.graph_node_find_in_clone)(&mut copied, node, copy.core.raw) },
+                    "cuGraphNodeFindInClone",
+                )?;
+                params.func = to.function.raw().cast();
+                params.kern = std::ptr::null_mut();
+                params.blockDimX = to.block[0];
+                params.blockDimY = to.block[1];
+                params.blockDimZ = to.block[2];
+                params.sharedMemBytes = to.shared_memory;
+                driver.check(
+                    // SAFETY: `copied` is a kernel node of the live copy; the argument array is
+                    // the original node's, which the driver copies, and the function takes the
+                    // same parameters by the caller's guarantee.
+                    unsafe { driver.graph_kernel_node_set_params(copied, &params) },
+                    "cuGraphKernelNodeSetParams",
+                )?;
+                replaced += 1;
             }
         }
         Ok((copy, replaced))
@@ -395,15 +354,7 @@ impl GraphExec {
         // The launch resolves the executable in the stream's context; the
         // calling thread may have none.
         let _context = stream.enter()?;
-        // Hold `driver_gate` Side A across `arm_pending_heavy_step()` + `cuGraphLaunch` so
-        // single-rank (`TP=1`, e.g. `2P2D` disaggregation) launches cannot race into an active
-        // Side-B implicit-sync driver op and Side-B waiters waking on Side-A exit observe the
-        // armed `HeavyStepGuard` with zero ARM64 TOCTOU window (identical to multi-rank
-        // `LaunchBarrier` launches).
         let _submit = crate::driver_gate::enter_graph_launch();
-        // Arm any pending heavy GPU step on this thread strictly AFTER lazy graph refresh /
-        // `MeasuredWindow` and strictly BEFORE `cuGraphLaunch` + Side-A exit.
-        crate::driver_gate::arm_pending_heavy_step();
         driver.check(
             // SAFETY: the executable is live while this value is, and the
             // stream is a live handle.
@@ -430,7 +381,7 @@ impl GraphExec {
             error_from_node: std::ptr::null_mut(),
         };
         let checked = {
-            let _op = enter_graph_op("cuGraphExecUpdate_v2");
+            let _gate = crate::driver_gate::enter_driver_op("cuGraphExecUpdate_v2");
             driver.check(
                 // SAFETY: both handles are live while their values are; the driver writes the
                 // result into the local `info`.
@@ -460,19 +411,14 @@ impl Drop for GraphExec {
             if reclaim::discarding() {
                 return Ok(());
             }
-            // Destroy the executable inside an inner scope BEFORE `core: Arc<Core>` drops at
-            // closure exit, so an inline `Core::drop` on `cuda-reclaim` never re-enters
-            // `GRAPH_DRIVER_LOCK`. `enter_graph_op` defers across active heavy GPU steps outside
-            // `GRAPH_DRIVER_LOCK` and `driver_gate` with one atomic `HeavyDeferBudget`.
             let result = driver::in_context(core.context.raw(), |driver| {
-                let _op = enter_graph_op("cuGraphExecDestroy");
+                let _gate = crate::driver_gate::enter_driver_op("cuGraphExecDestroy");
                 driver.check(
                     // SAFETY: the executable is owned and destroyed once.
                     unsafe { driver.graph_exec_destroy(raw as Handle) },
                     "cuGraphExecDestroy",
                 )
             });
-            std::thread::yield_now();
             drop(core);
             result
         });
@@ -494,7 +440,7 @@ pub struct Capture {
     _context: DeviceGuard,
     // Keeps active stream captures mutually exclusive with native planning and
     // library loads until `cuStreamEndCapture` finishes in `end()` or `Drop`.
-    _capture_gate: crate::driver_gate::CaptureGuard,
+    _capture_gate: crate::driver_gate::GateGuard,
 }
 
 /// `CUstreamCaptureMode`: how a capture interacts with CUDA calls from other
@@ -980,44 +926,5 @@ impl CaptureNode {
             },
             "cuGraphAddDependencies_v2",
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::{GRAPH_RETARGET_CHUNK, enter_graph_op};
-    use crate::DeviceId;
-
-    #[test]
-    fn graph_driver_op_serializes_under_device_window_without_convoy() {
-        assert_eq!(GRAPH_RETARGET_CHUNK, 16);
-
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let mut workers = Vec::new();
-        for ordinal in 0..4 {
-            let active = Arc::clone(&active);
-            let peak = Arc::clone(&peak);
-            workers.push(std::thread::spawn(move || {
-                // Distinct per-device windows mirror 4 local ranks instantiating concurrently
-                // inside `MeasuredWindow` without `BACKGROUND_LANE`.
-                let device = DeviceId(9_100 + ordinal);
-                for _ in 0..40 {
-                    let _window = crate::memory::private::lock_device_window(device);
-                    let _op = enter_graph_op("cuGraphInstantiateWithFlags");
-                    let now = active.fetch_add(1, Ordering::AcqRel) + 1;
-                    peak.fetch_max(now, Ordering::AcqRel);
-                    std::thread::yield_now();
-                    active.fetch_sub(1, Ordering::AcqRel);
-                }
-            }));
-        }
-        for w in workers {
-            w.join().ok();
-        }
-        assert_eq!(peak.load(Ordering::Acquire), 1);
     }
 }

@@ -1,6 +1,6 @@
 //! Execution context, input buffer, and CUDA graph capture.
 
-pub use crate::base::{BRANCH_STREAMS, Group, StepBarrier};
+pub use crate::base::{BRANCH_STREAMS, Group};
 pub use crate::sources::{Generation, ScopeGuard, SourceScope, current_scope};
 
 use std::borrow::Cow;
@@ -666,14 +666,6 @@ impl Context {
     /// of `ranks`, or when a context that launches is given a split without a group.
     pub fn set_group(&self, group: Option<Arc<Group>>, rank: u64, ranks: u64) -> Result<()> {
         self.set_axes(vec![Member::new(group, rank, ranks)])
-    }
-
-    /// Aligns local ranks of the primary collective group right before launching step `step`.
-    pub fn sync_step(&self, step: u64) {
-        let group = self.state().group.clone();
-        if let Some(group) = group {
-            group.sync_step(step);
-        }
     }
 
     /// The axes of a forward partitioned along several: per axis, in the order the forward

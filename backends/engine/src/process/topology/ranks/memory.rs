@@ -143,30 +143,24 @@ impl ModelRunner {
             .context("reading which cross-group served devices reach the rank's KV cache")
     }
 
-    /// The bytes of each allocation of the rank's cache planes on `device`, unified with the
-    /// resident runtime's adaptive coarse slab size (`SlabPool::slab_bytes(device)` -> `128 MiB` on
-    /// GB200, `64 MiB` on H100, `16 MiB` on 24 GiB GPUs).
+    /// The bytes of each allocation of the rank's cache planes on `device`, matching the resident
+    /// runtime's configured slab size (`SlabPool::slab_bytes(device)`) or the device's hardware
+    /// VMM allocation granularity when no resident runtime is installed.
     ///
     /// A segment (`storage::pool::segments`) is the fewest units whose part of each column fills
-    /// one such slab, so every KV plane segment matches a pooled physical slab 1:1 with zero VMM
-    /// mapping explosion and zero `cuMemCreate` / `cuMemRelease` on epoch handoff.
+    /// one such slab, so every KV plane segment matches a pooled physical slab 1:1 with zero
+    /// `cuMemCreate` / `cuMemRelease` on epoch handoff.
     ///
     /// # Errors
     ///
-    /// When the driver cannot state the device's granularity or total memory.
+    /// When the driver cannot state the device's VMM allocation granularity.
     pub(crate) fn segment_granularity(&self, device: DeviceId) -> Result<u64> {
         if let Some(runtime) = crate::process::control::host::current_runtime()
             && let Ok(bytes) = runtime.slab_pool().slab_bytes(device)
         {
             return Ok(bytes as u64);
         }
-        let granularity = granularity(device)?;
-        let total = device
-            .total_memory()
-            .with_context(|| format!("reading device {}'s bytes", device.0))?;
-        let bytes = platform::runtime::adaptive_slab_bytes(total, granularity as usize)
-            .with_context(|| format!("computing device {}'s adaptive slab size", device.0))?;
-        Ok(bytes as u64)
+        granularity(device)
     }
 
     /// The layout of the rank's arena for `model` (step 5): the pages of every context the model
@@ -885,24 +879,19 @@ mod tests {
         CacheLayout::new(&contexts, 64, DType::BF16).unwrap()
     }
 
-    /// `segment_granularity` delegates to the resident runtime's adaptive slab size (`128 MiB` on
-    /// GB200, `64 MiB` on H100, `16 MiB` on 24 GiB GPUs), keeping coarse physical slabs 1:1 with KV
-    /// segments across all co-resident epochs.
+    /// `SlabPool` defaults to hardware VMM granularity and accepts explicit granularity-aligned
+    /// slab sizes without chip-specific capacity divisors.
     #[test]
-    fn segment_granularity_matches_adaptive_slab_bytes() {
-        const GIB: u64 = 1 << 30;
+    fn segment_granularity_aligns_explicit_and_default_slab_bytes() {
         assert_eq!(
-            platform::runtime::adaptive_slab_bytes(192 * GIB, GRANULARITY as usize).unwrap(),
-            128 << 20
+            platform::runtime::align_slab_bytes(GRANULARITY as usize, None).unwrap(),
+            GRANULARITY as usize
         );
         assert_eq!(
-            platform::runtime::adaptive_slab_bytes(80 * GIB, GRANULARITY as usize).unwrap(),
-            64 << 20
+            platform::runtime::align_slab_bytes(GRANULARITY as usize, Some(32 << 20)).unwrap(),
+            32 << 20
         );
-        assert_eq!(
-            platform::runtime::adaptive_slab_bytes(24 * GIB, GRANULARITY as usize).unwrap(),
-            16 << 20
-        );
+        assert!(platform::runtime::align_slab_bytes(GRANULARITY as usize, Some(3 << 20)).is_err());
     }
 
     /// A unit of the arena costs its bytes and the written flags of its pages; the start makes

@@ -105,9 +105,6 @@ pub(crate) struct Work {
     /// `instances` during an asynchronous `FinishCommit` while this `Work` was still running,
     /// preserving `force_replan` semantics for any remaining cold buckets.
     pub(crate) promoted_runners: BTreeSet<usize>,
-    /// Additional independent capture instances per runner used during warm-up to record
-    /// CUDA graphs concurrently across threads once every planning walk has completed.
-    pub(crate) extra_capturers: BTreeMap<usize, Vec<Box<dyn Forward>>>,
     /// Whether every bucket is captured again, whatever its examination finds: CUPTI samples
     /// the generation's graphs otherwise than the serving ones.
     pub(crate) recapture: bool,
@@ -124,56 +121,6 @@ pub(crate) struct Work {
     pub(crate) resident: BTreeMap<Key, u64>,
     /// Set once the generation was rolled back: the thread examines no further bucket of it.
     pub(crate) cancelled: Arc<AtomicBool>,
-    /// When `true` (background cold startup captures), every bucket waits until serving is
-    /// actively idle (`Lifecycle::Serving && serving_idle()`) before running so neither `ops::plan`
-    /// nor CUDA graph recording contends with live serving batches.
-    pub(crate) idle_only: bool,
-    /// When `true` (co-resident epoch replacement warm-up or live generation capture), each bucket
-    /// capture acquires the process-wide serving-priority background lane (`try_enter_background`)
-    /// so concurrent capture threads across local GPUs serialize and yield to live serving
-    /// collectives between buckets. `false` for cold starts with exclusive GPU ownership.
-    pub(crate) co_resident: bool,
-}
-
-/// Lock-free serving-idle notification shared between [`crate::worker::Worker`] and its capture
-/// thread. Initialized to `true` (idle) so standalone workers and unit tests run unplanned cold
-/// buckets immediately until a process reports active serving traffic.
-pub(crate) struct IdleSignal {
-    idle: AtomicBool,
-    wake: Sender<()>,
-}
-
-impl IdleSignal {
-    /// Creates a new idle signal (defaulting to idle) and its coalescing wakeup receiver.
-    pub(crate) fn new() -> (Arc<Self>, Receiver<()>) {
-        let (wake, rx) = crossbeam_channel::bounded(1);
-        (
-            Arc::new(Self {
-                idle: AtomicBool::new(true),
-                wake,
-            }),
-            rx,
-        )
-    }
-
-    /// Updates whether the serving schedulers currently hold no requests; wakes the capture thread
-    /// when transitioning to idle.
-    pub(crate) fn set_idle(&self, idle: bool) {
-        let prev = self.idle.swap(idle, Ordering::AcqRel);
-        if idle && !prev {
-            self.notify();
-        }
-    }
-
-    /// Whether serving is currently idle.
-    pub(crate) fn is_idle(&self) -> bool {
-        self.idle.load(Ordering::Acquire)
-    }
-
-    /// Coalescing wakeup for the capture thread (e.g. on idle transition or cancellation).
-    pub(crate) fn notify(&self) {
-        let _ = self.wake.try_send(());
-    }
 }
 
 /// How the capture thread replaces a runner's default capture/planning pair on generation commit.
@@ -281,7 +228,6 @@ pub(crate) struct Capturer {
     work: Option<Sender<Work>>,
     priority: Option<Sender<PriorityJob>>,
     readiness: Arc<Readiness>,
-    idle: Arc<IdleSignal>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -308,15 +254,12 @@ impl Capturer {
         queue: Arc<Queue>,
         readiness: Arc<Readiness>,
         planned: (FirstUses, BTreeSet<Key>),
-        idle: (Arc<IdleSignal>, Receiver<()>),
     ) -> Result<Self> {
         for &runner in instances.keys() {
             readiness.register_instance(runner, first_generation);
         }
         let (work_tx, work_rx) = crossbeam_channel::unbounded::<Work>();
         let (priority_tx, priority_rx) = crossbeam_channel::unbounded::<PriorityJob>();
-        let (idle_signal, idle_rx) = idle;
-        let idle_thread = Arc::clone(&idle_signal);
         let readiness_thread = Arc::clone(&readiness);
         let mut instances = instances;
         let slot_id = NEXT_CAPTURER_SLOT.fetch_add(1, Ordering::Relaxed);
@@ -381,7 +324,6 @@ impl Capturer {
                             && readiness_thread.start_bg_work_for(generation)
                         {
                             capture(
-                                slot_id,
                                 device,
                                 (&mut instances, &mut trial_instances),
                                 &queue,
@@ -390,7 +332,6 @@ impl Capturer {
                                 work,
                                 (&mut used, &mut planned),
                                 &mut pending_drains,
-                                (&idle_thread, &idle_rx),
                             );
                             // `work` has been moved into `capture()` and dropped before clearing
                             // `active_work` so every cancelled `Work::instances` CUDA lease is
@@ -450,7 +391,6 @@ impl Capturer {
             work: Some(work_tx),
             priority: Some(priority_tx),
             readiness,
-            idle: idle_signal,
             thread: Some(thread),
         })
     }
@@ -484,7 +424,6 @@ impl Capturer {
     /// without retiring them (so an older serving generation can still serve on-demand captures).
     pub(crate) fn cancel_background_older_than(&self, next: u64) {
         self.readiness.cancel_background_older_than(next);
-        self.idle.notify();
     }
 
     /// Hands off post-commit capture-instance promotion/renewal and superseded model drops to the
@@ -561,7 +500,6 @@ impl Capturer {
     /// `generation` remain before releasing rolled-back regions.
     pub(crate) fn cancel_and_drain(&self, generation: u64) -> Result<()> {
         self.readiness.cancel_and_drain(generation);
-        self.idle.notify();
         let (done, completed) = std::sync::mpsc::sync_channel(1);
         self.send_priority(PriorityJob::DrainGeneration { generation, done })?;
         completed.recv().map_err(|_| {
@@ -580,7 +518,6 @@ impl Capturer {
 impl Drop for Capturer {
     fn drop(&mut self) {
         self.readiness.shutdown();
-        self.idle.notify();
         drop(self.priority.take());
         drop(self.work.take());
         if let Some(thread) = self.thread.take()
@@ -880,15 +817,8 @@ fn capture_on_demand(
 /// Examines, plans and captures each bucket of `work` in order, and hands each result to
 /// the worker. The first failure is passed too, and ends the work: no later bucket of the
 /// generation is examined.
-///
-/// During warm-up (`work.serving.is_none()`) when `work.extra_capturers` provides additional
-/// independent capture instances, any bucket that launches a native kernel whose first use was
-/// not planned is planned and captured sequentially first, and all remaining buckets (which
-/// execute nothing on the GPU and only record CUDA graphs under `CaptureMode::Relaxed`) are
-/// captured concurrently across the primary and extra capture instances.
 #[expect(clippy::too_many_arguments)]
 fn capture(
-    slot_id: usize,
     device: Option<DeviceId>,
     (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
     queue: &Queue,
@@ -901,13 +831,10 @@ fn capture(
     mut work: Work,
     (used, planned): (&mut FirstUses, &mut BTreeSet<Key>),
     pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
-    (idle, idle_rx): (&IdleSignal, &Receiver<()>),
 ) {
     let generation = work.kernels.number();
 
-    // Process pre-planned kernel-source graph retargets first (hottest MRU buckets first) through
-    // the process-wide serving-priority background lane (`try_enter_background`) so `cuGraphClone`
-    // and `cuGraphInstantiate` defer immediately to live serving collectives without blind sleeps.
+    // Process pre-planned kernel-source graph retargets first (hottest MRU buckets first).
     // Service incoming priority requests (on-demand capture, Renew, DrainGeneration) between
     // graphs so live serving never stalls behind background retargeting.
     if !work.retargets.is_empty() {
@@ -930,15 +857,7 @@ fn capture(
             if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
                 break;
             }
-            let Some(_bg) =
-                platform::driver_gate::try_enter_background("retarget_template", &work.cancelled)
-            else {
-                break;
-            };
             let templated = plan.build_template();
-            drop(_bg);
-            // Release the background lane and drain priority work between `cuGraphClone`/retarget
-            // and `cuGraphInstantiateWithFlags` so live serving collectives can interleave cleanly.
             let built = match templated {
                 Ok((mut graph, nodes, Some(inst_device))) => {
                     drain_priority(
@@ -956,23 +875,9 @@ fn capture(
                         break;
                     }
                     let bytes = graph.costs().bytes;
-                    // Only hold `BACKGROUND_LANE` when `bytes.is_some()` (pure
-                    // `cuGraphInstantiateWithFlags` with no `MeasuredWindow` or Storage Server
-                    // reclaim RPC). When `bytes.is_none()`, `refresh_costs` enters
-                    // `MeasuredWindow` / OOM `request_reclaim` RPC and defers to serving through
-                    // `Graph::instantiate`'s inner `enter_driver_op`.
-                    let inst = if bytes.is_some() {
-                        let Some(_bg) = platform::driver_gate::try_enter_background(
-                            "retarget_instantiate",
-                            &work.cancelled,
-                        ) else {
-                            break;
-                        };
-                        graph.instantiate(inst_device, bytes)
-                    } else {
-                        graph.instantiate(inst_device, None)
-                    };
-                    inst.map(|()| (graph, nodes))
+                    graph
+                        .instantiate(inst_device, bytes)
+                        .map(|()| (graph, nodes))
                 }
                 Ok((graph, nodes, None)) => Ok((graph, nodes)),
                 Err(error) => Err(error),
@@ -1004,291 +909,47 @@ fn capture(
         }
     }
 
-    let parallel_warmup = work.serving.is_none() && !work.extra_capturers.is_empty();
+    for index in 0..work.buckets.len() {
+        drain_priority(
+            device,
+            (instances, trial_instances),
+            Some(&mut work),
+            (priority_rx, work_rx, deferred_work),
+            readiness,
+            (used, planned),
+            pending_drains,
+        );
+        if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
+            break;
+        }
 
-    if !parallel_warmup {
-        // For background cold captures (`idle_only`), run already-planned buckets ahead of
-        // unplanned ones once idle, and strictly gate EVERY cold bucket on `idle.is_idle()` so
-        // neither `ops::plan` nor CUDA graph recording contends with live serving traffic.
-        let order: Vec<usize> = if work.idle_only {
-            let mut planned_first = Vec::with_capacity(work.buckets.len());
-            let mut unplanned_after = Vec::new();
-            for (idx, (key, _, _)) in work.buckets.iter().enumerate() {
-                if planned.contains(key) {
-                    planned_first.push(idx);
-                } else {
-                    unplanned_after.push(idx);
-                }
-            }
-            planned_first.extend(unplanned_after);
-            planned_first
-        } else {
-            (0..work.buckets.len()).collect()
+        let key = work.buckets[index].0.clone();
+        if readiness.is_completed(generation, &key) {
+            continue;
+        }
+
+        let ((runner, bucket), held, examined) = &work.buckets[index];
+        let outcome = match work.instances.get(runner).or_else(|| instances.get(runner)) {
+            Some((capture, planning)) => capture_bucket(
+                device,
+                (&**capture, &**planning),
+                (*runner, bucket),
+                (held.as_ref(), *examined),
+                (&work, used, planned),
+            ),
+            None => Err(Error::Invariant(format!(
+                "generation {generation} names runner {runner}, and the worker holds {}",
+                instances.len()
+            ))),
         };
-
-        for index in order {
-            drain_priority(
-                device,
-                (instances, trial_instances),
-                Some(&mut work),
-                (priority_rx, work_rx, deferred_work),
-                readiness,
-                (used, planned),
-                pending_drains,
-            );
-            if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
-                break;
-            }
-
-            let key = work.buckets[index].0.clone();
-            if readiness.is_completed(generation, &key) {
-                continue;
-            }
-
-            if work.idle_only {
-                let mut stop = false;
-                while !idle.is_idle() {
-                    if work.cancelled.load(Ordering::Acquire)
-                        || readiness.is_bg_cancelled(generation)
-                    {
-                        stop = true;
-                        break;
-                    }
-                    crossbeam_channel::select! {
-                        recv(priority_rx) -> msg => {
-                            let Ok(pjob) = msg else {
-                                return;
-                            };
-                            handle_priority(
-                                pjob,
-                                device,
-                                (instances, trial_instances),
-                                Some(&mut work),
-                                (work_rx, deferred_work),
-                                readiness,
-                                (used, planned),
-                                pending_drains,
-                            );
-                        }
-                        recv(idle_rx) -> msg => {
-                            if msg.is_err() {
-                                stop = true;
-                                break;
-                            }
-                        }
-                        recv(work_rx) -> msg => {
-                            let Ok(next_work) = msg else {
-                                stop = true;
-                                break;
-                            };
-                            deferred_work.push_back(next_work);
-                        }
-                    }
-                }
-                if stop
-                    || work.cancelled.load(Ordering::Acquire)
-                    || readiness.is_bg_cancelled(generation)
-                {
-                    break;
-                }
-                // Priority `CaptureNow` may have already completed this bucket while waiting.
-                if readiness.is_completed(generation, &key) {
-                    continue;
-                }
-            }
-
-            let ((runner, bucket), held, examined) = &work.buckets[index];
-            let outcome = match work.instances.get(runner).or_else(|| instances.get(runner)) {
-                Some((capture, planning)) => capture_bucket(
-                    device,
-                    (&**capture, &**planning),
-                    (*runner, bucket),
-                    (held.as_ref(), *examined),
-                    (&work, used, planned),
-                ),
-                None => Err(Error::Invariant(format!(
-                    "generation {generation} names runner {runner}, and the worker holds {}",
-                    instances.len()
-                ))),
-            };
-            let result = match outcome {
-                Ok(CaptureOutcome::Captured(graph)) => Ok(Some(*graph)),
-                Ok(CaptureOutcome::Kept) => Ok(None),
-                Ok(CaptureOutcome::Cancelled) => break,
-                Err(error) => Err(error),
-            };
-            if deliver_captured(readiness, queue, generation, key, result) {
-                break;
-            }
-        }
-    } else {
-        // Phase 1: plan and capture every bucket that launches a native kernel whose first use was
-        // not planned, sequentially on this thread, so every native kernel's one-time host work
-        // is done before parallel recording starts.
-        let mut deferred: BTreeMap<usize, Vec<Bucket>> = BTreeMap::new();
-        let mut stopped = false;
-        for index in 0..work.buckets.len() {
-            drain_priority(
-                device,
-                (instances, trial_instances),
-                Some(&mut work),
-                (priority_rx, work_rx, deferred_work),
-                readiness,
-                (used, planned),
-                pending_drains,
-            );
-            if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
-                stopped = true;
-                break;
-            }
-            let ((runner, bucket), held, examined) = &work.buckets[index];
-            let key = (*runner, bucket.clone());
-            if readiness.is_completed(generation, &key) {
-                continue;
-            }
-            let Some((primary, planning)) =
-                work.instances.get(runner).or_else(|| instances.get(runner))
-            else {
-                let err = Err(Error::Invariant(format!(
-                    "generation {generation} names runner {runner}, and the worker holds {}",
-                    instances.len()
-                )));
-                let _ = deliver_captured(readiness, queue, generation, key, err);
-                stopped = true;
-                break;
-            };
-            let needs_planning =
-                match primary
-                    .graphs()
-                    .first_uses(bucket, None, &work.kernels, used)
-                {
-                    Ok(first) => !first.is_empty() || !planned.contains(&key),
-                    Err(error) => {
-                        let _ = deliver_captured(readiness, queue, generation, key, Err(error));
-                        stopped = true;
-                        break;
-                    }
-                };
-            if !*examined || held.is_some() || needs_planning {
-                let outcome = capture_bucket(
-                    device,
-                    (&**primary, &**planning),
-                    (*runner, bucket),
-                    (held.as_ref(), *examined),
-                    (&work, used, planned),
-                );
-                let result = match outcome {
-                    Ok(CaptureOutcome::Captured(graph)) => Ok(Some(*graph)),
-                    Ok(CaptureOutcome::Kept) => Ok(None),
-                    Ok(CaptureOutcome::Cancelled) => {
-                        stopped = true;
-                        break;
-                    }
-                    Err(error) => Err(error),
-                };
-                if deliver_captured(readiness, queue, generation, key, result) {
-                    stopped = true;
-                    break;
-                }
-            } else {
-                deferred.entry(*runner).or_default().push(bucket.clone());
-            }
-        }
-
-        // Phase 2: record all remaining buckets concurrently across independent capture instances.
-        if !stopped {
-            for (runner, buckets) in deferred {
-                if work.cancelled.load(Ordering::Acquire)
-                    || readiness.is_bg_cancelled(generation)
-                    || buckets.is_empty()
-                {
-                    break;
-                }
-                let Some((primary, _)) = work
-                    .instances
-                    .get(&runner)
-                    .or_else(|| instances.get(&runner))
-                else {
-                    break;
-                };
-                let extras = work.extra_capturers.remove(&runner).unwrap_or_default();
-                let next = AtomicUsize::new(0);
-                let failed = AtomicBool::new(false);
-                let kernels = &work.kernels;
-                let cancelled = &work.cancelled;
-
-                let run_worker = |capturer: &dyn Forward| {
-                    while !cancelled.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(bucket) = buckets.get(idx) else {
-                            break;
-                        };
-                        let result =
-                            capture_bucket_recorded(device, capturer, (runner, bucket), kernels);
-                        if deliver_captured(
-                            readiness,
-                            queue,
-                            generation,
-                            (runner, bucket.clone()),
-                            result,
-                        ) {
-                            failed.store(true, Ordering::Release);
-                            break;
-                        }
-                    }
-                };
-
-                std::thread::scope(|scope| {
-                    for (slot, extra) in extras.into_iter().enumerate() {
-                        let run_worker = &run_worker;
-                        let name = match device {
-                            Some(d) => format!("capture-s{slot_id}-d{}-w{}", d.0, slot + 1),
-                            None => format!("capture-s{slot_id}-host-w{}", slot + 1),
-                        };
-                        if let Err(error) = std::thread::Builder::new()
-                            .name(name)
-                            .spawn_scoped(scope, move || {
-                                let ctx = device.map(platform::PrimaryContext::retain);
-                                if let Some(Err(error)) = &ctx {
-                                    tracing::error!(
-                                        ?device,
-                                        %error,
-                                        "parallel capture worker could not retain device context"
-                                    );
-                                }
-                                let _entered = match &ctx {
-                                    Some(Ok(c)) => match c.enter() {
-                                        Ok(guard) => Some(guard),
-                                        Err(error) => {
-                                            tracing::error!(
-                                                ?device,
-                                                %error,
-                                                "parallel capture worker could not enter device context"
-                                            );
-                                            None
-                                        }
-                                    },
-                                    _ => None,
-                                };
-                                crate::heap::bind();
-                                run_worker(&*extra);
-                            })
-                        {
-                            tracing::warn!(
-                                ?device,
-                                slot,
-                                %error,
-                                "failed to spawn parallel capture worker; primary thread will drain remaining buckets"
-                            );
-                        }
-                    }
-                    run_worker(&**primary);
-                });
-
-                if failed.load(Ordering::Acquire) {
-                    break;
-                }
-            }
+        let result = match outcome {
+            Ok(CaptureOutcome::Captured(graph)) => Ok(Some(*graph)),
+            Ok(CaptureOutcome::Kept) => Ok(None),
+            Ok(CaptureOutcome::Cancelled) => break,
+            Err(error) => Err(error),
+        };
+        if deliver_captured(readiness, queue, generation, key, result) {
+            break;
         }
     }
 
@@ -1304,35 +965,6 @@ fn capture(
             trial_instances.insert((generation, runner), pair);
         }
     }
-}
-
-/// Records `bucket`'s CUDA graph on `capture` when the bucket is already examined and planned.
-fn capture_bucket_recorded(
-    device: Option<DeviceId>,
-    capture: &dyn Forward,
-    (runner, bucket): (usize, &Bucket),
-    kernels: &Arc<Generation>,
-) -> Result<Option<Graph>> {
-    let generation = kernels.number();
-    registry::take_crossings();
-    let graph = capture.graphs().capture(capture, bucket, kernels)?;
-    let crossings = registry::take_crossings();
-    let costs = graph.costs();
-    tracing::info!(
-        device = ?device,
-        runner,
-        %bucket,
-        generation,
-        examine_ms = 0.0_f64,
-        plan_ms = 0.0_f64,
-        first_uses = 0_usize,
-        capture_ms = costs.capture.as_secs_f64() * 1e3,
-        segments = costs.segments,
-        kernel_nodes = costs.kernel_nodes,
-        crossings,
-        "a bucket was captured beside the serving graphs"
-    );
-    Ok(Some(graph))
 }
 
 /// Outcome of examining and capturing one background bucket, distinguishing an unchanged kept
@@ -1380,11 +1012,8 @@ fn capture_bucket(
         if work.cancelled.load(Ordering::Acquire) {
             return Ok(CaptureOutcome::Cancelled);
         }
-        // Do NOT hold `BACKGROUND_LANE` across `graphs.plan`: planning workspace growth can call
-        // `StorageClient::reserve_tag` (blocking Storage Server RPC waiting on in-process
-        // reclaim). Native plan calls inside `ops::plan` acquire Tier-1 `enter_plan` (capture
-        // exclusion) and yield once to active serving collectives without holding `driver_gate`
-        // across the C++ invocation.
+        // Native plan calls inside `ops::plan` acquire `driver_gate::enter_plan` for capture
+        // exclusion without blocking workspace growth RPCs.
         planning.graphs().plan(planning, bucket, &work.kernels)?;
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
@@ -1394,24 +1023,9 @@ fn capture_bucket(
     let plan_time = began.elapsed();
 
     // The capture runs the forward once, on this thread: the crossings of the module boundary it
-    // makes are its forward's (none for a model of the base's built-in packages). When running
-    // beside a live serving epoch or generation, gate recording behind the serving-priority
-    // background lane (`try_enter_background`) so concurrent local-GPU capture threads serialize
-    // and yield to active serving collectives between buckets without blind sleeps.
-    let mut graph = if work.co_resident || work.serving.is_some() {
-        let Some(_bg) =
-            platform::driver_gate::try_enter_background("capture_record", &work.cancelled)
-        else {
-            return Ok(CaptureOutcome::Cancelled);
-        };
-        registry::take_crossings();
-        let captured = capture.graphs().capture(capture, bucket, &work.kernels)?;
-        drop(_bg);
-        captured
-    } else {
-        registry::take_crossings();
-        capture.graphs().capture(capture, bucket, &work.kernels)?
-    };
+    // makes are its forward's (none for a model of the base's built-in packages).
+    registry::take_crossings();
+    let mut graph = capture.graphs().capture(capture, bucket, &work.kernels)?;
     let crossings = registry::take_crossings();
     // A graph of a bucket whose serving graph is instantiated is instantiated here, beside
     // serving, so the switch replays it with its launch alone: neither `cuGraphInstantiate` nor
@@ -1423,13 +1037,7 @@ fn capture_bucket(
     let resident = work.resident.get(&(runner, bucket.clone())).copied();
     let instantiated = match (work.serving.is_some(), device, resident) {
         (true, Some(device), Some(bytes)) => {
-            let Some(_bg) =
-                platform::driver_gate::try_enter_background("capture_instantiate", &work.cancelled)
-            else {
-                return Ok(CaptureOutcome::Cancelled);
-            };
             graph.instantiate(device, Some(bytes))?;
-            drop(_bg);
             true
         }
         _ => false,
@@ -1608,7 +1216,6 @@ impl Readiness {
             (dropped_handles, cancelled_waiters)
         };
         drop(dropped_handles);
-        platform::driver_gate::notify_background_waiters();
         for state in cancelled_waiters {
             state.finish(Status::Cancelled);
         }
@@ -1645,7 +1252,6 @@ impl Readiness {
                 .collect()
         };
         drop(dropped_handles);
-        platform::driver_gate::notify_background_waiters();
     }
 
     /// Cancels, retires, and registers a drain waiter for `generation`, dropping stashed handles
@@ -1672,7 +1278,6 @@ impl Readiness {
                 .collect()
         };
         drop(dropped_handles);
-        platform::driver_gate::notify_background_waiters();
     }
 
     /// Enqueues a high-priority `Renew` replacing `runner`'s default instance with `generation`.
@@ -1985,9 +1590,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn multi_slot_capturers_isolate_readiness_idle_signals_and_cancellation() {
-        let (idle_a, idle_rx_a) = IdleSignal::new();
-        let (idle_b, idle_rx_b) = IdleSignal::new();
+    fn multi_slot_capturers_isolate_readiness_and_cancellation() {
         let readiness_a = Arc::new(Readiness::default());
         let readiness_b = Arc::new(Readiness::default());
         let queue_a = Queue::new(Vec::new());
@@ -2000,7 +1603,6 @@ mod tests {
             queue_a,
             Arc::clone(&readiness_a),
             (FirstUses::new(), BTreeSet::new()),
-            (Arc::clone(&idle_a), idle_rx_a),
         )
         .expect("slot A capturer starts");
         let cap_b = Capturer::spawn(
@@ -2010,7 +1612,6 @@ mod tests {
             queue_b,
             Arc::clone(&readiness_b),
             (FirstUses::new(), BTreeSet::new()),
-            (Arc::clone(&idle_b), idle_rx_b),
         )
         .expect("slot B capturer starts");
 
@@ -2019,11 +1620,7 @@ mod tests {
         readiness_a.begin(2, vec![key.clone()], 1, 1);
         readiness_b.begin(2, vec![key.clone()], 1, 1);
 
-        // Busy state and cancellation on slot A never leak into slot B.
-        idle_a.set_idle(false);
-        assert!(!idle_a.is_idle());
-        assert!(idle_b.is_idle());
-
+        // Cancellation on slot A never leaks into slot B.
         cap_a
             .cancel_and_drain(2)
             .expect("slot A cancels and drains independently");
@@ -2044,7 +1641,6 @@ mod tests {
         let (priority_tx, priority_rx) = crossbeam_channel::unbounded();
         drop(work_rx);
         drop(priority_rx);
-        let (idle, _idle_rx) = IdleSignal::new();
         let readiness = Arc::new(Readiness::default());
         readiness.begin(7, vec![(0, Bucket::decode(4, true))], 1, 1);
 
@@ -2052,7 +1648,6 @@ mod tests {
             work: Some(work_tx),
             priority: Some(priority_tx),
             readiness,
-            idle,
             thread: None,
         };
         assert!(matches!(capturer.cancel_and_drain(7), Err(Error::State(_))));

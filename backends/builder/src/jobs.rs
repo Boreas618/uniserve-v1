@@ -26,7 +26,8 @@
 //! reads it: a job that misses a pinned file records the miss and fails, and the base provisions
 //! what it missed with the environment's own program (`hlse-compile provision`, which runs
 //! nothing of a package and verifies every file against its pin as it writes it) and runs the
-//! job again ([`MISS_ROUNDS`]). No job can change a pinned file another job verified and uses.
+//! job again until no new misses are reported. No job can change a pinned file another job
+//! verified and uses.
 //!
 //! The parallelism, memory and time bounds are the deployment's options of the builder
 //! (`builder_config`, [`proto::config::BuilderConfig`]).
@@ -36,11 +37,14 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use proto::config::{BuilderConfig, PeakMemory};
@@ -54,79 +58,116 @@ use crate::source::{File as SourceFile, Kind, OwnedConstant, OwnedSource, Source
 use crate::target::Target;
 use crate::{Error, Result};
 
-/// How long a job waits on the slot gate before re-probing cross-process locks or host memory.
-const WAIT: Duration = Duration::from_millis(200);
-
-/// The most times one request's job runs: once, and once more after each provisioning of the
-/// pinned files the job missed. A job misses a pin's published manifest, then its files, one pin
-/// after another, and each run provisions only what is new, so a job that misses nothing new
-/// fails with its log.
-const MISS_ROUNDS: usize = 8;
-
-/// Intra-process wakeup gate for compile job slots: releasing a slot increments `generation` and
-/// wakes every waiting worker thread immediately, while bounded timeouts still re-probe cross-
-/// process `flock` files and OS `MemAvailable` changes.
-struct SlotGate {
-    generation: Mutex<u64>,
-    ready: Condvar,
-}
-
-impl SlotGate {
-    fn new() -> Self {
-        Self {
-            generation: Mutex::new(0),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn generation(&self) -> u64 {
-        *self
-            .generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn notify(&self) {
-        let mut generation = self
-            .generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *generation = generation.wrapping_add(1);
-        self.ready.notify_all();
-    }
-
-    fn wait_since(&self, seen: u64, timeout: Duration) {
-        let guard = self
-            .generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = self
-            .ready
-            .wait_timeout_while(guard, timeout, |current| *current == seen);
-    }
-}
-
-/// Held host job slot: unlocks its `flock` file on drop and notifies intra-process waiters.
-struct SlotGuard<'a> {
-    file: Option<File>,
-    gate: &'a SlotGate,
-}
-
-impl Drop for SlotGuard<'_> {
-    fn drop(&mut self) {
-        // Release the OS file lock before notifying waiters so the next thread acquires it
-        // immediately without an extra round-trip.
-        drop(self.file.take());
-        self.gate.notify();
-    }
-}
-
 /// The reservation of one compile job of toolchain `kind` under `peak_memory`.
 const fn peak(peak_memory: &PeakMemory, kind: Kind) -> u64 {
     match kind {
         Kind::Triton => peak_memory.triton,
         Kind::CuteDsl => peak_memory.cute_dsl,
         Kind::Nvcc => peak_memory.cuda,
+    }
+}
+
+/// Event-driven intra-process wakeup hub for host compile slots: waiters register a non-blocking
+/// self-pipe write descriptor so they can `poll(2)` simultaneously on intra-process slot releases
+/// and cross-process Linux `inotify` events on the `slots` lock directory (zero polling).
+struct SlotWake {
+    state: Mutex<(u64, Vec<RawFd>)>,
+}
+
+impl SlotWake {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((0, Vec::new())),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+    }
+
+    /// Registers `write_fd` if generation still equals `seen`, returning `true` when registered
+    /// (caller should enter `poll`) or `false` if a release already occurred since `seen`.
+    fn register_if_unchanged(&self, seen: u64, write_fd: RawFd) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.0 != seen {
+            return false;
+        }
+        state.1.push(write_fd);
+        true
+    }
+
+    fn unregister(&self, write_fd: RawFd) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = state.1.iter().position(|&fd| fd == write_fd) {
+            state.1.swap_remove(pos);
+        }
+    }
+
+    fn notify_all(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.0 = state.0.wrapping_add(1);
+        let byte = 1_u8;
+        for &fd in &state.1 {
+            // SAFETY: every registered `fd` stays open until its waiter unregisters it before
+            // dropping the pipe; `O_NONBLOCK` ensures `write` never blocks under the lock.
+            let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+        }
+    }
+}
+
+/// Opens a non-blocking `O_CLOEXEC` self-pipe pair `(read, write)`.
+fn wakeup_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as RawFd; 2];
+    // SAFETY: `pipe2` writes two fresh file descriptors on success.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors are newly created and owned exclusively here.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Opens a Linux `inotify` descriptor watching `slots` for cross-process lock file closes
+/// (`IN_CLOSE_WRITE | IN_DELETE`), waking waiters immediately when another process releases a slot.
+fn watch_slots_dir(slots: &Path) -> Option<OwnedFd> {
+    let c_path = CString::new(slots.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `inotify_init1` creates a fresh non-blocking close-on-exec descriptor.
+    let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is exclusively owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `fd` is a valid inotify instance.
+    let wd = unsafe {
+        libc::inotify_add_watch(
+            fd.as_raw_fd(),
+            c_path.as_ptr(),
+            libc::IN_CLOSE_WRITE | libc::IN_DELETE,
+        )
+    };
+    (wd >= 0).then_some(fd)
+}
+
+fn drain_nonblocking(fd: RawFd) {
+    let mut buf = [0_u8; 256];
+    loop {
+        // SAFETY: `fd` is an open non-blocking descriptor; reads into stack buffer.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
     }
 }
 
@@ -316,18 +357,12 @@ struct Miss {
     files: Vec<String>,
 }
 
-/// The most bytes of a job's record of misses the base reads: the job writes it, and a record
-/// longer than every file of every pin is no record of misses.
-const MISSES_BYTES: u64 = 16 << 20;
-
 /// The misses a job recorded in `misses`, each once; a line that names no pin is no miss (the
 /// environment's program refuses a name it does not pin).
 fn read_misses(misses: &Path) -> Vec<Miss> {
-    let Ok(file) = File::open(misses) else {
+    let Ok(text) = std::fs::read_to_string(misses) else {
         return Vec::new();
     };
-    let mut text = String::new();
-    let _ = std::io::Read::read_to_string(&mut std::io::Read::take(file, MISSES_BYTES), &mut text);
     let found: BTreeSet<Miss> = text
         .lines()
         .filter_map(|line| serde_json::from_str::<Miss>(line).ok())
@@ -355,8 +390,9 @@ pub struct Jobs {
     /// The host's directory of job slots, on a file system of this host alone: every process of
     /// the host that compiles shares the slots it holds.
     slots: PathBuf,
-    /// Wakeup gate signaled whenever a compile job in this process releases a host slot.
-    gate: SlotGate,
+    /// Event-driven wakeup hub incremented and notified whenever a compile job in this process
+    /// releases a host slot.
+    slot_wake: SlotWake,
     /// The cache of pinned third-party sources: read by every job, written by the base alone
     /// ([`Self::provision`]).
     pins: PathBuf,
@@ -416,7 +452,7 @@ impl Jobs {
             peak_memory: config.peak_memory,
             timeout: config.timeout,
             slots,
-            gate: SlotGate::new(),
+            slot_wake: SlotWake::new(),
             pins,
             target,
             build,
@@ -593,59 +629,59 @@ impl Jobs {
             return Ok(found);
         }
 
-        let _slot = self.slot(request.source.kind(), slot_budget)?;
-        let mut provisioned = BTreeSet::new();
-        let mut round = 0;
-        let staged = loop {
-            round += 1;
-            let staged = self.cache.stage(&request.key)?;
-            let workspace = staged.with_extension("work");
-            let misses = staged.with_extension("misses");
-            let compiled = self.run(
-                (environment, toolchain),
-                request,
-                per_job_jobs,
-                &workspace,
-                &staged,
-                &misses,
-            );
-            remove_tree(&workspace);
-            let missed = read_misses(&misses);
-            let _ = std::fs::remove_file(&misses);
-            let Err(error) = compiled else {
-                break staged;
+        self.with_slot(request.source.kind(), slot_budget, || {
+            let mut provisioned = BTreeSet::new();
+            let staged = loop {
+                let staged = self.cache.stage(&request.key)?;
+                let workspace = staged.with_extension("work");
+                let misses = staged.with_extension("misses");
+                let compiled = self.run(
+                    (environment, toolchain),
+                    request,
+                    per_job_jobs,
+                    &workspace,
+                    &staged,
+                    &misses,
+                );
+                remove_tree(&workspace);
+                let missed = read_misses(&misses);
+                let _ = std::fs::remove_file(&misses);
+                let Err(error) = compiled else {
+                    break staged;
+                };
+                remove_tree(&staged);
+
+                // A job that failed for pinned files the cache lacked runs again once they are
+                // provisioned; termination is guaranteed because `provisioned` grows strictly over
+                // the finite set of pinned manifest files and any repeat failure has `new.is_empty()`.
+                let new: Vec<Miss> = missed
+                    .into_iter()
+                    .filter(|miss| !provisioned.contains(miss))
+                    .collect();
+                if new.is_empty() {
+                    return Err(error);
+                }
+                for miss in &new {
+                    self.provision(environment, request, miss)?;
+                }
+                provisioned.extend(new);
             };
-            remove_tree(&staged);
 
-            // A job that failed for pinned files the cache lacked runs again once they are
-            // provisioned; one that missed nothing new failed for its own reasons.
-            let new: Vec<Miss> = missed
-                .into_iter()
-                .filter(|miss| !provisioned.contains(miss))
-                .collect();
-            if new.is_empty() || round == MISS_ROUNDS {
-                return Err(error);
+            // Every process of the job ended with it, so the output is the job's last word: the
+            // cache seals exactly what is there now.
+            let record = Record {
+                source: format!("{} {}", request.source.kind(), request.source.name()),
+                constants: constants(&request.constants),
+                target: self.build.target.clone(),
+                device: self.build.device.clone(),
+                toolchain: self.build.toolchain_for(request.source.kind()).to_owned(),
+            };
+            let published = self.cache.publish(&request.key, &staged, &record);
+            if published.is_err() {
+                remove_tree(&staged);
             }
-            for miss in &new {
-                self.provision(environment, request, miss)?;
-            }
-            provisioned.extend(new);
-        };
-
-        // Every process of the job ended with it, so the output is the job's last word: the
-        // cache seals exactly what is there now.
-        let record = Record {
-            source: format!("{} {}", request.source.kind(), request.source.name()),
-            constants: constants(&request.constants),
-            target: self.build.target.clone(),
-            device: self.build.device.clone(),
-            toolchain: self.build.toolchain_for(request.source.kind()).to_owned(),
-        };
-        let published = self.cache.publish(&request.key, &staged, &record);
-        if published.is_err() {
-            remove_tree(&staged);
-        }
-        published
+            published
+        })
     }
 
     /// Runs one compile job: the source's files written strictly inside `workspace`, the driver run
@@ -798,21 +834,26 @@ impl Jobs {
         })
     }
 
-    /// One of the host's job slots, held until the returned guard drops, taken once the host's
-    /// memory holds one job of `kind` beside its reserve. When `/proc/meminfo` cannot be read,
-    /// fails closed by serializing compilations to slot 0 (single-job mode) rather than assuming
-    /// unbounded memory.
-    fn slot(&self, kind: Kind, slot_budget: usize) -> Result<SlotGuard<'_>> {
+    /// Runs `body` while holding one of the host's job slots, taken once the host's memory holds
+    /// one job of `kind` beside its reserve. When `/proc/meminfo` cannot be read, fails closed by
+    /// serializing compilations to slot 0 (single-job mode) rather than assuming unbounded memory.
+    fn with_slot<T>(
+        &self,
+        kind: Kind,
+        slot_budget: usize,
+        body: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let needed = self
             .host_reserve
             .saturating_add(peak(&self.peak_memory, kind));
-        acquire_slot(
+        with_slot(
             &self.slots,
             slot_budget.max(1),
             needed,
-            &self.gate,
-            WAIT,
+            &self.slot_wake,
+            self.timeout,
             crate::child::available_memory,
+            body,
         )
     }
 }
@@ -881,46 +922,160 @@ fn log_tail(log_path: &Path) -> String {
         .join("\n")
 }
 
-/// Acquires a bounded host compile slot from `slots`, gating concurrency on `read_memory` and
-/// waking via `gate` whenever an in-process job releases its slot.
-fn acquire_slot<'a>(
+/// Opens `path` read-only for non-intrusive `flock` probing, creating it once with `create_new`
+/// only when missing. Because failed probes close an `O_RDONLY` descriptor (`IN_CLOSE_NOWRITE`),
+/// they never emit `IN_CLOSE_WRITE` to self or sibling `inotify` waiters.
+fn open_slot_readonly(path: &Path) -> std::io::Result<File> {
+    match File::open(path) {
+        Ok(file) => Ok(file),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(_) => {}
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(create_err) => return Err(create_err),
+            }
+            File::open(path)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Ensures lock files `0..count` exist before attaching an `inotify` watch so initial slot file
+/// creation does not deliver spurious `IN_CLOSE_WRITE` wakeups to the wait loop.
+fn ensure_slot_files(slots: &Path, count: usize) -> Result<()> {
+    for index in 0..count {
+        let path = slots.join(format!("{index}.lock"));
+        let _ = open_slot_readonly(&path).map_err(|error| Error::io(&path, error))?;
+    }
+    Ok(())
+}
+
+/// Acquires a bounded host compile slot from `slots`, runs `body` while holding the `flock` file
+/// lock, and unlocks + notifies waiters via `wake` (intra-process self-pipe) and kernel file close
+/// (`inotify` `IN_CLOSE_WRITE` for cross-process waiters) before returning (including on unwind).
+fn with_slot<T>(
     slots: &Path,
     max_jobs: usize,
     needed: u64,
-    gate: &'a SlotGate,
-    wait: Duration,
+    wake: &SlotWake,
+    memory_wait: Duration,
     mut read_memory: impl FnMut() -> Option<u64>,
-) -> Result<SlotGuard<'a>> {
-    loop {
-        let seen = gate.generation();
+    body: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let max_slots = max_jobs.max(1);
+    ensure_slot_files(slots, max_slots)?;
+
+    let (pipe_read, pipe_write) = wakeup_pipe().map_err(|error| Error::io(slots, error))?;
+    let inotify = watch_slots_dir(slots);
+    let mut fallback_slot: usize = 0;
+
+    let (lock_file, write_sentinel) = loop {
+        let seen = wake.generation();
+        drain_nonblocking(pipe_read.as_raw_fd());
+        if let Some(ref inotify_fd) = inotify {
+            drain_nonblocking(inotify_fd.as_raw_fd());
+        }
+
         let available = read_memory();
+        let low_memory = available.is_some_and(|bytes| bytes < needed);
         // Fail closed when host memory cannot be measured: serialize all compilations through
         // slot 0 rather than admitting parallel jobs with an unknown memory floor.
         let limit = match available {
-            Some(_) => max_jobs.max(1),
+            Some(_) => max_slots,
             None => 1,
         };
 
-        for index in 0..limit {
+        let mut acquired = None;
+        if !low_memory {
+            for index in 0..limit {
+                let path = slots.join(format!("{index}.lock"));
+                // Probe with `O_RDONLY` so failed `try_lock` drops emit only `IN_CLOSE_NOWRITE`
+                // and never self-trigger `IN_CLOSE_WRITE` on `inotify`.
+                let file = open_slot_readonly(&path).map_err(|error| Error::io(&path, error))?;
+                if file.try_lock().is_err() {
+                    continue;
+                }
+                // Only the lock winner opens a write-mode sentinel descriptor held for the job's
+                // lifetime: dropping `lock_file` then `write_sentinel` (or kernel cleanup on
+                // `SIGKILL`) emits exactly one `IN_CLOSE_WRITE` event to cross-process waiters.
+                let sentinel = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map_err(|error| Error::io(&path, error))?;
+                acquired = Some((file, sentinel));
+                break;
+            }
+        }
+        if let Some(pair) = acquired {
+            break pair;
+        }
+
+        if !low_memory && inotify.is_none() {
+            // Without `inotify`, cross-process slot releases cannot write our intra-process
+            // self-pipe: block directly in the kernel via `flock` on one slot instead of hanging
+            // forever on `pipe_read`, then re-check host memory before proceeding.
+            let index = fallback_slot % limit;
+            fallback_slot = fallback_slot.wrapping_add(1);
             let path = slots.join(format!("{index}.lock"));
-            let file = File::create(&path).map_err(|error| Error::io(&path, error))?;
-            if file.try_lock().is_err() {
+            let file = open_slot_readonly(&path).map_err(|error| Error::io(&path, error))?;
+            file.lock().map_err(|error| Error::io(&path, error))?;
+            if read_memory().is_some_and(|bytes| bytes < needed) {
+                drop(file);
                 continue;
             }
-            let permitted = match available {
-                Some(bytes) => bytes >= needed,
-                None => index == 0,
-            };
-            if permitted {
-                return Ok(SlotGuard {
-                    file: Some(file),
-                    gate,
-                });
-            }
-            drop(file);
-            break;
+            let sentinel = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .map_err(|error| Error::io(&path, error))?;
+            break (file, sentinel);
         }
-        gate.wait_since(seen, wait);
+
+        if !wake.register_if_unchanged(seen, pipe_write.as_raw_fd()) {
+            continue;
+        }
+        struct Unregister<'a>(&'a SlotWake, RawFd);
+        impl Drop for Unregister<'_> {
+            fn drop(&mut self) {
+                self.0.unregister(self.1);
+            }
+        }
+        let _guard = Unregister(wake, pipe_write.as_raw_fd());
+
+        let mut fds = [
+            libc::pollfd {
+                fd: pipe_read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: inotify.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if inotify.is_some() { 2 } else { 1 };
+        // Block indefinitely on intra-process + cross-process slot release events when waiting for
+        // a compile slot; bound the wait by `memory_wait` only when blocked on external memory
+        // pressure where no compile slot release event may occur.
+        let timeout_ms: libc::c_int = if low_memory {
+            memory_wait.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int
+        } else {
+            -1
+        };
+        // SAFETY: `fds` has length `nfds` and holds live file descriptors.
+        let _ = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+    };
+    drop((pipe_read, pipe_write, inotify));
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    // Release the OS `flock` BEFORE closing `write_sentinel` so woken cross-process waiters see
+    // the unlocked slot immediately upon receiving `IN_CLOSE_WRITE`.
+    drop(lock_file);
+    drop(write_sentinel);
+    wake.notify_all();
+    match outcome {
+        Ok(result) => result,
+        Err(payload) => std::panic::resume_unwind(payload),
     }
 }
 
@@ -938,8 +1093,8 @@ fn constants(constants: &[OwnedConstant]) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
     use crate::Error;
@@ -947,31 +1102,60 @@ mod tests {
     use crate::source::{File as SourceFile, Source};
 
     use super::{
-        Request, SlotGate, acquire_slot, concurrency_budget, lpt_order, validate_workspace_path,
+        Request, SlotWake, concurrency_budget, lpt_order, validate_workspace_path, with_slot,
         write_workspace_files,
     };
 
     #[test]
     fn unreadable_meminfo_serializes_to_single_job() {
         let dir = tempfile::tempdir().unwrap();
-        let gate = Arc::new(SlotGate::new());
+        let wake = Arc::new(SlotWake::new());
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(4));
+        let first_holder = Arc::new(AtomicUsize::new(0));
+        let probes = Arc::new((std::sync::Mutex::new(0_usize), std::sync::Condvar::new()));
 
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 let path = dir.path().to_path_buf();
-                let gate = Arc::clone(&gate);
+                let wake = Arc::clone(&wake);
                 let active = Arc::clone(&active);
                 let peak = Arc::clone(&peak);
+                let start = Arc::clone(&start);
+                let first_holder = Arc::clone(&first_holder);
+                let probes = Arc::clone(&probes);
                 scope.spawn(move || {
-                    let _guard =
-                        acquire_slot(&path, 4, 1 << 30, &gate, Duration::from_secs(5), || None)
-                            .unwrap();
-                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(current, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(15));
-                    active.fetch_sub(1, Ordering::SeqCst);
+                    start.wait();
+                    with_slot(
+                        &path,
+                        4,
+                        1 << 30,
+                        &wake,
+                        Duration::from_secs(5),
+                        || {
+                            let mut count = probes.0.lock().unwrap();
+                            *count += 1;
+                            probes.1.notify_all();
+                            None
+                        },
+                        || {
+                            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(current, Ordering::SeqCst);
+                            if first_holder.fetch_add(1, Ordering::AcqRel) == 0 {
+                                // Hold slot 0 deterministically until at least one peer has probed
+                                // `with_slot` concurrently, proving single-slot serialization
+                                // without `thread::sleep`.
+                                let mut count = probes.0.lock().unwrap();
+                                while *count < 2 {
+                                    count = probes.1.wait(count).unwrap();
+                                }
+                            }
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
                 });
             }
         });
@@ -980,63 +1164,147 @@ mod tests {
     }
 
     #[test]
-    fn slot_release_wakes_waiter_via_condvar() {
+    fn slot_release_wakes_waiter_via_event_pipe() {
         let dir = tempfile::tempdir().unwrap();
-        let gate = Arc::new(SlotGate::new());
-        let held = acquire_slot(dir.path(), 1, 1024, &gate, Duration::from_secs(5), || {
-            Some(1024 * 1024)
-        })
-        .unwrap();
+        let wake = Arc::new(SlotWake::new());
+        let (held_tx, held_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
-        let started = Arc::new(AtomicU64::new(0));
-        let path = dir.path().to_path_buf();
-        let waiter_gate = Arc::clone(&gate);
-        let waiter_started = Arc::clone(&started);
-        let handle = std::thread::spawn(move || {
-            waiter_started.store(1, Ordering::Release);
-            let began = Instant::now();
-            let _guard = acquire_slot(&path, 1, 1024, &waiter_gate, Duration::from_secs(5), || {
-                Some(1024 * 1024)
-            })
+        let holder_path = dir.path().to_path_buf();
+        let holder_wake = Arc::clone(&wake);
+        let holder = std::thread::spawn(move || {
+            with_slot(
+                &holder_path,
+                1,
+                1024,
+                &holder_wake,
+                Duration::from_secs(5),
+                || Some(1024 * 1024),
+                || {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                },
+            )
             .unwrap();
-            began.elapsed()
         });
+        held_rx.recv().unwrap();
 
-        while started.load(Ordering::Acquire) == 0 {
-            std::thread::yield_now();
+        let waiter_probes = Arc::new(AtomicUsize::new(0));
+        let mut waiters = Vec::new();
+        let (probed_tx, probed_rx) = std::sync::mpsc::sync_channel::<()>(2);
+
+        // Attach an independent `inotify` observer before launching two concurrent waiters so we
+        // can verify that failed `flock` probes emit ZERO `IN_CLOSE_WRITE` events (no self-spin
+        // and no multi-waiter ping-pong storm).
+        let observer = super::watch_slots_dir(dir.path()).expect("inotify watch");
+
+        for _ in 0..2 {
+            let waiter_path = dir.path().to_path_buf();
+            let waiter_wake = Arc::clone(&wake);
+            let probes = Arc::clone(&waiter_probes);
+            let tx = probed_tx.clone();
+            waiters.push(std::thread::spawn(move || {
+                let began = Instant::now();
+                with_slot(
+                    &waiter_path,
+                    1,
+                    1024,
+                    &waiter_wake,
+                    Duration::from_secs(5),
+                    || {
+                        probes.fetch_add(1, Ordering::SeqCst);
+                        let _ = tx.try_send(());
+                        Some(1024 * 1024)
+                    },
+                    || Ok(began.elapsed()),
+                )
+                .unwrap()
+            }));
         }
-        std::thread::sleep(Duration::from_millis(20));
-        let dropped_at = Instant::now();
-        drop(held);
 
-        let total = handle.join().unwrap();
-        let wake_delay = dropped_at.elapsed();
+        // Wait deterministically until both waiters have probed once and blocked in `poll(2)`.
+        probed_rx.recv().unwrap();
+        probed_rx.recv().unwrap();
+        // Yield once so any spurious self-triggered `IN_CLOSE_WRITE` event would be queued.
+        let mut obs_pfd = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&observer),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `obs_pfd` points to a valid `pollfd` for the open `observer` descriptor.
+        let spurious = unsafe { libc::poll(&mut obs_pfd, 1, 0) };
+        assert_eq!(
+            spurious, 0,
+            "failed O_RDONLY slot probes must never emit IN_CLOSE_WRITE"
+        );
+        assert_eq!(
+            waiter_probes.load(Ordering::SeqCst),
+            2,
+            "waiters must park after 1 probe each without spinning while slot is held"
+        );
+
+        let released_at = Instant::now();
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        for waiter in waiters {
+            let total = waiter.join().unwrap();
+            let wake_delay = released_at.elapsed();
+            assert!(
+                total < Duration::from_secs(1) && wake_delay < Duration::from_secs(1),
+                "expected immediate event-driven wake, waited {total:?} (wake delay {wake_delay:?})"
+            );
+        }
+        // Each waiter probed once while blocked and once (or twice when racing with sibling) on
+        // release: strictly bounded, never spinning.
         assert!(
-            total < Duration::from_secs(1) && wake_delay < Duration::from_secs(1),
-            "expected immediate condvar wake, waited {total:?} (wake delay {wake_delay:?})"
+            waiter_probes.load(Ordering::SeqCst) <= 6,
+            "excessive waiter probes indicate spinning: {}",
+            waiter_probes.load(Ordering::SeqCst)
+        );
+        // Holder's `write_sentinel` close emitted `IN_CLOSE_WRITE` for cross-process watchers.
+        // SAFETY: `obs_pfd` points to the live `observer` descriptor.
+        let release_events = unsafe { libc::poll(&mut obs_pfd, 1, 1000) };
+        assert!(
+            release_events > 0,
+            "releasing a held slot must emit IN_CLOSE_WRITE for cross-process waiters"
         );
     }
 
     #[test]
     fn low_memory_waits_until_memory_recovers() {
         let dir = tempfile::tempdir().unwrap();
-        let gate = Arc::new(SlotGate::new());
+        let wake = Arc::new(SlotWake::new());
         let available = Arc::new(AtomicU64::new(512));
+        let (low_seen_tx, low_seen_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
         let path = dir.path().to_path_buf();
-        let waiter_gate = Arc::clone(&gate);
+        let waiter_wake = Arc::clone(&wake);
         let waiter_mem = Arc::clone(&available);
         let handle = std::thread::spawn(move || {
-            let _guard = acquire_slot(&path, 2, 1024, &waiter_gate, Duration::from_secs(5), || {
-                Some(waiter_mem.load(Ordering::Acquire))
-            })
-            .unwrap();
-            waiter_mem.load(Ordering::Acquire)
+            with_slot(
+                &path,
+                2,
+                1024,
+                &waiter_wake,
+                Duration::from_secs(5),
+                || {
+                    let bytes = waiter_mem.load(Ordering::Acquire);
+                    if bytes < 1024 {
+                        let _ = low_seen_tx.try_send(());
+                    }
+                    Some(bytes)
+                },
+                || Ok(waiter_mem.load(Ordering::Acquire)),
+            )
+            .unwrap()
         });
 
-        std::thread::sleep(Duration::from_millis(20));
+        // Wait deterministically until the waiter observes low memory and parks in `poll`.
+        low_seen_rx.recv().unwrap();
         available.store(2048, Ordering::Release);
-        gate.notify();
+        wake.notify_all();
 
         let observed = handle.join().unwrap();
         assert_eq!(observed, 2048);

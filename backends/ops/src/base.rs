@@ -9,7 +9,6 @@ use std::fmt;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-pub use platform::driver_gate::StepBarrier;
 use platform::nccl::Communicator;
 use platform::{
     Capture, CaptureNode, CaptureStatus, CudaEvent, EventFlags, Graph, Keeper, Lease, Stream,
@@ -1298,8 +1297,6 @@ pub struct Group {
     /// How the group's members on this host meet before each collective launch outside a
     /// capture ([`Group::with_meet`]); `None` for a group whose members need not.
     meet: Option<Meet>,
-    /// Optional intra-process pre-launch step barrier aligning local ranks before `cuGraphLaunch`.
-    step_barrier: Option<Arc<StepBarrier>>,
 }
 
 impl Group {
@@ -1320,7 +1317,6 @@ impl Group {
                 .collect(),
             end_nodes: Mutex::new(vec![None; ENDS]),
             meet: None,
-            step_barrier: None,
         })
     }
 
@@ -1334,21 +1330,6 @@ impl Group {
     pub fn reserve_side_streams(device: platform::DeviceId, count: usize) -> Result<()> {
         let priority = Stream::side_priority(device)?;
         Ok(Stream::reserve(device, priority, count)?)
-    }
-
-    /// Attaches a lock-free intra-process pre-launch step barrier to align local ranks before
-    /// `cuGraphLaunch`.
-    #[must_use]
-    pub fn with_step_barrier(mut self, barrier: Arc<StepBarrier>) -> Self {
-        self.step_barrier = Some(barrier);
-        self
-    }
-
-    /// Waits on this group's pre-launch step barrier (if configured) for step `step`.
-    pub fn sync_step(&self, step: u64) {
-        if let Some(barrier) = &self.step_barrier {
-            barrier.arrive(step);
-        }
     }
 
     /// The group whose members on this host call `meet` together before each collective launch
@@ -1387,7 +1368,6 @@ impl Group {
                 .collect(),
             end_nodes: Mutex::new(vec![None; ENDS]),
             meet: None,
-            step_barrier: None,
         })
     }
 

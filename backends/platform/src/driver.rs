@@ -247,7 +247,7 @@ macro_rules! driver_table {
                 #[track_caller]
                 #[inline]
                 pub(crate) unsafe fn $sfield(&self, $($sarg: $sarg_ty),*) -> CuResult {
-                    crate::driver_gate::cuda_sync_call($ssymbol, || {
+                    crate::observability::cuda_sync_call($ssymbol, || {
                         // SAFETY: caller upholds the CUDA driver FFI contract of `$ssymbol`.
                         unsafe { (self.$sfield)($($sarg),*) }
                     })
@@ -258,7 +258,7 @@ macro_rules! driver_table {
                 #[track_caller]
                 #[inline]
                 pub(crate) unsafe fn $tfield(&self, $($targ: $targ_ty),*) -> CuResult {
-                    crate::driver_gate::cuda_call($tsymbol, || {
+                    crate::observability::cuda_call($tsymbol, || {
                         // SAFETY: caller upholds the CUDA driver FFI contract of `$tsymbol`.
                         unsafe { (self.$tfield)($($targ),*) }
                     })
@@ -322,6 +322,8 @@ driver_table! {
             *const sys::CUlaunchConfig, Handle, *mut *mut c_void, *mut *mut c_void,
         );
         func_set_attribute = "cuFuncSetAttribute": fn(Handle, sys::CUfunction_attribute, i32);
+        occupancy_max_active_blocks_per_multiprocessor =
+            "cuOccupancyMaxActiveBlocksPerMultiprocessor": fn(*mut i32, Handle, i32, usize);
 
         stream_get_capture_info = "cuStreamGetCaptureInfo_v3": fn(
             Handle, *mut sys::CUstreamCaptureStatus, *mut u64, *mut Handle, *mut *const Handle,
@@ -513,7 +515,7 @@ impl Driver {
             sizes.len()
         );
         let mut first = 0_usize;
-        crate::driver_gate::cuda_call("cuMemcpyBatchAsync_v2", || {
+        crate::observability::cuda_call("cuMemcpyBatchAsync_v2", || {
             // SAFETY: lengths match `sizes.len()`; the driver reads the host arrays during the
             // call without retaining them; `attr` and `first` are valid single-element storage.
             unsafe {
@@ -544,7 +546,7 @@ impl Driver {
         library: *mut Handle,
         code: *const c_void,
     ) -> CuResult {
-        crate::driver_gate::cuda_call("cuLibraryLoadData", || {
+        crate::observability::cuda_call("cuLibraryLoadData", || {
             // SAFETY: caller upholds `cuLibraryLoadData` pointer contracts; zero JIT/library
             // options are supplied.
             unsafe {
@@ -761,7 +763,7 @@ impl Driver {
         let Some(api) = self.multicast.as_ref() else {
             return sys::CUDA_ERROR_NOT_SUPPORTED;
         };
-        crate::driver_gate::cuda_call("cuMulticastGetGranularity", || {
+        crate::observability::cuda_call("cuMulticastGetGranularity", || {
             // SAFETY: caller upholds `cuMulticastGetGranularity` contract.
             unsafe { (api.get_granularity)(granularity, prop, option) }
         })
@@ -777,7 +779,7 @@ impl Driver {
         let Some(api) = self.multicast.as_ref() else {
             return sys::CUDA_ERROR_NOT_SUPPORTED;
         };
-        crate::driver_gate::cuda_call("cuMulticastCreate", || {
+        crate::observability::cuda_call("cuMulticastCreate", || {
             // SAFETY: caller upholds `cuMulticastCreate` contract.
             unsafe { (api.create)(handle, prop) }
         })
@@ -789,7 +791,7 @@ impl Driver {
         let Some(api) = self.multicast.as_ref() else {
             return sys::CUDA_ERROR_NOT_SUPPORTED;
         };
-        crate::driver_gate::cuda_call("cuMulticastAddDevice", || {
+        crate::observability::cuda_call("cuMulticastAddDevice", || {
             // SAFETY: caller upholds `cuMulticastAddDevice` contract.
             unsafe { (api.add_device)(handle, dev) }
         })
@@ -809,7 +811,7 @@ impl Driver {
         let Some(api) = self.multicast.as_ref() else {
             return sys::CUDA_ERROR_NOT_SUPPORTED;
         };
-        crate::driver_gate::cuda_call("cuMulticastBindMem", || {
+        crate::observability::cuda_call("cuMulticastBindMem", || {
             // SAFETY: caller upholds `cuMulticastBindMem` contract.
             unsafe { (api.bind_mem)(mc_handle, mc_offset, mem_handle, mem_offset, size, flags) }
         })
@@ -827,7 +829,7 @@ impl Driver {
         let Some(api) = self.multicast.as_ref() else {
             return sys::CUDA_ERROR_NOT_SUPPORTED;
         };
-        crate::driver_gate::cuda_call("cuMulticastUnbind", || {
+        crate::observability::cuda_call("cuMulticastUnbind", || {
             // SAFETY: caller upholds `cuMulticastUnbind` contract.
             unsafe { (api.unbind)(mc_handle, dev, mc_offset, size) }
         })
@@ -885,7 +887,7 @@ impl Driver {
 
         let mut raw: Handle = std::ptr::null_mut();
         // SAFETY: `desc` was generated above and `CU_GREEN_CTX_DEFAULT_STREAM` is required.
-        let status = crate::driver_gate::cuda_call("cuGreenCtxCreate", || unsafe {
+        let status = crate::observability::cuda_call("cuGreenCtxCreate", || unsafe {
             (api.green_ctx_create)(&mut raw, desc, dev_handle, CU_GREEN_CTX_DEFAULT_STREAM)
         });
         if status != sys::CUDA_SUCCESS || raw.is_null() {
@@ -911,7 +913,7 @@ impl Driver {
             Error::invalid("Green Context driver symbols unavailable while creating stream")
         })?;
         let mut raw = std::ptr::null_mut();
-        let status = crate::driver_gate::cuda_call("cuGreenCtxStreamCreate", || {
+        let status = crate::observability::cuda_call("cuGreenCtxStreamCreate", || {
             // SAFETY: forwarded from caller; `green_ctx` is live.
             unsafe { (api.green_ctx_stream_create)(&mut raw, green_ctx, flags, priority) }
         });
@@ -933,7 +935,7 @@ impl Driver {
     #[track_caller]
     pub(crate) unsafe fn green_ctx_destroy(&self, green_ctx: Handle) {
         if let Some(api) = &self.green_ctx {
-            let _ = crate::driver_gate::cuda_call("cuGreenCtxDestroy", || {
+            let _ = crate::observability::cuda_call("cuGreenCtxDestroy", || {
                 // SAFETY: forwarded from caller.
                 unsafe { (api.green_ctx_destroy)(green_ctx) }
             });

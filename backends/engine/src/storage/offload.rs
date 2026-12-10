@@ -6,8 +6,8 @@
 //! A rank whose blocks keep their weights in host storage decides, from the meta load of its
 //! model (`MetaWeights`, which states every weight the load reads, in its order, before any byte
 //! is read), which weights go there ([`Plan::of`]): the matrices of the repeated layer stack of
-//! the tensors the blocks read. The stack is the checkpoint path whose numbered children, at least
-//! [`ops::offload::SLOTS`] of them, hold the most bytes of those matrices (`model.layers` of a
+//! the tensors the blocks read. The stack is the checkpoint path whose numbered children (at least
+//! two so streaming saves device memory) hold the most bytes of those matrices (`model.layers` of a
 //! text model, `transformer.transformer_blocks` of a diffusion network), as the tree of a
 //! checkpoint's names is the tree of its modules. A matrix is a weight of two axes that the model
 //! does not write after its load; vectors (norms, biases) and every weight outside the stack stay
@@ -29,10 +29,11 @@
 //! ## The slots
 //!
 //! The rank reserves one device address range per layer, back to back, and maps the range of
-//! layer `i` to slot `i mod SLOTS`, a device allocation of the extent's bytes the rank creates; the
-//! slots are the only device storage the stack takes. Each weight's tensor lies at its offset in
-//! its layer's range, so the address a kernel reads names the layer it needs, and the launches
-//! that read the stack copy each layer into its slot ahead of its use ([`ops::offload`]).
+//! layer `i` to slot `i mod plan.slots()`, a device allocation of the extent's bytes the rank
+//! creates; the slots are the only device storage the stack takes. Each weight's tensor lies at
+//! its offset in its layer's range, so the address a kernel reads names the layer it needs, and
+//! the launches that read the stack copy each layer into its slot ahead of its use
+//! ([`ops::offload`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -98,6 +99,8 @@ pub(crate) struct Plan {
     stack: String,
     /// The layers' numbers in the checkpoint, in the stack's order.
     layers: Vec<usize>,
+    /// Physical device slot count streamed through (`1 <= slots <= layers.len()`).
+    slots: usize,
     /// The bytes of each layer's range and of each slot: a multiple of the allocation
     /// granularity.
     extent: u64,
@@ -125,17 +128,18 @@ fn layer_of(name: &str) -> Option<(String, usize)> {
 impl Plan {
     /// The stack of the weights a load of `loads`, `(key, writable, length)` in its order as a
     /// meta load states them, reads within `scope`: the matrices of the stack path that holds
-    /// the most of their bytes among those with at least [`ops::offload::SLOTS`] numbered layers,
-    /// each layer's packed back to back, and every layer's range `granularity`-aligned.
+    /// the most of their bytes among those with at least two numbered layers, each layer's packed
+    /// back to back, and every layer's range `granularity`-aligned.
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] when no stack of enough layers holds a matrix of the scope.
+    /// [`Error::Unsupported`] when no stack of at least two layers holds a matrix of the scope.
     pub(crate) fn of(
         loads: &[(WeightKey, bool, u64)],
         scope: &Scope,
         granularity: u64,
     ) -> Result<Self> {
+        let min_layers = 2;
         // Each candidate's stack and layer: a matrix the model only reads, every tensor of which
         // lies in the scope and in one layer of one stack.
         let mut candidates: Vec<(&WeightKey, String, usize, u64)> = Vec::new();
@@ -159,8 +163,8 @@ impl Plan {
             }
         }
 
-        // The stack: the path of at least as many numbered layers as slots whose matrices hold
-        // the most bytes, the first such path by name on a tie.
+        // The stack: the path of at least `min_layers` numbered layers whose matrices hold the most
+        // bytes, the first such path by name on a tie.
         let mut stacks: BTreeMap<&str, (BTreeSet<usize>, u64)> = BTreeMap::new();
         for (_, stack, layer, length) in &candidates {
             let (layers, bytes) = stacks.entry(stack.as_str()).or_default();
@@ -169,7 +173,7 @@ impl Plan {
         }
         let chosen = stacks
             .iter()
-            .filter(|(_, (layers, _))| layers.len() >= ops::offload::SLOTS)
+            .filter(|(_, (layers, _))| layers.len() >= min_layers)
             .max_by(|(left, (_, left_bytes)), (right, (_, right_bytes))| {
                 left_bytes.cmp(right_bytes).then_with(|| right.cmp(left))
             })
@@ -177,12 +181,12 @@ impl Plan {
         let Some((stack, layers)) = chosen else {
             return Err(Error::Unsupported(format!(
                 "the block keeps its weights in host storage (`weights = \"host\"`), and no \
-                 checkpoint path among the tensors it reads holds the matrices of at least {} \
-                 numbered layers to stream",
-                ops::offload::SLOTS
+                 checkpoint path among the tensors it reads holds the matrices of at least \
+                 {min_layers} numbered layers to stream"
             )));
         };
         let layers: Vec<usize> = layers;
+        let slots = ops::offload::streaming_slots(layers.len());
 
         // Each layer's matrices back to back in the load's order.
         let position: HashMap<usize, usize> = layers
@@ -222,6 +226,7 @@ impl Plan {
         Ok(Self {
             stack,
             layers,
+            slots,
             extent,
             places,
             order,
@@ -260,7 +265,7 @@ impl Plan {
 
     /// The bytes of the device slots the stack streams through.
     pub(crate) fn slot_bytes(&self) -> u64 {
-        self.extent.saturating_mul(ops::offload::SLOTS as u64)
+        self.extent.saturating_mul(self.slots as u64)
     }
 
     /// Each layer's packed bytes, the end of its last weight.
@@ -359,7 +364,7 @@ pub struct HostLayers {
     device: DeviceId,
     client: Arc<StorageClient>,
     state: Mutex<State>,
-    /// The layers' address ranges, back to back, layer `i`'s mapping slot `i mod SLOTS`.
+    /// The layers' address ranges, back to back, layer `i`'s mapping slot `i mod plan.slots`.
     /// Unmapped strictly after [`State::installed`] is uninstalled in [`Drop`].
     slots: Arc<Storage>,
 }
@@ -462,18 +467,19 @@ impl HostLayers {
             .map_err(|_| Error::Invalid("a layer's range overflows an address".into()))?;
         let slots = Storage::segmented(device, &vec![extent; plan.layers.len()], &[])?;
 
-        let created = (0..ops::offload::SLOTS)
+        let slot_count = plan.slots;
+        let created = (0..slot_count)
             .map(|slot| slots.create_segment(slot))
             .collect::<Result<Vec<_>>>()?;
-        let imports: Vec<(usize, &std::os::fd::OwnedFd)> = (ops::offload::SLOTS..plan.layers.len())
-            .map(|layer| (layer, &created[layer % ops::offload::SLOTS]))
+        let imports: Vec<(usize, &std::os::fd::OwnedFd)> = (slot_count..plan.layers.len())
+            .map(|layer| (layer, &created[layer % slot_count]))
             .collect();
         slots.import_segments(&imports)?;
 
         let stream = platform::Stream::with_least_priority(device)?;
         // Each slot's range is mapped above and written by nothing else yet.
         let mut zeroed = platform::Event::recording(&stream);
-        for slot in 0..ops::offload::SLOTS {
+        for slot in 0..slot_count {
             let range = slots.lease().slice((slot * extent) as u64, extent as u64)?;
             zeroed.join(platform::fill_u8(&range, 0, &stream)?)?;
         }
@@ -609,6 +615,7 @@ impl HostLayers {
         Ok(ops::offload::Stack::new(
             slots.address(),
             plan.extent,
+            plan.slots,
             copies,
             held_leases,
         )?)
@@ -889,7 +896,10 @@ mod tests {
         let layer = (768 + 256 + 1024 + 1024) * 256 * 2;
         assert_eq!(plan.bytes(), 8 * layer);
         assert_eq!(plan.extent, layer.next_multiple_of(2 * MIB));
-        assert_eq!(plan.slot_bytes(), 4 * plan.extent);
+        assert_eq!(
+            plan.slot_bytes(),
+            ops::offload::OVERLAP_SLOTS as u64 * plan.extent
+        );
     }
 
     /// Each layer's matrices lie at 256-byte aligned offsets of its range, in the load's order,
@@ -970,14 +980,31 @@ mod tests {
         assert_eq!(plan.stack, "model.layers");
     }
 
-    /// Writable tables, expert stacks and weights of fewer than four layers are not streamed,
-    /// and a block that reads no stack is refused.
+    /// Writable tables, expert stacks and single-layer checkpoints are not streamed, while small
+    /// 2- and 3-layer stacks size their device slots dynamically below their layer count.
     #[test]
     fn a_block_without_a_stack_is_refused() {
-        let mut loads = text(3);
+        let mut loads = text(1);
         let (key, _, length) = weight("model.layers.0.mlp.experts.w13", &[8, 512, 256]);
         loads.push((key, false, length));
         assert!(Plan::of(&loads, &Scope::Whole, 2 * MIB).is_err());
+
+        let two = Plan::of(&text(2), &Scope::Whole, 2 * MIB).unwrap();
+        assert_eq!(two.slots, 1);
+        let three = Plan::of(&text(3), &Scope::Whole, 2 * MIB).unwrap();
+        assert_eq!(three.slots, ops::offload::OVERLAP_SLOTS);
+        assert_eq!(
+            three.slots.saturating_sub(ops::offload::RING_LIVE_SLOTS),
+            1,
+            "3-layer plan must leave 1 lookahead prefetch slot beyond Ring's live slots"
+        );
+        let six = Plan::of(&text(6), &Scope::Whole, 2 * MIB).unwrap();
+        assert_eq!(six.slots, ops::offload::OVERLAP_SLOTS);
+        assert_eq!(
+            six.slots.saturating_sub(ops::offload::RING_LIVE_SLOTS),
+            1,
+            "6-layer plan must leave 1 lookahead prefetch slot beyond Ring's live slots"
+        );
 
         let tables: Vec<_> = text(8)
             .into_iter()
@@ -1017,8 +1044,8 @@ mod tests {
             assert_eq!(offsets[key], place.layer as u64 * layer + place.offset);
         }
 
-        // Verify explicit 64 KiB ARM64 GB200 OS page alignment with a layer size that is not a
-        // multiple of 64 KiB.
+        // Verify explicit 64 KiB ARM64 OS page alignment with a layer size that is not a multiple
+        // of 64 KiB.
         let mut odd_loads = Vec::new();
         for i in 0..4 {
             odd_loads.push(weight(&format!("model.layers.{i}.proj.weight"), &[128, 64]));

@@ -215,19 +215,6 @@ pub trait Runner: Forward {
         self.graphs().groups()
     }
 
-    /// Whether this runner currently holds retired page-locked buffers awaiting a quiescent
-    /// batch boundary drain ([`Self::drain_retired`]). The default holds none.
-    fn has_retired_buffers(&self) -> bool {
-        false
-    }
-
-    /// Drops superseded page-locked buffers retained by this runner, returning the number of
-    /// buffers released. Call only inside a quiescent batch boundary followed by
-    /// `platform::reclaim::flush()`. The default holds none.
-    fn drain_retired(&mut self) -> usize {
-        0
-    }
-
     /// The runner's member of an expert union, which the runner leaves: its worker takes it when
     /// its queue closes, and releases the member's transport once the runner, its capture
     /// instances and the graphs they captured are gone (`Member::release`). The runner issues
@@ -267,17 +254,6 @@ pub trait Runner: Forward {
     /// returns none.
     fn warm(&mut self) -> Result<()> {
         Ok(())
-    }
-
-    /// Additional independent capture instances for concurrent warm-up CUDA graph capture on the
-    /// same device, each owning its own Wasm model instance and capture stream over the runner's
-    /// shared weights and graph pool region. Returns empty by default for runners that capture
-    /// serially. A worker asks only a runner with no collective groups ([`Runner::groups`]) for
-    /// them: the instances of a runner with groups would capture collectives over one
-    /// communicator from several threads at once.
-    fn parallel_capturers(&self, count: usize) -> Result<Vec<Box<dyn Forward>>> {
-        let _ = count;
-        Ok(Vec::new())
     }
 
     /// The forward of the runner's shape under `options` over graphs that hold no device, and

@@ -1,91 +1,198 @@
-//! Device code loaded as a CUDA library with `cuLibraryLoadData`: cubin,
-//! fatbin or PTX images, and the kernels resolved from them.
+//! Device code loaded as a CUDA library with `cuLibraryLoadData`, backed by a process-wide
+//! content-addressed [`LibraryCache`] keyed by `(DeviceId, sha256(image))`.
 //!
-//! A [`Library`] is a loaded kernel module: a compiled kernel
-//! package for one descriptor, loaded on its device. Its kernels are
-//! resolved with `cuLibraryGetKernel` and `cuKernelGetFunction`. Each
-//! [`Function`] retains a shared reference to the loaded library, so
-//! `cuLibraryUnload` runs only when the [`Library`] and every [`Function`]
-//! resolved from it have been dropped; a captured graph that calls its
-//! kernels must still be rebound or destroyed first, because CUDA does not define a captured kernel's behaviour once its
-//! library is unloaded.
+//! Because `cuLibraryLoadData`, `cuLibraryUnload`, and `cuFuncSetAttribute` acquire global
+//! `libcuda.so` module locks and synchronize contexts, caching loaded libraries, resolved
+//! `CUfunction`/`CUkernel` handles, and configured shared-memory attributes by content digest
+//! reduces repeated hot-switchover cubin loads and unloads to zero driver calls. Cached libraries
+//! remain resident until [`crate::PrimaryContext::reset_all`] tears down contexts.
 
+use std::collections::HashMap;
 use std::ffi::{CString, c_void};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use super::launch::{FunctionAttribute, LaunchConfig, build_launch_attributes};
 use crate::driver::{self, Handle};
-use crate::driver_gate::{DriverOpGuard, PlanGuard};
 use crate::sys::cuda as sys;
-use crate::{Device, DeviceGuard, Error, Result, Stream, lock, reclaim};
+use crate::{Device, DeviceId, Error, Result, Stream, lock, reclaim};
 
-/// Process-wide serializer for heavy CUDA library module loads, unloads, and attribute mutations
-/// (`cuLibraryLoadData`, `cuLibraryUnload`, `cuFuncSetAttribute`).
-///
-/// Lock order is strictly acyclic:
-/// `background_lane < LIBRARY_DRIVER_LOCK < capture_plan_gate < private::lock_device_window(device) < driver_gate < CUDA driver locks`.
-///
-/// Serializing outside `enter_plan` and `enter_driver_op` prevents multiple rank threads and
-/// `cuda-reclaim` from entering `driver_gate` simultaneously and piling up inside the global CUDA
-/// driver module lock (which previously caused ~80 ms `cuLibraryLoadData` / `cuLibraryUnload`
-/// stalls blocking foreground `worker.execute`), while dropping `_gate` and `_plan` BEFORE
-/// `_serial` ensures waiting foreground collectives and stream captures wake first.
-/// `LoadedLibrary::drop` never acquires `background_lane` so reclaim cannot deadlock against
-/// allocation paths.
-static LIBRARY_DRIVER_LOCK: Mutex<()> = Mutex::new(());
+/// Standard FIPS 180-4 SHA-256 over `data` (zero external dependencies so `platform` preserves
+/// its minimal lockfile surface).
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
 
-/// RAII guard for one serialized library driver operation.
-///
-/// Field drop order is load-bearing: `_gate` drops first (waking foreground `collective_submit`),
-/// then `_plan` (waking waiting `enter_capture`), then `_context`, and finally `_serial`
-/// (releasing the next queued library load/unload).
-struct LibraryDriverOp {
-    _gate: DriverOpGuard,
-    _plan: PlanGuard,
-    _context: DeviceGuard,
-    _serial: MutexGuard<'static, ()>,
-}
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
 
-impl LibraryDriverOp {
-    #[track_caller]
-    fn enter(device: &Device, tag: &'static str) -> Result<Self> {
-        let mut budget = crate::driver_gate::HeavyDeferBudget::new();
-        loop {
-            budget.wait_idle();
-            let serial = lock(&LIBRARY_DRIVER_LOCK);
-            let context = device.enter()?;
-            let plan = crate::driver_gate::enter_plan(tag);
-            if let Some(gate) = crate::driver_gate::try_enter_driver_op_unless_heavy(tag, &budget) {
-                return Ok(Self {
-                    _gate: gate,
-                    _plan: plan,
-                    _context: context,
-                    _serial: serial,
-                });
-            }
-            // A heavy GPU step started on some device while we waited on `LIBRARY_DRIVER_LOCK`,
-            // `capture_plan_gate`, or Side A; drop all locks in reverse order before parking so
-            // foreground captures and collectives are never blocked.
-            drop(plan);
-            drop(context);
-            drop(serial);
+    let compress = |state: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0_u32; 64];
+        for (i, &chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(chunk);
         }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    };
+
+    let (chunks, rem) = data.as_chunks::<64>();
+    for block in chunks {
+        compress(&mut state, block);
     }
+
+    let mut tail = [0_u8; 64];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    if rem.len() >= 56 {
+        compress(&mut state, &tail);
+        tail = [0_u8; 64];
+    }
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut state, &tail);
+
+    let mut out = [0_u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
-/// Owning driver handle for a loaded `CUlibrary`, shared between a [`Library`]
-/// and every [`Function`] resolved from it so `CUfunction` handles never
-/// dangle after the [`Library`] wrapper drops.
+/// Resolved kernel entry cached inside a [`LoadedLibrary`], tracking its configured dynamic
+/// shared-memory watermark so repeated identical `set_attribute` requests skip CUDA driver calls.
+struct CachedFunction {
+    raw: Handle,
+    kernel: Handle,
+    max_dynamic_shared_memory: AtomicI32,
+}
+
+// SAFETY: `CUfunction` and `CUkernel` are immutable driver handles valid on every thread once
+// resolved in their library's primary context.
+unsafe impl Send for CachedFunction {}
+// SAFETY: as above; `max_dynamic_shared_memory` uses atomic operations.
+unsafe impl Sync for CachedFunction {}
+
+/// Owning driver handle for a loaded `CUlibrary`, retained in [`LIBRARY_CACHE`] for the context's
+/// lifetime so identical cubins never trigger runtime `cuLibraryLoadData` or `cuLibraryUnload`.
 struct LoadedLibrary {
     raw: Handle,
     device: Device,
+    functions: Mutex<HashMap<String, Arc<CachedFunction>>>,
 }
 
-// SAFETY: a library handle is an immutable driver object usable from any
-// thread with its context; the retained context is thread-safe.
+// SAFETY: a library handle is an immutable driver object usable from any thread with its context.
 unsafe impl Send for LoadedLibrary {}
-// SAFETY: as for Send above; shared references only pass the immutable handle
-// to driver calls.
+// SAFETY: as for Send above; resolved functions live behind a `Mutex`.
 unsafe impl Sync for LoadedLibrary {}
 
 impl Drop for LoadedLibrary {
@@ -94,173 +201,271 @@ impl Drop for LoadedLibrary {
             return;
         }
         let (device, raw) = (self.device.clone(), self.raw as usize);
-        // The release never blocks the dropping thread (see `reclaim`), and
-        // the owner guarantees no executable graph still calls these kernels.
         reclaim::defer(move || {
             if reclaim::discarding() {
                 return Ok(());
             }
             let driver = driver::driver()?;
-            let result = {
-                // `LibraryDriverOp::enter` defers `cuLibraryUnload` across active heavy GPU steps
-                // outside `LIBRARY_DRIVER_LOCK`, `capture_plan_gate`, and `driver_gate` with one
-                // atomic `HeavyDeferBudget`.
-                let _op = LibraryDriverOp::enter(&device, "cuLibraryUnload")?;
-                driver.check(
-                    // SAFETY: the library is owned and unloaded once.
-                    unsafe { driver.library_unload(raw as Handle) },
-                    "cuLibraryUnload",
-                )
-            };
-            // Yield after releasing `driver_gate`, `capture_plan_gate`, and `LIBRARY_DRIVER_LOCK`
-            // so bursts of retiring epoch libraries interleave cleanly with live serving.
-            std::thread::yield_now();
-            result
+            let _context = device.enter()?;
+            let _plan = crate::driver_gate::enter_plan("cuLibraryUnload");
+            let _gate = crate::driver_gate::enter_driver_op("cuLibraryUnload");
+            driver.check(
+                // SAFETY: the library is owned exclusively here and unloaded once on reset.
+                unsafe { driver.library_unload(raw as Handle) },
+                "cuLibraryUnload",
+            )
         });
     }
 }
 
+/// Single-flight cache entry preventing two threads from loading the same `(DeviceId, sha256)`
+/// image concurrently while allowing distinct digests or devices to proceed independently.
+enum CacheSlot {
+    Loading,
+    Ready(Arc<LoadedLibrary>),
+    Failed,
+}
+
+struct InFlight {
+    state: Mutex<CacheSlot>,
+    wake: Condvar,
+}
+
+impl InFlight {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(CacheSlot::Loading),
+            wake: Condvar::new(),
+        }
+    }
+}
+
+type CacheKey = (DeviceId, [u8; 32]);
+
+/// Process-wide content-addressed CUDA library cache cleared on [`crate::PrimaryContext::reset_all`].
+static LIBRARY_CACHE: LazyLock<Mutex<HashMap<CacheKey, Arc<InFlight>>>> = LazyLock::new(|| {
+    crate::context::on_reset(|| {
+        let drained = std::mem::take(&mut *lock(&LIBRARY_CACHE));
+        drop(drained);
+    });
+    Mutex::new(HashMap::new())
+});
+
 /// A module of one device loaded as a library (`CUlibrary`).
 ///
-/// The image may be a cubin, a fatbin, or PTX text: the driver tells the forms
-/// apart, reading an ELF image by its own headers and compiling PTX for the
-/// device. Loading retains the device's primary context, which every kernel
-/// of the library is resolved in.
+/// Loading is content-addressed by `(device.id(), sha256(image))`: subsequent loads of an
+/// identical cubin, fatbin, or PTX image on the same device return the already-resident handle
+/// without invoking `cuLibraryLoadData`.
+#[derive(Clone)]
 pub struct Library {
     loaded: Arc<LoadedLibrary>,
 }
 
 impl Library {
-    /// Loads `image` on `device`.
+    /// Loads `image` on `device`, reusing any already-loaded library with the identical content
+    /// digest on `device`.
     ///
     /// # Errors
     ///
-    /// Fails with the driver's status when the image is not a valid library
-    /// for the device — an empty image, another architecture's cubin, or PTX
-    /// the driver cannot compile.
+    /// Fails with the driver's status when `image` is empty or not a valid library for `device`.
     pub fn load(device: &Device, image: &[u8]) -> Result<Self> {
         if image.is_empty() {
             return Err(Error::invalid("a library image is empty"));
         }
 
-        // PTX text reaches the driver as a C string; a binary image's size
-        // comes from its ELF headers, and the appended NUL lies outside them.
-        let mut code = Vec::with_capacity(image.len() + 1);
-        code.extend_from_slice(image);
-        code.push(0);
+        let key = (device.id(), sha256(image));
+        loop {
+            let (slot, is_loader) = {
+                let mut cache = lock(&LIBRARY_CACHE);
+                if let Some(existing) = cache.get(&key) {
+                    (Arc::clone(existing), false)
+                } else {
+                    let slot = Arc::new(InFlight::new());
+                    cache.insert(key, Arc::clone(&slot));
+                    (slot, true)
+                }
+            };
 
-        let driver = driver::driver()?;
-        let mut raw = std::ptr::null_mut();
-        {
-            let _op = LibraryDriverOp::enter(device, "cuLibraryLoadData")?;
-            driver.check(
-                // SAFETY: the image is live for the call and NUL-terminated; the driver writes the
-                // library handle to the local `raw`.
-                unsafe { driver.library_load_data(&mut raw, code.as_ptr().cast()) },
-                "cuLibraryLoadData",
-            )?;
+            if is_loader {
+                match load_uncached(device, image) {
+                    Ok(loaded) => {
+                        let loaded = Arc::new(loaded);
+                        let mut guard = lock(&slot.state);
+                        *guard = CacheSlot::Ready(Arc::clone(&loaded));
+                        slot.wake.notify_all();
+                        return Ok(Self { loaded });
+                    }
+                    Err(err) => {
+                        {
+                            let mut cache = lock(&LIBRARY_CACHE);
+                            if cache.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &slot)) {
+                                cache.remove(&key);
+                            }
+                        }
+                        let mut guard = lock(&slot.state);
+                        *guard = CacheSlot::Failed;
+                        slot.wake.notify_all();
+                        return Err(err);
+                    }
+                }
+            }
+
+            let mut guard = lock(&slot.state);
+            loop {
+                match &*guard {
+                    CacheSlot::Loading => {
+                        guard = slot
+                            .wake
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    CacheSlot::Ready(loaded) => {
+                        return Ok(Self {
+                            loaded: Arc::clone(loaded),
+                        });
+                    }
+                    CacheSlot::Failed => break,
+                }
+            }
         }
-        // Cooperatively yield after releasing `driver_gate`, `capture_plan_gate`, and
-        // `LIBRARY_DRIVER_LOCK` so multi-module candidate loads interleave cleanly with serving.
-        std::thread::yield_now();
-
-        Ok(Self {
-            loaded: Arc::new(LoadedLibrary {
-                raw,
-                device: device.clone(),
-            }),
-        })
     }
 
-    /// The kernel named `name`, resolved in this device's primary context.
-    ///
-    /// The returned [`Function`] retains a reference to the loaded library, so
-    /// it remains valid even if this [`Library`] handle is dropped first.
+    /// The kernel named `name`, resolved in this device's primary context and cached on this
+    /// loaded library.
     pub fn kernel(&self, name: &str) -> Result<Function> {
-        let name =
+        if let Some(cached) = lock(&self.loaded.functions).get(name).cloned() {
+            return Ok(Function::new(
+                cached,
+                self.loaded.device.clone(),
+                Arc::clone(&self.loaded),
+            ));
+        }
+
+        let c_name =
             CString::new(name).map_err(|error| Error::invalid(format!("kernel name: {error}")))?;
         let driver = driver::driver()?;
         let _context = self.loaded.device.enter()?;
         let mut kernel: Handle = std::ptr::null_mut();
         let mut function: Handle = std::ptr::null_mut();
         driver.check(
-            // SAFETY: the library is loaded; the driver writes the kernel
-            // handle to the local `kernel`.
-            unsafe { (driver.library_get_kernel)(&mut kernel, self.loaded.raw, name.as_ptr()) },
+            // SAFETY: the library is loaded; the driver writes the kernel handle into `kernel`.
+            unsafe { (driver.library_get_kernel)(&mut kernel, self.loaded.raw, c_name.as_ptr()) },
             "cuLibraryGetKernel",
         )?;
         driver.check(
-            // SAFETY: the kernel belongs to the library; the current context
-            // is the library's device's, and the driver writes the function
-            // handle to the local `function`.
+            // SAFETY: the kernel belongs to the library; the current context is the device's.
             unsafe { (driver.kernel_get_function)(&mut function, kernel) },
             "cuKernelGetFunction",
         )?;
+
+        let cached = {
+            let mut table = lock(&self.loaded.functions);
+            Arc::clone(table.entry(name.to_owned()).or_insert_with(|| {
+                Arc::new(CachedFunction {
+                    raw: function,
+                    kernel,
+                    max_dynamic_shared_memory: AtomicI32::new(-1),
+                })
+            }))
+        };
         Ok(Function::new(
-            function,
-            kernel,
+            cached,
             self.loaded.device.clone(),
             Arc::clone(&self.loaded),
         ))
     }
 }
 
+fn load_uncached(device: &Device, image: &[u8]) -> Result<LoadedLibrary> {
+    // PTX text reaches the driver as a C string; a binary image's size comes from its ELF headers,
+    // and the appended NUL lies outside them.
+    let mut code = Vec::with_capacity(image.len() + 1);
+    code.extend_from_slice(image);
+    code.push(0);
+
+    let driver = driver::driver()?;
+    let mut raw = std::ptr::null_mut();
+    {
+        let _context = device.enter()?;
+        let _plan = crate::driver_gate::enter_plan("cuLibraryLoadData");
+        let _gate = crate::driver_gate::enter_driver_op("cuLibraryLoadData");
+        driver.check(
+            // SAFETY: `code` is live and NUL-terminated; the driver writes the library handle.
+            unsafe { driver.library_load_data(&mut raw, code.as_ptr().cast()) },
+            "cuLibraryLoadData",
+        )?;
+    }
+
+    Ok(LoadedLibrary {
+        raw,
+        device: device.clone(),
+        functions: Mutex::new(HashMap::new()),
+    })
+}
+
 /// A kernel of a loaded [`Library`], resolved in its device's primary context.
-///
-/// The function retains a shared reference to the loaded library, so the
-/// underlying `CUfunction` handle remains valid even if the [`Library`] it was
-/// resolved from is dropped first. The handle is the same in every thread;
-/// only the context it was resolved in matters.
 #[derive(Clone)]
 pub struct Function {
-    /// Primary-context `CUfunction` handle (`cuKernelGetFunction`), used for primary-context
-    /// launches, parameter/attribute queries, and CUDA graph kernel node rebinding.
-    raw: Handle,
-    /// Context-less `CUkernel` handle (`cuLibraryGetKernel`), passed to `cuLaunchKernelEx` when
-    /// launching onto a CUDA Green Context stream so the driver resolves execution from the
-    /// stream's Green Context partition without pushing it current on any host thread.
-    kernel: Handle,
+    cached: Arc<CachedFunction>,
     device: Device,
     // Keeps the owning `CUlibrary` loaded for the lifetime of this handle.
     _library: Arc<LoadedLibrary>,
 }
 
-// SAFETY: a function handle is a driver object valid in every thread; the
-// context and loaded library it retains are thread-safe.
+// SAFETY: a function handle is a driver object valid in every thread.
 unsafe impl Send for Function {}
-// SAFETY: as for Send above; a shared reference only passes the immutable
-// handle to driver calls.
+// SAFETY: as for Send above; shared references only pass immutable handles to driver calls.
 unsafe impl Sync for Function {}
 
 impl Function {
-    fn new(raw: Handle, kernel: Handle, device: Device, library: Arc<LoadedLibrary>) -> Self {
+    fn new(cached: Arc<CachedFunction>, device: Device, library: Arc<LoadedLibrary>) -> Self {
         Self {
-            raw,
-            kernel,
+            cached,
             device,
             _library: library,
         }
     }
 
     pub(crate) fn raw(&self) -> Handle {
-        self.raw
+        self.cached.raw
     }
 
-    /// Launches the kernel on `stream` with `config` and `parameters`, which
-    /// points at each kernel parameter's value in declaration order, and
-    /// returns without waiting for the kernel. A launch on a capturing stream
-    /// becomes a kernel node of the captured graph, carrying the same launch
-    /// attributes.
+    /// Queries the maximum active thread blocks per multiprocessor for this kernel at `block_size`
+    /// threads and `dynamic_shared_memory` bytes (`cuOccupancyMaxActiveBlocksPerMultiprocessor`).
+    pub fn max_active_blocks_per_multiprocessor(
+        &self,
+        block_size: u32,
+        dynamic_shared_memory: usize,
+    ) -> Result<u32> {
+        let block_size = i32::try_from(block_size)
+            .map_err(|_| Error::invalid("occupancy block size exceeds i32"))?;
+        let driver = driver::driver()?;
+        let _context = self.device.enter()?;
+        let mut blocks = 0_i32;
+        driver.check(
+            // SAFETY: `self.cached.raw` is a live `CUfunction` in the current primary context.
+            unsafe {
+                (driver.occupancy_max_active_blocks_per_multiprocessor)(
+                    &mut blocks,
+                    self.cached.raw,
+                    block_size,
+                    dynamic_shared_memory,
+                )
+            },
+            "cuOccupancyMaxActiveBlocksPerMultiprocessor",
+        )?;
+        Ok(u32::try_from(blocks).unwrap_or(0))
+    }
+
+    /// Launches the kernel on `stream` with `config` and `parameters`.
     ///
     /// # Safety
     ///
-    /// - `parameters` must contain valid, non-null pointers to properly aligned
-    ///   values matching the kernel's parameter list in count, order, and type.
-    /// - Every pointer in `parameters` must remain valid for the duration of
-    ///   this call.
-    /// - All device and host storage addressed by the kernel must outlive every
-    ///   execution of the launch, including every replay of a CUDA graph that
-    ///   captured it.
+    /// - `parameters` must contain valid, non-null pointers to properly aligned values matching
+    ///   the kernel's parameter list in count, order, and type.
+    /// - Every pointer in `parameters` must remain valid for the duration of this call.
+    /// - All device and host storage addressed by the kernel must outlive every execution of the
+    ///   launch, including every replay of a CUDA graph that captured it.
     pub unsafe fn launch_ex(
         &self,
         stream: &Stream,
@@ -293,14 +498,13 @@ impl Function {
             numAttrs: count as u32,
         };
         let entry = if stream.is_green_context() {
-            self.kernel
+            self.cached.kernel
         } else {
-            self.raw
+            self.cached.raw
         };
         driver.check(
-            // SAFETY: forwarded from the caller; the attribute array and the
-            // parameter array outlive the call, the retained library keeps
-            // `entry` (`CUfunction` or context-less `CUkernel`) alive, and the stream is live.
+            // SAFETY: forwarded from the caller; the attribute and parameter arrays outlive the
+            // call, the retained library keeps `entry` alive, and the stream is live.
             unsafe {
                 (driver.launch_kernel_ex)(
                     &config,
@@ -313,66 +517,75 @@ impl Function {
         )
     }
 
-    /// Sets one of the function's attributes, such as the largest dynamic
-    /// shared-memory size it may be launched with.
+    /// Sets one of the function's attributes, such as the largest dynamic shared-memory size it
+    /// may be launched with.
+    ///
+    /// Repeated calls setting `MaxDynamicSharedMemory` to a value already covered by the cached
+    /// watermark return immediately with zero CUDA driver calls.
     pub fn set_attribute(&self, attribute: FunctionAttribute, value: i32) -> Result<()> {
+        if matches!(attribute, FunctionAttribute::MaxDynamicSharedMemory)
+            && self
+                .cached
+                .max_dynamic_shared_memory
+                .load(Ordering::Acquire)
+                >= value
+        {
+            return Ok(());
+        }
+
         let driver = driver::driver()?;
-        let _op = LibraryDriverOp::enter(&self.device, "cuFuncSetAttribute")?;
+        let _context = self.device.enter()?;
+        let _plan = crate::driver_gate::enter_plan("cuFuncSetAttribute");
+        let _gate = crate::driver_gate::enter_driver_op("cuFuncSetAttribute");
         driver.check(
-            // SAFETY: the function is live while its library is; the value is
-            // passed by value.
+            // SAFETY: the function is live while its library is; `value` is passed by value.
             unsafe {
-                (driver.func_set_attribute)(self.raw, attribute as sys::CUfunction_attribute, value)
+                (driver.func_set_attribute)(
+                    self.cached.raw,
+                    attribute as sys::CUfunction_attribute,
+                    value,
+                )
             },
             "cuFuncSetAttribute",
-        )
+        )?;
+        if matches!(attribute, FunctionAttribute::MaxDynamicSharedMemory) {
+            self.cached
+                .max_dynamic_shared_memory
+                .fetch_max(value, Ordering::AcqRel);
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use super::sha256;
 
-    use super::LIBRARY_DRIVER_LOCK;
-    use crate::lock;
+    fn hex(bytes: &[u8; 32]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
 
     #[test]
-    fn library_driver_lock_order_matches_plan_and_driver_gate_without_convoy() {
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let mut workers = Vec::new();
-        for _ in 0..4 {
-            let active = Arc::clone(&active);
-            let peak = Arc::clone(&peak);
-            workers.push(std::thread::spawn(move || {
-                for _ in 0..40 {
-                    let serial = lock(&LIBRARY_DRIVER_LOCK);
-                    let plan = crate::driver_gate::enter_plan("cuLibraryLoadData");
-                    let gate = crate::driver_gate::enter_driver_op("cuLibraryLoadData");
-                    let now = active.fetch_add(1, Ordering::AcqRel) + 1;
-                    peak.fetch_max(now, Ordering::AcqRel);
-                    std::thread::yield_now();
-                    active.fetch_sub(1, Ordering::AcqRel);
-                    drop(gate);
-                    drop(plan);
-                    drop(serial);
-                }
-            }));
-        }
-        for w in workers {
-            w.join().ok();
-        }
-        assert_eq!(peak.load(Ordering::Acquire), 1);
-
-        // Acquiring inside `enter_background` obeys `background_lane < LIBRARY_DRIVER_LOCK <
-        // capture_plan_gate < driver_gate`.
-        let _bg = crate::driver_gate::enter_background("test_library_bg");
-        let serial = lock(&LIBRARY_DRIVER_LOCK);
-        let plan = crate::driver_gate::enter_plan("cuLibraryLoadData");
-        let gate = crate::driver_gate::enter_driver_op("cuLibraryLoadData");
-        drop(gate);
-        drop(plan);
-        drop(serial);
+    fn sha256_matches_nist_test_vectors() {
+        assert_eq!(
+            hex(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex(&sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Verify two-block padding path (>= 56 bytes remainder).
+        let fifty_six = [b'a'; 56];
+        assert_eq!(
+            hex(&sha256(&fifty_six)),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        );
     }
 }
