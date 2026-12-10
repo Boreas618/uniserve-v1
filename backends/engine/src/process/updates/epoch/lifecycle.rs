@@ -14,8 +14,8 @@ use super::dual_arena::{
 };
 use super::growth::{state_growth, withdraw_from};
 use super::rpc::{
-    ask_resizes, bounded_mapped_segments, groups_of, index_of, reached, resume, scheduler_of,
-    session, stopped, unshared_kv_units,
+    ask_resizes, bounded_mapped_segments, groups_of, index_of, kv_regions, reached, resume,
+    scheduler_of, session, stopped, unshared_kv_units,
 };
 use crate::process::topology::binding::{Released, WeightBinding};
 use crate::scheduler::{self, Message};
@@ -460,6 +460,46 @@ pub(crate) fn ready_promotion(
     let began = Instant::now();
     precopy_beside(schedulers, head, binding, epoch)
         .context("pre-copying the predecessor's running requests")?;
+    let (deployment, has_unshared_kv) = {
+        let (open, opened) = session(head)?;
+        let dual_mutable = dual_mutable_regions(&open);
+        let mut ro_kv = kv_regions(&open)
+            .into_iter()
+            .filter(|index| !dual_mutable.contains(index))
+            .peekable();
+        // Seed whenever at least one read-only/unsplit device KV region holds no segments from a
+        // predecessor epoch (covers both full cross-layout switches like `TP4 <-> TP2`/`EP4`/`TP8`
+        // and DP scale-outs where newly added replicas open fresh arenas beside shared ones; pure
+        // same-layout epochs inherit every `ro_kv` region and skip seeding immediately).
+        let unshared = ro_kv.peek().is_some()
+            && ro_kv.any(|index| {
+                !opened
+                    .segments
+                    .get(index)
+                    .is_some_and(|segs| segs.iter().any(|(seg, ..)| seg.epoch != epoch))
+            });
+        (head.deployment().to_owned(), unshared)
+    };
+    if has_unshared_kv {
+        let predecessors = crate::process::control::host::compatible_predecessor_schedulers();
+        let seeded = crate::scheduler::prefix_seed::seed_from_predecessors(
+            &deployment,
+            epoch,
+            &predecessors,
+            schedulers,
+        );
+        if seeded.committed_blocks > 0 {
+            tracing::info!(
+                deployment = %deployment,
+                epoch,
+                prefixes = seeded.prefixes,
+                imported_blocks = seeded.imported_blocks,
+                committed_blocks = seeded.committed_blocks,
+                elapsed_ms = seeded.elapsed_ms,
+                "seeded cross-layout shared prefixes before parking"
+            );
+        }
+    }
     opening.precopy_ms = elapsed_ms(began);
     Ok(opening)
 }
@@ -759,5 +799,6 @@ pub(crate) fn promote(
         reached(resizing).context("resizing the promoted engine's regions")?;
         opening.resized_ms = elapsed_ms(began);
     }
+    crate::process::control::host::publish_serving_schedulers(schedulers);
     Ok(opening)
 }

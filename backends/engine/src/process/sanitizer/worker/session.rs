@@ -27,6 +27,7 @@ use super::super::replay::{
     BatchLimits, CalibratedPlan, ReplayShape, SuiteOutputs, batch_digest, candidate_buckets,
     select_fitting_batch,
 };
+use super::super::turnstile::TurnstileClient;
 use super::super::{SanitizerFrame, SanitizerSpec, VerifyOutcome};
 use super::candidate::{
     Build, Candidate, StagedCandidate, build_remodeled_candidates, build_replaced_candidates,
@@ -60,12 +61,19 @@ pub(super) struct Session {
     pub(super) identity: Identity,
     pub(super) publisher: Publisher,
     pub(super) golden_full_elapsed: Duration,
+    pub(super) turnstile: Option<Arc<TurnstileClient>>,
+    pub(super) step_timeout: Duration,
 }
 
 impl Session {
     /// Loads pinned Gen 0 `GoldenRef` over zero-copy RO shared weights and builds the real
     /// [`CalibratedPlan`] + `PoisonPool` arena within `spec.memory_limit`.
-    pub(super) fn load(spec: &SanitizerSpec, progress: &Progress, peers: &Peers) -> Result<Self> {
+    pub(super) fn load(
+        spec: &SanitizerSpec,
+        progress: &Progress,
+        peers: &Peers,
+        turnstile: Option<Arc<TurnstileClient>>,
+    ) -> Result<Self> {
         if spec.batches.is_empty() {
             bail!(
                 "sanitizer started with zero real ReplayBuffer batches (synthetic fallback is \
@@ -136,8 +144,17 @@ impl Session {
             .unwrap_or_default();
         let publisher = Publisher::new(spec.storage.clone(), first_rank);
 
-        let (ranks, plan, golden_full_elapsed) =
-            size_and_warm_golden(spec, baselines, &mut loaded, &shape, page, progress, peers)?;
+        let step_timeout = spec.launch.engine_config.sanitizer.timeout;
+        let turnstile_arg = turnstile.as_deref().map(|client| (client, step_timeout));
+        let (ranks, plan, golden_full_elapsed) = size_and_warm_golden(
+            spec,
+            baselines,
+            &mut loaded,
+            (&shape, page),
+            progress,
+            peers,
+            turnstile_arg,
+        )?;
 
         let identity = Identity {
             checkpoint: loaded[0].model_runner.checkpoint().display().to_string(),
@@ -162,6 +179,8 @@ impl Session {
             identity,
             publisher,
             golden_full_elapsed,
+            turnstile,
+            step_timeout,
         })
     }
 
@@ -246,6 +265,10 @@ impl Session {
             && decided.changed
         {
             if let Some(mut staged) = self.staged.take() {
+                let turnstile = self
+                    .turnstile
+                    .as_deref()
+                    .map(|client| (client, self.step_timeout));
                 let diag = compare_operators_offline(
                     &mut self.ranks,
                     &self.compiler,
@@ -253,6 +276,7 @@ impl Session {
                     &mut staged,
                     self.memory_limit,
                     peers,
+                    turnstile,
                 );
                 self.staged = Some(staged);
                 diag?
@@ -380,6 +404,10 @@ impl Session {
             return Err(Failure::clean("no candidate is staged"));
         };
         let suite_began = Instant::now();
+        let turnstile = self
+            .turnstile
+            .as_deref()
+            .map(|client| (client, self.step_timeout));
         let results = run_replay_suites(
             &mut self.ranks,
             Some(&mut staged.candidates),
@@ -389,6 +417,8 @@ impl Session {
                 phase: "candidate_full",
                 verify_poison: true,
             },
+            turnstile,
+            peers,
         )
         .map_err(|error| Failure::poisoned(format!("{error:#}")));
         let suite_ms = suite_began.elapsed().as_millis() as u64;
@@ -574,10 +604,10 @@ fn size_and_warm_golden(
     spec: &SanitizerSpec,
     mut baselines: Vec<u64>,
     loaded: &mut [LoadedRank],
-    shape: &ReplayShape,
-    page: u32,
+    (shape, page): (&ReplayShape, u32),
     progress: &Progress,
     peers: &Peers,
+    turnstile: Option<(&TurnstileClient, Duration)>,
 ) -> Result<(Vec<GoldenRank>, CalibratedPlan, Duration)> {
     let memory_limit = spec.memory_limit;
     // When comparing against a predecessor epoch's published `GoldenRef`, prefer narrowing
@@ -681,6 +711,8 @@ fn size_and_warm_golden(
                 phase: "golden_full",
                 verify_poison: true,
             },
+            turnstile,
+            peers,
         )?;
         let full_elapsed = full_began.elapsed();
 

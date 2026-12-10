@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use half::{bf16, f16};
@@ -16,6 +16,7 @@ use crate::runner::step;
 use crate::storage::allocation::Storage;
 use crate::storage::pool::{KvStorage, PageTable};
 
+use super::super::group::Peers;
 use super::super::numeric_gate::CalibrationBaseline;
 #[cfg(test)]
 use super::super::numeric_gate::{GateMetrics, GateTally, Verdict, evaluate_gate};
@@ -26,6 +27,7 @@ use super::super::replay::CalibratedPlan;
 use super::super::replay::{
     ReplayBatch, ReplayPlan, ReplayShape, ReplayStep, StepOutputs, SuiteOutputs,
 };
+use super::super::turnstile::{RankGang, TurnstileClient};
 use super::candidate::Candidate;
 use super::rank::{GoldenRank, PinnedReadback, reset_region, spawn_rank};
 
@@ -46,6 +48,8 @@ pub(super) fn run_replay_suites(
     plan: &ReplayPlan,
     forced: Option<&SuiteOutputs>,
     run: ReplayRun,
+    turnstile: Option<(&TurnstileClient, Duration)>,
+    peers: &Peers,
 ) -> Result<Vec<RankSuiteResult>> {
     let forced_per_rank: Vec<Option<SuiteOutputs>> = ranks
         .iter()
@@ -57,7 +61,15 @@ pub(super) fn run_replay_suites(
             }
         })
         .collect();
-    run_replay_suites_with_forced(ranks, candidates, plan, &forced_per_rank, run)
+    run_replay_suites_with_forced(
+        ranks,
+        candidates,
+        plan,
+        &forced_per_rank,
+        run,
+        turnstile,
+        peers,
+    )
 }
 
 /// Runs `plan` in parallel across all local ranks with per-rank teacher-forcing references.
@@ -67,8 +79,17 @@ pub(super) fn run_replay_suites_with_forced(
     plan: &ReplayPlan,
     forced_per_rank: &[Option<SuiteOutputs>],
     run: ReplayRun,
+    turnstile: Option<(&TurnstileClient, Duration)>,
+    peers: &Peers,
 ) -> Result<Vec<RankSuiteResult>> {
     let mut candidate_iter = candidates.map(|slice| slice.iter_mut());
+    let gang = (turnstile.is_some() || peers.spans_hosts()).then(|| {
+        let (client, timeout) = match turnstile {
+            Some((client, timeout)) => (Some(client), timeout),
+            None => (None, Duration::ZERO),
+        };
+        RankGang::new(ranks.len(), client, Some(peers), timeout)
+    });
 
     std::thread::scope(|scope| {
         let handles: Vec<_> = ranks
@@ -77,11 +98,29 @@ pub(super) fn run_replay_suites_with_forced(
             .enumerate()
             .map(|(index, (rank, forced))| {
                 let candidate = candidate_iter.as_mut().and_then(Iterator::next);
+                let gang_ref = gang.as_ref();
                 spawn_rank(scope, index, move || {
-                    reported(
+                    let gang_guard =
+                        gang_ref.map(|g| g.guard("sanitizer rank exited replay early"));
+                    let outcome = reported(
                         index,
-                        run_replay_suite(index, rank, candidate, plan, forced.as_ref(), run),
-                    )
+                        run_replay_suite(
+                            index,
+                            rank,
+                            candidate,
+                            plan,
+                            forced.as_ref(),
+                            run,
+                            gang_ref,
+                        ),
+                    );
+                    if let Ok((outputs, _)) = &outcome
+                        && (outputs.is_some() || plan.steps.len() <= 1)
+                        && let Some(guard) = gang_guard
+                    {
+                        guard.finish();
+                    }
+                    outcome
                 })
             })
             .collect();
@@ -113,6 +152,7 @@ fn run_replay_suite(
     plan: &ReplayPlan,
     forced: Option<&SuiteOutputs>,
     run: ReplayRun,
+    gang: Option<&RankGang<'_>>,
 ) -> Result<RankSuiteResult> {
     let (runner, union_owner, region, kernels) = match candidate {
         Some(candidate) => {
@@ -147,6 +187,7 @@ fn run_replay_suite(
         watch: &rank.watch,
         rank_index,
         phase: run.phase,
+        gang,
     };
     let outputs = run_replay_steps(&mut side, plan, forced)?;
     let tampering = if run.verify_poison {
@@ -220,6 +261,7 @@ struct RankSide<'a> {
     watch: &'a Arc<Watch>,
     rank_index: usize,
     phase: &'static str,
+    gang: Option<&'a RankGang<'a>>,
 }
 
 /// Metadata for a single replay step's async DMA copies queued into a rank's reusable
@@ -256,40 +298,50 @@ impl ReplaySide for RankSide<'_> {
             .step(format!("step {}/{total} ({})", index + 1, step.label));
         let began = Instant::now();
         let bucket = &plan.buckets[step.bucket];
-        match self.union_owner.as_deref_mut() {
-            Some(owner) => owner.prepare_shadow_exchange(bucket)?,
-            None => self.runner.prepare_shadow_exchange(bucket)?,
-        }
         let rows = bucket.logits() as usize;
         let scored = step.scored;
         let speculates = plan.speculates();
-        let runner = &*self.runner;
         let tables = self.tables;
-        let readback = &mut *self.readback;
-        let staged = Forward::graphs(runner).run_shadow_eager(
-            runner,
-            bucket,
-            (Arc::clone(&self.kernels), Arc::clone(self.watch) as _),
-            |block| runner.probe_inputs(bucket, &step.columns, tables, block),
-            |stream| {
-                let Some((chosen, logits)) = runner.shadow_forward(bucket)? else {
-                    return Ok(None);
-                };
-                let staged = queue_probe_readback(
-                    runner,
-                    stream,
-                    readback,
-                    (&chosen, &logits),
-                    scored,
-                    speculates,
-                )?;
-                Ok(Some(staged))
-            },
-        )?;
+        let kernels = Arc::clone(&self.kernels);
+        let watch = Arc::clone(self.watch);
+        let run_gpu_step = || -> Result<Option<StagedReadback>> {
+            match self.union_owner.as_deref_mut() {
+                Some(owner) => owner.prepare_shadow_exchange(bucket)?,
+                None => self.runner.prepare_shadow_exchange(bucket)?,
+            }
+            let runner = &*self.runner;
+            let readback = &mut *self.readback;
+            let staged = Forward::graphs(runner).run_shadow_eager(
+                runner,
+                bucket,
+                (kernels, watch as _),
+                |block| runner.probe_inputs(bucket, &step.columns, tables, block),
+                |stream| {
+                    let Some((chosen, logits)) = runner.shadow_forward(bucket)? else {
+                        return Ok(None);
+                    };
+                    let staged = queue_probe_readback(
+                        runner,
+                        stream,
+                        readback,
+                        (&chosen, &logits),
+                        scored,
+                        speculates,
+                    )?;
+                    Ok(Some(staged))
+                },
+            )?;
+            Ok(staged)
+        };
+        let staged = match self.gang {
+            Some(gang) => gang.run_step(self.rank_index, run_gpu_step)?,
+            None => run_gpu_step()?,
+        };
         let Some(staged) = staged else {
             return Ok(None);
         };
-        let outputs = decode_probe_readback(runner, staged, rows, scored, &step.columns.slots)?;
+        let outputs =
+            decode_probe_readback(self.runner, staged, rows, scored, &step.columns.slots)?;
         if self.rank_index == 0 {
             tracing::info!(
                 phase = self.phase,
