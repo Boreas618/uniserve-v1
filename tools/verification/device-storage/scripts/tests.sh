@@ -15,7 +15,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
 source "$(dirname "$0")/../../scripts/env.sh"
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target/agents/formal-b/cargo-f8}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}
 out=${TRACE_CHECKS:-$root/artifacts/verification/device-storage/tests}
 traces=$CARGO_TARGET_DIR/tmp/storage-traces
 
@@ -27,7 +27,8 @@ fail() {
 # CHECK_ONLY=1 checks the traces the last run of the tests left, which its log must show passed.
 if [ -z "${CHECK_ONLY:-}" ]; then
     rm -rf "$traces" "$out"; mkdir -p "$out"
-    if ! (cd "$root" && cargo test -j "${CARGO_JOBS:-48}" -p storage-server --test it -- "$@") > "$out/cargo-test.log" 2>&1; then
+    cargo_jobs=${CARGO_JOBS:-$(host_cpus)}
+    if ! (cd "$root" && cargo test -j "$cargo_jobs" -p storage-server --test it -- "$@") > "$out/cargo-test.log" 2>&1; then
         tail -n 20 "$out/cargo-test.log" >&2
         fail "cargo test -p storage-server --test it failed (log: $out/cargo-test.log)"
     fi
@@ -53,14 +54,13 @@ if [ ${#runs[@]} -eq 0 ]; then
     fail "no test recorded a trace in $traces"
 fi
 
+checks=${CHECKS:-$(default_workers)}
+per_check_heap=${TLC_HEAP:-$(default_heap "$checks")}
+
 check() {
     local run=$1 name verdict status
     name=$(basename "$run")
-    # A run's TLC holds its whole behaviour, one state per record: the largest run the tests
-    # record (an exec under load, 1,428 records) peaks at 7.8 GiB resident under a 16g heap and
-    # runs out of memory under 4g. The heap is a ceiling the JVM grows into, so the CHECKS (16)
-    # checks at once can reach 256 GiB only if every run were that large; the rest stay small.
-    TLC_WORKERS=1 TLC_HEAP=16g python3 "$here/trace.py" "$run" --work "$out/$name" > "$out/$name.txt" 2>&1
+    TLC_WORKERS=1 TLC_HEAP="$per_check_heap" python3 "$here/trace.py" "$run" --work "$out/$name" > "$out/$name.txt" 2>&1
     status=$?
     # trace.py exits 0 for an accepted run and 2 for one outside the model, each with its line;
     # any other exit, or an exit without its line (Python's own usage errors also exit 2), is a
@@ -74,8 +74,8 @@ check() {
     fi
     printf '%-100s %s\n' "$name" "$verdict"
 }
-export -f check; export here out
-printf '%s\n' "${runs[@]}" | xargs -P "${CHECKS:-16}" -I{} bash -c 'check {}' | sort > "$out/verdicts.txt"
+export -f check; export here out per_check_heap
+printf '%s\n' "${runs[@]}" | xargs -P "$checks" -I{} bash -c 'check {}' | sort > "$out/verdicts.txt"
 cat "$out/verdicts.txt"
 
 accepted=$(grep -c ' accepted ' "$out/verdicts.txt")

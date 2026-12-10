@@ -11,7 +11,7 @@ Both are those of `core/src/scheduler.rs` and `core/src/scheduler/`.
   invariant; a run is accepted when TLC reaches its last state with no violation. One run with a
   launch that keeps its statement must be rejected.
 - The executor's parties (`Sequencer`, `Rank`, `merge`, `Word` of
-  `core/src/scheduler/executor.rs`): one scripted run, with batches that end
+  `core/src/executor.rs`): one scripted run, with batches that end
   out of order, exported as a behaviour of `model/KvExecutor.tla` whose every
   state states the parties' values (`nbatch`, `launched`, `done`, `ended`,
   `word`, and each submitted release's merged stamp), and checked by TLC
@@ -19,7 +19,7 @@ Both are those of `core/src/scheduler.rs` and `core/src/scheduler/`.
   and `Rising`.
 
 Usage:
-    trace.py [--work DIR] [--deps-dir DIR]
+    trace.py [--work DIR]
 """
 
 from __future__ import annotations
@@ -42,7 +42,6 @@ REPO = VERIF_DIR.parents[1]
 sys.path.insert(0, str(VERIF_DIR))
 sys.path.append(str(HERE))
 import core_rs  # noqa: E402
-import hazards_lib as rust_hazards  # noqa: E402
 import tlc_sim  # noqa: E402
 import tool_paths as _tool_paths  # noqa: E402
 
@@ -225,7 +224,7 @@ def check_run(run, work: Path, expect_accept: bool = True) -> tuple[bool, str]:
         TLC_HEAP=os.environ.get("TLC_HEAP", "2g"),
     )
     res = subprocess.run(
-        [str(HERE / "tlc.sh"), "TraceRun"],
+        [str(HERE.parents[1] / "scripts" / "tlc.sh"), "scheduler", "TraceRun"],
         env=env,
         capture_output=True,
         text=True,
@@ -429,22 +428,19 @@ def main() -> int:
         )
     )
     ap.add_argument("--work", type=Path, default=None)
-    ap.add_argument("--deps-dir", type=Path, default=None)
     args = ap.parse_args()
 
-    deps_tuple = rust_hazards.find_compatible_verus_deps(args.deps_dir)
     spec = shared_tlc_drive.ReplaySpec(
         name="scheduler-trace",
         model_dir="tools/verification/scheduler",
         configs=(),
-        roots=("scheduler", "executor"),
         driver_rs=EXPORTER_RS,
     )
 
     with tempfile.TemporaryDirectory(prefix="sched-rust-trace-") as tmp:
         work = args.work or Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
-        exporter = shared_tlc_drive.compile_driver(spec, deps_tuple, work)
+        exporter = shared_tlc_drive.compile_driver(spec, work)
         res = subprocess.run(
             [str(exporter), str(work)], capture_output=True, text=True
         )

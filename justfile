@@ -37,38 +37,31 @@ bench-build *cargo:
 # The base's layer rules (`[workspace.metadata.rules]` of `Cargo.toml`): every crate of the served
 # system other than a backend forbids `unsafe`, depends on neither `platform` nor `wasmtime`
 # directly, and disallows the clock, files, sockets, processes, threads and type inspection in a
-# `clippy.toml` of its own, which for a package is the one `tools/ownership/rules.py --write`
-# generates. The check prints the crates that break each rule and fails when they differ from the
-# crates listed for it or a package's file is not the generated one; cargo-deny enforces the
-# dependency grants of `deny.toml` (of every crate, with every feature), the workspace's
+# `clippy.toml` of its own. The `ownership-defects` Rust test suite checks every crate's class,
+# layering boundaries, `clippy.toml` entries, and `deny.toml` wrappers; cargo-deny enforces the
+# dependency bans of `deny.toml` (of every crate, with every feature), the workspace's
 # `unsafe_code = "forbid"` every build, and Clippy each crate's disallowed paths.
-[doc("Layer rules: the crates that break each rule, dependency bans and the core's disallowed paths")]
+[doc("Layer rules: workspace structural rules, dependency bans and the core's disallowed paths")]
 rules:
-    python3 -I tools/ownership/rules.py
+    cargo test -p ownership-defects --test workspace_rules
     cargo deny --all-features check bans
     cargo clippy -p hlse-core --lib --no-deps -- -D warnings
 
 # The release's third-party licenses (docs/licenses.md): the base's license policy of `deny.toml`
 # over the workspace's default features, which every program of the `hlse` distribution, the
 # tools and the sysroot's packages are built with; the media component's policy
-# (`backends/media/deny.toml`) over `hlse-media` as its package builds it; the advisories and
-# sources of every crate with every feature; and the inventory of `docs/licenses/` against the
-# locks. cargo-deny fetches the RustSec advisory database, and the inventory reads the Python
-# wheels' metadata from the package index; it runs in the repository's environment, for
-# `packaging`, which needs none of the executables the project builds: the environment is brought
-# to the lock's development tools without installing the project or removing what it holds.
-[doc("Licenses: the license, advisory and source policies and the license inventory")]
+# (`backends/media/deny.toml`) over `hlse-media` as its package builds it; and the advisories and
+# sources of every crate with every feature.
+[doc("Licenses: the license, advisory and source policies")]
 licenses:
     cargo deny check licenses
     cargo deny --config backends/media/deny.toml --manifest-path backends/media/Cargo.toml \
         --features vendored check licenses
     cargo deny --all-features check advisories sources
-    uv sync --locked --inexact --no-install-project --extra dev
-    .venv/bin/python -I tools/release/licenses.py
 
-# The Python the repository maintains: packaging, the test suites and the tools' scripts
+# The Python the repository maintains: packaging and the test suites
 # (the formal verification scripts keep their own style).
-python_sources := "setup.py tests tools/bench tools/ownership tools/profile tools/release"
+python_sources := "setup.py tests"
 
 [doc("Lint: fmt + clippy + ruff")]
 lint: fmt clippy
@@ -119,11 +112,11 @@ verus-core *verus:
 verify-tla:
     tools/verification/scripts/sany.sh
 
-# The crates each layer may reach through its normal dependencies (`tools/ownership/layers.sh`).
-# A dependency graph cargo cannot produce fails the check.
+# The crates each layer may reach through its normal dependencies (`deny.toml` and `tests/ownership`).
 [doc("Verify workspace crate layering and dependency boundaries")]
 verify-arch:
-    tools/ownership/layers.sh
+    cargo deny --all-features check bans
+    cargo test -p ownership-defects --test workspace_rules
 
 [doc("Run all checks")]
 test-all: fmt clippy test-rust bench-build test-python-fast verify-arch

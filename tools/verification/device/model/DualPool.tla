@@ -170,7 +170,7 @@ Init ==
     /\ everExpandedFromDonor = FALSE
 
 (* ========================================================================= *)
-(* Part 1: DualPool Actions (`core/src/dual_pool.rs`)                        *)
+(* Part 1: DualPool Actions (`core/src/dual_pool/mod.rs`)                        *)
 (* ========================================================================= *)
 
 (* Map `count` parked handles from `freeSlots` into `target`, preferring `target`-owned

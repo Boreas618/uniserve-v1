@@ -1,0 +1,55 @@
+[tlc]
+live_module = "RegistryLiveness"
+live_properties = ["R5_UnregisterFallback", "CallEnds", "StepEnds", "TrialDecides", "PrepareCompletes"]
+
+[proof]
+modules = ["RegistryProof", "RegistryStep"]
+
+[verus]
+log_name = "verus-registry.log"
+only_modules = ["handles", "registry"]
+modules = [
+  "handles::calls", "handles::lending", "handles::table",
+  "registry::register", "registry::spec", "registry::unregister",
+]
+
+[suite]
+default_parts = ["design", "hazards", "witnesses", "liveness", "verus", "trace", "bidirectional"]
+
+[suite.parts.design]
+configs = ["MC_Handles", "MC_Hierarchy", "MC_Combined"]
+
+[suite.parts.hazards]
+only_expected = true
+hazards = [
+  { module = "MC_Handles", hazards = "NoEndCallClean", expected = "R1" },
+  { module = "MC_Handles", hazards = "DeriveOwned", expected = "R1" },
+  { module = "MC_Handles", hazards = "SkipHandleCheck", expected = "R1" },
+  { module = "MC_Handles", hazards = "DeriveOutOfRange", expected = "R1" },
+  { module = "MC_Handles", hazards = "SkipAccessCheck", expected = "R2" },
+  { module = "MC_Handles", hazards = "SkipAliasCheck", expected = "R2" },
+  { module = "MC_Handles", hazards = "DoubleWriteLend", expected = "R2" },
+  { module = "MC_Handles", hazards = "DeriveEscalate", expected = "R2" },
+  { module = "MC_Hierarchy", hazards = "MidStepSwitch", expected = "R3|R4" },
+  { module = "MC_Hierarchy", hazards = "CallRemoved", expected = "R4" },
+  { module = "MC_Hierarchy", hazards = "UnregisterWipeAll", expected = "R5_UnregisterFallback" },
+]
+
+[suite.parts.witnesses]
+witnesses = [
+  { module = "MC_Handles", names = ["NoBaseRead", "NoBaseWrite", "NoTwoArgReadSame", "NoDeriveLent", "NoEndCallCleaned", "NoDowngrade", "NoRelease"] },
+  { module = "MC_Hierarchy", names = ["NoCommit", "NoRollback", "NoUnregFallbackSame", "NoUnregFallbackParent"] },
+]
+
+[suite.parts.liveness]
+args = ["-lncheck", "final"]
+configs = ["MC_LivenessHandles", "MC_LivenessHierarchy", "MC_LivenessCombined"]
+
+[suite.parts.verus]
+checks = [{ kind = "verus", label = "Verus core/src/{handles,registry}.rs" }]
+
+[suite.parts.trace]
+checks = [{ kind = "cmd", label = "rust->tlc registry", argv = ["{PYTHON}", "./trace.py", "--export"] }]
+
+[suite.parts.bidirectional]
+checks = [{ kind = "cmd", label = "tlc->rust registry", argv = ["{PYTHON}", "{VERIF_DIR}/tlc_drive.py", "registry"], passthrough = true }]

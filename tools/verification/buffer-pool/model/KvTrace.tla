@@ -7,7 +7,7 @@
 (* from the first state, a path of MC_Pool's steps to the second. Each     *)
 (* initial state is one window's first state, with the window's input,    *)
 (* next state and bound in variables. A state is compared as the Rust      *)
-(* buffer pool writes it in the model's terms (agreement.py's projection,  *)
+(* buffer pool writes it in the model's terms (`replay_stated` projection, *)
 (* here as `Matches`), which states every field of waiting work, copies    *)
 (* and tasks a step reads, so a window's start is one state of the model   *)
 (* (`Start`): TLC enumerates no choice there, however many copies are in   *)

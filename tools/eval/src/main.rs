@@ -65,6 +65,9 @@ enum Command {
         candidate: PathBuf,
         #[arg(long, default_value_t = 0.95)]
         confidence: f64,
+        /// Optional required row count both compared runs must have scored.
+        #[arg(long)]
+        expected_rows: Option<u64>,
     },
     /// The pass under change of a timeline run against its control.
     CheckChange {
@@ -258,7 +261,8 @@ async fn dispatch(command: Command) -> Result<ExitCode> {
             reference,
             candidate,
             confidence,
-        } => match compare::compare(&reference, &candidate, confidence) {
+            expected_rows,
+        } => match compare::compare(&reference, &candidate, confidence, expected_rows) {
             Ok(report) => {
                 println!(
                     "{}",

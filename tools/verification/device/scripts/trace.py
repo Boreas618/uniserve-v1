@@ -184,8 +184,12 @@ def main():
         streams, ranks, direct, units, entry_streams, steps, total = parse(path, options.limit)
         write_module(work, name, streams, ranks, direct, units, entry_streams, steps)
         env = dict(os.environ, TLC_CONFIGS=str(work), TLC_LOGS=str(work))
-        result = subprocess.run([str(HERE / "tlc.sh"), f"MC_{name}"], env=env,
-                                capture_output=True, text=True)
+        result = subprocess.run(
+            [str(HERE.parents[1] / "scripts" / "tlc.sh"), "device", f"MC_{name}"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
         output = result.stdout + result.stderr
         scope = f"{len(steps)} of {total} inputs" if len(steps) < total else f"{total} inputs"
         if "Invariant Unfinished is violated" in output:

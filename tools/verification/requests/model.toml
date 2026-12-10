@@ -1,0 +1,52 @@
+[tlc]
+live_module = "RequestsLiveness"
+live_properties = ["Q2_TokensAppendOnly", "RequestsFinish"]
+
+[proof]
+modules = ["RequestsSums", "RequestsProof", "RequestsStep"]
+
+[verus]
+log_name = "verus-requests.log"
+only_modules = ["requests"]
+modules = ["requests::handlers", "requests::spec"]
+
+[suite]
+default_parts = ["design", "hazards", "witnesses", "liveness", "verus", "trace", "bidirectional"]
+
+[suite.parts.design]
+configs = ["MC_Decode", "MC_Loss", "MC_MultiReq", "MC_Preempt"]
+
+[suite.parts.hazards]
+only_expected = true
+hazards = [
+  { module = "MC_Decode", hazards = "PartialRankCommit", expected = "Q1_TokenFromCompletedStep" },
+  { module = "MC_Decode", hazards = "UnlaunchedToken", expected = "Q1_TokenFromCompletedStep" },
+  { module = "MC_MultiReq", hazards = "WrongRequestToken", expected = "Q1_TokenFromCompletedStep" },
+  { module = "MC_Decode", hazards = "OverwriteToken", expected = "Q2_TokensAppendOnly" },
+  { module = "MC_Decode", hazards = "RecordBeforeContext", expected = "Q1_TokenFromCompletedStep|Q3_PositionCommitted" },
+  { module = "MC_Decode", hazards = "IgnoreStop", expected = "Q5_RunningMeetsNoStop" },
+  { module = "MC_Decode", hazards = "ForgetRunning", expected = "Q5_EndsOnce" },
+  { module = "MC_Preempt", hazards = "PreemptKeepsPos", expected = "Q3_PositionCommitted" },
+  { module = "MC_Loss", hazards = "LoseDropsBlocks", expected = "Q3_PositionCommitted" },
+  { module = "MC_Decode", hazards = "CommitOutOfOrder", expected = "Q3_PositionCommitted" },
+]
+
+[suite.parts.witnesses]
+witnesses = [
+  { module = "MC_Decode", names = ["NoAdmitted", "NoMounted", "NoLaunched", "NoRankDone", "NoCtxCommitted", "NoPosCommitted", "NoTokenCommitted", "NoRequestDone", "NoStopped", "NoMapped", "NoDiscarded", "NoForgotten", "NoPipelined", "NoSpeculativeCommit"] },
+  { module = "MC_Loss", names = ["NoLost"] },
+  { module = "MC_Preempt", names = ["NoPreempted", "NoRemounted", "NoTokenAfterPreempt"] },
+]
+
+[suite.parts.liveness]
+live = true
+configs = ["MC_Decode", "MC_Loss", "MC_MultiReq", "MC_Preempt"]
+
+[suite.parts.verus]
+checks = [{ kind = "verus", label = "Verus core/src/requests.rs" }]
+
+[suite.parts.trace]
+checks = [{ kind = "cmd", label = "rust->tlc requests", argv = ["{PYTHON}", "./trace.py", "--export"] }]
+
+[suite.parts.bidirectional]
+checks = [{ kind = "cmd", label = "tlc->rust requests", argv = ["{PYTHON}", "{VERIF_DIR}/tlc_drive.py", "requests"], passthrough = true }]

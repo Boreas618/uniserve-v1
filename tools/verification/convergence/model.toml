@@ -1,0 +1,124 @@
+[proof]
+stretch = 2
+smt_logic = "ALL"
+modules = [
+  "MemberExecProof", "SanitizerProof", "RevisionsProof", "ActionProperties",
+  "FoldLemmas", "UpdaterTypeInvariant", "ConvergenceTypeInvariant",
+  "StreamInvariant", "RollbackInvariant", "RouteInvariant", "RoutedStartedProof",
+]
+
+[verus]
+log_name = "verus-updater.log"
+modules = [
+  "updater::types", "updater::helpers", "sanitizer", "updater::spec",
+  "updater::spec::actions", "updater::spec::proofs", "updater::spec::properties",
+  "updater::transitions", "updater::transitions::answers", "updater::transitions::claims",
+  "updater::transitions::prepare", "updater::transitions::programs",
+  "updater::transitions::progress", "updater::transitions::recovery",
+  "updater::transitions::reports", "updater::transitions::retention",
+  "updater::transitions::rollback",
+]
+
+[suite]
+default_parts = ["design", "hazards", "validation", "witnesses", "verus", "trace", "bidirectional"]
+
+[suite.parts.design]
+parallel = false
+configs = [
+  "MC_Sanitizer", "MC_MemberExec", "MC_Program", "MC_Revisions", "MC_Handover",
+  "MC_Unproven", "MC_Lease", "MC_UnprovenTarget", "MC_ReplicasUnproven", "MC_Steer",
+  "MC_GenerationWake", "MC_Recovery", "MC_Leadership", "MC_Shared", "MC_Generation",
+  "MC_GenerationUndeliver", "MC_GenerationTwice", "MC_GenerationTwiceUndeliver",
+  "MC_GenerationQuiet", "MC_Borrow", "MC_Epoch", "MC_Replicas", "MC_EpochFaults",
+]
+
+[suite.parts.hazards]
+hazards = [
+  { module = "MC_Generation", hazards = "PerRankSwitch", expected = "OneGeneration" },
+  { module = "MC_Generation", hazards = "RollbackPerRank", expected = "NoNewAfterRollback|OneGeneration" },
+  { module = "MC_Generation", hazards = "UninstalledSwitch", expected = "HeldGraphs" },
+  { module = "MC_Generation", hazards = "ReleaseAtSwitch", expected = "ReleasedAfterCommit|HeldGraphs" },
+  { module = "MC_Generation", hazards = "EarlyRolledBack", expected = "NoNewAfterRollback" },
+  { module = "MC_GenerationQuiet", hazards = "UntaggedReports", expected = "NoCauselessRollback" },
+  { module = "MC_Epoch", hazards = "EarlyRolledBack", expected = "NoNewAfterRollback" },
+  { module = "MC_Epoch", hazards = "RetireEarly", expected = "Holding|Faithful" },
+  { module = "MC_Epoch", hazards = "ShrinkHeld", expected = "Holding|Faithful" },
+  { module = "MC_Epoch", hazards = "KeepPublishes", expected = "Faithful" },
+  { module = "MC_Epoch", hazards = "Rebind", expected = "Holding|Faithful|KeptEpoch" },
+  { module = "MC_Epoch", hazards = "LendReleased", expected = "Holding|Faithful" },
+  { module = "MC_Borrow", hazards = "BorrowUnretained", expected = "Holding" },
+  { module = "MC_Borrow", hazards = "KeepCopied", expected = "CopiesReleased" },
+  { module = "MC_Replicas", hazards = "RoleFlush", expected = "Holding|Faithful|RoleOnly" },
+  { module = "MC_Unproven", hazards = "ReclaimUnproven", expected = "Holding|Faithful" },
+  { module = "MC_Lease", hazards = "ExpireEarly", expected = "Holding|Faithful" },
+  { module = "MC_Recovery", hazards = "RetainUnproven", expected = "Holding|Faithful" },
+  { module = "MC_Recovery", hazards = "ServeUnstarted", expected = "RoutedStarted" },
+  { module = "MC_Steer", hazards = "CommitPart", expected = "CommitWhole" },
+  { module = "MC_Program", hazards = "ProgramUncopied", expected = "SourceBeforeProgram" },
+  { module = "MC_Steer", hazards = "RelaunchFailedServes", expected = "LostRelaunched" },
+  { module = "MC_Steer", hazards = "RelaunchStale", expected = "TargetsTracked" },
+  { module = "MC_Revisions", hazards = "EarlyCurrent", expected = "CurrentConverged" },
+  { module = "MC_Revisions", hazards = "PruneCurrent", expected = "CurrentConverged" },
+  { module = "MC_Revisions", hazards = "UncheckedConverge", expected = "CurrentCommitted" },
+  { module = "MC_Revisions", hazards = "ConvergeInFlight", expected = "CurrentCommitted" },
+  { module = "MC_Revisions", hazards = "RefuseCommitted", expected = "WaitsForCommitted" },
+  { module = "MC_Revisions", hazards = "TrimEnds", expected = "CurrentCommitted" },
+  { module = "MC_Revisions", hazards = "StartNewest", expected = "ServesCurrent" },
+  { module = "MC_Leadership", hazards = "KeepApplying", expected = "OneLeader|CurrentKept" },
+  { module = "MC_Leadership", hazards = "ResumeUnasked", expected = "OneLeader" },
+  { module = "MC_Handover", hazards = "KeepApplying", expected = "OneLeader" },
+  { module = "MC_Handover", hazards = "ReclaimRunning", expected = "OldEmpty|Holding|Faithful" },
+  { module = "MC_MemberExec", hazards = "SkipMemberRollback", expected = "UniformClusterWhenIdle|NoOrphanBackupWhenIdle" },
+  { module = "MC_MemberExec", hazards = "DropBackupEarly", expected = "UpgradedMemberHoldsBackup|UniformClusterWhenIdle" },
+  { module = "MC_Sanitizer", hazards = "ColdStartSpawnsSanitizer", expected = "NoColdStartEarlySanitizer" },
+  { module = "MC_Sanitizer", hazards = "EarlySanitizerUnpublishedWeights", expected = "EarlySanitizerNeedsPublishedWeights" },
+  { module = "MC_Sanitizer", hazards = "EarlySanitizerPastSettle", expected = "NoEarlySanitizerPastSettle" },
+  { module = "MC_Sanitizer", hazards = "PromoteUnsanitizedTarget", expected = "NoUnsanitizedTargetParked" },
+  { module = "MC_Sanitizer", hazards = "ConcurrentSanitizerRuns", expected = "AtMostOneSanitizerRun" },
+  { module = "MC_Sanitizer", hazards = "SanitizerWhileHeld", expected = "NoSanitizerWhileHeld" },
+  { module = "MC_Sanitizer", hazards = "LazySkipOnNonZeroDiff", expected = "SoundLazyCalibrationSkip" },
+]
+
+[suite.parts.validation]
+only_expected = true
+hazards = [
+  { module = "MC_Generation", hazards = "RollbackPerRank", expected = "OneGeneration" },
+  { module = "MC_Generation", hazards = "ReleaseAtSwitch", expected = "HeldGraphs" },
+  { module = "MC_Epoch", hazards = "RetireEarly", expected = "Faithful" },
+  { module = "MC_Epoch", hazards = "ShrinkHeld", expected = "Faithful" },
+  { module = "MC_Epoch", hazards = "Rebind", expected = "Faithful" },
+  { module = "MC_Epoch", hazards = "LendReleased", expected = "Faithful" },
+  { module = "MC_Replicas", hazards = "RoleFlush", expected = "Faithful" },
+  { module = "MC_Lease", hazards = "ExpireEarly", expected = "Faithful" },
+  { module = "MC_Handover", hazards = "ReclaimRunning", expected = "Holding" },
+]
+
+[suite.parts.witnesses]
+witnesses = [
+  { module = "MC_Generation", names = ["NoCommit", "NoRollback", "NoNewBatch", "NoRunAfterRollback", "NoHotSubsetTrial"] },
+  { module = "MC_Epoch", names = ["NoCommit", "NoRollback", "NoGrow", "NoKeepRead", "NoLend", "NoTargetRequest"] },
+  { module = "MC_Shared", names = ["NoCommit", "NoRollback", "NoSharedPage", "NoRelaunch"] },
+  { module = "MC_Borrow", names = ["NoCommit", "NoRollback", "NoCopyHeld", "NoBorrowAlone"] },
+  { module = "MC_Replicas", names = ["NoCommit", "NoRoleSwitch", "NoBystanderAfterCommit"] },
+  { module = "MC_Program", names = ["NoCommit", "NoRollback", "NoAbandon", "NoDeclinedCommit"] },
+  { module = "MC_Recovery", names = ["NoCommit", "NoAbandon", "NoPartialRecovery", "NoRecoveredRequest", "NoRetained", "NoHeldStorage"] },
+  { module = "MC_Unproven", names = ["NoCommit", "NoHeldStorage"] },
+  { module = "MC_Steer", names = ["NoCommit", "NoRollback", "NoPartTrial", "NoRelaunchedTarget", "NoCommitAfterLoss", "NoSplitRequest"] },
+  { module = "MC_UnprovenTarget", names = ["NoRollback", "NoRevokedRollback"] },
+  { module = "MC_GenerationTwice", names = ["NoRollback"] },
+  { module = "MC_GenerationQuiet", names = ["NoSecondCommit"] },
+  { module = "MC_Revisions", names = ["NoCurrent", "NoAbandoned", "NoCurrentAfterEnded", "NoCurrentInFlight"] },
+  { module = "MC_Leadership", names = ["NoHandover", "NoTakenWhileDown", "NoResumedRefused", "NoResumedLost", "NoLaterCurrent"] },
+  { module = "MC_Handover", names = ["NoHandover", "NoKeptAcross", "NoMigratedAcross", "NoRoutedByNew", "NoOldReaped"] },
+  { module = "MC_MemberExec", names = ["NoUpgradeCommit", "NoPartialRollback", "NoApplyRollback", "NoChainedExecRollback"] },
+  { module = "MC_Sanitizer", names = ["NoColdStartParked", "NoEarlyTargetParked", "NoSerialTargetParked", "NoHoldAfterActiveRun", "NoLazyCalibrationSkip", "NoNonZeroCalibrationRun", "NoMultiGenVerify"] },
+]
+
+[suite.parts.verus]
+checks = [{ kind = "verus", label = "Verus core/src/updater/" }]
+
+[suite.parts.trace]
+checks = [{ kind = "cmd", label = "rust->tlc convergence", argv = ["{PYTHON}", "./steps.py", "enumeration", "{PREP_DIR}"], passthrough = true, prepare_glob_missing = { env_var = "CONVERGENCE_TRANSITIONS", default_dir = "{TLC_LOGS}/enumeration", glob = "*.jsonl", command = ["cargo", "test", "--manifest-path", "{ROOT}/Cargo.toml", "-p", "daemon", "--lib", "--", "updates::enumeration"] } }]
+
+[suite.parts.bidirectional]
+checks = [{ kind = "cmd", label = "tlc->rust convergence", argv = ["{PYTHON}", "./tlc_drive.py"], passthrough = true }]

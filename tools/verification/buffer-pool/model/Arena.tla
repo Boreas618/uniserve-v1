@@ -1,6 +1,6 @@
 ------------------------------- MODULE Arena -------------------------------
 (* The arena section of the buffer pool's model: the ledger of one owner's *)
-(* arenas (core/src/buffer_pool/arena.rs). Each arena holds ranges of      *)
+(* arenas (core/src/buffer_pool/arena/mod.rs). Each arena holds ranges of      *)
 (* cells, each a block's live page, bytes a page left that wait for their  *)
 (* readers' stamp, or the destination of a move in flight. The allocator   *)
 (* is any: an answer is any offset (or none) for each page asked, and a    *)

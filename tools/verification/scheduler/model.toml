@@ -1,0 +1,148 @@
+[tlc]
+live_properties = ["Progress"]
+
+[proof]
+stretch = 2
+z3_seconds = 30
+smt_logic = "ALL"
+modules = [
+  "ExecProof", "SeqOpsProof", "SchedBase", "SchedStepEnv", "SchedStepPool",
+  "SchedStepApply", "SchedStepChoose", "SchedStepInstall", "SchedProof",
+  "CoreProof", "ShortageReliefProof", "DualArenaReliefProof",
+  "StorePacingProof", "DrainWaveProof",
+]
+
+[verus]
+log_name = "verus-scheduler.log"
+only_modules = ["scheduler"]
+modules = [
+  "scheduler::check", "scheduler::handlers", "scheduler::launch",
+  "scheduler::observers", "scheduler::safety",
+  "executor", "executor::rank", "executor::word", "executor::group", "executor::safety",
+]
+
+[suite]
+default_parts = ["design", "hazards", "witnesses", "finality", "executor", "core", "driver", "verus", "trace", "bidirectional"]
+
+[suite.parts.design]
+parallel = false
+configs = [
+  "MC_Step",
+  "MC_Stale",
+  "MC_Short",
+  "MC_Host",
+  "MC_Starve",
+]
+
+[suite.parts.hazards]
+hazards = [
+  { module = "MC_Starve", hazards = "ViewUnheld", expected = "Batched" },
+  { module = "MC_Starve", hazards = "NoWatchdog", expected = "Batched" },
+  { module = "MC_Step", hazards = "PastEnd", expected = "Reads|Writes|NoDefect" },
+  { module = "MC_Step", hazards = "NoCheck", expected = "Reads|Writes|NoDefect" },
+  { module = "MC_Step", hazards = "Unstamped", expected = "Stamps" },
+  { module = "MC_Stale", hazards = "NoResync", expected = "NoFullLoop" },
+  { module = "MC_Stale", hazards = "TrustView", expected = "Reads" },
+  { module = "MC_Host", hazards = "StoreLoop", expected = "NoStoreLoop" },
+]
+
+[suite.parts.witnesses]
+witnesses = [
+  { module = "MC_Step", names = ["NoDone", "NoDuplicate", "NoRefused", "NoStalled", "NoTakeoverDone", "NoCustomBatch"] },
+  { module = "MC_Stale", names = ["NoStaleFull", "NoShortPin", "NoListing"] },
+  { module = "MC_Short", names = ["NoPreempt"] },
+  { module = "MC_Host", names = ["NoHostCopy"] },
+  { module = "MC_Starve", names = ["NoStalled", "NoTakeoverDone"] },
+]
+
+[suite.parts.finality]
+configs = [
+  { module = "MC_Step", live = true },
+  { module = "MC_Stale", live = true },
+  { module = "MC_Short", live = true },
+  { module = "MC_Host", live = true },
+  { module = "MC_Starve", live = true },
+]
+hazards = [
+  { label = "MC_Starve FairSpec ViewUnheld", module = "MC_Starve", live = true, hazards = "ViewUnheld", only = "Reads", expected = "Progress" },
+  { label = "MC_Starve FairSpec NoWatchdog", module = "MC_Starve", live = true, hazards = "NoWatchdog", only = "Reads", expected = "Progress" },
+]
+
+[suite.parts.executor]
+configs = ["MC_Executor"]
+hazards = [
+  { module = "MC_Executor", hazards = "LargestWord", expected = "Completed" },
+  { label = "MC_Executor LargestWord Isolated", module = "MC_Executor", hazards = "LargestWord", only = "Isolated", expected = "Isolated" },
+  { module = "MC_Executor", hazards = "LaunchReport", expected = "Completed" },
+  { label = "MC_Executor LaunchReport Isolated", module = "MC_Executor", hazards = "LaunchReport", only = "Isolated", expected = "Isolated" },
+  { module = "MC_Executor", hazards = "EndedStamp", expected = "Stamped" },
+  { label = "MC_Executor EndedStamp Isolated", module = "MC_Executor", hazards = "EndedStamp", only = "Isolated", expected = "Isolated" },
+]
+
+[suite.parts.core]
+configs = [
+  "MC_Core",
+  "MC_Window",
+]
+hazards = [
+  { module = "MC_Core", hazards = "NoDepth", expected = "Depth|FromCandidates" },
+  { module = "MC_Window", hazards = "NoWindow", expected = "Window|FromCandidates" },
+  { module = "MC_Core", hazards = "AnyFinish", expected = "InOrder" },
+  { module = "MC_Core", hazards = "KeepPending", expected = "Stated" },
+  { module = "MC_Core", hazards = "NoCheck", expected = "Isolation" },
+  { module = "MC_Window", hazards = "NoWatchdog", expected = "Watchdog" },
+]
+witnesses = [
+  { module = "MC_Core", names = ["NoLaunch", "NoRefusedAnswer", "NoRefusal", "NoPipelined", "NoDrop"] },
+  { module = "MC_Window", names = ["NoStalled", "NoFullGroup"] },
+]
+
+[suite.parts.driver]
+configs = [
+  "MC_Relief",
+  "MC_DualRelief",
+  "MC_Pacing",
+  "MC_PacingSmall",
+  "MC_DrainWave",
+  { module = "MC_Relief", live = true },
+  { module = "MC_DualRelief", live = true },
+  { module = "MC_Pacing", live = true },
+  { module = "MC_PacingSmall", live = true },
+  { module = "MC_DrainWave", live = true },
+]
+hazards = [
+  { module = "MC_Relief", hazards = "NoCredit", expected = "NoFalsePreempt" },
+  { module = "MC_Relief", hazards = "NoDeduct", expected = "CreditConservative" },
+  { module = "MC_Relief", hazards = "DoubleCountYield", expected = "CreditConservative" },
+  { module = "MC_Relief", hazards = "OversizeEvict", expected = "EvictChunked" },
+  { module = "MC_Relief", hazards = "KeepUnheld", expected = "NoDupEvict" },
+  { module = "MC_DualRelief", hazards = "EvictRoCacheOnRwShortage", expected = "DualArenaReliefIsolation" },
+  { module = "MC_DualRelief", hazards = "CreditRoEvictToRw", expected = "DualArenaReliefIsolation" },
+  { module = "MC_DualRelief", hazards = "PreemptZeroPageVictim", expected = "NoZeroPagePreemption" },
+  { module = "MC_DualRelief", hazards = "SpinOnZeroPlaced", expected = "NoZeroPlacedBusySpin" },
+  { module = "MC_Pacing", hazards = "UnpacedStore", expected = "BudgetBounded" },
+  { module = "MC_Pacing", hazards = "OversizeWave", expected = "CarrierAndWaveBounded" },
+  { module = "MC_Pacing", hazards = "LeakOnSkip", expected = "InFlightExact" },
+  { module = "MC_Pacing", hazards = "EvictBeforeStore", expected = "NoEvictWhileStoring" },
+  { module = "MC_Pacing", hazards = "CarrierStorm", expected = "CarrierAndWaveBounded" },
+  { module = "MC_DrainWave", hazards = "DoubleLend", expected = "LendAtMostOnce" },
+  { module = "MC_DrainWave", hazards = "FallbackEarly", expected = "DeadlineFallbackSafe" },
+  { module = "MC_DrainWave", hazards = "ExpandDuringDrain", expected = "NoExpandDuringDrain" },
+  { label = "MC_DualRelief FairSpec StarveDecodeBehindGrowingShortage", module = "MC_DualRelief", live = true, hazards = "StarveDecodeBehindGrowingShortage", expected = "Progress" },
+  { label = "MC_DrainWave FairSpec NoDeadlineFallback", module = "MC_DrainWave", live = true, hazards = "NoDeadlineFallback", expected = "Progress" },
+]
+witnesses = [
+  { module = "MC_Relief", names = ["NoCreditHit", "NoMultiChunkEvict", "NoYieldPreempt", "NoAllDone"] },
+  { module = "MC_DualRelief", names = ["NoDualPreempt", "NoParkAndWake", "NoWithheldDue", "NoDecodeDone"] },
+  { module = "MC_Pacing", names = ["NoMultiWave", "NoBehindStore", "NoCoalescedCarrier", "NoReoffer", "NoAllStored"] },
+  { module = "MC_DrainWave", names = ["NoFullWave", "NoPeerDecode", "NoFallback", "NoUncordon", "NoAllDrained"] },
+]
+
+[suite.parts.verus]
+checks = [{ kind = "verus", label = "Verus core/src/scheduler.rs" }]
+
+[suite.parts.trace]
+checks = [{ kind = "cmd", label = "rust->tlc scheduler+executor", argv = ["{PYTHON}", "./trace.py"], passthrough = true }]
+
+[suite.parts.bidirectional]
+checks = [{ kind = "cmd", label = "tlc->rust scheduler+executor", argv = ["{PYTHON}", "./tlc_drive.py"], passthrough = true }]

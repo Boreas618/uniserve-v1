@@ -1528,8 +1528,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("run")
     parser.add_argument("--work", default=None)
-    parser.add_argument("--tlc", default=str(Path(__file__).parent / "tlc.sh"))
+    parser.add_argument("--tlc", default=None)
     args = parser.parse_args()
+    tlc_cmd = (
+        [args.tlc]
+        if args.tlc
+        else [
+            str(Path(__file__).resolve().parents[2] / "scripts" / "tlc.sh"),
+            "device-storage",
+        ]
+    )
     try:
         runs = records(args.run)
     except Outside as outside:
@@ -1542,7 +1550,7 @@ def main():
                 name,
                 recs,
                 Path(args.work or Path(args.run) / "check") / name,
-                args.tlc,
+                tlc_cmd,
             )
         )
     # The run is accepted when every server's is; outside when any holds what
@@ -1554,7 +1562,7 @@ def main():
     sys.exit(0)
 
 
-def check(name, recs, work, tlc):
+def check(name, recs, work, tlc_cmd):
     """Checks one server's records (and its successors') and prints its verdict.
 
     Returns 0 when the model accepts it, 1 when not, 2 when it holds what the
@@ -1578,7 +1586,7 @@ def check(name, recs, work, tlc):
         TLC_HEAP=os.environ.get("TLC_HEAP", "2g"),
     )
     output = subprocess.run(
-        [tlc, "TraceRun"], env=env, capture_output=True, text=True
+        [*tlc_cmd, "TraceRun"], env=env, capture_output=True, text=True
     ).stdout
     log = (
         (work / "TraceRun.log").read_text()

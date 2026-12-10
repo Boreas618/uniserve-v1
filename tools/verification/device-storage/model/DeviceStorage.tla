@@ -97,9 +97,8 @@ NoTask == [st |-> "free", owner |-> None, prio |-> 0, regions |-> {}, cancel |->
            dkey |-> None, dsto |-> 0, dst |-> "none"]
 
 (***************************************************************************)
-(* Hazards. The first eight are the code as it was built; the model found  *)
-(* each of them wrong (`log.md`, entries 1 and 2). The others take a guard *)
-(* of the design away.                                                     *)
+(* Hazards. The first eight reproduce earlier implementation defects       *)
+(* caught by the model; the others take a guard of the design away.        *)
 (***************************************************************************)
 H(name) == name \in Hazards
 
