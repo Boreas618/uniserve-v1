@@ -31,8 +31,8 @@ use crate::kernels::{
     RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, SHARED_OVERLAP_MAX_TOKENS,
     SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs, SharedOverlapCombine,
     SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant,
-    SwigluQuantArgs, device_sms, routed_record_len, router_is_overlapped, router_records,
-    router_route_align_is_overlapped, router_scratch, shared_down_is_overlapped,
+    SwigluQuantArgs, device_sms, expert_down_joins_before, routed_record_len, router_is_overlapped,
+    router_records, router_route_align_is_overlapped, router_scratch, shared_down_is_overlapped,
     shared_is_overlapped, start_router, start_shared_down, start_shared_expert,
     supports_down_accum, supports_routed_experts, supports_sm100_moe,
 };
@@ -870,10 +870,9 @@ impl Experts {
                 return Ok(out);
             }
             shared_out_ready = Some(shared_out);
-            // When `ExpertDown` fits inside one wave of the device's multiprocessors, join the
+            // When `ExpertDown`'s expert M-tiles fit inside its co-resident CTA capacity, join the
             // auxiliary spread now so `ExpertDown -> SharedOverlapCombine` stays back-to-back.
-            let down_ctas = grouping.tiles.saturating_mul(hidden.div_ceil(128));
-            if down_ctas <= device_sms()?
+            if expert_down_joins_before(grouping, device_sms()?)
                 && let Some(wait_spread) = before_combine.take()
             {
                 wait_spread()?;

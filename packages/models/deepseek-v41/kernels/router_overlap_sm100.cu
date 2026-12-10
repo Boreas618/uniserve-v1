@@ -5606,21 +5606,25 @@ cudaError_t launch_gate(const hlse_router_overlap_call* call, int device, cudaSt
     return cudaErrorInvalidDevice;
   }
 
-  // Large M & wide N: switch to 32x32x64 cooperative XOR-swizzled MMA once 16x16 tiles exceed two
-  // waves of the device's multiprocessors (`2 * sms` CTAs).
-  const int tiles_m32 = (m + 31) / 32;
-  const int tiles_n32 = (n + 31) / 32;
-  const int tiles_m16 = (m + 15) / 16;
-  const int tiles_n16 = (n + 15) / 16;
-  if ((k % 64) == 0 && tiles_m16 * tiles_n16 > 2 * sms) {
+  // All three MMA kernels declare `__launch_bounds__(128, 4)` (up to 4 CTAs/SM).
+  // Large M & wide N: switch to 32x32x64 cooperative XOR-swizzled MMA once 16x16 tiles exceed
+  // `2 * sms` CTAs (`m32n32` produces 1/4 as many CTAs, so this guarantees `> sms / 2` CTAs on
+  // `m32n32`; below that—such as `M=256, N=256` on 148 SMs—`m16n16` keeps all SMs busy instead of
+  // starving half the device with 64 CTAs).
+  const int64_t sms64 = static_cast<int64_t>(sms);
+  const int64_t tiles_m32 = (static_cast<int64_t>(m) + 31) / 32;
+  const int64_t tiles_n32 = (static_cast<int64_t>(n) + 31) / 32;
+  const int64_t tiles_m16 = (static_cast<int64_t>(m) + 15) / 16;
+  const int64_t tiles_n16 = (static_cast<int64_t>(n) + 15) / 16;
+  if ((k % 64) == 0 && tiles_m16 * tiles_n16 > 2LL * sms64) {
     const dim3 grid(static_cast<unsigned>(tiles_n32), static_cast<unsigned>(tiles_m32), 1);
     return launch_pdl(router_gate_mma_m32n32_f32, grid, 128, 0, stream, x, w, logits, m, n, k);
   }
 
-  // Medium M: switch from 16x8 to 16x16 zero-mainloop-barrier split-K MMA once 16x8 tiles would
-  // spill past a single SM wave (`sms` CTAs); below one wave, 16x8 doubles SM occupancy.
-  const int tiles_n8 = (n + 7) / 8;
-  if (tiles_m16 * tiles_n8 > sms) {
+  // Medium M: switch from 16x8 to 16x16 zero-mainloop-barrier split-K MMA once 16x8 tiles exceed
+  // `sms` CTAs (1 CTA/SM); below that, 16x8 doubles SM occupancy.
+  const int64_t tiles_n8 = (static_cast<int64_t>(n) + 7) / 8;
+  if (tiles_m16 * tiles_n8 > sms64) {
     const dim3 grid(static_cast<unsigned>(tiles_n16), static_cast<unsigned>(tiles_m16), 1);
     return launch_pdl(router_gate_mma_m16n16_f32, grid, 128, 0, stream, x, w, logits, m, n, k);
   }

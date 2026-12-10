@@ -405,14 +405,18 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
                 lambda: kernel_counts(metrics(server)),
                 "detached kernel counts",
             )
-            before_tokens = (
-                total(metrics(server), "iteration_tokens_total") or 0
+            before_iterations = (
+                total(metrics(server), "iteration_tokens_total_count") or 0
             )
+            assert before_iterations > 0, before_iterations
             traffic.served(traffic.completed + len(PROMPTS))
             server.wait_until(
                 lambda: (
-                    (total(metrics(server), "iteration_tokens_total") or 0)
-                    > before_tokens
+                    (
+                        total(metrics(server), "iteration_tokens_total_count")
+                        or 0
+                    )
+                    > before_iterations
                 ),
                 30.0,
                 "step metrics did not advance after detaching latency",

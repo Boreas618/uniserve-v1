@@ -167,6 +167,15 @@ pub(crate) const REINDEX_MAX_ROWS: usize = 8;
 
 /// Maximum tokens served by the 8-row-tile routed-expert chain (`routed_moe_sm100.cu::kMaxRows`).
 pub(crate) const ROUTED_MAX_TOKENS: usize = 48;
+/// Compiled hidden width of the 8-row-tile routed-expert chain (`routed_moe_sm100.cu::kHidden`).
+pub(super) const ROUTED_HIDDEN: usize = 5120;
+/// Compiled per-rank intermediate slice of the 8-row-tile routed-expert chain (`routed_moe_sm100.cu::kSlice`).
+pub(super) const ROUTED_SLICE: usize = 576;
+/// Maximum held experts supported by the 8-row-tile routed-expert chain (`routed_moe_sm100.cu::kMaxExperts`).
+pub(super) const ROUTED_MAX_EXPERTS: usize = 384;
+/// Warp-wide expert alignment and maximum active routes per token of `routed_route.cu`.
+pub(super) const ROUTED_EXPERT_ALIGN: usize = 32;
+pub(super) const ROUTED_MAX_TOP: usize = 8;
 
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` Sparse Attention cubins.
 pub(super) const ATTEND_SM100: Source = Source::Cuda {
@@ -606,6 +615,123 @@ mod tests {
             eval_cuda_expr(cuda_constexpr_rhs(routed, "kRouteRows")),
             ROUTER_RECORD_TOKENS
         );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(routed, "kHidden")),
+            ROUTED_HIDDEN
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(routed, "kSlice")),
+            ROUTED_SLICE
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(routed, "kMaxExperts")),
+            ROUTED_MAX_EXPERTS
+        );
+    }
+
+    #[test]
+    fn expert_down_join_threshold_scales_with_device_sms() {
+        // Matrix: tokens in {1, 16, 32, 64, 68} (top = 6, held = 384) x sms in {64, 148, 192}.
+        let cases = [
+            // 148 SMs (tile = 16 => max_ctas = 296): tokens 1..=32 join before ExpertDown; 64 overlaps.
+            (1, 148, true),
+            (16, 148, true),
+            (32, 148, true),
+            (64, 148, false),
+            // 64 SMs (max_ctas = 128): tokens 32 (192 tiles) already saturates and overlaps.
+            (1, 64, true),
+            (16, 64, true),
+            (32, 64, false),
+            (64, 64, false),
+            // 192 SMs (max_ctas = 384): tokens 64 (384 tiles) still joins; 68 (385 tiles) overlaps.
+            (1, 192, true),
+            (16, 192, true),
+            (32, 192, true),
+            (64, 192, true),
+            (68, 192, false),
+        ];
+        for (tokens, sms, expected) in cases {
+            let grouping = Grouping::new(tokens * 6, 384);
+            assert_eq!(
+                expert_down_joins_before(grouping, sms),
+                expected,
+                "tokens={tokens} tiles={} sms={sms}",
+                grouping.tiles
+            );
+        }
+    }
+
+    #[test]
+    fn expert_up_split_k_scales_with_device_sms() {
+        let width = 576;
+        let depth = 5120;
+        // 148 SMs (2 * sms = 296, max_ctas = 444):
+        assert_eq!(
+            select_expert_up_split_k(Grouping::new(6, 384), width, depth, 3 * 148, 148),
+            8
+        );
+        assert_eq!(
+            select_expert_up_split_k(Grouping::new(8 * 6, 384), width, depth, 3 * 148, 148),
+            4
+        );
+        assert_eq!(
+            select_expert_up_split_k(Grouping::new(32 * 6, 384), width, depth, 3 * 148, 148),
+            4
+        );
+        assert_eq!(
+            select_expert_up_split_k(Grouping::new(64 * 6, 384), width, depth, 3 * 148, 148),
+            1
+        );
+        // Smaller SM count (64 SMs => 2 * sms = 128): tokens=32 (192 tiles) drops split-K.
+        assert_eq!(
+            select_expert_up_split_k(Grouping::new(32 * 6, 384), width, depth, 3 * 64, 64),
+            1
+        );
+        // Wider SM count (192 SMs => 2 * sms = 384): tokens=64 (384 tiles) keeps split-K.
+        assert_eq!(
+            select_expert_up_split_k(Grouping::new(64 * 6, 384), width, depth, 3 * 192, 192),
+            4
+        );
+    }
+
+    #[test]
+    fn linear_schedules_scale_with_device_sms() {
+        // `wo_b` (columns = 5120, depth = 2048): BlockLinear and BlockLinearPublish share one chooser.
+        assert_eq!(
+            linear::select_sm100_tcgen05_schedule(1, 32, 5120, 2048, true, 128, 148),
+            (32, 2)
+        );
+        assert_eq!(
+            linear::select_sm100_tcgen05_schedule(1, 32, 5120, 2048, true, 64, 148),
+            (32, 2)
+        );
+        // At 64 rows on 148 SMs, stepping BM 64 -> 32 fills 80 CTAs and runs single-pass.
+        assert_eq!(
+            linear::select_sm100_tcgen05_schedule(1, 64, 5120, 2048, true, 128, 148),
+            (32, 1)
+        );
+        // On a narrower 64-SM device, 64 rows keeps BM=64 (40 CTAs) and single-pass (`64 / 40 == 1`).
+        assert_eq!(
+            linear::select_sm100_tcgen05_schedule(1, 64, 5120, 2048, true, 128, 64),
+            (64, 1)
+        );
+        // Publish (`max_bm = 64`) never returns BM=128 even when rows > 64 on wide SM counts.
+        let (pub_bm, _) = linear::select_sm100_tcgen05_schedule(1, 96, 5120, 2048, true, 64, 256);
+        assert!(matches!(pub_bm, 32 | 64));
+
+        // Triton and BF16 fallback schedules derive split-K dynamically from `sms`.
+        let (_, _, _, _, _, triton_splits_small) =
+            linear::select_triton_block_linear_schedule(1, 32, 1024, 5120, 64);
+        let (_, _, _, _, _, triton_splits_wide) =
+            linear::select_triton_block_linear_schedule(1, 32, 1024, 5120, 148);
+        assert!(triton_splits_wide >= triton_splits_small && triton_splits_small >= 1);
+
+        let (_, _, _, _, _, bf16_head_splits) =
+            linear::select_bf16_linear_schedule(64, 129_280, 5120, 148);
+        assert_eq!(bf16_head_splits, 1);
+        let (_, _, _, _, _, bf16_gate_splits) =
+            linear::select_bf16_linear_schedule(16, 384, 5120, 148);
+        assert!(bf16_gate_splits > 1);
     }
 
     #[test]

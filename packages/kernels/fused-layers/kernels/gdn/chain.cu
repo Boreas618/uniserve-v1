@@ -2847,9 +2847,14 @@ struct Runner {
     const int cgrid = min(2 * nsm, T * HC);
     return go(first ? k_combine<1, true> : k_combine<1, false>, p, cgrid, COMBINE_THREADS, 0, s);
   }
-  // `down_t` (TG=1) keeps the split-K partial buffer inside `PART_BYTES` at `T >= 64`; `down_k`
-  // (TG=3) increases split-K parallelism for smaller batches.
-  int down_tg() const { return T >= 64 ? 1 : 3; }
+  // `down_k` (TG=3) merges all 3 row tiles of `DOWN_ROWS` (324) into one group for maximum
+  // split-K parallelism whenever the split-K partial buffer fits within `PART_BYTES`; otherwise
+  // `down_t` (TG=1) cuts the per-CTA partial footprint by 3x so `gemm()` never exceeds `PART_BYTES`.
+  int down_tg() const {
+    const uint64_t tg3_part_bytes =
+        static_cast<uint64_t>(nsm) * 3ULL * 128ULL * static_cast<uint64_t>(NWd) * 4ULL;
+    return tg3_part_bytes <= PART_BYTES ? 3 : 1;
+  }
   int down(int which) {
     // At T <= 8 (`fuse_low`), run the small cooperative reducer so `k_up<true>` CTAs do not each
     // re-read all `nsm` split-K parts.
@@ -2880,9 +2885,10 @@ struct Runner {
     p.split_ngroup = ngroup;
     p.split_tg = tg;
     p.tr = Trace{nullptr, which ? S_LOW2 : S_LOW1};
-    // Cooperative reduction spawns `T * 3 * wpitem` warps (`LOW_THREADS / 32 = 8` warps/CTA):
-    // use 8 warps/item while that fits in one SM wave (`T * 3 <= nsm`), 4 warps/item while that
-    // fits in one SM wave (`T * 3 <= 2 * nsm`), and single-warp reduction beyond.
+    // Cooperative reduction (`k_lowop<true>`, bit-exact with `k_lowop<false>` across all `T` when
+    // `split_nsm > 0`) spawns `T * 3 * wpitem` warps (`LOW_THREADS / 32 = 8` warps/CTA): use 8
+    // warps/item while that fits in one SM wave (`T * 3 <= nsm`), 4 warps/item while that fits in
+    // one SM wave (`T * 3 <= 2 * nsm`), and single-warp reduction beyond.
     const int items = T * 3;
     const bool use_coop = p.split_nsm > 0 && items <= 2 * nsm;
     const int wpitem = use_coop ? ((items <= nsm) ? 8 : 4) : 1;

@@ -211,11 +211,17 @@ def responded_in_order(
             # queue so arrival order is strictly deterministic.
             server.wait_until(
                 lambda count=expected, worker=thread: (
-                    waiting_count() >= count or not worker.is_alive()
+                    waiting_count() >= count
+                    or not worker.is_alive()
+                    or holder.ended
                 ),
                 REPORTED_S,
                 f"request {label!r} did not enter the waiting queue",
+                interval_s=0.2,
             )
+        assert not holder.ended, (
+            "holder completed before all waiting requests entered the queue"
+        )
     finally:
         holder.close()
         holder.join()
@@ -230,7 +236,7 @@ def holding(base_url: str) -> Stream:
     that occupies the single running slot while others arrive and wait.
     """  # noqa: D205
     stream = _stream(
-        base_url, "Count from one upwards, one number per line.", 1024
+        base_url, "Count from one upwards, one number per line.", 8192
     )
     stream.first_token()
     return stream
