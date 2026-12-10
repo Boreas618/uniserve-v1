@@ -528,21 +528,6 @@ impl Arena {
         self.step_grow.clone()
     }
 
-    /// Ensures at least `target_chunks` leading step-page chunks are mapped and zeroed on `stream`
-    /// (without host stream synchronization on the worker path), returning any recorded zeroing
-    /// event for the caller to retain in `in_flight_work`.
-    pub(crate) fn ensure_step_chunks(
-        &self,
-        target_chunks: usize,
-        stream: Option<&Stream>,
-    ) -> Result<Option<platform::Event<platform::Recording>>> {
-        let Some(handle) = &self.step_grow else {
-            return Ok(None);
-        };
-        let (_, event) = handle.map_to(target_chunks, stream, false)?;
-        Ok(event)
-    }
-
     /// Whether this arena is partitioned into `[ImmutableArena | GuardPage | MutableArena]`.
     pub(crate) fn is_dual(&self) -> bool {
         self.protection.mode == WriteProtection::Always

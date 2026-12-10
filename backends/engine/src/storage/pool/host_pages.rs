@@ -190,4 +190,10 @@ impl HostParts {
         *slot = Some(Arc::clone(&held));
         Ok(held)
     }
+
+    /// Drops the cached mapping slot for `(region, part)` so once every rank detaches a temporary
+    /// switch-time host region, the last [`Arc<HostPart>`] unregisters and unmaps cleanly.
+    pub(crate) fn remove(&self, region: &str, part: u32) {
+        service::lock(&self.parts).remove(&(region.to_owned(), part));
+    }
 }

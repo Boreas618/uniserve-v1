@@ -6,24 +6,29 @@
 //! the server's main loop. [`ReclaimWatch`] delivers each event to `EpochLoop`, which dispatches
 //! [`reclaim_queued_gpu`]:
 //!
-//! 1. **Immediate unpinned harvest**: returns peer-borrowed dual-arena handles, releases already
-//!    parked tail handles, harvests empty tails above `reach` and unpinned cached tails above
-//!    `running_reach`, and immediately shrinks unpinned regions (`past_running == 0`). Unheld
-//!    cached tail blocks are demoted only into a pre-registered permanent host tier when
-//!    `host_tier = true` (never dynamically creating temporary host regions).
+//! 1. **Immediate unpinned harvest**: releases parked free physical slabs in `SlabPool` back to
+//!    CUDA first (zero eviction when parked slabs cover the demand), then returns peer-borrowed
+//!    dual-arena handles, releases already parked tail handles, harvests empty tails above `reach`
+//!    and unpinned cached tails above `running_reach`, and immediately shrinks unpinned regions
+//!    (`past_running == 0`). Unheld cached tail blocks are demoted into the permanent host tier
+//!    when `host_tier = true`, or into an on-demand switch-time host region (`Request::AttachHost`
+//!    + `Message::AttachHost`) when `host_tier = false`.
 //! 2. **Concurrent non-preempting wait**: if pinned regions (`past_running > 0`) remain and
 //!    released bytes are still below `bytes`, submits `Message::Bound(..., yields = false)` across
 //!    all eligible pinned candidates concurrently and awaits their replies alongside an
 //!    event-driven cancellation channel (`crossbeam_channel::Select`), releasing whichever region
 //!    clears first and cancelling the rest once `bytes` is met or `Event::LiftReclaim` arrives.
 //! 3. **Lift**: on `Event::LiftReclaim { gpu }`, cancels active bounds immediately via
-//!    `Message::LiftBound`, awaits unwinding reclaim workers on their condvar, and regrows KV
-//!    regions once no other epoch shares `gpu`.
+//!    `Message::LiftBound`, awaits unwinding reclaim workers on their condvar, detaches any
+//!    temporary switch-time host regions once solo, and regrows KV regions once no other epoch
+//!    shares `gpu`.
 
+mod host;
 mod peer_return;
 mod state;
 mod watch;
 
+pub(crate) use host::detach_switch_hosts;
 pub(crate) use state::ReclaimState;
 pub(crate) use watch::{ReclaimSignal, ReclaimWatch};
 
@@ -66,6 +71,7 @@ pub(crate) fn reclaim_queued_gpu(
         head,
         binding,
         switch_host,
+        config,
         (gpu, bytes, start_lift_epoch),
         (config.worker.watchdog_timeout, true),
     )
@@ -120,6 +126,14 @@ pub(crate) fn lift_reclaim(
         return Ok(());
     }
 
+    if let Err(error) = host::detach_switch_hosts(schedulers, head, binding, switch_host) {
+        tracing::warn!(
+            gpu = %platform::DeviceUuid(gpu),
+            %error,
+            "detaching switch-time host regions after Event::LiftReclaim failed"
+        );
+    }
+
     if let Err(error) = epoch::grow(schedulers, head, binding) {
         tracing::warn!(
             gpu = %platform::DeviceUuid(gpu),
@@ -136,6 +150,7 @@ pub(super) struct ReleaseContext<'a> {
     pub(super) head: &'a StorageClient,
     pub(super) binding: &'a WeightBinding,
     pub(super) switch_host: &'a Mutex<ReclaimState>,
+    pub(super) config: &'a EngineConfig,
     pub(super) gpu: [u8; 16],
     pub(super) start_lift_epoch: u64,
     pub(super) active_group: Option<u64>,
@@ -355,14 +370,15 @@ pub(crate) fn reclaim_gpu(
     gpu: [u8; 16],
     bytes: u64,
 ) -> Result<()> {
-    reclaim_gpu_with_deadline(
+    let start_lift_epoch = lock(switch_host).enter_direct_reclaim(gpu);
+    reclaim_gpu_inner(
         schedulers,
         head,
         binding,
         switch_host,
-        gpu,
-        bytes,
-        config.worker.watchdog_timeout,
+        config,
+        (gpu, bytes, start_lift_epoch),
+        (config.worker.watchdog_timeout, false),
     )
 }
 
@@ -376,12 +392,14 @@ pub(super) fn reclaim_gpu_with_deadline(
     bytes: u64,
     wait: Option<Duration>,
 ) -> Result<()> {
+    let config = testkit::serving::launch().engine_config;
     let start_lift_epoch = lock(switch_host).enter_direct_reclaim(gpu);
     reclaim_gpu_inner(
         schedulers,
         head,
         binding,
         switch_host,
+        &config,
         (gpu, bytes, start_lift_epoch),
         (wait, false),
     )
@@ -392,6 +410,7 @@ fn reclaim_gpu_inner(
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,
+    config: &EngineConfig,
     (gpu, mut bytes, start_lift_epoch): ([u8; 16], u64, u64),
     (wait, coalesce_shared_regions): (Option<Duration>, bool),
 ) -> Result<()> {
@@ -468,7 +487,7 @@ fn reclaim_gpu_inner(
         schedulers,
         head,
         binding,
-        switch_host,
+        (switch_host, config),
         (gpu, bytes, start_lift_epoch, active_group),
         wait,
         matching_regions,
@@ -542,7 +561,7 @@ fn reclaim_claimed_regions(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
-    switch_host: &Mutex<ReclaimState>,
+    (switch_host, config): (&Mutex<ReclaimState>, &EngineConfig),
     (gpu, bytes, start_lift_epoch, active_group): ([u8; 16], u64, u64, Option<u64>),
     wait: Option<Duration>,
     matching_regions: Vec<MatchingRegion>,
@@ -556,6 +575,24 @@ fn reclaim_claimed_regions(
     };
     if is_cancelled() {
         return Ok(None);
+    }
+
+    // Step 0: harvest any parked free slabs already sitting in `SlabPool` on `gpu` back to the
+    // CUDA VMM driver BEFORE touching active KV cache segments (zero eviction if parked slabs
+    // already satisfy the Storage Server's reclaim demand).
+    let mut credited_peers: BTreeSet<[u8; 16]> = BTreeSet::new();
+    let pre_slab_gens = lock(switch_host).snapshot_gens(&[gpu]);
+    let pre_slab_freed = binding.release_free_slabs_for_gpu(gpu, bytes);
+    if pre_slab_freed > 0 {
+        let cleared = lock(switch_host).credit_freed(&pre_slab_gens, pre_slab_freed);
+        for peer_gpu in cleared {
+            if peer_gpu != gpu {
+                credited_peers.insert(peer_gpu);
+            }
+        }
+        if pre_slab_freed >= bytes {
+            return Ok((!is_cancelled()).then_some((pre_slab_freed, false, credited_peers)));
+        }
     }
 
     let info = gpu_reclaim_info(head, binding, gpu)?;
@@ -634,7 +671,11 @@ fn reclaim_claimed_regions(
     }
 
     if candidates.is_empty() {
-        return Ok((!is_cancelled()).then_some((0, true, BTreeSet::new())));
+        return Ok((!is_cancelled()).then_some((
+            pre_slab_freed,
+            pre_slab_freed == 0,
+            credited_peers,
+        )));
     }
 
     for candidate in &mut candidates {
@@ -707,6 +748,7 @@ fn reclaim_claimed_regions(
         head,
         binding,
         switch_host,
+        config,
         gpu,
         start_lift_epoch,
         active_group,
@@ -716,10 +758,9 @@ fn reclaim_claimed_regions(
     };
 
     let deadline = wait.map(|duration| Instant::now() + duration);
-    let mut freed_bytes: u64 = 0;
+    let mut freed_bytes: u64 = pre_slab_freed;
     let mut held_by_running = false;
     let mut any_unshared = false;
-    let mut credited_peers: BTreeSet<[u8; 16]> = BTreeSet::new();
     let mut pinned: Vec<ReclaimCandidate> = Vec::new();
     let has_unshared_tail = |table: &[(storage::Segment, u32, u32)], retained: bool| -> bool {
         let shared = if retained {

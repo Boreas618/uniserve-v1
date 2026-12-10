@@ -236,7 +236,6 @@ impl StepPages {
 
     /// Number of leading 1-based request slots covered when `mapped_chunks` leading chunks are
     /// mapped (`u32::MAX` when unchunked and mapped).
-    #[cfg(test)]
     pub(crate) fn mapped_slots(&self, mapped_chunks: usize) -> u32 {
         if self.chunks.is_empty() {
             return u32::MAX;

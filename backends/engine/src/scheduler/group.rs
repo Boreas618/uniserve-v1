@@ -24,6 +24,10 @@ pub(crate) struct WorkerGroup {
     pub layout: runtime::Group,
     /// The requests the serving machine holds on the group (its slots in use).
     pub held: u32,
+    /// Leading 1-based request slots currently backed by pre-mapped step pages (`group.slots`
+    /// region units, bounded by `capacity.slots`): the scheduler never admits or schedules past
+    /// this bound so worker threads never see unmapped step-page slots.
+    pub mapped_slots: u32,
     /// The batches submitted to the group so far: the sequence of its last batch, which a
     /// `Grow` that its next batch writes is stamped after.
     pub submitted: u64,
@@ -41,11 +45,13 @@ impl WorkerGroup {
         capacity: Capacity,
         layout: runtime::Group,
     ) -> Self {
+        let mapped_slots = capacity.slots;
         Self {
             config,
             capacity,
             layout,
             held: 0,
+            mapped_slots,
             submitted: 0,
             in_flight: 0,
             queued: std::collections::VecDeque::new(),

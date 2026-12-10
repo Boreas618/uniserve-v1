@@ -1275,7 +1275,10 @@ fn partial_mapped_shared_kv_holds_shrink_and_skips_take_until_shrunk() {
     .remove(0);
     let mut sched = Scheduler::new(
         SchedulerConfig::default(),
-        GenerationLimits::default(),
+        GenerationLimits {
+            features: proto::request::GenerationFeatures::UNDERSTANDING,
+            ..GenerationLimits::default()
+        },
         &layout,
         &opened,
         0,
@@ -1739,9 +1742,9 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
     assert_eq!(sched.serving.contexts().shared_blocks(0).len(), 3);
 
     // (1) Before `Message::Growing` is even registered, `kv_ro` maps zero bytes (`ro == 0`):
-    //     admit a running request so `refill_group` has non-empty class demand and enters
-    //     `refill_immutable`. Neither proactive `refill_immutable` nor reactive `Upcall`
-    //     (`relieve_immutable_publish`) may evict the seeded blocks while `ro == 0`.
+    //     schedule a real writing batch (2 full blocks `[0, 32)`) so `refill_immutable` has exact
+    //     scheduled publish demand (`2` blocks). Neither proactive `refill_immutable` nor reactive
+    //     `Upcall` (`relieve_immutable_publish`) may evict the seeded blocks while `ro == 0`.
     let req = proto::request::GenerationRequest {
         request_id: proto::request::RequestId(1),
         trace: 0,
@@ -1752,7 +1755,7 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
         priority: 0,
         cache: proto::request::CachePolicy {
             read: false,
-            write: false,
+            write: true,
             ..Default::default()
         },
         generated_token_ids: Vec::new(),
@@ -1767,6 +1770,16 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
         Vec::new(),
     ));
     sched.step();
+    for (id, r) in drain_requests(&mut pool) {
+        if matches!(r, Request::Attach { .. }) {
+            push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+        }
+    }
+    sched.step();
+    assert!(
+        !sched.exec.growing.is_empty(),
+        "test request must have a scheduled Grow batch driving exact publish demand"
+    );
     assert_eq!(sched.allocator.bytes(1), 0);
     let evicts_at_zero: Vec<_> = drain_requests(&mut pool)
         .into_iter()
@@ -2227,6 +2240,57 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
     assert_eq!(sched.effective_unheld_named_count(0, 0), 1);
     assert!(sched.has_effective_unheld_named(0, 0));
 
+    // Schedule a real writing batch (1 full block `[0, 16)`) so `refill()` has exact scheduled
+    // publish demand (`1` block in `kv_ro`): under full `kv_ro`, it must evict ONLY `cold_key`
+    // and never touch prefix blocks `0..3` even though `block 0` sat at the oldest head of LRU.
+    let writer = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(100),
+        trace: 0,
+        prompt_token_ids: vec![42u32; 16],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy {
+            read: false,
+            write: true,
+            ..Default::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(writer)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.admit();
+    sched.lifecycle.paused = true;
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        if matches!(req, Request::Attach { .. }) {
+            push_completion(&mut pool, id, Completion::Attached { slot: 2 });
+        }
+    }
+    sched.step();
+    sched.lifecycle.paused = false;
+    sched.dispatch();
+    sched.pair.post().unwrap();
+    assert!(
+        !sched.exec.growing.is_empty(),
+        "writer must have a scheduled Grow batch for exact kv_ro publish demand"
+    );
+    let (writer_grow_id, _) = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| match req {
+            Request::Grow { items, .. } => Some((id, items[0].0)),
+            _ => None,
+        })
+        .expect("writer must emit Request::Grow");
+
     // First `refill()` under full `kv_ro` must evict ONLY `cold_key` and never touch prefix
     // blocks `0..3` even though `block 0` sat at the oldest head of the LRU queue.
     sched.refill();
@@ -2360,17 +2424,48 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
     assert_eq!(sched.effective_unheld_named_count(0, 0), 3);
     assert!(sched.has_effective_unheld_named(0, 0));
 
-    // Once an unrelated request arrives under full `kv_ro`, `refill()` has active step demand
-    // again and resumes normal LRU eviction of the now-unheld prefix blocks.
+    // Cancel helper writer req 100, resolve its in-flight `Grow`, and flush its stamped `Detach`
+    // so `sched.pair.behind_stamps` does not hold the subsequent `Request::Evict` behind it.
+    sched.take(Input::Cancelled { request: 100 });
+    sched.perform();
+    push_completion(
+        &mut pool,
+        writer_grow_id,
+        Completion::Shortage {
+            owner: None,
+            rollback_pages: Vec::new(),
+        },
+    );
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.exec.shortages.clear();
+    sched.lifecycle.paused = false;
+    sched.pair.flush(sched.executor.as_ref());
+    let writer_detaches: Vec<Request> = std::mem::take(&mut *stamped.lock().unwrap());
+    if !writer_detaches.is_empty() {
+        sched.apply(Message::Submit(writer_detaches));
+    }
+    sched.pair.post().unwrap();
+    let _ = drain_requests(&mut pool);
+    assert!(sched.exec.growing.is_empty());
+    assert_eq!(sched.effective_unheld_named_count(0, 0), 3);
+
+    // Once an unrelated request schedules a real 3-block writing batch under full `kv_ro`,
+    // `refill()` has exact scheduled publish demand (`3` blocks) and resumes normal LRU eviction
+    // of the now-unheld prefix blocks.
     let unrelated = proto::request::GenerationRequest {
         request_id: proto::request::RequestId(9),
         trace: 0,
-        prompt_token_ids: vec![9u32; 4 * 16],
+        prompt_token_ids: vec![9u32; 3 * 16],
         multimodal_inputs: proto::request::MultimodalInputs::default(),
         sampling: proto::request::SamplingParams::default(),
         max_und_tokens: 8,
         priority: 0,
-        cache: proto::request::CachePolicy::default(),
+        cache: proto::request::CachePolicy {
+            read: false,
+            write: true,
+            ..Default::default()
+        },
         generated_token_ids: Vec::new(),
         adapter: 0,
         transfer: false,
@@ -2382,6 +2477,28 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
         std::num::NonZeroU32::new(16).unwrap(),
         Vec::new(),
     ));
+    sched.admit();
+    sched.lifecycle.paused = true;
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        if matches!(req, Request::Attach { .. }) {
+            push_completion(&mut pool, id, Completion::Attached { slot: 3 });
+        }
+    }
+    sched.step();
+    sched.lifecycle.paused = false;
+    sched.dispatch();
+    sched.pair.post().unwrap();
+    let _ = drain_requests(&mut pool);
+    assert_eq!(
+        sched.scheduled_publish_blocks(0, 0),
+        3,
+        "req 9 must schedule 3 publish blocks (growing={}, launched={}, waiting={}, req9={})",
+        sched.exec.growing.len(),
+        sched.exec.launched.len(),
+        sched.requests.waiting.len(),
+        sched.requests.contains_key(&proto::request::RequestId(9)),
+    );
     sched.refill();
     sched.flush_evicts();
     sched.pair.post().unwrap();
@@ -2548,6 +2665,49 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     assert_eq!(sched.free_pool_bytes(0, 1), 0);
     assert!(sched.arenas.growth.contains_key(&1));
     assert_eq!(sched.region_sessions(1), 1);
+
+    // Schedule a real 2-block writing batch (`[0, 32)`) so `refill_immutable` has exact
+    // scheduled publish demand (`2` blocks in `kv_ro`).
+    let writer = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(101),
+        trace: 0,
+        prompt_token_ids: vec![55u32; 32],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy {
+            read: false,
+            write: true,
+            ..Default::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(writer)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.admit();
+    sched.lifecycle.paused = true;
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        if matches!(req, Request::Attach { .. }) {
+            push_completion(&mut pool, id, Completion::Attached { slot: 2 });
+        }
+    }
+    sched.step();
+    sched.lifecycle.paused = false;
+    sched.dispatch();
+    let _ = drain_requests(&mut pool);
+    assert!(
+        !sched.exec.growing.is_empty(),
+        "writer must have a scheduled Grow batch driving 2-block kv_ro publish demand"
+    );
 
     // (1) Switch to shared `kv_ro` (`Message::RegionSessions(1, 2)`, same-layout S2 waiting
     //     for predecessor retirement): proactive `refill()` (`refill_immutable`) must recycle
@@ -2825,17 +2985,17 @@ fn shrinking_bound_caps_tail_evacuation_refill_to_sliding_window() {
     ));
     let _ = drain_requests(&mut pool);
 
-    // Wave 1: `refill()` must cap `tail_pages_past_bound` (`100`) to `window = 4` plus the
-    // group's 1-step demand (`64 / 16 == 4` blocks, total `8`), NOT all 20 cold blocks in one
-    // burst.
-    let expected_wave = 8;
+    // Wave 1: with no scheduled writing batch (`write = false`, zero publish demand), `refill()`
+    // must cap `tail_pages_past_bound` (`100`) strictly to `window = copy_budget / PAGE = 4`
+    // (NOT inflating by speculative queue-depth demand and NOT absorbing all 20 cold blocks).
+    let expected_wave = 4;
     sched.refill();
     sched.flush_stores();
     sched.pair.post().unwrap();
     let wave1_demoting = sched.tier.eviction_demotes.len();
     assert_eq!(
         wave1_demoting, expected_wave,
-        "first refill wave under shrinking bound must cap demotions to step_demand (4) + sliding window (4)"
+        "first refill wave under shrinking bound must cap demotions strictly to sliding window (4)"
     );
     assert_eq!(
         sched.tier.storing.len(),
@@ -4648,4 +4808,385 @@ fn set_transfer_marks_in_flight_prefill_for_first_token_lend_and_keep_cancels_tr
         "kept request must continue launching local decode steps"
     );
     assert_eq!(sched.serving.refusals(), 0);
+}
+
+/// Behavioral test for off-hotpath step-page slot gating: when `group.slots` has 0 mapped slots
+/// (e.g. step pages could not be pre-mapped), the scheduler refuses to admit or schedule batches
+/// onto unmapped slots; resizing `group.slots` upward via `Message::Resize` updates
+/// `WorkerGroup::mapped_slots` and admits exactly up to the mapped slot bound.
+#[test]
+fn mapped_slots_gates_admission_and_resumes_after_slot_region_resize() {
+    let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 64,
+                limit: 64,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots 1".to_owned(),
+                tier: Medium::Device,
+                space: "slots 1".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 1,
+                units: 0,
+                limit: 9,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(PAGE, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![Group {
+            id: group_id,
+            memory: "memory".to_owned(),
+            slots: 1,
+            regions: vec![vec![0], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    let opened = Opened {
+        regions: vec![(0, 64), (1, 0)],
+        segments: vec![Segments::default(), Segments::default()],
+        limits: vec![64, 9],
+        registers: vec![Registers { completed: vec![0] }],
+        session: 1,
+        version: Some(runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+    let mut cap = capacity();
+    cap.slots = 8;
+    cap.kv_cache = Some(proto::config::KvCacheConfig::default());
+    cap.functions.insert("prefill".to_owned(), 64);
+    cap.buckets = CapturedShapes::from(vec![Shape {
+        function: Cow::Borrowed("prefill"),
+        mode: StepMode::default(),
+        rows: 8,
+        tokens: 128,
+        extent: BatchExtent::None,
+    }]);
+    let group_cfg = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        1,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .remove(0);
+    let executor = RecordingExecutor::default();
+    let (out_tx, out_rx) = crossbeam_channel::unbounded();
+    let mut sched = Scheduler::new(
+        SchedulerConfig::default(),
+        GenerationLimits::default(),
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(group_cfg, cap)],
+        built_in(),
+        Box::new(executor),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .unwrap();
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let make_req = |id: u64| proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(id),
+        trace: 0,
+        prompt_token_ids: vec![1u32; 16],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 4,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+
+    // With 0 pre-mapped step slots (`opened.regions[1] == (1, 0)`), all 3 arrivals stay queued.
+    assert_eq!(sched.slots(0), 0);
+    for id in 1..=3 {
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(make_req(id))),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    sched.step();
+    let attaches_zero: usize = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, r)| matches!(r, Request::Attach { .. }))
+        .count();
+    assert_eq!(
+        attaches_zero, 0,
+        "zero mapped step slots must prevent admitting or attaching any request"
+    );
+    assert_eq!(
+        sched.requests.waiting.len(),
+        3,
+        "outputs={:?}",
+        out_rx.try_iter().collect::<Vec<_>>()
+    );
+
+    // Resize slot region 1 to 2 mapped slots: scheduler admits exactly 2 requests and keeps 1 queued.
+    let (tx2, rx2) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(1, 2, tx2));
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        if let Request::SetTarget { arena: 1, bytes } = req {
+            assert_eq!(bytes, 2 * 256);
+            push_completion(&mut pool, id, Completion::Resized { bytes });
+        }
+    }
+    sched.step();
+    assert_eq!(rx2.try_recv(), Ok(2));
+    assert_eq!(sched.slots(0), 2);
+    let attaches_two: usize = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, r)| matches!(r, Request::Attach { .. }))
+        .count();
+    assert_eq!(attaches_two, 2);
+    assert_eq!(sched.requests.waiting.len(), 1);
+
+    // Resize slot region 1 to 4 mapped slots: the 3rd waiting request is admitted immediately.
+    let (tx4, rx4) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(1, 4, tx4));
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        if let Request::SetTarget { arena: 1, bytes } = req {
+            assert_eq!(bytes, 4 * 256);
+            push_completion(&mut pool, id, Completion::Resized { bytes });
+        }
+    }
+    sched.step();
+    assert_eq!(rx4.try_recv(), Ok(4));
+    assert_eq!(sched.slots(0), 4);
+    let attaches_third: usize = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, r)| matches!(r, Request::Attach { .. }))
+        .count();
+    assert_eq!(attaches_third, 1);
+    assert!(sched.requests.waiting.is_empty());
+}
+
+/// Behavioral test for User Ruling (`HANDOFF.md:1500`): proactive page relief (`Scheduler::refill`)
+/// uses the exact page demand of currently scheduled batches (`exec.growing` / `exec.launched`),
+/// NEVER estimating future demand from `group.config.queue_depth` or unscheduled waiting queues.
+#[test]
+fn proactive_refill_uses_exact_scheduled_batch_demand_independent_of_queue_depth() {
+    let run_case = |queue_depth: usize| -> (usize, usize, usize) {
+        let (mut sched, mut pool, _) = make_dual_scheduler(512, 512);
+        sched.groups[0].config.queue_depth = queue_depth;
+        sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+
+        let cold_keys: Vec<Key> = (1..=16u8).map(|i| Key([i; 32])).collect();
+        finish_initial_listing(
+            &mut sched,
+            &mut pool,
+            cold_keys.iter().map(|&k| (k, 0, 16, 1, 1, 0)).collect(),
+        );
+        let _ = drain_requests(&mut pool);
+
+        // Fill `kv_ro` (`arena 1`, 512 pages) completely so any publish demand triggers LRU eviction.
+        let ro_full: Vec<Page> = (0..512u64)
+            .map(|i| Page {
+                arena: 1,
+                offset: i * PAGE,
+                bytes: PAGE,
+            })
+            .collect();
+        push_completion(
+            &mut pool,
+            RequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: Some(ro_full),
+            },
+        );
+        sched.lifecycle.paused = true;
+        sched.step();
+        sched.lifecycle.paused = false;
+        let _ = drain_requests(&mut pool);
+
+        // (A) Waiting requests with NO scheduled batch must trigger ZERO proactive eviction,
+        //     regardless of `queue_depth`.
+        let make_req =
+            |id: u64, prompt_len: usize, write: bool| proto::request::GenerationRequest {
+                request_id: proto::request::RequestId(id),
+                trace: 0,
+                prompt_token_ids: vec![id as u32; prompt_len],
+                multimodal_inputs: proto::request::MultimodalInputs::default(),
+                sampling: proto::request::SamplingParams::default(),
+                max_und_tokens: 4,
+                priority: 0,
+                cache: proto::request::CachePolicy {
+                    read: false,
+                    write,
+                    ..Default::default()
+                },
+                generated_token_ids: Vec::new(),
+                adapter: 0,
+                transfer: false,
+                lend: None,
+                extras: Default::default(),
+            };
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(make_req(1, 32, true))),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched.refill();
+        sched.flush_evicts();
+        sched.pair.post().unwrap();
+        let evicts_while_waiting: usize = drain_requests(&mut pool)
+            .into_iter()
+            .filter_map(|(_, r)| match r {
+                Request::Evict { keys } => Some(keys.len()),
+                _ => None,
+            })
+            .sum();
+
+        // (B) Admit and schedule an exact 2-block writing batch (`[0, 32)`, `block_size = 16`):
+        //     `refill()` must evict EXACTLY 2 blocks from `kv_ro`, completely independent of
+        //     `queue_depth` (1 vs 16).
+        sched.admit();
+        sched.lifecycle.paused = true;
+        sched.step();
+        for (id, r) in drain_requests(&mut pool) {
+            if matches!(r, Request::Attach { .. }) {
+                push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+            }
+        }
+        sched.step();
+        sched.lifecycle.paused = false;
+        sched.dispatch();
+        sched.pair.post().unwrap();
+        let (batch1_grow, batch1_owner) = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, r)| match r {
+                Request::Grow { items, .. } => Some((id, items[0].0)),
+                _ => None,
+            })
+            .expect("batch 1 Request::Grow");
+        assert_eq!(sched.scheduled_grow_blocks(0, 0), 2);
+        assert_eq!(sched.scheduled_publish_blocks(0, 0), 2);
+
+        sched.refill();
+        sched.flush_evicts();
+        sched.pair.post().unwrap();
+        let evicts_for_two_block_batch: usize = drain_requests(&mut pool)
+            .into_iter()
+            .filter_map(|(_, r)| match r {
+                Request::Evict { keys } => Some(keys.len()),
+                _ => None,
+            })
+            .sum();
+
+        // (C) Resolve batch 1 and schedule a combined 2-row batch (`req 1` with 2 blocks `write =
+        //     true` + `req 2` with 1 block `write = false`): `scheduled_grow_blocks` equals exact
+        //     3 blocks while `scheduled_publish_blocks` stays at exact 2 blocks for both
+        //     `queue_depth = 1` and `queue_depth = 16`.
+        push_completion(
+            &mut pool,
+            batch1_grow,
+            Completion::Shortage {
+                owner: Some(batch1_owner),
+                rollback_pages: Vec::new(),
+            },
+        );
+        sched.lifecycle.paused = true;
+        sched.step();
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(make_req(2, 16, false))),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched.lifecycle.paused = false;
+        sched.admit();
+        sched.lifecycle.paused = true;
+        sched.step();
+        for (id, r) in drain_requests(&mut pool) {
+            if matches!(r, Request::Attach { .. }) {
+                push_completion(&mut pool, id, Completion::Attached { slot: 2 });
+            }
+        }
+        sched.step();
+        sched.lifecycle.paused = false;
+        sched.dispatch();
+        let _ = drain_requests(&mut pool);
+        let grow_total = sched.scheduled_grow_blocks(0, 0) as usize;
+        assert_eq!(sched.scheduled_publish_blocks(0, 0), 2);
+
+        (evicts_while_waiting, evicts_for_two_block_batch, grow_total)
+    };
+
+    let (wait_d1, batch_d1, grow_d1) = run_case(1);
+    let (wait_d16, batch_d16, grow_d16) = run_case(16);
+
+    assert_eq!(
+        wait_d1, 0,
+        "waiting request with no scheduled batch must evict 0"
+    );
+    assert_eq!(
+        wait_d16, 0,
+        "waiting request with queue_depth=16 must also evict 0"
+    );
+    assert_eq!(
+        batch_d1, 2,
+        "exact 2-block scheduled batch must evict exactly 2 blocks"
+    );
+    assert_eq!(
+        batch_d16, batch_d1,
+        "proactive refill count must be 100% invariant to queue_depth (1 vs 16)"
+    );
+    assert_eq!(grow_d1, 3);
+    assert_eq!(grow_d16, 3);
 }

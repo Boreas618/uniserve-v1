@@ -316,9 +316,9 @@ impl Scheduler {
     /// whole cell of a page that fills one), and a request the pages it holds. A block is offered
     /// to the machine (`Input::Reclaim`, granted when no request of the group holds it) only when
     /// it frees a place of a size still lacking, until the freed places cover the step's lack and
-    /// one step's room beside it ([`Scheduler::step_reserve`]), so that the next steps do not
-    /// each fall short by a block; a block holding only sizes that lack nothing is passed over,
-    /// as its release would leave the step short. Blocks of other sizes reach a lacking size
+    /// any remaining scheduled unplaced batches on the group ([`Scheduler::scheduled_grow_places`]);
+    /// a block holding only sizes that lack nothing is passed over, as its release would leave the
+    /// step short. Blocks of other sizes reach a lacking size
     /// only through a compaction, which the allocator starts on its own for the sizes the room
     /// question found short. A request is preempted (`Input::Preempt`), giving every position it
     /// holds back, only while the lack itself is uncovered, and waits to be admitted again by a
@@ -372,10 +372,11 @@ impl Scheduler {
                 self.step_lack(index, (held, top), (writes, starts))
             }
         };
-        // The step's pages and the room one step of the group takes beside them, and the room
-        // the allocator holds for them now and once its moves ended, each counted up to them.
+        // The step's pages plus the exact unplaced page demand of any other currently scheduled
+        // batches on this group, and the room the allocator holds for them now and once its moves
+        // ended, each counted up to them.
         let mut wanted = step.clone();
-        wanted.add_all(&self.step_reserve(index), 1);
+        wanted.add_all(&self.scheduled_grow_places(index), 1);
         let Some((room, after_moves)) = self.ask_room(&wanted) else {
             return;
         };
@@ -937,207 +938,145 @@ impl Scheduler {
         lack
     }
 
-    /// The pages per size one step of group `index` may place: per context, the blocks of its
-    /// class one step may place ([`Scheduler::step_blocks`]).
-    fn step_reserve(&self, index: usize) -> Places {
-        let mut reserve = Places::default();
-        for &class in &self.arenas.contexts {
+    /// Exact unplaced page demand across every currently scheduled batch on group `index`
+    /// (`exec.growing`, `tier.loading`, and `handoff.importing`).
+    fn scheduled_grow_places(&self, index: usize) -> Places {
+        let mut classes: Vec<u8> = self.arenas.contexts.clone();
+        classes.sort_unstable();
+        classes.dedup();
+        let mut demand = Places::default();
+        for class in classes {
             let Some(each) = self.class_places(index, class) else {
                 continue;
             };
-            let blocks = self.step_blocks(index, class);
-            reserve.add_all(&each, blocks as u64);
+            let blocks = self.scheduled_grow_blocks(index, class);
+            demand.add_all(&each, blocks);
         }
-        reserve
+        demand
     }
 
-    /// The blocks of context class `class` one step of group `index` may place
-    /// ([`Scheduler::steps_blocks`] of one step).
-    pub(super) fn step_blocks(&self, index: usize, class: u8) -> usize {
-        self.steps_blocks(index, class, 1)
-    }
-
-    /// The blocks of context class `class` the next `steps` steps of group `index` may place,
-    /// from the positions they may compute ([`Scheduler::steps_bounds`]).
+    /// Exact number of unplaced blocks of context class `class` required by currently scheduled
+    /// batches on group `index` (`exec.growing`, `tier.loading`, and `handoff.importing`).
     ///
-    /// A request whose `t` positions over the steps start inside a block places at most
-    /// `ceil(t / block)` blocks of an appended class, at most one more than `t / block`; summed
-    /// over the requests, the steps place at most `ceil(tokens / block)` blocks and one per
-    /// request. A request places a page of an overwritten class where its positions cross a
-    /// block's end (the checkpoint the step writes there) and on its first step (its live page),
-    /// at most one a step ([`Scheduler::steps_checkpoints`]).
-    pub(super) fn steps_blocks(&self, index: usize, class: u8, steps: usize) -> usize {
-        if self.arenas.overwritten.contains(&class) {
-            return self.steps_checkpoints(index, steps);
-        }
-        let (tokens, requests) = self.steps_bounds(index, steps);
-        tokens
-            .div_ceil(self.arenas.block_size.max(1))
-            .saturating_add(requests)
-    }
-
-    /// The pages of one overwritten class the next `steps` steps of group `index` may place, and
-    /// those its steps already formed have not placed: per request that may join them (as
-    /// [`Scheduler::steps_bounds`] counts them), the checkpoints and the live page
-    /// [`overwritten_pages`] counts, the live page when it has none yet (one waiting or
-    /// preempted, or admitted with no step launched); in all, at most the steps' calls of each
-    /// ([`overwritten_demand`]).
-    ///
-    /// A running request's next steps start past the positions its formed steps reserved
-    /// (`computed + in_flight`), while the pages of its `Grow` the pool has not answered are not
-    /// yet the allocator's: the allocator learns them at the pool's `allocate`, after this
-    /// round's `Grow`s are posted, and counts their places free until then. So that `Grow`'s
-    /// pages (its checkpoint, and its live page on a first step) count here beside the next
-    /// steps', against the room the allocator counts now.
-    /// Per-request decode/verify step width bound for `request` once past its prompt: prefers the
-    /// request's actual stated or latest in-flight step width (clamped to `1..=max_width`),
-    /// falling back to the deployment ceiling `max_width = 1 + self.config.draft_tokens` while
-    /// the request is still prefilling or has no active width.
-    fn request_decode_width(
-        &self,
-        request: RequestId,
-        view: &hlse_core::serving::RequestView,
-    ) -> usize {
-        let max_width = 1 + self.policy.config.draft_tokens;
-        if view.computed.saturating_add(view.in_flight) < view.prompt {
-            return max_width;
-        }
-        if let Some(stated) = self.serving.stated(request.0).filter(|&p| p > 0) {
-            return (stated as usize).min(max_width);
-        }
-        if let Some((_, bound)) = self
-            .exec
-            .launched
-            .values()
-            .filter_map(|launched| {
-                let bound = launched.pending_bound(request.0, None);
-                (bound > 0).then_some((launched.step(), bound))
-            })
-            .max_by_key(|&(step, _)| step)
-        {
-            return bound.min(max_width);
-        }
-        max_width
-    }
-
-    fn steps_checkpoints(&self, index: usize, steps: usize) -> usize {
+    /// Computes demand strictly from already-scheduled batches rather than extrapolating waiting
+    /// queues or `queue_depth`.
+    pub(in crate::scheduler) fn scheduled_grow_blocks(&self, index: usize, class: u8) -> u64 {
         let block = self.arenas.block_size.max(1);
-        let chunk = usize::try_from(self.policy.budget.chunk).unwrap_or(usize::MAX);
-        let max_width = 1 + self.policy.config.draft_tokens;
-        let prefill = chunk.saturating_mul(steps);
-        // The pages a request from `computed` of `prompt` positions places at step width `width`.
-        let pages = |prompt: usize, computed: usize, width: usize, starts: bool| {
-            let decode = width.saturating_mul(steps);
-            let through = prompt
-                .saturating_sub(computed)
-                .min(prefill)
-                .saturating_add(decode)
-                .saturating_add(computed);
-            overwritten_pages((computed, through), block, steps, starts)
-        };
+        let is_overwritten = self.arenas.overwritten.contains(&class);
+        let mut blocks: u64 = 0;
 
-        let running = self
-            .requests
-            .homes
-            .iter()
-            .filter(|&(_, &home)| home == index)
-            .filter_map(|(request, _)| {
-                let view = self.serving.view(request.0)?;
-                let entry = self.requests.get(request);
-                // A request no step of which launched yet (its slot not started, `Entry::seen`)
-                // places its live page with its first step's `Grow`.
-                let starts = entry.is_some_and(|entry| !entry.cursor.seen);
-                let reserved = view.computed + view.in_flight;
-                let width = self.request_decode_width(*request, &view);
+        for grow in self.exec.growing.values() {
+            if grow.group() as usize != index {
+                continue;
+            }
+            let (base, top) = grow.positions();
+            if is_overwritten {
+                let id = RequestId(grow.request());
+                let starts = self
+                    .requests
+                    .get(&id)
+                    .is_some_and(|entry| !entry.cursor.seen)
+                    && !self
+                        .exec
+                        .launched
+                        .values()
+                        .any(|launched| launched.pending_bound(grow.request(), None) > 0);
+                let writes_checkpoint = self.checkpoint(id, base, top) > 0;
+                blocks = blocks
+                    .saturating_add(u64::from(starts))
+                    .saturating_add(u64::from(writes_checkpoint));
+            } else {
+                let already_blocks = base.div_ceil(block);
+                for &(context, through) in grow.reserve() {
+                    if self.arenas.contexts.get(context) == Some(&class) {
+                        let new_blocks = through.div_ceil(block).saturating_sub(already_blocks);
+                        blocks = blocks.saturating_add(new_blocks as u64);
+                    }
+                }
+            }
+        }
 
-                // The `Grow` of its formed step the pool has not answered, if any: its pages,
-                // live page included, and none counted again for the next steps.
-                let unanswered = entry
-                    .and_then(|entry| entry.owner)
-                    .and_then(|(owner, _)| self.exec.growing.get(&owner))
-                    .filter(|grow| grow.group() as usize == index);
-                Some(match unanswered {
-                    Some(grow) => (
-                        overwritten_pages(grow.positions(), block, 1, starts),
-                        pages(view.prompt, reserved, width, false),
-                    ),
-                    None => ((0, 0), pages(view.prompt, reserved, width, starts)),
-                })
-            });
-        let waiting = self
-            .requests
-            .waiting
-            .iter()
-            .filter_map(|request| self.requests.get(request))
-            .map(|entry| ((0, 0), pages(entry.prompt.len(), 0, max_width, true)));
-        let resuming = self
-            .requests
-            .preempted
-            .iter()
-            .filter_map(|request| self.serving.view(request.0))
-            .map(|view| ((0, 0), pages(view.prompt, 0, max_width, true)));
+        for loading in &self.tier.loading {
+            if loading.load.group() as usize != index {
+                continue;
+            }
+            let unplaced = loading
+                .blocks
+                .iter()
+                .filter(|&&(block_class, _, _, status)| block_class == class && status.is_none())
+                .count();
+            blocks = blocks.saturating_add(unplaced as u64);
+        }
 
-        let calls = self.policy.budget.calls.saturating_mul(steps);
-        overwritten_demand(running.chain(waiting).chain(resuming), calls)
+        for pending in self.handoff.importing.values() {
+            if pending.token.group() as usize != index {
+                continue;
+            }
+            if let runtime::Request::Import { tables, .. } = &pending.request {
+                for &(table_class, _, count) in tables {
+                    if table_class == class {
+                        blocks = blocks.saturating_add(u64::from(count));
+                    }
+                }
+            }
+        }
+
+        blocks
     }
 
-    /// The most positions and requests the next `steps` steps of group `index` may compute.
-    ///
-    /// Each request that may join them (one the group runs, one waiting for a slot, one
-    /// preempted and waiting to resume) computes at most what is left of its prompt (a resumed
-    /// request's whole record), a chunk (`Budget::chunk`) per step, and a decode's positions per
-    /// step (using each running request's actual step width up to `1 + draft_tokens`). Every step
-    /// computes at most the step's tokens (`Budget::tokens`) of at most its calls
-    /// (`Budget::calls`). A waiting request may start on any group, so each group counts it.
-    fn steps_bounds(&self, index: usize, steps: usize) -> (usize, usize) {
-        let chunk = usize::try_from(self.policy.budget.chunk).unwrap_or(usize::MAX);
-        let max_width = 1 + self.policy.config.draft_tokens;
-        let prefill = chunk.saturating_mul(steps);
-        // The positions a request computes over the steps: what is left of its prompt, at most
-        // the chunks of the steps, and a decode's positions in every step.
-        let positions = |prompt: usize, computed: usize, width: usize| {
-            let decode = width.saturating_mul(steps);
-            prompt
-                .saturating_sub(computed)
-                .min(prefill)
-                .saturating_add(decode)
+    /// Exact number of full blocks (or overwritten checkpoints) of context class `class` that
+    /// currently scheduled batches on group `index` (`exec.launched`, `exec.growing`, and
+    /// `handoff.importing`) will publish to `ImmutableArena` (`kv_ro`) upon completion.
+    pub(in crate::scheduler) fn scheduled_publish_blocks(&self, index: usize, class: u8) -> u64 {
+        let block = self.arenas.block_size.max(1);
+        let is_overwritten = self.arenas.overwritten.contains(&class);
+        let contexts_in_class = self.arenas.contexts.iter().filter(|&&c| c == class).count() as u64;
+        if contexts_in_class == 0 {
+            return 0;
+        }
+
+        let step_publish = |request: u64, base: usize, top: usize| -> u64 {
+            let id = RequestId(request);
+            if !self
+                .requests
+                .get(&id)
+                .is_some_and(|entry| entry.binding.writes)
+            {
+                return 0;
+            }
+            if is_overwritten {
+                u64::from(self.checkpoint(id, base, top) > 0)
+            } else {
+                let completed = (top / block).saturating_sub(base / block) as u64;
+                completed.saturating_mul(contexts_in_class)
+            }
         };
 
-        let running = self
-            .requests
-            .homes
-            .iter()
-            .filter(|&(_, &home)| home == index)
-            .filter_map(|(request, _)| {
-                let view = self.serving.view(request.0)?;
-                let width = self.request_decode_width(*request, &view);
-                Some(positions(view.prompt, view.computed, width))
-            });
-        let waiting = self
-            .requests
-            .waiting
-            .iter()
-            .filter_map(|request| self.requests.get(request))
-            .map(|entry| positions(entry.prompt.len(), 0, max_width));
-        let resuming = self
-            .requests
-            .preempted
-            .iter()
-            .filter_map(|request| self.serving.view(request.0))
-            .map(|view| positions(view.prompt, 0, max_width));
-
-        let (tokens, requests) = running
-            .chain(waiting)
-            .chain(resuming)
-            .fold((0usize, 0usize), |(tokens, requests), positions| {
-                (tokens.saturating_add(positions), requests + 1)
-            });
-        let budget = usize::try_from(self.policy.budget.tokens).unwrap_or(usize::MAX);
-        let calls = self.policy.budget.calls;
-        (
-            tokens.min(budget.saturating_mul(steps)),
-            requests.min(calls.saturating_mul(steps)),
-        )
+        let mut blocks: u64 = 0;
+        for launched in self.exec.launched.values() {
+            if launched.group() != index {
+                continue;
+            }
+            for row in launched.rows() {
+                let top = row.base.saturating_add(row.bound);
+                blocks = blocks.saturating_add(step_publish(row.request, row.base, top));
+            }
+        }
+        for grow in self.exec.growing.values() {
+            if grow.group() as usize != index {
+                continue;
+            }
+            let (base, top) = grow.positions();
+            blocks = blocks.saturating_add(step_publish(grow.request(), base, top));
+        }
+        for pending in self.handoff.importing.values() {
+            if pending.token.group() as usize != index {
+                continue;
+            }
+            let (base, top) = pending.token.positions();
+            blocks = blocks.saturating_add(step_publish(pending.token.request(), base, top));
+        }
+        blocks
     }
 
     /// Reclaims the published blocks of group `index` no running request holds: a preempted
@@ -1817,125 +1756,5 @@ impl Scheduler {
             .sum();
 
         unreserved.saturating_add(growing)
-    }
-}
-
-/// The pages of one overwritten class a request places over `steps` steps whose positions run
-/// from `computed` through `through`, as `(checkpoints, live)`: a checkpoint where its positions
-/// cross a block's end of `block` positions, at most one a step (a `Grow` names one checkpoint
-/// per overwritten class), and its live page when it `starts`, holding none yet. The pool places
-/// the live page and the checkpoint a `Grow`'s reach names in the same step
-/// (`buffer_pool::pages::overwritten`), so a first step that crosses a block's end places two
-/// pages of the class.
-fn overwritten_pages(
-    (computed, through): (usize, usize),
-    block: usize,
-    steps: usize,
-    starts: bool,
-) -> (usize, usize) {
-    let block = block.max(1);
-    let crossed = (through / block).saturating_sub(computed / block);
-
-    (crossed.min(steps), usize::from(starts))
-}
-
-/// The pages of one overwritten class the requests of `pages` (each as [`overwritten_pages`]
-/// counts it) place in steps of at most `calls` calls in all: at most one checkpoint and one
-/// live page per call, since each call is one request's.
-fn overwritten_total(pages: impl IntoIterator<Item = (usize, usize)>, calls: usize) -> usize {
-    let (checkpoints, live) =
-        pages
-            .into_iter()
-            .fold((0usize, 0usize), |(checkpoints, live), (saved, started)| {
-                (
-                    checkpoints.saturating_add(saved),
-                    live.saturating_add(started),
-                )
-            });
-
-    checkpoints.min(calls).saturating_add(live.min(calls))
-}
-
-/// The pages of one overwritten class `requests` place, each as `(unplaced, next)`, both as
-/// [`overwritten_pages`] counts them: the pages of its formed step's `Grow` the pool has not
-/// answered, and those of its next steps, of which steps of at most `calls` calls in all place
-/// at most `calls` checkpoints and live pages ([`overwritten_total`]). The unplaced pages are
-/// counted whole: their step is formed, and the allocator counts their places free until the
-/// pool asks it to place them.
-fn overwritten_demand(
-    requests: impl IntoIterator<Item = ((usize, usize), (usize, usize))>,
-    calls: usize,
-) -> usize {
-    let mut unplaced: usize = 0;
-    let next = requests.into_iter().map(|((saved, started), next)| {
-        unplaced = unplaced.saturating_add(saved).saturating_add(started);
-        next
-    });
-    let next = overwritten_total(next.collect::<Vec<_>>(), calls);
-
-    next.saturating_add(unplaced)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A request's first step that crosses a block's end places its live page and the
-    /// checkpoint at that end, two pages of each overwritten class; a running request's step
-    /// places the checkpoint alone, and a first step that crosses no block's end the live page
-    /// alone.
-    #[test]
-    fn a_first_step_across_a_block_end_places_the_live_page_and_a_checkpoint() {
-        // A 66-position prompt computed whole in its first step, blocks of 64 positions.
-        assert_eq!(overwritten_pages((0, 66), 64, 1, true), (1, 1));
-        // A decode from 3518 to 3522 crosses the end at 3520.
-        assert_eq!(overwritten_pages((3518, 3522), 64, 1, false), (1, 0));
-        // A 21-position prompt crosses no block's end.
-        assert_eq!(overwritten_pages((0, 21), 64, 1, true), (0, 1));
-        // A long prompt chunk crosses many ends, one checkpoint a step.
-        assert_eq!(overwritten_pages((0, 2048), 64, 1, true), (1, 1));
-    }
-
-    /// Steps of one call each place at most one checkpoint and one live page per step: two
-    /// requests starting across block ends in one step of two calls place four pages of each
-    /// overwritten class, and in one step of one call two.
-    #[test]
-    fn a_step_places_a_checkpoint_and_a_live_page_per_call() {
-        let starting = [(1, 1), (1, 1)];
-        assert_eq!(overwritten_total(starting, 2), 4);
-        assert_eq!(overwritten_total(starting, 1), 2);
-        assert_eq!(overwritten_total([(1, 0), (0, 1), (1, 0)], 2), 3);
-    }
-
-    /// Flash-Next TP4 at eight concurrent decodes of a token and three drafts a step, blocks of
-    /// 64 positions, over the reserve's horizon of three steps: one request's formed step, whose
-    /// `Grow` the pool has not answered, crosses the block end at 6144 (from 6143 through
-    /// 6147); another crosses 6208 within the next steps; the other six cross none. The
-    /// recurrent-state demand counts both checkpoints: the formed step's is not the allocator's
-    /// yet, so it takes a place of the room counted now. With one place of room, the reserve
-    /// lacks one.
-    #[test]
-    fn a_formed_steps_unanswered_checkpoint_counts_against_the_room_now() {
-        let (block, steps, width) = (64, 3, 4);
-        let next = |reserved: usize, starts: bool| {
-            overwritten_pages((reserved, reserved + width * steps), block, steps, starts)
-        };
-
-        let mut requests = vec![
-            (
-                overwritten_pages((6143, 6147), block, 1, false),
-                next(6147, false),
-            ),
-            ((0, 0), next(6200, false)),
-        ];
-        for at in [130, 1000, 2070, 3010, 4100, 5130] {
-            requests.push(((0, 0), next(at, false)));
-        }
-
-        let demand = overwritten_demand(requests, 8 * steps);
-        assert_eq!(demand, 2);
-
-        let room = 1;
-        assert_eq!(demand.saturating_sub(room), 1);
     }
 }

@@ -189,13 +189,34 @@ impl EpochLoop {
             engine.peers.peer_hosts.as_ref(),
             engine.peers.upstream.as_ref(),
         ) {
-            // On a multi-host peer, watch this host's local Storage Server head connection and
-            // forward every GPU reclaim/lift signal to the scheduler node over the peer link.
+            // On a multi-host peer, watch this host's local Storage Server head connection. On
+            // `Event::Reclaim`, release parked local `SlabPool` free slabs on `gpu` FIRST (zero
+            // KV eviction when parked slabs cover `bytes`) and only forward any residual shortfall
+            // to the scheduler node over the peer link. Hold a `Weak` reference to `binding` so
+            // the reclaim watcher thread never retains a retired epoch's storage.
             let notify = upstream.reclaim_notifier();
+            let peer_binding = Arc::downgrade(&engine.execution.binding);
+            let peer_head = peer_hosts.clone();
             match operations::reclaim::ReclaimWatch::start(peer_hosts, move |signal| {
                 let peer_signal = match signal {
                     operations::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
-                        crate::executor::messages::PeerReclaim::Reclaim { gpu, bytes }
+                        let freed = peer_binding
+                            .upgrade()
+                            .map_or(0, |binding| binding.release_free_slabs_for_gpu(gpu, bytes));
+                        if bytes > 0 && freed >= bytes {
+                            if let Err(error) = peer_head.reclaimed(gpu, false) {
+                                tracing::warn!(
+                                    gpu = %platform::DeviceUuid(gpu),
+                                    %error,
+                                    "reporting peer SlabPool-only reclaim outcome failed"
+                                );
+                            }
+                            return;
+                        }
+                        crate::executor::messages::PeerReclaim::Reclaim {
+                            gpu,
+                            bytes: bytes.saturating_sub(freed),
+                        }
                     }
                     operations::reclaim::ReclaimSignal::LiftReclaim { gpu } => {
                         crate::executor::messages::PeerReclaim::LiftReclaim { gpu }
@@ -969,6 +990,25 @@ impl EpochLoop {
         {
             return;
         }
+        if lock(&self.storage.switch_host).has_attached_hosts()
+            && let Ok((schedulers, head, binding)) = self.segment_parts()
+        {
+            let switch_host = Arc::clone(&self.storage.switch_host);
+            self.dispatch(SilentJob::serial(move || {
+                if let Err(error) = operations::reclaim::detach_switch_hosts(
+                    &schedulers,
+                    &head,
+                    &binding,
+                    &switch_host,
+                ) {
+                    tracing::warn!(
+                        epoch,
+                        %error,
+                        "detaching switch-time host regions on drain completion failed"
+                    );
+                }
+            }));
+        }
         let serves_again = lifecycle::drained(&mut self.lifecycle, &mut self.storage.grow);
         self.metrics();
         self.report(lifecycle::drained_report(epoch));
@@ -1050,6 +1090,24 @@ impl EpochLoop {
                     .inbox
                     .send(crate::scheduler::Message::LiftBound(None));
             }
+        }
+        if lock(&self.storage.switch_host).has_attached_hosts()
+            && let Ok((schedulers, head, binding)) = self.segment_parts()
+        {
+            let switch_host = Arc::clone(&self.storage.switch_host);
+            self.dispatch(SilentJob::serial(move || {
+                if let Err(error) = operations::reclaim::detach_switch_hosts(
+                    &schedulers,
+                    &head,
+                    &binding,
+                    &switch_host,
+                ) {
+                    tracing::warn!(
+                        %error,
+                        "detaching switch-time host regions on Command::Grow failed"
+                    );
+                }
+            }));
         }
         if self.storage.grow_in_flight {
             self.storage.grow_retrigger.store(true, Ordering::Release);
