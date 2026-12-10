@@ -47,7 +47,7 @@ impl Service {
     /// Before each request, limits this process's CPU time (`RLIMIT_CPU`) to what earlier
     /// requests used plus `limit`, so one request that runs away is killed by the kernel
     /// (`SIGXCPU`) however its deadline fares. For the process the service owns: the
-    /// `hlse-media` binary arms [`crate::limits::CALL_CPU`].
+    /// `hlse-media` binary arms [`crate::limits::ChildLimits::cpu_limit`].
     #[must_use]
     pub fn cpu_per_call(mut self, limit: Duration) -> Self {
         self.cpu_per_call = Some(limit);

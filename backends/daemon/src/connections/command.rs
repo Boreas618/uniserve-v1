@@ -145,29 +145,42 @@ impl StartLock {
     }
 }
 
-/// Per-request I/O timeout for `/admin/query` over the local Unix socket.
-const ADMIN_QUERY_IO_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Upper bound on a single `/admin/query` JSON response body (64 MiB).
 const MAX_ADMIN_QUERY_BYTES: usize = 64 << 20;
 
 /// Issues a read-only SQL statement against `/admin/query` on the leader's Unix `admin.sock`,
-/// retrying HTTP `503` responses according to `Retry-After` until `wait` elapses.
+/// bounding every I/O operation by `wait` and retrying HTTP `503` responses according to the
+/// server's RFC 9110 `Retry-After` header until `wait` elapses.
 ///
 /// # Errors
 ///
 /// Returns a human-readable message if connecting, reading, decoding JSON, or waiting past
-/// `wait` fails.
+/// `wait` fails, or if an HTTP `503` response omits a valid `Retry-After` delay.
 pub fn query_admin(
     admin: &Path,
     statement: &str,
     wait: Duration,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let deadline = Instant::now() + wait;
+    let deadline = (!wait.is_zero()).then(|| Instant::now() + wait);
     let target = format!("/admin/query?q={}", percent_encode(statement));
+    let wait_lock = std::sync::Mutex::new(());
+    let wait_cv = std::sync::Condvar::new();
 
     loop {
-        let response = unix_http_get(admin, &target)?;
+        let io_timeout = match deadline {
+            Some(limit) => {
+                let remaining = limit.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(format!(
+                        "/admin/query timed out after {:.3} s",
+                        wait.as_secs_f64()
+                    ));
+                }
+                Some(remaining)
+            }
+            None => None,
+        };
+        let response = unix_http_get(admin, &target, io_timeout)?;
         if response.status == 200 {
             let value: serde_json::Value = serde_json::from_slice(&response.body)
                 .map_err(|error| format!("decoding /admin/query JSON: {error}"))?;
@@ -177,20 +190,29 @@ pub fn query_admin(
                 .ok_or_else(|| "expected JSON array from /admin/query".to_owned());
         }
 
-        let now = Instant::now();
-        if response.status == 503 && now < deadline {
-            let retry_secs = response
+        if response.status == 503
+            && let Some(limit) = deadline
+            && let Some(retry_secs) = response
                 .retry_after
                 .as_deref()
                 .and_then(|value| value.trim().parse::<f64>().ok())
                 .filter(|secs| secs.is_finite() && *secs > 0.0)
-                .unwrap_or(1.0);
-            let remaining = deadline.saturating_duration_since(now);
-            let delay = Duration::from_secs_f64(retry_secs).min(remaining);
-            if !delay.is_zero() {
-                std::thread::park_timeout(delay);
+        {
+            let wake_at = (Instant::now() + Duration::from_secs_f64(retry_secs)).min(limit);
+            let mut guard = service::lock(&wait_lock);
+            while Instant::now() < wake_at {
+                let remaining = wake_at.saturating_duration_since(Instant::now());
+                let (next_guard, result) = wait_cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+                if result.timed_out() {
+                    break;
+                }
             }
-            continue;
+            if Instant::now() < limit {
+                continue;
+            }
         }
 
         let text = String::from_utf8_lossy(&response.body);
@@ -204,11 +226,15 @@ struct AdminHttpResponse {
     body: Vec<u8>,
 }
 
-fn unix_http_get(admin: &Path, target: &str) -> Result<AdminHttpResponse, String> {
+fn unix_http_get(
+    admin: &Path,
+    target: &str,
+    io_timeout: Option<Duration>,
+) -> Result<AdminHttpResponse, String> {
     let mut stream = std::os::unix::net::UnixStream::connect(admin)
         .map_err(|error| format!("{}: {error}", admin.display()))?;
-    let _ = stream.set_read_timeout(Some(ADMIN_QUERY_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(ADMIN_QUERY_IO_TIMEOUT));
+    let _ = stream.set_read_timeout(io_timeout);
+    let _ = stream.set_write_timeout(io_timeout);
 
     let request = format!("GET {target} HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n");
     stream
@@ -798,6 +824,45 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["replica"], "0");
         assert_eq!(rows[0]["value"], 3);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn query_admin_bounds_io_timeout_by_wait_and_rejects_503_without_retry_after() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("admin.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        // 1. Server sends 503 without Retry-After: caller must fail immediately without inventing
+        //    a hardcoded retry delay.
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 256];
+            let _ = s1.read(&mut buf);
+            let _ = s1.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+            );
+            let _ = s1.flush();
+
+            // 2. Second connection accepts and holds open without replying until released.
+            let (_s2, _) = listener.accept().unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let err = query_admin(&sock, "SELECT 1", Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("503"), "{err}");
+
+        let started = Instant::now();
+        let err = query_admin(&sock, "SELECT 1", Duration::from_millis(80)).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "socket read must be bounded by `wait`, elapsed {elapsed:?}, err={err}"
+        );
+        let _ = done_tx.send(());
         server.join().unwrap();
     }
 }

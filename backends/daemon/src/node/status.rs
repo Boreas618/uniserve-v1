@@ -157,11 +157,17 @@ pub(crate) fn watch(leader: &Arc<Leader>, recorder: Recorder, stop: &Cancellatio
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume the immediate first tick so storage sampling runs after startup settles.
         ticks.tick().await;
-        let mut storage_in_flight = false;
-        let (storage_tx, mut storage_rx) =
-            tokio::sync::mpsc::channel::<anyhow::Result<Vec<NodeUsage>>>(1);
+        let mut storage_task: Option<
+            tokio::task::JoinHandle<Option<anyhow::Result<Vec<NodeUsage>>>>,
+        > = None;
 
         loop {
+            let storage_done = async {
+                match storage_task.as_mut() {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 () = stopped.cancelled() => return,
                 () = changes.changed() => {
@@ -184,19 +190,17 @@ pub(crate) fn watch(leader: &Arc<Leader>, recorder: Recorder, stop: &Cancellatio
                         return;
                     };
                     sample_deployment(&leader, &recorder);
-                    if !storage_in_flight {
-                        storage_in_flight = true;
-                        let tx = storage_tx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            if let Some(reports) = leader.storage_reports() {
-                                let _ = tx.blocking_send(reports);
-                            }
-                        });
+                    if storage_task.is_none() {
+                        storage_task = Some(tokio::task::spawn_blocking(move || {
+                            leader.storage_reports()
+                        }));
                     }
                 }
-                Some(reports) = storage_rx.recv() => {
-                    storage_in_flight = false;
-                    record_storage_reports(&recorder, reports);
+                result = storage_done => {
+                    storage_task = None;
+                    if let Ok(Some(reports)) = result {
+                        record_storage_reports(&recorder, reports);
+                    }
                 }
             }
         }

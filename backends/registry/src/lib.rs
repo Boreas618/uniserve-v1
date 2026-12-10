@@ -139,10 +139,6 @@ impl std::error::Error for Error {}
 /// The result of a call through the registry.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Maximum threads a module's functions compile on ([`compiling`]): bounded by host
-/// parallelism and capped at 16 to leave cores free for serving.
-const MAX_COMPILING_THREADS: usize = 16;
-
 /// Runs `work`, a compilation of a module, on a pool of threads of the lowest CPU priority
 /// (`nice` 19): wasmtime compiles a module's functions in parallel on the rayon pool it runs in,
 /// so a module an update compiles beside serving takes no core a serving thread wants. The
@@ -153,8 +149,7 @@ pub fn compiling<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     let pool = POOL.get_or_init(|| {
         let threads = std::thread::available_parallelism()
             .map(usize::from)
-            .unwrap_or(4)
-            .clamp(1, MAX_COMPILING_THREADS);
+            .unwrap_or(1);
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|index| format!("hlse-compile-{index}"))

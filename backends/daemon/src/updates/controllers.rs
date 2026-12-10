@@ -44,13 +44,6 @@ use crate::leader::Leader;
 use crate::observation::{Event, Kind, Store};
 use crate::updates::observe::{controller_options, next_record};
 
-/// Initial backoff after a transient engine RPC error while calling controllers (doubles up to
-/// [`RPC_BACKOFF_MAX`] and resets on the next successful call or engine status change).
-const RPC_BACKOFF_INITIAL: Duration = Duration::from_millis(250);
-
-/// Upper cap for transient controller RPC error backoff.
-const RPC_BACKOFF_MAX: Duration = Duration::from_secs(5);
-
 /// The most lifecycle events one call lends; the rest are lent at the next call, made at once.
 const LENT_PER_CALL: usize = 256;
 
@@ -114,7 +107,7 @@ pub(crate) async fn run(
     // `Some(instant)` schedules a wake at the next controller period or RPC error backoff;
     // `None` parks purely event-driven on `appended`, `phases`, `status_changes`, and `readings`.
     let mut due: Option<Instant> = Some(Instant::now());
-    let mut rpc_backoff = RPC_BACKOFF_INITIAL;
+    let mut rpc_failures: u32 = 0;
     let mut readings: Option<(u64, Vec<tokio::sync::watch::Receiver<u64>>)> = None;
 
     loop {
@@ -230,7 +223,7 @@ pub(crate) async fn run(
 
         let (answers, next_ns) = match client.operate(op).await {
             Ok(EngineReply::ControllerDecision { answers, next_ns }) => {
-                rpc_backoff = RPC_BACKOFF_INITIAL;
+                rpc_failures = 0;
                 (answers, next_ns)
             }
             Ok(other) => {
@@ -238,14 +231,12 @@ pub(crate) async fn run(
                     ?other,
                     "the engine answered the controllers' call otherwise"
                 );
-                due = Some(Instant::now() + rpc_backoff);
-                rpc_backoff = rpc_backoff.saturating_mul(2).min(RPC_BACKOFF_MAX);
+                due = next_rpc_retry(&leader, &mut rpc_failures);
                 continue;
             }
             Err(error) => {
                 debug!(%error, "the controllers were not called");
-                due = Some(Instant::now() + rpc_backoff);
-                rpc_backoff = rpc_backoff.saturating_mul(2).min(RPC_BACKOFF_MAX);
+                due = next_rpc_retry(&leader, &mut rpc_failures);
                 continue;
             }
         };
@@ -298,6 +289,27 @@ pub(crate) async fn run(
             }
         }
     }
+}
+
+/// Computes the next retry deadline after a transient controller RPC error from the deployment's
+/// configured `worker.report_period` and `admin.node_lease`, or returns `None` to park
+/// event-driven on `status_changes` when no serving engine remains connected.
+fn next_rpc_retry(leader: &Leader, failures: &mut u32) -> Option<Instant> {
+    if leader.any_client().is_none() {
+        *failures = 0;
+        return None;
+    }
+    let config = leader.serving_config();
+    let base = config
+        .engine
+        .worker
+        .report_period
+        .max(Duration::from_millis(1));
+    let cap = config.service.admin.node_lease.max(base);
+    let shift = (*failures).min(10);
+    *failures = failures.saturating_add(1);
+    let delay = base.saturating_mul(1_u32 << shift).min(cap);
+    Some(Instant::now() + delay)
 }
 
 /// The lifecycle events `store` appended after the event `after` and up to `last`, at most

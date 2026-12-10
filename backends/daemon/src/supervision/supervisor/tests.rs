@@ -1156,3 +1156,137 @@ fn host_hello_arriving_after_cuda_init_delay_transitions_to_ready() {
     assert!(supervisor.exits().is_empty());
     assert_eq!(supervisor.pid_of("engine", 0, 2), Some(pid));
 }
+
+/// Regression test: if `--host-control` closes (EOF) while the OS process is still alive and an
+/// in-flight `SpawnEpoch` was cancelled by `stop()`, the supervisor must NOT mark that epoch
+/// stopped or release its GPU/port ownership prematurely before the OS process exits and is
+/// reaped — preventing split-brain duplicate launches. Instead it retains the epoch as
+/// `Stopping`, signals `SIGTERM` to terminate the uncontrollable process, and settles only once
+/// the OS process is reaped.
+#[test]
+fn host_control_eof_on_live_process_retains_cancelled_in_flight_spawn_until_os_reap() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let build = supervisor.build.clone();
+    let (pid, mut host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+
+    // Dispatch epoch 2 onto the ready shared process, then cancel it with `stop()` while
+    // `SpawnEpoch` is still in flight.
+    let outcome = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 71, &build_spawn(2, &build))
+        .unwrap();
+    assert_eq!(outcome, SpawnOutcome::Pending);
+    let (frame, _) = host_peer.recv_next_with::<ToHost>().unwrap();
+    assert!(matches!(frame.kind, Some(to_host::Kind::SpawnEpoch(_))));
+
+    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(2)), 99);
+    assert!(
+        supervisor.stopped().is_empty(),
+        "stop must wait while SpawnEpoch is in flight on a live OS process"
+    );
+
+    // Close `--host-control` while `/bin/sleep 60` is still alive.
+    drop(host_peer);
+    let _ = supervisor.exits();
+    // Epoch 2 must remain tracked (not prematurely marked stopped before OS reap) and the
+    // uncontrollable OS process must now be draining (`SIGTERM` sent).
+    assert!(
+        supervisor.stopped().is_empty(),
+        "cancelled in-flight SpawnEpoch must NOT settle stopped while OS process is still alive"
+    );
+    let process = supervisor
+        .processes
+        .values()
+        .next()
+        .expect("live OS process must remain supervised until reaped");
+    assert!(
+        process.draining.is_some(),
+        "uncontrollable live process with orphaned stopping epoch must enter draining immediately"
+    );
+    assert!(
+        process
+            .epochs
+            .iter()
+            .any(|e| e.key.generation == 2 && e.is_stopping()),
+        "orphaned epoch 2 must stay retained in Stopping until OS reap"
+    );
+
+    // Once `/bin/sleep 60` exits from SIGTERM (or SIGKILL), it is reaped and the stop settles.
+    let exits = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
+    assert!(
+        exits.iter().any(|(_, exit)| exit.generation == 2),
+        "reaped process must report epoch 2 exit: {exits:?}"
+    );
+    let stopped = supervisor.stopped();
+    assert!(
+        stopped
+            .iter()
+            .any(|(_, reply)| reply.id == 99 && reply.error.is_empty()),
+        "stop request 99 must settle cleanly after OS reap: {stopped:?}"
+    );
+    assert!(reaped(pid));
+}
+
+/// Regression test: when a shared process holds multiple running epochs and its `--host-control`
+/// channel is already broken, stopping one epoch cannot send `StopEpoch` selectively; the
+/// supervisor must immediately terminate the uncontrollable OS process rather than leaving the
+/// stopped epoch wedged in `Stopping` until `STOP_BOUND`.
+#[test]
+fn stop_on_multi_epoch_shared_process_with_dead_control_terminates_immediately() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let (pid, host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+
+    // Add a second running epoch on the same shared OS process, then break its control channel.
+    let process = supervisor.processes.values_mut().next().unwrap();
+    process.epochs.push(Epoch {
+        key: Key {
+            owner: Owner::Head,
+            asker: Asker::Updater,
+            group: "engine".to_owned(),
+            rank: 0,
+            generation: 2,
+        },
+        gpus: BTreeSet::new(),
+        state: EpochState::Running,
+    });
+    drop(host_peer);
+    let _ = supervisor.exits();
+    assert!(
+        supervisor
+            .processes
+            .values()
+            .next()
+            .unwrap()
+            .draining
+            .is_none(),
+        "process with only running epochs keeps serving until a stop is requested"
+    );
+
+    // Stopping epoch 1 alone cannot be delivered over the dead channel, so the supervisor must
+    // terminate the OS process immediately instead of wedging epoch 1 in Stopping.
+    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(1)), 101);
+    assert!(
+        supervisor
+            .processes
+            .values()
+            .next()
+            .unwrap()
+            .draining
+            .is_some(),
+        "unsent StopEpoch on a multi-epoch process must start draining immediately"
+    );
+
+    let exits = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
+    assert_eq!(exits.len(), 2, "both epochs end when the OS process exits");
+    let stopped = supervisor.stopped();
+    assert!(
+        stopped
+            .iter()
+            .any(|(_, reply)| reply.id == 101 && reply.error.is_empty()),
+        "stop request 101 must settle cleanly: {stopped:?}"
+    );
+    assert!(reaped(pid));
+}

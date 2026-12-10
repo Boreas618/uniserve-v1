@@ -89,8 +89,6 @@ pub(crate) struct Limits {
     pub(crate) coarse_keep: i64,
     pub(crate) events_keep: i64,
     pub(crate) capacity: usize,
-    /// Bounded queue capacity for deferred historical bucketing ops, derived from `capacity`.
-    pub(crate) history_capacity: usize,
 }
 
 impl Limits {
@@ -104,7 +102,6 @@ impl Limits {
             coarse_keep: nanos(retention.coarse.keep),
             events_keep: nanos(retention.events),
             capacity: retention.capacity,
-            history_capacity: retention.capacity.clamp(4096, 65_536),
         };
 
         if limits.fine_width <= 0 || limits.coarse_width <= 0 {

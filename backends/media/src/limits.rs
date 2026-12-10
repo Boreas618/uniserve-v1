@@ -6,21 +6,24 @@
 //! FFmpeg work runs in the `hlse-media` child ([`crate::subprocess`]), whose calls and process are
 //! bounded by [`ChildLimits`].
 
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use crate::{Error, Result};
 
 /// The default maximum bytes one media operation holds in one buffer: a resampled raster, the
-/// intermediate pass and the filter bank it is computed with, a decoded clip or track. A reference
-/// video's clip at the largest resolution and duration a deployment serves stays well inside it.
+/// intermediate pass and the filter bank it is computed with, a decoded clip or track. Matches
+/// `USV_MAX_OUTPUT_BYTES` in `src/ffi/shim.c` (`4 GiB`).
 pub const OUTPUT_BYTES: usize = 4 << 30;
-
-/// Maximum automatic decoder threads FFmpeg may spin per decoding call; used to derive
-/// [`CALL_CPU`] from [`CALL_DEADLINE`] rather than repeating an unexplained multiplier.
-pub const DECODER_THREADS: usize = 16;
 
 /// Unified chunk size (64 KiB) used when streaming samples or file bytes into a sealed `memfd`.
 pub(crate) const STREAM_CHUNK_BYTES: usize = 64 << 10;
+
+/// Returns the calling process's available CPU parallelism (honoring CPU affinity and cgroup
+/// quotas), falling back to `1` if the OS query fails.
+pub fn host_parallelism() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+}
 
 /// The number of `T` elements of the buffer `what` whose extents are `factors`, bounded by
 /// `max_bytes`.
@@ -63,24 +66,16 @@ pub const CALL_DEADLINE: Duration = Duration::from_secs(60);
 /// child.
 pub const CALL_GRACE: Duration = Duration::from_secs(1);
 
-/// The default address space of the `hlse-media` child (`RLIMIT_AS`): its decoders' frame pools
-/// and threads, the media it maps and the largest output it holds ([`OUTPUT_BYTES`]) fit inside it
-/// several times over.
-pub const CHILD_ADDRESS_SPACE: u64 = 32 << 30;
-
-/// The default maximum `hlse-media` children one supervisor keeps for stateless calls
-/// ([`crate::subprocess::SupervisedClient`]), beside any dedicated stateful container child.
-pub const CHILD_PROCESSES: usize = 4;
-
-/// The default CPU time one call to the `hlse-media` child may use (`RLIMIT_CPU`, rearmed before
-/// every call): [`DECODER_THREADS`] decoder threads busy for the whole [`CALL_DEADLINE`].
-pub const CALL_CPU: Duration =
-    Duration::from_secs((DECODER_THREADS as u64).saturating_mul(CALL_DEADLINE.as_secs()));
+/// The default address-space multiplier over [`OUTPUT_BYTES`] for each `hlse-media` child
+/// (`RLIMIT_AS`): accommodates decoder frame pools, thread stacks, mapped input media, and the
+/// largest output buffer.
+const ADDRESS_SPACE_OUTPUT_MULTIPLE: u64 = 8;
 
 /// Runtime-configurable resource bounds for a `hlse-media` child process or supervisor pool.
 ///
-/// [`Default`] yields the module's standard safe bounds (`OUTPUT_BYTES`, `CALL_DEADLINE`,
-/// `CALL_GRACE`, `CHILD_ADDRESS_SPACE`, `CHILD_PROCESSES`, `DECODER_THREADS`).
+/// [`ChildLimits::for_host`] (and [`Default`]) derives `max_processes`, `decoder_threads`, and
+/// per-call `RLIMIT_CPU` directly from [`host_parallelism()`] rather than hardcoded thread or
+/// process counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChildLimits {
     /// Largest single output or transferred media buffer in bytes.
@@ -99,18 +94,24 @@ pub struct ChildLimits {
 
 impl Default for ChildLimits {
     fn default() -> Self {
-        Self {
-            output_bytes: OUTPUT_BYTES,
-            call_deadline: CALL_DEADLINE,
-            call_grace: CALL_GRACE,
-            address_space: CHILD_ADDRESS_SPACE,
-            max_processes: CHILD_PROCESSES,
-            decoder_threads: DECODER_THREADS,
-        }
+        Self::for_host()
     }
 }
 
 impl ChildLimits {
+    /// Derives default child resource bounds from the host's available CPU parallelism.
+    pub fn for_host() -> Self {
+        let parallelism = host_parallelism();
+        Self {
+            output_bytes: OUTPUT_BYTES,
+            call_deadline: CALL_DEADLINE,
+            call_grace: CALL_GRACE,
+            address_space: (OUTPUT_BYTES as u64).saturating_mul(ADDRESS_SPACE_OUTPUT_MULTIPLE),
+            max_processes: parallelism,
+            decoder_threads: parallelism,
+        }
+    }
+
     /// Per-call CPU-time budget (`RLIMIT_CPU`) derived from `decoder_threads * call_deadline`.
     pub const fn cpu_limit(&self) -> Duration {
         let threads = if self.decoder_threads == 0 {
