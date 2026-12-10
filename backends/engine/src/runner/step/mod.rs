@@ -888,11 +888,11 @@ impl ModelRunner {
 
         // Every launch of the graphs leases the arena's held extent until the device ran it.
         graphs.lend_arena(extent.clone());
-        // Bound steady-state on-demand graph cache size to twice the decode/verify ladder so
-        // captured graphs never grow unboundedly across long-running workloads.
-        let decode_buckets = buckets.iter().filter(|b| b.is_decode()).count();
-        if decode_buckets > 0 {
-            graphs.set_max_resident_graphs(Some(decode_buckets.saturating_mul(2)));
+        // Bound steady-state on-demand graph cache size uniformly to the runner's declared bucket
+        // set across decode, prefill, and hybrid workloads.
+        let declared_buckets = buckets.iter().count();
+        if declared_buckets > 0 {
+            graphs.set_max_resident_graphs(Some(declared_buckets));
         }
         let readback = stream
             .as_ref()

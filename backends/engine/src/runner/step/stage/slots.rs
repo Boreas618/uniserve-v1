@@ -900,7 +900,7 @@ impl Slots {
         if turn.blocks.len() > 1 {
             let bytes: usize = turn.blocks.iter().map(|block| block.len()).sum();
             // Fold multi-block growth into one geometrically sized buffer; `PinnedBuffer` returns
-            // replaced slices directly to `PinnedSlabArena` in O(1) without calling `cuMemFreeHost`.
+            // replaced ranges directly to the pinned slab pool in O(1) without calling `cuMemFreeHost`.
             let grown = PinnedBuffer::new(device.stream.device(), bytes.next_power_of_two())?;
             turn.blocks = vec![Arc::new(grown)];
         }

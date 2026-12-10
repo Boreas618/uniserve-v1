@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub use hlse_core::device_storage::{QuotaClass, StorageTag};
 
@@ -198,6 +198,9 @@ struct DeviceEntry {
     accounting: Mutex<AccountingState>,
     /// Leaf lock protecting the segment free lists (never held across CUDA calls or RPCs).
     region: Mutex<RegionState>,
+    /// Process-local exclusive device window lock held across local `cuMemCreate` and
+    /// `MeasuredWindow` calls so concurrent measurements never race on the same device.
+    window: (Mutex<bool>, std::sync::Condvar),
 }
 
 impl DeviceEntry {
@@ -219,6 +222,7 @@ impl DeviceEntry {
                 segments: Vec::new(),
                 pending_unmaps: Vec::new(),
             }),
+            window: (Mutex::new(false), std::sync::Condvar::new()),
         }
     }
 
@@ -237,8 +241,6 @@ static REGISTRY: LazyLock<Mutex<BTreeMap<i32, Arc<DeviceEntry>>>> = LazyLock::ne
     crate::context::on_reset(clear_registry);
     Mutex::new(BTreeMap::new())
 });
-static DEVICE_WINDOWS: LazyLock<Mutex<BTreeMap<i32, &'static Mutex<()>>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
 static SHARED_NVML: LazyLock<Mutex<Option<Arc<Nvml>>>> = LazyLock::new(|| {
     crate::context::on_reset(clear_shared_nvml);
     Mutex::new(None)
@@ -405,17 +407,34 @@ pub fn request_reclaim(device: DeviceId, bytes: u64) -> Result<bool> {
     }
 }
 
+/// Held process-local exclusive window lock on one [`DeviceEntry`], cleared cleanly on
+/// [`crate::PrimaryContext::reset_all`] without `Box::leak`.
+pub struct DeviceWindow(Arc<DeviceEntry>);
+
+impl Drop for DeviceWindow {
+    fn drop(&mut self) {
+        let mut held = lock(&self.0.window.0);
+        *held = false;
+        self.0.window.1.notify_one();
+    }
+}
+
 /// Acquires the process-local exclusive device window lock for `device` (without contacting the
 /// Storage Server). Used around local `cuMemCreate` calls so they never race an active
 /// [`MeasuredWindow`] on the same device.
-pub fn lock_device_window(device: DeviceId) -> MutexGuard<'static, ()> {
-    let mutex: &'static Mutex<()> = {
-        let mut windows = lock(&DEVICE_WINDOWS);
-        windows
-            .entry(device.0)
-            .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
-    };
-    lock(mutex)
+pub fn lock_device_window(device: DeviceId) -> DeviceWindow {
+    let entry = entry_for(device);
+    let mut held = lock(&entry.window.0);
+    while *held {
+        held = entry
+            .window
+            .1
+            .wait(held)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    *held = true;
+    drop(held);
+    DeviceWindow(entry)
 }
 
 /// Exact physical bytes on `device` currently mapped by `PrivateRegion` segments and live
@@ -863,7 +882,7 @@ pub struct MeasuredWindow {
     backend: Option<Arc<dyn StorageAccounting>>,
     settled: bool,
     // Keep the local device lock held for the full window lifetime.
-    _local: MutexGuard<'static, ()>,
+    _local: DeviceWindow,
 }
 
 impl MeasuredWindow {

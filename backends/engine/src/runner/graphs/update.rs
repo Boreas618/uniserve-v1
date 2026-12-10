@@ -5,7 +5,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use hlse_core::graph_lease::{BucketId, GraphLifecycle, InstallOutcome, LifecycleError, Phase};
+use hlse_core::graph_lease::{
+    BucketId, GraphLifecycle, InstallOutcome, LifecycleError, Phase, StreamItemKind,
+};
 use ops::allocator::ALIGNMENT;
 use ops::collective::Meet;
 use ops::moe::{ExchangeTransport, ExpertLoad};
@@ -358,10 +360,13 @@ pub(super) struct State {
     pub(super) align_step: Option<u64>,
     /// Serving forward counters and deferred operator-launch accounting.
     pub(super) counts: ExecutionCounts,
-    /// Optional non-blocking CUDA event and exact `stream_queue` depth recorded during an async
-    /// commit to drain at most those entries once the GPU stream passes the event, without calling
-    /// `cuStreamSynchronize` on the serving worker thread.
-    pub(super) commit_point: Option<(platform::Point, usize)>,
+    /// FIFO queue of non-blocking CUDA stream points and the incremental `stream_queue` entry
+    /// counts recorded behind each point (from GPU LRU eviction or async commit) so
+    /// `GraphLifecycle::stream_queue` and retired `lifecycle.graphs` entries drain continuously
+    /// without calling `cuStreamSynchronize` on the serving worker thread.
+    pub(super) pending_stream_drains: std::collections::VecDeque<(platform::Point, usize)>,
+    /// Sum of counts currently tracked in [`Self::pending_stream_drains`].
+    pub(super) tracked_stream_entries: usize,
 }
 
 /// The step prepared for a bucket ([`Graphs::prepare_inputs`]).
@@ -838,6 +843,7 @@ impl Graphs {
         let mut parked_evicted = Vec::new();
         {
             let mut state = self.state.borrow_mut();
+            state.drain_completed_stream_points();
             let bid = state.intern_bucket(bucket);
             let serving = state.serving.number();
             match state.lifecycle.install_on_demand(bid, number, &[]) {
@@ -895,7 +901,7 @@ impl Graphs {
                     }
                 }
                 if self.device.is_none() {
-                    while state.lifecycle.pass_stream().is_ok() {}
+                    while state.pass_one_stream_item() {}
                 }
             }
         }
@@ -903,8 +909,12 @@ impl Graphs {
             let needs_point = parked_evicted.iter().any(|(_, launched)| *launched);
             let graphs: Vec<Graph> = parked_evicted.into_iter().map(|(g, _)| g).collect();
             if needs_point && let Some(cuda) = &self.device {
-                let point = platform::Point::record(&cuda.stream)?;
-                platform::reclaim::park(vec![point], graphs);
+                let reclaim_point = platform::Point::record(&cuda.stream)?;
+                let drain_point = platform::Point::record(&cuda.stream)?;
+                self.state
+                    .borrow_mut()
+                    .record_stream_drain_point(drain_point);
+                platform::reclaim::park(vec![reclaim_point], graphs);
             } else {
                 crate::reaper::run(move || {
                     drop(graphs);
@@ -1179,21 +1189,7 @@ impl Graphs {
         };
 
         let mut state = self.state.borrow_mut();
-        if let Some((previous_point, count)) = state.commit_point.take() {
-            match previous_point.poll() {
-                Ok(Ok(_observed)) => {
-                    for _ in 0..count {
-                        if state.lifecycle.pass_stream().is_err() {
-                            break;
-                        }
-                    }
-                }
-                Ok(Err(still_pending)) => {
-                    state.commit_point = Some((still_pending, count));
-                }
-                Err(_) => {}
-            }
-        }
+        state.drain_completed_stream_points();
         let plan = state.lifecycle.commit(number).map_err(|_| {
             Error::Invariant(format!(
                 "generation {number} is not on trial: generation {} serves",
@@ -1263,14 +1259,12 @@ impl Graphs {
             }
         }
         if !has_device {
-            while state.lifecycle.pass_stream().is_ok() {}
-        } else if state.commit_point.is_none()
-            && state.lifecycle.stream_queue.len() >= 32
+            while state.pass_one_stream_item() {}
+        } else if state.untracked_stream_entries() > 0
             && let Some(cuda) = &self.device
             && let Ok(drain_point) = platform::Point::record(&cuda.stream)
         {
-            let depth = state.lifecycle.stream_queue.len();
-            state.commit_point = Some((drain_point, depth));
+            state.record_stream_drain_point(drain_point);
         }
         drop(state);
 
@@ -1783,8 +1777,10 @@ impl Graphs {
         *lru_tick = lru_tick.saturating_add(1);
         last_used.insert(key.0.clone(), *lru_tick);
         counts.record_replay(key.0, key.1, executable.kernel_nodes());
+        let outputs = graph.outputs.clone();
+        state.drain_completed_stream_points();
 
-        Ok(graph.outputs.clone())
+        Ok(outputs)
     }
 
     /// The kernels the serving forwards of these graphs launched since they were made: every
@@ -1997,7 +1993,68 @@ impl State {
             step: None,
             align_step: None,
             counts: ExecutionCounts::default(),
-            commit_point: None,
+            pending_stream_drains: std::collections::VecDeque::new(),
+            tracked_stream_entries: 0,
+        }
+    }
+
+    /// Number of entries currently in `lifecycle.stream_queue` not yet covered by a queued
+    /// non-blocking GPU drain point.
+    pub(super) fn untracked_stream_entries(&self) -> usize {
+        self.lifecycle
+            .stream_queue
+            .len()
+            .saturating_sub(self.tracked_stream_entries)
+    }
+
+    /// Enqueues `point` to drain all currently untracked `lifecycle.stream_queue` entries once the
+    /// GPU passes `point`.
+    pub(super) fn record_stream_drain_point(&mut self, point: platform::Point) {
+        let delta = self.untracked_stream_entries();
+        if delta == 0 {
+            return;
+        }
+        self.tracked_stream_entries = self.tracked_stream_entries.saturating_add(delta);
+        self.pending_stream_drains.push_back((point, delta));
+    }
+
+    /// Pops one item from `lifecycle.stream_queue` and, if it is a drop-observation point,
+    /// immediately returns that dropped graph's leases so `lifecycle.graphs` stays strictly bounded.
+    pub(super) fn pass_one_stream_item(&mut self) -> bool {
+        match self.lifecycle.pass_stream() {
+            Ok(item) => {
+                if matches!(item.kind, StreamItemKind::Point) {
+                    let _ = self.lifecycle.return_leases(item.graph);
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Non-blockingly advances `lifecycle.stream_queue` for every front drain point the GPU has
+    /// passed, returning dropped graphs' leases so both `stream_queue` and `lifecycle.graphs`
+    /// stay strictly bounded in steady state without requiring `commit()` or `cuStreamSynchronize`.
+    pub(super) fn drain_completed_stream_points(&mut self) {
+        while let Some((point, count)) = self.pending_stream_drains.pop_front() {
+            match point.poll() {
+                Ok(Ok(_observed)) => {
+                    self.tracked_stream_entries = self.tracked_stream_entries.saturating_sub(count);
+                    for _ in 0..count {
+                        if !self.pass_one_stream_item() {
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(still_pending)) => {
+                    self.pending_stream_drains
+                        .push_front((still_pending, count));
+                    break;
+                }
+                Err(_) => {
+                    self.tracked_stream_entries = self.tracked_stream_entries.saturating_sub(count);
+                }
+            }
         }
     }
 

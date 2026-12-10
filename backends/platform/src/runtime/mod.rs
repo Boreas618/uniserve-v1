@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use cuda::CudaRuntime;
-pub use slab::{EpochId, PhysicalSlab, SlabDeviceStats, SlabLease, SlabPool, adaptive_slab_bytes};
+pub use slab::{EpochId, PhysicalSlab, SlabDeviceStats, SlabLease, SlabPool, align_slab_bytes};
 
 use crate::{DeviceId, Error, Point, PrimaryContext, Result, lock};
 
@@ -492,7 +492,7 @@ impl CopyEngine {
 pub struct RuntimeConfig {
     /// Physical devices managed by this resident runtime.
     pub devices: Vec<DeviceId>,
-    /// Optional fixed coarse slab size override; `None` computes [`adaptive_slab_bytes`].
+    /// Optional fixed coarse slab size override; `None` uses the device's VMM granularity.
     pub slab_bytes: Option<usize>,
     /// Optional per-device cold-start preallocation byte targets.
     pub preallocate_bytes: Vec<(DeviceId, usize)>,
@@ -549,9 +549,6 @@ pub fn open_runtime(kind: DeviceKind, config: &RuntimeConfig) -> Result<Arc<dyn 
 // Pure-CPU in-memory runtime (`MockRuntime`, backing `Cpu` / `Meta` and tests)
 // ---------------------------------------------------------------------------
 
-/// Default simulated VMM granularity for [`MockRuntime`] (`2 MiB` OS hugepage granularity).
-const MOCK_DEFAULT_GRANULARITY: usize = 2 << 20;
-
 /// Pure-CPU [`DeviceRuntime`] backing `DeviceKind::Cpu`, `DeviceKind::Meta`, and deterministic
 /// sticky-fault unit tests.
 pub struct MockRuntime {
@@ -566,11 +563,12 @@ pub struct MockRuntime {
 }
 
 impl MockRuntime {
-    /// Opens a recording pure-CPU runtime of `kind` for unit tests using host-derived capacity
-    /// (or explicit [`Self::open_with_capacity`]).
+    /// Opens a recording pure-CPU runtime of `kind` using live host memory and OS page size
+    /// (for deterministic unit tests with synthetic capacity, use [`Self::open_with_capacity`]).
     pub fn open(kind: DeviceKind, config: &RuntimeConfig) -> Result<Self> {
-        let total = crate::host::available_memory().unwrap_or(16_u64 << 30);
-        Self::open_inner(kind, config, total, MOCK_DEFAULT_GRANULARITY, true)
+        let total = crate::host::available_memory()
+            .map_err(|error| Error::invalid(format!("reading host available memory: {error}")))?;
+        Self::open_inner(kind, config, total, crate::host::page_size(), true)
     }
 
     /// Opens a recording pure-CPU runtime with explicit simulated `total_memory` and `granularity`.
@@ -586,8 +584,9 @@ impl MockRuntime {
     /// Opens a non-recording pure-CPU host stub for production `DeviceKind::Cpu` / `Meta` paths so
     /// copy submissions never accumulate in memory.
     fn open_host(kind: DeviceKind, config: &RuntimeConfig) -> Result<Self> {
-        let total = crate::host::available_memory().unwrap_or(16_u64 << 30);
-        Self::open_inner(kind, config, total, MOCK_DEFAULT_GRANULARITY, false)
+        let total = crate::host::available_memory()
+            .map_err(|error| Error::invalid(format!("reading host available memory: {error}")))?;
+        Self::open_inner(kind, config, total, crate::host::page_size(), false)
     }
 
     fn open_inner(
@@ -597,7 +596,7 @@ impl MockRuntime {
         granularity: usize,
         record_ops: bool,
     ) -> Result<Self> {
-        let slabs = SlabPool::simulated(total_memory, granularity, config.slab_bytes);
+        let slabs = SlabPool::simulated(granularity, config.slab_bytes);
         for &(device, target_bytes) in &config.preallocate_bytes {
             slabs.preallocate(device, target_bytes)?;
         }
@@ -679,29 +678,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adaptive_slab_bytes_scales_as_power_of_two_granule_multiple() {
+    fn align_slab_bytes_uses_granularity_or_validates_explicit_multiple() {
         let mib = 1usize << 20;
-        let gib = 1u64 << 30;
 
-        // Small capacity floors cleanly to a power-of-two granule multiple (8 GiB >> 10 = 8 MiB).
-        assert_eq!(adaptive_slab_bytes(8 * gib, 2 * mib).ok(), Some(8 * mib));
-        // 24 GiB >> 10 = 24 MiB -> floor power-of-2 multiple of 2 MiB = 16 MiB.
-        assert_eq!(adaptive_slab_bytes(24 * gib, 2 * mib).ok(), Some(16 * mib));
-        // 80 GiB >> 10 = 80 MiB -> floor power-of-2 multiple of 2 MiB = 64 MiB.
-        assert_eq!(adaptive_slab_bytes(80 * gib, 2 * mib).ok(), Some(64 * mib));
-        // 180..192 GiB >> 10 = 180..192 MiB -> floor power-of-2 multiple of 2 MiB = 128 MiB.
+        // Default unconfigured slab size matches the device's VMM granularity directly.
+        assert_eq!(align_slab_bytes(2 * mib, None).ok(), Some(2 * mib));
+        assert_eq!(align_slab_bytes(64 * mib, None).ok(), Some(64 * mib));
+        // Explicit positive multiples of granularity are accepted verbatim.
         assert_eq!(
-            adaptive_slab_bytes(180 * gib, 2 * mib).ok(),
-            Some(128 * mib)
+            align_slab_bytes(2 * mib, Some(16 * mib)).ok(),
+            Some(16 * mib)
         );
         assert_eq!(
-            adaptive_slab_bytes(192 * gib, 2 * mib).ok(),
-            Some(128 * mib)
+            align_slab_bytes(2 * mib, Some(64 * mib)).ok(),
+            Some(64 * mib)
         );
-        // Custom 64 MiB granularity on 24 GiB -> 64 MiB (single granule floor).
-        assert_eq!(adaptive_slab_bytes(24 * gib, 64 * mib).ok(), Some(64 * mib));
-        // Zero granularity is refused.
-        assert!(adaptive_slab_bytes(80 * gib, 0).is_err());
+        // Misaligned, zero, or zero-granularity inputs are refused.
+        assert!(align_slab_bytes(2 * mib, Some(3 * mib)).is_err());
+        assert!(align_slab_bytes(2 * mib, Some(0)).is_err());
+        assert!(align_slab_bytes(0, None).is_err());
     }
 
     #[test]

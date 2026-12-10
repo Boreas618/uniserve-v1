@@ -177,10 +177,13 @@ pub(crate) fn encodes(role: WorkerGroupRole) -> bool {
 /// # Errors
 ///
 /// What a forward refuses, or a thread that cannot start or that panicked.
+/// Profiles every bucket of `runner` across `runner` and `beside` in parallel and returns the
+/// merged [`Profiles`] together with all deferred symmetric buffer reservations so the caller can
+/// materialize demand-sized multi-host fabric arenas before committing them in canonical order.
 pub(crate) fn profile(
     runner: &step::ModelRunner,
     beside: Vec<step::ModelRunner>,
-) -> Result<Profiles> {
+) -> Result<(Profiles, Vec<ops::collective::DeferredSymmetric>)> {
     let graphs = crate::runner::Forward::graphs(runner);
     let buckets: Vec<crate::runner::buckets::Bucket> = crate::runner::Forward::buckets(runner)
         .into_iter()
@@ -248,9 +251,7 @@ pub(crate) fn profile(
         graphs.adopt_profiles(&profiles);
         deferred.extend(thread_deferred);
     }
-    ops::collective::commit_symmetric(deferred)
-        .context("reserving the rank's symmetric buffers in canonical order")?;
-    Ok(graphs.profiles())
+    Ok((graphs.profiles(), deferred))
 }
 
 /// Every kernel `runner` launches: its graphs' profiled launches.

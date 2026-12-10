@@ -1718,4 +1718,50 @@ fn on_demand_install_enforces_deterministic_lru_bound_and_allows_reinstall() {
     assert_eq!(runner.graphs.needs_capture(b1), None);
     assert_eq!(runner.graphs.needs_capture(b2), Some(1));
     assert_eq!(runner.graphs.needs_capture(b3), None);
+
+    // Steady-state LRU eviction of launched graphs drains `GraphLifecycle::stream_queue` and
+    // returns dropped graphs' leases so `lifecycle.graphs` stays strictly bounded without
+    // requiring any `commit()` call.
+    for round in 0..64 {
+        let bucket = &buckets[round % 3];
+        if runner.graphs.needs_capture(bucket).is_some() {
+            let captured = runner.graphs.capture(&runner, bucket, &kernels).unwrap();
+            runner
+                .graphs
+                .install_on_demand(bucket, 1, captured)
+                .unwrap();
+        }
+        let mut state = runner.graphs.state.borrow_mut();
+        if let Some(bid) = state.lookup_bucket(bucket)
+            && let Some(&gid) = state.lifecycle.active.get(&(bid, 1))
+            && state
+                .lifecycle
+                .graphs
+                .get(&gid)
+                .is_some_and(|r| !r.launched)
+        {
+            let _ = state.lifecycle.launch_graph(gid);
+        }
+    }
+    let next_bucket = &buckets[64 % 3];
+    let captured = runner
+        .graphs
+        .capture(&runner, next_bucket, &kernels)
+        .unwrap();
+    runner
+        .graphs
+        .install_on_demand(next_bucket, 1, captured)
+        .unwrap();
+    let state = runner.graphs.state.borrow();
+    assert_eq!(state.graphs.len(), 2);
+    assert!(
+        state.lifecycle.stream_queue.is_empty(),
+        "steady-state LRU eviction must drain stream_queue instead of leaking: len={}",
+        state.lifecycle.stream_queue.len()
+    );
+    assert!(
+        state.lifecycle.graphs.len() <= 2,
+        "retired graph records must not accumulate across LRU evictions: len={}",
+        state.lifecycle.graphs.len()
+    );
 }

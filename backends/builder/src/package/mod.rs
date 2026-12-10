@@ -78,13 +78,6 @@ pub fn builtins(sysroot: &Path) -> anyhow::Result<proto::config::Package> {
     })
 }
 
-/// The wall-clock limit of resolving a package's path packages (`cargo metadata`), which reads
-/// manifests and the local registry index alone.
-const METADATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// The memory limit of resolving a package's path packages.
-const METADATA_MEMORY: u64 = 4 << 30;
-
 /// `cargo metadata --offline` of the package in `directory`, whose workspace's lockfile is
 /// `lockfile`: cargo's response.
 ///
@@ -94,16 +87,16 @@ const METADATA_MEMORY: u64 = 4 << 30;
 /// configuration of the working directory and its parents, and a toolchain `path` from its
 /// `rust-toolchain.toml`. cargo therefore runs in a scratch directory of its own, whose parents
 /// hold no package, with the toolchain channel the package pins read by the base
-/// ([`crate::cargo`]); and it runs as a toolchain child ([`crate::child`]), within time and
-/// memory limits, writing nothing but the lockfile.
-/// `cargo metadata --offline` of the package in `directory`.
+/// ([`crate::cargo`]); and it runs as a toolchain child ([`crate::child`]), within the canonical
+/// [`proto::config::BuilderConfig`] time and memory limits, writing nothing but the lockfile.
 ///
 /// When `locked` is true, runs strictly read-only (`--locked`) without touching `<root>/Cargo.lock`.
 /// When `locked` is false (caller holds the per-root exclusive lockfile guard), permits cargo to
 /// write `lockfile` in place.
 fn metadata(directory: &Path, lockfile: &Path, locked: bool) -> anyhow::Result<Vec<u8>> {
     let manifest = directory.join(MANIFEST);
-    let mut child = crate::cargo::child(directory, METADATA_TIMEOUT, METADATA_MEMORY)
+    let defaults = proto::config::BuilderConfig::default();
+    let mut child = crate::cargo::child(directory, defaults.timeout, defaults.peak_memory.cuda)
         .map_err(|error| anyhow::anyhow!(error))
         .with_context(|| format!("resolving {}", manifest.display()))?
         .args(["metadata", "--format-version", "1", "--offline"]);
@@ -1022,56 +1015,152 @@ pub fn keep_kernel(digest: &str, contents: &[u8]) -> anyhow::Result<()> {
         .with_context(|| format!("keeping the kernel source {digest}"))
 }
 
-/// Bounded least-recently-used membership cache that evicts only the single oldest entry on
-/// overflow rather than flushing the entire cache.
+/// Queries the process soft file-descriptor limit (`RLIMIT_NOFILE`) to size process-lifetime
+/// filesystem metadata LRU caches without arbitrary hardcoded capacities.
+pub(super) fn os_nofile_capacity() -> usize {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` writes into our stack `rlimit` struct.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        usize::try_from(limit.rlim_cur)
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or(1)
+    } else {
+        1
+    }
+}
+
+struct LruNode<K> {
+    key: K,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// True O(1) bounded least-recently-used membership cache backed by an index-slab doubly-linked
+/// list (head = most recently used, tail = least recently used) and hash index.
 pub(super) struct BoundedLruSet<K> {
-    entries: std::collections::HashMap<K, u64>,
-    clock: u64,
+    index: std::collections::HashMap<K, usize>,
+    nodes: Vec<Option<LruNode<K>>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     capacity: usize,
 }
 
-impl<K: Eq + std::hash::Hash> BoundedLruSet<K> {
+impl<K: Eq + std::hash::Hash + Clone> BoundedLruSet<K> {
     pub(super) fn new(capacity: usize) -> Self {
         Self {
-            entries: std::collections::HashMap::new(),
-            clock: 0,
+            index: std::collections::HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             capacity: capacity.max(1),
         }
     }
 
-    pub(super) fn contains_and_touch(&mut self, key: &K) -> bool {
-        if let Some(stamp) = self.entries.get_mut(key) {
-            self.clock = self.clock.wrapping_add(1);
-            *stamp = self.clock;
-            true
+    fn detach(&mut self, slot: usize) {
+        let (prev, next) = match self.nodes[slot].as_ref() {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
+        if let Some(p) = prev {
+            if let Some(node) = self.nodes[p].as_mut() {
+                node.next = next;
+            }
         } else {
-            false
+            self.head = next;
         }
+        if let Some(n) = next {
+            if let Some(node) = self.nodes[n].as_mut() {
+                node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(node) = self.nodes[slot].as_mut() {
+            node.prev = None;
+            node.next = None;
+        }
+    }
+
+    fn push_front(&mut self, slot: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes[slot].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head {
+            if let Some(node) = self.nodes[h].as_mut() {
+                node.prev = Some(slot);
+            }
+        } else {
+            self.tail = Some(slot);
+        }
+        self.head = Some(slot);
+    }
+
+    pub(super) fn contains_and_touch(&mut self, key: &K) -> bool {
+        let Some(&slot) = self.index.get(key) else {
+            return false;
+        };
+        if self.head != Some(slot) {
+            self.detach(slot);
+            self.push_front(slot);
+        }
+        true
     }
 
     pub(super) fn remove(&mut self, key: &K) {
-        self.entries.remove(key);
+        let Some(slot) = self.index.remove(key) else {
+            return;
+        };
+        self.detach(slot);
+        self.nodes[slot] = None;
+        self.free.push(slot);
     }
 
-    pub(super) fn insert(&mut self, key: K)
-    where
-        K: Clone,
-    {
-        self.clock = self.clock.wrapping_add(1);
-        if let Some(stamp) = self.entries.get_mut(&key) {
-            *stamp = self.clock;
+    pub(super) fn insert(&mut self, key: K) {
+        if let Some(&slot) = self.index.get(&key) {
+            if self.head != Some(slot) {
+                self.detach(slot);
+                self.push_front(slot);
+            }
             return;
         }
-        if self.entries.len() >= self.capacity
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|&(_, stamp)| *stamp)
-                .map(|(k, _)| k.clone())
+        if self.index.len() >= self.capacity
+            && let Some(evict_slot) = self.tail
         {
-            self.entries.remove(&oldest);
+            self.detach(evict_slot);
+            if let Some(node) = self.nodes[evict_slot].take() {
+                self.index.remove(&node.key);
+            }
+            self.free.push(evict_slot);
         }
-        self.entries.insert(key, self.clock);
+        let slot = match self.free.pop() {
+            Some(reused) => {
+                self.nodes[reused] = Some(LruNode {
+                    key: key.clone(),
+                    prev: None,
+                    next: None,
+                });
+                reused
+            }
+            None => {
+                let idx = self.nodes.len();
+                self.nodes.push(Some(LruNode {
+                    key: key.clone(),
+                    prev: None,
+                    next: None,
+                }));
+                idx
+            }
+        };
+        self.index.insert(key, slot);
+        self.push_front(slot);
     }
 }
 
@@ -1083,12 +1172,13 @@ impl<K: Eq + std::hash::Hash> BoundedLruSet<K> {
 ///
 /// As [`keep_kernel`], or a file that cannot be read or changed since it was digested.
 fn keep_kernel_file(digest: &str, file: &Path, already_read: Option<&[u8]>) -> anyhow::Result<()> {
-    // Bounded LRU cache verified against on-disk presence so external cache pruning never leaves
-    // a stale trust hit and growth evicts only the oldest entry.
+    // Bounded O(1) LRU cache sized from `RLIMIT_NOFILE` and verified against on-disk presence so
+    // external cache pruning never leaves a stale trust hit.
     static KEPT: std::sync::OnceLock<std::sync::Mutex<BoundedLruSet<String>>> =
         std::sync::OnceLock::new();
     let kept = service::kernel_source(digest).context("naming a kernel source")?;
-    let known = KEPT.get_or_init(|| std::sync::Mutex::new(BoundedLruSet::new(4096)));
+    let known =
+        KEPT.get_or_init(|| std::sync::Mutex::new(BoundedLruSet::new(os_nofile_capacity())));
     let digest_key = digest.to_owned();
     if service::lock(known).contains_and_touch(&digest_key) {
         if kept.is_file() {
@@ -1247,5 +1337,28 @@ mod tests {
             bare_manifest(with_meta).unwrap(),
             bare_manifest(without_meta).unwrap()
         );
+    }
+
+    #[test]
+    fn bounded_lru_set_evicts_least_recently_used_in_o1_and_reuses_slots() {
+        let mut lru = BoundedLruSet::new(3);
+        lru.insert("a");
+        lru.insert("b");
+        lru.insert("c");
+        // Touch `"a"` so `"b"` becomes the least recently used entry.
+        assert!(lru.contains_and_touch(&"a"));
+        lru.insert("d");
+        assert!(!lru.contains_and_touch(&"b"));
+        assert!(lru.contains_and_touch(&"a"));
+        assert!(lru.contains_and_touch(&"c"));
+        assert!(lru.contains_and_touch(&"d"));
+
+        // Removing `"c"` frees a slot so inserting `"e"` evicts nothing.
+        lru.remove(&"c");
+        lru.insert("e");
+        assert!(lru.contains_and_touch(&"a"));
+        assert!(lru.contains_and_touch(&"d"));
+        assert!(lru.contains_and_touch(&"e"));
+        assert_eq!(lru.nodes.len(), 3);
     }
 }

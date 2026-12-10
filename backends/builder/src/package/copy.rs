@@ -353,7 +353,9 @@ pub fn held(digest: &str, directory: &Path) -> anyhow::Result<bool> {
     }
     let store = Store::host()?;
     let key = (digest.to_owned(), directory.to_owned());
-    let verified = VERIFIED.get_or_init(|| std::sync::Mutex::new(super::BoundedLruSet::new(1024)));
+    let verified = VERIFIED.get_or_init(|| {
+        std::sync::Mutex::new(super::BoundedLruSet::new(super::os_nofile_capacity()))
+    });
     if service::lock(verified).contains_and_touch(&key) {
         if store.tree_path(digest).is_file() {
             return Ok(true);

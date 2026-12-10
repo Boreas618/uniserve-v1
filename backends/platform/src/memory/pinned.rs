@@ -1,17 +1,15 @@
-//! Process-lifetime, NUMA-aware page-locked host slab arena (`PinnedSlabArena`).
+//! Process-lifetime, NUMA-aware page-locked host storage ([`PinnedBuffer`]).
 //!
 //! Calling `cuMemHostAlloc` or `cuMemFreeHost` during live serving acquires `libcuda.so`'s global
 //! context/memory lock and Linux `mm->mmap_lock`, and `cuMemFreeHost` implicitly synchronizes
-//! in-flight GPU work across contexts. To eliminate runtime host-pinning driver calls across every
-//! consumer (`Readback`, `InputBuffer`, `Slots`, `Graphs::run_eager`, `SmCopier`, `Comparison`,
-//! `copy_from_host`/`copy_to_host` staging, and page tables), this arena allocates portable,
-//! device-mapped pinned slabs (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`) per NUMA
-//! domain and retains them for the lifetime of the process (released only on
+//! in-flight GPU work across contexts. Portable, device-mapped pinned slabs
+//! (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`) are allocated per NUMA domain (pre-warmed
+//! at startup via [`warm_pinned`]) and retained for the lifetime of the process (released on
 //! [`crate::PrimaryContext::reset_all`]).
 //!
-//! Sub-allocations are 256-byte aligned and carved from a coalescing free list in O(1)/O(runs)
-//! host memory operations. Dropping a [`PinnedSlice`] returns its byte span to the arena free list
-//! immediately with zero CUDA driver calls and zero deferred reclaim queueing.
+//! Sub-allocations are 256-byte aligned and carved directly from each slab's coalescing free list;
+//! dropping a [`PinnedBuffer`] returns its span to its owning slab immediately with zero CUDA
+//! driver calls and zero deferred reclaim queueing.
 
 use std::collections::BTreeMap;
 use std::ptr::NonNull;
@@ -25,101 +23,74 @@ use crate::{DeviceId, Error, PrimaryContext, Result, lock, reclaim};
 /// pointers (`256` bytes).
 const SLAB_ALIGNMENT: usize = crate::memory::private::ALIGNMENT;
 
-/// Hardware OS hugepage alignment floor (`2 MiB`) for newly provisioned pinned host slabs so
-/// small initial allocations amortize into a single portable DMA slab instead of fragmenting
-/// into tiny `cuMemHostAlloc` calls.
+/// OS hugepage / minimum backing slab alignment (`2 MiB`) so small initial allocations amortize
+/// into a single portable DMA slab instead of fragmenting into tiny `cuMemHostAlloc` calls.
 const MIN_BACKING_SLAB_BYTES: usize = 2 << 20;
 
-/// Pure-CPU coalescing free list managing byte runs inside one backing slab.
-#[derive(Debug)]
-struct SlabFreeList {
-    capacity: usize,
-    used: usize,
-    /// Sorted, non-overlapping, non-adjacent free runs `(offset, length)`.
-    free: Vec<(usize, usize)>,
-}
-
-impl SlabFreeList {
-    fn new(capacity: usize) -> Self {
-        let free = if capacity > 0 {
-            vec![(0, capacity)]
-        } else {
-            Vec::new()
-        };
-        Self {
-            capacity,
-            used: 0,
-            free,
-        }
-    }
-
-    fn alloc(&mut self, aligned_bytes: usize) -> Option<usize> {
-        let idx = self
-            .free
-            .iter()
-            .position(|&(_, len)| len >= aligned_bytes)?;
-        let (offset, len) = self.free[idx];
-        if len == aligned_bytes {
-            self.free.remove(idx);
-        } else {
-            self.free[idx] = (offset + aligned_bytes, len - aligned_bytes);
-        }
-        self.used += aligned_bytes;
-        Some(offset)
-    }
-
-    fn free(&mut self, offset: usize, aligned_bytes: usize) {
-        debug_assert!(self.used >= aligned_bytes);
-        debug_assert!(offset + aligned_bytes <= self.capacity);
-        self.used = self.used.saturating_sub(aligned_bytes);
-
-        let pos = self.free.partition_point(|&(start, _)| start < offset);
-        let merge_prev = pos > 0 && self.free[pos - 1].0 + self.free[pos - 1].1 == offset;
-        let merge_next = pos < self.free.len() && offset + aligned_bytes == self.free[pos].0;
-
-        match (merge_prev, merge_next) {
-            (true, true) => {
-                let next_len = self.free[pos].1;
-                self.free[pos - 1].1 += aligned_bytes + next_len;
-                self.free.remove(pos);
-            }
-            (true, false) => {
-                self.free[pos - 1].1 += aligned_bytes;
-            }
-            (false, true) => {
-                self.free[pos].0 = offset;
-                self.free[pos].1 += aligned_bytes;
-            }
-            (false, false) => {
-                self.free.insert(pos, (offset, aligned_bytes));
-            }
-        }
-    }
-}
-
-/// Backing storage owner for one pinned host slab.
+/// One contiguous page-locked host backing slab and its coalescing free list.
 ///
-/// The arena retains an `Arc<SlabBacking>` for the lifetime of the process so dropping individual
-/// slices never invokes `cuMemFreeHost`. On [`PrimaryContext::reset_all`], the arena drops its
-/// references and the backing frees once no live [`PinnedSlice`] remains.
-struct SlabBacking {
+/// The process domain map retains an `Arc<Slab>` until [`PrimaryContext::reset_all`], so dropping
+/// individual [`PinnedBuffer`]s never invokes `cuMemFreeHost`.
+struct Slab {
     context: Option<PrimaryContext>,
     pointer: NonNull<u8>,
     device_address: u64,
-    bytes: usize,
-    /// Optional owned host vector used exclusively by pure-CPU unit tests without a CUDA driver.
+    capacity: usize,
+    /// Sorted, non-overlapping, non-adjacent free runs `(offset, length)`.
+    free: Mutex<Vec<(usize, usize)>>,
+    /// Owned host vector used exclusively by pure-CPU unit tests without a CUDA driver.
     #[cfg(test)]
     _mock_storage: Option<Vec<u8>>,
 }
 
 // SAFETY: `pointer` owns a contiguous pinned host range valid across all threads until every
-// `Arc<SlabBacking>` drops.
-unsafe impl Send for SlabBacking {}
-// SAFETY: shared references inspect immutable base pointer/device address/length metadata;
-// mutable access to disjoint sub-slices is enforced by the arena free list.
-unsafe impl Sync for SlabBacking {}
+// `Arc<Slab>` drops; disjoint sub-ranges are enforced by `self.free`.
+unsafe impl Send for Slab {}
+// SAFETY: immutable base pointer/device address/capacity metadata is safe to share; `free` is
+// synchronized by its `Mutex`.
+unsafe impl Sync for Slab {}
 
-impl Drop for SlabBacking {
+impl Slab {
+    fn try_alloc(&self, aligned_bytes: usize) -> Option<usize> {
+        let mut free = lock(&self.free);
+        let idx = free.iter().position(|&(_, len)| len >= aligned_bytes)?;
+        let (offset, len) = free[idx];
+        if len == aligned_bytes {
+            free.remove(idx);
+        } else {
+            free[idx] = (offset + aligned_bytes, len - aligned_bytes);
+        }
+        Some(offset)
+    }
+
+    fn release(&self, offset: usize, aligned_bytes: usize) {
+        debug_assert!(offset + aligned_bytes <= self.capacity);
+        let mut free = lock(&self.free);
+        let pos = free.partition_point(|&(start, _)| start < offset);
+        let merge_prev = pos > 0 && free[pos - 1].0 + free[pos - 1].1 == offset;
+        let merge_next = pos < free.len() && offset + aligned_bytes == free[pos].0;
+
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                let next_len = free[pos].1;
+                free[pos - 1].1 += aligned_bytes + next_len;
+                free.remove(pos);
+            }
+            (true, false) => {
+                free[pos - 1].1 += aligned_bytes;
+            }
+            (false, true) => {
+                free[pos].0 = offset;
+                free[pos].1 += aligned_bytes;
+            }
+            (false, false) => {
+                free.insert(pos, (offset, aligned_bytes));
+            }
+        }
+    }
+}
+
+impl Drop for Slab {
     fn drop(&mut self) {
         let Some(context) = self.context.take() else {
             return;
@@ -131,7 +102,7 @@ impl Drop for SlabBacking {
         let _ = in_context(context.raw(), |driver| {
             let _gate = crate::driver_gate::enter_driver_op("cuMemFreeHost");
             // SAFETY: `pointer` was allocated by `cuMemHostAlloc` in `context` and every
-            // sub-slice `Arc<SlabBacking>` has already dropped.
+            // `PinnedBuffer` holding an `Arc<Slab>` has already dropped.
             driver.check(
                 unsafe { driver.mem_free_host(pointer.cast()) },
                 "cuMemFreeHost",
@@ -140,84 +111,23 @@ impl Drop for SlabBacking {
     }
 }
 
-struct ArenaSlab {
-    backing: Arc<SlabBacking>,
-    free_list: SlabFreeList,
-}
-
-struct DomainArena {
-    slabs: Vec<ArenaSlab>,
-    total_bytes: usize,
-}
-
-impl DomainArena {
-    fn new() -> Self {
-        Self {
-            slabs: Vec::new(),
-            total_bytes: 0,
-        }
-    }
-
-    fn try_alloc(&mut self, aligned: usize) -> Option<(usize, usize, Arc<SlabBacking>)> {
-        for (slab_id, slab) in self.slabs.iter_mut().enumerate() {
-            if let Some(offset) = slab.free_list.alloc(aligned) {
-                return Some((slab_id, offset, Arc::clone(&slab.backing)));
-            }
-        }
-        None
-    }
-
-    fn next_slab_bytes(&self, min_needed: usize) -> Result<usize> {
-        let floor = min_needed
-            .max(MIN_BACKING_SLAB_BYTES)
-            .checked_next_power_of_two()
-            .ok_or_else(|| Error::invalid("pinned slab size overflows address space"))?;
-        let geometric = self
-            .total_bytes
-            .checked_next_power_of_two()
-            .unwrap_or(floor);
-        Ok(floor.max(geometric))
-    }
-
-    fn insert_slab(&mut self, backing: Arc<SlabBacking>) -> usize {
-        let capacity = backing.bytes;
-        self.total_bytes = self.total_bytes.saturating_add(capacity);
-        let id = self.slabs.len();
-        self.slabs.push(ArenaSlab {
-            backing,
-            free_list: SlabFreeList::new(capacity),
-        });
-        id
-    }
-
-    fn free(&mut self, slab_id: usize, offset: usize, aligned: usize) {
-        if let Some(slab) = self.slabs.get_mut(slab_id) {
-            slab.free_list.free(offset, aligned);
-        }
-    }
-}
-
 /// Identifies the NUMA locality domain for a GPU device so GPUs sharing a socket share one
 /// portable pinned slab pool with local memory affinity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ArenaKey {
+enum DomainKey {
     NumaNode(u32),
     Device(DeviceId),
 }
 
-/// Queries the device's closest host NUMA node via `CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`, falling
-/// back to per-device keying when NUMA affinity is unavailable.
-fn domain_key(device: DeviceId) -> ArenaKey {
+fn domain_key(device: DeviceId) -> DomainKey {
     if let Ok(node) = device.attribute(crate::DeviceAttribute::HostNumaId)
         && let Ok(node) = u32::try_from(node)
     {
-        return ArenaKey::NumaNode(node);
+        return DomainKey::NumaNode(node);
     }
-    ArenaKey::Device(device)
+    DomainKey::Device(device)
 }
 
-/// Binds a newly allocated pinned host slab to `node` on a best-effort basis via `mbind(2)` so DMA
-/// transfers between the GPU and host stay on the local interconnect.
 #[cfg(target_os = "linux")]
 fn prefer_numa_node(pointer: *mut u8, bytes: usize, node: u32) {
     const MPOL_PREFERRED: libc::c_int = 1;
@@ -246,7 +156,7 @@ fn prefer_numa_node(pointer: *mut u8, bytes: usize, node: u32) {
     }
 }
 
-fn allocate_cuda_slab(device: DeviceId, key: ArenaKey, bytes: usize) -> Result<Arc<SlabBacking>> {
+fn allocate_cuda_slab(device: DeviceId, key: DomainKey, bytes: usize) -> Result<Arc<Slab>> {
     let context = PrimaryContext::retain(device)?;
     let _guard = context.enter()?;
     let driver = driver()?;
@@ -271,7 +181,7 @@ fn allocate_cuda_slab(device: DeviceId, key: ArenaKey, bytes: usize) -> Result<A
         .ok_or_else(|| Error::invalid("cuMemHostAlloc returned a null pointer"))?;
 
     #[cfg(target_os = "linux")]
-    if let ArenaKey::NumaNode(node) = key {
+    if let DomainKey::NumaNode(node) = key {
         prefer_numa_node(pointer.as_ptr(), bytes, node);
     }
 
@@ -289,175 +199,179 @@ fn allocate_cuda_slab(device: DeviceId, key: ArenaKey, bytes: usize) -> Result<A
         return Err(error);
     }
 
-    Ok(Arc::new(SlabBacking {
+    Ok(Arc::new(Slab {
         context: Some(context),
         pointer,
         device_address,
-        bytes,
+        capacity: bytes,
+        free: Mutex::new(vec![(0, bytes)]),
         #[cfg(test)]
         _mock_storage: None,
     }))
 }
 
-/// Process-wide NUMA-aware pinned slab arena registry, cleared on [`PrimaryContext::reset_all`].
-pub struct PinnedSlabArena {
-    domains: Mutex<BTreeMap<ArenaKey, Arc<Mutex<DomainArena>>>>,
+static DOMAINS: LazyLock<Mutex<BTreeMap<DomainKey, Vec<Arc<Slab>>>>> = LazyLock::new(|| {
+    crate::context::on_reset(|| {
+        let drained = std::mem::take(&mut *lock(&DOMAINS));
+        drop(drained);
+    });
+    Mutex::new(BTreeMap::new())
+});
+
+/// Pre-allocates one contiguous pinned slab of at least `bytes` for `device`'s NUMA domain during
+/// startup so live serving [`PinnedBuffer::new`] allocations carve from the free list with zero
+/// `cuMemHostAlloc` calls.
+pub fn warm_pinned(device: DeviceId, bytes: usize) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let aligned = bytes
+        .checked_next_multiple_of(SLAB_ALIGNMENT)
+        .ok_or_else(|| Error::invalid("pinned warm-up size overflows"))?;
+    let key = domain_key(device);
+    let current_total: usize = lock(&DOMAINS)
+        .get(&key)
+        .map_or(0, |slabs| slabs.iter().map(|s| s.capacity).sum());
+    if current_total >= aligned {
+        return Ok(());
+    }
+    let slab_bytes = aligned.max(MIN_BACKING_SLAB_BYTES);
+    let slab = allocate_cuda_slab(device, key, slab_bytes)?;
+    lock(&DOMAINS).entry(key).or_default().push(slab);
+    Ok(())
 }
 
-impl PinnedSlabArena {
-    fn new() -> Self {
+/// Device-mapped page-locked host storage (`cuMemHostAlloc`, portable and device-mapped across
+/// contexts), sub-allocated directly from a process-lifetime NUMA-local [`Slab`].
+///
+/// The buffer is addressable both by DMA copies and directly by device kernels via
+/// [`Self::device_address`]. Dropping returns its 256-byte-aligned span to its owning slab's
+/// coalescing free list immediately without calling `cuMemFreeHost` or queuing deferred CUDA work.
+pub struct PinnedBuffer {
+    slab: Arc<Slab>,
+    offset: usize,
+    aligned: usize,
+    len: usize,
+    pointer: NonNull<u8>,
+    device_address: u64,
+}
+
+// SAFETY: `pointer` addresses an exclusively owned sub-range of a thread-safe `Slab`.
+unsafe impl Send for PinnedBuffer {}
+// SAFETY: shared references expose only immutable address/length metadata; host views require
+// caller exclusion of concurrent DMA races.
+unsafe impl Sync for PinnedBuffer {}
+
+impl PinnedBuffer {
+    fn from_slab(slab: Arc<Slab>, offset: usize, aligned: usize, len: usize) -> Self {
+        debug_assert!(offset + aligned <= slab.capacity);
+        // SAFETY: `offset < slab.capacity` within the single contiguous backing allocation.
+        let raw_ptr = unsafe { slab.pointer.as_ptr().add(offset) };
+        let pointer = NonNull::new(raw_ptr).unwrap_or(slab.pointer);
+        let device_address = slab.device_address + offset as u64;
         Self {
-            domains: Mutex::new(BTreeMap::new()),
+            slab,
+            offset,
+            aligned,
+            len,
+            pointer,
+            device_address,
         }
     }
 
-    fn domain(&self, key: ArenaKey) -> Arc<Mutex<DomainArena>> {
-        let mut domains = lock(&self.domains);
-        Arc::clone(
-            domains
-                .entry(key)
-                .or_insert_with(|| Arc::new(Mutex::new(DomainArena::new()))),
-        )
-    }
-
-    fn clear(&self) {
-        let drained = std::mem::take(&mut *lock(&self.domains));
-        drop(drained);
-    }
-
-    /// Pre-allocates one contiguous pinned slab of at least `bytes` for `device`'s NUMA domain
-    /// during startup so live serving allocations satisfy from the free list with zero
-    /// `cuMemHostAlloc` calls.
-    pub fn warm(device: DeviceId, bytes: usize) -> Result<()> {
+    /// Carves `bytes` of device-mapped page-locked host storage from `device`'s NUMA-local slab
+    /// pool.
+    pub fn new(device: DeviceId, bytes: usize) -> Result<Self> {
         if bytes == 0 {
-            return Ok(());
+            return Err(Error::invalid("allocation size must be positive"));
         }
-        let aligned = bytes
-            .checked_next_multiple_of(SLAB_ALIGNMENT)
-            .ok_or_else(|| Error::invalid("pinned warm-up size overflows"))?;
-        let key = domain_key(device);
-        let domain = ARENA.domain(key);
-        let needs_slab = lock(&domain).total_bytes < aligned;
-        if !needs_slab {
-            return Ok(());
-        }
-        let slab_bytes = aligned.max(MIN_BACKING_SLAB_BYTES);
-        let backing = allocate_cuda_slab(device, key, slab_bytes)?;
-        lock(&domain).insert_slab(backing);
-        Ok(())
-    }
-
-    pub(crate) fn alloc(device: DeviceId, bytes: usize) -> Result<PinnedSlice> {
         let aligned = bytes
             .checked_next_multiple_of(SLAB_ALIGNMENT)
             .ok_or_else(|| Error::invalid("pinned allocation size overflows"))?;
         let key = domain_key(device);
-        let domain = ARENA.domain(key);
 
-        let slab_bytes = {
-            let mut guard = lock(&domain);
-            if let Some((slab_id, offset, backing)) = guard.try_alloc(aligned) {
-                return Ok(PinnedSlice::new(
-                    Arc::clone(&domain),
-                    slab_id,
-                    offset,
-                    aligned,
-                    bytes,
-                    backing,
-                ));
+        // Snapshot slabs without holding `DOMAINS` across free-list checks or `cuMemHostAlloc`.
+        let (existing, total_bytes): (Vec<Arc<Slab>>, usize) = {
+            let domains = lock(&DOMAINS);
+            match domains.get(&key) {
+                Some(slabs) => (slabs.clone(), slabs.iter().map(|s| s.capacity).sum()),
+                None => (Vec::new(), 0),
             }
-            guard.next_slab_bytes(aligned)?
         };
-
-        // Allocate the new backing slab outside the domain lock so concurrent frees/allocations
-        // on other slabs never block behind `cuMemHostAlloc`.
-        let backing = allocate_cuda_slab(device, key, slab_bytes)?;
-        let mut guard = lock(&domain);
-        let slab_id = guard.insert_slab(Arc::clone(&backing));
-        let offset = guard.slabs[slab_id]
-            .free_list
-            .alloc(aligned)
-            .ok_or_else(|| Error::invalid("fresh pinned slab did not satisfy its first slice"))?;
-        Ok(PinnedSlice::new(
-            Arc::clone(&domain),
-            slab_id,
-            offset,
-            aligned,
-            bytes,
-            backing,
-        ))
-    }
-}
-
-static ARENA: LazyLock<PinnedSlabArena> = LazyLock::new(|| {
-    crate::context::on_reset(|| ARENA.clear());
-    PinnedSlabArena::new()
-});
-
-/// One 256-byte-aligned sub-allocation carved from [`PinnedSlabArena`].
-///
-/// Dropping returns `[offset, offset + aligned)` to the owning domain's coalescing free list in
-/// O(1) without calling `cuMemFreeHost`.
-pub(crate) struct PinnedSlice {
-    domain: Arc<Mutex<DomainArena>>,
-    slab_id: usize,
-    offset: usize,
-    aligned: usize,
-    bytes: usize,
-    pointer: NonNull<u8>,
-    device_address: u64,
-    // Keeps the backing pinned allocation alive even if `PrimaryContext::reset_all` drains the
-    // arena before this slice drops.
-    _backing: Arc<SlabBacking>,
-}
-
-// SAFETY: `pointer` addresses an exclusively owned sub-range of a thread-safe `SlabBacking`.
-unsafe impl Send for PinnedSlice {}
-// SAFETY: immutable metadata reads are thread-safe; callers exclude concurrent DMA mutation.
-unsafe impl Sync for PinnedSlice {}
-
-impl PinnedSlice {
-    fn new(
-        domain: Arc<Mutex<DomainArena>>,
-        slab_id: usize,
-        offset: usize,
-        aligned: usize,
-        bytes: usize,
-        backing: Arc<SlabBacking>,
-    ) -> Self {
-        debug_assert!(offset + aligned <= backing.bytes);
-        // SAFETY: `offset < backing.bytes` within the single contiguous backing allocation.
-        let raw_ptr = unsafe { backing.pointer.as_ptr().add(offset) };
-        let pointer = NonNull::new(raw_ptr).unwrap_or(backing.pointer);
-        let device_address = backing.device_address + offset as u64;
-        Self {
-            domain,
-            slab_id,
-            offset,
-            aligned,
-            bytes,
-            pointer,
-            device_address,
-            _backing: backing,
+        for slab in existing {
+            if let Some(offset) = slab.try_alloc(aligned) {
+                return Ok(Self::from_slab(slab, offset, aligned, bytes));
+            }
         }
+
+        let floor = aligned
+            .max(MIN_BACKING_SLAB_BYTES)
+            .checked_next_power_of_two()
+            .ok_or_else(|| Error::invalid("pinned slab size overflows address space"))?;
+        let geometric = total_bytes.checked_next_power_of_two().unwrap_or(floor);
+        let slab_bytes = floor.max(geometric);
+
+        let slab = allocate_cuda_slab(device, key, slab_bytes)?;
+        let offset = slab
+            .try_alloc(aligned)
+            .ok_or_else(|| Error::invalid("fresh pinned slab did not satisfy its first slice"))?;
+        lock(&DOMAINS)
+            .entry(key)
+            .or_default()
+            .push(Arc::clone(&slab));
+        Ok(Self::from_slab(slab, offset, aligned, bytes))
     }
 
-    pub(crate) fn as_ptr(&self) -> *mut u8 {
+    pub fn as_ptr(&self) -> *mut u8 {
         self.pointer.as_ptr()
     }
 
-    pub(crate) fn device_address(&self) -> u64 {
+    /// The host-side address as DMA copy operands take it.
+    pub fn address(&self) -> u64 {
+        self.pointer.as_ptr() as u64
+    }
+
+    /// The device-mapped address (`cuMemHostGetDevicePointer_v2`) directly readable by GPU
+    /// kernels without an intermediate host-to-device copy.
+    pub fn device_address(&self) -> u64 {
         self.device_address
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.bytes
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the region holds no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The bytes as a host slice.
+    ///
+    /// # Safety
+    ///
+    /// No device copy or kernel is writing this buffer.
+    pub unsafe fn as_slice(&self) -> &[u8] {
+        // SAFETY: the caller guarantees no concurrent device write; the buffer owns `self.len`
+        // bytes.
+        unsafe { std::slice::from_raw_parts(self.pointer.as_ptr(), self.len) }
+    }
+
+    /// The bytes as a mutable host slice.
+    ///
+    /// # Safety
+    ///
+    /// No device copy or kernel is reading or writing this buffer.
+    pub unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `&mut self` excludes other host borrows; the caller guarantees no concurrent
+        // device access.
+        unsafe { std::slice::from_raw_parts_mut(self.pointer.as_ptr(), self.len) }
     }
 }
 
-impl Drop for PinnedSlice {
+impl Drop for PinnedBuffer {
     fn drop(&mut self) {
-        lock(&self.domain).free(self.slab_id, self.offset, self.aligned);
+        self.slab.release(self.offset, self.aligned);
     }
 }
 
@@ -465,55 +379,64 @@ impl Drop for PinnedSlice {
 mod tests {
     use super::*;
 
-    fn mock_slab(bytes: usize) -> Arc<SlabBacking> {
+    fn mock_slab(bytes: usize) -> Arc<Slab> {
         let mut storage = vec![0_u8; bytes];
-        let ptr = NonNull::new(storage.as_mut_ptr()).unwrap();
-        let dev_addr = ptr.as_ptr() as u64;
-        Arc::new(SlabBacking {
+        let pointer = NonNull::new(storage.as_mut_ptr()).expect("non-null vec");
+        Arc::new(Slab {
             context: None,
-            pointer: ptr,
-            device_address: dev_addr,
-            bytes,
+            pointer,
+            device_address: 0x1_0000_0000,
+            capacity: bytes,
+            free: Mutex::new(vec![(0, bytes)]),
             _mock_storage: Some(storage),
         })
     }
 
     #[test]
-    fn arena_suballocates_recycles_and_coalesces_without_reallocating() {
-        let domain = Arc::new(Mutex::new(DomainArena::new()));
-        let backing = mock_slab(4096);
-        let slab_id = lock(&domain).insert_slab(Arc::clone(&backing));
+    fn free_list_allocates_splits_and_coalesces_adjacent_runs() {
+        let slab = mock_slab(4096);
+        let a = slab.try_alloc(512).unwrap();
+        let b = slab.try_alloc(512).unwrap();
+        let c = slab.try_alloc(1024).unwrap();
+        assert_eq!((a, b, c), (0, 512, 1024));
 
-        let alloc = |bytes: usize| -> PinnedSlice {
+        // Release middle, then left (merges left+mid), then right (merges all into single run).
+        slab.release(b, 512);
+        assert_eq!(*lock(&slab.free), vec![(512, 512), (2048, 2048)]);
+        slab.release(a, 512);
+        assert_eq!(*lock(&slab.free), vec![(0, 1024), (2048, 2048)]);
+        slab.release(c, 1024);
+        assert_eq!(*lock(&slab.free), vec![(0, 4096)]);
+    }
+
+    #[test]
+    fn pinned_buffer_carves_reuses_and_preserves_alignment() {
+        let slab = mock_slab(4096);
+        let alloc = |bytes: usize| -> PinnedBuffer {
             let aligned = bytes.next_multiple_of(SLAB_ALIGNMENT);
-            let (id, off, back) = lock(&domain).try_alloc(aligned).unwrap();
-            PinnedSlice::new(Arc::clone(&domain), id, off, aligned, bytes, back)
+            let off = slab.try_alloc(aligned).expect("fits in slab");
+            PinnedBuffer::from_slab(Arc::clone(&slab), off, aligned, bytes)
         };
 
-        let a = alloc(300);
-        let b = alloc(600);
-        let c = alloc(1000);
-        assert_eq!(a.slab_id, slab_id);
-        assert_eq!(a.offset, 0);
-        assert_eq!(b.offset, 512);
-        assert_eq!(c.offset, 1280);
-        assert_eq!(a.device_address() + 512, b.device_address());
+        let mut s1 = alloc(300);
+        let s2 = alloc(500);
+        assert_eq!(s1.len(), 300);
+        assert_eq!(s2.len(), 500);
+        assert_eq!(s1.device_address(), 0x1_0000_0000);
+        assert_eq!(s2.device_address(), 0x1_0000_0000 + 512);
 
-        // Dropping in out-of-order sequence coalesces back into one contiguous 4096-byte run.
-        drop(b);
-        drop(a);
-        drop(c);
+        // SAFETY: test owns `s1` exclusively with no device access.
+        unsafe {
+            s1.as_mut_slice().fill(0x5A);
+            assert!(s1.as_slice().iter().all(|&b| b == 0x5A));
+        }
 
-        let whole = alloc(4096);
-        assert_eq!(whole.offset, 0);
-        assert_eq!(whole.len(), 4096);
-        assert!(lock(&domain).try_alloc(SLAB_ALIGNMENT).is_none());
-        drop(whole);
-
-        // Next geometric growth doubles cleanly without magic caps.
-        assert_eq!(
-            lock(&domain).next_slab_bytes(1024).unwrap(),
-            MIN_BACKING_SLAB_BYTES
-        );
+        // Dropping both returns all spans to the slab so a full-slab buffer succeeds immediately.
+        drop(s1);
+        drop(s2);
+        let full = alloc(4096);
+        assert_eq!(full.device_address(), 0x1_0000_0000);
+        drop(full);
+        assert_eq!(*lock(&slab.free), vec![(0, 4096)]);
     }
 }

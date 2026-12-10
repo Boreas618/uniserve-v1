@@ -143,7 +143,7 @@ impl PhysicalAllocation {
     pub(crate) fn create_with_lock(
         device: DeviceId,
         bytes: usize,
-        _window: &std::sync::MutexGuard<'_, ()>,
+        _window: &crate::memory::private::DeviceWindow,
     ) -> Result<(Self, OwnedFd)> {
         let granularity = HandleType::Descriptor.granularity(device)?;
         if bytes == 0 || !bytes.is_multiple_of(granularity) {
