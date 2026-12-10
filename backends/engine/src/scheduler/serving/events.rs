@@ -23,26 +23,26 @@ impl Scheduler {
         batch: ScheduleOutput,
         output: Result<BatchOutput, Error>,
     ) {
-        if let Some(index) = self.group_index(batch.group) {
+        let group_index = self.group_index(batch.group);
+        if let Some(index) = group_index {
             let group = &mut self.groups[index];
             group.in_flight = group.in_flight.saturating_sub(1);
+            self.record_batches_in_flight();
             // The batch may be the stamp a detached owner's slot row waited for.
             self.retire(index);
-            self.submit_queued(index);
         }
         // A batch that completed may be the stamp a kept block's release waited for.
         self.evict_kept();
-        if self.lifecycle.draining.is_some() && self.groups.iter().all(|group| group.in_flight == 0)
-        {
-            self.flush_deferred_lends();
-            self.give_back();
-            self.retry_drain_shrink();
-            self.respond_to_drain();
-        }
         let Some((key, positions)) = self.exec.batches.remove(&batch.id) else {
             // A carrier of copies alone: what its workers observed is all its output holds.
             if let Ok(output) = &output {
                 self.count_observed(output);
+            }
+            if !self.lifecycle.stopped {
+                if let Some(index) = group_index {
+                    self.submit_queued(index);
+                }
+                self.settle_drain_if_idle();
             }
             return;
         };
@@ -156,13 +156,35 @@ impl Scheduler {
             }
         }
 
-        let Some(launched) = self.exec.launched.get_mut(&key) else {
-            return;
-        };
-        if launched.record_part(positions, outcomes)
+        if let Some(launched) = self.exec.launched.get_mut(&key)
+            && launched.record_part(positions, outcomes)
             && let Some(launched) = self.exec.launched.remove(&key)
         {
             self.finish_launch(launched, Some(batch.id.0));
+        }
+        // Submit queued batches only after output validation and launch completion succeed, and
+        // check drain idleness only after queued dispatch so a pending queued batch never races
+        // with deferred lend flushing, arena give-back, or `respond_to_drain`.
+        if !self.lifecycle.stopped {
+            if let Some(index) = group_index {
+                self.submit_queued(index);
+            }
+            self.settle_drain_if_idle();
+        }
+    }
+
+    /// Settles drain-idle actions once every group has zero in-flight and zero queued batches.
+    fn settle_drain_if_idle(&mut self) {
+        if self.lifecycle.draining.is_some()
+            && self
+                .groups
+                .iter()
+                .all(|group| group.in_flight == 0 && group.queued.is_empty())
+        {
+            self.flush_deferred_lends();
+            self.give_back();
+            self.retry_drain_shrink();
+            self.respond_to_drain();
         }
     }
 }
@@ -426,4 +448,295 @@ fn requested_candidates(entries: &mut Vec<proto::request::TokenLogprob>, count: 
         }
     }
     entries.truncate(kept);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU32;
+    use std::sync::{Arc, Mutex};
+
+    use proto::config::{DeviceKind, KvCacheConfig, SchedulerConfig, WorkerGroupConfig};
+    use proto::request::{GenerationFeatures, GenerationLimits, MigrationCause};
+    use storage::QueuePair;
+    use storage::runtime::{
+        Class, Completion, Context, Group, GroupId, Medium, Open, Opened, Region, Registers,
+        Request as PoolRequest, RequestId as PoolRequestId, Segments,
+    };
+
+    use crate::batch::cache::ContextPolicy;
+    use crate::batch::capacity::CapturedShapes;
+    use crate::batch::{
+        BatchExtent, BatchId, BatchOutput, CallOutput, CallStatus, Columns, ErrorCode, Generations,
+        ScheduleOutput, Shape, StepMode, TimingCounters,
+    };
+    use crate::scheduler::types::tests::{built_in, capacity, tuned};
+    use crate::scheduler::{Executor, Message, Scheduler};
+
+    const PAGE: u64 = 4096;
+
+    #[derive(Default)]
+    struct RecordingExecutor {
+        submitted: Arc<Mutex<Vec<ScheduleOutput>>>,
+    }
+
+    impl Executor for RecordingExecutor {
+        fn submit(&self, batch: ScheduleOutput) {
+            self.submitted.lock().unwrap().push(batch);
+        }
+
+        fn map(&self, _: GroupId, _: u32, _: PoolRequestId, _: Option<PoolRequest>, _: Completion) {
+        }
+
+        fn stamp(&self, _: GroupId, _: Vec<PoolRequest>) {}
+    }
+
+    fn make_scheduler() -> (Scheduler, QueuePair, Arc<Mutex<Vec<ScheduleOutput>>>) {
+        let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+        let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).unwrap() {}
+
+        let group_id = GroupId(0);
+        let layout = Open {
+            oldest: storage::runtime::VERSIONS.oldest(),
+            newest: Some(storage::runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 2,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(Context::Appended { positions: 16 }),
+                    pages: vec![(PAGE, 64)],
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![Group {
+                id: group_id,
+                memory: "memory".to_owned(),
+                slots: 16,
+                regions: vec![vec![0], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![group_id]],
+        };
+        let opened = Opened {
+            regions: vec![(0, 2), (1, 4)],
+            segments: vec![Segments::default(), Segments::default()],
+            limits: vec![4, 4],
+            registers: vec![Registers { completed: vec![0] }],
+            session: 1,
+            version: Some(storage::runtime::VERSIONS.newest()),
+            transports: Vec::new(),
+        };
+
+        let mut cap = capacity();
+        cap.call_window = 1;
+        cap.kv_cache = Some(KvCacheConfig {
+            block_size: NonZeroU32::new(16),
+            host_tier: false,
+            ..KvCacheConfig::default()
+        });
+        cap.cache_groups = vec![(ContextPolicy::append(), 16)];
+        cap.functions.insert("prefill".to_owned(), 16);
+        cap.functions.insert("decode".to_owned(), 16);
+        cap.buckets = CapturedShapes::from(vec![
+            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+            Shape::decode(16, true),
+        ]);
+        let mut group_cfg = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            DeviceKind::Cpu,
+            1,
+            1,
+            1,
+            BTreeMap::new(),
+        )
+        .remove(0);
+        group_cfg.queue_depth = 1;
+
+        let executor = RecordingExecutor::default();
+        let submitted = Arc::clone(&executor.submitted);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let sched = Scheduler::new(
+            SchedulerConfig::default(),
+            GenerationLimits {
+                features: GenerationFeatures::UNDERSTANDING,
+                ..GenerationLimits::default()
+            },
+            &layout,
+            &opened,
+            0,
+            engine,
+            vec![(group_cfg, cap)],
+            built_in(),
+            Box::new(executor),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuned(),
+        )
+        .expect("scheduler builds on CPU");
+        (sched, pool, submitted)
+    }
+
+    fn carrier_batch(id: u64) -> ScheduleOutput {
+        ScheduleOutput {
+            id: BatchId(id),
+            group: GroupId(0),
+            function: Cow::Borrowed("decode"),
+            kernels: 1,
+            schedule: 1,
+            revision: 1,
+            copy_budget: 0,
+            shape: Shape {
+                function: Cow::Borrowed("decode"),
+                mode: StepMode::DecodeGreedy,
+                rows: 0,
+                tokens: 0,
+                extent: BatchExtent::None,
+            },
+            requests: Vec::new(),
+            columns: Columns::default(),
+            media: Vec::new(),
+            new_slots: Vec::new(),
+        }
+    }
+
+    /// Regression test: with `queue_depth = 1` and a second batch queued when a lending shrinking
+    /// `Drain` arrives, completing the first batch must dispatch the queued batch rather than
+    /// prematurely settling `give_back` / `respond_to_drain` before `group.queued` empties.
+    #[test]
+    fn drain_does_not_settle_before_queued_batch_dispatches_and_completes() {
+        let (mut sched, _pool, submitted) = make_scheduler();
+        let first = carrier_batch(10);
+        let second = carrier_batch(11);
+        sched.groups[0].in_flight = 1;
+        sched.groups[0].queued.push_back(second.clone());
+
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        sched.begin_drain(MigrationCause::Drain, None, true, true, reply_tx);
+        assert!(
+            sched
+                .lifecycle
+                .draining
+                .as_ref()
+                .is_some_and(|drain| drain.giving.is_empty() && drain.shrinking.is_none()),
+            "draining must not give back or shrink while batches remain in flight or queued"
+        );
+        assert!(reply_rx.try_recv().is_err());
+
+        // First batch completes: second batch dispatches immediately; drain must NOT begin
+        // give-back or final shrink while the queued batch is dispatched and in flight.
+        sched.apply(Message::Output(first, Ok(BatchOutput::default())));
+        assert_eq!(submitted.lock().unwrap().len(), 1);
+        assert_eq!(submitted.lock().unwrap()[0].id, BatchId(11));
+        assert_eq!(sched.groups[0].in_flight, 1);
+        assert!(sched.groups[0].queued.is_empty());
+        assert!(
+            sched
+                .lifecycle
+                .draining
+                .as_ref()
+                .is_some_and(|drain| drain.giving.is_empty() && drain.shrinking.is_none()),
+            "drain must not start give-back or shrink while dispatched queued batch is in flight"
+        );
+        assert!(reply_rx.try_recv().is_err());
+
+        // Second batch completes: both `in_flight` and `queued` are now empty -> drain initiates
+        // give-back / final shrink cleanly.
+        sched.apply(Message::Output(second, Ok(BatchOutput::default())));
+        assert_eq!(sched.groups[0].in_flight, 0);
+        assert!(
+            sched
+                .lifecycle
+                .draining
+                .as_ref()
+                .is_some_and(|drain| !drain.giving.is_empty() || drain.shrinking.is_some()),
+            "drain must initiate give-back or final shrink once all in-flight and queued batches \
+             complete"
+        );
+    }
+
+    /// Regression test: a fatal batch output (or a carrier completion on an already-stopped
+    /// scheduler) must never dispatch remaining batches from `group.queued`.
+    #[test]
+    fn fatal_batch_output_and_stopped_carrier_never_submit_queued_batches() {
+        // Case 1: carrier arriving after scheduler stopped must not dispatch queued batches.
+        let (mut sched, _pool, submitted) = make_scheduler();
+        sched.groups[0].in_flight = 1;
+        sched.groups[0].queued.push_back(carrier_batch(21));
+        sched.lifecycle.stopped = true;
+        sched.update(carrier_batch(20), Ok(BatchOutput::default()));
+        assert!(
+            submitted.lock().unwrap().is_empty(),
+            "stopped scheduler must never dispatch queued batches on carrier completion"
+        );
+
+        // Case 2: fatal call error in a tracked batch calls `self.fail()` and must not dispatch.
+        let (mut sched, _pool, submitted) = make_scheduler();
+        let mut failing = carrier_batch(30);
+        failing.requests.push(proto::request::RequestId(1));
+        sched.exec.batches.insert(BatchId(30), ((0, 0), vec![0]));
+        sched.groups[0].in_flight = 1;
+        sched.groups[0].queued.push_back(carrier_batch(31));
+        let fatal_output = BatchOutput {
+            calls: vec![CallOutput {
+                status: CallStatus::Error,
+                error_code: Some(ErrorCode::InvariantViolation),
+                error_message: Some("fatal worker invariant".to_owned()),
+                tokens: Vec::new(),
+                committed: 0,
+                token_logprobs: Vec::new(),
+                prompt_logprobs: Vec::new(),
+                media_output: None,
+            }],
+            timing: TimingCounters::default(),
+            ..BatchOutput::default()
+        };
+        sched.update(failing, Ok(fatal_output));
+        assert!(sched.lifecycle.stopped);
+        assert!(
+            submitted.lock().unwrap().is_empty(),
+            "fatal batch output must fail scheduler without submitting queued batches"
+        );
+    }
 }

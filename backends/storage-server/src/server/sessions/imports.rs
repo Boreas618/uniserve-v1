@@ -208,7 +208,25 @@ impl Sessions {
                     self.end_pool_task(number, true);
                     None
                 }
-                Err(reason) => {
+                Err(LocalImportError::PreCopyOwnerGone(reason)) => {
+                    // During live pre-copy (`!work.lent`), the predecessor request can finish
+                    // naturally between `Owners` listing and `Import` execution; there will be no
+                    // continuation for it at the switch, so this is a benign race rather than a
+                    // handoff error.
+                    tracing::debug!(
+                        deployment = session.0,
+                        epoch = session.1,
+                        queue = ?task.0,
+                        request = ?task.1,
+                        lender_session = work.lender.session,
+                        lender_owner = work.lender.owner.0,
+                        %reason,
+                        "a pre-copy import skipped because the live predecessor owner already ended"
+                    );
+                    self.end_pool_task(number, false);
+                    None
+                }
+                Err(LocalImportError::Refused(reason)) => {
                     refused(&session, task, &work, &reason);
                     self.end_pool_task(number, false);
                     None
@@ -241,14 +259,14 @@ impl Sessions {
         number: u64,
         work: &ImportWork,
         calibration: Calibration<'_>,
-    ) -> std::result::Result<Option<Dispatch>, String> {
+    ) -> std::result::Result<Option<Dispatch>, LocalImportError> {
         if work.pages.is_empty() {
             return Ok(None);
         }
         let memory = work
             .lender_memory
             .as_deref()
-            .ok_or("the lender's owner is gone")?;
+            .ok_or_else(|| local_missing_lender(work.lent, "the lender's owner is gone"))?;
         let pages: Vec<ImportPage> = work
             .pages
             .iter()
@@ -261,10 +279,10 @@ impl Sessions {
             .collect();
         let lender_epoch = self
             .session_epoch(&session.0, work.lender.session)
-            .ok_or("the lender's session is gone")?;
+            .ok_or_else(|| local_missing_lender(work.lent, "the lender's session is gone"))?;
         let mut source: Sources = BTreeMap::new();
         for page in &pages {
-            let region = region_of(page.read_pages())?;
+            let region = region_of(page.read_pages()).map_err(LocalImportError::Refused)?;
             if source.contains_key(&region) {
                 continue;
             }
@@ -275,13 +293,15 @@ impl Sessions {
                 .collect();
             source.insert(region, ranks);
         }
-        let tasks = self.plan_import(
-            number,
-            session,
-            work,
-            (&source, &pages),
-            (None, calibration),
-        )?;
+        let tasks = self
+            .plan_import(
+                number,
+                session,
+                work,
+                (&source, &pages),
+                (None, calibration),
+            )
+            .map_err(LocalImportError::Refused)?;
         let dst_head = self
             .running
             .get(&number)
@@ -613,6 +633,24 @@ impl Sessions {
     }
 }
 
+/// Outcome of failing to plan a local import: distinguishes benign pre-copy races (a live
+/// predecessor request finished before pre-copy started) from genuine lent handoff refusals.
+#[derive(Debug, PartialEq, Eq)]
+enum LocalImportError {
+    PreCopyOwnerGone(&'static str),
+    Refused(String),
+}
+
+/// Classifies a missing local lender owner/session by whether the import was a lent handoff
+/// (`lent == true`, a genuine refusal) or an update pre-copy of a live owner (`lent == false`).
+fn local_missing_lender(lent: bool, reason: &'static str) -> LocalImportError {
+    if lent {
+        LocalImportError::Refused(reason.to_owned())
+    } else {
+        LocalImportError::PreCopyOwnerGone(reason)
+    }
+}
+
 /// Logs the refusal of the import of `session`'s pool task `task` (`work`), for `reason`. An
 /// import moves a running request's positions to the importing owner, which then computes them
 /// again: every refusal is a defect of the move, logged as an error with the request's task,
@@ -713,4 +751,29 @@ fn borrow_at(
             notifier.send(Notice::Returned { number, returned });
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_local_lender_distinguishes_precopy_race_from_lent_handoff_refusal() {
+        assert_eq!(
+            local_missing_lender(false, "the lender's owner is gone"),
+            LocalImportError::PreCopyOwnerGone("the lender's owner is gone")
+        );
+        assert_eq!(
+            local_missing_lender(false, "the lender's session is gone"),
+            LocalImportError::PreCopyOwnerGone("the lender's session is gone")
+        );
+        assert_eq!(
+            local_missing_lender(true, "the lender's owner is gone"),
+            LocalImportError::Refused("the lender's owner is gone".to_owned())
+        );
+        assert_eq!(
+            local_missing_lender(true, "the lender's session is gone"),
+            LocalImportError::Refused("the lender's session is gone".to_owned())
+        );
+    }
 }
