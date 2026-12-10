@@ -1697,9 +1697,9 @@ impl Graphs {
         (slot, copy_bytes, step): (usize, u64, Option<u64>),
         launch_permit: Option<barrier::LaunchPermit>,
     ) -> Result<Vec<Tensor>> {
-        let _solo_eager = launch_permit
-            .is_none()
-            .then(platform::driver_gate::enter_collective_eager_scope);
+        let _solo_eager = launch_permit.is_none().then(|| {
+            platform::driver_gate::GroupHold::enter(platform::driver_gate::GroupMode::Eager)
+        });
 
         let (serving_gen, target_gen) = {
             let state = self.state.borrow();
@@ -1831,7 +1831,8 @@ impl Graphs {
         // Protect eager launches inside `run_eager` against concurrent `cuLibraryLoadData` and
         // stream capture strictly AFTER `PinnedBuffer::new` (which may allocate via `enter_driver_op`)
         // without consuming `state.align_step` (which belongs to the main step launch).
-        let _eager_scope = platform::driver_gate::enter_collective_eager_scope();
+        let _eager_scope =
+            platform::driver_gate::GroupHold::enter(platform::driver_gate::GroupMode::Eager);
         let out = computing(Some(&cuda.launching), packages, f).map_err(Error::from);
         drop(_eager_scope);
         drop(held);

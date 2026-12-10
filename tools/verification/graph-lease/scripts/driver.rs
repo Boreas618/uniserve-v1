@@ -1,13 +1,14 @@
 //! Bidirectional TLC -> Rust replay driver for `core/src/graph_lease/{lifecycle,capture,gate}.rs`.
 //!
 //! Replays simulated TLC behaviours of `MC_GraphLease`, `MC_Lifecycle`, `MC_Capture`, and `MC_Gate`
-//! against the real Verus-verified Rust machines and checks full post-state agreement at every step.
+//! against the real Verus-verified Rust production types (`GraphLifecycle`, `CaptureCoordinator`,
+//! `BipartiteGate`, `ThreadLockState`) and checks full post-state agreement at every step.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use hlse_core::graph_lease::{
-    BucketId, CaptureCoordinator, GateInput, GateOutput, GenId, GraphId, GraphLifecycle,
-    GraphState, Phase, RangeId, RunnerId, StreamItemKind, TwoTierGate,
+    BipartiteGate, BucketId, CaptureCoordinator, GenId, GraphId, GraphLifecycle, GraphState,
+    GroupMode, LockRank, Phase, RangeId, RunnerId, StreamItemKind, ThreadLockState,
 };
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep, numbered_ids};
 
@@ -21,13 +22,62 @@ struct Ids {
     capture_gens: Vec<GenId>,
 }
 
+/// Replay harness over the exact production `BipartiteGate` + `ThreadLockState` primitives
+/// mirroring `backends/platform/src/driver_gate.rs` (two independent gates, per-thread lock
+/// states, explicit wait tracking, exclusive DeviceWindow / GraphDriver holders, and GroupHold).
+struct GateHarness {
+    tier1: BipartiteGate,
+    tier2: BipartiteGate,
+    dev_win_holder: Option<usize>,
+    graph_drv_holder: Option<usize>,
+    grp_graph_held: bool,
+    grp_graph_members: BTreeSet<usize>,
+    grp_eager_held: bool,
+    grp_eager_members: BTreeSet<usize>,
+    eager_acq: BTreeSet<usize>,
+    threads: BTreeMap<usize, ThreadLockState>,
+    waiting: BTreeMap<usize, &'static str>,
+}
+
+impl GateHarness {
+    fn new(thread_ids: impl IntoIterator<Item = usize>) -> Self {
+        let mut threads = BTreeMap::new();
+        let mut waiting = BTreeMap::new();
+        for t in thread_ids {
+            threads.insert(t, ThreadLockState::new());
+            waiting.insert(t, "none");
+        }
+        Self {
+            tier1: BipartiteGate::new(),
+            tier2: BipartiteGate::new(),
+            dev_win_holder: None,
+            graph_drv_holder: None,
+            grp_graph_held: false,
+            grp_graph_members: BTreeSet::new(),
+            grp_eager_held: false,
+            grp_eager_members: BTreeSet::new(),
+            eager_acq: BTreeSet::new(),
+            threads,
+            waiting,
+        }
+    }
+
+    fn thread_mut(&mut self, t: usize) -> &mut ThreadLockState {
+        self.threads.entry(t).or_insert_with(ThreadLockState::new)
+    }
+
+    fn thread(&self, t: usize) -> ThreadLockState {
+        self.threads.get(&t).copied().unwrap_or_else(ThreadLockState::new)
+    }
+}
+
 struct State {
     config: String,
     lc: GraphLifecycle,
     /// Maps TLA+ symbolic graph names (`g1`, `g2`) to Rust `GraphId`s for `MC_GraphLease`.
     graph_ids: BTreeMap<String, GraphId>,
     cc: CaptureCoordinator,
-    gate: TwoTierGate,
+    gate: GateHarness,
 }
 
 fn as_str_set(v: &JsonValue) -> BTreeSet<String> {
@@ -36,6 +86,14 @@ fn as_str_set(v: &JsonValue) -> BTreeSet<String> {
 
 fn as_u64_set(v: &JsonValue) -> BTreeSet<u64> {
     v.as_tla_set().iter().map(JsonValue::as_u64).collect()
+}
+
+fn parse_opt_thread(v: &JsonValue, ids: &Ids) -> Option<usize> {
+    match v {
+        JsonValue::Str(s) => Some(ids.threads[s]),
+        JsonValue::Int(0) => None,
+        other => panic!("expected thread string or 0, got {other:?}"),
+    }
 }
 
 fn assert_lease_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
@@ -200,22 +258,39 @@ fn assert_capture_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
 
 fn assert_gate_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
     let g = &st.gate;
-    assert_eq!(g.capture_plan.active_a, tla.get("cpActiveA").as_usize(), "{ctx}: cpActiveA");
-    assert_eq!(g.capture_plan.active_b, tla.get("cpActiveB").as_usize(), "{ctx}: cpActiveB");
-    assert_eq!(g.capture_plan.prefer_a, tla.get("cpPreferA").as_bool(), "{ctx}: cpPreferA");
-    assert_eq!(g.driver.active_a, tla.get("drActiveA").as_usize(), "{ctx}: drActiveA");
-    assert_eq!(g.driver.active_b, tla.get("drActiveB").as_usize(), "{ctx}: drActiveB");
-    assert_eq!(g.driver.prefer_a, tla.get("drPreferA").as_bool(), "{ctx}: drPreferA");
+    assert_eq!(g.tier1.active_a, tla.get("cpActiveA").as_usize(), "{ctx}: cpActiveA");
+    assert_eq!(g.tier1.active_b, tla.get("cpActiveB").as_usize(), "{ctx}: cpActiveB");
+    assert_eq!(g.tier1.waiters_a, tla.get("cpWaitA").as_usize(), "{ctx}: cpWaitA");
+    assert_eq!(g.tier1.waiters_b, tla.get("cpWaitB").as_usize(), "{ctx}: cpWaitB");
+    assert_eq!(g.tier1.deferred_b, tla.get("cpDeferB").as_usize(), "{ctx}: cpDeferB");
+    assert_eq!(g.tier1.prefer_a, tla.get("cpPreferA").as_bool(), "{ctx}: cpPreferA");
+    assert_eq!(g.tier2.active_a, tla.get("drActiveA").as_usize(), "{ctx}: drActiveA");
+    assert_eq!(g.tier2.active_b, tla.get("drActiveB").as_usize(), "{ctx}: drActiveB");
+    assert_eq!(g.tier2.waiters_a, tla.get("drWaitA").as_usize(), "{ctx}: drWaitA");
+    assert_eq!(g.tier2.waiters_b, tla.get("drWaitB").as_usize(), "{ctx}: drWaitB");
+    assert_eq!(g.tier2.deferred_b, tla.get("drDeferB").as_usize(), "{ctx}: drDeferB");
+    assert_eq!(g.tier2.prefer_a, tla.get("drPreferA").as_bool(), "{ctx}: drPreferA");
+    assert_eq!(g.dev_win_holder, parse_opt_thread(tla.get("devWinHolder"), ids), "{ctx}: devWinHolder");
+    assert_eq!(g.graph_drv_holder, parse_opt_thread(tla.get("graphDrvHolder"), ids), "{ctx}: graphDrvHolder");
+    assert_eq!(g.grp_graph_held, tla.get("grpGraphHeld").as_bool(), "{ctx}: grpGraphHeld");
+    assert_eq!(g.grp_eager_held, tla.get("grpEagerHeld").as_bool(), "{ctx}: grpEagerHeld");
+    let exp_gg: BTreeSet<usize> = as_str_set(tla.get("grpGraphMembers")).iter().map(|s| ids.threads[s]).collect();
+    let exp_ge: BTreeSet<usize> = as_str_set(tla.get("grpEagerMembers")).iter().map(|s| ids.threads[s]).collect();
+    assert_eq!(g.grp_graph_members, exp_gg, "{ctx}: grpGraphMembers");
+    assert_eq!(g.grp_eager_members, exp_ge, "{ctx}: grpEagerMembers");
+
     for (t_str, &t_id) in &ids.threads {
-        let ts = g.thread_state(t_id);
+        let ts = g.thread(t_id);
+        assert_eq!(ts.device_window_depth > 0, tla.get("tDevWin").tla_fn_get(t_str).as_bool(), "{ctx}: tDevWin[{t_str}]");
         assert_eq!(ts.capture_depth, tla.get("tCapDepth").tla_fn_get(t_str).as_usize(), "{ctx}: tCapDepth[{t_str}]");
         assert_eq!(ts.plan_depth, tla.get("tPlanDepth").tla_fn_get(t_str).as_usize(), "{ctx}: tPlanDepth[{t_str}]");
+        assert_eq!(ts.graph_driver_depth > 0, tla.get("tGraphDrv").tla_fn_get(t_str).as_bool(), "{ctx}: tGraphDrv[{t_str}]");
+        assert_eq!(ts.graph_launch_depth > 0, tla.get("tGraphLaunch").tla_fn_get(t_str).as_bool(), "{ctx}: tGraphLaunch[{t_str}]");
+        assert_eq!(ts.in_group(GroupMode::GraphSubmit), tla.get("tGroupGraph").tla_fn_get(t_str).as_bool(), "{ctx}: tGroupGraph[{t_str}]");
+        assert_eq!(ts.in_group(GroupMode::Eager), tla.get("tGroupEager").tla_fn_get(t_str).as_bool(), "{ctx}: tGroupEager[{t_str}]");
         assert_eq!(ts.driver_op_depth, tla.get("tDrvDepth").tla_fn_get(t_str).as_usize(), "{ctx}: tDrvDepth[{t_str}]");
-        assert_eq!(
-            ts.collective_submit_depth > 0,
-            tla.get("tSubmitActive").tla_fn_get(t_str).as_bool(),
-            "{ctx}: tSubmitActive[{t_str}]"
-        );
+        assert_eq!(g.eager_acq.contains(&t_id), tla.get("tEagerAcq").tla_fn_get(t_str).as_bool(), "{ctx}: tEagerAcq[{t_str}]");
+        assert_eq!(g.waiting[&t_id], tla.get("tWait").tla_fn_get(t_str).as_str(), "{ctx}: tWait[{t_str}]");
     }
 }
 
@@ -260,7 +335,7 @@ impl TraceReplay for GraphLeaseReplay {
             lc,
             graph_ids: BTreeMap::new(),
             cc,
-            gate: TwoTierGate::new(),
+            gate: GateHarness::new(self.ids.threads.values().copied()),
         };
         assert_matches(&st, steps[0].get("state"), &self.ids, init_ctx);
         st
@@ -435,62 +510,232 @@ impl TraceReplay for GraphLeaseReplay {
                 let _ = st.cc.take_for_install(g, key);
             }
 
-            // Part 4: Two-Tier Gate
+            // Part 4: Production BipartiteGate + ThreadLockState + GroupHold actions
+            "GateBeginWaitDevWin" => {
+                let t = ids.threads[args[0].as_str()];
+                assert!(st.gate.thread(t).can_wait_for(LockRank::DeviceWindow), "{ctx}: can_wait_for(DeviceWindow)");
+                assert!(st.gate.dev_win_holder.is_some(), "{ctx}: devWinHolder must be held");
+                st.gate.waiting.insert(t, "devWin");
+            }
+            "GateEnterDevWin" => {
+                let t = ids.threads[args[0].as_str()];
+                assert!(st.gate.dev_win_holder.is_none(), "{ctx}: devWinHolder must be free");
+                st.gate.thread_mut(t).try_enter_device_window().unwrap_or_else(|e| panic!("{ctx}: try_enter_device_window: {e:?}"));
+                st.gate.dev_win_holder = Some(t);
+                st.gate.waiting.insert(t, "none");
+            }
+            "GateExitDevWin" => {
+                let t = ids.threads[args[0].as_str()];
+                assert_eq!(st.gate.dev_win_holder, Some(t), "{ctx}: devWinHolder mismatch");
+                st.gate.thread_mut(t).exit_device_window().unwrap_or_else(|e| panic!("{ctx}: exit_device_window: {e:?}"));
+                st.gate.dev_win_holder = None;
+            }
+            "GateBeginWaitCapture" => {
+                let t = ids.threads[args[0].as_str()];
+                let mut probe = st.gate.thread(t);
+                assert_eq!(probe.try_enter_capture(), Ok(true), "{ctx}: try_enter_capture probe");
+                assert!(!st.gate.tier1.can_enter_a(), "{ctx}: tier1.can_enter_a must be false");
+                assert!(st.gate.tier1.begin_wait_a(), "{ctx}: tier1.begin_wait_a");
+                st.gate.waiting.insert(t, "tier1A");
+            }
             "GateEnterCapture" => {
                 let t = ids.threads[args[0].as_str()];
-                assert!(matches!(
-                    st.gate.step(GateInput::EnterCapture { thread: t, waited: false }),
-                    GateOutput::Entered { .. }
-                ), "{ctx}: GateEnterCapture failed");
+                let waited = st.gate.waiting[&t] == "tier1A";
+                let outer = st.gate.thread_mut(t).try_enter_capture().unwrap_or_else(|e| panic!("{ctx}: try_enter_capture: {e:?}"));
+                if outer {
+                    assert!(st.gate.tier1.finish_enter_a(waited), "{ctx}: tier1.finish_enter_a");
+                }
+                st.gate.waiting.insert(t, "none");
             }
             "GateExitCapture" => {
                 let t = ids.threads[args[0].as_str()];
-                assert!(matches!(
-                    st.gate.step(GateInput::ExitCapture { thread: t }),
-                    GateOutput::Exited { .. }
-                ), "{ctx}: GateExitCapture failed");
+                let release = st.gate.thread_mut(t).exit_capture().unwrap_or_else(|e| panic!("{ctx}: exit_capture: {e:?}"));
+                if release {
+                    let _ = st.gate.tier1.exit_a();
+                }
+            }
+            "GateBeginWaitPlan" => {
+                let t = ids.threads[args[0].as_str()];
+                let mut probe = st.gate.thread(t);
+                assert_eq!(probe.try_enter_plan(), Ok(true), "{ctx}: try_enter_plan probe");
+                assert!(!st.gate.tier1.can_enter_b(), "{ctx}: tier1.can_enter_b must be false");
+                assert!(st.gate.tier1.begin_wait_b(), "{ctx}: tier1.begin_wait_b");
+                st.gate.waiting.insert(t, "tier1B");
             }
             "GateEnterPlan" => {
                 let t = ids.threads[args[0].as_str()];
-                assert!(matches!(
-                    st.gate.step(GateInput::EnterPlan { thread: t, waited: false }),
-                    GateOutput::Entered { .. }
-                ), "{ctx}: GateEnterPlan failed");
+                let waited = st.gate.waiting[&t] == "tier1B";
+                let outer = st.gate.thread_mut(t).try_enter_plan().unwrap_or_else(|e| panic!("{ctx}: try_enter_plan: {e:?}"));
+                if outer {
+                    assert!(st.gate.tier1.finish_enter_b(waited), "{ctx}: tier1.finish_enter_b");
+                }
+                st.gate.waiting.insert(t, "none");
             }
             "GateExitPlan" => {
                 let t = ids.threads[args[0].as_str()];
-                assert!(matches!(
-                    st.gate.step(GateInput::ExitPlan { thread: t }),
-                    GateOutput::Exited { .. }
-                ), "{ctx}: GateExitPlan failed");
+                let release = st.gate.thread_mut(t).exit_plan().unwrap_or_else(|e| panic!("{ctx}: exit_plan: {e:?}"));
+                if release {
+                    let _ = st.gate.tier1.exit_b();
+                }
             }
-            "GateEnterSubmit" => {
+            "GateBeginWaitGraphDrv" => {
                 let t = ids.threads[args[0].as_str()];
-                assert!(matches!(
-                    st.gate.step(GateInput::EnterCollectiveSubmit { thread: t, waited: false }),
-                    GateOutput::Entered { .. }
-                ), "{ctx}: GateEnterSubmit failed");
+                assert!(st.gate.thread(t).can_wait_for(LockRank::GraphDriver), "{ctx}: can_wait_for(GraphDriver)");
+                assert!(st.gate.graph_drv_holder.is_some(), "{ctx}: graphDrvHolder must be held");
+                st.gate.waiting.insert(t, "graphDrv");
             }
-            "GateExitSubmit" => {
+            "GateEnterGraphDrv" => {
                 let t = ids.threads[args[0].as_str()];
-                assert!(matches!(
-                    st.gate.step(GateInput::ExitCollectiveSubmit { thread: t }),
-                    GateOutput::Exited { .. }
-                ), "{ctx}: GateExitSubmit failed");
+                assert!(st.gate.graph_drv_holder.is_none(), "{ctx}: graphDrvHolder must be free");
+                st.gate.thread_mut(t).try_enter_graph_driver().unwrap_or_else(|e| panic!("{ctx}: try_enter_graph_driver: {e:?}"));
+                st.gate.graph_drv_holder = Some(t);
+                st.gate.waiting.insert(t, "none");
+            }
+            "GateExitGraphDrv" => {
+                let t = ids.threads[args[0].as_str()];
+                assert_eq!(st.gate.graph_drv_holder, Some(t), "{ctx}: graphDrvHolder mismatch");
+                st.gate.thread_mut(t).exit_graph_driver().unwrap_or_else(|e| panic!("{ctx}: exit_graph_driver: {e:?}"));
+                st.gate.graph_drv_holder = None;
+            }
+            "GateBeginWaitGraphLaunch" => {
+                let t = ids.threads[args[0].as_str()];
+                assert!(st.gate.thread(t).needs_graph_launch_lock(), "{ctx}: needs_graph_launch_lock");
+                assert!(!st.gate.tier2.can_enter_a(), "{ctx}: tier2.can_enter_a must be false");
+                assert!(st.gate.tier2.begin_wait_a(), "{ctx}: tier2.begin_wait_a");
+                st.gate.waiting.insert(t, "tier2A");
+            }
+            "GateEnterGraphLaunch" => {
+                let t = ids.threads[args[0].as_str()];
+                let waited = st.gate.waiting[&t] == "tier2A";
+                assert!(st.gate.thread_mut(t).try_enter_graph_launch(), "{ctx}: try_enter_graph_launch");
+                assert!(st.gate.tier2.finish_enter_a(waited), "{ctx}: tier2.finish_enter_a");
+                st.gate.waiting.insert(t, "none");
+            }
+            "GateExitGraphLaunch" => {
+                let t = ids.threads[args[0].as_str()];
+                st.gate.thread_mut(t).exit_graph_launch().unwrap_or_else(|e| panic!("{ctx}: exit_graph_launch: {e:?}"));
+                let _ = st.gate.tier2.exit_a();
+            }
+            "GateBeginDeferDriverOp" => {
+                let t = ids.threads[args[0].as_str()];
+                let mut probe = st.gate.thread(t);
+                assert_eq!(probe.try_enter_driver_op(), Ok(true), "{ctx}: try_enter_driver_op probe");
+                assert!(st.gate.tier2.should_defer_b(), "{ctx}: tier2.should_defer_b");
+                assert!(st.gate.tier2.begin_defer_b(), "{ctx}: tier2.begin_defer_b");
+                st.gate.waiting.insert(t, "tier2DeferB");
+            }
+            "GateEndDeferDriverOp" => {
+                let t = ids.threads[args[0].as_str()];
+                assert!(!st.gate.tier2.should_defer_b(), "{ctx}: tier2.should_defer_b must be false");
+                assert!(st.gate.tier2.end_defer_b(), "{ctx}: tier2.end_defer_b");
+                st.gate.waiting.insert(t, "none");
+            }
+            "GateBeginWaitDriverOp" => {
+                let t = ids.threads[args[0].as_str()];
+                let mut probe = st.gate.thread(t);
+                assert_eq!(probe.try_enter_driver_op(), Ok(true), "{ctx}: try_enter_driver_op probe");
+                assert!(!st.gate.tier2.should_defer_b(), "{ctx}: tier2.should_defer_b must be false");
+                assert!(!st.gate.tier2.can_enter_b(), "{ctx}: tier2.can_enter_b must be false");
+                assert!(st.gate.tier2.begin_wait_b(), "{ctx}: tier2.begin_wait_b");
+                st.gate.waiting.insert(t, "tier2B");
             }
             "GateEnterDriverOp" => {
                 let t = ids.threads[args[0].as_str()];
-                assert!(matches!(
-                    st.gate.step(GateInput::EnterDriverOp { thread: t, waited: false }),
-                    GateOutput::Entered { .. }
-                ), "{ctx}: GateEnterDriverOp failed");
+                let waited = st.gate.waiting[&t] == "tier2B";
+                let outer = st.gate.thread_mut(t).try_enter_driver_op().unwrap_or_else(|e| panic!("{ctx}: try_enter_driver_op: {e:?}"));
+                if outer {
+                    assert!(st.gate.tier2.finish_enter_b(waited), "{ctx}: tier2.finish_enter_b");
+                }
+                st.gate.waiting.insert(t, "none");
             }
             "GateExitDriverOp" => {
                 let t = ids.threads[args[0].as_str()];
-                assert!(matches!(
-                    st.gate.step(GateInput::ExitDriverOp { thread: t }),
-                    GateOutput::Exited { .. }
-                ), "{ctx}: GateExitDriverOp failed");
+                let release = st.gate.thread_mut(t).exit_driver_op().unwrap_or_else(|e| panic!("{ctx}: exit_driver_op: {e:?}"));
+                if release {
+                    let _ = st.gate.tier2.exit_b();
+                }
+            }
+            "GateBeginWaitGroupGraph" => {
+                let t = ids.threads[args[0].as_str()];
+                st.gate.thread(t).check_acquire_group(GroupMode::GraphSubmit).unwrap_or_else(|e| panic!("{ctx}: check_acquire_group: {e:?}"));
+                assert!(!st.gate.tier2.can_enter_a(), "{ctx}: tier2.can_enter_a must be false");
+                assert!(st.gate.tier2.begin_wait_a(), "{ctx}: tier2.begin_wait_a");
+                st.gate.waiting.insert(t, "grpGraphTier2A");
+            }
+            "GateAcquireGroupGraph" => {
+                let t = ids.threads[args[0].as_str()];
+                let waited = st.gate.waiting[&t] == "grpGraphTier2A";
+                if !waited {
+                    st.gate.thread(t).check_acquire_group(GroupMode::GraphSubmit).unwrap_or_else(|e| panic!("{ctx}: check_acquire_group: {e:?}"));
+                }
+                assert!(st.gate.tier2.finish_enter_a(waited), "{ctx}: tier2.finish_enter_a");
+                st.gate.grp_graph_held = true;
+                st.gate.waiting.insert(t, "none");
+            }
+            "GateJoinGroupGraph" => {
+                let t = ids.threads[args[0].as_str()];
+                assert!(st.gate.grp_graph_held, "{ctx}: grp_graph_held");
+                assert_eq!(st.gate.thread_mut(t).try_join_group(GroupMode::GraphSubmit), Ok(true), "{ctx}: try_join_group(GraphSubmit)");
+                st.gate.grp_graph_members.insert(t);
+            }
+            "GateLeaveGroupGraph" => {
+                let t = ids.threads[args[0].as_str()];
+                assert_eq!(st.gate.thread_mut(t).leave_group(GroupMode::GraphSubmit), Ok(true), "{ctx}: leave_group(GraphSubmit)");
+                assert!(st.gate.grp_graph_members.remove(&t), "{ctx}: grp_graph_members remove");
+            }
+            "GateReleaseGroupGraph" => {
+                assert!(st.gate.grp_graph_held && st.gate.grp_graph_members.is_empty(), "{ctx}: grp_graph release precondition");
+                st.gate.grp_graph_held = false;
+                let _ = st.gate.tier2.exit_a();
+            }
+            "GateBeginWaitGroupEagerT1" => {
+                let t = ids.threads[args[0].as_str()];
+                st.gate.thread(t).check_acquire_group(GroupMode::Eager).unwrap_or_else(|e| panic!("{ctx}: check_acquire_group(Eager): {e:?}"));
+                assert!(!st.gate.tier1.can_enter_b(), "{ctx}: tier1.can_enter_b must be false");
+                assert!(st.gate.tier1.begin_wait_b(), "{ctx}: tier1.begin_wait_b");
+                st.gate.waiting.insert(t, "eagerTier1B");
+            }
+            "GateAcquireGroupEagerT1" => {
+                let t = ids.threads[args[0].as_str()];
+                let waited = st.gate.waiting[&t] == "eagerTier1B";
+                if !waited {
+                    st.gate.thread(t).check_acquire_group(GroupMode::Eager).unwrap_or_else(|e| panic!("{ctx}: check_acquire_group(Eager): {e:?}"));
+                }
+                assert!(st.gate.tier1.finish_enter_b(waited), "{ctx}: tier1.finish_enter_b");
+                st.gate.eager_acq.insert(t);
+                st.gate.waiting.insert(t, "none");
+            }
+            "GateBeginWaitGroupEagerT2" => {
+                let t = ids.threads[args[0].as_str()];
+                assert!(st.gate.eager_acq.contains(&t), "{ctx}: eager_acq");
+                assert!(!st.gate.tier2.can_enter_a(), "{ctx}: tier2.can_enter_a must be false");
+                assert!(st.gate.tier2.begin_wait_a(), "{ctx}: tier2.begin_wait_a");
+                st.gate.waiting.insert(t, "eagerTier2A");
+            }
+            "GateAcquireGroupEagerT2" => {
+                let t = ids.threads[args[0].as_str()];
+                let waited = st.gate.waiting[&t] == "eagerTier2A";
+                assert!(st.gate.eager_acq.remove(&t), "{ctx}: eager_acq remove");
+                assert!(st.gate.tier2.finish_enter_a(waited), "{ctx}: tier2.finish_enter_a");
+                st.gate.grp_eager_held = true;
+                st.gate.waiting.insert(t, "none");
+            }
+            "GateJoinGroupEager" => {
+                let t = ids.threads[args[0].as_str()];
+                assert!(st.gate.grp_eager_held, "{ctx}: grp_eager_held");
+                assert_eq!(st.gate.thread_mut(t).try_join_group(GroupMode::Eager), Ok(true), "{ctx}: try_join_group(Eager)");
+                st.gate.grp_eager_members.insert(t);
+            }
+            "GateLeaveGroupEager" => {
+                let t = ids.threads[args[0].as_str()];
+                assert_eq!(st.gate.thread_mut(t).leave_group(GroupMode::Eager), Ok(true), "{ctx}: leave_group(Eager)");
+                assert!(st.gate.grp_eager_members.remove(&t), "{ctx}: grp_eager_members remove");
+            }
+            "GateReleaseGroupEager" => {
+                assert!(st.gate.grp_eager_held && st.gate.grp_eager_members.is_empty(), "{ctx}: grp_eager release precondition");
+                st.gate.grp_eager_held = false;
+                let _ = st.gate.tier2.exit_a();
+                let _ = st.gate.tier1.exit_b();
             }
 
             other => panic!("{ctx}: unhandled GraphLease action {other:?}"),

@@ -20,6 +20,7 @@ Sizes ==
     /\ MaxGen \in Nat /\ MaxGen >= 1
     /\ MaxDepth \in Nat
     /\ 0 \notin CaptureGens
+    /\ 0 \notin Threads
     /\ CaptureGens \subseteq Nat
     /\ (Runners # {} => CaptureGens # {})
 
@@ -69,15 +70,26 @@ TypeOKCap ==
     /\ renewBlockedViolation \in BOOLEAN
 
 TypeOKGate ==
-    /\ cpActiveA \in Nat /\ cpActiveB \in Nat /\ cpWaitA \in Nat /\ cpWaitB \in Nat
+    /\ cpActiveA \in Nat /\ cpActiveB \in Nat /\ cpWaitA \in Nat /\ cpWaitB \in Nat /\ cpDeferB \in Nat
     /\ cpPreferA \in BOOLEAN
-    /\ drActiveA \in Nat /\ drActiveB \in Nat /\ drWaitA \in Nat /\ drWaitB \in Nat
+    /\ drActiveA \in Nat /\ drActiveB \in Nat /\ drWaitA \in Nat /\ drWaitB \in Nat /\ drDeferB \in Nat
     /\ drPreferA \in BOOLEAN
+    /\ devWinHolder \in Threads \cup {0}
+    /\ graphDrvHolder \in Threads \cup {0}
+    /\ grpGraphHeld \in BOOLEAN
+    /\ grpGraphMembers \in SUBSET Threads
+    /\ grpEagerHeld \in BOOLEAN
+    /\ grpEagerMembers \in SUBSET Threads
+    /\ tEagerAcq \in [Threads -> BOOLEAN]
+    /\ tDevWin \in [Threads -> BOOLEAN]
     /\ tCapDepth \in [Threads -> 0..MaxDepth]
     /\ tPlanDepth \in [Threads -> 0..MaxDepth]
+    /\ tGraphDrv \in [Threads -> BOOLEAN]
+    /\ tGraphLaunch \in [Threads -> BOOLEAN]
+    /\ tGroupGraph \in [Threads -> BOOLEAN]
+    /\ tGroupEager \in [Threads -> BOOLEAN]
     /\ tDrvDepth \in [Threads -> 0..MaxDepth]
-    /\ tSubmitActive \in [Threads -> BOOLEAN]
-    /\ lockOrderViolation \in BOOLEAN
+    /\ tWait \in [Threads -> WaitStates]
 
 LeaseIndInv ==
     /\ TypeOKLease
@@ -136,9 +148,21 @@ GateIndInv ==
     /\ TypeOKGate
     /\ ~(cpActiveA > 0 /\ cpActiveB > 0)
     /\ ~(drActiveA > 0 /\ drActiveB > 0)
-    /\ ~lockOrderViolation
-    /\ \A t \in Threads : ~(tCapDepth[t] > 0 /\ tPlanDepth[t] > 0)
-    /\ \A t \in Threads : ~(tSubmitActive[t] /\ tDrvDepth[t] > 0)
+    /\ (devWinHolder \in Threads => tDevWin[devWinHolder])
+    /\ \A t \in Threads : tDevWin[t] => devWinHolder = t
+    /\ (graphDrvHolder \in Threads => tGraphDrv[graphDrvHolder])
+    /\ \A t \in Threads : tGraphDrv[t] => graphDrvHolder = t
+    /\ (~grpGraphHeld => grpGraphMembers = {})
+    /\ (~grpEagerHeld => grpEagerMembers = {})
+    /\ \A t \in Threads : (t \in grpGraphMembers) <=> tGroupGraph[t]
+    /\ \A t \in Threads : (t \in grpEagerMembers) <=> tGroupEager[t]
+    /\ \A t \in Threads : ~(tCapDepth[t] > 0 /\ (tPlanDepth[t] > 0 \/ tGroupEager[t] \/ tEagerAcq[t]))
+    /\ \A t \in Threads : ~((tGraphLaunch[t] \/ tGroupGraph[t] \/ tGroupEager[t]) /\ tDrvDepth[t] > 0)
+    /\ \A t \in Threads : ~(tGroupGraph[t] /\ tGroupEager[t])
+    /\ \A t \in Threads : tEagerAcq[t] => ~THoldsAtOrAbove(t, 3) /\ tCapDepth[t] = 0 /\ tPlanDepth[t] = 0
+    /\ \A t \in Threads : tEagerAcq[t] => tWait[t] \in {"none", "eagerTier2A"}
+    /\ \A t \in Threads : tWait[t] = "eagerTier2A" => tEagerAcq[t]
+    /\ \A t \in Threads : tWait[t] # "none" => ~THoldsAtOrAbove(t, WaitRank(tWait[t]))
 
 IndInv ==
     /\ LeaseIndInv
@@ -168,7 +192,7 @@ LEMMA FrameCap ==
 LEMMA FrameGate ==
   ASSUME GateIndInv, UNCHANGED gateVars
   PROVE  GateIndInv'
-  BY DEF GateIndInv, TypeOKGate, gateVars
+  BY DEF GateIndInv, TypeOKGate, THoldsAtOrAbove, gateVars
 
 (***************************************************************************)
 (* Initiation: Init => IndInv                                              *)
@@ -218,7 +242,7 @@ LEMMA InitImpliesIndInv == Init => IndInv
     <2> QED
       BY <2>1, Assumptions DEF Init, CapIndInv, TypeOKCap, Sizes, WorkerKeys
   <1>4. GateIndInv
-    BY Assumptions DEF Init, GateIndInv, TypeOKGate, Sizes
+    BY Assumptions DEF Init, GateIndInv, TypeOKGate, Sizes, WaitStates, THoldsAtOrAbove, WaitRank
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
@@ -241,7 +265,42 @@ LEMMA IndInvImpliesSafety == IndInv => Safety
   <1>5. NoStaleInstallAfterCancel /\ NoUnmapWhileCaptureHoldsLease /\ RenewPreemptsColdCapture
     BY DEF IndInv, CapIndInv, NoStaleInstallAfterCancel, NoUnmapWhileCaptureHoldsLease, RenewPreemptsColdCapture
   <1>6. GateMutualExclusion /\ LockOrderAcyclic
-    BY DEF IndInv, GateIndInv, GateMutualExclusion, LockOrderAcyclic
+    <2>1. GateMutualExclusion
+      BY DEF IndInv, GateIndInv, GateMutualExclusion
+    <2>2. \A t1, t2 \in Threads : WaitsOn(t1, t2) => THoldsAtOrAbove(t2, WaitRank(tWait[t1]))
+      BY Assumptions DEF IndInv, GateIndInv, TypeOKGate, WaitsOn, THoldsAtOrAbove, WaitRank, WaitStates
+    <2>3. \A t \in Threads, r1, r2 \in 1..4 : (r1 <= r2 /\ THoldsAtOrAbove(t, r2)) => THoldsAtOrAbove(t, r1)
+      BY DEF THoldsAtOrAbove
+    <2>4. \A t \in Threads : tWait[t] # "none" => WaitRank(tWait[t]) \in 1..4
+      BY DEF IndInv, GateIndInv, TypeOKGate, WaitStates, WaitRank
+    <2>5. NoSelfWait
+      BY <2>2 DEF IndInv, GateIndInv, NoSelfWait, WaitsOn
+    <2>6. \A t1, t2 \in Threads : (WaitsOn(t1, t2) /\ tWait[t2] # "none") => WaitRank(tWait[t1]) < WaitRank(tWait[t2])
+      <3> SUFFICES ASSUME NEW t1 \in Threads, NEW t2 \in Threads, WaitsOn(t1, t2), tWait[t2] # "none"
+                   PROVE  WaitRank(tWait[t1]) < WaitRank(tWait[t2])
+        OBVIOUS
+      <3>1. WaitRank(tWait[t1]) \in 1..4 /\ WaitRank(tWait[t2]) \in 1..4
+        BY <2>4 DEF WaitsOn
+      <3>2. THoldsAtOrAbove(t2, WaitRank(tWait[t1]))
+        BY <2>2
+      <3>3. ~THoldsAtOrAbove(t2, WaitRank(tWait[t2]))
+        BY DEF IndInv, GateIndInv
+      <3> QED
+        BY <2>3, <3>1, <3>2, <3>3
+    <2>7. NoTwoCycle
+      <3> SUFFICES ASSUME NEW t1 \in Threads, NEW t2 \in Threads, WaitsOn(t1, t2), WaitsOn(t2, t1)
+                   PROVE  FALSE
+        BY DEF NoTwoCycle
+      <3>1. tWait[t1] # "none" /\ tWait[t2] # "none"
+        BY DEF WaitsOn
+      <3>2. WaitRank(tWait[t1]) < WaitRank(tWait[t2]) /\ WaitRank(tWait[t2]) < WaitRank(tWait[t1])
+        BY <2>6, <3>1
+      <3>3. WaitRank(tWait[t1]) \in 1..4 /\ WaitRank(tWait[t2]) \in 1..4
+        BY <2>4, <3>1
+      <3> QED
+        BY <3>2, <3>3
+    <2> QED
+      BY <2>1, <2>5, <2>6, <2>7 DEF IndInv, GateIndInv, LockOrderAcyclic, WaitGraphAcyclic
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6 DEF Safety
 
@@ -605,86 +664,220 @@ LEMMA CapTakeForInstallPreserves ==
     BY <1>1, <1>2 DEF IndInv
 
 (***************************************************************************)
-(* Step Preservation: Part 4 (Two-Tier Gate)                               *)
+(* Step Preservation: Part 4 (Production Gates, GroupHold & Five-Rank Wait)*)
 (***************************************************************************)
 
-LEMMA GateEnterCapturePreserves ==
-  ASSUME IndInv, NEW t \in Threads, GateEnterCapture(t)
+LEMMA GateDevWinPreserves ==
+  ASSUME IndInv, NEW t \in Threads,
+         GateBeginWaitDevWin(t) \/ GateEnterDevWin(t) \/ GateExitDevWin(t)
   PROVE  IndInv'
   <1>1. GateIndInv'
-    BY Assumptions DEF IndInv, GateIndInv, TypeOKGate, GateEnterCapture, CpCanEnterA, Design, Sizes
+    <2>1. CASE GateBeginWaitDevWin(t)
+      BY <2>1, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, GateBeginWaitDevWin
+    <2>2. CASE GateEnterDevWin(t)
+      BY <2>2, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, GateEnterDevWin
+    <2>3. CASE GateExitDevWin(t)
+      BY <2>3, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, GateExitDevWin
+    <2> QED
+      BY <2>1, <2>2, <2>3
   <1>2. LeaseIndInv' /\ LcIndInv' /\ CapIndInv'
-    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateEnterCapture
+    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateBeginWaitDevWin, GateEnterDevWin, GateExitDevWin
   <1> QED
     BY <1>1, <1>2 DEF IndInv
 
-LEMMA GateExitCapturePreserves ==
-  ASSUME IndInv, NEW t \in Threads, GateExitCapture(t)
+LEMMA GateCapturePreserves ==
+  ASSUME IndInv, NEW t \in Threads,
+         GateBeginWaitCapture(t) \/ GateEnterCapture(t) \/ GateExitCapture(t)
   PROVE  IndInv'
   <1>1. GateIndInv'
-    BY Assumptions DEF IndInv, GateIndInv, TypeOKGate, GateExitCapture, Sizes
+    <2>1. CASE GateBeginWaitCapture(t)
+      BY <2>1, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, CanTryCapture, CpCanEnterA, GateBeginWaitCapture
+    <2>2. CASE GateEnterCapture(t)
+      BY <2>2, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, CanTryCapture, CpCanEnterA, GateEnterCapture
+    <2>3. CASE GateExitCapture(t)
+      BY <2>3, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, GateExitCapture
+    <2> QED
+      BY <2>1, <2>2, <2>3
   <1>2. LeaseIndInv' /\ LcIndInv' /\ CapIndInv'
-    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateExitCapture
+    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateBeginWaitCapture, GateEnterCapture, GateExitCapture
   <1> QED
     BY <1>1, <1>2 DEF IndInv
 
-LEMMA GateEnterPlanPreserves ==
-  ASSUME IndInv, NEW t \in Threads, GateEnterPlan(t)
+LEMMA GatePlanPreserves ==
+  ASSUME IndInv, NEW t \in Threads,
+         GateBeginWaitPlan(t) \/ GateEnterPlan(t) \/ GateExitPlan(t)
   PROVE  IndInv'
   <1>1. GateIndInv'
-    BY Assumptions DEF IndInv, GateIndInv, TypeOKGate, GateEnterPlan, CpCanEnterB, Design, Sizes
+    <2>1. CASE GateBeginWaitPlan(t)
+      BY <2>1, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, CanTryPlan, CpCanEnterB, GateBeginWaitPlan
+    <2>2. CASE GateEnterPlan(t)
+      BY <2>2, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, CanTryPlan, CpCanEnterB, GateEnterPlan
+    <2>3. CASE GateExitPlan(t)
+      BY <2>3, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, GateExitPlan
+    <2> QED
+      BY <2>1, <2>2, <2>3
   <1>2. LeaseIndInv' /\ LcIndInv' /\ CapIndInv'
-    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateEnterPlan
+    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateBeginWaitPlan, GateEnterPlan, GateExitPlan
   <1> QED
     BY <1>1, <1>2 DEF IndInv
 
-LEMMA GateExitPlanPreserves ==
-  ASSUME IndInv, NEW t \in Threads, GateExitPlan(t)
+LEMMA GateGraphDrvPreserves ==
+  ASSUME IndInv, NEW t \in Threads,
+         GateBeginWaitGraphDrv(t) \/ GateEnterGraphDrv(t) \/ GateExitGraphDrv(t)
   PROVE  IndInv'
   <1>1. GateIndInv'
-    BY Assumptions DEF IndInv, GateIndInv, TypeOKGate, GateExitPlan, Sizes
+    <2>1. CASE GateBeginWaitGraphDrv(t)
+      BY <2>1, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, GateBeginWaitGraphDrv
+    <2>2. CASE GateEnterGraphDrv(t)
+      BY <2>2, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, GateEnterGraphDrv
+    <2>3. CASE GateExitGraphDrv(t)
+      BY <2>3, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, GateExitGraphDrv
+    <2> QED
+      BY <2>1, <2>2, <2>3
   <1>2. LeaseIndInv' /\ LcIndInv' /\ CapIndInv'
-    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateExitPlan
+    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateBeginWaitGraphDrv, GateEnterGraphDrv, GateExitGraphDrv
   <1> QED
     BY <1>1, <1>2 DEF IndInv
 
-LEMMA GateEnterSubmitPreserves ==
-  ASSUME IndInv, NEW t \in Threads, GateEnterSubmit(t)
+LEMMA GateGraphLaunchPreserves ==
+  ASSUME IndInv, NEW t \in Threads,
+         GateBeginWaitGraphLaunch(t) \/ GateEnterGraphLaunch(t) \/ GateExitGraphLaunch(t)
   PROVE  IndInv'
   <1>1. GateIndInv'
-    BY Assumptions DEF IndInv, GateIndInv, TypeOKGate, GateEnterSubmit, DrCanEnterA, Design, Sizes
+    <2>1. CASE GateBeginWaitGraphLaunch(t)
+      BY <2>1, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, TNeedsGraphLaunchLock, DrCanEnterA,
+                               GateBeginWaitGraphLaunch
+    <2>2. CASE GateEnterGraphLaunch(t)
+      BY <2>2, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, TNeedsGraphLaunchLock, DrCanEnterA,
+                               GateEnterGraphLaunch
+    <2>3. CASE GateExitGraphLaunch(t)
+      BY <2>3, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, GateExitGraphLaunch
+    <2> QED
+      BY <2>1, <2>2, <2>3
   <1>2. LeaseIndInv' /\ LcIndInv' /\ CapIndInv'
-    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateEnterSubmit
+    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateBeginWaitGraphLaunch, GateEnterGraphLaunch, GateExitGraphLaunch
   <1> QED
     BY <1>1, <1>2 DEF IndInv
 
-LEMMA GateExitSubmitPreserves ==
-  ASSUME IndInv, NEW t \in Threads, GateExitSubmit(t)
+LEMMA GateDriverOpPreserves ==
+  ASSUME IndInv, NEW t \in Threads,
+         GateBeginDeferDriverOp(t) \/ GateEndDeferDriverOp(t)
+         \/ GateBeginWaitDriverOp(t) \/ GateEnterDriverOp(t) \/ GateExitDriverOp(t)
   PROVE  IndInv'
   <1>1. GateIndInv'
-    BY Assumptions DEF IndInv, GateIndInv, TypeOKGate, GateExitSubmit, Sizes
+    <2>1. CASE GateBeginDeferDriverOp(t)
+      BY <2>1, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, CanTryDriverOp, DrShouldDeferB,
+                               GateBeginDeferDriverOp
+    <2>2. CASE GateEndDeferDriverOp(t)
+      BY <2>2, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, DrShouldDeferB, GateEndDeferDriverOp
+    <2>3. CASE GateBeginWaitDriverOp(t)
+      BY <2>3, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, CanTryDriverOp, DrCanEnterB, DrShouldDeferB,
+                               GateBeginWaitDriverOp
+    <2>4. CASE GateEnterDriverOp(t)
+      BY <2>4, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, CanTryDriverOp, DrCanEnterB, DrShouldDeferB,
+                               GateEnterDriverOp
+    <2>5. CASE GateExitDriverOp(t)
+      BY <2>5, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, GateExitDriverOp
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4, <2>5
   <1>2. LeaseIndInv' /\ LcIndInv' /\ CapIndInv'
-    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateExitSubmit
+    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateBeginDeferDriverOp, GateEndDeferDriverOp,
+                                         GateBeginWaitDriverOp, GateEnterDriverOp, GateExitDriverOp
   <1> QED
     BY <1>1, <1>2 DEF IndInv
 
-LEMMA GateEnterDriverOpPreserves ==
-  ASSUME IndInv, NEW t \in Threads, GateEnterDriverOp(t)
+LEMMA GateGroupGraphPreserves ==
+  ASSUME IndInv, NEW t \in Threads,
+         GateBeginWaitGroupGraph(t) \/ GateAcquireGroupGraph(t)
+         \/ GateJoinGroupGraph(t) \/ GateLeaveGroupGraph(t)
   PROVE  IndInv'
   <1>1. GateIndInv'
-    BY Assumptions DEF IndInv, GateIndInv, TypeOKGate, GateEnterDriverOp, DrCanEnterB, Design, Sizes
+    <2>1. CASE GateBeginWaitGroupGraph(t)
+      BY <2>1, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, CanAcquireGroupGraph, DrCanEnterA,
+                               GateBeginWaitGroupGraph
+    <2>2. CASE GateAcquireGroupGraph(t)
+      BY <2>2, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, CanAcquireGroupGraph, DrCanEnterA,
+                               GateAcquireGroupGraph
+    <2>3. CASE GateJoinGroupGraph(t)
+      BY <2>3, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, CanJoinGroupGraph, GateJoinGroupGraph
+    <2>4. CASE GateLeaveGroupGraph(t)
+      BY <2>4, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, GateLeaveGroupGraph
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4
   <1>2. LeaseIndInv' /\ LcIndInv' /\ CapIndInv'
-    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateEnterDriverOp
+    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateBeginWaitGroupGraph, GateAcquireGroupGraph,
+                                         GateJoinGroupGraph, GateLeaveGroupGraph
   <1> QED
     BY <1>1, <1>2 DEF IndInv
 
-LEMMA GateExitDriverOpPreserves ==
-  ASSUME IndInv, NEW t \in Threads, GateExitDriverOp(t)
+LEMMA GateGroupEagerPreserves ==
+  ASSUME IndInv, NEW t \in Threads,
+         GateBeginWaitGroupEagerT1(t) \/ GateAcquireGroupEagerT1(t)
+         \/ GateBeginWaitGroupEagerT2(t) \/ GateAcquireGroupEagerT2(t)
+         \/ GateJoinGroupEager(t) \/ GateLeaveGroupEager(t)
   PROVE  IndInv'
   <1>1. GateIndInv'
-    BY Assumptions DEF IndInv, GateIndInv, TypeOKGate, GateExitDriverOp, Sizes
+    <2>1. CASE GateBeginWaitGroupEagerT1(t)
+      BY <2>1, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, CanAcquireGroupEager, CpCanEnterB,
+                               GateBeginWaitGroupEagerT1
+    <2>2. CASE GateAcquireGroupEagerT1(t)
+      BY <2>2, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, CanAcquireGroupEager, CpCanEnterB,
+                               GateAcquireGroupEagerT1
+    <2>3. CASE GateBeginWaitGroupEagerT2(t)
+      BY <2>3, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, DrCanEnterA, GateBeginWaitGroupEagerT2
+    <2>4. CASE GateAcquireGroupEagerT2(t)
+      BY <2>4, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, DrCanEnterA, GateAcquireGroupEagerT2
+    <2>5. CASE GateJoinGroupEager(t)
+      BY <2>5, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, CanJoinGroupEager, GateJoinGroupEager
+    <2>6. CASE GateLeaveGroupEager(t)
+      BY <2>6, Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                               THoldsAtOrAbove, GateLeaveGroupEager
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6
   <1>2. LeaseIndInv' /\ LcIndInv' /\ CapIndInv'
-    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateExitDriverOp
+    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateBeginWaitGroupEagerT1, GateAcquireGroupEagerT1,
+                                         GateBeginWaitGroupEagerT2, GateAcquireGroupEagerT2,
+                                         GateJoinGroupEager, GateLeaveGroupEager
+  <1> QED
+    BY <1>1, <1>2 DEF IndInv
+
+LEMMA GateReleaseGroupPreserves ==
+  ASSUME IndInv, GateReleaseGroupGraph \/ GateReleaseGroupEager
+  PROVE  IndInv'
+  <1>1. GateIndInv'
+    BY Assumptions DEF IndInv, GateIndInv, TypeOKGate, Design, Sizes, WaitStates, WaitRank,
+                       THoldsAtOrAbove, GateReleaseGroupGraph, GateReleaseGroupEager
+  <1>2. LeaseIndInv' /\ LcIndInv' /\ CapIndInv'
+    BY FrameLease, FrameLc, FrameCap DEF IndInv, GateReleaseGroupGraph, GateReleaseGroupEager
   <1> QED
     BY <1>1, <1>2 DEF IndInv
 
@@ -729,17 +922,26 @@ LEMMA NextPreservesIndInv == IndInv /\ [Next]_vars => IndInv'
     <2>14. CASE \E g \in CaptureGens, k \in WorkerKeys : CapTakeForInstall(g, k)
       BY <2>14, CapTakeForInstallPreserves
     <2>15. CASE \E t \in Threads :
-                  GateEnterCapture(t) \/ GateExitCapture(t)
-                  \/ GateEnterPlan(t) \/ GateExitPlan(t)
-                  \/ GateEnterSubmit(t) \/ GateExitSubmit(t)
-                  \/ GateEnterDriverOp(t) \/ GateExitDriverOp(t)
-      BY <2>15, GateEnterCapturePreserves, GateExitCapturePreserves,
-                GateEnterPlanPreserves, GateExitPlanPreserves,
-                GateEnterSubmitPreserves, GateExitSubmitPreserves,
-                GateEnterDriverOpPreserves, GateExitDriverOpPreserves
+                  GateBeginWaitDevWin(t) \/ GateEnterDevWin(t) \/ GateExitDevWin(t)
+                  \/ GateBeginWaitCapture(t) \/ GateEnterCapture(t) \/ GateExitCapture(t)
+                  \/ GateBeginWaitPlan(t) \/ GateEnterPlan(t) \/ GateExitPlan(t)
+                  \/ GateBeginWaitGraphDrv(t) \/ GateEnterGraphDrv(t) \/ GateExitGraphDrv(t)
+                  \/ GateBeginWaitGraphLaunch(t) \/ GateEnterGraphLaunch(t) \/ GateExitGraphLaunch(t)
+                  \/ GateBeginDeferDriverOp(t) \/ GateEndDeferDriverOp(t)
+                  \/ GateBeginWaitDriverOp(t) \/ GateEnterDriverOp(t) \/ GateExitDriverOp(t)
+                  \/ GateBeginWaitGroupGraph(t) \/ GateAcquireGroupGraph(t)
+                  \/ GateJoinGroupGraph(t) \/ GateLeaveGroupGraph(t)
+                  \/ GateBeginWaitGroupEagerT1(t) \/ GateAcquireGroupEagerT1(t)
+                  \/ GateBeginWaitGroupEagerT2(t) \/ GateAcquireGroupEagerT2(t)
+                  \/ GateJoinGroupEager(t) \/ GateLeaveGroupEager(t)
+      BY <2>15, GateDevWinPreserves, GateCapturePreserves, GatePlanPreserves,
+                GateGraphDrvPreserves, GateGraphLaunchPreserves, GateDriverOpPreserves,
+                GateGroupGraphPreserves, GateGroupEagerPreserves
+    <2>16. CASE GateReleaseGroupGraph \/ GateReleaseGroupEager
+      BY <2>16, GateReleaseGroupPreserves
     <2> QED
       BY <1>2, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9,
-         <2>10, <2>11, <2>12, <2>13, <2>14, <2>15 DEF Next
+         <2>10, <2>11, <2>12, <2>13, <2>14, <2>15, <2>16 DEF Next
   <1> QED
     BY <1>1, <1>2
 
