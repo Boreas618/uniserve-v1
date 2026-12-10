@@ -15,11 +15,13 @@ use crate::observation::record::Recorder;
 use crate::updates::Updater;
 use crate::updates::observe::{Observer, span as observe_span};
 
-/// The checkpoint/switchover formats this build writes and reads. Format 5 carries CRIU-style
+/// The checkpoint/switchover formats this build writes and reads. Format 6 carries CRIU-style
 /// [`service::Checkpointable`] snapshots with explicit [`service::FdTable`] descriptor slot
-/// indices under a supervisor shell (`service::shell`). A daemon of an earlier format cannot cross
-/// directly into this format: a node enters format 5 by a fresh start.
-pub(crate) const FORMATS: service::Versions = service::Versions::new(5, 5);
+/// indices, unified [`service::HandoverReply`] responses, and unified [`JobSnapshot`] job media
+/// (`Descriptor` for in-place succession, `Bytes` for cross-host leader switchover) under a
+/// supervisor shell (`service::shell`). A daemon of an earlier format cannot cross directly into
+/// this format: a node enters format 6 by a fresh start.
+pub(crate) const FORMATS: service::Versions = service::Versions::new(6, 6);
 
 /// Wire payload sent from the old leader to the target member during a planned leader switchover
 /// (`Leadership.tla`, `Handover.tla`).
@@ -40,7 +42,7 @@ pub(crate) struct SwitchoverPayload {
     pub(crate) adapters: std::collections::BTreeMap<String, Adapter>,
     pub(crate) admissions_paused: bool,
     /// Polled background jobs carried across the host move (`Handover.tla`).
-    pub(crate) jobs: Vec<SwitchoverJob>,
+    pub(crate) jobs: Vec<super::checkpoint::JobSnapshot>,
     /// Deployment Storage Server peer secret, if issued.
     pub(crate) peer_secret: Option<[u8; 32]>,
     /// Engine interface versions spoken by the active engines.
@@ -66,61 +68,6 @@ pub(crate) struct SwitchoverReplica {
     pub(crate) asleep: bool,
     pub(crate) sleep_paused: bool,
     pub(crate) unavailable: Vec<proto::admin::Unavailable>,
-}
-
-/// One polled background job carried by value across hosts inside [`SwitchoverPayload`].
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct SwitchoverJob {
-    pub(crate) record: Vec<u8>,
-    pub(crate) media: Option<(String, Vec<u8>)>,
-    pub(crate) started_ns: Option<u64>,
-    pub(crate) stream: Option<crate::leader::jobs::ResumeToken>,
-}
-
-/// Serializes `jobs` for cross-host leader switchover by copying their media bytes.
-pub(crate) fn serialize_switchover_jobs(
-    kept: Vec<crate::leader::jobs::SavedJob>,
-) -> Vec<SwitchoverJob> {
-    kept.into_iter()
-        .map(|job| SwitchoverJob {
-            record: prost::Message::encode_to_vec(&job.record),
-            media: job
-                .media
-                .map(|media| (media.content_type, media.bytes.bytes().to_vec())),
-            started_ns: job.started_ns,
-            stream: job.stream,
-        })
-        .collect()
-}
-
-/// Rebuilds [`crate::leader::jobs::SavedJob`] records from a cross-host [`SwitchoverPayload`].
-pub(crate) fn restore_switchover_jobs(
-    jobs: Vec<SwitchoverJob>,
-) -> anyhow::Result<Vec<crate::leader::jobs::SavedJob>> {
-    jobs.into_iter()
-        .map(|job| {
-            let record: proto::request::wire::JobRecord =
-                prost::Message::decode(&job.record[..])
-                    .context("reading a switchover job record")?;
-            let media = match job.media {
-                Some((content_type, bytes)) => {
-                    let mapped = proto::media::MappedMedia::copy(&bytes)
-                        .with_context(|| format!("copying media of job `{}`", record.id))?;
-                    Some(crate::leader::jobs::Media {
-                        content_type,
-                        bytes: Arc::new(mapped),
-                    })
-                }
-                None => None,
-            };
-            Ok(crate::leader::jobs::SavedJob {
-                record,
-                media,
-                started_ns: job.started_ns,
-                stream: job.stream,
-            })
-        })
-        .collect()
 }
 
 /// Encodes a [`SwitchoverPayload`] as MessagePack bytes.

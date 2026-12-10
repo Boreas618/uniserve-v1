@@ -355,6 +355,10 @@ impl Node {
                 unavailable: replica.unavailable.clone(),
             })
             .collect();
+        let jobs = match checkpoint::save_jobs(kept_jobs, None) {
+            Ok(jobs) => jobs,
+            Err(error) => return rollback(format!("{error:#}")).await,
+        };
         let payload = checkpoint::SwitchoverPayload {
             format: checkpoint::FORMATS.newest(),
             deployment: self.deployment.clone(),
@@ -367,7 +371,7 @@ impl Node {
             replicas,
             adapters: leader.adapters_snapshot(),
             admissions_paused: was_paused,
-            jobs: checkpoint::serialize_switchover_jobs(kept_jobs),
+            jobs,
             peer_secret: target_info.peer_secret,
             spoken,
             highest_epoch: leader.epochs().highest_epoch(),

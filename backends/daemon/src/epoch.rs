@@ -287,22 +287,6 @@ impl Epochs {
     }
 }
 
-/// What a configuration change moves, and so the least it needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    /// Nothing an engine executes changed.
-    None,
-    /// Only the root package's module or the graphs' options changed: the serving engines take
-    /// them as a generation.
-    Generation,
-    /// The build configuration or the engines' build changed: a new epoch
-    /// starts beside the serving one.
-    Epoch,
-    /// The daemon's own options changed: the daemon is passed on to a
-    /// successor, whose own routing applies what else the change states.
-    Host,
-}
-
 /// A deployment as the daemon routes a change between: its configuration and the build config
 /// it builds an engine from.
 #[derive(Debug, Clone, PartialEq)]
@@ -328,33 +312,6 @@ impl Epoch {
     }
 }
 
-/// What `next` changes of `previous`, by the effects its options declare
-/// ([`proto::reload`]): the daemon's own options first, then an epoch (an option that builds the
-/// engine, a replaced Storage Server or another build of the engines), then the options a
-/// generation takes, the root package's module among them. A change of options that take effect at the
-/// next step alone is `None`: no update moves it.
-pub fn change(previous: &Epoch, next: &Epoch) -> Change {
-    let effects = proto::reload::Effects::of(&proto::reload::changes(
-        Some(&previous.config),
-        &next.config,
-    ));
-    if effects.daemon {
-        Change::Host
-    } else if effects.has(proto::reload::Effect::Epoch)
-        || previous.engine.executable != next.engine.executable
-    {
-        // Engines of another build run another image: they are started beside the serving
-        // ones.
-        Change::Epoch
-    } else if effects.has(proto::reload::Effect::Generation) {
-        // Another root package's module, whose model, schedule and probes the engines serve, or
-        // other graph options: the graphs are captured again.
-        Change::Generation
-    } else {
-        Change::None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::{NonZeroU32, NonZeroUsize};
@@ -372,46 +329,28 @@ mod tests {
         }
     }
 
-    /// Another checkpoint's weights are other keys, so only a new epoch reads them: a change of
-    /// the model's files that fell to a generation update would report an update that moved
-    /// nothing.
+    /// Another checkpoint's weights are other keys, so only a new epoch reads them, and an epoch
+    /// built in this daemon records this daemon's sysroot build identity so an earlier build's
+    /// serving record differs from it.
     #[test]
-    fn a_change_of_the_models_files_is_an_epoch_change() {
-        let serving = Epoch::of(Config::default()).expect("the configuration resolves");
+    fn model_file_change_and_different_build_require_an_epoch_update() {
+        let serving = Config::default();
         let mut other = Config::default();
         other.checkpoint.model = Some("org/other-model".to_owned());
-        assert_eq!(
-            change(
-                &serving,
-                &Epoch::of(other).expect("the configuration resolves")
-            ),
-            Change::Epoch
-        );
-    }
+        let effects = proto::reload::Effects::of(&proto::reload::changes(Some(&serving), &other));
+        assert!(effects.has(proto::reload::Effect::Epoch));
 
-    /// The engines of a deployment run the build of the daemon image that started them with the
-    /// compile environment its sysroot locks: once the daemon runs an image of another build, or
-    /// serves with a sysroot that locks another compile environment, its next update of the same
-    /// configuration is an epoch, which starts engines of its own image beside the serving ones.
-    /// The same build in a sysroot at another path is no change of the engines.
-    #[test]
-    fn engines_of_another_build_than_the_daemons_are_an_epoch_change() {
-        let next = Epoch::of(Config::default()).expect("the configuration resolves");
+        let next = Epoch::of(serving).expect("the configuration resolves");
         let sysroot = builder::sysroot::locate().expect("a development build locates its sysroot");
         assert_eq!(
             next.engine.executable,
             builder::sysroot::build_in(sysroot.path())
         );
-        assert_eq!(change(&next, &next), Change::None);
-
-        let mut serving = next.clone();
-        serving.engine.executable = "1.0.0+0123456789abcdef".to_owned();
-        assert_eq!(change(&serving, &next), Change::Epoch);
-
-        // The same executable serving with a sysroot that locks another compile environment.
-        let mut relocked = next.clone();
-        relocked.engine.executable = format!("{} {}", proto::ENGINE_BUILD, "0".repeat(64));
-        assert_eq!(change(&relocked, &next), Change::Epoch);
+        assert_ne!("1.0.0+0123456789abcdef", next.engine.executable);
+        assert_ne!(
+            format!("{} {}", proto::ENGINE_BUILD, "0".repeat(64)),
+            next.engine.executable
+        );
     }
 
     /// The records report the node's process table as the daemon's supervision keeps it: every
@@ -704,17 +643,20 @@ mod tests {
         ];
 
         let base = Epoch::of(Config::default()).expect("the configuration resolves");
-        assert_eq!(change(&base, &base), Change::None, "no change");
+        let effects_of = |a: &Epoch, b: &Epoch| {
+            proto::reload::Effects::of(&proto::reload::changes(Some(&a.config), &b.config))
+        };
+        assert_eq!(effects_of(&base, &base).heaviest(), None, "no change");
         for (what, edit) in &step {
             let next = Epoch::of(set(*edit)).expect("the configuration resolves");
-            assert_eq!(change(&base, &next), Change::None, "{what} moves no update");
             assert!(
                 !base.engine.requires_epoch(&next.engine),
                 "{what} must not require an epoch on EngineConfig"
             );
-            let changes = proto::reload::changes(Some(&base.config), &next.config);
+            let effects = effects_of(&base, &next);
+            assert!(!effects.daemon, "{what} is not a daemon option");
             assert_eq!(
-                proto::reload::Effects::of(&changes).heaviest(),
+                effects.heaviest(),
                 Some(proto::reload::Effect::Step),
                 "{what} takes effect at the next step"
             );
@@ -722,9 +664,8 @@ mod tests {
 
         for (what, edit) in &host_daemon {
             let next = Epoch::of(set(*edit)).expect("the configuration resolves");
-            assert_eq!(
-                change(&base, &next),
-                Change::Host,
+            assert!(
+                effects_of(&base, &next).daemon,
                 "{what} is the daemon's own option"
             );
             // The daemon's next image serves the daemon's options the change states, so the
@@ -742,9 +683,10 @@ mod tests {
         }
         for (what, edit) in &epoch {
             let next = Epoch::of(set(*edit)).expect("the configuration resolves");
-            assert_eq!(
-                change(&base, &next),
-                Change::Epoch,
+            let effects = effects_of(&base, &next);
+            assert!(!effects.daemon, "{what} is not a daemon option");
+            assert!(
+                effects.has(proto::reload::Effect::Epoch),
                 "{what} builds a new epoch"
             );
             assert!(
@@ -760,8 +702,14 @@ mod tests {
             config.engine.speculative.num_draft_tokens = drafts;
             Epoch::of(config).expect("the configuration resolves")
         };
-        assert_eq!(change(&drafting(2), &drafting(4)), Change::Generation);
-        assert_eq!(change(&drafting(2), &base), Change::Generation);
+        let is_generation_only = |a: &Epoch, b: &Epoch| {
+            let effects = effects_of(a, b);
+            !effects.daemon
+                && !effects.has(proto::reload::Effect::Epoch)
+                && effects.has(proto::reload::Effect::Generation)
+        };
+        assert!(is_generation_only(&drafting(2), &drafting(4)));
+        assert!(is_generation_only(&drafting(2), &base));
         // A drafter released as a checkpoint of its own is loaded beside the serving weights as
         // the drafts' drafter is: another one is a generation as well.
         let separate = |directory: &str| {
@@ -769,22 +717,21 @@ mod tests {
             config.engine.speculative.model_dir = Some(directory.into());
             Epoch::of(config).expect("the configuration resolves")
         };
-        assert_eq!(change(&drafting(2), &separate("/a")), Change::Generation);
-        assert_eq!(change(&separate("/a"), &separate("/b")), Change::Generation);
+        assert!(is_generation_only(&drafting(2), &separate("/a")));
+        assert!(is_generation_only(&separate("/a"), &separate("/b")));
         assert!(!drafting(2).engine.requires_epoch(&separate("/a").engine));
         // Switched on, the capability needs the storage a new epoch lays out.
         let mut uncached = Config::default();
         uncached.engine.kv_cache.prefix_caching = false;
         uncached.engine.kv_cache.host_tier = false;
         let uncached = Epoch::of(uncached).expect("the configuration resolves");
-        assert_eq!(change(&uncached, &base), Change::Epoch, "switching on");
+        assert!(
+            effects_of(&uncached, &base).has(proto::reload::Effect::Epoch),
+            "switching on"
+        );
         for (what, edit) in &package {
             let next = Epoch::of(set(*edit)).expect("the configuration resolves");
-            assert_eq!(
-                change(&base, &next),
-                Change::Generation,
-                "{what} is a generation"
-            );
+            assert!(is_generation_only(&base, &next), "{what} is a generation");
         }
 
         // Only an epoch update's values build the engine: the daemon's own

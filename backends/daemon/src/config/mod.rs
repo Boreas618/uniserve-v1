@@ -727,7 +727,8 @@ fn chat(config: &ChatConfig) -> anyhow::Result<hlse::processor::ChatOptions> {
 /// The engines' build is the one this daemon's image starts with this daemon's sysroot
 /// ([`builder::sysroot::engine_build`]): a daemon starts every engine from its own image, in its
 /// own environment. An epoch a daemon of another image or sysroot started states the build its
-/// engines reported, so a configuration of this build differs from it (`epoch::change`).
+/// engines reported, so a configuration of this build differs from it and triggers an epoch
+/// update.
 pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineConfig> {
     let engine_host = config
         .placement

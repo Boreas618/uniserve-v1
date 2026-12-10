@@ -40,7 +40,7 @@ use super::wal::Wal;
 use crate::config::{Config, Stated};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
-use crate::epoch::{Change, Epoch};
+use crate::epoch::Epoch;
 use crate::updates::UpdateError;
 use crate::updates::change::{Convergence, Serving, Sides};
 use crate::updates::interference::{InterferenceBaseline, control as throttle_control};
@@ -640,8 +640,8 @@ impl Leader {
                 return Ok(Convergence::InPlace);
             }
         }
-        let named = crate::epoch::change(&deployment(&current)?, &deployment(&target)?);
-        if named == Change::Host {
+        let effects = Effects::of(&changes);
+        if effects.daemon {
             return self
                 .apply_in_place(target, stated, checkpoints, revision)
                 .await;
@@ -655,13 +655,14 @@ impl Leader {
                 .apply_in_place(target, stated, checkpoints, revision)
                 .await;
         };
-        let form = if named == Change::Epoch || record.config.executable != next.engine.executable {
-            Effect::Epoch
-        } else if takes_generation(&changes) || graphs_move(&record.config, &next.engine) {
-            Effect::Generation
-        } else {
-            return Box::pin(self.apply_in_place(target, stated, checkpoints, revision)).await;
-        };
+        let form =
+            if effects.has(Effect::Epoch) || record.config.executable != next.engine.executable {
+                Effect::Epoch
+            } else if takes_generation(&changes) || graphs_move(&record.config, &next.engine) {
+                Effect::Generation
+            } else {
+                return Box::pin(self.apply_in_place(target, stated, checkpoints, revision)).await;
+            };
         if !force && let Some(mark) = self.updates.unavailable(&next) {
             return Err(UpdateError::Refused(format!(
                 "the configuration was rolled back from epoch {} ({}); apply it again with force",
