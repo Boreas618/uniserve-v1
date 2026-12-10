@@ -120,7 +120,7 @@ pub(super) fn return_peer_borrowed_segments(
     // never cap writable `kv_rw` at or below its active `running_reach` while requests run, or
     // active decode freezes with zero free slots and deadlocks the serial operations thread.
     let peer_tail = ask(std::slice::from_ref(peer_inbox), |reply| {
-        Message::InspectTail(info.peer_region, target_peer_units, Vec::new(), reply)
+        Message::InspectTail(info.peer_region, target_peer_units, reply)
     })?
     .into_iter()
     .next();
@@ -529,22 +529,17 @@ pub(super) fn offload_tail_unheld(
     region: u8,
     kept: u32,
     tail: &crate::scheduler::TailState,
-    unheld_keys: &[storage::Key],
 ) -> Result<bool> {
     if ctx.is_cancelled() {
         return Ok(false);
     }
-    let has_hosted_blocks = tail.hosted_by_class.iter().any(|&blocks| blocks > 0);
-    if tail.reach <= kept
-        || (tail.past_unowned == 0 && unheld_keys.is_empty())
-        || (!has_hosted_blocks && unheld_keys.is_empty())
-    {
+    if tail.reach <= kept || tail.past_unowned == 0 {
         return Ok(true);
     }
 
     let offload_started = Instant::now();
     let demoted = ask(std::slice::from_ref(inbox), |reply| {
-        Message::DemoteUnheld(region, unheld_keys.to_vec(), reply)
+        Message::DemoteUnheld(region, kept, reply)
     })?
     .into_iter()
     .next()

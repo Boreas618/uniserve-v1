@@ -482,7 +482,7 @@ fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
 
     // Queue 2 class-0 stores: `gpu_a` submits immediately, `gpu_b` stays queued in `pending_stores`.
     let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(0, vec![gpu_a, gpu_b], demote_tx));
+    sched.apply(Message::DemoteUnheld(0, 0, demote_tx));
     sched.pair.post().unwrap();
     let reqs_before_detach = drain_requests(&mut pool);
     assert!(
@@ -786,7 +786,7 @@ fn background_store_copy_piggybacks_on_active_decode_and_carries_when_idle() {
     let _ = drain_requests(&mut pool);
 
     let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(0, vec![key], demote_tx));
+    sched.apply(Message::DemoteUnheld(0, 0, demote_tx));
     sched.step();
     let store_id = drain_requests(&mut pool)
         .into_iter()
@@ -1119,37 +1119,39 @@ fn demote_unheld_and_inspect_tail_filter_superseded_and_tail_blocks() {
     assert!(sched.blocks.catalogue.is_superseded(id_superseded));
     assert!(sched.blocks.catalogue.is_tail(id_tail));
 
-    let (inspect_tx, inspect_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::InspectTail(
-        0,
-        0,
-        vec![snap_live, snap_superseded, kv_tail],
-        inspect_tx,
-    ));
+    let (inspect0_tx, inspect0_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::InspectTail(0, 0, inspect0_tx));
+    let (inspect1_tx, inspect1_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::InspectTail(1, 0, inspect1_tx));
     sched.step();
-    let tail_state = inspect_rx
+    let tail_state_0 = inspect0_rx
         .try_recv()
-        .expect("InspectTail replies immediately");
+        .expect("InspectTail(region 0) replies immediately");
+    let tail_state_1 = inspect1_rx
+        .try_recv()
+        .expect("InspectTail(region 1) replies immediately");
     assert_eq!(
-        tail_state.tail_by_class.get(1).copied(),
+        tail_state_1.tail_by_class.get(1).copied(),
         Some(1),
         "only live full snapshot should count in tail_by_class[1]: {:?}",
-        tail_state.tail_by_class
+        tail_state_1.tail_by_class
     );
     assert_eq!(
-        tail_state.tail_by_class.first().copied(),
-        Some(0),
+        tail_state_0.tail_by_class.first().copied().unwrap_or(0),
+        0,
         "sub-block tail must be excluded from tail_by_class[0]: {:?}",
-        tail_state.tail_by_class
+        tail_state_0.tail_by_class
     );
 
+    let (demote0_tx, demote0_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(0, 0, demote0_tx));
     let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(
-        0,
-        vec![snap_live, snap_superseded, kv_tail],
-        demote_tx,
-    ));
+    sched.apply(Message::DemoteUnheld(1, 0, demote_tx));
     sched.step();
+    let demoted0 = demote0_rx
+        .try_recv()
+        .expect("DemoteUnheld(region 0) replies immediately after reclaiming sub-block tail");
+    assert_eq!(demoted0.blocks, 0);
     let reqs = drain_requests(&mut pool);
     let mut stored_keys = Vec::new();
     let mut evicted_keys = Vec::new();
@@ -1239,11 +1241,7 @@ fn demote_unheld_and_inspect_tail_filter_superseded_and_tail_blocks() {
     sched_nohost.blocks.catalogue.supersede(id_sup_2);
 
     let (demote_tx2, demote_rx2) = crossbeam_channel::bounded(1);
-    sched_nohost.apply(Message::DemoteUnheld(
-        0,
-        vec![snap_live_2, snap_superseded_2],
-        demote_tx2,
-    ));
+    sched_nohost.apply(Message::DemoteUnheld(1, 0, demote_tx2));
     sched_nohost.step();
     let nohost_reqs = drain_requests(&mut pool_nohost);
     assert!(
@@ -1419,7 +1417,7 @@ fn demote_unheld_offloads_large_batch_within_copy_budget() {
     );
 
     let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(0, keys.clone(), demote_tx));
+    sched.apply(Message::DemoteUnheld(0, 0, demote_tx));
     assert!(
         demote_rx.try_recv().is_err(),
         "DemoteUnheld must not reply before all stores complete"
@@ -1605,7 +1603,7 @@ fn demote_unheld_falls_back_to_reclaim_on_host_shortage_and_fast_circuits_class(
     assert_eq!(sched.blocks.catalogue.len(), 70);
 
     let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(0, keys, demote_tx));
+    sched.apply(Message::DemoteUnheld(0, 0, demote_tx));
     sched.pair.post().unwrap();
 
     // First batch submits 32 keys (`copy_budget`); simulate a 100%-full host region (`Shortage`).
@@ -2284,12 +2282,10 @@ fn store_shortage_fast_circuits_only_the_failing_group_bucket() {
         ],
     );
 
-    let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(
-        0,
-        vec![g0_a, g0_b, g1_a, g1_b],
-        demote_tx,
-    ));
+    let (demote_tx0, _demote_rx0) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(0, 0, demote_tx0));
+    let (demote_tx1, _demote_rx1) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(1, 0, demote_tx1));
     sched.pair.post().unwrap();
     let submitted = drain_requests(&mut pool);
     let g0_store_id = submitted

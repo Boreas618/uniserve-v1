@@ -130,14 +130,84 @@ pub(in crate::scheduler) struct Bound {
 }
 
 impl Scheduler {
-    /// `Message::InspectTail`: inspects occupancy past `units` on `region`, classifying the
-    /// authoritative unheld tail keys reported by the buffer pool into per-class counts so
-    /// switch-time reclaim sizes temporary host registration strictly to the tail.
+    /// Authoritative unheld published block candidates on `region` when `units == 0` or
+    /// `past_unowned > 0`: partitions unheld blocks belonging to context classes whose
+    /// cache-owning arena matches `region` into directly-reclaimable superseded checkpoints /
+    /// sub-block tails and live full blocks not yet resident in the host tier, in LRU order.
+    pub(in crate::scheduler) fn region_unheld_tail_candidates(
+        &self,
+        region: u8,
+        units: u32,
+        past_unowned: Option<usize>,
+    ) -> (Vec<usize>, Vec<(usize, Key, u8)>) {
+        let arena = u32::from(region);
+        if units > 0 {
+            let past = past_unowned.unwrap_or_else(|| {
+                let bytes = u64::from(units).saturating_mul(self.part(arena));
+                let running = self.running_owners();
+                self.allocator.past_unowned_in(arena, bytes, running.keys())
+            });
+            if past == 0 {
+                return (Vec::new(), Vec::new());
+            }
+        }
+        let mut eligible: Vec<(usize, u8)> = Vec::new();
+        for (group_idx, group) in self.groups.iter().enumerate() {
+            for &class in &self.arenas.contexts {
+                if group
+                    .regions(class)
+                    .last()
+                    .is_some_and(|&r| self.arena(r) == arena)
+                {
+                    eligible.push((group_idx, class));
+                }
+            }
+        }
+        if eligible.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let contexts = self.serving.contexts();
+        let mut reclaims = Vec::new();
+        let mut live = Vec::new();
+        let mut seen: HashSet<Key, FastBuildHasher> = HashSet::default();
+        for (group_idx, class) in eligible {
+            for (block, key) in self.blocks.catalogue.unheld_lru_entries(class) {
+                let digest = hlse_core::key::Key(key.0);
+                if contexts
+                    .shared_entry(group_idx, &digest)
+                    .is_none_or(|shared| shared.id != Some(block))
+                {
+                    continue;
+                }
+                if self
+                    .handoff
+                    .adopted_holders
+                    .effective_holder_count(contexts, group_idx, &key)
+                    != 0
+                    || !seen.insert(key)
+                {
+                    continue;
+                }
+                if self.blocks.catalogue.is_superseded(block)
+                    || self.blocks.catalogue.is_tail(block)
+                {
+                    reclaims.push(block);
+                } else if !contexts.has_tier_block(&digest) {
+                    live.push((block, key, class));
+                }
+            }
+        }
+        (reclaims, live)
+    }
+
+    /// `Message::InspectTail`: inspects occupancy past `units` on `region` using the scheduler's
+    /// own allocator and published block catalogue, classifying unheld full blocks not yet in the
+    /// host tier into per-class counts.
     pub(in crate::scheduler) fn inspect_tail(
         &self,
         region: u8,
         units: u32,
-        unheld_keys: &[Key],
         reply: Sender<TailState>,
     ) {
         let arena = u32::from(region);
@@ -202,47 +272,17 @@ impl Scheduler {
             resident_by_class.pop();
         }
 
-        // Classify only the authoritative `unheld_keys` reported by the buffer pool via O(1)
-        // `Contexts` lookups instead of scanning the entire resident catalogue.
+        // Classify unheld live full blocks on `region` not yet stored in the host tier using the
+        // scheduler's own catalogue LRU order.
+        let (_, live_unheld) =
+            self.region_unheld_tail_candidates(region, units, Some(past_unowned));
         let mut tail_by_class: Vec<u32> = Vec::new();
-        if !unheld_keys.is_empty() {
-            let mut seen_tail: HashSet<Key, FastBuildHasher> =
-                HashSet::with_capacity_and_hasher(unheld_keys.len(), FastBuildHasher);
-            for &key in unheld_keys {
-                if !seen_tail.insert(key) {
-                    continue;
-                }
-                let digest = hlse_core::key::Key(key.0);
-                if contexts.has_tier_block(&digest) {
-                    continue;
-                }
-                for group in 0..self.groups.len() {
-                    let Some(shared) = contexts.shared_entry(group, &digest) else {
-                        continue;
-                    };
-                    let Some(block) = shared.id else {
-                        continue;
-                    };
-                    let Some(&class) = self.arenas.contexts.get(shared.ctx) else {
-                        continue;
-                    };
-                    if !self.blocks.catalogue.is_superseded(block)
-                        && !self.blocks.catalogue.is_tail(block)
-                        && self
-                            .handoff
-                            .adopted_holders
-                            .effective_holder_count(contexts, group, &key)
-                            == 0
-                    {
-                        let idx = usize::from(class);
-                        if tail_by_class.len() <= idx {
-                            tail_by_class.resize(idx + 1, 0);
-                        }
-                        tail_by_class[idx] = tail_by_class[idx].saturating_add(1);
-                        break;
-                    }
-                }
+        for (_, _, class) in live_unheld {
+            let idx = usize::from(class);
+            if tail_by_class.len() <= idx {
+                tail_by_class.resize(idx + 1, 0);
             }
+            tail_by_class[idx] = tail_by_class[idx].saturating_add(1);
         }
         let import_bytes: u64 = self
             .handoff
