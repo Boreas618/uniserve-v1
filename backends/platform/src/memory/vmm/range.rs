@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use super::handle::{OwnedAllocationHandle, Protection};
 use super::physical::count_created;
 use crate::driver::{driver, in_context, reserve_addresses};
-use crate::regions::Region;
+use crate::regions::{Region, RegionAccess, region_access};
 use crate::sys::cuda as sys;
 use crate::{DeviceId, Error, PrimaryContext, Quiet, Result, reclaim};
 
@@ -133,19 +133,31 @@ impl VirtualRange {
         }
     }
 
-    /// Reserves `bytes` of addresses, aligned to `alignment`, and takes them as one region of
-    /// the device's permission map, which every later unmap and remap of the range asks.
+    /// Reserves `bytes` of addresses, aligned to `alignment`, and takes them as one read-write
+    /// region of the device's permission map, which every later unmap and remap of the range asks.
     ///
     /// # Errors
     ///
     /// The driver's refusal; the permission map's refusal of addresses a held region covers,
     /// the reservation then being freed again by the range's drop.
     pub(crate) fn reserve(&mut self, bytes: usize, alignment: usize) -> Result<()> {
+        self.reserve_access(bytes, alignment, RegionAccess::ReadWrite)
+    }
+
+    /// Reserves `bytes` of addresses, aligned to `alignment`, and takes them as one region of
+    /// the device's permission map carrying initial access permission `access`.
+    pub(crate) fn reserve_access(
+        &mut self,
+        bytes: usize,
+        alignment: usize,
+        access: RegionAccess,
+    ) -> Result<()> {
         self.reserve_untracked(bytes, alignment)?;
         self.region = Some(Region::map(
             self.context.device(),
             self.address,
             self.reserved,
+            access,
         )?);
         Ok(())
     }
@@ -179,16 +191,18 @@ impl VirtualRange {
     }
 
     /// Authorizes an in-place permission or backing change over this range's [`Region`] under
-    /// `quiet`, running `body` only after the permission map grants `Quiesce` + `Rebind`.
+    /// `quiet`, running `body` only after the permission map grants `Quiesce` + `Rebind` to
+    /// `access`.
     pub(crate) fn rebind_with(
         &self,
         quiet: &Quiet,
+        access: RegionAccess,
         body: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let region = self.region.as_ref().ok_or_else(|| {
             Error::invalid("a range that reserves no addresses has nothing to rebind")
         })?;
-        region.rebind(quiet, body)
+        region.rebind(quiet, access, body)
     }
 
     /// Changes the access protection of every mapped segment in this range under `quiet`,
@@ -199,7 +213,9 @@ impl VirtualRange {
         devices: &[DeviceId],
         protection: Protection,
     ) -> Result<()> {
-        self.rebind_with(quiet, || self.grant(devices, protection))
+        self.rebind_with(quiet, region_access(protection), || {
+            self.grant(devices, protection)
+        })
     }
 
     /// Replaces every mapped segment in this range with new references retained from `source`
@@ -223,7 +239,7 @@ impl VirtualRange {
         let region = self.region.take().ok_or_else(|| {
             Error::invalid("a range that reserves no addresses has nothing to remap")
         })?;
-        let replaced = region.rebind(quiet, || {
+        let replaced = region.rebind(quiet, region_access(protection), || {
             self.replace(source, source_base, access, protection)
         });
         self.region = Some(region);

@@ -406,14 +406,14 @@ tlc_run() {
     heap=${TLC_HEAP:-$(default_heap)}
     workers=${TLC_WORKERS:-$(default_workers)}
     log=$logs/$name.log
+    status=0
     (
         cd "$configs" || exit 1
         "$java" -XX:+UseParallelGC -Xmx"$heap" \
             -DTLA-Library="$configs:$dir/configs:$dir/model:$dir/properties:$dir/proof:$tools/tlaps/lib/tlapm/stdlib" \
             -cp "$tools/tla2tools.jar" tlc2.TLC -workers "$workers" -noGenerateSpecTE \
             -metadir "$states/states-$name" -config "$cfg" "${live[@]}" "$@" "$spec"
-    ) > "$log" 2>&1
-    status=$?
+    ) > "$log" 2>&1 || status=$?
     # The states directory is only TLC's working store.
     rm -rf "$states/states-$name"
     grep -E '^Error: |^State [0-9]+: <|states generated,|Model checking completed|The depth of the complete|Finished in' "$log" \

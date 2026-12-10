@@ -41,10 +41,22 @@ use vstd::prelude::*;
 use crate::collections::FifoQueue;
 // The device interface's model is named only by the proofs, which ordinary builds erase.
 #[cfg(verus_keep_ghost)]
-use crate::device::{DeviceModel, Mapping};
+use crate::device::{DeviceModel, Mapping, Rule};
 use crate::machine::Machine;
 
 verus! {
+
+/// What device accesses a mapped region permits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionAccess {
+    /// Device reads and writes are permitted.
+    ReadWrite,
+    /// Hardware read-only mapping: device reads are permitted, writes are refused.
+    ReadOnly,
+    /// Unmapped guard-page VA hole: reserved in the address map to forbid overlapping mappings,
+    /// never mapped on the device, and every device access is refused.
+    Guard,
+}
 
 /// Where a region is in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +64,7 @@ pub enum RegionState {
     /// Mapped; its owner lends leases of it and the device may run work that addresses it.
     Mapped,
     /// Mapped, with no unended use of it, and its owner issues none until it resumes it: its
-    /// backing may be replaced at its addresses.
+    /// backing or access protection may be replaced at its addresses.
     Quiet,
     /// Its backing was given back at unchanged addresses, which stay reserved; nothing addresses
     /// it until it is restored.
@@ -63,20 +75,22 @@ pub enum RegionState {
     Drained,
 }
 
-/// One region the map holds: its number, its addresses `[start, end)` and its state.
+/// One region the map holds: its number, its addresses `[start, end)`, its access permission,
+/// and its state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
     pub id: u64,
     pub start: u64,
     pub end: u64,
+    pub access: RegionAccess,
     pub state: RegionState,
 }
 
 /// An operation an owner asks the map for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionInput {
-    /// Map `bytes` at `start` as a new region; granted with the region's number.
-    Map { start: u64, bytes: u64 },
+    /// Map `bytes` at `start` as a new region with `access`; granted with the region's number.
+    Map { start: u64, bytes: u64, access: RegionAccess },
     /// No use of the region is unended, as observed points state, and its owner issues none
     /// until it resumes it.
     Quiesce { region: u64 },
@@ -86,8 +100,9 @@ pub enum RegionInput {
     Suspend { region: u64 },
     /// Backing is mapped at the suspended region's addresses again.
     Restore { region: u64 },
-    /// Another backing is mapped at the region's addresses in place of its own.
-    Rebind { region: u64 },
+    /// Another backing or access permission (`ReadWrite` / `ReadOnly`) is bound at the region's
+    /// addresses in place of its own while quiet.
+    Rebind { region: u64, access: RegionAccess },
     /// The owner gives the region up: it lends no further lease of it.
     Retire { region: u64 },
     /// No lease of the retired region is held, as its lender counts once the reclaimer returned
@@ -151,19 +166,26 @@ pub open spec fn absent(regions: Seq<Region>, id: u64) -> bool {
     forall|i: int| 0 <= i < regions.len() ==> regions[i].id != id
 }
 
-/// The states an operation on an existing region may start from.
-pub open spec fn permits(input: RegionInput, state: RegionState) -> bool {
+/// The states and access modes an operation on an existing region may start from. Guard holes
+/// are never quiesced, suspended, restored or rebound: they only retire, drain and unmap when
+/// their owning VA reservation drops.
+pub open spec fn permits(input: RegionInput, region: Region) -> bool {
     match input {
         RegionInput::Map { .. } => false,
-        RegionInput::Quiesce { .. } => state == RegionState::Mapped,
-        RegionInput::Resume { .. } => state == RegionState::Quiet,
-        RegionInput::Suspend { .. } => state == RegionState::Quiet,
-        RegionInput::Restore { .. } => state == RegionState::Suspended,
-        RegionInput::Rebind { .. } => state == RegionState::Quiet,
-        RegionInput::Retire { .. } => state == RegionState::Mapped || state == RegionState::Quiet
-            || state == RegionState::Suspended,
-        RegionInput::Drain { .. } => state == RegionState::Retiring,
-        RegionInput::Unmap { .. } => state == RegionState::Drained,
+        RegionInput::Quiesce { .. } => region.state == RegionState::Mapped
+            && region.access != RegionAccess::Guard,
+        RegionInput::Resume { .. } => region.state == RegionState::Quiet
+            && region.access != RegionAccess::Guard,
+        RegionInput::Suspend { .. } => region.state == RegionState::Quiet
+            && region.access != RegionAccess::Guard,
+        RegionInput::Restore { .. } => region.state == RegionState::Suspended
+            && region.access != RegionAccess::Guard,
+        RegionInput::Rebind { access, .. } => region.state == RegionState::Quiet
+            && region.access != RegionAccess::Guard && access != RegionAccess::Guard,
+        RegionInput::Retire { .. } => region.state == RegionState::Mapped
+            || region.state == RegionState::Quiet || region.state == RegionState::Suspended,
+        RegionInput::Drain { .. } => region.state == RegionState::Retiring,
+        RegionInput::Unmap { .. } => region.state == RegionState::Drained,
     }
 }
 
@@ -178,6 +200,14 @@ pub open spec fn target(input: RegionInput, state: RegionState) -> RegionState {
         RegionInput::Retire { .. } => RegionState::Retiring,
         RegionInput::Drain { .. } => RegionState::Drained,
         _ => state,
+    }
+}
+
+/// The access permission an operation on an existing region leaves it with.
+pub open spec fn target_access(input: RegionInput, access: RegionAccess) -> RegionAccess {
+    match input {
+        RegionInput::Rebind { access: next, .. } => next,
+        _ => access,
     }
 }
 
@@ -205,13 +235,20 @@ impl PermissionMap {
         &&& post.spec_outputs() == pre.spec_outputs().push(RegionOutput::Refused { rule })
     }
 
-    /// `Map(start, bytes)`: refused unless the range is non-empty, ends inside the address space
-    /// and meets no region; granted, it is a new region numbered `next_id`.
-    pub open spec fn spec_map(pre: PermissionMap, post: PermissionMap, start: u64, bytes: u64) -> bool {
+    /// `Map(start, bytes, access)`: refused unless the range is non-empty, ends inside the address
+    /// space and meets no region; granted, it is a new region numbered `next_id` with `access`.
+    pub open spec fn spec_map(
+        pre: PermissionMap,
+        post: PermissionMap,
+        start: u64,
+        bytes: u64,
+        access: RegionAccess,
+    ) -> bool {
         let fresh = Region {
             id: pre.spec_next_id(),
             start,
             end: (start + bytes) as u64,
+            access,
             state: RegionState::Mapped,
         };
         if bytes == 0 || start > u64::MAX - bytes {
@@ -230,9 +267,9 @@ impl PermissionMap {
         }
     }
 
-    /// An operation on region `id`: refused when the map holds no such region or its state does
-    /// not permit the operation; granted, the region moves to its target state, or is removed by
-    /// an unmap.
+    /// An operation on region `id`: refused when the map holds no such region or its state or
+    /// access does not permit the operation; granted, the region moves to its target state and
+    /// access, or is removed by an unmap.
     pub open spec fn spec_change(pre: PermissionMap, post: PermissionMap, input: RegionInput, id: u64) -> bool {
         if absent(pre.spec_regions(), id) {
             Self::spec_refused(pre, post, RegionRule::Unknown)
@@ -240,14 +277,18 @@ impl PermissionMap {
             exists|i: int|
                 0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
                     let region = pre.spec_regions()[i];
-                    if !permits(input, region.state) {
+                    if !permits(input, region) {
                         Self::spec_refused(pre, post, RegionRule::State)
                     } else {
                         &&& post.spec_regions() == match input {
                             RegionInput::Unmap { .. } => pre.spec_regions().remove(i),
                             _ => pre.spec_regions().update(
                                 i,
-                                Region { state: target(input, region.state), ..region },
+                                Region {
+                                    state: target(input, region.state),
+                                    access: target_access(input, region.access),
+                                    ..region
+                                },
                             ),
                         }
                         &&& post.spec_next_id() == pre.spec_next_id()
@@ -267,7 +308,7 @@ impl PermissionMap {
             RegionInput::Resume { region } => Some(region),
             RegionInput::Suspend { region } => Some(region),
             RegionInput::Restore { region } => Some(region),
-            RegionInput::Rebind { region } => Some(region),
+            RegionInput::Rebind { region, .. } => Some(region),
             RegionInput::Retire { region } => Some(region),
             RegionInput::Drain { region } => Some(region),
             RegionInput::Unmap { region } => Some(region),
@@ -332,12 +373,12 @@ impl PermissionMap {
         true
     }
 
-    fn map(&mut self, start: u64, bytes: u64)
+    fn map(&mut self, start: u64, bytes: u64, access: RegionAccess)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            Self::spec_map(*old(self), *final(self), start, bytes),
+            Self::spec_map(*old(self), *final(self), start, bytes, access),
     {
         if bytes == 0 || start > u64::MAX - bytes {
             self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::Empty });
@@ -347,7 +388,13 @@ impl PermissionMap {
             self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::Capacity });
             return;
         }
-        let fresh = Region { id: self.next_id, start, end: start + bytes, state: RegionState::Mapped };
+        let fresh = Region {
+            id: self.next_id,
+            start,
+            end: start + bytes,
+            access,
+            state: RegionState::Mapped,
+        };
         if !self.meets_none(fresh) {
             self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::Overlap });
             return;
@@ -409,13 +456,16 @@ impl PermissionMap {
         };
         let region = self.regions[i];
         let state = region.state;
+        let is_guard = matches!(region.access, RegionAccess::Guard);
         let permitted = match input {
             RegionInput::Map { .. } => false,
-            RegionInput::Quiesce { .. } => matches!(state, RegionState::Mapped),
-            RegionInput::Resume { .. } => matches!(state, RegionState::Quiet),
-            RegionInput::Suspend { .. } => matches!(state, RegionState::Quiet),
-            RegionInput::Restore { .. } => matches!(state, RegionState::Suspended),
-            RegionInput::Rebind { .. } => matches!(state, RegionState::Quiet),
+            RegionInput::Quiesce { .. } => matches!(state, RegionState::Mapped) && !is_guard,
+            RegionInput::Resume { .. } => matches!(state, RegionState::Quiet) && !is_guard,
+            RegionInput::Suspend { .. } => matches!(state, RegionState::Quiet) && !is_guard,
+            RegionInput::Restore { .. } => matches!(state, RegionState::Suspended) && !is_guard,
+            RegionInput::Rebind { access, .. } => matches!(state, RegionState::Quiet)
+                && !is_guard
+                && !matches!(access, RegionAccess::Guard),
             RegionInput::Retire { .. } => matches!(
                 state,
                 RegionState::Mapped | RegionState::Quiet | RegionState::Suspended
@@ -425,12 +475,12 @@ impl PermissionMap {
         };
         let ghost pre = *old(self);
         assert(region == pre.spec_regions()[i as int]);
-        assert(permitted == permits(input, region.state));
+        assert(permitted == permits(input, region));
         assert(!absent(pre.spec_regions(), id));
         if !permitted {
             self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::State });
             assert(Self::spec_refused(pre, *self, RegionRule::State));
-            assert(0 <= i < pre.spec_regions().len() && pre.spec_regions()[i as int].id == id && !permits(input, pre.spec_regions()[i as int].state));
+            assert(0 <= i < pre.spec_regions().len() && pre.spec_regions()[i as int].id == id && !permits(input, pre.spec_regions()[i as int]));
             return;
         }
 
@@ -474,11 +524,16 @@ impl PermissionMap {
                     RegionInput::Drain { .. } => RegionState::Drained,
                     _ => region.state,
                 };
+                let access = match input {
+                    RegionInput::Rebind { access: next, .. } => next,
+                    _ => region.access,
+                };
                 assert(state == target(input, region.state));
-                self.regions.set(i, Region { state, ..region });
+                assert(access == target_access(input, region.access));
+                self.regions.set(i, Region { state, access, ..region });
                 proof {
                     let after = self.regions@;
-                    assert(after == before.update(i as int, Region { state, ..region }));
+                    assert(after == before.update(i as int, Region { state, access, ..region }));
                     assert forall|a: int, b: int|
                         0 <= a < after.len() && 0 <= b < after.len() && a != b implies after[a].id
                             != after[b].id && disjoint(after[a], after[b]) by {
@@ -504,7 +559,11 @@ impl PermissionMap {
                 RegionInput::Unmap { .. } => pre.spec_regions().remove(i as int),
                 _ => pre.spec_regions().update(
                     i as int,
-                    Region { state: target(input, region.state), ..region },
+                    Region {
+                        state: target(input, region.state),
+                        access: target_access(input, region.access),
+                        ..region
+                    },
                 ),
             });
         }
@@ -519,6 +578,42 @@ impl PermissionMap {
             Some(i) => Some(self.regions[i]),
             None => None,
         }
+    }
+
+    /// The unique region containing `address` (`start <= address < end`), when the map holds one.
+    pub fn find_address(&self, address: u64) -> (res: Option<Region>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(r) => exists|i: int|
+                    0 <= i < self.spec_regions().len()
+                        && self.spec_regions()[i] == r
+                        && r.start <= address
+                        && address < r.end,
+                None => forall|i: int|
+                    0 <= i < self.spec_regions().len() ==>
+                        !(self.spec_regions()[i].start <= address && address < self.spec_regions()[i].end),
+            },
+    {
+        let mut i: usize = 0;
+        while i < self.regions.len()
+            invariant
+                i <= self.regions@.len(),
+                forall|k: int| 0 <= k < i ==>
+                    !(self.regions@[k].start <= address && address < self.regions@[k].end),
+            decreases self.regions@.len() - i,
+        {
+            let region = self.regions[i];
+            if region.start <= address && address < region.end {
+                proof {
+                    assert(self.spec_regions()[i as int] == region);
+                }
+                return Some(region);
+            }
+            i = i + 1;
+        }
+        None
     }
 
     /// How many regions the map holds.
@@ -549,7 +644,7 @@ impl Machine for PermissionMap {
 
     open spec fn spec_step(pre: PermissionMap, post: PermissionMap, input: RegionInput) -> bool {
         match input {
-            RegionInput::Map { start, bytes } => Self::spec_map(pre, post, start, bytes),
+            RegionInput::Map { start, bytes, access } => Self::spec_map(pre, post, start, bytes, access),
             _ => match Self::named(input) {
                 Some(id) => Self::spec_change(pre, post, input, id),
                 None => false,
@@ -559,12 +654,12 @@ impl Machine for PermissionMap {
 
     fn take(&mut self, input: RegionInput) {
         match input {
-            RegionInput::Map { start, bytes } => self.map(start, bytes),
+            RegionInput::Map { start, bytes, access } => self.map(start, bytes, access),
             RegionInput::Quiesce { region } => self.change(input, region),
             RegionInput::Resume { region } => self.change(input, region),
             RegionInput::Suspend { region } => self.change(input, region),
             RegionInput::Restore { region } => self.change(input, region),
-            RegionInput::Rebind { region } => self.change(input, region),
+            RegionInput::Rebind { region, .. } => self.change(input, region),
             RegionInput::Retire { region } => self.change(input, region),
             RegionInput::Drain { region } => self.change(input, region),
             RegionInput::Unmap { region } => self.change(input, region),
@@ -576,11 +671,12 @@ impl Machine for PermissionMap {
     }
 }
 
-/// The meaning of the map's states and completions in the device interface's model: region `r`
-/// of `map` is device range `range(r.id)` of `device`, a directly addressed range that its owner
-/// holds mapped while the region is mapped, quiet or suspended, and has given up once it retired;
-/// a drained region has no live lease (what a `Drain` states), and a quiet or suspended one no
-/// unended use (what a `Quiesce` states).
+/// The meaning of the map's states, access permissions, and completions in the device interface's
+/// model: region `r` of `map` is device range `range(r.id)` of `device`, a directly addressed
+/// range matching `r.access` (`ReadOnly` -> `read_only`, `Guard` -> `guard`). Guard regions stay
+/// permanently unmapped (`Mapping::Free`) on the device; non-guard regions are held mapped while
+/// `Mapped`, `Quiet` or `Suspended`, and given up once `Retiring` or `Drained`, with no live
+/// lease when `Drained` and no unended use when `Quiet` or `Suspended`.
 pub open spec fn abstracts(map: PermissionMap, device: DeviceModel, range: spec_fn(u64) -> usize) -> bool {
     forall|i: int|
         #![trigger map.spec_regions()[i]]
@@ -589,30 +685,35 @@ pub open spec fn abstracts(map: PermissionMap, device: DeviceModel, range: spec_
             let x = range(region.id);
             &&& x < device.spec_ranges().len()
             &&& device.spec_ranges()[x as int].direct
-            &&& (region.state == RegionState::Mapped || region.state == RegionState::Quiet
-                || region.state == RegionState::Suspended) ==> device.spec_ranges()[x as int].mapping
-                == Mapping::Owned
-            &&& (region.state == RegionState::Retiring || region.state == RegionState::Drained)
-                ==> device.spec_ranges()[x as int].mapping == Mapping::Retiring
-            &&& region.state == RegionState::Drained ==> forall|l: int|
-                0 <= l < device.spec_leases().len() && device.spec_leases()[l].range == x
-                    ==> !device.spec_leases()[l].live
-            &&& (region.state == RegionState::Quiet || region.state == RegionState::Suspended)
-                ==> forall|u: int|
-                0 <= u < device.spec_uses().len() && device.spec_uses()[u].range == x
-                    ==> device.spec_ended(u)
+            &&& device.spec_ranges()[x as int].read_only == (region.access == RegionAccess::ReadOnly)
+            &&& device.spec_ranges()[x as int].guard == (region.access == RegionAccess::Guard)
+            &&& region.access == RegionAccess::Guard ==> device.spec_ranges()[x as int].mapping == Mapping::Free
+            &&& region.access != RegionAccess::Guard ==> {
+                &&& (region.state == RegionState::Mapped || region.state == RegionState::Quiet
+                    || region.state == RegionState::Suspended) ==> device.spec_ranges()[x as int].mapping
+                    == Mapping::Owned
+                &&& (region.state == RegionState::Retiring || region.state == RegionState::Drained)
+                    ==> device.spec_ranges()[x as int].mapping == Mapping::Retiring
+                &&& region.state == RegionState::Drained ==> forall|l: int|
+                    0 <= l < device.spec_leases().len() && device.spec_leases()[l].range == x
+                        ==> !device.spec_leases()[l].live
+                &&& (region.state == RegionState::Quiet || region.state == RegionState::Suspended)
+                    ==> forall|u: int|
+                    0 <= u < device.spec_uses().len() && device.spec_uses()[u].range == x
+                        ==> device.spec_ended(u)
+            }
         }
 }
 
-/// The region of `map` numbered `id` is at index `i`, in a state that permits `input`.
+/// The region of `map` numbered `id` is at index `i`, in a state and access mode that permit `input`.
 pub open spec fn granted_at(map: PermissionMap, input: RegionInput, id: u64, i: int) -> bool {
     &&& 0 <= i < map.spec_regions().len()
     &&& map.spec_regions()[i].id == id
-    &&& permits(input, map.spec_regions()[i].state)
+    &&& permits(input, map.spec_regions()[i])
 }
 
-/// An unmap the map grants is one the device interface's model takes: the range was given up and
-/// no lease of it is live.
+/// An unmap the map grants for a mapped (non-guard) region is one the device interface's model
+/// takes: the range was given up and no lease of it is live.
 pub proof fn lemma_unmap_guard(
     map: PermissionMap,
     device: DeviceModel,
@@ -623,14 +724,15 @@ pub proof fn lemma_unmap_guard(
     requires
         abstracts(map, device, range),
         granted_at(map, RegionInput::Unmap { region: id }, id, i),
+        map.spec_regions()[i].access != RegionAccess::Guard,
     ensures
         device.spec_unmap_refusal(range(id)).is_none(),
 {
     let _ = map.spec_regions()[i];
 }
 
-/// A retirement the map grants is a release the device interface's model takes: the owner holds
-/// the range mapped.
+/// A retirement the map grants for a mapped (non-guard) region is a release the device interface's
+/// model takes: the owner holds the range mapped.
 pub proof fn lemma_retire_guard(
     map: PermissionMap,
     device: DeviceModel,
@@ -641,6 +743,7 @@ pub proof fn lemma_retire_guard(
     requires
         abstracts(map, device, range),
         granted_at(map, RegionInput::Retire { region: id }, id, i),
+        map.spec_regions()[i].access != RegionAccess::Guard,
     ensures
         device.spec_release_refusal(range(id)).is_none(),
 {
@@ -659,12 +762,68 @@ pub proof fn lemma_remap_guard(
 )
     requires
         abstracts(map, device, range),
-        input == (RegionInput::Suspend { region: id }) || input == (RegionInput::Restore {
-            region: id,
-        }) || input == (RegionInput::Rebind { region: id }),
+        input == (RegionInput::Suspend { region: id })
+            || input == (RegionInput::Restore { region: id })
+            || matches!(input, RegionInput::Rebind { region, .. } if region == id),
         granted_at(map, input, id, i),
     ensures
         device.spec_remap_refusal(range(id)).is_none(),
+{
+    let _ = map.spec_regions()[i];
+}
+
+/// A write issued to a `ReadOnly` region is refused by the device interface's model (`Rule::ReadOnly`).
+pub proof fn lemma_read_only_write_refused(
+    map: PermissionMap,
+    device: DeviceModel,
+    range: spec_fn(u64) -> usize,
+    i: int,
+    s: usize,
+    r: Option<usize>,
+    b: u64,
+    f: bool,
+    l: Option<usize>,
+)
+    requires
+        abstracts(map, device, range),
+        0 <= i < map.spec_regions().len(),
+        map.spec_regions()[i].access == RegionAccess::ReadOnly,
+        s < device.spec_streams(),
+        device.spec_items()[s as int].len() < usize::MAX - 1,
+        device.spec_uses().len() < usize::MAX - 1,
+    ensures
+        device.spec_issue_refusal(s, r, b, range(map.spec_regions()[i].id), true, f, l)
+            == Some(Rule::ReadOnly),
+{
+    let _ = map.spec_regions()[i];
+}
+
+/// Any map or device access targeting a `Guard` region is refused by the device interface's model
+/// (`Rule::Guard`).
+pub proof fn lemma_guard_access_refused(
+    map: PermissionMap,
+    device: DeviceModel,
+    range: spec_fn(u64) -> usize,
+    i: int,
+    s: usize,
+    r: Option<usize>,
+    b: u64,
+    w: bool,
+    f: bool,
+    l: Option<usize>,
+)
+    requires
+        abstracts(map, device, range),
+        0 <= i < map.spec_regions().len(),
+        map.spec_regions()[i].access == RegionAccess::Guard,
+        s < device.spec_streams(),
+        device.spec_items()[s as int].len() < usize::MAX - 1,
+        device.spec_uses().len() < usize::MAX - 1,
+        !(f && !w),
+    ensures
+        device.spec_map_refusal(range(map.spec_regions()[i].id)) == Some(Rule::Guard),
+        device.spec_issue_refusal(s, r, b, range(map.spec_regions()[i].id), w, f, l)
+            == Some(Rule::Guard),
 {
     let _ = map.spec_regions()[i];
 }
@@ -695,6 +854,7 @@ mod tests {
             RegionInput::Map {
                 start: 0x1000,
                 bytes: 0x1000,
+                access: RegionAccess::ReadWrite,
             },
         ));
 
@@ -736,6 +896,7 @@ mod tests {
             RegionInput::Map {
                 start: 0x1000,
                 bytes: 0x2000,
+                access: RegionAccess::ReadWrite,
             },
         ));
 
@@ -745,7 +906,8 @@ mod tests {
                 &mut map,
                 RegionInput::Map {
                     start: 0x2fff,
-                    bytes: 0x10
+                    bytes: 0x10,
+                    access: RegionAccess::ReadWrite,
                 }
             ),
             RegionOutput::Refused {
@@ -757,8 +919,14 @@ mod tests {
             RegionInput::Map {
                 start: 0x3000,
                 bytes: 0x10,
+                access: RegionAccess::ReadOnly,
             },
         ));
+        assert_eq!(
+            map.find_address(0x3008).map(|r| r.access),
+            Some(RegionAccess::ReadOnly)
+        );
+        assert_eq!(map.find_address(0x3010), None);
 
         // A retiring region keeps its addresses.
         granted(take(&mut map, RegionInput::Retire { region: first }));
@@ -767,7 +935,8 @@ mod tests {
                 &mut map,
                 RegionInput::Map {
                     start: 0x1000,
-                    bytes: 0x2000
+                    bytes: 0x2000,
+                    access: RegionAccess::ReadWrite,
                 }
             ),
             RegionOutput::Refused {
@@ -781,12 +950,20 @@ mod tests {
             RegionInput::Map {
                 start: 0x1000,
                 bytes: 0x2000,
+                access: RegionAccess::ReadWrite,
             },
         ));
         assert_ne!(again, first);
 
         assert_eq!(
-            take(&mut map, RegionInput::Map { start: 0, bytes: 0 }),
+            take(
+                &mut map,
+                RegionInput::Map {
+                    start: 0,
+                    bytes: 0,
+                    access: RegionAccess::ReadWrite,
+                }
+            ),
             RegionOutput::Refused {
                 rule: RegionRule::Empty
             }
@@ -796,7 +973,8 @@ mod tests {
                 &mut map,
                 RegionInput::Map {
                     start: u64::MAX,
-                    bytes: 2
+                    bytes: 2,
+                    access: RegionAccess::ReadWrite,
                 }
             ),
             RegionOutput::Refused {
@@ -806,19 +984,32 @@ mod tests {
     }
 
     #[test]
-    fn a_backing_is_replaced_only_while_the_region_is_quiet() {
+    fn a_backing_and_access_are_replaced_only_while_quiet_and_guards_cannot_rebind() {
         let mut map = PermissionMap::new();
         let region = granted(take(
             &mut map,
             RegionInput::Map {
                 start: 0x1000,
                 bytes: 0x1000,
+                access: RegionAccess::ReadWrite,
+            },
+        ));
+        let guard = granted(take(
+            &mut map,
+            RegionInput::Map {
+                start: 0x2000,
+                bytes: 0x1000,
+                access: RegionAccess::Guard,
             },
         ));
 
         for input in [
             RegionInput::Suspend { region },
-            RegionInput::Rebind { region },
+            RegionInput::Rebind {
+                region,
+                access: RegionAccess::ReadOnly,
+            },
+            RegionInput::Quiesce { region: guard },
         ] {
             assert_eq!(
                 take(&mut map, input),
@@ -828,7 +1019,30 @@ mod tests {
             );
         }
         granted(take(&mut map, RegionInput::Quiesce { region }));
-        granted(take(&mut map, RegionInput::Rebind { region }));
+        // Rebinding a mapped region into a Guard hole is refused.
+        assert_eq!(
+            take(
+                &mut map,
+                RegionInput::Rebind {
+                    region,
+                    access: RegionAccess::Guard,
+                }
+            ),
+            RegionOutput::Refused {
+                rule: RegionRule::State
+            }
+        );
+        granted(take(
+            &mut map,
+            RegionInput::Rebind {
+                region,
+                access: RegionAccess::ReadOnly,
+            },
+        ));
+        assert_eq!(
+            map.region(region).map(|r| r.access),
+            Some(RegionAccess::ReadOnly)
+        );
         granted(take(&mut map, RegionInput::Suspend { region }));
         // A suspended region is restored before it serves again.
         assert_eq!(
@@ -840,8 +1054,13 @@ mod tests {
         granted(take(&mut map, RegionInput::Restore { region }));
         granted(take(&mut map, RegionInput::Resume { region }));
         assert_eq!(
-            map.region(region).map(|region| region.state),
-            Some(RegionState::Mapped)
+            map.region(region)
+                .map(|region| (region.state, region.access)),
+            Some((RegionState::Mapped, RegionAccess::ReadOnly))
+        );
+        assert_eq!(
+            map.find_address(0x2800).map(|r| r.access),
+            Some(RegionAccess::Guard)
         );
     }
 }

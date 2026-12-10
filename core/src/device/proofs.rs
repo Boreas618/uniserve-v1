@@ -554,20 +554,6 @@ pub(super) proof fn lemma_add_stream(pre: DeviceModel, post: DeviceModel)
             assert(observed2[uses[u].stream as int] == pre.spec_observed()[uses[u].stream as int]);
         };
     };
-    assert(table_overwrite_after_leased(uses, post.spec_ranges(), post.spec_passed())) by {
-        reveal(table_overwrite_after_leased);
-        reveal(uses_placed);
-        reveal(shape);
-        assert forall|r: int, u: int| #![trigger uses[r], uses[u]]
-            0 <= r < u < uses.len()
-                && post.spec_ranges()[uses[u].range as int].table_slot
-                && uses[u].range == uses[r].range
-                && uses[u].write
-                && uses[r].lease != uses[u].lease implies
-            use_passed(uses, post.spec_passed(), r) by {
-            assert(post.spec_passed()[uses[r].stream as int] == pre.spec_passed()[uses[r].stream as int]);
-        };
-    };
     assert(leased(uses, post.spec_ranges(), post.spec_leases(), observed2)) by {
         reveal(leased);
         reveal(uses_placed);
@@ -856,7 +842,6 @@ pub proof fn lemma_inv_implies_device(m: DeviceModel)
         m.spec_no_stale_entry(),
         m.spec_no_write_to_read_only_alias(),
         m.spec_guard_page_isolation(),
-        m.spec_no_table_overwrite_while_leased(),
 {
     let (items, passed, observed) = (m.spec_items(), m.spec_passed(), m.spec_observed());
     let (uses, points, ranges, leases) = (m.spec_uses(), m.spec_points(), m.spec_ranges(), m.spec_leases());
@@ -867,7 +852,6 @@ pub proof fn lemma_inv_implies_device(m: DeviceModel)
     reveal(uses_valid);
     reveal(ranges_valid);
     reveal(no_ro_writes);
-    reveal(table_overwrite_after_leased);
     reveal(leased);
     reveal(completion);
     reveal(ordered);
@@ -900,7 +884,10 @@ pub proof fn lemma_inv_implies_device(m: DeviceModel)
     reveal(sourced);
     reveal(stream_ordered);
     assert forall|u: int| #![trigger m.spec_uses()[u]]
-        0 <= u < uses.len() && !uses[u].write && m.spec_use_passed(u) implies match uses[u].source {
+        0 <= u < uses.len()
+            && !uses[u].write
+            && !ranges[uses[u].range as int].read_only
+            && m.spec_use_passed(u) implies match uses[u].source {
             Some(w) => w < uses.len() && uses[w as int].write && uses[w as int].fill
                 && uses[w as int].range == uses[u].range
                 && uses[w as int].epoch == uses[u].epoch && m.spec_use_passed(w as int),
@@ -1149,10 +1136,8 @@ pub(super) proof fn lemma_issue_dual_arena(
     ensures
         ranges_valid(post.spec_ranges()),
         no_ro_writes(post.spec_uses(), post.spec_ranges()),
-        table_overwrite_after_leased(post.spec_uses(), post.spec_ranges(), post.spec_passed()),
 {
-    let (passed, observed) = (pre.spec_passed(), pre.spec_observed());
-    let (uses, leases, ranges) = (pre.spec_uses(), pre.spec_leases(), pre.spec_ranges());
+    let (uses, ranges) = (pre.spec_uses(), pre.spec_ranges());
     let (uses2, ranges2) = (post.spec_uses(), post.spec_ranges());
     let u = uses.len() as int;
     let use_ = uses2[u];
@@ -1162,7 +1147,6 @@ pub(super) proof fn lemma_issue_dual_arena(
         &&& ranges2[y].direct == ranges[y].direct
         &&& ranges2[y].read_only == ranges[y].read_only
         &&& ranges2[y].guard == ranges[y].guard
-        &&& ranges2[y].table_slot == ranges[y].table_slot
         &&& ranges2[y].mapping == ranges[y].mapping
     } by {};
 
@@ -1171,7 +1155,6 @@ pub(super) proof fn lemma_issue_dual_arena(
         assert forall|y: int| #![trigger ranges2[y]] 0 <= y < ranges2.len() implies {
             &&& (!ranges2[y].direct ==> ranges2[y].mapping == Mapping::Owned)
             &&& (ranges2[y].guard ==> ranges2[y].direct && ranges2[y].mapping == Mapping::Free)
-            &&& (ranges2[y].table_slot ==> ranges2[y].direct)
         } by {};
     };
     assert(no_ro_writes(uses2, ranges2)) by {
@@ -1182,40 +1165,6 @@ pub(super) proof fn lemma_issue_dual_arena(
         } by {
             if v < u {
                 assert(uses2[v] == uses[v]);
-            }
-        };
-    };
-    assert(table_overwrite_after_leased(uses2, ranges2, passed)) by {
-        reveal(table_overwrite_after_leased);
-        reveal(uses_placed);
-        reveal(shape);
-        reveal(uses_valid);
-        reveal(leased);
-        reveal(truth);
-        reveal(ranges_valid);
-        assert forall|r0: int, v: int| #![trigger uses2[r0], uses2[v]]
-            0 <= r0 < v < uses2.len()
-                && ranges2[uses2[v].range as int].table_slot
-                && uses2[v].range == uses2[r0].range
-                && uses2[v].write
-                && uses2[r0].lease != uses2[v].lease implies
-            use_passed(uses2, passed, r0) by {
-            assert(uses2[r0] == uses[r0]);
-            if v < u {
-                assert(uses2[v] == uses[v]);
-                assert(use_passed(uses, passed, r0));
-            } else {
-                assert(v == u);
-                assert(uses2[v].range == x && uses2[v].write && uses2[v].lease == l);
-                assert(ranges[x as int].table_slot);
-                assert(ranges[x as int].direct);
-                let lr = uses[r0].lease.unwrap() as int;
-                assert(0 <= lr < leases.len() && leases[lr].range == x);
-                assert(Some(lr as usize) != l);
-                assert(!leases[lr].live);
-                assert(ended(uses, observed, r0));
-                assert(observed[uses[r0].stream as int] <= passed[uses[r0].stream as int]);
-                assert(use_passed(uses, passed, r0));
             }
         };
     };
@@ -1266,7 +1215,6 @@ pub(super) proof fn lemma_issue(
         &&& ranges2[y].direct == ranges[y].direct
         &&& ranges2[y].read_only == ranges[y].read_only
         &&& ranges2[y].guard == ranges[y].guard
-        &&& ranges2[y].table_slot == ranges[y].table_slot
         &&& ranges2[y].mapping == ranges[y].mapping
         &&& ranges2[y].epoch == ranges[y].epoch
         &&& (y != x as int || !(w && f) ==> ranges2[y].written == ranges[y].written)
@@ -1327,23 +1275,25 @@ pub(super) proof fn lemma_issue(
     lemma_issue_dual_arena(pre, post, s, r, b, x, w, f, m, l, tables);
     assert(sourced(uses2, ranges2)) by {
         reveal(sourced);
-        assert forall|v: int| #![trigger uses2[v]] 0 <= v < uses2.len() implies if uses2[v].write {
-            uses2[v].source is None
-        } else {
-            match uses2[v].source {
-                Some(k) => k < v && uses2[k as int].write && uses2[k as int].fill
-                    && uses2[k as int].range == uses2[v].range
-                    && uses2[k as int].epoch == uses2[v].epoch,
-                None => false,
-            }
-        } by {
+        assert forall|v: int| #![trigger uses2[v]] 0 <= v < uses2.len() implies
+            if uses2[v].write || ranges2[uses2[v].range as int].read_only {
+                uses2[v].source is None
+            } else {
+                match uses2[v].source {
+                    Some(k) => k < v && uses2[k as int].write && uses2[k as int].fill
+                        && uses2[k as int].range == uses2[v].range
+                        && uses2[k as int].epoch == uses2[v].epoch,
+                    None => false,
+                }
+            } by {
             if v < u {
                 assert(uses2[v] == uses[v]);
+                assert(ranges2[uses[v].range as int].read_only == ranges[uses[v].range as int].read_only);
                 match uses[v].source {
                     Some(k) => assert(uses2[k as int] == uses[k as int]),
                     None => {},
                 }
-            } else if !w {
+            } else if !w && !ranges[x as int].read_only {
                 let k = ranges[x as int].written.unwrap() as int;
                 assert(uses2[k] == uses[k]);
             }
@@ -2121,19 +2071,6 @@ pub(super) proof fn lemma_pass(pre: DeviceModel, post: DeviceModel, s: usize)
             }
         };
     };
-    assert(table_overwrite_after_leased(uses, pre.spec_ranges(), passed2)) by {
-        reveal(table_overwrite_after_leased);
-        assert forall|r: int, u: int| #![trigger uses[r], uses[u]]
-            0 <= r < u < uses.len()
-                && pre.spec_ranges()[uses[u].range as int].table_slot
-                && uses[u].range == uses[r].range
-                && uses[u].write
-                && uses[r].lease != uses[u].lease implies
-            use_passed(uses, passed2, r) by {
-            assert(use_passed(uses, passed, r));
-            assert(passed[uses[r].stream as int] <= passed2[uses[r].stream as int]);
-        };
-    };
     assert(!post.spec_fault()) by {
         reveal(items_named);
         reveal(truth);
@@ -2375,7 +2312,6 @@ pub(super) proof fn lemma_remap(pre: DeviceModel, post: DeviceModel, x: usize, r
         range.direct == pre.spec_ranges()[x as int].direct,
         range.read_only == pre.spec_ranges()[x as int].read_only,
         range.guard == pre.spec_ranges()[x as int].guard,
-        range.table_slot == pre.spec_ranges()[x as int].table_slot,
         !range.direct ==> range.mapping == Mapping::Owned,
         range.guard ==> range.mapping == Mapping::Free,
         range.epoch == pre.spec_ranges()[x as int].epoch ==> range.written == pre.spec_ranges()[x as int].written,
@@ -2403,7 +2339,6 @@ pub(super) proof fn lemma_remap(pre: DeviceModel, post: DeviceModel, x: usize, r
         &&& (#[trigger] ranges2[y]).direct == ranges[y].direct
         &&& ranges2[y].read_only == ranges[y].read_only
         &&& ranges2[y].guard == ranges[y].guard
-        &&& ranges2[y].table_slot == ranges[y].table_slot
     } by {};
     assert(uses_valid(uses, ranges2, pre.spec_reported(), leases)) by {
         assert forall|v: int| #![trigger uses[v]] 0 <= v < uses.len() implies
@@ -2417,7 +2352,6 @@ pub(super) proof fn lemma_remap(pre: DeviceModel, post: DeviceModel, x: usize, r
         assert forall|y: int| #![trigger ranges2[y]] 0 <= y < ranges2.len() implies {
             &&& (!ranges2[y].direct ==> ranges2[y].mapping == Mapping::Owned)
             &&& (ranges2[y].guard ==> ranges2[y].direct && ranges2[y].mapping == Mapping::Free)
-            &&& (ranges2[y].table_slot ==> ranges2[y].direct)
         } by {};
     };
     assert(no_ro_writes(uses, ranges2)) by {
@@ -2426,16 +2360,6 @@ pub(super) proof fn lemma_remap(pre: DeviceModel, post: DeviceModel, x: usize, r
             &&& !ranges2[uses[v].range as int].guard
             &&& (ranges2[uses[v].range as int].read_only ==> !uses[v].write)
         } by {};
-    };
-    assert(table_overwrite_after_leased(uses, ranges2, pre.spec_passed())) by {
-        reveal(table_overwrite_after_leased);
-        assert forall|r: int, v: int| #![trigger uses[r], uses[v]]
-            0 <= r < v < uses.len()
-                && ranges2[uses[v].range as int].table_slot
-                && uses[v].range == uses[r].range
-                && uses[v].write
-                && uses[r].lease != uses[v].lease implies
-            use_passed(uses, pre.spec_passed(), r) by {};
     };
     assert(leased(uses, ranges2, leases, observed)) by {
         assert forall|v: int| #![trigger uses[v]]
@@ -2460,6 +2384,18 @@ pub(super) proof fn lemma_remap(pre: DeviceModel, post: DeviceModel, x: usize, r
         };
     };
     assert(sourced(uses, ranges2)) by {
+        assert forall|v: int| #![trigger uses[v]] 0 <= v < uses.len() implies
+            if uses[v].write || ranges2[uses[v].range as int].read_only {
+                uses[v].source is None
+            } else {
+                match uses[v].source {
+                    Some(w) => w < v && uses[w as int].write && uses[w as int].fill
+                        && uses[w as int].range == uses[v].range && uses[w as int].epoch == uses[v].epoch,
+                    None => false,
+                }
+            } by {
+            assert(ranges2[uses[v].range as int].read_only == ranges[uses[v].range as int].read_only);
+        };
         assert forall|y: int| #![trigger ranges2[y]] 0 <= y < ranges2.len() implies match ranges2[y].written {
             Some(w) => w < uses.len() && uses[w as int].write && uses[w as int].fill
                 && uses[w as int].range == y

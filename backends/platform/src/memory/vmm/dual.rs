@@ -14,7 +14,7 @@ use super::physical::PhysicalAllocation;
 use super::range::{VirtualRange, create_local_allocation, grant_devices};
 use super::release::{ReleasedItem, ReleasedSegments, defer_backing};
 use crate::driver::{Driver, driver};
-use crate::regions::Region;
+use crate::regions::{Region, RegionAccess, region_access};
 use crate::{
     DeviceId, DevicePtr, DeviceRange, Error, Lease, PrimaryContext, Quiet, ReadWrite, Result,
     reclaim,
@@ -718,6 +718,7 @@ impl DualSlotTable {
                     device,
                     kernel_address + plan.kernel_offset as u64,
                     plan.reserved,
+                    RegionAccess::Guard,
                 ) {
                     Ok(region) => Some(region),
                     Err(error) => {
@@ -2203,7 +2204,7 @@ impl DualMapping {
             .collect::<Result<Vec<_>>>()?;
 
         let mut stuck_changed: Vec<(usize, usize)> = Vec::new();
-        let rebind_result = Region::rebind_many(&regions, quiet, || {
+        let rebind_result = Region::rebind_many(&regions, quiet, region_access(protection), || {
             let context = PrimaryContext::retain(self.table.device)?;
             let _guard = context.enter()?;
             // Issue `cuMemSetAccess` at natural single-segment granularity (releasing
@@ -2423,7 +2424,8 @@ fn map_targets_in_context(
         let kernel_addr = kernel_address + kernel_offset as u64;
         let bytes = entry.bytes;
 
-        let kernel_region = match Region::map(device, kernel_addr, bytes) {
+        let kernel_region = match Region::map(device, kernel_addr, bytes, region_access(protection))
+        {
             Ok(region) => region,
             Err(error) => {
                 map_error = Some((error, order, entry));
@@ -2431,14 +2433,16 @@ fn map_targets_in_context(
             }
         };
         let rw_region = match rw_target {
-            Some((_, rw_addr)) => match Region::map(device, rw_addr, bytes) {
-                Ok(region) => Some(region),
-                Err(error) => {
-                    let _ = kernel_region.release_owned();
-                    map_error = Some((error, order, entry));
-                    break;
+            Some((_, rw_addr)) => {
+                match Region::map(device, rw_addr, bytes, RegionAccess::ReadWrite) {
+                    Ok(region) => Some(region),
+                    Err(error) => {
+                        let _ = kernel_region.release_owned();
+                        map_error = Some((error, order, entry));
+                        break;
+                    }
                 }
-            },
+            }
             None => None,
         };
 
@@ -3527,10 +3531,16 @@ mod tests {
             let target = table.validate_map_slot(idx, None).unwrap();
             table.segments[idx].in_flight = true;
             let kernel_addr = kernel_base + target.kernel_offset as u64;
-            let kernel_region = Region::map(device, kernel_addr, target.bytes).unwrap();
-            let rw_region = target
-                .rw_target
-                .map(|(_, rw_addr)| Region::map(device, rw_addr, target.bytes).unwrap());
+            let kernel_region = Region::map(
+                device,
+                kernel_addr,
+                target.bytes,
+                region_access(target.protection),
+            )
+            .unwrap();
+            let rw_region = target.rw_target.map(|(_, rw_addr)| {
+                Region::map(device, rw_addr, target.bytes, RegionAccess::ReadWrite).unwrap()
+            });
             initial_staged.push(StagedMap {
                 order,
                 index: idx,
@@ -3715,10 +3725,16 @@ mod tests {
             let target = table.validate_map_slot(idx, None).unwrap();
             table.segments[idx].in_flight = true;
             let kernel_addr = kernel_base + target.kernel_offset as u64;
-            let kernel_region = Region::map(device, kernel_addr, target.bytes).unwrap();
-            let rw_region = target
-                .rw_target
-                .map(|(_, rw_addr)| Region::map(device, rw_addr, target.bytes).unwrap());
+            let kernel_region = Region::map(
+                device,
+                kernel_addr,
+                target.bytes,
+                region_access(target.protection),
+            )
+            .unwrap();
+            let rw_region = target.rw_target.map(|(_, rw_addr)| {
+                Region::map(device, rw_addr, target.bytes, RegionAccess::ReadWrite).unwrap()
+            });
             // SAFETY: raw handle `0` is a drop no-op in `OwnedAllocationHandle`.
             let backing =
                 SegmentBacking::Owned(Arc::new(unsafe { OwnedAllocationHandle::from_raw(0) }));

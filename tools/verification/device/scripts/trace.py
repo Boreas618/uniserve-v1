@@ -4,14 +4,14 @@
     trace.py [--limit N] STEPS...
 
 Each STEPS file is what `device-verify check --steps DIR` wrote for one memory trace: a header
-(`streams=N ranks=R direct=0101...`) and every input the check gave `DeviceModel`, refused ones
-marked. For each, a module `MC_<name>` in a work directory states the run as the constant
-`Steps` of `DeviceTrace.tla`, and TLC follows it: the check passes when TLC reaches the run's end
-(it reports `Unfinished` violated), with every taken input an action of `Device.tla` and every
-refused one an input the model cannot take either, and with `TypeOK`, `NoUnmappedUse`,
-`ReportCovers`, `NoRace`, `NoUninitRead` and `NoStaleEntry` holding in every state. A run longer
-than `--limit` inputs (default 3000) is checked on its first `--limit` inputs, which the verdict
-states.
+(`streams=N ranks=R direct=0101... read_only=0010... guard=0001...`) and every input the check
+gave `DeviceModel`, refused ones marked. For each, a module `MC_<name>` in a work directory states
+the run as the constant `Steps` of `DeviceTrace.tla`, and TLC follows it: the check passes when
+TLC reaches the run's end (it reports `Unfinished` violated), with every taken input an action of
+`Device.tla` and every refused one an input the model cannot take either, and with `TypeOK`,
+`NoUnmappedUse`, `ReportCovers`, `NoRace`, `NoUninitRead`, `NoStaleEntry`, `NoWriteToReadOnlyAlias`
+and `GuardPageIsolation` holding in every state. A run longer than `--limit` inputs (default 3000)
+is checked on its first `--limit` inputs, which the verdict states.
 
 Prints one line per run: ok, or FAIL with TLC's verdict; exits non-zero on any FAIL.
 """
@@ -34,6 +34,8 @@ def parse(path, limit):
     header = dict(field.split("=", 1) for field in lines[0].split())
     streams, ranks = int(header["streams"]), int(header["ranks"])
     direct = header["direct"]
+    read_only = header.get("read_only", "0" * len(direct))
+    guard = header.get("guard", "0" * len(direct))
     units = int(header.get("units", "0"))
     entries_raw = header.get("entries", "-")
     entry_streams = [] if entries_raw in ("", "-") else [int(s) for s in entries_raw.split(",")]
@@ -78,7 +80,7 @@ def parse(path, limit):
         else:
             raise SystemExit(f"{path}: no input {kind}")
         steps.append(step)
-    return streams, ranks, direct, units, entry_streams, steps, len(lines) - 1
+    return streams, ranks, direct, read_only, guard, units, entry_streams, steps, len(lines) - 1
 
 
 def value(item):
@@ -93,7 +95,7 @@ def value(item):
     return f'"{item}"'
 
 
-def write_module(work, name, streams, ranks, direct, units, entry_streams, steps):
+def write_module(work, name, streams, ranks, direct, read_only, guard, units, entry_streams, steps):
     issues = sum(step["a"] == "issue" for step in steps)
     records = sum(step["a"] == "record" for step in steps)
     grants = sum(step["a"] == "grant" for step in steps)
@@ -113,6 +115,8 @@ def write_module(work, name, streams, ranks, direct, units, entry_streams, steps
         "[" + ", ".join(f"{key} |-> {value(item)}" for key, item in step.items()) + "]"
         for step in steps)
     direct_set = ", ".join(str(index) for index, flag in enumerate(direct) if flag == "1")
+    read_only_set = ", ".join(str(index) for index, flag in enumerate(read_only) if flag == "1")
+    guard_set = ", ".join(str(index) for index, flag in enumerate(guard) if flag == "1")
     if entry_streams:
         owners = ", ".join(str(stream) for stream in entry_streams)
         entry_stream_def = f"[e \\in Entries |-> <<{owners}>>[e + 1]]"
@@ -136,9 +140,8 @@ MCSteps == <<
     NoRank = {ranks}
     Ranges = {{{", ".join(str(x) for x in range(len(direct)))}}}
     Direct = {{{direct_set}}}
-    ReadOnly = {{}}
-    Guard = {{}}
-    TableSlot = {{}}
+    ReadOnly = {{{read_only_set}}}
+    Guard = {{{guard_set}}}
     MaxBatch = {batch}
     MaxUses = {issues + 1}
     MaxPoints = {records + 1}
@@ -163,6 +166,8 @@ INVARIANTS
     NoRace
     NoUninitRead
     NoStaleEntry
+    NoWriteToReadOnlyAlias
+    GuardPageIsolation
     Unfinished
 
 CHECK_DEADLOCK TRUE
@@ -181,8 +186,12 @@ def main():
     failed = False
     for path in map(pathlib.Path, options.steps):
         name = "".join(c if c.isalnum() else "_" for c in path.stem)
-        streams, ranks, direct, units, entry_streams, steps, total = parse(path, options.limit)
-        write_module(work, name, streams, ranks, direct, units, entry_streams, steps)
+        streams, ranks, direct, read_only, guard, units, entry_streams, steps, total = parse(
+            path, options.limit
+        )
+        write_module(
+            work, name, streams, ranks, direct, read_only, guard, units, entry_streams, steps
+        )
         env = dict(os.environ, TLC_CONFIGS=str(work), TLC_LOGS=str(work))
         result = subprocess.run(
             [str(HERE.parents[1] / "scripts" / "tlc.sh"), "device", f"MC_{name}"],

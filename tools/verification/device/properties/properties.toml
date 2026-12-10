@@ -82,17 +82,6 @@ status = "verified_in_place_checked"
 configurations = ["MC_DualArena", "MC_Ownership", "MC_DualPool"]
 
 [[property]]
-id = "NoTableOverwriteWhileLeased"
-file = "DeviceSafety.tla"
-name = "A TableRing slot is never overwritten while another lease is live"
-kind = "safety"
-statement = """Any write to a TableSlot range under lease l occurs only after every prior use of that slot under any other lease has passed on the device."""
-formulas = ["NoTableOverwriteWhileLeased"]
-violated_by = ["TableOverwriteWhileLeased"]
-status = "verified_in_place_checked"
-configurations = ["MC_DualArena"]
-
-[[property]]
 id = "DualPoolConservation"
 file = "DualPool.tla"
 name = "DualPool physical segment conservation"

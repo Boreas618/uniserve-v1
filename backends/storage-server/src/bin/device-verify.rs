@@ -98,7 +98,7 @@ fn check_all(traces: &Path, steps: Option<&Path>, pool: Option<&Path>) -> Result
             }
             None => None,
         };
-        let checked = device_trace::check(
+        let (ledger, reports_by_rank) = device_trace::check(
             &records,
             written.as_mut().map(|file| file as &mut dyn std::io::Write),
         )?;
@@ -107,17 +107,18 @@ fn check_all(traces: &Path, steps: Option<&Path>, pool: Option<&Path>) -> Result
                 .flush()
                 .map_err(|error| format!("{name}: {error}"))?;
         }
-        if checked.refusals.is_empty() {
-            println!("ok    {name}: {checked}");
+        let summary = ledger.summary(records.len());
+        if ledger.refusals() == 0 {
+            println!("ok    {name}: {summary}");
         } else {
             passed = false;
             println!(
-                "FAIL  {name}: {checked}; {} refused: {}",
-                checked.refusals.len(),
-                device_trace::describe(&checked, 5)
+                "FAIL  {name}: {summary}; {} refused: {}",
+                ledger.refusals(),
+                device_trace::describe(&ledger, 5)
             );
         }
-        for (rank, reported) in checked.reports_by_rank {
+        for (rank, reported) in reports_by_rank {
             reports.entry(rank).or_default().extend(reported);
         }
     }

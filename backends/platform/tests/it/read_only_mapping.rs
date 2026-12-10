@@ -659,3 +659,80 @@ fn dual_mapping_and_guard_page_enforce_hardware_isolation() {
         "move_segment did not preserve physical bytes across ReadWrite -> DualReadOnly"
     );
 }
+
+/// Child helper invoked by [`device_checker_refuses_copy_to_read_only_alias_before_cuda_fault`]
+/// with `HLSE_DEVICE_LEDGER=1`: writes via `segment_write_lease`, verifies readback through a
+/// sub-slice of `segment_ro_lease`, then attempts `copy_from_host` into that read-only sub-slice
+/// and confirms the live device checker refuses with `Rule::ReadOnly` before any CUDA fault so
+/// the stream stays healthy and physical bytes stay untouched.
+#[test]
+#[ignore = "child helper invoked by device_checker_refuses_copy_to_read_only_alias_before_cuda_fault"]
+fn checker_refuses_read_only_copy_child() {
+    let Ok(bytes_str) = std::env::var("HLSE_RO_CHECKER_BYTES") else {
+        return;
+    };
+    let bytes: usize = bytes_str.parse().expect("valid byte length");
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
+
+    let mut dual = reserve_guarded(bytes);
+    dual.create_segment_local(GUARDED_PAYLOAD).unwrap();
+    let dual = Arc::new(dual);
+    let rw = dual.segment_write_lease(GUARDED_PAYLOAD).unwrap();
+    let ro = dual.segment_ro_lease(GUARDED_PAYLOAD).unwrap();
+    let ro_sub = ro.slice(4096, 64).unwrap();
+
+    platform::fill_u8(&rw, 0x42, &stream)
+        .unwrap()
+        .wait()
+        .unwrap();
+    let mut readback = vec![0u8; 64];
+    platform::copy_to_host(&mut readback, &ro_sub, &stream).unwrap();
+    assert!(readback.iter().all(|&b| b == 0x42));
+
+    let poison = vec![0xFFu8; 64];
+    let err = platform::copy_from_host(&ro_sub, &poison, &stream)
+        .expect_err("copy_from_host into ReadOnly sub-slice must be refused by DeviceLedger");
+    assert!(
+        matches!(
+            err,
+            platform::Error::Ledger(platform::ledger::Refusal {
+                op: "issue",
+                rule: platform::ledger::Rule::ReadOnly,
+            })
+        ),
+        "expected Error::Ledger(issue, Rule::ReadOnly), got: {err}"
+    );
+
+    // The refusal happened before submitting to CUDA, so the context stays healthy and bytes
+    // remain bit-identical.
+    stream.synchronize().unwrap();
+    let mut after = vec![0u8; 64];
+    platform::copy_to_host(&mut after, &ro_sub, &stream).unwrap();
+    assert!(after.iter().all(|&b| b == 0x42));
+}
+
+/// Spawns [`checker_refuses_read_only_copy_child`] with `HLSE_DEVICE_LEDGER=1` to confirm the
+/// live device checker resolves a `DualMapping` `ReadOnly` sub-slice through `PermissionMap` and
+/// refuses platform-level writes with `Rule::ReadOnly` before any CUDA driver call.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn device_checker_refuses_copy_to_read_only_alias_before_cuda_fault() {
+    let _driver = exclusive_driver();
+    let g = DualMapping::granularity(DEVICE).unwrap();
+    let exe = std::env::current_exe().expect("current test binary path");
+    let status = Command::new(&exe)
+        .args([
+            "--exact",
+            "read_only_mapping::checker_refuses_read_only_copy_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(platform::ledger::ENV, "1")
+        .env("HLSE_RO_CHECKER_BYTES", g.to_string())
+        .status()
+        .expect("spawn RO checker child");
+    assert!(
+        status.success(),
+        "checker_refuses_read_only_copy_child failed: {status}"
+    );
+}
