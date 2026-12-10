@@ -1054,6 +1054,7 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
 /// `release_all_within` unmaps every mapped chunk cleanly.
 #[test]
 fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Barrier};
 
     use super::StepLayout;
@@ -1069,8 +1070,28 @@ fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
     let handle = arena.step_grow_handle().expect("chunked step handle");
     let extent = arena.extent();
 
-    // Hold a live forward lease on `extent` so `release_all_within` must wait outside `gate`.
+    // Hold a live forward lease on `extent` so `release_all_within` must wait outside `gate`
+    // without ever transiently zeroing `extent.step_end()` or `handle.mapped_chunks()`.
     let lease = extent.lease().expect("live forward lease");
+    let step_base = arena.step_va_start();
+    assert_eq!(extent.step_end(), step_base + chunk);
+    assert_eq!(handle.mapped_chunks(), 1);
+
+    let stop_probe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_zero_dip = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_probe_bg = Arc::clone(&stop_probe);
+    let saw_zero_dip_bg = Arc::clone(&saw_zero_dip);
+    let probe_extent = extent.clone();
+    let probe_handle = handle.clone();
+    let probe = std::thread::spawn(move || {
+        while !stop_probe_bg.load(Ordering::Acquire) {
+            if probe_extent.step_end() <= step_base || probe_handle.mapped_chunks() == 0 {
+                saw_zero_dip_bg.store(true, Ordering::Release);
+            }
+            std::hint::spin_loop();
+        }
+    });
+
     let started = Arc::new(Barrier::new(2));
     let started_bg = Arc::clone(&started);
     let handle_bg = handle.clone();
@@ -1090,6 +1111,8 @@ fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
         );
         std::hint::spin_loop();
     }
+    assert_eq!(handle.mapped_chunks(), 1);
+    assert_eq!(extent.step_end(), step_base + chunk);
 
     // Background growth (`wait = true`) must yield cleanly rather than fighting `release_all`.
     assert!(matches!(
@@ -1104,10 +1127,18 @@ fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
         .expect("foreground map_to must acquire gate immediately without deadlocking");
     assert_eq!(mapped_now, 2);
     assert_eq!(handle.mapped_chunks(), 3);
+    assert_eq!(extent.step_end(), step_base + 3 * chunk);
     assert!(
         map_started.elapsed() < Duration::from_millis(500),
         "foreground map_to stalled behind release_all: {:?}",
         map_started.elapsed()
+    );
+
+    stop_probe.store(true, Ordering::Release);
+    probe.join().expect("probe thread joined");
+    assert!(
+        !saw_zero_dip.load(Ordering::Acquire),
+        "step_end() and mapped_chunks() must never dip to zero while a forward lease is live"
     );
 
     // Dropping the live forward lease wakes `release_all_within` immediately and unmaps all 3
@@ -1120,7 +1151,7 @@ fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
     assert_eq!(released_chunks, 3);
     assert_eq!(released_bytes, 3 * chunk);
     assert_eq!(handle.mapped_chunks(), 0);
-    assert_eq!(extent.step_end(), arena.step_va_start());
+    assert_eq!(extent.step_end(), step_base);
 }
 
 /// First-principles dual-arena working-set sizing (`dual_rw_working_segments`): derives `kv_rw`
@@ -1136,10 +1167,10 @@ fn dual_rw_working_segments_sizes_hybrid_and_transformer_without_50_percent_hoar
 
     const SEG_256M: u64 = 256 << 20;
 
-    // Hybrid layout mirroring Qwen3.6 TP4/DEP4 page geometry:
+    // Hybrid recurrent + paged-KV layout with two appended classes and one overwritten state class:
     // - 10 full-attention layers of 64-token KV blocks (~640 KiB block)
     // - 1 small auxiliary appended context (~64 KiB block)
-    // - 30 GDN recurrent layers (~15.35 MiB overwritten state block)
+    // - 30 recurrent state layers (~15.35 MiB overwritten state block)
     let kv_field = |name: &str, dims: Vec<usize>| StateField {
         name: name.to_owned(),
         dtype: DType::BF16,
@@ -1204,4 +1235,54 @@ fn dual_rw_working_segments_sizes_hybrid_and_transformer_without_50_percent_hoar
         dual_rw_working_segments(&transformer, 128, 2, SEG_256M, 533),
         2
     );
+}
+
+/// Regression: when `initial_rw_segments = Some(rw_n)` is supplied (including same-epoch rollback
+/// where `defer_shared_prefix = None` and `ro_table` holds `525` of `533` segments), `split` must
+/// cap initial `ImmutableArena` mappings at `count - rw_n` (`516`) so `MutableArena` never has
+/// its pre-reclaimed working set (`17`) silently truncated.
+#[test]
+fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
+    use super::split::dual_ro_create_cap;
+    use proto::config::WriteProtection;
+
+    let rollback = ArenaProtection {
+        mode: WriteProtection::Always,
+        initial_rw_segments: Some(17),
+        rw_warm_segments: Some(17),
+        defer_shared_prefix: None,
+    };
+    assert_eq!(dual_ro_create_cap(rollback, 533, 525), 516);
+
+    let standby = ArenaProtection {
+        mode: WriteProtection::Always,
+        initial_rw_segments: Some(0),
+        rw_warm_segments: Some(17),
+        defer_shared_prefix: None,
+    };
+    assert_eq!(dual_ro_create_cap(standby, 533, 525), 533);
+
+    let tiny = ArenaProtection {
+        mode: WriteProtection::Always,
+        initial_rw_segments: Some(1),
+        rw_warm_segments: Some(1),
+        defer_shared_prefix: None,
+    };
+    assert_eq!(dual_ro_create_cap(tiny, 1, 1), 0);
+
+    let implicit_warm = ArenaProtection {
+        mode: WriteProtection::Always,
+        initial_rw_segments: None,
+        rw_warm_segments: Some(17),
+        defer_shared_prefix: None,
+    };
+    assert_eq!(dual_ro_create_cap(implicit_warm, 533, 63), 46);
+
+    let linear = ArenaProtection {
+        mode: WriteProtection::Off,
+        initial_rw_segments: None,
+        rw_warm_segments: None,
+        defer_shared_prefix: None,
+    };
+    assert_eq!(dual_ro_create_cap(linear, 533, 525), 533);
 }

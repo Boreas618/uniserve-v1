@@ -232,6 +232,13 @@ impl ArenaState {
         self.resizing.iter().any(|entry| entry.arena == arena)
     }
 
+    /// Whether `arena` has any in-flight dual-arena expansion — either a verified
+    /// [`DualExpandPolicy`] free-pool/frontier transition or an epoch-private `kv_rw` quota-backed
+    /// growth while sibling `kv_ro` is shared.
+    pub(super) fn is_expanding(&self, arena: u32) -> bool {
+        self.expand.is_expanding(arena) || self.rw_quota_grow_in_flight.contains(&arena)
+    }
+
     /// Feeds one control input into the verified [`DualExpandPolicy`] and drains any refusal
     /// diagnostics, keeping epoch-private shared-`kv_ro` quota-grow flight/exhaustion tracking in
     /// lockstep without wall-clock timers.
@@ -686,13 +693,13 @@ impl Scheduler {
             .max(1);
         let cur_units = u32::try_from(cur_bytes / part).unwrap_or(u32::MAX);
         let still_resizing = self.resizing(arena);
-        let was_expanding = self.arenas.expand.is_expanding(arena);
+        let was_expanding = self.arenas.is_expanding(arena);
         self.expand_take(ExpandInput::SetResizing {
             arena,
             resizing: still_resizing,
         });
         self.expand_take(ExpandInput::CancelInFlight { arena });
-        if was_expanding && !self.arenas.expand.is_expanding(arena) {
+        if was_expanding && !self.arenas.is_expanding(arena) {
             self.wake_short_imports();
         }
         if let Some(reply) = pending.reply {
@@ -736,7 +743,7 @@ impl Scheduler {
             .position(|entry| entry.arena == arena)
             .map(|position| self.arenas.resizing.remove(position));
         let still_resizing = self.resizing(arena);
-        let was_expanding = self.arenas.expand.is_expanding(arena);
+        let was_expanding = self.arenas.is_expanding(arena);
         self.expand_take(ExpandInput::SetResizing {
             arena,
             resizing: still_resizing,
@@ -749,7 +756,7 @@ impl Scheduler {
         if bytes > given {
             self.arenas.consume_rw_shortage_gain(arena, bytes - given);
         }
-        if bytes > given || (was_expanding && !self.arenas.expand.is_expanding(arena)) {
+        if bytes > given || (was_expanding && !self.arenas.is_expanding(arena)) {
             self.wake_short_imports();
         }
 

@@ -1593,9 +1593,7 @@ impl Scheduler {
                     None => continue,
                 };
                 let expanded = self.expand_for_import_shortage(&needs, &in_flight);
-                let any_expanding = needs
-                    .keys()
-                    .any(|&arena| self.arenas.expand.is_expanding(arena));
+                let any_expanding = needs.keys().any(|&arena| self.arenas.is_expanding(arena));
                 let cross_repr = self.requests.get(&RequestId(req_id)).is_some_and(|entry| {
                     entry
                         .input
