@@ -21,31 +21,12 @@
 //! lent under another key root publishes nothing it commits (`Arrival::no_write`), so no other
 //! request of this scheduler maps KV its kernels did not compute.
 
-use std::collections::HashMap;
-
 use hlse_core::serving::Import;
 use proto::request::RequestId;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::super::Scheduler;
-use super::super::handoff::BlockRanges;
-
-/// A continuation's in-place adoption while its `Take` answers are outstanding.
-pub(in crate::scheduler) struct Adoption {
-    /// The lent `(session, owner)` taken from.
-    lender: (u32, u64),
-    /// The import that waits for the adoption: it is taken again once every `Take` is answered.
-    import: Import,
-    /// The `Take` requests submitted and not answered yet.
-    takes: usize,
-    /// The positions the takes held, as coalesced `[start, end)` ranges per class.
-    taken: BlockRanges,
-    /// The blocks the takes asked for.
-    named: u64,
-}
-
-/// The adoptions of a scheduler, by the continuation's owner.
-pub(in crate::scheduler) type Adoptions = HashMap<OwnerId, Adoption>;
+use super::super::handoff::{BlockRanges, ImportPhase, PendingImport};
 
 impl Scheduler {
     /// Whether `lend` lies in the pool this scheduler's session uses: a lend of its own Storage
@@ -198,14 +179,19 @@ impl Scheduler {
         if let Some(entry) = self.requests.get_mut(&RequestId(request)) {
             entry.binding.admission.unanswered += u32::try_from(takes).unwrap_or(u32::MAX);
         }
-        self.handoff.adoptions.insert(
+        let home = import.group() as usize;
+        self.handoff.imports.insert(
             owner,
-            Adoption {
-                lender: (lend.session, lend.owner),
-                import,
-                takes,
-                taken: BlockRanges::default(),
-                named,
+            PendingImport {
+                owner,
+                home,
+                lender: Some((lend.session, OwnerId(lend.owner))),
+                held: BlockRanges::default(),
+                phase: ImportPhase::Adopting {
+                    token: import,
+                    takes,
+                    named,
+                },
             },
         );
     }
@@ -213,9 +199,9 @@ impl Scheduler {
     /// Whether a `Take` of `owner` belongs to an adoption.
     pub(super) fn adoption_taking(&self, owner: OwnerId) -> bool {
         self.handoff
-            .adoptions
+            .imports
             .get(&owner)
-            .is_some_and(|adoption| adoption.takes > 0)
+            .is_some_and(PendingImport::is_adopting)
     }
 
     /// The pool answered an adoption's `Take` of `owner`'s run at `(class, at)`: the pool moved
@@ -228,15 +214,18 @@ impl Scheduler {
         at: u32,
         completion: &Completion,
     ) {
-        let Some(adoption) = self.handoff.adoptions.get_mut(&owner) else {
+        let Some(entry) = self.handoff.imports.get_mut(&owner) else {
+            return;
+        };
+        let ImportPhase::Adopting { takes, .. } = &mut entry.phase else {
             return;
         };
         if let Completion::Taken { blocks } = completion {
             let count = u32::try_from(blocks.len()).unwrap_or(u32::MAX);
-            adoption.taken.insert_range(class, at, count);
+            entry.held.insert_range(class, at, count);
         }
-        adoption.takes = adoption.takes.saturating_sub(1);
-        if adoption.takes == 0 {
+        *takes = takes.saturating_sub(1);
+        if *takes == 0 {
             self.adopted_in_place(owner);
             self.perform();
         }
@@ -246,35 +235,49 @@ impl Scheduler {
     /// omit ([`Scheduler::adopted`]) and the request's to publish without a commit
     /// ([`Scheduler::in_place`]), and the import is taken again.
     fn adopted_in_place(&mut self, owner: OwnerId) {
-        let Some(adoption) = self.handoff.adoptions.remove(&owner) else {
+        let Some(entry) = self.handoff.imports.remove(&owner) else {
             return;
         };
+        let ImportPhase::Adopting { token, named, .. } = entry.phase else {
+            self.handoff.imports.insert(owner, entry);
+            return;
+        };
+        let (session, lent) = entry
+            .lender
+            .map_or((0, 0), |(session, lent)| (session, lent.0));
+        let taken = entry.held;
         tracing::info!(
-            request = adoption.import.request(),
-            session = adoption.lender.0,
-            lent = adoption.lender.1,
-            named = adoption.named,
-            taken = adoption.taken.len(),
+            request = token.request(),
+            session,
+            lent,
+            named,
+            taken = taken.len(),
             // The wall clock in milliseconds places the adoption between the lend and the
             // import on an epoch switch's timeline, as those lines do.
             realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
             "a lent request's committed blocks are taken in place"
         );
-        // A request that ended meanwhile detached its owner, which gave the taken blocks back;
-        // its import fails ([`Scheduler::import`]).
-        let id = RequestId(adoption.import.request());
-        let current = self
-            .requests
-            .get(&id)
-            .is_some_and(|entry| entry.owner.is_some_and(|(held, _)| held == owner));
-        self.handoff.adoptions_done.insert(owner);
-        if current {
-            let held = self.handoff.adopted.entry(owner).or_default();
-            held.merge_from(&adoption.taken);
-            if !adoption.taken.is_empty() {
-                self.handoff.in_place.insert(owner, adoption.taken);
-            }
+        // A request that ended or was cancelled while `Request::Take` was in flight must NOT
+        // proceed to `Request::Import` or leak `adoptions_done`; fail the import token so
+        // `Serving` can immediately emit `Output::Forget` and detach `owner` (releasing any
+        // blocks taken in place).
+        let id = RequestId(token.request());
+        let active = self.serving.view(id.0).is_some()
+            && self
+                .requests
+                .get(&id)
+                .is_some_and(|req| req.owner.is_some_and(|(held, _)| held == owner));
+        if !active {
+            self.release_adopted(owner);
+            self.take(token.failed());
+            return;
         }
-        self.import(adoption.import);
+        self.handoff.adoptions_done.insert(owner);
+        let held = self.handoff.adopted.entry(owner).or_default();
+        held.merge_from(&taken);
+        if !taken.is_empty() {
+            self.handoff.in_place.insert(owner, taken);
+        }
+        self.import(token);
     }
 }

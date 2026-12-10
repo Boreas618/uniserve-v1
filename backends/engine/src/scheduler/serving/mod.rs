@@ -47,6 +47,8 @@ mod adoption;
 mod blocks;
 mod bounds;
 mod events;
+#[cfg(test)]
+mod migration_tests;
 mod precopy;
 mod relief;
 mod reserve;
@@ -67,12 +69,12 @@ use crate::batch::{BatchId, ScheduleOutput};
 use crate::package::Waiting;
 
 pub(super) use admit::isolation_salt;
-pub(super) use adoption::Adoptions;
 pub(super) use bounds::Bound;
-pub(super) use precopy::{Holders, Precopy};
+pub(super) use precopy::Precopy;
 pub(super) use tier::{Listing, TierState};
 
 use super::execution::Launched;
+use super::handoff::ImportPhase;
 use super::package::Fault;
 use super::probes::BlockEvent;
 use super::types::{Error, GrowItem};
@@ -1377,6 +1379,7 @@ impl Scheduler {
         self.obs.shortage_warned.remove(&id);
         let home = self.requests.homes.remove(&id);
         let Some(entry) = self.remove_entry(id) else {
+            let _ = self.cleanup_request_import(id, None);
             self.unhold(home);
             return;
         };
@@ -1429,12 +1432,16 @@ impl Scheduler {
         self.tier
             .loads_waiting
             .retain(|load| RequestId(load.request()) != id);
+        // Single reclamation entry point for all active request-owned imports (in-place adoption,
+        // cross-replica handoffs, and intra-engine group migrations across Lending, Importing, and
+        // Committing stages).
+        let (dropped_handoff, dropped_transfer) =
+            self.cleanup_request_import(id, entry.owner.map(|(owner, _)| owner));
         // An owner a lend took is the lend's: the pool releases it once its importer returns
         // it or its lease passes.
         match entry.owner {
             Some((owner, _)) if entry.handoff.lent.is_none() => {
                 self.exec.clear_owner_inflight(owner);
-                let dropped_import = self.handoff.importing.remove(&owner).is_some();
                 self.pair.submit(runtime::Request::Detach {
                     owner,
                     after: Vec::new(),
@@ -1445,11 +1452,14 @@ impl Scheduler {
                     }
                     None => self.unhold(home),
                 }
-                if dropped_import && !self.serving.has_pending_imports() {
-                    self.admit();
-                }
             }
             _ => self.unhold(home),
+        }
+        if dropped_transfer {
+            self.wake_short_imports();
+        }
+        if dropped_handoff && !self.serving.has_pending_imports() {
+            self.admit();
         }
         if entry.delivery.warm_up {
             self.arrive_behind_warm_up(id);
@@ -1565,22 +1575,11 @@ impl Scheduler {
         let Some(request) = request else {
             return self.unsolicited(completion);
         };
-        match &request {
+        if let runtime::Request::Detach { owner, after } = &request {
             // The `Detach` the pool took frees its row behind the stamps it carries; one it
             // refused named no owner the pool holds, nor a row.
-            runtime::Request::Detach { owner, after } => {
-                let taken = matches!(completion, Completion::Done);
-                self.detached(*owner, if taken { after } else { &[] });
-            }
-            // A move's import, answered, has given the old owner's slot row back. An import of
-            // another session's lend (a handoff) names a lender that is none of this scheduler's
-            // owners.
-            runtime::Request::Import { owner, lender, .. }
-                if self.handoff.moving.contains_key(owner) =>
-            {
-                self.detached(lender.owner, &[]);
-            }
-            _ => {}
+            let taken = matches!(completion, Completion::Done);
+            self.detached(*owner, if taken { after } else { &[] });
         }
         // A pin's or take's answer, whatever it is, ends the wait of its request's queued batches:
         // the executor's tables now hold what the pool gave (a refusal ends the request instead).
@@ -1604,12 +1603,6 @@ impl Scheduler {
                 completion,
             ) if self.adoption_taking(*owner) => {
                 self.adoption_taken(*owner, *class, *at, &completion);
-            }
-            // A holder's import of a running owner's committed blocks (the pre-copy).
-            (runtime::Request::Import { owner, .. }, completion)
-                if self.holder_importing(*owner) =>
-            {
-                self.holder_imported(*owner, &completion);
             }
             (runtime::Request::Grow { .. }, Completion::Place { owner, blocks, .. }) => {
                 // The overwritten classes' positions the placement gave: a live page, of which
@@ -1876,66 +1869,92 @@ impl Scheduler {
                     }
                 }
             }
-            // The import placed and filled the lent positions: the prefill replica's step lands
-            // as the request's. Its token past them is the record's own (the continuation
-            // carries the token the prefill sampled), unless the lend reaches the record's end.
-            // A move's import landed: the copied shared blocks are committed under their keys.
-            (runtime::Request::Import { owner, .. }, Completion::Imported { .. })
-                if self.handoff.moving.contains_key(owner) =>
-            {
-                self.move_imported(*owner);
-            }
-            (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
-                if let Some(pending) = self.handoff.importing.remove(owner) {
-                    self.complete_import(
-                        *owner,
-                        pending.token,
-                        tables,
-                        Some((pending.began, pending.submitted_at)),
-                    );
-                    self.perform();
-                    self.wake_short_imports();
-                    if !self.serving.has_pending_imports() {
-                        self.admit();
+            // All `Request::Import` workflows (pre-copy holders, cross-replica handoffs, and
+            // intra-engine group migrations) dispatch through the single `HandoffState::imports`
+            // table.
+            (runtime::Request::Import { owner, tables, .. }, completion) => {
+                match self.handoff.imports.get(owner).map(|entry| &entry.phase) {
+                    Some(ImportPhase::Precopy { importing, .. }) if !importing.is_empty() => {
+                        self.holder_imported(*owner, &completion);
+                    }
+                    Some(ImportPhase::Handoff { .. }) => match completion {
+                        Completion::Imported { .. } => {
+                            if let Some(pending) = self.handoff.imports.remove(owner)
+                                && let ImportPhase::Handoff { token, transfer } = pending.phase
+                            {
+                                self.complete_import(
+                                    *owner,
+                                    token,
+                                    tables,
+                                    Some((transfer.began, transfer.submitted_at)),
+                                );
+                                self.perform();
+                                self.wake_short_imports();
+                                if !self.serving.has_pending_imports() {
+                                    self.admit();
+                                }
+                            }
+                        }
+                        Completion::Shortage { .. } => {
+                            self.import_short(*owner);
+                        }
+                        Completion::Failed | Completion::Refused { .. } => {
+                            if let Some(pending) = self.handoff.imports.remove(owner)
+                                && let ImportPhase::Handoff { token, .. } = pending.phase
+                            {
+                                tracing::warn!(
+                                    request = token.request(),
+                                    "the import of a lend failed: the request computes its \
+                                     prompt here"
+                                );
+                                self.count_import(None);
+                                self.release_adopted(*owner);
+                                self.take(token.failed());
+                                self.perform();
+                                self.wake_short_imports();
+                                if !self.serving.has_pending_imports() {
+                                    self.admit();
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    Some(ImportPhase::Moving { .. }) => match completion {
+                        Completion::Imported { .. } => {
+                            self.move_imported(*owner);
+                        }
+                        Completion::Shortage { .. } => {
+                            self.import_short(*owner);
+                        }
+                        Completion::Failed | Completion::Refused { .. } => {
+                            self.move_failed(*owner);
+                        }
+                        _ => {}
+                    },
+                    Some(
+                        ImportPhase::Precopy { .. }
+                        | ImportPhase::Seed { .. }
+                        | ImportPhase::Adopting { .. },
+                    )
+                    | None => {
+                        if matches!(completion, Completion::Refused { .. }) {
+                            tracing::warn!(
+                                ?request,
+                                ?completion,
+                                "the buffer pool refused a request"
+                            );
+                        }
                     }
                 }
             }
             (
-                runtime::Request::Lend { owner, .. } | runtime::Request::Import { owner, .. },
+                runtime::Request::Lend { owner, .. },
                 Completion::Failed | Completion::Refused { .. },
-            ) if !self.handoff.lending.contains_key(owner)
-                && !self.handoff.importing.contains_key(owner) =>
-            {
-                // A move whose lend or import failed leaves the request without its positions on
-                // the new group: it ends.
+            ) if !self.handoff.lending.contains_key(owner) => {
+                // A move whose lend failed leaves the request on its old owner; refuse and detach
+                // it cleanly without touching the target group.
                 if !self.move_failed(*owner) {
                     tracing::warn!(?request, "the buffer pool refused a request");
-                }
-            }
-            // The pool found no room for the import's pages and gave it up whole: it waits for
-            // the room again rather than fail, since what holds it off is room, not the copy.
-            (runtime::Request::Import { owner, .. }, Completion::Shortage { .. })
-                if self.handoff.importing.contains_key(owner) =>
-            {
-                self.import_short(*owner);
-            }
-            (
-                runtime::Request::Import { owner, .. },
-                Completion::Failed | Completion::Refused { .. },
-            ) => {
-                if let Some(pending) = self.handoff.importing.remove(owner) {
-                    let import = pending.token;
-                    tracing::warn!(
-                        request = import.request(),
-                        "the import of a lend failed: the request computes its prompt here"
-                    );
-                    self.count_import(None);
-                    self.release_adopted(*owner);
-                    self.take(import.failed());
-                    self.perform();
-                    if !self.serving.has_pending_imports() {
-                        self.admit();
-                    }
                 }
             }
             (runtime::Request::Evict { keys: asked }, Completion::Evicted { keys }) => {

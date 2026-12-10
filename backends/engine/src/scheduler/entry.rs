@@ -470,10 +470,16 @@ impl Entry {
         self.delivery.has_room(self.events_per_token(), tokens)
     }
 
-    /// Transitions the entry when migrating to a new worker group: blocks step formation until
-    /// the import completes, resets the device-slot flag, and drops the old owner's strays.
+    /// Marks the request as migrating between worker groups so no new step forms while the old
+    /// owner's lend is in flight; preserves the old owner's cursor and strays until `Lend` takes
+    /// effect ([`Self::apply_group_move_owner`]).
     pub(super) fn begin_group_move(&mut self) {
         self.handoff.moving = true;
+    }
+
+    /// Resets the device-slot flag and clears the old owner's strays once `Lend` succeeds and the
+    /// request switches to its new target-group owner.
+    pub(super) fn apply_group_move_owner(&mut self) {
         self.cursor.reset_slot();
         self.binding.strays.clear();
     }

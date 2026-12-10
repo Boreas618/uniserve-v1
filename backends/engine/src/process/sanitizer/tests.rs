@@ -3028,14 +3028,16 @@ fn child_gate_blocks_post_reap_kill_and_orderly_shutdown_reaps_cleanly() {
         let (life, _life_peer) = UnixStream::pair().unwrap();
         let gate = Arc::new(super::ChildGate::new(pid));
         let state = super::ChildState {
-            child,
+            handle: super::ChildHandle::Leader {
+                child,
+                ipc,
+                members: None,
+            },
             pid,
             gate: Arc::clone(&gate),
-            ipc,
             _lifeline: OwnedFd::from(life),
             stderr: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             section: None,
-            members: None,
             turnstile: None,
         };
         (state, gate)
@@ -3045,7 +3047,7 @@ fn child_gate_blocks_post_reap_kill_and_orderly_shutdown_reaps_cleanly() {
     // after which `kill_if_alive` is a strict no-op (preventing PID-reuse kills).
     let (mut quick, quick_gate) = spawn_state("exit 0", false);
     quick.orderly_shutdown(Duration::from_secs(2));
-    assert!(*service::lock(&quick_gate.reaped));
+    assert!(quick_gate.is_reaped());
     assert!(super::child_exited_nowait(quick.pid));
     quick_gate.kill_if_alive(None);
 
@@ -3053,9 +3055,89 @@ fn child_gate_blocks_post_reap_kill_and_orderly_shutdown_reaps_cleanly() {
     // reaped once the timeout elapses, leaving the gate marked reaped and zero zombie behind.
     let (mut stuck, stuck_gate) = spawn_state("trap '' TERM; exec cat", true);
     stuck.orderly_shutdown(Duration::from_millis(50));
-    assert!(*service::lock(&stuck_gate.reaped));
+    assert!(stuck_gate.is_reaped());
     assert!(super::child_exited_nowait(stuck.pid));
     stuck_gate.kill_if_alive(None);
+}
+
+/// Consolidation 4 (`HANDOFF.md:611`):
+/// Peer-host sanitizer members share `ChildState` and `ChildGate` (`ChildHandle::Member`):
+/// - A member child that exits cleanly is reaped by the shared background reaper thread, marks
+///   `ChildGate` reaped, and wakes `orderly_shutdown` via condvar without escalating to kill.
+/// - An unresponsive member child ignoring SIGTERM escalates through `ChildGate::wait_reaped_or_kill`
+///   once the timeout elapses, is reaped cleanly with zero zombie, and blocks post-reap kills.
+/// - Dropping a live member `ChildState` without explicit shutdown still kills and reaps cleanly.
+#[test]
+fn member_child_state_reaps_cleanly_on_exit_and_escalates_on_timeout() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    let spawn_member = |instance: u64, script: &str, piped_stdin: bool| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(script)
+            .stdin(if piped_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the test child in its own
+        // process group so `kill_group(-pid, ...)` cannot affect the test runner.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().expect("spawn test member child");
+        let pid = child.id() as i32;
+        let (life, _life_peer) = UnixStream::pair().unwrap();
+        let gate = Arc::new(super::ChildGate::new(pid));
+        let reaper = super::spawn_member_reaper(child, pid, instance, Arc::clone(&gate), None)
+            .expect("spawn member reaper");
+        let state = super::ChildState {
+            handle: super::ChildHandle::Member {
+                instance,
+                reaper: Some(reaper),
+            },
+            pid,
+            gate: Arc::clone(&gate),
+            _lifeline: OwnedFd::from(life),
+            stderr: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            section: None,
+            turnstile: None,
+        };
+        (state, gate)
+    };
+
+    // 1. Clean exit wakes `orderly_shutdown` via condvar and marks the shared `ChildGate` reaped.
+    let (mut quick, quick_gate) = spawn_member(7, "exit 0", false);
+    assert_eq!(quick.member_instance(), Some(7));
+    quick.orderly_shutdown(Duration::from_secs(2));
+    assert!(quick_gate.is_reaped());
+    assert!(super::child_exited_nowait(quick.pid));
+    quick_gate.kill_if_alive(None);
+
+    // 2. Unresponsive member ignoring SIGTERM escalates on timeout and reaps without zombie.
+    let (mut stuck, stuck_gate) = spawn_member(8, "trap '' TERM; exec cat", true);
+    assert_eq!(stuck.member_instance(), Some(8));
+    stuck.orderly_shutdown(Duration::from_millis(50));
+    assert!(stuck_gate.is_reaped());
+    assert!(super::child_exited_nowait(stuck.pid));
+    stuck_gate.kill_if_alive(None);
+
+    // 3. Dropping a live member `ChildState` tears it down and reaps cleanly via `Drop`.
+    let (dropped, dropped_gate) = spawn_member(9, "trap '' TERM; exec cat", true);
+    let dropped_pid = dropped.pid;
+    drop(dropped);
+    assert!(dropped_gate.is_reaped());
+    assert!(super::child_exited_nowait(dropped_pid));
+    dropped_gate.kill_if_alive(None);
 }
 
 /// Cross-epoch replay comparing a predecessor captured at `chunked_prefill_size = 1024`

@@ -286,9 +286,9 @@ impl Scheduler {
         }
         let import_bytes: u64 = self
             .handoff
-            .importing
+            .imports
             .values()
-            .filter_map(|imp| imp.needs.get(&arena).copied())
+            .filter_map(|imp| imp.transfer()?.needs.get(&arena).copied())
             .fold(0u64, u64::saturating_add);
         let shortage_bytes = self
             .arenas
