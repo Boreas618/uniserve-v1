@@ -408,10 +408,15 @@ pub(super) struct Transfers {
     /// yet ([`Server::send_releases`]).
     unsent: Vec<StorageId>,
     /// The storages the server freed that the connected Transfer Server has not reported
-    /// released yet ([`Request::Released`]).
+    /// released yet ([`Request::Released`]), mapped to `Some((location_id, physical_bytes))`
+    /// for GPU storages whose HBM remains physically occupied until `Request::Released` confirms
+    /// `cuMemRelease` completed.
     ///
     /// [`Request::Released`]: ::storage::protocol::Request::Released
-    releasing: BTreeSet<StorageId>,
+    releasing: BTreeMap<StorageId, Option<(hlse_core::device_storage::LocationId, u64)>>,
+    /// Exact aggregate bytes per GPU still physically held by the Transfer Server across all
+    /// entries in [`Self::releasing`].
+    releasing_bytes: BTreeMap<hlse_core::device_storage::LocationId, u64>,
     /// The responses that wait for the Transfer Server to let go of the storages their requests
     /// freed.
     unreleased: Vec<Unreleased>,
@@ -462,6 +467,24 @@ impl Transfers {
         !self.unsent.is_empty()
     }
 
+    /// Exact physical bytes on `location` that have been removed from the ledger but are still
+    /// held by the connected Transfer Server awaiting `cuMemRelease` and [`Request::Released`].
+    pub(super) fn releasing_bytes_on(
+        &self,
+        location: hlse_core::device_storage::LocationId,
+    ) -> u64 {
+        self.releasing_bytes.get(&location).copied().unwrap_or(0)
+    }
+
+    fn dec_releasing_bytes(&mut self, location: hlse_core::device_storage::LocationId, bytes: u64) {
+        if let Some(total) = self.releasing_bytes.get_mut(&location) {
+            *total = total.saturating_sub(bytes);
+            if *total == 0 {
+                self.releasing_bytes.remove(&location);
+            }
+        }
+    }
+
     /// What the connected Transfer Server measured and the task cost the server timed, which an
     /// import's copy manifest plans by; a task of no timed cost counts nothing.
     pub(super) fn calibration(&self) -> super::sessions::Calibration<'_> {
@@ -495,7 +518,8 @@ impl Transfers {
             lingering: BTreeMap::new(),
             freeing: None,
             unsent: Vec::new(),
-            releasing: BTreeSet::new(),
+            releasing: BTreeMap::new(),
+            releasing_bytes: BTreeMap::new(),
             unreleased: Vec::new(),
             totals: BTreeMap::new(),
         }
@@ -1491,7 +1515,7 @@ impl Server {
                 Err(error) => {
                     tracing::warn!(%error, "no host storage to time a task by: its cost is unknown");
                     for storage in storages {
-                        if self.store.storages.remove(&storage).is_some() {
+                        if self.store.remove_backing(&storage).is_some() {
                             self.store.note_change();
                         }
                     }
@@ -1561,7 +1585,7 @@ impl Server {
             tracing::warn!(?status, "the task timing a task's cost did not complete");
         }
         for storage in [storages.0, storages.1] {
-            if self.store.storages.remove(&storage).is_some() {
+            if self.store.remove_backing(&storage).is_some() {
                 self.store.note_change();
             }
             self.allocation_released(Allocation::Storage { storage });
@@ -1970,9 +1994,13 @@ impl Server {
         }
         self.transfers.mapped.clear();
         // No report of a release comes any more: the creating handles it held go with its
-        // process, which the held responses wait for ([`Self::settle_lost_tasks`]).
+        // process, which the held responses wait for ([`Self::settle_lost_tasks`]). Wake any
+        // GPU whose admissions were waiting behind physically unreleased storages.
         self.transfers.unsent.clear();
         self.transfers.releasing.clear();
+        for loc in std::mem::take(&mut self.transfers.releasing_bytes).into_keys() {
+            self.reclaim.note_freed_gpu(loc);
+        }
         self.transfers.calibration.clear_on_disconnect();
         self.transfers.sessions.clear();
         self.transfers.session_gpus.clear();
@@ -2109,13 +2137,27 @@ impl Server {
     /// [`Request::Released`]: ::storage::protocol::Request::Released The storages freed until the server next sends its events
     /// go in one event ([`Self::send_releases`]): a sleeping engine frees tens of thousands at
     /// once, and an event of each took the Transfer Server seconds to take.
-    pub(super) fn storage_released(&mut self, storage: u64) {
+    pub(super) fn storage_released(
+        &mut self,
+        storage: u64,
+        device_release: Option<(hlse_core::device_storage::LocationId, u64)>,
+    ) {
         if self.transfers.client.is_none() {
             return;
         }
 
         self.transfers.unsent.push(storage);
-        self.transfers.releasing.insert(storage);
+        if let Some(Some((prev_loc, prev_bytes))) =
+            self.transfers.releasing.insert(storage, device_release)
+        {
+            self.transfers.dec_releasing_bytes(prev_loc, prev_bytes);
+        }
+        if let Some((loc, bytes)) = device_release
+            && bytes > 0
+        {
+            *self.transfers.releasing_bytes.entry(loc).or_insert(0) =
+                self.transfers.releasing_bytes_on(loc).saturating_add(bytes);
+        }
         if let Some(freeing) = &mut self.transfers.freeing {
             freeing.push(storage);
         }
@@ -2150,7 +2192,7 @@ impl Server {
     ) {
         let storages: BTreeSet<StorageId> = freeing
             .into_iter()
-            .filter(|storage| self.transfers.releasing.contains(storage))
+            .filter(|storage| self.transfers.releasing.contains_key(storage))
             .collect();
         if let Some(entry) = self.connections.clients.get_mut(&client)
             && !entry.is_multiplexed()
@@ -2175,7 +2217,10 @@ impl Server {
     /// [`Request::Released`]: ::storage::protocol::Request::Released
     pub(super) fn released(&mut self, storages: &[StorageId]) {
         for storage in storages {
-            self.transfers.releasing.remove(storage);
+            if let Some(Some((loc, bytes))) = self.transfers.releasing.remove(storage) {
+                self.transfers.dec_releasing_bytes(loc, bytes);
+                self.reclaim.note_freed_gpu(loc);
+            }
         }
         for held in &mut self.transfers.unreleased {
             for storage in storages {

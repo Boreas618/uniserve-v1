@@ -94,6 +94,26 @@ impl Derives {
     pub(super) fn has_allocating(&self, storage: u64) -> bool {
         self.allocating.contains_key(&storage)
     }
+
+    /// Extends `out` with every `(deployment, epoch)` that currently has an in-flight derivation
+    /// target allocated on `location` (`StorageHolder::Derive`).
+    pub(super) fn extend_gpu_deriving_epochs(
+        &self,
+        location: hlse_core::device_storage::LocationId,
+        ledger: &hlse_core::device_storage::DeviceStorage,
+        out: &mut BTreeSet<(hlse_core::device_storage::DeploymentId, u64)>,
+    ) {
+        for deriving in self.active.values() {
+            if deriving
+                .targets
+                .iter()
+                .any(|(_, derive)| derive.location() == location)
+                && let Some(st) = ledger.proc(deriving.client)
+            {
+                out.insert((st.identity.deployment, st.epoch));
+            }
+        }
+    }
 }
 
 impl Server {
@@ -292,7 +312,7 @@ impl Server {
             if already_dequeued {
                 return false;
             }
-            self.compute_shortfall(caller, loc, needed_bytes, true, None) > 0
+            self.physical_shortfall(caller, loc, needed_bytes, true, None) > 0
                 || self.must_queue_on(loc, owner)
         });
         if needs_admission
@@ -449,15 +469,16 @@ impl Server {
         let Some((tag, deriving)) = deriving else {
             // Storage the Transfer Server created that the server does not retain.
             if fabric.is_some() {
-                self.storage_released(storage);
+                self.storage_released(storage, None);
             }
             return;
         };
-        let gpu = deriving
+        let target_loc = deriving
             .targets
             .iter()
             .find(|(_, derive)| derive.storage() == storage)
-            .and_then(|(_, derive)| self.store.names.gpu(derive.location()));
+            .map(|(_, derive)| derive.location());
+        let gpu = target_loc.and_then(|loc| self.store.names.gpu(loc));
         match (failure, descriptor, gpu) {
             (None, Some(descriptor), Some(gpu)) => {
                 let record = StorageRecord {
@@ -473,7 +494,10 @@ impl Server {
             }
             (failure, _, _) => {
                 if fabric.is_some() {
-                    self.storage_released(storage);
+                    let device_release = target_loc
+                        .filter(|&loc| loc < super::ledger::GPUS)
+                        .map(|loc| (loc, bytes));
+                    self.storage_released(storage, device_release);
                 }
                 let reason = failure.unwrap_or("the device storage came without its descriptor");
                 if let Some(deriving) = self.derives.active.get_mut(&tag) {
