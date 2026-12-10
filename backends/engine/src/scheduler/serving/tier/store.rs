@@ -1,6 +1,6 @@
 //! Host-tier prefix storing, copy-budget wave pacing, and demotion replies.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crossbeam_channel::Sender;
 use hlse_core::serving::{Input, Store};
@@ -201,12 +201,20 @@ impl Scheduler {
                 end
             };
             let was_eviction_demote = self.tier.eviction_demotes.remove(&key);
-            let demote_unheld_region = self
+            let demote_unheld_targets: Vec<(u8, usize)> = self
                 .tier
                 .demoting_unheld
                 .iter_mut()
-                .find_map(|(&region, demote)| demote.pending.remove(&key).then_some(region));
-            let was_demote_unheld = demote_unheld_region.is_some();
+                .filter_map(|(&region, demote)| {
+                    demote
+                        .pending
+                        .remove(&key)
+                        .map(|target_block| (region, target_block))
+                })
+                .collect();
+            let store_block_demoted_unheld = demote_unheld_targets
+                .iter()
+                .any(|&(_, target_block)| target_block == block);
             let measured_bytes = if block_bytes > 0 {
                 block_bytes
             } else {
@@ -219,22 +227,55 @@ impl Scheduler {
                     self.tier.offered.remove(&key);
                 }
             }
-            if was_eviction_demote || was_demote_unheld {
+            let mut handled_blocks: HashSet<usize> = HashSet::new();
+            if was_eviction_demote {
+                handled_blocks.insert(block);
                 match effective_end {
                     StoreEnd::Held if !demotes => {
                         // An async write-through store was already in flight when device eviction
-                        // pressure or switch-reclaim tail offload picked this block; now that the
-                        // host holds it, synchronously demote its device copy while keeping the
-                        // host tier entry.
+                        // pressure picked this block; now that the host holds it, synchronously
+                        // demote its device copy while keeping the host tier entry.
                         self.take(Input::Demote { block });
                     }
                     StoreEnd::Held => {}
                     StoreEnd::Skipped | StoreEnd::Failed => {
                         // Host tier skipped, was detached, is full, or refused the store; fall
-                        // back to direct GPU reclaim so device eviction pressure and
-                        // switch-reclaim tail offloads always make forward progress instead of
-                        // leaving unheld blocks pinned in the tail.
+                        // back to direct GPU reclaim so device eviction pressure always makes
+                        // forward progress.
                         self.take(Input::Reclaim { block });
+                    }
+                }
+            }
+            for (region, target_block) in demote_unheld_targets {
+                match effective_end {
+                    StoreEnd::Held => {
+                        if let Some(demote) = self.tier.demoting_unheld.get_mut(&region) {
+                            demote.blocks += 1;
+                            demote.bytes = demote.bytes.saturating_add(measured_bytes);
+                            let idx = usize::from(class);
+                            if demote.by_class.len() <= idx {
+                                demote.by_class.resize(idx + 1, 0);
+                            }
+                            demote.by_class[idx] = demote.by_class[idx].saturating_add(1);
+                        }
+                        if !(target_block == block && demotes)
+                            && handled_blocks.insert(target_block)
+                        {
+                            // `store.stored()` already inserted `key` into `Contexts::tier_blocks`,
+                            // so `Input::Demote { block: target_block }` synchronously demotes
+                            // only this region's device copy without touching unrelated regions'
+                            // write-through blocks.
+                            self.take(Input::Demote {
+                                block: target_block,
+                            });
+                        }
+                    }
+                    StoreEnd::Skipped | StoreEnd::Failed => {
+                        if handled_blocks.insert(target_block) {
+                            self.take(Input::Reclaim {
+                                block: target_block,
+                            });
+                        }
                     }
                 }
             }
@@ -247,20 +288,8 @@ impl Scheduler {
             {
                 *demoted += 1;
             }
-            if let Some(region) = demote_unheld_region
-                && effective_end == StoreEnd::Held
-                && let Some(demote) = self.tier.demoting_unheld.get_mut(&region)
-            {
-                demote.blocks += 1;
-                demote.bytes = demote.bytes.saturating_add(measured_bytes);
-                let idx = usize::from(class);
-                if demote.by_class.len() <= idx {
-                    demote.by_class.resize(idx + 1, 0);
-                }
-                demote.by_class[idx] = demote.by_class[idx].saturating_add(1);
-            }
             if effective_end == StoreEnd::Failed
-                && (was_demote_unheld || was_eviction_demote)
+                && (store_block_demoted_unheld || was_eviction_demote)
                 && let Some(group) = bucket_group
             {
                 failed_buckets.insert((group, class));
@@ -470,13 +499,13 @@ impl Scheduler {
             });
         }
         let mut demotes = Vec::new();
-        let mut pending = HashSet::new();
+        let mut pending: HashMap<Key, usize> = HashMap::new();
         for (block, key, class) in live_unheld {
             if !self.tier.has_host_class(class) {
                 continue;
             }
             if self.tier.storing.contains_key(&key) {
-                pending.insert(key);
+                pending.insert(key, block);
             } else {
                 demotes.push((block, key));
             }
@@ -490,7 +519,11 @@ impl Scheduler {
             self.take(Input::Demote { block });
         }
         self.perform_into(Some(&mut issued));
-        pending.extend(issued);
+        for key in issued {
+            if let Some(store) = self.tier.storing.get(&key) {
+                pending.insert(key, store.block());
+            }
+        }
         self.tier.demoting_unheld.insert(
             region,
             DemoteUnheld {

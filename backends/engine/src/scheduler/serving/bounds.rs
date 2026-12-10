@@ -172,14 +172,14 @@ impl Scheduler {
         let mut live = Vec::new();
         let mut seen: HashSet<Key, FastBuildHasher> = HashSet::default();
         for (group_idx, class) in eligible {
-            for (block, key) in self.blocks.catalogue.unheld_lru_entries(class) {
+            for (cat_block, key) in self.blocks.catalogue.unheld_lru_entries(class) {
                 let digest = hlse_core::key::Key(key.0);
-                if contexts
+                let Some(group_block) = contexts
                     .shared_entry(group_idx, &digest)
-                    .is_none_or(|shared| shared.id != Some(block))
-                {
+                    .and_then(|shared| shared.id)
+                else {
                     continue;
-                }
+                };
                 if self
                     .handoff
                     .adopted_holders
@@ -189,12 +189,12 @@ impl Scheduler {
                 {
                     continue;
                 }
-                if self.blocks.catalogue.is_superseded(block)
-                    || self.blocks.catalogue.is_tail(block)
+                if self.blocks.catalogue.is_superseded(cat_block)
+                    || self.blocks.catalogue.is_tail(cat_block)
                 {
-                    reclaims.push(block);
+                    reclaims.push(group_block);
                 } else if !contexts.has_tier_block(&digest) {
-                    live.push((block, key, class));
+                    live.push((group_block, key, class));
                 }
             }
         }

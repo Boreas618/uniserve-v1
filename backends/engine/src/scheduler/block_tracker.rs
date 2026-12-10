@@ -4,7 +4,7 @@
 //! - [`PublishTable`]: in-flight `Publish`es indexed by `(owner, class, at)`, `owner`, and
 //!   committing [`Key`];
 //! - [`PinTable`]: admission-map runs waiting for in-flight commits, indexed by blocking [`Key`];
-//! - [`EvictionQueue`]: granted reclaims, kept/aside retry sets, and vanished identities.
+//! - [`EvictionQueue`]: granted reclaims, kept retry sets, and vanished identities.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -319,7 +319,7 @@ pub(super) struct BlockTracker {
     pub(super) pins: PinTable,
     /// In-flight `Publish` commits and their secondary lookup indices.
     pub(super) publishes: PublishTable,
-    /// Eviction batching, kept/aside retries, and vanished blocks.
+    /// Eviction batching, kept retries, and vanished blocks.
     pub(super) evicts: EvictionQueue,
     /// Each tail's clone the pool is copying, by the number of its `Clone`.
     pub(super) cloning: HashMap<u64, (OwnerId, u8, u32, Key)>,

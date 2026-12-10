@@ -2454,3 +2454,333 @@ fn learn_catalogue_with_cancel_wakes_immediately_on_cancel_fd() {
         "learn_catalogue_with_cancel must wake immediately on cancel_fd"
     );
 }
+
+/// Builds a two-group scheduler whose groups `g0` (`region 0`) and `g1` (`region 1`) own disjoint
+/// KV arenas on class 0, with switch-host attached on class 0.
+fn make_two_group_disjoint_region_scheduler() -> (Scheduler, QueuePair) {
+    let mut pool = QueuePair::create(1 << 20, 2).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+
+    let g0 = GroupId(0);
+    let g1 = GroupId(1);
+    let layout = Open {
+        oldest: storage::runtime::VERSIONS.oldest(),
+        newest: Some(storage::runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-0".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 8,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-1".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 8,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 4,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(PAGE, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![
+            Group {
+                id: g0,
+                memory: "m0".to_owned(),
+                slots: 16,
+                regions: vec![vec![0], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            },
+            Group {
+                id: g1,
+                memory: "m1".to_owned(),
+                slots: 16,
+                regions: vec![vec![1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            },
+        ],
+        schedulers: vec![vec![g0, g1]],
+    };
+    let opened = Opened {
+        regions: vec![(0, 8), (1, 8), (2, 4)],
+        segments: vec![Segments::default(); 3],
+        limits: vec![8, 8, 4],
+        registers: vec![Registers { completed: vec![0] }; 2],
+        session: 1,
+        version: Some(storage::runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+    let mut cap = capacity();
+    cap.kv_cache = Some(KvCacheConfig {
+        block_size: NonZeroU32::new(16),
+        host_tier: false,
+        ..KvCacheConfig::default()
+    });
+    cap.cache_groups = vec![(ContextPolicy::append(), 16)];
+    cap.functions.insert("prefill".to_owned(), 16);
+    cap.functions.insert("decode".to_owned(), 16);
+    cap.buckets = CapturedShapes::from(vec![
+        Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+        Shape::prefill(16, 64, StepMode::PREFILL_WRITE),
+        Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
+        Shape::decode(16, true),
+        Shape::decode(16, false),
+    ]);
+    let group_cfgs: Vec<(WorkerGroupConfig, _)> = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        2,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .into_iter()
+    .map(|cfg| (cfg, cap.clone()))
+    .collect();
+    let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+    let mut sched = Scheduler::new(
+        SchedulerConfig::default(),
+        GenerationLimits {
+            features: GenerationFeatures::UNDERSTANDING,
+            ..GenerationLimits::default()
+        },
+        &layout,
+        &opened,
+        0,
+        engine,
+        group_cfgs,
+        built_in(),
+        Box::new(TestExecutor::default()),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("two-group scheduler initializes");
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+    (sched, pool)
+}
+
+/// Regression for `#1702` (a): when two disjoint device regions (`region 0` on `g0` and `region 1`
+/// on `g1`) cache the exact same prefix `Key` under distinct `Contexts` block identities and
+/// invoke `Message::DemoteUnheld` concurrently, `stored()` must notify BOTH waiting regions
+/// (preventing permanent deadlock in the second region's reply), release BOTH device copies, and
+/// leave `demoting_unheld` completely empty.
+#[test]
+fn concurrent_multi_region_demote_unheld_shared_key_settles_both_regions() {
+    let (mut sched, mut pool) = make_two_group_disjoint_region_scheduler();
+    let shared_key = Key([0xD1; 32]);
+    let digest = hlse_core::key::Key(shared_key.0);
+
+    // Seed `shared_key` on `g0` (region 0) via listing, then learn a distinct `Contexts` block id
+    // for the same prefix `Key` on `g1` (region 1).
+    sched.apply(Message::Relist);
+    finish_listing(&mut sched, &mut pool, vec![(shared_key, 0, 16, 0, 1, 0)]);
+    let block_a = sched
+        .serving
+        .contexts()
+        .shared_entry(0, &digest)
+        .and_then(|s| s.id)
+        .expect("g0 holds shared_key");
+    let block_b = block_a + 100;
+    sched.take(hlse_core::serving::Catalogue::learned(
+        1,
+        vec![(block_b, digest, 0, KeyForm::Prefix)],
+        Vec::new(),
+    ));
+    sched.perform();
+    assert_eq!(
+        sched
+            .serving
+            .contexts()
+            .shared_entry(1, &digest)
+            .and_then(|s| s.id),
+        Some(block_b)
+    );
+
+    // Concurrently trigger `DemoteUnheld` on region 0 then region 1 while the host `Store` for
+    // `shared_key` is still in flight.
+    let (tx0, rx0) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(0, 0, tx0));
+    let (tx1, rx1) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(1, 0, tx1));
+    sched.pair.post().unwrap();
+
+    assert!(rx0.try_recv().is_err(), "region 0 waits for host store");
+    assert!(rx1.try_recv().is_err(), "region 1 waits for host store");
+
+    let store_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Store { keys, .. } if keys == vec![shared_key] => Some(id),
+            _ => None,
+        })
+        .expect("shared_key submitted once to host tier");
+
+    push_completion(
+        &mut pool,
+        store_id,
+        Completion::Stored {
+            keys: vec![shared_key],
+        },
+    );
+    sched.step();
+
+    let done0 = rx0
+        .try_recv()
+        .expect("region 0 DemoteUnheld must receive reply");
+    let done1 = rx1
+        .try_recv()
+        .expect("region 1 DemoteUnheld must receive reply without deadlocking");
+    assert_eq!(done0.blocks, 1);
+    assert_eq!(done1.blocks, 1);
+    assert!(
+        sched.serving.contexts().shared_entry(0, &digest).is_none(),
+        "region 0 device block must be demoted"
+    );
+    assert!(
+        sched.serving.contexts().shared_entry(1, &digest).is_none(),
+        "region 1 device block must be demoted"
+    );
+    assert!(
+        sched.tier.demoting_unheld.is_empty(),
+        "no region may remain pending after shared store settles"
+    );
+}
+
+/// Regression for `#1702` (b): when `region 0` (`g0`) has an in-flight write-through
+/// `Input::Store` (`demotes == false`) for `shared_key` and `region 1` (`g1`) concurrently calls
+/// `Message::DemoteUnheld(1, 0, tx1)` for the same `Key`, settling the store (both on `Held` and
+/// on `Failed`/`Shortage`) must demote/reclaim ONLY `region 1`'s block while preserving `region 0`'s
+/// device block untouched, and reply promptly on `tx1`.
+#[test]
+fn demote_unheld_joining_other_region_write_through_store_preserves_other_region() {
+    for succeed in [true, false] {
+        let (mut sched, mut pool) = make_two_group_disjoint_region_scheduler();
+        let shared_key = Key([0xD2; 32]);
+        let digest = hlse_core::key::Key(shared_key.0);
+
+        sched.apply(Message::Relist);
+        finish_listing(&mut sched, &mut pool, vec![(shared_key, 0, 16, 0, 1, 0)]);
+        let block_a = sched
+            .serving
+            .contexts()
+            .shared_entry(0, &digest)
+            .and_then(|s| s.id)
+            .expect("g0 holds shared_key");
+        let block_b = block_a + 100;
+        sched.take(hlse_core::serving::Catalogue::learned(
+            1,
+            vec![(block_b, digest, 0, KeyForm::Prefix)],
+            Vec::new(),
+        ));
+        sched.perform();
+
+        // Start a non-demoting write-through `Input::Store` on `region 0` (`block_a`).
+        sched.take(hlse_core::serving::Input::Store { block: block_a });
+        sched.perform();
+        sched.flush_stores();
+        sched.pair.post().unwrap();
+        let store_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| match req {
+                PoolRequest::Store { keys, .. } if keys == vec![shared_key] => Some(id),
+                _ => None,
+            })
+            .expect("write-through Store submitted for g0");
+        assert!(
+            sched
+                .tier
+                .storing
+                .get(&shared_key)
+                .is_some_and(|s| s.block() == block_a && !s.demotes()),
+            "g0 write-through store must be in flight with demotes=false"
+        );
+
+        // Concurrently issue `DemoteUnheld` on `region 1` (`block_b`) joining the in-flight store.
+        let (tx1, rx1) = crossbeam_channel::bounded(1);
+        sched.apply(Message::DemoteUnheld(1, 0, tx1));
+        sched.pair.post().unwrap();
+        assert!(rx1.try_recv().is_err(), "region 1 waits for shared store");
+
+        let completion = if succeed {
+            Completion::Stored {
+                keys: vec![shared_key],
+            }
+        } else {
+            Completion::Shortage {
+                owner: None,
+                rollback_pages: Vec::new(),
+            }
+        };
+        push_completion(&mut pool, store_id, completion);
+        sched.step();
+
+        let done1 = rx1
+            .try_recv()
+            .expect("region 1 DemoteUnheld must reply once shared store settles");
+        assert_eq!(done1.blocks, u32::from(succeed));
+        assert!(
+            sched.serving.contexts().shared_entry(1, &digest).is_none(),
+            "region 1 device block must be released (succeed={succeed})"
+        );
+        assert!(
+            sched.serving.contexts().shared_entry(0, &digest).is_some(),
+            "unrelated region 0 write-through block must remain resident on GPU (succeed={succeed})"
+        );
+        assert!(
+            sched.tier.demoting_unheld.is_empty(),
+            "demoting_unheld must drain cleanly (succeed={succeed})"
+        );
+    }
+}
