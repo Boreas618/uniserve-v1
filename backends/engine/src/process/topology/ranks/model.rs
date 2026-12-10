@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
-use ops::Split;
+use hlse::mesh::Split;
 use ops::family::{ExpertOrder, SequenceSplit, TextSplit};
 use platform::DeviceId;
 use proto::config::{EngineArgs, WorkerGroupConfig, WorkerGroupRole};
@@ -585,7 +585,7 @@ impl ModelRunner {
     pub(crate) fn sequence_parallel(&self) -> bool {
         let splits =
             |mesh: &hlse::mesh::DeviceMesh| mesh.sequence.parts > 1 || mesh.gather.parts > 1;
-        self.member.sequence.split.size() > 1 || self.member.blocks.values().any(splits)
+        self.member.sequence.split.parts > 1 || self.member.blocks.values().any(splits)
     }
 
     /// The ranks of this rank's worker group on every host.
@@ -827,7 +827,7 @@ pub(crate) fn member_order(group: &WorkerGroupConfig) -> Vec<usize> {
 
 /// The member a runner's graphs state for member `rank` of a worker group of `ranks` members, as
 /// `(rank, ranks)` (`crate::runner::graphs::Graphs::set_group`). A group of one member is no
-/// partition (`ops::collective::Split::WHOLE`) and forms no communicator
+/// partition (`hlse::mesh::Split::WHOLE`) and forms no communicator
 /// (`process::ranks::group_over`), so its forwards state none, `(0, 0)`; a context that launches
 /// refuses a split without a communicator.
 pub(crate) fn member(rank: usize, ranks: usize) -> (u64, u64) {

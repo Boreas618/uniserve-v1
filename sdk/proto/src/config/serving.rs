@@ -5,6 +5,7 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use hlse::progress::Rule;
 use serde::{Deserialize, Serialize};
 
 use super::media::MediaConfig;
@@ -484,7 +485,7 @@ pub struct SpeculativeConfig {
     /// so a change is a kernel generation whose model opens with the new
     /// rule and whose graphs are captured for it.
     #[reload(generation)]
-    pub rejection_sample_method: RejectionSampleMethod,
+    pub rejection_sample_method: Rule,
     /// How the drafter chooses each draft (vLLM's `draft_sample_method`): its argmax, or a draw
     /// from its own distribution, which the verification then reads. The model reads it when it
     /// opens, as the rule: a change is a kernel generation. Omitted when greedy (the default) so
@@ -519,31 +520,6 @@ pub struct SpeculativeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(generation)]
     pub model_dir: Option<PathBuf>,
-}
-
-/// How a verification decides which of a request's drafts stand
-/// (`speculative_config.rejection_sample_method`, vLLM 0.34.0's names).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RejectionSampleMethod {
-    /// A draft stands when the token the target samples at its position is the draft itself:
-    /// the rejection rule of a drafter that proposes its argmax, which keeps the target's
-    /// distribution.
-    #[default]
-    Standard,
-    /// The draft at offset `i` stands when every earlier one stood and the request's acceptance
-    /// draw at its position is below the offset's conditional rate, whatever the tokens: a
-    /// verification commits as many tokens on average as `synthetic_acceptance_length` states,
-    /// the measurement setting of vLLM's `"synthetic"` method. The committed tokens are the
-    /// drafts that stand and the target's token after them, as under the standard rule.
-    Synthetic,
-    /// Block verification (Sun et al., 2024): a chain's drafts are judged together, keeping the
-    /// longest prefix a draw admits under the block's joint acceptance, and the token after them
-    /// is drawn from the block's residual. It reads the target's distribution at every position
-    /// and the drafter's at every parent (one-hot for a drafter that proposes its argmax), keeps
-    /// the target's distribution, and keeps at least as many drafts in expectation as the
-    /// standard rule over sampled drafts (vLLM's `"block"`).
-    Block,
 }
 
 /// How a drafter chooses each draft (`speculative_config.draft_sample_method`, vLLM's names).
@@ -592,12 +568,12 @@ impl SpeculativeConfig {
             self.rejection_sample_method,
             self.synthetic_acceptance_length,
         ) {
-            (RejectionSampleMethod::Synthetic, None) => Err(
+            (Rule::Synthetic, None) => Err(
                 "`speculative_config.rejection_sample_method = \"synthetic\"` requires \
                  `speculative_config.synthetic_acceptance_length`"
                     .to_owned(),
             ),
-            (RejectionSampleMethod::Synthetic, Some(length)) => {
+            (Rule::Synthetic, Some(length)) => {
                 // A NaN length fails both comparisons and is refused with the range.
                 let ceiling = f64::from(drafts) + 1.0;
                 if (1.0..=ceiling).contains(&f64::from(length)) {
@@ -609,12 +585,12 @@ impl SpeculativeConfig {
                     ))
                 }
             }
-            (RejectionSampleMethod::Standard | RejectionSampleMethod::Block, Some(_)) => Err(
+            (Rule::Standard | Rule::Block, Some(_)) => Err(
                 "`speculative_config.synthetic_acceptance_length` is only valid with \
                  `speculative_config.rejection_sample_method = \"synthetic\"`"
                     .to_owned(),
             ),
-            (RejectionSampleMethod::Standard | RejectionSampleMethod::Block, None) => Ok(()),
+            (Rule::Standard | Rule::Block, None) => Ok(()),
         }
     }
 
@@ -654,7 +630,7 @@ impl SpeculativeConfig {
     /// probability a verification's rule tests once every earlier draft stood. A configuration
     /// [`SpeculativeConfig::check`] refuses resolves as the standard method.
     pub fn synthetic_conditional_rates(&self) -> Vec<f32> {
-        let (RejectionSampleMethod::Synthetic, Some(length)) = (
+        let (Rule::Synthetic, Some(length)) = (
             self.rejection_sample_method,
             self.synthetic_acceptance_length,
         ) else {
@@ -944,11 +920,7 @@ mod tests {
     }
 
     /// A speculating configuration of `drafts` drafts under `method`, stating `length`.
-    fn speculative(
-        drafts: u32,
-        method: RejectionSampleMethod,
-        length: Option<f32>,
-    ) -> SpeculativeConfig {
+    fn speculative(drafts: u32, method: Rule, length: Option<f32>) -> SpeculativeConfig {
         SpeculativeConfig {
             num_draft_tokens: drafts,
             rejection_sample_method: method,
@@ -962,7 +934,7 @@ mod tests {
     /// the standard method to none.
     #[test]
     fn a_synthetic_length_resolves_to_vllms_minimum_variance_rates() {
-        let synthetic = RejectionSampleMethod::Synthetic;
+        let synthetic = Rule::Synthetic;
         for (drafts, length, rates) in [
             (3, 3.25, vec![1.0, 1.0, 0.25]),
             (3, 2.5, vec![1.0, 0.5, 0.0]),
@@ -980,7 +952,7 @@ mod tests {
             );
         }
 
-        let standard = speculative(3, RejectionSampleMethod::Standard, None);
+        let standard = speculative(3, Rule::Standard, None);
         assert_eq!(standard.check(), Ok(()));
         assert!(standard.synthetic_conditional_rates().is_empty());
     }
@@ -989,7 +961,7 @@ mod tests {
     /// method none.
     #[test]
     fn the_rejection_sampling_options_are_checked_as_vllm_checks_them() {
-        let synthetic = RejectionSampleMethod::Synthetic;
+        let synthetic = Rule::Synthetic;
         for length in [0.5, 4.5, f32::NAN] {
             let refused = speculative(3, synthetic, Some(length)).check();
             assert!(
@@ -1005,7 +977,7 @@ mod tests {
                 .is_err_and(|message| message.contains("requires"))
         );
         assert!(
-            speculative(3, RejectionSampleMethod::Standard, Some(3.25))
+            speculative(3, Rule::Standard, Some(3.25))
                 .check()
                 .is_err_and(|message| message.contains("only valid"))
         );
@@ -1027,10 +999,7 @@ mod tests {
             speculative.draft_sample_method,
             DraftSampleMethod::Probabilistic
         );
-        assert_eq!(
-            speculative.rejection_sample_method,
-            RejectionSampleMethod::Block
-        );
+        assert_eq!(speculative.rejection_sample_method, Rule::Block);
         assert_eq!(speculative.check(), Ok(()));
         assert!(speculative.synthetic_conditional_rates().is_empty());
         assert!(

@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
+use hlse::mesh::Split;
 use hlse::model::Block;
-use ops::Split;
 use ops::family::{Projection, SequenceSplit};
 use platform::DeviceId;
 use proto::config::{BlockConfig, HeadProjection, SequenceParallel, WorkerGroupConfig};
@@ -192,10 +192,10 @@ impl ModelRunner {
         placed.rank = rank;
         placed.group = group.id.0.clone();
         placed.world_size = ranks;
-        placed.member.tensor_parallel = tensor.size();
-        placed.member.tensor_rank = tensor.rank();
-        placed.member.pipeline_parallel = pipeline.size();
-        placed.member.pipeline_rank = pipeline.rank();
+        placed.member.tensor_parallel = tensor.parts;
+        placed.member.tensor_rank = tensor.index;
+        placed.member.pipeline_parallel = pipeline.parts;
+        placed.member.pipeline_rank = pipeline.index;
         placed.member.sequence = SequenceSplit {
             split: sequence,
             projection,

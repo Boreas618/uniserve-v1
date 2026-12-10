@@ -603,14 +603,14 @@ mod tests {
         assert!(target.reshapes(&served));
         assert_eq!(
             served.rejection_sample_method,
-            proto::config::RejectionSampleMethod::Standard
+            hlse::progress::Rule::Standard
         );
         assert_eq!(
             (
                 target.rejection_sample_method,
                 target.synthetic_acceptance_length
             ),
-            (proto::config::RejectionSampleMethod::Synthetic, Some(3.25))
+            (hlse::progress::Rule::Synthetic, Some(3.25))
         );
 
         let unstated = lowered(&speculating("rejection_sample_method = \"synthetic\"\n"));
