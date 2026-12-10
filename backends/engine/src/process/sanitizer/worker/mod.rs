@@ -41,6 +41,7 @@ use anyhow::{Context as _, Result, anyhow};
 
 use super::group::Peers;
 use super::progress::Progress;
+use super::turnstile::TurnstileClient;
 use super::{SanitizerFrame, SanitizerRequest, SanitizerSpec};
 
 pub(in crate::process::sanitizer) use self::ipc::Failure;
@@ -86,6 +87,12 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
     drop(spec_file);
     let spec: SanitizerSpec =
         service::msgpack::decode(&encoded).context("decoding the sanitizer specification")?;
+    let turnstile = spec
+        .turnstile_fd
+        .map(|fd| TurnstileClient::from_inherited(fd, spec.turnstile_event_fd))
+        .transpose()
+        .context("attaching to parent GPU gang-window turnstile")?
+        .map(Arc::new);
     if let Some(supported) = spec.multicast_probed {
         let devices: Vec<platform::DeviceId> = spec
             .launch
@@ -107,7 +114,7 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
     let source_scope = ops::SourceScope::new();
     let _source_guard = source_scope.enter();
 
-    let mut session = match Session::load(&spec, &progress, &peers) {
+    let mut session = match Session::load(&spec, &progress, &peers, turnstile) {
         Ok(session) => session,
         Err(error) => {
             engine.fail(&peers, &format!("{error:#}"));

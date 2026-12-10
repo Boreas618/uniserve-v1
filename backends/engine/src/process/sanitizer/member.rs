@@ -35,6 +35,9 @@ pub(crate) struct SanitizerMember {
     program: PathBuf,
     /// The section of the peer's shared memory file the member states its NCCL files in.
     section: Option<Arc<ChildSection>>,
+    /// Process-owned GPU gang-window turnstile hub captured at construction so peer member spawns
+    /// always register against this host's turnstile regardless of which RPC thread invokes `start`.
+    turnstiles: Option<Arc<super::turnstile::TurnstileHub>>,
     running: Mutex<Option<Running>>,
 }
 
@@ -49,6 +52,9 @@ struct Running {
     reaped: Arc<(Mutex<bool>, Condvar)>,
     /// The thread that reaps the member and removes its NCCL files.
     reaper: JoinHandle<()>,
+    /// Host GPU turnstile registration for this sanitizer member (revoked and unregistered on
+    /// teardown/drop).
+    turnstile: Option<super::turnstile::RegisteredSession>,
 }
 
 impl SanitizerMember {
@@ -62,6 +68,7 @@ impl SanitizerMember {
             // `/proc/self/exe` is this process's image even when its file was replaced on disk.
             program: PathBuf::from("/proc/self/exe"),
             section: ChildSection::of_this_process().map(Arc::new),
+            turnstiles: crate::process::control::host::current_turnstile_hub(),
             running: Mutex::new(None),
         }
     }
@@ -117,6 +124,8 @@ impl SanitizerMember {
             replay_tokens: start.replay_tokens,
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
             multicast_probed,
+            turnstile_fd: None,
+            turnstile_event_fd: None,
         }
     }
 
@@ -131,12 +140,52 @@ impl SanitizerMember {
             Self::end_running(earlier, self.section.as_deref(), self.shutdown_timeout());
         }
 
-        let spec = self.build_spec(start);
-        let spawned = spawn_process(&spec, &self.program, self.section.as_ref(), None, &[])?;
+        let mut spec = self.build_spec(start);
+        let mut inherited = Vec::new();
+        let device_uuids = super::turnstile::resolve_device_uuids(&spec.launch.devices);
+        let turnstiles = self
+            .turnstiles
+            .clone()
+            .or_else(crate::process::control::host::current_turnstile_hub);
+        let registered_turnstile = if !device_uuids.is_empty()
+            && let Some(hub) = turnstiles
+        {
+            let registered = hub.register_member_session(
+                device_uuids,
+                spec.launch.engine_config.sanitizer.timeout,
+            )?;
+            let fd = registered.raw_fd();
+            spec.turnstile_fd = Some(fd);
+            inherited.push(fd);
+            // Multi-host `SanitizerMember` deliberately leaves `turnstile_event_fd = None`: its
+            // leader drives cross-host `Route` coordination after Phase 1 `post_request()`, so the
+            // member must not prematurely wake `WatchTurnstile` before the leader enters Phase 2.
+            Some(registered)
+        } else {
+            None
+        };
+        let spawned = spawn_process(
+            &spec,
+            &self.program,
+            self.section.as_ref(),
+            None,
+            &inherited,
+        )?;
         let (mut child, pid) = (spawned.child, spawned.pid);
         let section = self.section.clone();
         let instance = start.instance;
         let reaped = Arc::new((Mutex::new(false), Condvar::new()));
+        if let Some(registered) = &registered_turnstile {
+            let kill_reaped = Arc::clone(&reaped);
+            let kill_section = self.section.clone();
+            registered.set_timeout_callback(move || {
+                let (lock, _) = &*kill_reaped;
+                let done = service::lock(lock);
+                if !*done {
+                    kill_group(pid, kill_section.as_deref());
+                }
+            });
+        }
         let reaping = Arc::clone(&reaped);
         let reaper = std::thread::Builder::new()
             .name("sanitizer-member-reaper".to_owned())
@@ -205,6 +254,7 @@ impl SanitizerMember {
             _lifeline: spawned.lifeline,
             reaped,
             reaper,
+            turnstile: registered_turnstile,
         });
         Ok(())
     }
@@ -239,6 +289,9 @@ impl SanitizerMember {
     /// Waits for the member to finish orderly userspace teardown via condvar notification from its
     /// reaper thread, falling back to killing its process group only if `timeout` expires first.
     fn end_running(running: Running, section: Option<&ChildSection>, timeout: Duration) {
+        if let Some(turnstile) = &running.turnstile {
+            turnstile.revoke();
+        }
         let (lock, cv) = &*running.reaped;
         let (reaped, _) = cv
             .wait_timeout_while(service::lock(lock), timeout, |done| !*done)

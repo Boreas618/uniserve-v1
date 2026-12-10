@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use proto::config::GraphOptions;
@@ -21,6 +21,7 @@ use super::super::group::Peers;
 use super::super::numeric_gate::OperatorCheck;
 use super::super::poison::POISON_WORD;
 use super::super::replay::{ReplayPlan, SuiteOutputs};
+use super::super::turnstile::{RankGang, TurnstileClient};
 use super::ipc::Failure;
 use super::memory::{reserve_outside, sanitizer_comparison, settle_nvml_outside, vmm_granularity};
 use super::modules::compile_and_load;
@@ -539,6 +540,7 @@ pub(super) fn compare_operators_offline(
     staged: &mut StagedCandidate,
     memory_limit: u64,
     peers: &Peers,
+    turnstile: Option<(&TurnstileClient, Duration)>,
 ) -> std::result::Result<Option<OperatorCheck>, Failure> {
     let Some((step, _)) = staged.worst else {
         return Ok(None);
@@ -626,14 +628,29 @@ pub(super) fn compare_operators_offline(
     }
 
     let slots = &plan.active_slots;
+    let gang = (turnstile.is_some() || peers.spans_hosts()).then(|| {
+        let (client, timeout) = match turnstile {
+            Some((client, timeout)) => (Some(client), timeout),
+            None => (None, Duration::ZERO),
+        };
+        RankGang::new(ranks.len(), client, Some(peers), timeout)
+    });
     let results: Vec<Result<ops::Compared>> = std::thread::scope(|scope| {
         let handles: Vec<_> = ranks
             .iter_mut()
             .zip(staged.candidates.iter_mut())
             .enumerate()
             .map(|(index, (rank, candidate))| {
+                let gang_ref = gang.as_ref();
                 spawn_rank(scope, index, move || {
-                    compare_rank_offline(rank, candidate, plan, (step, slots), memory_limit)
+                    compare_rank_offline(
+                        rank,
+                        candidate,
+                        plan,
+                        (step, slots),
+                        memory_limit,
+                        (index, gang_ref),
+                    )
                 })
             })
             .collect();
@@ -693,7 +710,9 @@ fn compare_rank_offline(
     plan: &ReplayPlan,
     (step, slots): (usize, &[u32]),
     memory_limit: u64,
+    (rank_index, gang): (usize, Option<&RankGang<'_>>),
 ) -> Result<ops::Compared> {
+    let gang_guard = gang.map(|g| g.guard("sanitizer rank exited offline diagnostic early"));
     let target_graphs = match candidate.replacement.as_ref() {
         Some((_, runner, _, _)) => Forward::graphs(runner),
         None => Forward::graphs(&rank.runner),
@@ -741,53 +760,70 @@ fn compare_rank_offline(
                 earlier.label
             ));
             let bucket = &plan.buckets[earlier.bucket];
-            rank.runner.prepare_shadow_exchange(bucket)?;
-            let graphs = Forward::graphs(&rank.runner);
-            graphs.run_shadow_eager(
-                &rank.runner,
-                bucket,
-                (Arc::clone(&rank.kernels), Arc::clone(&rank.watch) as _),
-                |block| {
-                    rank.runner
-                        .probe_inputs(bucket, &earlier.columns, &rank.tables, block)
-                },
-                |_| rank.runner.shadow_forward(bucket).map(drop),
-            )?;
+            let mut run_prefix = || -> Result<()> {
+                rank.runner.prepare_shadow_exchange(bucket)?;
+                let graphs = Forward::graphs(&rank.runner);
+                graphs.run_shadow_eager(
+                    &rank.runner,
+                    bucket,
+                    (Arc::clone(&rank.kernels), Arc::clone(&rank.watch) as _),
+                    |block| {
+                        rank.runner
+                            .probe_inputs(bucket, &earlier.columns, &rank.tables, block)
+                    },
+                    |_| rank.runner.shadow_forward(bucket).map(drop),
+                )?;
+                Ok(())
+            };
+            match gang {
+                Some(gang) => gang.run_step(rank_index, run_prefix)?,
+                None => run_prefix()?,
+            }
         }
 
         let target = &plan.steps[step];
         let bucket = &plan.buckets[target.bucket];
-        rank.runner.prepare_shadow_exchange(bucket)?;
-        let runner = match candidate.replacement.as_mut() {
-            Some((model, runner, region, _)) => {
-                if let Some((region, _)) = region {
-                    reset_region(region, &rank.stream)?;
+        let mut run_diag = || -> Result<ops::Compared> {
+            rank.runner.prepare_shadow_exchange(bucket)?;
+            let runner = match candidate.replacement.as_mut() {
+                Some((model, runner, region, _)) => {
+                    if let Some((region, _)) = region {
+                        reset_region(region, &rank.stream)?;
+                    }
+                    model.replaces(&rank.model);
+                    runner
                 }
-                model.replaces(&rank.model);
-                runner
+                None => &mut rank.runner,
+            };
+            if !target.force_before.is_empty() {
+                let updates: Vec<(u32, &[u32])> = target
+                    .force_before
+                    .iter()
+                    .map(|(slot, futures)| (*slot, futures.as_slice()))
+                    .collect();
+                runner.set_probe_futures_batch(&updates)?;
             }
-            None => &mut rank.runner,
+            rank.watch
+                .step(format!("diagnostic step {step} ({})", target.label));
+            let graphs = Forward::graphs(runner);
+            Ok(graphs.run_shadow_diagnostic(
+                runner,
+                bucket,
+                (Arc::clone(&rank.kernels), Arc::clone(&candidate.kernels)),
+                rank.model.packages(),
+                &candidate.changed,
+                &comparison,
+                |block| runner.probe_inputs(bucket, &target.columns, &rank.tables, block),
+            )?)
         };
-        if !target.force_before.is_empty() {
-            let updates: Vec<(u32, &[u32])> = target
-                .force_before
-                .iter()
-                .map(|(slot, futures)| (*slot, futures.as_slice()))
-                .collect();
-            runner.set_probe_futures_batch(&updates)?;
+        let compared = match gang {
+            Some(gang) => gang.run_step(rank_index, run_diag)?,
+            None => run_diag()?,
+        };
+        if let Some(guard) = gang_guard {
+            guard.finish();
         }
-        rank.watch
-            .step(format!("diagnostic step {step} ({})", target.label));
-        let graphs = Forward::graphs(runner);
-        Ok(graphs.run_shadow_diagnostic(
-            runner,
-            bucket,
-            (Arc::clone(&rank.kernels), Arc::clone(&candidate.kernels)),
-            rank.model.packages(),
-            &candidate.changed,
-            &comparison,
-            |block| runner.probe_inputs(bucket, &target.columns, &rank.tables, block),
-        )?)
+        Ok(compared)
     })();
 
     // Release temporary diagnostic comparison storage immediately and restore outside-quota bytes.
