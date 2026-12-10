@@ -879,19 +879,28 @@ mod tests {
         CacheLayout::new(&contexts, 64, DType::BF16).unwrap()
     }
 
-    /// `SlabPool` defaults to hardware VMM granularity and accepts explicit granularity-aligned
-    /// slab sizes without chip-specific capacity divisors.
+    /// `SlabPool` derives unconfigured slab sizes from VMM granularity and device capacity under
+    /// the POSIX `FD_SETSIZE` handle bound, and accepts explicit granularity-aligned overrides.
     #[test]
     fn segment_granularity_aligns_explicit_and_default_slab_bytes() {
+        let gib = 1u64 << 30;
         assert_eq!(
-            platform::runtime::align_slab_bytes(GRANULARITY as usize, None).unwrap(),
+            platform::runtime::align_slab_bytes(GRANULARITY as usize, gib, None).unwrap(),
             GRANULARITY as usize
         );
         assert_eq!(
-            platform::runtime::align_slab_bytes(GRANULARITY as usize, Some(32 << 20)).unwrap(),
+            platform::runtime::align_slab_bytes(GRANULARITY as usize, 192 * gib, None).unwrap(),
+            256 << 20
+        );
+        assert_eq!(
+            platform::runtime::align_slab_bytes(GRANULARITY as usize, 192 * gib, Some(32 << 20))
+                .unwrap(),
             32 << 20
         );
-        assert!(platform::runtime::align_slab_bytes(GRANULARITY as usize, Some(3 << 20)).is_err());
+        assert!(
+            platform::runtime::align_slab_bytes(GRANULARITY as usize, 192 * gib, Some(3 << 20))
+                .is_err()
+        );
     }
 
     /// A unit of the arena costs its bytes and the written flags of its pages; the start makes
