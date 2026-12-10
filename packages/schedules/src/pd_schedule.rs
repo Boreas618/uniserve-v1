@@ -24,8 +24,9 @@
 //! A new prompt goes to the prefill group that holds most of what it reads (`group.hit`), the one
 //! computing the fewest requests among equals, unless the prefill groups' loads are out of
 //! balance, as SGLang's cache-aware router judges it: then to the least loaded one. A waiting
-//! continuation, which arrives with the tokens it generated, takes one token of the step's
-//! budget: its admission brings its contexts and computes nothing in that step.
+//! continuation, which arrives with tokens it already generated (`generated() > 0`), is admitted
+//! directly to the least-loaded decode group and takes one token of the step's budget: its
+//! admission brings its contexts and computes nothing in that step.
 //!
 //! A decoding request verifies its certain token and the drafts whose survival the drafter rated
 //! at least `keep` (`request.output("survival")`, the probability that the first `i + 1` drafts
@@ -368,8 +369,9 @@ impl Schedule for LatencySplit {
             step.place(index, pick, self.verified(&request, available).get());
         }
 
-        // New prompts go to a prefill group, first come, first served. The base admits them in
-        // this order until the first whose memory it cannot place.
+        // New prompts go to a prefill group and waiting continuations (already-generated
+        // migrations) go directly to the least-loaded decode group, first come, first served.
+        // The base admits them in this order until the first whose memory it cannot place.
         for (pick, request) in waiting.split() {
             let Some(pending) = NonZeroU32::new(request.pending()) else {
                 continue;
@@ -378,8 +380,13 @@ impl Schedule for LatencySplit {
             if step.room().is_none() {
                 break;
             }
-            let Some(index) = prefill_group(&step, prefills.clone(), &self.targets, &request)
-            else {
+            let Some(index) = (if request.generated() > 0 {
+                decoders
+                    .clone()
+                    .min_by_key(|&index| (step.load(index), index))
+            } else {
+                prefill_group(&step, prefills.clone(), &self.targets, &request)
+            }) else {
                 break;
             };
 
@@ -599,6 +606,44 @@ mod tests {
         let work = base.pick(&mut schedule, &[1 << 20], budget(8192, 256));
 
         assert_eq!(work, [(0, 1, 1), (0, 2, 1)]);
+    }
+
+    #[test]
+    fn waiting_continuations_admit_directly_to_least_loaded_decode_groups_under_2p2d() {
+        let mut base = Base::default();
+        // Group 2 already decodes request 1; group 3 is idle; prefill groups 0..2 are idle.
+        base.record(1, decoding(1, 2));
+
+        // Three waiting continuations (`generated > 0`, as arrived from epoch migration), plus a
+        // huge prefix hit for request 2 on prefill group 0 to prove continuations never route
+        // back to prefill groups.
+        for (id, generated) in [(2, 12), (3, 4), (4, 1)] {
+            base.record(
+                id,
+                Record {
+                    arrived_at: id,
+                    pending: 4096,
+                    generated,
+                    ..Record::default()
+                },
+            );
+        }
+        base.hit(0, 2, 4096);
+
+        // One waiting new prompt (`generated == 0`) with a prefix hit on prefill group 1.
+        base.record(5, waiting(5, 2048));
+        base.hit(1, 5, 1024);
+
+        let mut schedule = LatencySplit::new(TARGETS, Some(2));
+        let work = base.pick(&mut schedule, &[1 << 20; 4], budget(8192, 256));
+
+        // Continuations 2..=4 admit directly onto decode groups 2..4 (balancing around group 2's
+        // existing load: 3 -> 2 -> 3) with 1 budget token each; new prompt 5 goes to prefill
+        // group 1 following its prefix hit.
+        assert_eq!(
+            work,
+            [(1, 5, 2048), (2, 1, 1), (2, 3, 1), (3, 2, 1), (3, 4, 1)]
+        );
     }
 
     #[test]

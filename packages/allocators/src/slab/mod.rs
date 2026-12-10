@@ -1,18 +1,21 @@
-//! Slabs: an allocator that cuts each arena into cells of whole [`Arena::granularity`] slabs and
-//! gives each run of cells pages of one size (Bonwick's slab allocator, 1994).
+//! Slabs: an allocator that cuts each arena into cells and gives each run of cells pages of one
+//! size (Bonwick's slab allocator, 1994).
 //!
-//! An arena's cell is the fewest slabs side by side, from those its largest page's slot needs,
-//! whose bytes every page slot of the arena ([`Arena::pages`]) divides to within 1/64. A run of
-//! every size the arena states is one cell, so no size wastes more than 1/64 of its run, and a
-//! cell the pages of any size left is a place for a run of every size: room for one size never
-//! waits on runs of another size whose spans cross its window. A size the base did not state
-//! takes the fewest cells it divides to within 1/64. An arena whose pages the base does not state
-//! has cells of one slab. The bytes past the arena's last whole cell take no page.
+//! An arena's cell is the fewest slab quanta side by side, from those its largest page's slot
+//! needs, whose bytes every page slot of the arena ([`Arena::pages`]) divides to within 1/64,
+//! with the base slab quantum bounded by the largest declared aligned slot size and aligned to
+//! every declared page alignment (so coarse physical VMM granularities never inflate logical
+//! cells). A run of every size the arena states is one cell, so no size wastes more than 1/64 of
+//! its run, and a cell the pages of any size left is a place for a run of every size: room for
+//! one size never waits on runs of another size whose spans cross its window. A size the base did
+//! not state takes the fewest cells it divides to within 1/64. An arena whose pages the base does
+//! not state has cells of one [`Arena::granularity`] slab. The bytes past the arena's last whole
+//! cell take no page.
 //!
 //! A page takes a slot of a run that holds pages of its size, the fullest open run first, so
 //! partly used runs fill before free cells are taken. A slot is the page's bytes rounded up to its
 //! alignment and a run starts at a cell, so every slot starts at a multiple of an alignment that
-//! divides the arena's cell bytes: every power of two up to a slab, as the engine states its
+//! divides the arena's cell bytes: every declared page's alignment, as the engine states its
 //! pages' alignments. A page whose alignment does not divide the cell takes no slot (`allocate`
 //! leaves it unplaced, `room` counts none for it and `migrate` empties no cell for it), so no
 //! offset the allocator answers misses its page's alignment. A run's pages all have the same

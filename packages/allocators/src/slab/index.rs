@@ -28,35 +28,74 @@ pub(super) fn span_of(size: u64, unit: u64) -> usize {
     usize::try_from(chosen).unwrap_or(usize::MAX)
 }
 
+/// Greatest common divisor in `u128`, used to combine non-power-of-two page alignments without
+/// risking overflow in `cell_of`.
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    a
+}
+
 /// The bytes of a cell of an arena whose page sizes are `pages` (`(bytes, align)` each) and whose
-/// host-reported backing allocation granularity is `granularity`: the fewest slabs, from those of
-/// the largest slot's run, whose bytes every slot (`aligned_size(bytes, align)`) divides to within
-/// 1/64; one slab when the base states no page.
+/// host-reported backing allocation granularity is `granularity`: the fewest slab quanta, from
+/// those of the largest slot's run, whose bytes every slot (`aligned_size(bytes, align)`) divides
+/// to within 1/64; one slab when the base states no page.
+///
+/// When `pages` has non-zero entries, the base slab quantum is bounded above by the largest
+/// declared aligned slot size (`granularity` when `0 < granularity <= largest`, otherwise
+/// `largest`) and rounded up so every declared page alignment divides each cell boundary. This
+/// prevents a coarse physical VMM export/shrink granularity (e.g. 256 MiB) from inflating logical
+/// slab cells to hundreds of MiB or GiB and starving coexistence or sub-granularity quotas. When
+/// `pages` states no non-zero page, falls back to `granularity` when non-zero, or
+/// `arena_bytes.max(1)` otherwise.
 ///
 /// All arithmetic runs in `u128` bounded by `u64::MAX` (never wrapping to `0` or overflowing
 /// 32-bit `usize` on `wasm32`) and tests at most 64 candidate multiples of the largest slot's run
 /// (strictly `O(1)` in `granularity` and page size, keeping WASM fuel bounded).
-///
-/// When the host leaves `granularity` unspecified (`0`), falls back to the largest declared
-/// aligned page size, or `arena_bytes.max(1)` when neither granularity nor page sizes are given.
 pub(super) fn cell_of(pages: &[(u64, u64)], granularity: u64, arena_bytes: u64) -> u64 {
-    let largest = pages
-        .iter()
-        .filter(|&&(bytes, _)| bytes > 0)
-        .map(|&(bytes, align)| aligned_size(bytes, align))
-        .max();
+    let mut largest: Option<u64> = None;
+    let mut max_align: u128 = 1;
+    let mut lcm_align: Option<u128> = Some(1);
+    for &(bytes, align) in pages {
+        if bytes == 0 {
+            continue;
+        }
+        let slot = aligned_size(bytes, align);
+        largest = Some(largest.map_or(slot, |cur| cur.max(slot)));
 
-    let slab = u128::from(if granularity > 0 {
-        granularity
-    } else if let Some(largest) = largest {
-        largest
-    } else {
-        arena_bytes.max(1)
-    });
+        let align = u128::from(align.max(1));
+        max_align = max_align.max(align);
+        lcm_align = lcm_align
+            .and_then(|acc| (acc / gcd_u128(acc, align)).checked_mul(align))
+            .filter(|&value| value <= u128::from(u64::MAX));
+    }
 
     let Some(largest) = largest else {
-        return slab as u64;
+        return if granularity > 0 {
+            granularity
+        } else {
+            arena_bytes.max(1)
+        };
     };
+
+    // Bound the logical slab quantum by `largest` so a coarse physical VMM handle granularity
+    // never inflates logical cells above page scale, while keeping every cell boundary aligned
+    // to every declared page alignment.
+    let align_unit = lcm_align.unwrap_or(max_align);
+    let raw_slab = u128::from(if granularity > 0 && granularity <= largest {
+        granularity
+    } else {
+        largest
+    });
+    let slab = raw_slab
+        .div_ceil(align_unit)
+        .checked_mul(align_unit)
+        .filter(|&bytes| bytes <= u128::from(u64::MAX))
+        .unwrap_or(raw_slab);
+
     let largest = u128::from(largest);
     let min_span = largest.div_ceil(slab);
 
