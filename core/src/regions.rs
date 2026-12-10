@@ -35,13 +35,36 @@
 //! The quota of the GPU stays the Storage Server's (`DeviceStorage`): an owner reserves room
 //! there before it asks this map to map, and restates its smaller reservation after the map
 //! granted an unmap and the driver unmapped.
+//!
+//! At verification time, [`PermissionMap::abstraction`] also refines the shared permission ledger
+//! model ([`crate::ledger::model`]): every region is drawn from the single [`REGIONS`] quota and
+//! lent whole to its backend from `Map` until `Drain` (`Draw` + `Lend`), returned by `Drain`
+//! (`Return`), and freed by `Unmap` (`Free`), while in-place state and access transitions
+//! (`Quiesce`, `Resume`, `Suspend`, `Restore`, `Rebind`, `Retire`) preserve the ledger state in
+//! zero steps (`lemma_step_refines`). From the ledger's isolation and reclamation theorems
+//! ([`crate::ledger::theorems`]) this yields directly that a region cannot be unmapped before it
+//! has drained (`theorem_regions_no_unmap_before_drain`, `theorem_regions_unmap_requires_drained`)
+//! and that a drained region's loan is never live again (`theorem_regions_reclamation`).
 
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::set_lib::lemma_len_subset;
 
 use crate::collections::FifoQueue;
-// The device interface's model is named only by the proofs, which ordinary builds erase.
+// The device interface's model and the permission ledger model are named only by the proofs,
+// which ordinary builds erase.
 #[cfg(verus_keep_ghost)]
 use crate::device::{DeviceModel, Mapping, Rule};
+use crate::ledger::QuotaId;
+#[cfg(verus_keep_ghost)]
+use crate::ledger::algebra::{Carrier, big_op, lemma_combine_empty, lemma_combine_insert};
+#[cfg(verus_keep_ghost)]
+use crate::ledger::model::{
+    self, Access as LedgerAccess, Auth, Fragment, Generation, Holder, LeaseView, ObjectId,
+    ObjectType, Quota, Step as LedgerStep, Term, Value, View as LedgerView,
+};
+#[cfg(verus_keep_ghost)]
+use crate::ledger::theorems as ledger_theorems;
 use crate::machine::Machine;
 
 verus! {
@@ -320,6 +343,7 @@ impl PermissionMap {
         ensures
             res.inv(),
             res.spec_regions().len() == 0,
+            res.spec_next_id() == 0,
             res.spec_outputs().len() == 0,
     {
         PermissionMap { regions: Vec::new(), next_id: 0, outputs: FifoQueue::new() }
@@ -826,6 +850,1139 @@ pub proof fn lemma_guard_access_refused(
             == Some(Rule::Guard),
 {
     let _ = map.spec_regions()[i];
+}
+
+// ---------------------------------------------------------------------------
+// Refinement to the permission ledger (`crate::ledger::model`)
+// ---------------------------------------------------------------------------
+
+/// The single quota from which every active region of a [`PermissionMap`] draws one unit.
+pub const REGIONS: QuotaId = 0;
+
+/// Whether a region is still borrowed by the backend (every state from `Map` until `Drain`).
+pub open spec fn is_borrowed(state: RegionState) -> bool {
+    state != RegionState::Drained
+}
+
+/// Authoritative ledger record for one region in `state`.
+///
+/// While borrowed (`Mapped`, `Quiet`, `Suspended`, `Retiring`), the whole resource is lent to the
+/// backend with undefined content (`Draw` + `Lend`); once `Drained`, the backend has returned the
+/// whole (`Return`), leaving `Excl(Written)` with nothing lent so `Unmap` can `Free` it.
+pub open spec fn region_record(state: RegionState) -> Auth {
+    if is_borrowed(state) {
+        Auth {
+            kind: ObjectType::Page,
+            quota: REGIONS,
+            amount: 1,
+            content: Carrier::Excl(Value::Undefined),
+            lent: Carrier::Excl(Value::Undefined),
+            assignment: None,
+            deciding: None,
+            depth: 0,
+            faulty: false,
+        }
+    } else {
+        Auth {
+            kind: ObjectType::Page,
+            quota: REGIONS,
+            amount: 1,
+            content: Carrier::Excl(Value::Written),
+            lent: Carrier::Unit,
+            assignment: None,
+            deciding: None,
+            depth: 0,
+            faulty: false,
+        }
+    }
+}
+
+/// The exclusive fragment lent to `holder` for region `id` under loan generation `id`.
+pub open spec fn region_fragment(id: ObjectId, holder: Holder) -> Fragment {
+    Fragment {
+        resource: id,
+        access: LedgerAccess::Whole,
+        element: Carrier::Excl(Value::Undefined),
+        term: Term::Completion,
+        holder,
+        generation: id,
+    }
+}
+
+/// The completion-termed loan of region `id` held by `holder`.
+pub open spec fn region_loan(id: ObjectId, holder: Holder) -> LeaseView {
+    LeaseView {
+        holder,
+        term: Term::Completion,
+        resources: seq![id],
+        mount: None,
+    }
+}
+
+/// Map from region identifier to its [`Region`] record across a sequence of regions.
+pub open spec fn region_map(regions: Seq<Region>) -> Map<ObjectId, Region>
+    decreases regions.len(),
+{
+    if regions.len() == 0 {
+        Map::empty()
+    } else {
+        region_map(regions.drop_last()).insert(regions.last().id, regions.last())
+    }
+}
+
+/// The permission ledger [`LedgerView`] refined by `(regions, next_id)` for `holder`.
+pub open spec fn abstraction_of(
+    regions: Seq<Region>,
+    next_id: u64,
+    holder: Holder,
+) -> LedgerView {
+    let rmap = region_map(regions);
+    let borrowed = rmap.dom().filter(|id: ObjectId| is_borrowed(rmap[id].state));
+    LedgerView {
+        resources: Map::new(rmap.dom(), |id: ObjectId| region_record(rmap[id].state)),
+        fragments: Map::new(
+            borrowed.map_by(
+                |id: ObjectId| (id, id),
+                |k: (Generation, ObjectId)| k.0,
+            ),
+            |k: (Generation, ObjectId)| region_fragment(k.0, holder),
+        ),
+        loans: Map::new(borrowed, |g: Generation| region_loan(g, holder)),
+        quotas: Map::empty().insert(
+            REGIONS,
+            Quota { limit: u64::MAX, drawn: regions.len() as u64 },
+        ),
+        covered: Map::empty(),
+        next: next_id,
+    }
+}
+
+impl PermissionMap {
+    /// The permission ledger state refined by this address-region map for `holder`.
+    pub open spec fn abstraction(&self, holder: Holder) -> LedgerView {
+        abstraction_of(self.spec_regions(), self.spec_next_id(), holder)
+    }
+
+    /// The map's invariant implies the permission ledger invariant of its abstraction.
+    pub proof fn lemma_abstraction_inv(&self, holder: Holder)
+        requires
+            self.inv(),
+        ensures
+            model::inv(self.abstraction(holder)),
+    {
+        lemma_abstraction_inv(self.spec_regions(), self.spec_next_id(), holder);
+    }
+}
+
+proof fn lemma_well_formed_drop_last(regions: Seq<Region>, next_id: u64)
+    requires
+        well_formed(regions, next_id),
+        regions.len() > 0,
+    ensures
+        well_formed(regions.drop_last(), next_id),
+{
+    let prefix = regions.drop_last();
+    assert forall|i: int| 0 <= i < prefix.len() implies prefix[i].start < prefix[i].end
+        && prefix[i].id < next_id by {
+        assert(prefix[i] == regions[i]);
+    }
+    assert forall|i: int, j: int|
+        0 <= i < prefix.len() && 0 <= j < prefix.len() && i != j implies prefix[i].id
+            != prefix[j].id && disjoint(prefix[i], prefix[j]) by {
+        assert(prefix[i] == regions[i] && prefix[j] == regions[j]);
+    }
+}
+
+/// Characterizes [`region_map`] for any well-formed region sequence.
+pub proof fn lemma_region_map(regions: Seq<Region>, next_id: u64)
+    requires
+        well_formed(regions, next_id),
+    ensures
+        region_map(regions).dom().len() == regions.len(),
+        forall|id: ObjectId| #[trigger]
+            region_map(regions).contains_key(id) <==> exists|i: int|
+                0 <= i < regions.len() && regions[i].id == id,
+        forall|i: int|
+            0 <= i < regions.len() ==> region_map(regions).contains_key(
+                (#[trigger] regions[i]).id,
+            ) && region_map(regions)[regions[i].id] == regions[i],
+        forall|id: ObjectId| #[trigger] region_map(regions).contains_key(id) ==> id < next_id,
+    decreases regions.len(),
+{
+    if regions.len() == 0 {
+        assert(region_map(regions) == Map::<ObjectId, Region>::empty());
+    } else {
+        let prefix = regions.drop_last();
+        let last = regions.last();
+        let last_idx = regions.len() - 1;
+        lemma_well_formed_drop_last(regions, next_id);
+        lemma_region_map(prefix, next_id);
+        assert(last == regions[last_idx]);
+        assert(!region_map(prefix).contains_key(last.id)) by {
+            if region_map(prefix).contains_key(last.id) {
+                let k = choose|k: int| 0 <= k < prefix.len() && prefix[k].id == last.id;
+                assert(prefix[k] == regions[k]);
+                assert(k != last_idx);
+            }
+        }
+        assert(region_map(regions).dom() =~= region_map(prefix).dom().insert(last.id));
+        assert forall|id: ObjectId| #[trigger]
+            region_map(regions).contains_key(id) <==> exists|i: int|
+                0 <= i < regions.len() && regions[i].id == id by {
+            if region_map(regions).contains_key(id) {
+                if id == last.id {
+                    assert(0 <= last_idx < regions.len() && regions[last_idx].id == id);
+                } else {
+                    assert(region_map(prefix).contains_key(id));
+                    let k = choose|k: int| 0 <= k < prefix.len() && prefix[k].id == id;
+                    assert(regions[k] == prefix[k]);
+                }
+            }
+            if exists|i: int| 0 <= i < regions.len() && regions[i].id == id {
+                let i = choose|i: int| 0 <= i < regions.len() && regions[i].id == id;
+                if i < prefix.len() {
+                    assert(prefix[i] == regions[i]);
+                    assert(region_map(prefix).contains_key(id));
+                } else {
+                    assert(i == last_idx);
+                    assert(id == last.id);
+                }
+            }
+        }
+        assert forall|i: int|
+            0 <= i < regions.len() implies region_map(regions).contains_key(
+                (#[trigger] regions[i]).id,
+            ) && region_map(regions)[regions[i].id] == regions[i] by {
+            if i < prefix.len() {
+                assert(prefix[i] == regions[i]);
+                assert(regions[i].id != last.id);
+            } else {
+                assert(i == last_idx);
+            }
+        }
+    }
+}
+
+/// Distinct region identifiers below `next_id` bound the table length by `next_id`.
+pub proof fn lemma_regions_len_le_next_id(regions: Seq<Region>, next_id: u64)
+    requires
+        well_formed(regions, next_id),
+    ensures
+        regions.len() <= next_id,
+{
+    broadcast use vstd::set_lib::range_set_properties;
+
+    lemma_region_map(regions, next_id);
+    let dom = region_map(regions).dom();
+    let bound = Set::<ObjectId>::range(0, next_id);
+    assert(dom.subset_of(bound));
+    lemma_len_subset(dom, bound);
+}
+
+proof fn lemma_region_map_push(regions: Seq<Region>, fresh: Region)
+    ensures
+        region_map(regions.push(fresh)) == region_map(regions).insert(fresh.id, fresh),
+{
+    assert(regions.push(fresh).drop_last() =~= regions);
+    assert(regions.push(fresh).last() == fresh);
+}
+
+proof fn lemma_region_map_update(regions: Seq<Region>, next_id: u64, i: int, updated: Region)
+    requires
+        well_formed(regions, next_id),
+        0 <= i < regions.len(),
+        updated.id == regions[i].id,
+    ensures
+        region_map(regions.update(i, updated)) == region_map(regions).insert(updated.id, updated),
+    decreases regions.len(),
+{
+    let after = regions.update(i, updated);
+    let last_idx = regions.len() - 1;
+    if i == last_idx {
+        assert(after.drop_last() =~= regions.drop_last());
+        assert(after.last() == updated);
+        assert(regions.last() == regions[last_idx]);
+        assert(region_map(after) =~= region_map(regions).insert(updated.id, updated));
+    } else {
+        lemma_well_formed_drop_last(regions, next_id);
+        let prefix = regions.drop_last();
+        assert(after.drop_last() =~= prefix.update(i, updated));
+        assert(after.last() == regions.last());
+        assert(prefix[i] == regions[i]);
+        assert(regions.last() == regions[last_idx]);
+        assert(updated.id != regions.last().id);
+        lemma_region_map_update(prefix, next_id, i, updated);
+        assert(region_map(after) =~= region_map(regions).insert(updated.id, updated));
+    }
+}
+
+proof fn lemma_region_map_remove(regions: Seq<Region>, next_id: u64, i: int)
+    requires
+        well_formed(regions, next_id),
+        0 <= i < regions.len(),
+    ensures
+        region_map(regions.remove(i)) == region_map(regions).remove(regions[i].id),
+    decreases regions.len(),
+{
+    let after = regions.remove(i);
+    let last_idx = regions.len() - 1;
+    lemma_well_formed_drop_last(regions, next_id);
+    let prefix = regions.drop_last();
+    if i == last_idx {
+        assert(after =~= prefix);
+        assert(regions.last() == regions[last_idx]);
+        lemma_region_map(prefix, next_id);
+        assert(!region_map(prefix).contains_key(regions.last().id)) by {
+            if region_map(prefix).contains_key(regions.last().id) {
+                let k = choose|k: int| 0 <= k < prefix.len() && prefix[k].id == regions.last().id;
+                assert(prefix[k] == regions[k]);
+                assert(k != last_idx);
+            }
+        }
+        assert(region_map(after) =~= region_map(regions).remove(regions[i].id));
+    } else {
+        assert(after.len() == regions.len() - 1);
+        assert(after.drop_last() =~= prefix.remove(i));
+        assert(after.last() == regions.last());
+        assert(prefix[i] == regions[i]);
+        assert(regions.last() == regions[last_idx]);
+        assert(regions[i].id != regions.last().id);
+        lemma_region_map_remove(prefix, next_id, i);
+        assert(region_map(after) =~= region_map(regions).remove(regions[i].id));
+    }
+}
+
+/// Characterizes every map of [`abstraction_of`] for a well-formed region sequence.
+pub proof fn lemma_abstraction(regions: Seq<Region>, next_id: u64, holder: Holder)
+    requires
+        well_formed(regions, next_id),
+    ensures
+        ({
+            let m = abstraction_of(regions, next_id, holder);
+            let rmap = region_map(regions);
+            &&& forall|id: ObjectId| #[trigger] m.resources.contains_key(id) <==> rmap.contains_key(id)
+            &&& forall|id: ObjectId| #[trigger] m.resources.contains_key(id) ==> m.resources[id]
+                == region_record(rmap[id].state)
+            &&& forall|k: (Generation, ObjectId)| #[trigger]
+                m.fragments.contains_key(k) <==> (k.0 == k.1 && rmap.contains_key(k.1)
+                    && is_borrowed(rmap[k.1].state))
+            &&& forall|k: (Generation, ObjectId)| #[trigger]
+                m.fragments.contains_key(k) ==> m.fragments[k] == region_fragment(k.0, holder)
+            &&& forall|g: Generation| #[trigger]
+                m.loans.contains_key(g) <==> (rmap.contains_key(g) && is_borrowed(rmap[g].state))
+            &&& forall|g: Generation| #[trigger]
+                m.loans.contains_key(g) ==> m.loans[g] == region_loan(g, holder)
+            &&& m.quotas == Map::<QuotaId, Quota>::empty().insert(
+                REGIONS,
+                Quota { limit: u64::MAX, drawn: regions.len() as u64 },
+            )
+            &&& m.covered == Map::<(ObjectId, u64), u64>::empty()
+            &&& m.next == next_id
+        }),
+{
+    broadcast use Set::lemma_map_by_contains;
+
+    lemma_region_map(regions, next_id);
+    let m = abstraction_of(regions, next_id, holder);
+    let rmap = region_map(regions);
+    let borrowed = rmap.dom().filter(|id: ObjectId| is_borrowed(rmap[id].state));
+    assert forall|k: (Generation, ObjectId)| #[trigger]
+        m.fragments.contains_key(k) <==> (k.0 == k.1 && rmap.contains_key(k.1) && is_borrowed(
+            rmap[k.1].state,
+        )) by {
+        assert(borrowed.contains(k.0) <==> (rmap.contains_key(k.0) && is_borrowed(rmap[k.0].state)));
+    }
+}
+
+proof fn lemma_region_draws(regions: Seq<Region>, next_id: u64, holder: Holder)
+    requires
+        well_formed(regions, next_id),
+    ensures
+        big_op(model::draws(abstraction_of(regions, next_id, holder).resources, REGIONS))
+            == model::drawn_element(regions.len() as u64),
+    decreases regions.len(),
+{
+    lemma_regions_len_le_next_id(regions, next_id);
+    let m = abstraction_of(regions, next_id, holder);
+    let d = model::draws(m.resources, REGIONS);
+    if regions.len() == 0 {
+        assert(d =~= Map::<ObjectId, Carrier<()>>::empty());
+        lemma_combine_empty::<ObjectId, Carrier<()>>();
+    } else {
+        let prefix = regions.drop_last();
+        let last = regions.last();
+        let last_idx = regions.len() - 1;
+        lemma_well_formed_drop_last(regions, next_id);
+        lemma_region_draws(prefix, next_id, holder);
+        lemma_region_map(prefix, next_id);
+        lemma_region_map(regions, next_id);
+        let mp = abstraction_of(prefix, next_id, holder);
+        let dp = model::draws(mp.resources, REGIONS);
+        assert(last == regions[last_idx]);
+        assert(!region_map(prefix).contains_key(last.id)) by {
+            if region_map(prefix).contains_key(last.id) {
+                let k = choose|k: int| 0 <= k < prefix.len() && prefix[k].id == last.id;
+                assert(prefix[k] == regions[k]);
+                assert(k != last_idx);
+            }
+        }
+        assert(!dp.contains_key(last.id));
+        assert(d =~= dp.insert(last.id, Carrier::Frac(1, ())));
+        lemma_combine_insert(dp, last.id, Carrier::Frac(1, ()));
+    }
+}
+
+/// The address-region table's invariant implies the permission ledger invariant of its abstraction.
+pub proof fn lemma_abstraction_inv(regions: Seq<Region>, next_id: u64, holder: Holder)
+    requires
+        well_formed(regions, next_id),
+    ensures
+        model::inv(abstraction_of(regions, next_id, holder)),
+{
+    let m = abstraction_of(regions, next_id, holder);
+    let rmap = region_map(regions);
+    lemma_region_map(regions, next_id);
+    lemma_regions_len_le_next_id(regions, next_id);
+    lemma_abstraction(regions, next_id, holder);
+    assert forall|r: ObjectId| #[trigger] m.resources.contains_key(r) implies model::record_valid(
+        m,
+        r,
+    ) by {
+        let parts = model::content_parts(m.fragments, r);
+        if is_borrowed(rmap[r].state) {
+            let k = (r, r);
+            let e = Carrier::Excl(Value::Undefined);
+            assert(parts =~= Map::<(Generation, ObjectId), Carrier<Value>>::empty().insert(k, e));
+            lemma_combine_empty::<(Generation, ObjectId), Carrier<Value>>();
+            lemma_combine_insert(Map::<(Generation, ObjectId), Carrier<Value>>::empty(), k, e);
+        } else {
+            assert(parts =~= Map::<(Generation, ObjectId), Carrier<Value>>::empty());
+            lemma_combine_empty::<(Generation, ObjectId), Carrier<Value>>();
+        }
+        assert forall|g: Generation| #[trigger]
+            m.fragments.contains_key((g, r)) && m.fragments[(g, r)].access
+                == LedgerAccess::Rearrange implies m.resources[r].deciding == Some(g) by {}
+    }
+    assert forall|k: (Generation, ObjectId)| #[trigger]
+        m.fragments.contains_key(k) implies model::fragment_valid(m, k) by {
+        assert(k.0 == k.1);
+        assert(m.loans[k.0].resources == seq![k.1]);
+        assert(m.loans[k.0].resources[0] == k.1);
+    }
+    assert forall|g: Generation| #[trigger] m.loans.contains_key(g) implies model::loan_valid(
+        m,
+        g,
+    ) by {
+        assert(g < next_id);
+        assert(m.loans[g].resources == seq![g]);
+        assert(m.fragments.contains_key((g, g)));
+        assert forall|i: int| 0 <= i < m.loans[g].resources.len() implies m.fragments.contains_key(
+            (g, #[trigger] m.loans[g].resources[i]),
+        ) by {
+            assert(i == 0);
+        }
+    }
+    assert forall|q: QuotaId| #[trigger] m.quotas.contains_key(q) implies model::quota_valid(
+        m,
+        q,
+    ) by {
+        assert(q == REGIONS);
+        lemma_region_draws(regions, next_id, holder);
+    }
+}
+
+/// An empty [`PermissionMap`] refines the initial permission ledger state with the [`REGIONS`]
+/// quota.
+pub proof fn lemma_new_abstraction(map: PermissionMap, holder: Holder)
+    requires
+        map.inv(),
+        map.spec_regions().len() == 0,
+        map.spec_next_id() == 0,
+    ensures
+        map.abstraction(holder) == model::initial(
+            Map::empty().insert(REGIONS, Quota { limit: u64::MAX, drawn: 0 }),
+        ),
+        model::inv(map.abstraction(holder)),
+{
+    let m = map.abstraction(holder);
+    let init = model::initial(Map::empty().insert(REGIONS, Quota { limit: u64::MAX, drawn: 0 }));
+    lemma_abstraction(map.spec_regions(), map.spec_next_id(), holder);
+    lemma_abstraction_inv(map.spec_regions(), map.spec_next_id(), holder);
+    assert(m.resources =~= init.resources);
+    assert(m.fragments =~= init.fragments);
+    assert(m.loans =~= init.loans);
+    assert(m.quotas =~= init.quotas);
+    assert(m.covered =~= init.covered);
+    assert(m =~= init);
+}
+
+/// `Map` refines `Draw` followed by `Lend` of the whole region to `holder` when granted, and zero
+/// steps when refused.
+pub proof fn lemma_map_refines(
+    pre: PermissionMap,
+    post: PermissionMap,
+    start: u64,
+    bytes: u64,
+    access: RegionAccess,
+    holder: Holder,
+)
+    requires
+        pre.inv(),
+        PermissionMap::spec_map(pre, post, start, bytes, access),
+    ensures
+        model::reachable(pre.abstraction(holder), post.abstraction(holder)),
+{
+    let m = pre.abstraction(holder);
+    let m2 = post.abstraction(holder);
+    let fresh = Region {
+        id: pre.spec_next_id(),
+        start,
+        end: (start + bytes) as u64,
+        access,
+        state: RegionState::Mapped,
+    };
+    if bytes == 0 || start > u64::MAX - bytes || pre.spec_next_id() == u64::MAX || exists|i: int|
+        0 <= i < pre.spec_regions().len() && !disjoint(pre.spec_regions()[i], fresh) {
+        assert(m =~= m2);
+        model::lemma_reachable_refl(m);
+    } else {
+        let id = fresh.id;
+        assert(id < u64::MAX);
+        assert(post.spec_regions() == pre.spec_regions().push(fresh));
+        assert(post.spec_next_id() == (id + 1) as u64);
+        assert(well_formed(post.spec_regions(), post.spec_next_id())) by {
+            let before = pre.spec_regions();
+            let after = post.spec_regions();
+            assert forall|i: int| 0 <= i < after.len() implies after[i].start < after[i].end
+                && after[i].id < post.spec_next_id() by {
+                if i < before.len() {
+                    assert(after[i] == before[i]);
+                }
+            }
+            assert forall|i: int, j: int|
+                0 <= i < after.len() && 0 <= j < after.len() && i != j implies after[i].id
+                    != after[j].id && disjoint(after[i], after[j]) by {
+                if i < before.len() && j < before.len() {
+                    assert(after[i] == before[i] && after[j] == before[j]);
+                } else if i < before.len() {
+                    assert(j == before.len() && after[i] == before[i] && after[j] == fresh);
+                } else {
+                    assert(i == before.len() && after[j] == before[j] && after[i] == fresh);
+                }
+            }
+        }
+        lemma_region_map(pre.spec_regions(), pre.spec_next_id());
+        lemma_regions_len_le_next_id(pre.spec_regions(), pre.spec_next_id());
+        lemma_region_map_push(pre.spec_regions(), fresh);
+        lemma_abstraction(pre.spec_regions(), pre.spec_next_id(), holder);
+        lemma_abstraction(post.spec_regions(), post.spec_next_id(), holder);
+        assert(!region_map(pre.spec_regions()).contains_key(id));
+
+        // Step 1: Draw the new region resource from `REGIONS`.
+        assert(model::can_draw(m, REGIONS, id, 1));
+        let d = model::draw(m, REGIONS, id, ObjectType::Page, 1);
+        model::lemma_next_draw(m, REGIONS, id, ObjectType::Page, 1);
+
+        // Step 2: Lend the whole region to `holder` under completion loan `id`.
+        let items = seq![(id, LedgerAccess::Whole)];
+        assert(model::item_resources(items) =~= seq![id]);
+        assert(model::item_resources(items).no_duplicates());
+        assert(items.drop_last() =~= Seq::<(ObjectId, LedgerAccess)>::empty());
+        assert(items.last() == (id, LedgerAccess::Whole));
+        assert(model::mount_items(d, Seq::<(ObjectId, LedgerAccess)>::empty()) == 0);
+        assert(model::mount_items(d, items) == 0);
+        assert(model::can_lend(d, 1, items));
+        let o = model::open(d, holder, Term::Completion);
+        assert(model::lend_items(o, id, 1, items.drop_last()) == o);
+        let l = model::lend(d, holder, Term::Completion, 1, items);
+        assert(l == model::lend_one(o, id, 1, id, LedgerAccess::Whole));
+        model::lemma_next_lend(d, holder, Term::Completion, 1, items);
+
+        assert(l.resources =~= m2.resources);
+        assert(l.fragments =~= m2.fragments);
+        assert(l.loans =~= m2.loans);
+        assert(l.quotas =~= m2.quotas);
+        assert(l.covered =~= m2.covered);
+        assert(l =~= m2);
+
+        model::lemma_reachable_next(m, d);
+        model::lemma_reachable_next(d, m2);
+        model::lemma_reachable_trans(m, d, m2);
+    }
+}
+
+/// Shared proof for operations that keep the borrowed set unchanged (`Quiesce`, `Resume`,
+/// `Suspend`, `Restore`, `Rebind`, `Retire`): they preserve the ledger abstraction in zero steps.
+proof fn lemma_in_place_refines(
+    pre: PermissionMap,
+    post: PermissionMap,
+    input: RegionInput,
+    id: u64,
+    holder: Holder,
+)
+    requires
+        pre.inv(),
+        PermissionMap::spec_change(pre, post, input, id),
+        !(input is Map) && !(input is Drain) && !(input is Unmap),
+    ensures
+        post.abstraction(holder) == pre.abstraction(holder),
+        model::reachable(pre.abstraction(holder), post.abstraction(holder)),
+{
+    let m = pre.abstraction(holder);
+    let m2 = post.abstraction(holder);
+    if absent(pre.spec_regions(), id) {
+        assert(m =~= m2);
+        model::lemma_reachable_refl(m);
+    } else {
+        let i = choose|i: int|
+            0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
+                let region = pre.spec_regions()[i];
+                if !permits(input, region) {
+                    PermissionMap::spec_refused(pre, post, RegionRule::State)
+                } else {
+                    &&& post.spec_regions() == pre.spec_regions().update(
+                        i,
+                        Region {
+                            state: target(input, region.state),
+                            access: target_access(input, region.access),
+                            ..region
+                        },
+                    )
+                    &&& post.spec_next_id() == pre.spec_next_id()
+                    &&& post.spec_outputs() == pre.spec_outputs().push(
+                        RegionOutput::Granted { region: id },
+                    )
+                }
+            };
+        let region = pre.spec_regions()[i];
+        if !permits(input, region) {
+            assert(m =~= m2);
+            model::lemma_reachable_refl(m);
+        } else {
+            let updated = Region {
+                state: target(input, region.state),
+                access: target_access(input, region.access),
+                ..region
+            };
+            assert(is_borrowed(region.state));
+            assert(is_borrowed(updated.state));
+            assert(well_formed(post.spec_regions(), post.spec_next_id())) by {
+                let before = pre.spec_regions();
+                let after = post.spec_regions();
+                assert forall|a: int| 0 <= a < after.len() implies after[a].start < after[a].end
+                    && after[a].id < post.spec_next_id() by {
+                    assert(after[a].id == before[a].id && after[a].start == before[a].start
+                        && after[a].end == before[a].end);
+                }
+                assert forall|a: int, b: int|
+                    0 <= a < after.len() && 0 <= b < after.len() && a != b implies after[a].id
+                        != after[b].id && disjoint(after[a], after[b]) by {
+                    assert(after[a].id == before[a].id && after[a].start == before[a].start
+                        && after[a].end == before[a].end);
+                    assert(after[b].id == before[b].id && after[b].start == before[b].start
+                        && after[b].end == before[b].end);
+                }
+            }
+            lemma_region_map(pre.spec_regions(), pre.spec_next_id());
+            lemma_region_map_update(pre.spec_regions(), pre.spec_next_id(), i, updated);
+            lemma_abstraction(pre.spec_regions(), pre.spec_next_id(), holder);
+            lemma_abstraction(post.spec_regions(), post.spec_next_id(), holder);
+            assert(m2.resources =~= m.resources);
+            assert(m2.fragments =~= m.fragments);
+            assert(m2.loans =~= m.loans);
+            assert(m2.quotas =~= m.quotas);
+            assert(m2.covered =~= m.covered);
+            assert(m2 =~= m);
+            model::lemma_reachable_refl(m);
+        }
+    }
+}
+
+/// `Quiesce` leaves the ledger abstraction unchanged (0 ledger steps).
+pub proof fn lemma_quiesce_refines(
+    pre: PermissionMap,
+    post: PermissionMap,
+    id: u64,
+    holder: Holder,
+)
+    requires
+        pre.inv(),
+        PermissionMap::spec_change(pre, post, RegionInput::Quiesce { region: id }, id),
+    ensures
+        post.abstraction(holder) == pre.abstraction(holder),
+        model::reachable(pre.abstraction(holder), post.abstraction(holder)),
+{
+    lemma_in_place_refines(pre, post, RegionInput::Quiesce { region: id }, id, holder);
+}
+
+/// `Resume` leaves the ledger abstraction unchanged (0 ledger steps).
+pub proof fn lemma_resume_refines(
+    pre: PermissionMap,
+    post: PermissionMap,
+    id: u64,
+    holder: Holder,
+)
+    requires
+        pre.inv(),
+        PermissionMap::spec_change(pre, post, RegionInput::Resume { region: id }, id),
+    ensures
+        post.abstraction(holder) == pre.abstraction(holder),
+        model::reachable(pre.abstraction(holder), post.abstraction(holder)),
+{
+    lemma_in_place_refines(pre, post, RegionInput::Resume { region: id }, id, holder);
+}
+
+/// `Suspend` leaves the ledger abstraction unchanged (0 ledger steps).
+pub proof fn lemma_suspend_refines(
+    pre: PermissionMap,
+    post: PermissionMap,
+    id: u64,
+    holder: Holder,
+)
+    requires
+        pre.inv(),
+        PermissionMap::spec_change(pre, post, RegionInput::Suspend { region: id }, id),
+    ensures
+        post.abstraction(holder) == pre.abstraction(holder),
+        model::reachable(pre.abstraction(holder), post.abstraction(holder)),
+{
+    lemma_in_place_refines(pre, post, RegionInput::Suspend { region: id }, id, holder);
+}
+
+/// `Restore` leaves the ledger abstraction unchanged (0 ledger steps).
+pub proof fn lemma_restore_refines(
+    pre: PermissionMap,
+    post: PermissionMap,
+    id: u64,
+    holder: Holder,
+)
+    requires
+        pre.inv(),
+        PermissionMap::spec_change(pre, post, RegionInput::Restore { region: id }, id),
+    ensures
+        post.abstraction(holder) == pre.abstraction(holder),
+        model::reachable(pre.abstraction(holder), post.abstraction(holder)),
+{
+    lemma_in_place_refines(pre, post, RegionInput::Restore { region: id }, id, holder);
+}
+
+/// `Rebind` (including `ReadWrite`/`ReadOnly` access changes while quiet) leaves the ledger
+/// abstraction unchanged (0 ledger steps).
+pub proof fn lemma_rebind_refines(
+    pre: PermissionMap,
+    post: PermissionMap,
+    id: u64,
+    access: RegionAccess,
+    holder: Holder,
+)
+    requires
+        pre.inv(),
+        PermissionMap::spec_change(pre, post, RegionInput::Rebind { region: id, access }, id),
+    ensures
+        post.abstraction(holder) == pre.abstraction(holder),
+        model::reachable(pre.abstraction(holder), post.abstraction(holder)),
+{
+    lemma_in_place_refines(pre, post, RegionInput::Rebind { region: id, access }, id, holder);
+}
+
+/// `Retire` leaves the ledger abstraction unchanged (0 ledger steps): the backend continues to
+/// hold the region loan until `Drain`.
+pub proof fn lemma_retire_refines(
+    pre: PermissionMap,
+    post: PermissionMap,
+    id: u64,
+    holder: Holder,
+)
+    requires
+        pre.inv(),
+        PermissionMap::spec_change(pre, post, RegionInput::Retire { region: id }, id),
+    ensures
+        post.abstraction(holder) == pre.abstraction(holder),
+        model::reachable(pre.abstraction(holder), post.abstraction(holder)),
+{
+    lemma_in_place_refines(pre, post, RegionInput::Retire { region: id }, id, holder);
+}
+
+/// `Drain` refines `Return` of region `id`'s loan when granted, and zero steps when refused.
+pub proof fn lemma_drain_refines(
+    pre: PermissionMap,
+    post: PermissionMap,
+    id: u64,
+    holder: Holder,
+)
+    requires
+        pre.inv(),
+        PermissionMap::spec_change(pre, post, RegionInput::Drain { region: id }, id),
+    ensures
+        model::reachable(pre.abstraction(holder), post.abstraction(holder)),
+        post.spec_outputs().last() == (RegionOutput::Granted { region: id }) ==> model::step(
+            pre.abstraction(holder),
+            post.abstraction(holder),
+            LedgerStep::Return { generation: id },
+        ),
+{
+    let input = RegionInput::Drain { region: id };
+    let m = pre.abstraction(holder);
+    let m2 = post.abstraction(holder);
+    if absent(pre.spec_regions(), id) {
+        assert(m =~= m2);
+        model::lemma_reachable_refl(m);
+    } else {
+        let i = choose|i: int|
+            0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
+                let region = pre.spec_regions()[i];
+                if !permits(input, region) {
+                    PermissionMap::spec_refused(pre, post, RegionRule::State)
+                } else {
+                    &&& post.spec_regions() == pre.spec_regions().update(
+                        i,
+                        Region {
+                            state: target(input, region.state),
+                            access: target_access(input, region.access),
+                            ..region
+                        },
+                    )
+                    &&& post.spec_next_id() == pre.spec_next_id()
+                    &&& post.spec_outputs() == pre.spec_outputs().push(
+                        RegionOutput::Granted { region: id },
+                    )
+                }
+            };
+        let region = pre.spec_regions()[i];
+        if !permits(input, region) {
+            assert(m =~= m2);
+            model::lemma_reachable_refl(m);
+        } else {
+            let updated = Region {
+                state: RegionState::Drained,
+                ..region
+            };
+            assert(region.state == RegionState::Retiring);
+            assert(updated == Region {
+                state: target(input, region.state),
+                access: target_access(input, region.access),
+                ..region
+            });
+            assert(well_formed(post.spec_regions(), post.spec_next_id())) by {
+                let before = pre.spec_regions();
+                let after = post.spec_regions();
+                assert forall|a: int| 0 <= a < after.len() implies after[a].start < after[a].end
+                    && after[a].id < post.spec_next_id() by {
+                    assert(after[a].id == before[a].id && after[a].start == before[a].start
+                        && after[a].end == before[a].end);
+                }
+                assert forall|a: int, b: int|
+                    0 <= a < after.len() && 0 <= b < after.len() && a != b implies after[a].id
+                        != after[b].id && disjoint(after[a], after[b]) by {
+                    assert(after[a].id == before[a].id && after[a].start == before[a].start
+                        && after[a].end == before[a].end);
+                    assert(after[b].id == before[b].id && after[b].start == before[b].start
+                        && after[b].end == before[b].end);
+                }
+            }
+            lemma_region_map(pre.spec_regions(), pre.spec_next_id());
+            lemma_region_map_update(pre.spec_regions(), pre.spec_next_id(), i, updated);
+            lemma_abstraction(pre.spec_regions(), pre.spec_next_id(), holder);
+            lemma_abstraction(post.spec_regions(), post.spec_next_id(), holder);
+
+            assert(m.loans.contains_key(id));
+            assert(m.loans[id].resources == seq![id]);
+            let e1 = model::end_one(m, id, false, Map::empty());
+            assert(m.loans[id].resources.last() == id);
+            assert(seq![id].drop_last() =~= Seq::<ObjectId>::empty());
+            assert(model::end_all(e1, id, false, Map::empty()) == e1);
+            assert(model::end_all(m, id, false, Map::empty()) == e1);
+            let e = model::ended(m, id, false, Map::empty(), false);
+            assert(e == model::close(e1, id));
+            assert(e.resources =~= m2.resources);
+            assert(e.fragments =~= m2.fragments);
+            assert(e.loans =~= m2.loans);
+            assert(e.quotas =~= m2.quotas);
+            assert(e.covered =~= m2.covered);
+            assert(e =~= m2);
+            model::lemma_next_return(m, id);
+            model::lemma_reachable_next(m, m2);
+            assert(model::step(m, m2, LedgerStep::Return { generation: id }));
+        }
+    }
+}
+
+/// `Unmap` refines `Free` of region `id` when granted, and zero steps when refused.
+pub proof fn lemma_unmap_refines(
+    pre: PermissionMap,
+    post: PermissionMap,
+    id: u64,
+    holder: Holder,
+)
+    requires
+        pre.inv(),
+        PermissionMap::spec_change(pre, post, RegionInput::Unmap { region: id }, id),
+    ensures
+        model::reachable(pre.abstraction(holder), post.abstraction(holder)),
+        post.spec_outputs().last() == (RegionOutput::Granted { region: id }) ==> model::step(
+            pre.abstraction(holder),
+            post.abstraction(holder),
+            LedgerStep::Free { resource: id },
+        ),
+{
+    let input = RegionInput::Unmap { region: id };
+    let m = pre.abstraction(holder);
+    let m2 = post.abstraction(holder);
+    if absent(pre.spec_regions(), id) {
+        assert(m =~= m2);
+        model::lemma_reachable_refl(m);
+    } else {
+        let i = choose|i: int|
+            0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
+                let region = pre.spec_regions()[i];
+                if !permits(input, region) {
+                    PermissionMap::spec_refused(pre, post, RegionRule::State)
+                } else {
+                    &&& post.spec_regions() == pre.spec_regions().remove(i)
+                    &&& post.spec_next_id() == pre.spec_next_id()
+                    &&& post.spec_outputs() == pre.spec_outputs().push(
+                        RegionOutput::Granted { region: id },
+                    )
+                }
+            };
+        let region = pre.spec_regions()[i];
+        if !permits(input, region) {
+            assert(m =~= m2);
+            model::lemma_reachable_refl(m);
+        } else {
+            assert(region.state == RegionState::Drained);
+            assert(well_formed(post.spec_regions(), post.spec_next_id())) by {
+                let before = pre.spec_regions();
+                let after = post.spec_regions();
+                assert forall|a: int| 0 <= a < after.len() implies after[a] == before[if a < i {
+                    a
+                } else {
+                    a + 1
+                }] by {}
+                assert forall|a: int| 0 <= a < after.len() implies after[a].start < after[a].end
+                    && after[a].id < post.spec_next_id() by {
+                    let a0 = if a < i { a } else { a + 1 };
+                    assert(after[a] == before[a0]);
+                }
+                assert forall|a: int, b: int|
+                    0 <= a < after.len() && 0 <= b < after.len() && a != b implies after[a].id
+                        != after[b].id && disjoint(after[a], after[b]) by {
+                    let a0 = if a < i { a } else { a + 1 };
+                    let b0 = if b < i { b } else { b + 1 };
+                    assert(after[a] == before[a0] && after[b] == before[b0] && a0 != b0);
+                }
+            }
+            lemma_region_map(pre.spec_regions(), pre.spec_next_id());
+            lemma_regions_len_le_next_id(pre.spec_regions(), pre.spec_next_id());
+            lemma_region_map_remove(pre.spec_regions(), pre.spec_next_id(), i);
+            lemma_abstraction(pre.spec_regions(), pre.spec_next_id(), holder);
+            lemma_abstraction(post.spec_regions(), post.spec_next_id(), holder);
+
+            assert(model::can_free(m, id));
+            let f = model::free(m, id);
+            assert(f.resources =~= m2.resources);
+            assert(f.fragments =~= m2.fragments);
+            assert(f.loans =~= m2.loans);
+            assert(f.quotas =~= m2.quotas);
+            assert(f.covered =~= m2.covered);
+            assert(f =~= m2);
+            model::lemma_next_free(m, id);
+            model::lemma_reachable_next(m, m2);
+            assert(model::step(m, m2, LedgerStep::Free { resource: id }));
+        }
+    }
+}
+
+/// Every step of [`PermissionMap`] refines a finite sequence of steps accepted by the permission
+/// ledger (`Map` -> `Draw` + `Lend`, `Drain` -> `Return`, `Unmap` -> `Free`, all in-place and
+/// refused operations -> 0 steps).
+pub proof fn lemma_step_refines(
+    pre: PermissionMap,
+    post: PermissionMap,
+    input: RegionInput,
+    holder: Holder,
+)
+    requires
+        pre.inv(),
+        PermissionMap::spec_step(pre, post, input),
+    ensures
+        model::reachable(pre.abstraction(holder), post.abstraction(holder)),
+{
+    match input {
+        RegionInput::Map { start, bytes, access } => {
+            lemma_map_refines(pre, post, start, bytes, access, holder);
+        },
+        RegionInput::Quiesce { region } => {
+            lemma_quiesce_refines(pre, post, region, holder);
+        },
+        RegionInput::Resume { region } => {
+            lemma_resume_refines(pre, post, region, holder);
+        },
+        RegionInput::Suspend { region } => {
+            lemma_suspend_refines(pre, post, region, holder);
+        },
+        RegionInput::Restore { region } => {
+            lemma_restore_refines(pre, post, region, holder);
+        },
+        RegionInput::Rebind { region, access } => {
+            lemma_rebind_refines(pre, post, region, access, holder);
+        },
+        RegionInput::Retire { region } => {
+            lemma_retire_refines(pre, post, region, holder);
+        },
+        RegionInput::Drain { region } => {
+            lemma_drain_refines(pre, post, region, holder);
+        },
+        RegionInput::Unmap { region } => {
+            lemma_unmap_refines(pre, post, region, holder);
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Permission ledger theorems lifted to `PermissionMap`
+// ---------------------------------------------------------------------------
+
+/// **Isolation (Theorem 2 of `crate::ledger::theorems`), for [`PermissionMap`]: a region cannot
+/// be unmapped before it has drained.**
+///
+/// While region `id` is in any state other than [`RegionState::Drained`], its backend still holds
+/// the whole fragment `(id, id)` in the ledger abstraction: by `theorem_isolation`, no ledger step
+/// can destroy resource `id`, `can_free` is false, and `PermissionMap` refuses `Unmap`.
+pub proof fn theorem_regions_no_unmap_before_drain(
+    pre: PermissionMap,
+    post: PermissionMap,
+    holder: Holder,
+    id: u64,
+    i: int,
+)
+    requires
+        pre.inv(),
+        0 <= i < pre.spec_regions().len(),
+        pre.spec_regions()[i].id == id,
+        pre.spec_regions()[i].state != RegionState::Drained,
+    ensures
+        model::allowed(pre.abstraction(holder), holder, id, id, LedgerAccess::Whole),
+        !model::can_free(pre.abstraction(holder), id),
+        forall|next_view: LedgerView, s: LedgerStep| #[trigger]
+            model::step(pre.abstraction(holder), next_view, s)
+                ==> next_view.resources.contains_key(id),
+        PermissionMap::spec_step(pre, post, RegionInput::Unmap { region: id })
+            ==> PermissionMap::spec_refused(pre, post, RegionRule::State),
+{
+    let m = pre.abstraction(holder);
+    pre.lemma_abstraction_inv(holder);
+    lemma_region_map(pre.spec_regions(), pre.spec_next_id());
+    lemma_abstraction(pre.spec_regions(), pre.spec_next_id(), holder);
+    assert(m.resources.contains_key(id));
+    assert(m.fragments.contains_key((id, id)));
+
+    assert forall|next_view: LedgerView, s: LedgerStep| #[trigger]
+        model::step(m, next_view, s) implies next_view.resources.contains_key(id) by {
+        ledger_theorems::theorem_isolation(m, next_view, s);
+        if !next_view.resources.contains_key(id) {
+            assert((id, id).1 == id);
+            assert(!m.fragments.contains_key((id, id)));
+        }
+    }
+
+    if PermissionMap::spec_step(pre, post, RegionInput::Unmap { region: id }) {
+        assert(!absent(pre.spec_regions(), id));
+        let j = choose|j: int|
+            0 <= j < pre.spec_regions().len() && pre.spec_regions()[j].id == id && {
+                let region = pre.spec_regions()[j];
+                if !permits(RegionInput::Unmap { region: id }, region) {
+                    PermissionMap::spec_refused(pre, post, RegionRule::State)
+                } else {
+                    &&& post.spec_regions() == pre.spec_regions().remove(j)
+                    &&& post.spec_next_id() == pre.spec_next_id()
+                    &&& post.spec_outputs() == pre.spec_outputs().push(
+                        RegionOutput::Granted { region: id },
+                    )
+                }
+            };
+        assert(j == i);
+    }
+}
+
+/// **Converse of isolation for [`PermissionMap`]:** whenever `Unmap` is granted, it refines
+/// `LedgerStep::Free`, so by `theorem_isolation` no fragment of region `id` was still held in the
+/// ledger abstraction and the region was already [`RegionState::Drained`].
+pub proof fn theorem_regions_unmap_requires_drained(
+    pre: PermissionMap,
+    post: PermissionMap,
+    holder: Holder,
+    id: u64,
+)
+    requires
+        pre.inv(),
+        PermissionMap::spec_step(pre, post, RegionInput::Unmap { region: id }),
+        post.spec_outputs().last() == (RegionOutput::Granted { region: id }),
+    ensures
+        model::step(
+            pre.abstraction(holder),
+            post.abstraction(holder),
+            LedgerStep::Free { resource: id },
+        ),
+        forall|k: (Generation, ObjectId)| #[trigger]
+            pre.abstraction(holder).fragments.contains_key(k) ==> k.1 != id,
+        exists|i: int|
+            0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id
+                && pre.spec_regions()[i].state == RegionState::Drained,
+{
+    let m = pre.abstraction(holder);
+    let m2 = post.abstraction(holder);
+    pre.lemma_abstraction_inv(holder);
+    lemma_unmap_refines(pre, post, id, holder);
+    lemma_region_map(pre.spec_regions(), pre.spec_next_id());
+    lemma_abstraction(pre.spec_regions(), pre.spec_next_id(), holder);
+    assert(!absent(pre.spec_regions(), id));
+    let i = choose|i: int|
+        0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
+            let region = pre.spec_regions()[i];
+            if !permits(RegionInput::Unmap { region: id }, region) {
+                PermissionMap::spec_refused(pre, post, RegionRule::State)
+            } else {
+                &&& post.spec_regions() == pre.spec_regions().remove(i)
+                &&& post.spec_next_id() == pre.spec_next_id()
+                &&& post.spec_outputs() == pre.spec_outputs().push(
+                    RegionOutput::Granted { region: id },
+                )
+            }
+        };
+    assert(m.resources.contains_key(id));
+    assert(!m2.resources.contains_key(id));
+    ledger_theorems::theorem_isolation(m, m2, LedgerStep::Free { resource: id });
+}
+
+/// **Reclamation (Theorem 5 of `crate::ledger::theorems`), for [`PermissionMap`]:** once a
+/// region's loan `id` ends (at `Drain`), no subsequent sequence of ledger-accepted operations can
+/// ever make loan `id` live again.
+pub proof fn theorem_regions_reclamation(
+    pre: PermissionMap,
+    post: PermissionMap,
+    holder: Holder,
+    id: u64,
+)
+    requires
+        pre.inv(),
+        post.inv(),
+        model::reachable(pre.abstraction(holder), post.abstraction(holder)),
+        pre.abstraction(holder).loans.contains_key(id),
+        !post.abstraction(holder).loans.contains_key(id),
+    ensures
+        forall|later: LedgerView| #[trigger]
+            model::reachable(post.abstraction(holder), later) ==> !later.loans.contains_key(id),
+{
+    let m0 = pre.abstraction(holder);
+    let m1 = post.abstraction(holder);
+    pre.lemma_abstraction_inv(holder);
+    assert(model::loan_valid(m0, id));
+    model::lemma_reachable(m0, m1);
+    assert forall|later: LedgerView| #[trigger]
+        model::reachable(m1, later) implies !later.loans.contains_key(id) by {
+        model::lemma_reachable(m1, later);
+    }
 }
 
 } // verus!
