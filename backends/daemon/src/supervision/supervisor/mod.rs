@@ -756,7 +756,7 @@ impl Supervisor {
         for (id, prev) in reserved {
             self.reservations.insert(id, prev);
         }
-        let retries = self.detach_broken_control(process_id, Instant::now());
+        let retries = self.detach_broken_control(process_id, Instant::now(), false);
         let mut gpus_changed = false;
         self.retry_spawns(retries, &mut gpus_changed);
         let pid = self.start_os_process(key, spawn, &launch, placement, ProcessMode::Shared)?;
@@ -842,6 +842,7 @@ impl Supervisor {
 
     /// Replaces any existing running epoch matching `key` across `self.processes`.
     fn replace_duplicate_key(&mut self, key: &Key, asker: Asker) {
+        let now = Instant::now();
         let reason = "a repeated spawn of its launch replaced it".to_owned();
         for process in self.processes.values_mut() {
             let Some(pos) = process
@@ -855,6 +856,7 @@ impl Supervisor {
                 report: asker,
                 reason: Some(reason.clone()),
                 reported_exit: None,
+                started: now,
             };
             if process.has_live_work() {
                 process.send_stop_epoch(key.generation, &reason);
@@ -1083,6 +1085,7 @@ impl Supervisor {
                             report: asker,
                             reason: Some(String::new()),
                             reported_exit: None,
+                            started: now,
                         };
                         if !keys.contains(&epoch_key) {
                             keys.push(epoch_key);
@@ -1115,7 +1118,7 @@ impl Supervisor {
         }
         let mut retries = Vec::new();
         for process_id in broken_controls {
-            retries.extend(self.detach_broken_control(process_id, now));
+            retries.extend(self.detach_broken_control(process_id, now, false));
         }
         let mut gpus_changed = false;
         self.retry_spawns(retries, &mut gpus_changed);
@@ -1175,6 +1178,7 @@ impl Supervisor {
                             report,
                             reason: Some(reason.to_owned()),
                             reported_exit: None,
+                            started: now,
                         };
                         stop_epochs.push((gen_id, reason));
                     }
@@ -1200,7 +1204,7 @@ impl Supervisor {
         }
         let mut retries = Vec::new();
         for process_id in broken_controls {
-            retries.extend(self.detach_broken_control(process_id, now));
+            retries.extend(self.detach_broken_control(process_id, now, false));
         }
         let mut gpus_changed = false;
         self.retry_spawns(retries, &mut gpus_changed);
@@ -1224,6 +1228,7 @@ impl Supervisor {
                         report: epoch.key.asker,
                         reason: Some(String::new()),
                         reported_exit: None,
+                        started: now,
                     };
                 }
             }
@@ -1299,6 +1304,45 @@ impl Supervisor {
 
         // 2. Retry spawns guaranteed not started on the previous process.
         self.retry_spawns(retry_spawns, &mut gpus_changed);
+
+        // 2b. Escalate any shared host process whose hosted `Stopping` epoch did not exit within
+        //     `TERMINATE_GRACE`: quarantine the process (`shared = false`), signal `SIGTERM`, and
+        //     drain it toward `SIGKILL` + OS reap well before `STOP_BOUND` so a wedged CUDA
+        //     context cannot strand `Stop` replies, leak epoch retainers, or accept future epochs.
+        let mut wedged_shared: Vec<(u64, u32, Vec<u64>)> = Vec::new();
+        for (&process_id, process) in &self.processes {
+            if process.draining.is_some() {
+                continue;
+            }
+            let wedged: Vec<u64> = process
+                .epochs
+                .iter()
+                .filter_map(|epoch| match epoch.state {
+                    EpochState::Stopping { started, .. }
+                        if now.saturating_duration_since(started) >= TERMINATE_GRACE =>
+                    {
+                        Some(epoch.key.generation)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !wedged.is_empty() {
+                wedged_shared.push((process_id, process.child.id(), wedged));
+            }
+        }
+        let mut wedged_retries = Vec::new();
+        for (process_id, pid, wedged_generations) in wedged_shared {
+            tracing::warn!(
+                process_id,
+                pid,
+                ?wedged_generations,
+                grace_s = TERMINATE_GRACE.as_secs(),
+                "a hosted epoch did not exit within grace on a shared process; quarantining and \
+                 terminating the host process"
+            );
+            wedged_retries.extend(self.detach_broken_control(process_id, now, true));
+        }
+        self.retry_spawns(wedged_retries, &mut gpus_changed);
 
         // 3. Observe OS exits via `pidfd`, escalate draining processes past `TERMINATE_GRACE`,
         //    and reap once sessions are empty — fanning out `ExitKind::ProcessReaped` for every
@@ -1443,6 +1487,7 @@ impl Supervisor {
                         report,
                         reason,
                         reported_exit,
+                        ..
                     } => {
                         let (reaped_code, final_reason) = match reported_exit {
                             Some((code, slot_reason)) => {
@@ -1619,6 +1664,7 @@ impl Supervisor {
                                         report,
                                         reason: Some(reason),
                                         reported_exit: None,
+                                        started: now,
                                     },
                                 });
                                 if !process.has_live_work() && process.draining.is_none() {
@@ -1711,6 +1757,7 @@ impl Supervisor {
                                     report,
                                     reason: None,
                                     reported_exit: Some((exited.code, exited.reason.clone())),
+                                    started: now,
                                 };
                             } else if let EpochState::Stopping {
                                 ref mut reported_exit,
@@ -1747,15 +1794,20 @@ impl Supervisor {
         }
 
         if closed {
-            retry_spawns.extend(self.detach_broken_control(process_id, now));
+            retry_spawns.extend(self.detach_broken_control(process_id, now, false));
         }
     }
 
-    /// Detaches a broken or unreadable `--host-control` channel on `process_id`, safely retrying
-    /// any spawns guaranteed never sent (or after confirmed OS exit) while transitioning live
-    /// in-flight `SpawnEpoch` requests to `EpochState::Stopping` with immediate lost replies and
-    /// signalling `SIGTERM` so neither in-flight spawns nor stopping epochs can wedge.
-    fn detach_broken_control(&mut self, process_id: u64, now: Instant) -> Vec<RetrySpawn> {
+    /// Detaches a broken, unreadable, or wedged `--host-control` channel on `process_id`, safely
+    /// retrying any spawns guaranteed never sent (or after confirmed OS exit) while transitioning
+    /// live in-flight `SpawnEpoch` requests to `EpochState::Stopping` with immediate lost replies
+    /// and signalling `SIGTERM` so neither in-flight spawns nor stopping epochs can wedge.
+    fn detach_broken_control(
+        &mut self,
+        process_id: u64,
+        now: Instant,
+        sticky_fault: bool,
+    ) -> Vec<RetrySpawn> {
         let mut retry_spawns = Vec::new();
         let mut orphaned_replies = Vec::new();
         if let Some(process) = self.processes.get_mut(&process_id) {
@@ -1817,6 +1869,7 @@ impl Supervisor {
                         report: key.asker,
                         reason: Some(reason.clone()),
                         reported_exit: None,
+                        started: now,
                     },
                 );
                 if let EpochState::Spawning {
@@ -1849,10 +1902,11 @@ impl Supervisor {
                 && process.epochs.iter().any(Epoch::is_stopping)
                 && process.draining.is_none()
             {
-                // With `--host-control` gone, stopping/orphaned epochs can only settle when the OS
-                // process exits; signal `SIGTERM` immediately rather than waiting out `STOP_BOUND`.
+                // With `--host-control` gone or a hosted stop wedged, stopping/orphaned epochs can
+                // only settle when the OS process exits; signal `SIGTERM` immediately rather than
+                // waiting out `STOP_BOUND`.
                 signal_session(process.child.id(), libc::SIGTERM);
-                process.draining = Some(Draining::terminating(now, false));
+                process.draining = Some(Draining::terminating(now, sticky_fault));
             }
         }
         self.spawned_replies.extend(orphaned_replies);
@@ -2044,6 +2098,11 @@ impl Supervisor {
         }
         for process in self.processes.values() {
             let Some(draining) = process.draining.as_ref() else {
+                for epoch in &process.epochs {
+                    if let EpochState::Stopping { started, .. } = epoch.state {
+                        consider((started + TERMINATE_GRACE).saturating_duration_since(now));
+                    }
+                }
                 continue;
             };
             if draining.exited {
@@ -2349,6 +2408,7 @@ impl ::service::Checkpointable for Supervisor {
                             report,
                             reason,
                             reported_exit: None,
+                            started: now,
                         },
                         None => EpochState::Running,
                     };
