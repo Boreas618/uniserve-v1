@@ -42,6 +42,13 @@ fn cache_key(name: String, pinned: Option<DType>, layout: Layout) -> String {
     key
 }
 
+/// Placeholder payload lent under `Objects::MODULE_INTERFACE` (`Term::Call`) when a cached
+/// `Model::open` reopen (`clone_instance` / `reload`) invokes `compute::module`: all derived
+/// weights already hit `Runtime::weights.tensors`, so open-time kernel compilation and launches
+/// are no-ops and must never consult potentially stale gen-0 `SourceScope::sources()`.
+#[derive(Clone, Debug)]
+struct CachedReopenModule;
+
 impl Runtime {
     pub(super) fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String> {
         if self.files.load_format() == "dummy" {
@@ -1045,6 +1052,17 @@ impl Runtime {
         handles: &mut Handles<ObjectEntry>,
         message: &[u8],
     ) -> Result<u32, String> {
+        if self.is_cached_reopen() {
+            return handles
+                .lend(
+                    Objects::MODULE_INTERFACE,
+                    ObjectEntry::payload(CachedReopenModule),
+                    registry::Extent::whole(),
+                    Access::Read,
+                    registry::Term::Call,
+                )
+                .map_err(|fault| fault.to_string());
+        }
         let module = super::super::compute::module(message)?;
         let held = self
             .module_handles
@@ -1082,9 +1100,20 @@ impl Runtime {
         module: u32,
         arguments: &[Argument],
     ) -> Result<u64, String> {
-        let held = handles
+        let entry = handles
             .check(module, Objects::MODULE_INTERFACE, Access::Read)
-            .map_err(|fault| fault.to_string())?
+            .map_err(|fault| fault.to_string())?;
+        if entry.downcast_ref::<CachedReopenModule>().is_some() {
+            return if self.is_cached_reopen() {
+                Ok(0)
+            } else {
+                Err(
+                    "cached-reopen placeholder module cannot be planned outside cached Model::open"
+                        .to_owned(),
+                )
+            };
+        }
+        let held = entry
             .downcast_ref::<::ops::compute::Module>()
             .cloned()
             .ok_or_else(|| format!("no module is named {module}"))?;
@@ -1192,13 +1221,24 @@ impl Runtime {
         arguments: &[Argument],
         (issue, reach): (Issue, Reach),
     ) -> Result<usize, String> {
-        self.launched += 1;
-        let held = handles
+        let entry = handles
             .check(module, Objects::MODULE_INTERFACE, Access::Read)
-            .map_err(|fault| fault.to_string())?
+            .map_err(|fault| fault.to_string())?;
+        if entry.downcast_ref::<CachedReopenModule>().is_some() {
+            return if self.is_cached_reopen() {
+                Ok(0)
+            } else {
+                Err(
+                    "cached-reopen placeholder module cannot be launched outside cached Model::open"
+                        .to_owned(),
+                )
+            };
+        }
+        let held = entry
             .downcast_ref::<::ops::compute::Module>()
             .cloned()
             .ok_or_else(|| format!("no module is named {module}"))?;
+        self.launched += 1;
 
         if self
             .opening

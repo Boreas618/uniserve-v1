@@ -51,7 +51,11 @@ const QUERY_METHOD: u32 = 2;
 
 /// The kernels of a generation's modules, in the instance the base's calls resolve in
 /// ([`ops::Packages`]).
-pub(crate) struct Kernels(Arc<Loaded>);
+pub(crate) struct Kernels {
+    loaded: Arc<Loaded>,
+    builtins: Module,
+    module: Option<Module>,
+}
 
 impl Kernels {
     /// The kernels of the deployment's `module` over the built-in packages' `builtins`.
@@ -69,15 +73,59 @@ impl Kernels {
         let registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
         // The instance opens no model: its one use is the kernels and answers it registers.
-        Ok(Self(Arc::new(Loaded::new(registry, host, 0))))
+        Ok(Self {
+            loaded: Arc::new(Loaded::new(registry, host, 0)),
+            builtins: builtins.clone(),
+            module: module.cloned(),
+        })
+    }
+
+    /// Creates an independent [`Kernels`] instance over the same compiled modules with its own
+    /// Wasm store and runtime mutex, preserving `taken_down` entries and any diagnostic
+    /// comparison reference. Keeps background capture/planning threads completely disjoint from
+    /// serving worker Wasm locks.
+    ///
+    /// # Errors
+    ///
+    /// A module that does not instantiate.
+    pub(crate) fn clone_instance(&self) -> weights::Result<Self> {
+        let (taken_down, replaced) = {
+            let loaded = lock(&self.loaded.0);
+            let taken_down = loaded.registry.taken_down().to_vec();
+            let replaced = lock(&loaded.host).compare().replaced_weak();
+            (taken_down, replaced)
+        };
+        let store = Arc::new(crate::stats::Store::new());
+        let mut runtime = Runtime::new(Files::default());
+        if let Some(replaced) = replaced.and_then(|weak| weak.upgrade()) {
+            runtime.replace(Some(&replaced));
+        }
+        let (objects, host) =
+            super::host::runtime_objects(runtime, &store, Arc::new(registry::Unreachable));
+        let mut registry =
+            Registry::with_builtins(&self.builtins, self.module.as_ref(), objects, Budget::MODEL)
+                .map_err(refused)?;
+        for (interface, key) in &taken_down {
+            registry.take_down(interface, key);
+        }
+        Ok(Self {
+            loaded: Arc::new(Loaded::new(registry, host, 0)),
+            builtins: self.builtins.clone(),
+            module: self.module.clone(),
+        })
     }
 
     /// The kernels of a generation that replaces `serving`'s, whose compared calls take their
     /// references there.
     pub(crate) fn replaces(&self, serving: &Kernels) {
-        let replaced = Some(Arc::clone(&serving.0) as Arc<dyn Replaced>);
-        let loaded = lock(&self.0.0);
+        let replaced = Some(Arc::clone(&serving.loaded) as Arc<dyn Replaced>);
+        let loaded = lock(&self.loaded.0);
         lock(&loaded.host).replace(replaced.as_ref());
+    }
+
+    #[cfg(test)]
+    pub(super) fn loaded(&self) -> &Arc<Loaded> {
+        &self.loaded
     }
 
     /// The answer to the query `Q` from the kernel registered at the most specific path covering
@@ -89,7 +137,7 @@ impl Kernels {
     /// No module registers a kernel at `Q::KERNEL` or above it, the kernel does not answer
     /// `Q::NAME`, or the kernel's refusal.
     pub(crate) fn query<Q: Query>(&self, arguments: &Q::Args) -> Result<Q::Answer, String> {
-        let mut loaded = lock(&self.0.0);
+        let mut loaded = lock(&self.loaded.0);
         if loaded.registry.covering(KERNEL, Q::KERNEL).is_none() {
             return Err(format!(
                 "no package registers a kernel at `{}` or any path above it",
@@ -131,7 +179,7 @@ impl ops::Packages for Kernels {
             operation: "a package's kernel the base calls",
             reason,
         };
-        let instance = Arc::as_ptr(&self.0);
+        let instance = Arc::as_ptr(&self.loaded);
         if CALLING.with(|calling| calling.borrow().contains(&instance)) {
             return Err(refused(format!(
                 "`{key}` was called from inside a kernel of the same instance the base called, \
@@ -149,7 +197,7 @@ impl ops::Packages for Kernels {
         CALLING.with(|calling| calling.borrow_mut().push(instance));
         let _calling = CallingGuard;
         let launched = {
-            let mut loaded = lock(&self.0.0);
+            let mut loaded = lock(&self.loaded.0);
             launch(&mut loaded, key, arguments, extents)
         };
         drop(_calling);

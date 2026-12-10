@@ -14,6 +14,7 @@ mod files;
 mod meta;
 mod wire;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
@@ -42,6 +43,35 @@ use wire::ProbeStack;
 /// A content-keyed context's lent fields: each `(field_name, tensor, access)` entry
 /// `Tensor::context_content` returns.
 pub(super) type ContentFields = Vec<(String, Tensor, Access)>;
+
+thread_local! {
+    /// Nesting depth of active cached-reopen `Model::open` calls on the current thread
+    /// (`PackageModel::open_cached_instance`). Enables both the model's `Runtime` and any
+    /// base-dispatched `Kernels` `Runtime` invoked during cached reopen to short-circuit
+    /// open-time `compute::module` / `launch` / `plan` calls without touching gen-0
+    /// `SourceScope::sources()`.
+    static CACHED_REOPEN_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// RAII guard marking the current thread inside a cached `PackageModel::open_cached_instance`
+/// reopen (`clone_instance` / `reload`). Restores depth unconditionally on normal return or unwind.
+pub(crate) struct CachedReopenGuard;
+
+impl Drop for CachedReopenGuard {
+    fn drop(&mut self) {
+        CACHED_REOPEN_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Enters cached-reopen mode for the current thread until the returned guard drops.
+pub(crate) fn enter_cached_reopen() -> CachedReopenGuard {
+    CACHED_REOPEN_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    CachedReopenGuard
+}
+
+pub(super) fn in_cached_reopen() -> bool {
+    CACHED_REOPEN_DEPTH.with(|depth| depth.get() > 0)
+}
 
 /// An appended context lent to a step: the identity of its present half, its cache blocks and
 /// the field names the model declared, in declaration order.
@@ -769,6 +799,15 @@ impl Runtime {
             opening: Some(Opening::default()),
             ..Self::new(files)
         }
+    }
+
+    /// Whether this runtime (or an enclosing `PackageModel::open_cached_instance` on this thread)
+    /// is re-running `Model::open` purely over cached device weights with no checkpoint loader.
+    pub(super) fn is_cached_reopen(&self) -> bool {
+        self.opening
+            .as_ref()
+            .is_some_and(|opening| opening.loader.is_none())
+            || in_cached_reopen()
     }
 
     pub(super) fn loader(&self) -> Result<&CheckpointLoader<'static>, String> {

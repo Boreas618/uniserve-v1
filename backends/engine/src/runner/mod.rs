@@ -243,6 +243,15 @@ pub trait Runner: Forward {
     /// What allocating the instance's own tensors fails with.
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>>;
 
+    /// Builds the capture-thread `(capture, planning)` pair over `capture` and `planning` graphs.
+    ///
+    /// Implementations backed by a Wasm `PackageModel` / `Kernels` store override this to clone
+    /// one isolated Wasm instance shared solely by the strictly serial `(capture, planning)` pair
+    /// on the capture thread while remaining completely disjoint from the serving worker thread.
+    fn capture_pair(&self, capture: Graphs, planning: Graphs) -> Result<Pair> {
+        Ok((self.capturer(capture)?, self.capturer(planning)?))
+    }
+
     /// Captures what the runner captures itself, on the worker's thread at its warm-up, before
     /// the capture thread is handed the buckets the runner states ([`Forward::buckets`]): every
     /// rank of a group calls it at the same point of its start, so an eager forward it runs
@@ -326,6 +335,19 @@ pub trait Runner: Forward {
     fn reshaped_capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
         let _ = graphs;
         Err(crate::error::Error::State("the runner prepares no shape"))
+    }
+
+    /// Builds the capture-thread `(capture, planning)` pair for the prepared shape together with
+    /// the shape's captured bucket list, using one isolated Wasm instance shared solely within
+    /// the serial capture/planning pair and disjoint from the serving worker thread.
+    fn reshaped_capture_pair(&self) -> Result<(Pair, Vec<buckets::Bucket>)> {
+        let (_, graphs) = self
+            .reshaped()
+            .ok_or(crate::error::Error::State("the runner prepares no shape"))?;
+        let capture = self.reshaped_capturer(graphs.beside()?)?;
+        let all_buckets = capture.buckets();
+        let planning = self.reshaped_capturer(graphs.planning(&all_buckets)?)?;
+        Ok(((capture, planning), all_buckets))
     }
 
     /// Two forward instances of the serving shape computing with `model`, the model a kernel
