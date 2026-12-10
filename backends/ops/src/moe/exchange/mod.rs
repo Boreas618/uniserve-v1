@@ -481,9 +481,9 @@ pub(super) fn resolve_source(
                 ("multiprocessors".to_owned(), args.multiprocessors.into()),
                 (
                     "exchange_multiprocessors".to_owned(),
-                    DEEPEP_MULTIPROCESSORS.into(),
+                    exchange_multiprocessors_for_topology(args.ranks, args.multiprocessors).into(),
                 ),
-                ("queue_pairs".to_owned(), QUEUE_PAIRS.into()),
+                ("queue_pairs".to_owned(), args.ranks.max(1).into()),
             ],
         ),
     };
@@ -510,18 +510,24 @@ pub(super) fn resolve_source(
     ))
 }
 
-/// The multiprocessors DeepEP's dispatch and combine run on (its `num_sms`), of the device's: the
-/// rest are left to the work beside the exchange. Their copy and reduce epilogues run on every
-/// multiprocessor of the device.
-const DEEPEP_MULTIPROCESSORS: u32 = 24;
-
-/// The RDMA queue pairs DeepEP's kernels address (its `num_qps`), the allocation DeepEP makes for
-/// a buffer that may span RDMA ranks without fast RDMA atomics. A group of this transport is one
-/// NVLink domain, whose kernels move every row through peer-mapped windows and use no queue pair.
-const QUEUE_PAIRS: u32 = 129;
-
-/// The most routes per token the exchanges carry.
-const MAX_TOP: u32 = 32;
+/// Derives DeepEP's dispatch/combine multiprocessor count directly from expert-group topology:
+/// allocates one send + one receive multiprocessor per rank in the group (`2 * ranks`), capped by
+/// the device's available `multiprocessors` and kept even on multi-SM devices so 2-CTA send/recv
+/// pairs schedule symmetrically.
+const fn exchange_multiprocessors_for_topology(ranks: u32, device_sms: u32) -> u32 {
+    if device_sms <= 1 {
+        return 1;
+    }
+    let effective_ranks = if ranks == 0 { 1 } else { ranks };
+    let desired = effective_ranks.saturating_mul(2);
+    let capped = if desired > device_sms {
+        device_sms
+    } else {
+        desired
+    };
+    let even = capped & !1;
+    if even < 2 { 2 } else { even }
+}
 
 /// The name the exchange's refusals carry.
 pub(super) const NAME: &str = "expert_exchange";
@@ -538,7 +544,7 @@ fn refused(args: &ExchangeArgs) -> Result<()> {
             format!("{tokens} rows exceed the transport's {}", args.max_tokens),
         ));
     }
-    if args.top == 0 || args.top > MAX_TOP || args.ranks == 0 || args.attention >= args.ranks {
+    if args.top == 0 || args.ranks == 0 || args.attention >= args.ranks {
         return Err(Error::argument(
             NAME,
             format!(
@@ -781,5 +787,16 @@ mod tests {
         ]);
         let err = resolve_source(&ambiguous, &shape(0).args(Mode::Dispatch)).unwrap_err();
         assert!(matches!(err, Error::Compile(_)), "{err:?}");
+    }
+
+    #[test]
+    fn exchange_multiprocessors_derives_from_group_topology_and_device_cap() {
+        // 1 send + 1 recv SM per rank in the expert group, capped by the device's SM count.
+        assert_eq!(exchange_multiprocessors_for_topology(4, 128), 8);
+        assert_eq!(exchange_multiprocessors_for_topology(8, 128), 16);
+        assert_eq!(exchange_multiprocessors_for_topology(32, 48), 48);
+        assert_eq!(exchange_multiprocessors_for_topology(32, 15), 14);
+        assert_eq!(exchange_multiprocessors_for_topology(1, 2), 2);
+        assert_eq!(exchange_multiprocessors_for_topology(4, 1), 1);
     }
 }

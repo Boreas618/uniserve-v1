@@ -2,6 +2,18 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::OnceLock;
+
+/// The operating system virtual memory page size in bytes (`sysconf(_SC_PAGESIZE)`), cached once
+/// per process (4 KiB on x86_64, 64 KiB on ARM64).
+pub fn page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and reads an immutable kernel constant.
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(raw).ok().filter(|&n| n > 0).unwrap_or(1)
+    })
+}
 
 /// The host memory available to new work of this process without swapping, in
 /// bytes: the kernel's `MemAvailable` estimate (`/proc/meminfo`), bounded by

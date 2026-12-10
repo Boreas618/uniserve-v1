@@ -86,10 +86,6 @@ use crate::storage::allocation::Storage;
 /// `prepare_inputs` embeds id 0 for it.
 pub(crate) const NO_PROPOSAL: u32 = u32::MAX;
 
-/// The least bytes of page-locked memory the write buffer grows by: a step's small writes
-/// (slot starts, a few ban masks) fit one such block.
-const WRITE_BLOCK: usize = 1 << 16;
-
 /// One table of the slot memory, declared in the order the tables lie in it: [`Table::iter`]
 /// traverses them in that order, and a table's discriminant is its place among them. Every runner
 /// holds the tables up to the ban masks ([`Held`]) but the distributions, which are held where a
@@ -204,10 +200,6 @@ struct Device {
     turns: Vec<Turn>,
     /// The turn the step in progress writes into, from [`Slots::begin`] on.
     current: Option<usize>,
-    /// Folded page-locked blocks retained until the next quiescent generation boundary
-    /// ([`Slots::drain_retired`] + `platform::reclaim::flush()`) or shutdown so serving never
-    /// calls `cuMemFreeHost` on `cuda-reclaim` while TP ranks are in an NCCL collective.
-    retired: Vec<Arc<PinnedBuffer>>,
 }
 
 /// One staging turn: the page-locked blocks one step's copies read, and those copies.
@@ -360,7 +352,6 @@ impl Slots {
                     offsets: device.offsets,
                     turns: Vec::new(),
                     current: None,
-                    retired: Vec::new(),
                 })
             }
             None => {
@@ -510,7 +501,6 @@ impl Slots {
                     offsets: device.offsets,
                     turns: Vec::new(),
                     current: None,
-                    retired: Vec::new(),
                 })
             }
             None => {
@@ -705,7 +695,6 @@ impl Slots {
                     offsets,
                     turns: Vec::new(),
                     current: None,
-                    retired: Vec::new(),
                 })
             }
             None => None,
@@ -910,37 +899,14 @@ impl Slots {
         let turn = &mut device.turns[index];
         if turn.blocks.len() > 1 {
             let bytes: usize = turn.blocks.iter().map(|block| block.len()).sum();
-            // Grow geometrically and retain old blocks until the next quiescent generation
-            // boundary (`drain_retired` + `platform::reclaim::flush()`) so `cuMemFreeHost` never
-            // runs on `cuda-reclaim` concurrently with TP NCCL collectives and `cuMemHostAlloc`.
+            // Fold multi-block growth into one geometrically sized buffer; `PinnedBuffer` returns
+            // replaced ranges directly to the pinned slab pool in O(1) without calling `cuMemFreeHost`.
             let grown = PinnedBuffer::new(device.stream.device(), bytes.next_power_of_two())?;
-            let old = std::mem::replace(&mut turn.blocks, vec![Arc::new(grown)]);
-            device.retired.extend(old);
+            turn.blocks = vec![Arc::new(grown)];
         }
         turn.used = 0;
         device.current = Some(index);
         Ok(())
-    }
-
-    /// Whether any folded page-locked staging blocks are waiting for a quiescent boundary drain.
-    pub(crate) fn has_retired(&self) -> bool {
-        self.device
-            .as_ref()
-            .is_some_and(|device| !device.retired.is_empty())
-    }
-
-    /// Drops folded page-locked staging blocks retained from earlier growths, returning the number
-    /// of buffers released.
-    ///
-    /// Call only inside a quiescent batch boundary (zero NCCL collectives in flight), followed by
-    /// `platform::reclaim::flush()`.
-    pub(crate) fn drain_retired(&mut self) -> usize {
-        let Some(device) = self.device.as_mut() else {
-            return 0;
-        };
-        let count = device.retired.len();
-        device.retired.clear();
-        count
     }
 
     /// Starts the sampling state of the requests a batch starts on their slots, `new_slots`
@@ -1127,7 +1093,7 @@ impl Slots {
             .last()
             .map_or(0, |block| block.len() - turn.used);
         if source.len() > free {
-            let bytes = source.len().max(WRITE_BLOCK);
+            let bytes = source.len().next_power_of_two().max(ALIGNMENT as usize);
             turn.blocks
                 .push(Arc::new(PinnedBuffer::new(stream.device(), bytes)?));
             turn.used = 0;

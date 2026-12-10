@@ -5,7 +5,6 @@ use std::os::fd::OwnedFd;
 use std::sync::{LazyLock, Mutex};
 
 use super::handle::{HandleType, ShareableHandle, allocation_granularity};
-use super::release::enter_vmm_driver_op;
 use crate::driver::driver;
 use crate::sys::cuda as sys;
 use crate::{DeviceId, Error, PrimaryContext, Result, lock, reclaim};
@@ -122,7 +121,7 @@ impl PhysicalAllocation {
         let driver = driver()?;
         let mut handle = 0;
         {
-            let _op = enter_vmm_driver_op("cuMemCreate");
+            let _op = crate::driver_gate::enter_driver_op("cuMemCreate");
             driver.check(
                 // SAFETY: the driver reads the borrowed properties and writes one fresh handle.
                 unsafe { driver.mem_create(&mut handle, bytes, &properties, 0) },
@@ -139,12 +138,12 @@ impl PhysicalAllocation {
     }
 
     /// Creates `bytes` of device storage on `device` while the caller already holds
-    /// `device`'s process-local window lock (`LocalWindowGuard`), avoiding re-entrant locking
+    /// `device`'s process-local window lock (`lock_device_window`), avoiding re-entrant locking
     /// on paths like [`crate::SegmentedMapping::create`].
     pub(crate) fn create_with_lock(
         device: DeviceId,
         bytes: usize,
-        _window: &crate::memory::private::LocalWindowGuard,
+        _window: &crate::memory::private::DeviceWindow,
     ) -> Result<(Self, OwnedFd)> {
         let granularity = HandleType::Descriptor.granularity(device)?;
         if bytes == 0 || !bytes.is_multiple_of(granularity) {
@@ -169,7 +168,7 @@ impl PhysicalAllocation {
         // in-process NVML window sampling so `nvml - created_bytes` never observes an uncounted
         // handle.
         {
-            let _op = enter_vmm_driver_op("cuMemCreate");
+            let _op = crate::driver_gate::enter_driver_op("cuMemCreate");
             driver.check(
                 // SAFETY: the driver reads the borrowed properties and writes one
                 // handle to the local `handle`.
@@ -259,7 +258,7 @@ impl PhysicalAllocation {
         // `nvml.process_storage(device) - created_bytes(device)` never skews mid-release.
         let _local = crate::memory::private::lock_device_window(self.device);
         let released = {
-            let _op = enter_vmm_driver_op("cuMemRelease");
+            let _op = crate::driver_gate::enter_driver_op("cuMemRelease");
             // SAFETY: the creating handle is this value's own reference, taken out
             // above so that the drop releases nothing more; `cuMemRelease` needs no
             // current context.
@@ -301,7 +300,7 @@ impl Drop for PhysicalAllocation {
             }
             let driver = driver()?;
             let released = {
-                let _op = enter_vmm_driver_op("cuMemRelease");
+                let _op = crate::driver_gate::enter_driver_op("cuMemRelease");
                 // SAFETY: the creating handle is this value's own reference,
                 // released once; `cuMemRelease` needs no current context.
                 driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease")
@@ -309,7 +308,6 @@ impl Drop for PhysicalAllocation {
             // As in `VirtualRange`'s teardown, the count follows the release
             // attempt so that it stays aligned with NVML.
             count_created(device, bytes, false);
-            std::thread::yield_now();
             released
         });
     }
@@ -328,13 +326,13 @@ mod tests {
         let guard = crate::memory::private::lock_device_window(device);
 
         // Mirrors `SegmentedMapping::create`: calling `create_with_lock` while already holding
-        // `LocalWindowGuard` must reach validation/driver check without re-acquiring the
+        // `lock_device_window` must reach validation/driver check without re-acquiring the
         // non-reentrant window mutex.
         let err = PhysicalAllocation::create_with_lock(device, 0, &guard);
         assert!(err.is_err());
 
         // Mirrors `TransferContext::retain`: flushing deferred drops while holding
-        // `LocalWindowGuard` must complete without deadlocking against the reclaim worker.
+        // `lock_device_window` must complete without deadlocking against the reclaim worker.
         crate::reclaim::flush().unwrap();
 
         // Another thread attempting to lock the same device window must block until `guard` drops.

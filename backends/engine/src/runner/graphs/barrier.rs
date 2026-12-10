@@ -14,35 +14,23 @@
 //!    spinning GPU, which blocks the lagging peer's next CUDA call—causing a permanent deadlock.
 //!
 //! Therefore, local TP ranks perform a **mandatory rendezvous** (no timeout fallback into a
-//! partial collective): early ranks spin syscall-free for [`FAST_SPIN`] (~1–2 µs steady-state
-//! alignment) and then park on a `Condvar` if a peer takes longer. Only once **all** local ranks
-//! have arrived does the last arriving rank enter [`platform::driver_gate::enter_collective_submit`]
-//! (waiting for any active driver-syncing call to drain already-complete GPU steps) before
-//! releasing all ranks into `cuGraphLaunch` together. Each rank holds a [`LaunchPermit`] across
-//! `cuGraphLaunch`; the last permit dropped exits `driver_gate`.
+//! partial collective): early ranks park directly on a `Condvar` until all local ranks arrive.
+//! Only once **all** local ranks have arrived does the last arriving rank enter
+//! [`platform::driver_gate::enter_collective_submit`] (waiting for any active driver-syncing call
+//! to drain already-complete GPU steps) before releasing all ranks into `cuGraphLaunch` together.
+//! Each rank holds a [`LaunchPermit`] across `cuGraphLaunch`; the last permit dropped exits
+//! `driver_gate`.
 //!
 //! If any worker fails before reaching `replay`, hits a sticky CUDA error, or exits/retires, it
 //! calls [`LaunchBarrier::abort_step`] or [`LaunchBarrier::close`] so waiting peers wake up
 //! immediately with an error instead of launching a partial collective or hanging.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use service::{lock, wait};
-
-/// Syscall-free spin window before an early rank parks on the barrier's condition variable.
-///
-/// Kept tight (150 µs) and strictly free of `sched_yield()`: normally scheduled peers align within
-/// ~1–2 µs with zero syscalls, while a rank delayed by host-offload DMA submission or preemption
-/// lets early peers sleep cleanly instead of launching a partial collective.
-const FAST_SPIN: Duration = Duration::from_micros(150);
-
-/// Maximum number of completed or aborted step epochs retained in the barrier history so late
-/// arrivals after an early peer's [`LaunchBarrier::abort_step`] still observe the abort.
-const MAX_RETAINED_EPOCHS: usize = 32;
 
 const GATHERING: u8 = 0;
 const RELEASED: u8 = 1;
@@ -58,8 +46,6 @@ struct Epoch {
     /// Ranks that have not yet finished `cuGraphLaunch` after [`RELEASED`]; the drop that brings
     /// this to zero calls [`platform::driver_gate::exit_collective_submit`].
     remaining: AtomicU32,
-    /// Set (`SeqCst`) by any early rank that transitions from spinning to sleeping on `wake`.
-    sleeping: AtomicBool,
 }
 
 impl Epoch {
@@ -69,7 +55,6 @@ impl Epoch {
             arrived: AtomicU32::new(0),
             status: AtomicU8::new(GATHERING),
             remaining: AtomicU32::new(parties),
-            sleeping: AtomicBool::new(false),
         }
     }
 
@@ -79,7 +64,6 @@ impl Epoch {
             arrived: AtomicU32::new(0),
             status: AtomicU8::new(ABORTED),
             remaining: AtomicU32::new(0),
-            sleeping: AtomicBool::new(false),
         }
     }
 
@@ -160,9 +144,12 @@ impl LaunchBarrier {
             if let Some(existing) = state.epochs.iter().find(|epoch| epoch.step == step) {
                 Arc::clone(existing)
             } else {
-                // Prune oldest finished/aborted epochs once history exceeds the retention cap.
-                while state.epochs.len() >= MAX_RETAINED_EPOCHS
-                    && state.epochs.front().is_some_and(|e| e.is_reclaimable())
+                // Reclaim every finished front epoch whose permits have all dropped before pushing
+                // the new step epoch (retaining unarrived future aborts until superseded).
+                while state
+                    .epochs
+                    .front()
+                    .is_some_and(|e| e.step < step && e.is_reclaimable())
                 {
                     state.epochs.pop_front();
                 }
@@ -197,54 +184,25 @@ impl LaunchBarrier {
             // (outside `self.state`) so no driver-syncing CUDA call can overlap `cuGraphLaunch`.
             platform::driver_gate::enter_collective_submit();
 
-            // `SeqCst` pairs with early ranks' `sleeping.store(true, SeqCst)` +
-            // `status.load(SeqCst)` so ARM64 store-load reordering can never lose a wakeup.
+            let _guard = lock(&self.state);
             if epoch
                 .status
                 .compare_exchange(GATHERING, RELEASED, Ordering::SeqCst, Ordering::SeqCst)
                 .is_err()
             {
+                drop(_guard);
                 platform::driver_gate::exit_collective_submit();
                 return Err(Error::State(
                     "a peer rank failed before entering the collective launch barrier",
                 ));
             }
-
-            if epoch.sleeping.load(Ordering::SeqCst) {
-                let _guard = lock(&self.state);
-                self.wake.notify_all();
-            }
+            self.wake.notify_all();
             return Ok(LaunchPermit { epoch: Some(epoch) });
         }
 
-        // Tier 1: tight syscall-free spin for normal ~1–10 µs inter-rank alignment.
-        let mut spins = 0_u32;
-        let mut deadline: Option<Instant> = None;
-        loop {
-            match epoch.status.load(Ordering::Acquire) {
-                RELEASED => return Ok(LaunchPermit { epoch: Some(epoch) }),
-                ABORTED => {
-                    return Err(Error::State(
-                        "a peer rank failed before entering the collective launch barrier",
-                    ));
-                }
-                _ => {}
-            }
-            spins = spins.wrapping_add(1);
-            if spins & 63 == 0 {
-                let limit = *deadline.get_or_insert_with(|| Instant::now() + FAST_SPIN);
-                if Instant::now() >= limit {
-                    break;
-                }
-            }
-            std::hint::spin_loop();
-        }
-
-        // Tier 2: park cleanly on the condition variable without launching a partial collective
-        // and without holding `driver_gate`, so any active driver-syncing op drains and the
-        // lagging peer can finish preparing and arrive.
+        // Park cleanly on the condition variable without holding `driver_gate`, so any active
+        // driver-syncing op drains and the lagging peer can finish preparing and arrive.
         let mut state = lock(&self.state);
-        epoch.sleeping.store(true, Ordering::SeqCst);
         loop {
             match epoch.status.load(Ordering::SeqCst) {
                 RELEASED => return Ok(LaunchPermit { epoch: Some(epoch) }),
@@ -281,8 +239,10 @@ impl LaunchBarrier {
                 Ordering::SeqCst,
             );
         } else {
-            while state.epochs.len() >= MAX_RETAINED_EPOCHS
-                && state.epochs.front().is_some_and(|e| e.is_reclaimable())
+            while state
+                .epochs
+                .front()
+                .is_some_and(|e| e.step < step && e.is_reclaimable())
             {
                 state.epochs.pop_front();
             }
@@ -313,26 +273,19 @@ impl LaunchBarrier {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::sync::{Arc, Barrier};
 
     use super::LaunchBarrier;
 
     #[test]
-    fn four_ranks_align_across_consecutive_steps_even_past_fast_spin() {
+    fn four_ranks_align_across_consecutive_steps_and_reclaim_old_epochs() {
         let barrier = Arc::new(LaunchBarrier::new(4));
         let handles: Vec<_> = (0..4)
-            .map(|rank| {
+            .map(|_| {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     for step in 0..64_u64 {
-                        if rank == 0 && step % 16 == 0 {
-                            // Exceed FAST_SPIN (150 µs) to exercise the Condvar slow path.
-                            std::thread::sleep(Duration::from_millis(2));
-                        } else if rank == 1 && step % 7 == 0 {
-                            std::thread::sleep(Duration::from_micros(50));
-                        }
                         let _permit = barrier.enter(step).expect("step released cleanly");
                     }
                 })
@@ -341,19 +294,32 @@ mod tests {
         for handle in handles {
             handle.join().expect("rank thread completed cleanly");
         }
+        let retained = barrier.state.lock().unwrap().epochs.len();
+        assert!(
+            retained <= 2,
+            "finished epochs must be reclaimed without an arbitrary retention cap, found {retained}"
+        );
     }
 
     #[test]
     fn abort_step_wakes_waiting_peers_without_poisoning_next_step() {
         let barrier = Arc::new(LaunchBarrier::new(3));
+        let entered = Arc::new(Barrier::new(3));
         let b1 = Arc::clone(&barrier);
+        let e1 = Arc::clone(&entered);
         let b2 = Arc::clone(&barrier);
+        let e2 = Arc::clone(&entered);
 
-        let t1 = std::thread::spawn(move || b1.enter(10).is_err());
-        let t2 = std::thread::spawn(move || b2.enter(10).is_err());
+        let t1 = std::thread::spawn(move || {
+            e1.wait();
+            b1.enter(10).is_err()
+        });
+        let t2 = std::thread::spawn(move || {
+            e2.wait();
+            b2.enter(10).is_err()
+        });
 
-        // Let peers enter both fast-spin and Condvar sleep before rank 2 aborts step 10.
-        std::thread::sleep(Duration::from_millis(2));
+        entered.wait();
         barrier.abort_step(10);
 
         assert!(t1.join().unwrap(), "rank 0 must observe aborted step 10");
@@ -383,10 +349,15 @@ mod tests {
     #[test]
     fn close_permanently_wakes_waiters_and_rejects_future_entries() {
         let barrier = Arc::new(LaunchBarrier::new(2));
+        let entered = Arc::new(Barrier::new(2));
         let b1 = Arc::clone(&barrier);
-        let t1 = std::thread::spawn(move || b1.enter(7).is_err());
+        let e1 = Arc::clone(&entered);
+        let t1 = std::thread::spawn(move || {
+            e1.wait();
+            b1.enter(7).is_err()
+        });
 
-        std::thread::sleep(Duration::from_millis(2));
+        entered.wait();
         barrier.close();
 
         assert!(t1.join().unwrap());
@@ -400,6 +371,7 @@ mod tests {
         let in_driver_op = Arc::new(AtomicUsize::new(0));
         let overlap = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
+        let (driver_started_tx, driver_started_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
         // Background thread simulating `cuGraphInstantiateWithFlags` holding `driver_gate`.
         let driver_in_launch = Arc::clone(&in_launch);
@@ -411,18 +383,21 @@ mod tests {
             while !driver_done.load(Ordering::Acquire) {
                 let _guard = platform::driver_gate::enter_driver_op("barrier_test");
                 driver_in_op.fetch_add(1, Ordering::AcqRel);
+                if ops == 0 {
+                    let _ = driver_started_tx.try_send(());
+                }
                 if driver_in_launch.load(Ordering::Acquire) > 0 {
                     driver_overlap.store(true, Ordering::Release);
                 }
-                std::thread::sleep(Duration::from_micros(200));
                 driver_in_op.fetch_sub(1, Ordering::AcqRel);
                 ops += 1;
             }
             ops
         });
+        driver_started_rx.recv().unwrap();
 
-        // 4 TP workers where rank 0 periodically lags in `start_copies` while holding a CUDA-like
-        // delay and ranks 1..3 wait at the rendezvous WITHOUT holding `driver_gate`.
+        // 4 TP workers where rank 0 periodically enters a driver op before arriving while ranks
+        // 1..3 wait at the rendezvous WITHOUT holding `driver_gate`.
         let workers: Vec<_> = (0..4)
             .map(|rank| {
                 let barrier = Arc::clone(&barrier);
@@ -432,17 +407,14 @@ mod tests {
                 std::thread::spawn(move || {
                     for step in 0..40_u64 {
                         if rank == 0 && step % 5 == 0 {
-                            // Simulate rank 0 completing a host-offload copy behind a driver op.
                             let _copy_touch =
                                 platform::driver_gate::enter_driver_op("barrier_test");
-                            std::thread::sleep(Duration::from_micros(500));
                         }
                         let _permit = barrier.enter(step).expect("rendezvous succeeded");
                         in_launch.fetch_add(1, Ordering::AcqRel);
                         if in_driver_op.load(Ordering::Acquire) > 0 {
                             overlap.store(true, Ordering::Release);
                         }
-                        std::thread::sleep(Duration::from_micros(50));
                         in_launch.fetch_sub(1, Ordering::AcqRel);
                     }
                 })

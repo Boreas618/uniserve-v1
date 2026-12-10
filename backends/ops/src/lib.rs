@@ -64,7 +64,7 @@ pub use collective::Split;
 pub use comparison::{Compared, Comparison};
 pub use context::{
     Context, ContextGuard, Generation, Group, InputCopy, Member, ScopeGuard, SourceScope,
-    StepBarrier, clone_templates, current_scope, retarget,
+    clone_templates, current_scope, retarget,
 };
 pub use dispatch::{LOAD_ENTRY, begin_call, call, end_call, recording};
 pub use kernel::{

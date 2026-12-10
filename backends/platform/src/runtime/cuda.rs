@@ -14,6 +14,7 @@ use super::{
     RuntimeConfig,
 };
 use crate::driver::driver;
+use crate::memory::copy::COPY_BATCH_CAPACITY;
 use crate::sys::cuda as sys;
 use crate::{DeviceId, PhysicalAllocation, Point, PrimaryContext, Result, Stream, lock, reclaim};
 
@@ -27,10 +28,6 @@ struct DeviceCopyStreams {
     background: Stream,
     critical: Stream,
 }
-
-/// Maximum entries passed to a single `cuMemcpyBatchAsync_v2` / `cuMemcpy3DBatchAsync_v2` call
-/// inside [`CudaCopyBackend`].
-const MAX_RAW_BATCH_OPS: usize = 256;
 
 /// Builds a device-pointer operand for `cuMemcpy3DBatchAsync_v2` (depth = 1, 2D strided copy).
 #[inline]
@@ -228,7 +225,7 @@ impl CudaCopyBackend {
             drain.track(&stream);
 
             // Same-device contiguous 1D copies: `cuMemcpyBatchAsync_v2` in bounded chunks.
-            for chunk in same_linear.chunks(MAX_RAW_BATCH_OPS) {
+            for chunk in same_linear.chunks(COPY_BATCH_CAPACITY) {
                 let dsts: Vec<u64> = chunk.iter().map(|op| op.dst_ptr).collect();
                 let srcs: Vec<u64> = chunk.iter().map(|op| op.src_ptr).collect();
                 let sizes: Vec<usize> = chunk.iter().map(CopyOp::total_bytes).collect();
@@ -249,7 +246,7 @@ impl CudaCopyBackend {
             }
 
             // Same-device 2D strided copies: native `cuMemcpy3DBatchAsync_v2` (depth = 1).
-            for chunk in same_strided.chunks(MAX_RAW_BATCH_OPS) {
+            for chunk in same_strided.chunks(COPY_BATCH_CAPACITY) {
                 let mut batch_ops: Vec<sys::CUDA_MEMCPY3D_BATCH_OP> = chunk
                     .iter()
                     .map(|op| sys::CUDA_MEMCPY3D_BATCH_OP {
@@ -335,55 +332,25 @@ impl CudaCopyBackend {
         Ok(points)
     }
 
-    /// Submits already-coalesced, bounded `chunks` to CUDA copy streams, waiting intermediate
-    /// background chunks after releasing [`crate::driver_gate::enter_background`] and returning a
-    /// [`CopyTicket`] covering the final chunk's destination streams.
+    /// Submits already-coalesced `ops` directly onto the destination device copy streams and
+    /// returns a [`CopyTicket`] covering every touched destination stream.
     ///
     /// # Safety
     ///
     /// Same device-address lifetime and non-overlap requirements as [`CopyEngine::submit_ops`].
-    pub(super) unsafe fn submit_chunks(
+    pub(super) unsafe fn submit_batch(
         &self,
-        chunks: &[Vec<CopyOp>],
+        ops: &[CopyOp],
         priority: CopyPriority,
     ) -> Result<CopyTicket> {
-        let Some(last_idx) = chunks.len().checked_sub(1) else {
+        if ops.is_empty() {
             return Ok(CopyTicket::completed());
-        };
-        let mut final_points = Vec::new();
-        // Declared outside any `driver_gate::enter_background` guard so an error drops the
-        // background gate first and then synchronizes every stream that received asynchronous DMA.
-        let mut drain = DrainOnError::new();
-
-        for (idx, chunk) in chunks.iter().enumerate() {
-            // Gate background driver submissions behind `driver_gate::enter_background` so live
-            // serving collective launches retain strict priority. Drop the guard BEFORE blocking
-            // on intermediate chunk completion to preserve the lock-ordering invariant.
-            let bg_guard = (priority == CopyPriority::Background)
-                .then(|| crate::driver_gate::enter_background("cuda_bg_copy"));
-            // SAFETY: forwarded from `CopyEngine::submit_ops` caller contract.
-            let points = unsafe { self.submit_chunk(chunk, priority, &mut drain) }?;
-            drop(bg_guard);
-
-            if idx < last_idx {
-                let mut wait_err = None;
-                for point in points {
-                    if let Err(err) = point.wait()
-                        && wait_err.is_none()
-                    {
-                        wait_err = Some(err);
-                    }
-                }
-                if let Some(err) = wait_err {
-                    return Err(err);
-                }
-            } else {
-                final_points = points;
-            }
         }
-
+        let mut drain = DrainOnError::new();
+        // SAFETY: forwarded from `CopyEngine::submit_ops` caller contract.
+        let points = unsafe { self.submit_chunk(ops, priority, &mut drain) }?;
         drain.disarm();
-        Ok(CopyTicket::from_points(final_points))
+        Ok(CopyTicket::from_points(points))
     }
 }
 

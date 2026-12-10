@@ -49,23 +49,51 @@
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-/// How often the base polls a running child for its end, its time and its memory, and how long
-/// the reaper waits on its lifeline between reaping its children.
-const POLL: Duration = Duration::from_millis(20);
+/// Interval between `/proc/<pid>/status` RSS samples when a memory limit is active (Linux
+/// `/proc` VmRSS provides no fd notification without a delegated cgroup).
+const MEMORY_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// How long the base keeps reading a child's output once its reaper ended: every writer of the
-/// output ended before the reaper did, so the output's end is already there unless the reaper
-/// itself was killed from outside.
-const DRAIN: Duration = Duration::from_secs(2);
+/// Write end of the forked reaper's `SIGCHLD` self-pipe when `pidfd_open` is unavailable.
+/// Used exclusively inside the forked single-threaded reaper process via async-signal-safe `write`.
+static REAPER_SIGCHLD_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn reaper_sigchld_handler(_sig: libc::c_int) {
+    // SAFETY: `__errno_location` returns the calling thread's `errno` slot; preserving it keeps
+    // the signal handler strictly POSIX async-signal-safe.
+    let saved_errno = unsafe { *libc::__errno_location() };
+    let fd = REAPER_SIGCHLD_PIPE_WRITE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1_u8;
+        // SAFETY: `write(2)` is async-signal-safe and `fd` is a non-blocking self-pipe write end.
+        let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+    }
+    // SAFETY: restores the thread-local `errno` slot saved on handler entry.
+    unsafe {
+        *libc::__errno_location() = saved_errno;
+    }
+}
+
+/// Opens a Linux `pidfd` for `pid` (`O_CLOEXEC` is applied automatically by the kernel) so
+/// `poll(2)` wakes immediately when `pid` exits without periodic sleeps.
+fn pidfd_open(pid: libc::pid_t) -> Option<OwnedFd> {
+    // SAFETY: `SYS_pidfd_open` is a kernel syscall taking `(pid, flags=0)` and returning a fresh
+    // close-on-exec file descriptor or `-1` with `errno`.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is a newly created descriptor owned exclusively here.
+    Some(unsafe { OwnedFd::from_raw_fd(raw as RawFd) })
+}
 
 /// The file a process's direct children are listed in (`CONFIG_PROC_CHILDREN`), which the reaper
 /// reads to kill its tree and the base reads to account its memory.
@@ -129,6 +157,15 @@ impl Finished {
     }
 }
 
+/// Wrapper adding `Debug` around [`service::Cancellation`] for [`Child`].
+struct CancelSignal(service::Cancellation);
+
+impl std::fmt::Debug for CancelSignal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Cancellation(..)")
+    }
+}
+
 /// A toolchain child: a program, what it may write, and its limits.
 #[derive(Debug)]
 pub struct Child {
@@ -146,6 +183,7 @@ pub struct Child {
     timeout: Duration,
     memory: u64,
     cancel: Option<Arc<AtomicBool>>,
+    cancel_signal: Option<CancelSignal>,
 }
 
 impl Child {
@@ -167,6 +205,7 @@ impl Child {
             timeout,
             memory,
             cancel: None,
+            cancel_signal: None,
         }
     }
 
@@ -174,6 +213,14 @@ impl Child {
     #[must_use]
     pub fn cancel_on(mut self, flag: Arc<AtomicBool>) -> Self {
         self.cancel = Some(flag);
+        self
+    }
+
+    /// Cancels the child and kills its process tree immediately when `cancel` signals, without
+    /// periodic polling (`poll(2)` watches the cancellation descriptor directly).
+    #[must_use]
+    pub fn cancel_with(mut self, cancel: service::Cancellation) -> Self {
+        self.cancel_signal = Some(CancelSignal(cancel));
         self
     }
 
@@ -273,6 +320,10 @@ impl Child {
             .cancel
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
+            || self
+                .cancel_signal
+                .as_ref()
+                .is_some_and(|signal| signal.0.is_cancelled())
         {
             return Ok(Finished {
                 outcome: Outcome::Cancelled,
@@ -382,60 +433,107 @@ impl Child {
         drop((lifeline_read, status_write, exec_write));
         nonblocking(&exec_read);
 
+        let reaper_pidfd = pidfd_open(reaper);
         let mut streams = Streams::new(stdin_write, self.input, stdout_read, stderr_read);
         let started = Instant::now();
+        let deadline = started + self.timeout;
         let mut lifeline = Some(lifeline_write);
         let mut limited = None;
         // Until the program executed, the tree's resident pages are the base's (the module's
         // documentation), so its memory is read only from then on.
         let mut executed = false;
         let mut last_memory_check: Option<Instant> = None;
-        const MEMORY_POLL: Duration = Duration::from_millis(100);
         loop {
-            streams.pump(POLL);
             if reaped(reaper) {
                 break;
             }
-            if limited.is_some() {
-                continue;
-            }
-            let elapsed = started.elapsed();
-            if self
-                .cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
-            {
-                limited = Some(Outcome::Cancelled);
-            } else if elapsed >= self.timeout {
-                limited = Some(Outcome::TimedOut {
-                    elapsed,
-                    limit: self.timeout,
-                });
-            } else if self.memory > 0 {
-                executed = executed || ended(&exec_read);
-                if executed && last_memory_check.is_none_or(|prev| prev.elapsed() >= MEMORY_POLL) {
-                    last_memory_check = Some(Instant::now());
-                    let observed = held_memory(reaper as u32);
-                    if observed > self.memory {
-                        limited = Some(Outcome::MemoryExceeded {
-                            observed,
-                            limit: self.memory,
-                        });
+            if limited.is_none() {
+                let now = Instant::now();
+                if self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                    || self
+                        .cancel_signal
+                        .as_ref()
+                        .is_some_and(|signal| signal.0.is_cancelled())
+                {
+                    limited = Some(Outcome::Cancelled);
+                } else if now >= deadline {
+                    limited = Some(Outcome::TimedOut {
+                        elapsed: now.saturating_duration_since(started),
+                        limit: self.timeout,
+                    });
+                } else if self.memory > 0 {
+                    executed = executed || ended(&exec_read);
+                    if executed
+                        && last_memory_check
+                            .is_none_or(|prev| prev.elapsed() >= MEMORY_CHECK_INTERVAL)
+                    {
+                        last_memory_check = Some(now);
+                        let observed = held_memory(reaper as u32);
+                        if observed > self.memory {
+                            limited = Some(Outcome::MemoryExceeded {
+                                observed,
+                                limit: self.memory,
+                            });
+                        }
                     }
                 }
+                if limited.is_some() {
+                    // Closing the lifeline asks the reaper to kill the tree; it exits once the
+                    // tree is gone, waking `reaper_pidfd` immediately.
+                    drop(lifeline.take());
+                }
             }
-            if limited.is_some() {
-                // Closing the lifeline asks the reaper to kill the tree; it exits once the tree
-                // is gone, which ends this loop.
-                drop(lifeline.take());
+
+            // Compute exact event-driven `poll(2)` wait duration: infinite once cancelled/timed-out
+            // and waiting solely on `reaper_pidfd`, otherwise the exact wall-clock deadline (plus
+            // descriptor wakeups for `cancel_signal` and `exec_read`, zero polling when no RSS cap
+            // or legacy AtomicBool flag is active).
+            let mut watch = Vec::with_capacity(3);
+            if let Some(pidfd) = &reaper_pidfd {
+                watch.push(pidfd.as_raw_fd());
             }
+            if limited.is_none() {
+                if let Some(cancel_signal) = &self.cancel_signal {
+                    watch.push(cancel_signal.0.as_fd().as_raw_fd());
+                }
+                if self.memory > 0 && !executed {
+                    watch.push(exec_read.as_raw_fd());
+                }
+            }
+            let wait = if limited.is_some() {
+                reaper_pidfd.is_none().then_some(MEMORY_CHECK_INTERVAL)
+            } else {
+                let mut until = deadline.saturating_duration_since(Instant::now());
+                if self.memory > 0 && executed {
+                    let next_mem = last_memory_check.map_or(Duration::ZERO, |prev| {
+                        MEMORY_CHECK_INTERVAL.saturating_sub(prev.elapsed())
+                    });
+                    until = until.min(next_mem);
+                }
+                if self.cancel.is_some() || reaper_pidfd.is_none() {
+                    until = until.min(MEMORY_CHECK_INTERVAL);
+                }
+                Some(until)
+            };
+            streams.pump(&watch, wait);
         }
+        drop(reaper_pidfd);
         drop(lifeline);
 
         let records = read_all(status_read);
-        let deadline = Instant::now() + DRAIN;
-        while !streams.ended() && Instant::now() < deadline {
-            streams.pump(POLL);
+        // Every process in the reaper's tree ended before the reaper exited, so stdout/stderr
+        // pipes already hold their final bytes and EOF. Drain until EOF within the child's own
+        // remaining wall-clock budget (plus one final non-blocking sweep if already at deadline).
+        streams.pump(&[], Some(Duration::ZERO));
+        while !streams.ended() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            streams.pump(&[], Some(remaining));
         }
         let (stdout, stderr) = streams.into_output();
         drop(scratch);
@@ -665,6 +763,39 @@ unsafe fn reap(prepared: &Prepared) -> ! {
             libc::close(fd);
         }
 
+        // Event-driven child-exit descriptor: prefer `pidfd_open(program)` on Linux >= 5.3, and
+        // fall back to a `SIGCHLD` self-pipe (zero periodic polling in either mode). If neither
+        // event notification mechanism can be established, fail closed immediately rather than
+        // blocking solely on `lifeline` and hanging normal child exits until timeout.
+        let mut sigchld_fds: [RawFd; 2] = [-1, -1];
+        let mut program_pidfd =
+            libc::syscall(libc::SYS_pidfd_open, program, 0 as libc::c_uint) as RawFd;
+        if program_pidfd < 0 {
+            if libc::pipe2(sigchld_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) != 0 {
+                let err = *libc::__errno_location();
+                let mut status = None;
+                kill_tree(program, &mut status);
+                report(prepared.status, STARTING, err);
+                libc::_exit(0);
+            }
+            REAPER_SIGCHLD_PIPE_WRITE.store(sigchld_fds[1], Ordering::Release);
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = reaper_sigchld_handler as *const () as usize;
+            action.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
+            libc::sigemptyset(&mut action.sa_mask);
+            if libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) != 0 {
+                let err = *libc::__errno_location();
+                REAPER_SIGCHLD_PIPE_WRITE.store(-1, Ordering::Release);
+                libc::close(sigchld_fds[0]);
+                libc::close(sigchld_fds[1]);
+                let mut status = None;
+                kill_tree(program, &mut status);
+                report(prepared.status, STARTING, err);
+                libc::_exit(0);
+            }
+            program_pidfd = sigchld_fds[0];
+        }
+
         let mut status: Option<libc::c_int> = None;
         loop {
             loop {
@@ -680,16 +811,35 @@ unsafe fn reap(prepared: &Prepared) -> ! {
             if status.is_some() {
                 break;
             }
-            let mut lifeline = libc::pollfd {
-                fd: prepared.lifeline,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if libc::poll(&mut lifeline, 1, POLL.as_millis() as libc::c_int) > 0
-                && lifeline.revents != 0
-            {
+            // Event-driven block on both `lifeline` closure and `program` exit: zero periodic
+            // polling wakeups while the toolchain child runs.
+            let mut fds = [
+                libc::pollfd {
+                    fd: prepared.lifeline,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: program_pidfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let ready = libc::poll(fds.as_mut_ptr(), 2, -1);
+            if ready > 0 && fds[0].revents != 0 {
                 break;
             }
+            if sigchld_fds[0] >= 0 && ready > 0 && fds[1].revents != 0 {
+                let mut drain = [0_u8; 64];
+                while libc::read(sigchld_fds[0], drain.as_mut_ptr().cast(), drain.len()) > 0 {}
+            }
+        }
+        REAPER_SIGCHLD_PIPE_WRITE.store(-1, Ordering::Release);
+        if sigchld_fds[0] >= 0 {
+            libc::close(sigchld_fds[0]);
+            libc::close(sigchld_fds[1]);
+        } else if program_pidfd >= 0 {
+            libc::close(program_pidfd);
         }
 
         kill_tree(program, &mut status);
@@ -757,7 +907,6 @@ unsafe fn kill_tree(program: libc::pid_t, status: &mut Option<libc::c_int>) {
     unsafe {
         loop {
             libc::kill(-program, libc::SIGKILL);
-            let mut signalled = false;
             let listed = libc::open(CHILDREN.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
             if listed >= 0 {
                 let mut buffer = [0_u8; 512];
@@ -776,7 +925,6 @@ unsafe fn kill_tree(program: libc::pid_t, status: &mut Option<libc::c_int>) {
                             if pid > 0 {
                                 libc::kill(pid, libc::SIGKILL);
                                 libc::kill(-pid, libc::SIGKILL);
-                                signalled = true;
                             }
                             pid = 0;
                         }
@@ -785,14 +933,13 @@ unsafe fn kill_tree(program: libc::pid_t, status: &mut Option<libc::c_int>) {
                 if pid > 0 {
                     libc::kill(pid, libc::SIGKILL);
                     libc::kill(-pid, libc::SIGKILL);
-                    signalled = true;
                 }
                 libc::close(listed);
             }
 
-            // Reap all currently terminated children without blocking forever if a grandchild
-            // was reparented after reading `/proc/thread-self/children`; if living children
-            // remain and none exited yet, loop immediately after a short nanosleep to re-signal.
+            // Reap all currently terminated children; if descendants remain after `SIGKILL`,
+            // block in `waitpid` until the kernel completes tearing down the next child rather
+            // than polling with `nanosleep`.
             let mut reaped_any = false;
             loop {
                 let mut raw = 0;
@@ -814,22 +961,13 @@ unsafe fn kill_tree(program: libc::pid_t, status: &mut Option<libc::c_int>) {
                 break;
             }
             if !reaped_any {
-                if !signalled {
-                    // Nothing left in `/proc/thread-self/children`, wait once for any straggler.
-                    let mut raw = 0;
-                    let reaped = libc::waitpid(-1, &mut raw, 0);
-                    if reaped < 0 && errno() != libc::EINTR {
-                        return;
-                    }
-                    if reaped == program && status.is_none() {
-                        *status = Some(raw);
-                    }
-                } else {
-                    let pause = libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: 1_000_000,
-                    };
-                    libc::nanosleep(&pause, std::ptr::null_mut());
+                let mut raw = 0;
+                let reaped = libc::waitpid(-1, &mut raw, 0);
+                if reaped < 0 && errno() != libc::EINTR {
+                    return;
+                }
+                if reaped == program && status.is_none() {
+                    *status = Some(raw);
                 }
             }
         }
@@ -1199,10 +1337,11 @@ impl Streams {
         self.stdout.is_none() && self.stderr.is_none()
     }
 
-    /// Moves what is ready within `timeout`: the next part of the input, and every byte of
-    /// output.
-    fn pump(&mut self, timeout: Duration) {
-        let mut polled = Vec::with_capacity(3);
+    /// Moves what is ready within `timeout` (`None` blocks indefinitely), multiplexing any
+    /// caller-supplied `watch` descriptors (such as a `pidfd` or `exec` pipe) in the same
+    /// `poll(2)` call.
+    fn pump(&mut self, watch: &[RawFd], timeout: Option<Duration>) {
+        let mut polled = Vec::with_capacity(3 + watch.len());
         if let Some((fd, _, _)) = &self.input {
             polled.push(libc::pollfd {
                 fd: fd.as_raw_fd(),
@@ -1217,8 +1356,25 @@ impl Streams {
                 revents: 0,
             });
         }
+        for &fd in watch {
+            polled.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let timeout_ms = match timeout {
+            Some(duration) => {
+                let ms = duration.as_millis();
+                if ms == 0 && !duration.is_zero() {
+                    1
+                } else {
+                    ms.min(libc::c_int::MAX as u128) as libc::c_int
+                }
+            }
+            None => -1,
+        };
         if polled.is_empty() {
-            std::thread::sleep(timeout);
             return;
         }
         // SAFETY: `poll` reads and writes the `polled` array it is given the length of.
@@ -1226,7 +1382,7 @@ impl Streams {
             libc::poll(
                 polled.as_mut_ptr(),
                 polled.len() as libc::nfds_t,
-                timeout.as_millis() as libc::c_int,
+                timeout_ms,
             )
         };
         if ready <= 0 {
@@ -1582,5 +1738,82 @@ mod landlock {
             };
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::time::{Duration, Instant};
+
+    use super::{Child, Outcome, REAPER_SIGCHLD_PIPE_WRITE, reaper_sigchld_handler};
+
+    #[test]
+    fn reaper_sigchld_handler_preserves_errno() {
+        let mut fds = [-1; 2];
+        // SAFETY: `pipe2` writes two fresh non-blocking descriptors.
+        let pipe_rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        assert_eq!(pipe_rc, 0);
+        // SAFETY: `fds` are newly opened descriptors exclusively owned here.
+        let (read_fd, write_fd) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        // Keep `read_fd` open and fill the non-blocking pipe until `write` fails with `EAGAIN`,
+        // verifying `reaper_sigchld_handler` restores our sentinel `ENOENT` rather than leaving
+        // `EAGAIN` in `errno` (and never triggering `SIGPIPE`).
+        let chunk = [0_u8; 4096];
+        // SAFETY: `write_fd` is a valid non-blocking pipe write end; stops once full (`EAGAIN`).
+        while unsafe { libc::write(write_fd.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) } > 0 {
+        }
+        REAPER_SIGCHLD_PIPE_WRITE.store(write_fd.as_raw_fd(), std::sync::atomic::Ordering::Release);
+        // SAFETY: `__errno_location` returns the calling thread's `errno` slot.
+        unsafe {
+            *libc::__errno_location() = libc::ENOENT;
+        }
+        reaper_sigchld_handler(libc::SIGCHLD);
+        // SAFETY: reads the calling thread's `errno` slot.
+        let after = unsafe { *libc::__errno_location() };
+        REAPER_SIGCHLD_PIPE_WRITE.store(-1, std::sync::atomic::Ordering::Release);
+        drop((read_fd, write_fd));
+        assert_eq!(after, libc::ENOENT);
+    }
+
+    #[test]
+    fn cancel_with_terminates_running_child_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("ready.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: creates a named FIFO inside our private temporary directory.
+        let fifo_rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(fifo_rc, 0);
+
+        let (cancel, token) = service::Cancel::new().unwrap();
+        let fifo_for_thread = fifo.clone();
+        let trigger = std::thread::spawn(move || {
+            // Blocks cleanly in the kernel until the child opens the FIFO and writes "ready".
+            let mut reader = std::fs::File::open(&fifo_for_thread).unwrap();
+            let mut buf = [0_u8; 8];
+            let _ = reader.read(&mut buf);
+            cancel.cancel();
+        });
+
+        let started = Instant::now();
+        let finished = Child::new("sh", Duration::from_secs(30), 0)
+            .args([
+                "-c",
+                &format!("echo ready > '{}'; exec sleep 30", fifo.display()),
+            ])
+            .writable(dir.path())
+            .cancel_with(token)
+            .run()
+            .unwrap();
+        trigger.join().unwrap();
+
+        assert_eq!(finished.outcome, Outcome::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancel_with took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

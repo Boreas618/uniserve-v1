@@ -26,7 +26,7 @@ use crate::driver::{
 };
 use crate::memory::copy::{memset_d8, memset_d16, memset_d32};
 use crate::memory::private::{self, NvmlPresence, PrivateAllocation, PrivateReservation};
-use crate::memory::vmm::{OwnedAllocationHandle, ReservedAddress, VirtualRange};
+use crate::memory::vmm::{OwnedAllocationHandle, ReservedAddress};
 use crate::sys::cuda as sys;
 use crate::{
     DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender, Point, PrimaryContext,
@@ -265,17 +265,10 @@ impl SharedMulticast {
             if *mc_base == 0 || reclaim::discarding() {
                 continue;
             }
-            // Defer multicast VMM teardown outside `VMM_DRIVER_LOCK` and `driver_gate` while any
-            // heavy GPU step is running in this process so implicit driver syncs do not stall
-            // foreground serving launches.
-            crate::driver_gate::wait_heavy_step_idle(context.device());
-            if reclaim::discarding() {
-                break;
-            }
             let step = in_context(context.raw(), |driver| {
                 let mut local = Ok(());
                 {
-                    let _gate = VirtualRange::enter_vmm_op("cuMemUnmap");
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                     // SAFETY: `[mc_base, mc_base + total_bytes)` matches the single whole-object
                     // `cuMemMap(mc_base, total_bytes, 0, mc_handle, 0)` in `create_batched`.
                     local = local.and(driver.check(
@@ -284,7 +277,7 @@ impl SharedMulticast {
                     ));
                 }
                 if !reclaim::discarding() {
-                    let _gate = VirtualRange::enter_vmm_op("cuMemAddressFree");
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     // SAFETY: `mc_base` was reserved for `total_bytes` and unmapped above.
                     local = local.and(driver.check(
                         unsafe { driver.mem_address_free(*mc_base, total_bytes) },
@@ -294,19 +287,13 @@ impl SharedMulticast {
                 local
             });
             result = result.and(step);
-            std::thread::yield_now();
         }
         if !reclaim::discarding() {
-            if let Some((context, _)) = self.mc_views.first() {
-                crate::driver_gate::wait_heavy_step_idle(context.device());
-            }
-            if !reclaim::discarding() {
-                let _gate = VirtualRange::enter_vmm_op("cuMemRelease");
-                // SAFETY: every referencing `MulticastBuffer` unbound its range before dropping its
-                // `Arc<Self>` and every multicast VA view was unmapped above.
-                result = result
-                    .and(driver.check(unsafe { driver.mem_release(mc_handle) }, "cuMemRelease"));
-            }
+            let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+            // SAFETY: every referencing `MulticastBuffer` unbound its range before dropping its
+            // `Arc<Self>` and every multicast VA view was unmapped above.
+            result =
+                result.and(driver.check(unsafe { driver.mem_release(mc_handle) }, "cuMemRelease"));
         }
         result
     }
@@ -401,24 +388,22 @@ impl Drop for StagingMulticast {
         //    before unbinding physical memory.
         for view in self.mc_views.iter().flatten() {
             let (context, mc_base) = view;
-            crate::driver_gate::wait_heavy_step_idle(context.device());
             if reclaim::discarding() {
                 return;
             }
             let _ = in_context(context.raw(), |driver| {
                 {
-                    let _gate = VirtualRange::enter_vmm_op("cuMemUnmap");
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                     // SAFETY: `[mc_base, mc_base + total_bytes)` matches one `cuMemMap` call.
                     let _ = unsafe { driver.mem_unmap(*mc_base, total_bytes) };
                 }
                 {
-                    let _gate = VirtualRange::enter_vmm_op("cuMemAddressFree");
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     // SAFETY: `mc_base` was reserved for `total_bytes` in this staging batch.
                     let _ = unsafe { driver.mem_address_free(*mc_base, total_bytes) };
                 }
                 Ok(())
             });
-            std::thread::yield_now();
         }
 
         // 2. Unmap unicast slices (1:1 with `cuMemMap`), unbind bound physical memory (1:1 with
@@ -426,18 +411,17 @@ impl Drop for StagingMulticast {
         let entries = std::mem::take(&mut self.entries);
         for entry in &entries {
             for slice in &entry.slices {
-                crate::driver_gate::wait_heavy_step_idle(slice.context.device());
                 if reclaim::discarding() {
                     return;
                 }
                 let _ = in_context(slice.context.raw(), |driver| {
                     if slice.uc_addr != 0 {
-                        let _gate = VirtualRange::enter_vmm_op("cuMemUnmap");
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                         // SAFETY: `[uc_addr, uc_addr + entry.bytes)` matches one `cuMemMap` call.
                         let _ = unsafe { driver.mem_unmap(slice.uc_addr, entry.bytes) };
                     }
                     if driver.supports_multicast() {
-                        let _gate = VirtualRange::enter_vmm_op("cuMulticastUnbind");
+                        let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
                         // SAFETY: `[entry.mc_offset, entry.bytes)` matches `cuMulticastBindMem`.
                         let _ = unsafe {
                             driver.multicast_unbind(
@@ -448,21 +432,17 @@ impl Drop for StagingMulticast {
                             )
                         };
                     }
-                    let _gate = VirtualRange::enter_vmm_op("cuMemRelease");
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                     // SAFETY: `slice.phys_handle` is owned exclusively by this staging entry.
                     let _ = unsafe { driver.mem_release(slice.phys_handle) };
                     Ok(())
                 });
-                std::thread::yield_now();
             }
             if entry.team != 0 {
                 let team_bytes = entry.bytes * self.num_devices;
                 let first = entry.slices.first().map(|slice| &slice.context);
-                if let Some(context) = first {
-                    crate::driver_gate::wait_heavy_step_idle(context.device());
-                }
                 let free = |driver: &'static Driver| {
-                    let _gate = VirtualRange::enter_vmm_op("cuMemAddressFree");
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     // SAFETY: `entry.team` was reserved for `team_bytes` and unmapped above.
                     let _ = unsafe { driver.mem_address_free(entry.team, team_bytes) };
                     Ok(())
@@ -477,12 +457,9 @@ impl Drop for StagingMulticast {
         // 3. Release the multicast object handle, then drop entries (lowering `PrivateReservation`s
         //    after every `cuMemRelease` completed).
         if !reclaim::discarding() {
-            crate::driver_gate::wait_heavy_step_idle(DeviceId(0));
-            if !reclaim::discarding() {
-                let _gate = VirtualRange::enter_vmm_op("cuMemRelease");
-                // SAFETY: all device bindings were unbound above.
-                let _ = unsafe { driver.mem_release(mc_handle) };
-            }
+            let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+            // SAFETY: all device bindings were unbound above.
+            let _ = unsafe { driver.mem_release(mc_handle) };
         }
         drop(entries);
     }
@@ -570,7 +547,6 @@ impl MulticastBuffer {
 
         let mut mc_handle = 0u64;
         {
-            let _background = crate::driver_gate::enter_background("multicast_vmm_setup");
             let _gate = crate::driver_gate::enter_driver_op("cuMulticastCreate");
             driver.check(
                 // SAFETY: driver reads `prop` and writes a new multicast object handle.
@@ -600,7 +576,6 @@ impl MulticastBuffer {
         };
 
         for &dev_handle in &dev_handles {
-            let _background = crate::driver_gate::enter_background("multicast_vmm_setup");
             let _gate = crate::driver_gate::enter_driver_op("cuMulticastAddDevice");
             driver.check(
                 // SAFETY: `mc_handle` is live and `dev_handle` is a distinct valid device.
@@ -626,8 +601,6 @@ impl MulticastBuffer {
                         for &bytes in extents {
                             let reservation =
                                 private::reserve(device, bytes as u64, NvmlPresence::Counted)?;
-                            let _background =
-                                crate::driver_gate::enter_background("multicast_vmm_setup");
                             let _window = private::lock_device_window(device);
                             let context = match &retained_ctx {
                                 Some(ctx) => ctx.clone(),
@@ -692,10 +665,7 @@ impl MulticastBuffer {
                     .next()
                     .ok_or_else(|| Error::invalid("missing multicast physical allocation"))?;
                 in_context(context.raw(), |driver| {
-                    let _op = crate::driver_gate::enter_background_driver_op_defer_heavy(
-                        "multicast_vmm_setup",
-                        "cuMulticastBindMem",
-                    );
+                    let _op = crate::driver_gate::enter_driver_op("cuMulticastBindMem");
                     driver.check(
                         // SAFETY: all devices were added above; `mc_offset` and `bytes` meet granularity.
                         unsafe {
@@ -711,7 +681,6 @@ impl MulticastBuffer {
                         "cuMulticastBindMem",
                     )
                 })?;
-                std::thread::yield_now();
                 entry.slices.push(DeviceSlice {
                     context: context.clone(),
                     dev_handle: *dev_handle,
@@ -732,7 +701,6 @@ impl MulticastBuffer {
                 .checked_mul(devices.len())
                 .ok_or_else(|| Error::invalid("multicast team range size overflow"))?;
             entry.team = in_context(first_ctx, |driver| {
-                let _background = crate::driver_gate::enter_background("multicast_vmm_setup");
                 reserve_addresses(driver, team_bytes, gran)
             })?;
         }
@@ -792,19 +760,14 @@ impl MulticastBuffer {
                             *dev_handle,
                             sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
                         );
-                        let mc_addr = {
-                            let _background =
-                                crate::driver_gate::enter_background("multicast_vmm_setup");
-                            let mc_addr = ReservedAddress::reserve(driver, total_bytes, gran)?;
-                            map_and_grant(
-                                driver,
-                                mc_addr.address(),
-                                total_bytes,
-                                mc_handle,
-                                std::slice::from_ref(&access),
-                            )?;
-                            mc_addr
-                        };
+                        let mc_addr = ReservedAddress::reserve(driver, total_bytes, gran)?;
+                        map_and_grant(
+                            driver,
+                            mc_addr.address(),
+                            total_bytes,
+                            mc_handle,
+                            std::slice::from_ref(&access),
+                        )?;
                         *mc_view_slot = Some((context.clone(), mc_addr.into_raw()));
 
                         // Map each entry's whole unicast physical allocation at offset 0 into its
@@ -812,17 +775,7 @@ impl MulticastBuffer {
                         for (entry_idx, plan) in entry_plan.iter().enumerate() {
                             let phys_handle = plan.slices[rank].2;
                             let uc_addr = plan.team + (rank * plan.bytes) as u64;
-                            {
-                                let _background =
-                                    crate::driver_gate::enter_background("multicast_vmm_setup");
-                                map_and_grant(
-                                    driver,
-                                    uc_addr,
-                                    plan.bytes,
-                                    phys_handle,
-                                    team_access,
-                                )?;
-                            }
+                            map_and_grant(driver, uc_addr, plan.bytes, phys_handle, team_access)?;
                             uc_slots[entry_idx] = uc_addr;
                             fill_device_memory(uc_addr, plan.bytes, plan.fill, device)?;
                         }
@@ -886,16 +839,10 @@ impl Drop for MulticastBuffer {
                 if reclaim::discarding() {
                     return result;
                 }
-                // Defer retiring multicast buffer VMM teardown outside `VMM_DRIVER_LOCK` and
-                // `driver_gate` while any heavy GPU step is running in this process.
-                crate::driver_gate::wait_heavy_step_idle(slice.context.device());
-                if reclaim::discarding() {
-                    return result;
-                }
                 let step = in_context(slice.context.raw(), |driver| {
                     let mut local = Ok(());
                     if slice.uc_addr != 0 {
-                        let _gate = VirtualRange::enter_vmm_op("cuMemUnmap");
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                         // SAFETY: `[uc_addr, uc_addr + bytes)` matches the single whole-entry
                         // `cuMemMap(uc_addr, bytes, 0, phys_handle, 0)` from `create_batched`.
                         local = local.and(driver.check(
@@ -904,7 +851,7 @@ impl Drop for MulticastBuffer {
                         ));
                     }
                     if driver.supports_multicast() && !reclaim::discarding() {
-                        let _gate = VirtualRange::enter_vmm_op("cuMulticastUnbind");
+                        let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
                         // SAFETY: `[mc_offset, bytes)` matches `cuMulticastBindMem` 1:1.
                         local = local.and(driver.check(
                             unsafe {
@@ -919,7 +866,7 @@ impl Drop for MulticastBuffer {
                         ));
                     }
                     if !reclaim::discarding() {
-                        let _gate = VirtualRange::enter_vmm_op("cuMemRelease");
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                         // SAFETY: `slice.phys_handle` is owned exclusively by this buffer.
                         local = local.and(driver.check(
                             unsafe { driver.mem_release(slice.phys_handle) },
@@ -929,17 +876,13 @@ impl Drop for MulticastBuffer {
                     local
                 });
                 result = result.and(step);
-                std::thread::yield_now();
             }
 
             if team != 0 && !reclaim::discarding() {
                 let team_bytes = bytes * slices.len();
                 let first = slices.first().map(|slice| &slice.context);
-                if let Some(context) = first {
-                    crate::driver_gate::wait_heavy_step_idle(context.device());
-                }
                 let free = |driver: &'static Driver| {
-                    let _gate = VirtualRange::enter_vmm_op("cuMemAddressFree");
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     driver.check(
                         // SAFETY: every rank's place in the team range was unmapped above
                         // and the range was reserved by this buffer.
@@ -1128,7 +1071,6 @@ impl Team {
                     flags: 0,
                 };
                 let probe_res = (|| -> Result<()> {
-                    let _background = crate::driver_gate::enter_background("multicast_probe");
                     let mut raw = 0u64;
                     {
                         let _gate = crate::driver_gate::enter_driver_op("cuMulticastCreate");
@@ -1285,6 +1227,7 @@ enum HeapBackend {
     Local(Arc<Team>),
     Fabric {
         team: Arc<super::fabric::FabricTeam>,
+        device: DeviceId,
         local_idx: usize,
     },
 }
@@ -1316,14 +1259,61 @@ impl fmt::Debug for SymmetricHeap {
 impl SymmetricHeap {
     pub(super) fn from_fabric(
         team: Arc<super::fabric::FabricTeam>,
+        device: DeviceId,
         rank: usize,
         local_idx: usize,
         lender: Arc<Lender>,
     ) -> Self {
         Self {
-            backend: HeapBackend::Fabric { team, local_idx },
+            backend: HeapBackend::Fabric {
+                team,
+                device,
+                local_idx,
+            },
             rank,
             lender,
+        }
+    }
+
+    /// Whether this heap represents a multi-host MNNVL fabric team whose multicast arena has been
+    /// probed for capability/granularity but not yet materialized for declared symmetric demand.
+    pub fn is_fabric_pending(&self) -> bool {
+        match &self.backend {
+            HeapBackend::Local(_) => false,
+            HeapBackend::Fabric { team, .. } => team.is_pending(),
+        }
+    }
+
+    /// Materializes a pending multi-host MNNVL fabric multicast arena sized to
+    /// `requested_arena_bytes` (aligned to multicast granularity across all participating ranks via
+    /// `exchange`).
+    ///
+    /// Returns `Ok(true)` when materialized (or already materialized), `Ok(false)` when declared
+    /// demand across all ranks is zero so no HBM was allocated, and `Err(...)` if non-zero demand
+    /// materialization failed on any rank or host.
+    ///
+    /// # Errors
+    ///
+    /// Fails if fabric handle exchange, multicast allocation/binding, or cross-host materialization
+    /// consensus fails when declared demand is non-zero.
+    pub fn materialize_fabric(
+        &self,
+        exchange: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
+        requested_arena_bytes: usize,
+    ) -> Result<bool> {
+        match &self.backend {
+            HeapBackend::Local(_) => Ok(true),
+            HeapBackend::Fabric {
+                team,
+                device,
+                local_idx,
+            } => team.materialize_with_exchange(
+                *device,
+                self.rank,
+                *local_idx,
+                exchange,
+                requested_arena_bytes,
+            ),
         }
     }
 
@@ -1384,7 +1374,7 @@ impl SymmetricHeap {
     pub fn layout_digest(&self) -> Option<u64> {
         match &self.backend {
             HeapBackend::Local(_) => None,
-            HeapBackend::Fabric { team, .. } => Some(team.layout_digest()),
+            HeapBackend::Fabric { team, .. } => team.layout_digest(),
         }
     }
 
@@ -1421,9 +1411,9 @@ impl SymmetricHeap {
                     .pop()
                     .ok_or_else(|| Error::invalid("reserve_local_batch returned no window"))
             }
-            HeapBackend::Fabric { team, local_idx } => {
-                team.reserve(name, reservation, self.rank, *local_idx, &self.lender)
-            }
+            HeapBackend::Fabric {
+                team, local_idx, ..
+            } => team.reserve(name, reservation, self.rank, *local_idx, &self.lender),
         }
     }
 
@@ -1445,7 +1435,9 @@ impl SymmetricHeap {
         }
         match &self.backend {
             HeapBackend::Local(team) => self.reserve_local_batch(team, requests),
-            HeapBackend::Fabric { team, local_idx } => requests
+            HeapBackend::Fabric {
+                team, local_idx, ..
+            } => requests
                 .iter()
                 .map(|&(name, reservation)| {
                     team.reserve(name, reservation, self.rank, *local_idx, &self.lender)
@@ -1661,9 +1653,9 @@ impl SymmetricHeap {
                 let made = buffers.find(name, &reservation)?;
                 Some(self.window(made))
             }
-            HeapBackend::Fabric { team, local_idx } => {
-                team.reserved(name, reservation, self.rank, *local_idx, &self.lender)
-            }
+            HeapBackend::Fabric {
+                team, local_idx, ..
+            } => team.reserved(name, reservation, self.rank, *local_idx, &self.lender),
         }
     }
 

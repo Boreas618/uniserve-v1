@@ -691,7 +691,6 @@ pub(crate) fn load_ranks_with_hook(
     // One join target list for the union, which `spawn` fills with its members' workers.
     let targets: Members = Arc::default();
     let meetings = meetings(&model_runners)?;
-    let barriers = step_barriers(&model_runners)?;
     // When all local ranks belong to one symmetric tensor-parallel text group (no pipeline split,
     // no sequence split and no expert union), every rank has identical model, cache layout,
     // buckets, and kernel keys. Profile once on rank 0 with bounded parallelism instead of
@@ -718,12 +717,7 @@ pub(crate) fn load_ranks_with_hook(
 
     let ranks = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(count);
-        for (index, ((model_runner, meets), step_barrier)) in model_runners
-            .into_iter()
-            .zip(meetings)
-            .zip(barriers)
-            .enumerate()
-        {
+        for (index, (model_runner, meets)) in model_runners.into_iter().zip(meetings).enumerate() {
             let host = hosts[index]
                 .take()
                 .context("a rank of this process has no member of the host group")?;
@@ -760,7 +754,7 @@ pub(crate) fn load_ranks_with_hook(
                         model_runner,
                         host,
                         union,
-                        (meets, step_barrier),
+                        meets,
                         (backing, profilers, profile_role),
                         (index, host_share),
                         weights_loaded,
@@ -834,6 +828,12 @@ struct SharedProfile {
     /// Whether the lead's group has symmetric buffers: a peer adopts a profile whose forwards
     /// chose their collectives' kernels as its own would.
     symmetric: bool,
+    /// Deduplicated declared symmetric buffer demand bytes per communicator `team_id` so peer
+    /// ranks on the same host materialize pending multi-host fabric arenas with identical budgets.
+    symmetric_demands: std::collections::BTreeMap<usize, usize>,
+    /// Signaled by rank 0 strictly after `ops::collective::commit_symmetric` completes on this
+    /// host so follower ranks never sample `layout_digest()` while rank 0 is still carving.
+    commit_ready: Arc<ProfileShare<()>>,
     profiles: Profiles,
     keys: Keys,
     peaks: Peaks,
@@ -1144,7 +1144,7 @@ fn load_rank(
     model_runner: ModelRunner,
     host: HostGroup,
     union: Option<(HostGroup, Members)>,
-    (meets, step_barrier): (Vec<Option<Meet>>, Option<Arc<ops::collective::StepBarrier>>),
+    meets: Vec<Option<Meet>>,
     (backing, profilers, profile_role): (Backing<'_>, usize, ProfileRole<SharedProfile>),
     host_share: (usize, crate::storage::derive::host::HostShare),
     weights_loaded: Option<Arc<WeightsLoadedHook>>,
@@ -1191,14 +1191,13 @@ fn load_rank(
                 platform::private::StorageTag::Process,
             )
             .context("settling initial driver process bytes on device")?;
-            // If startup context preload deferred on OOM (or did not run), retain the primary
-            // context inside a measured window with OOM reclaim retry before NCCL or weights.
+            // If startup context preload did not retain the primary context yet, retain it inside
+            // an exclusive measured window before NCCL or weights.
             let context = if initial == 0 {
-                let (ctx, _) =
-                    platform::private::measure_process_with_oom_retry(device, 256 << 20, || {
-                        platform::PrimaryContext::retain(device)
-                    })
-                    .context("retaining CUDA primary context with measured reclaim retry")?;
+                let (ctx, _) = platform::private::measure_process(device, || {
+                    platform::PrimaryContext::retain(device)
+                })
+                .context("retaining CUDA primary context inside measured window")?;
                 Some(ctx)
             } else {
                 None
@@ -1245,76 +1244,73 @@ fn load_rank(
     let mut groups_guard = RankGroupsGuard::new();
     let meet = meets.into_iter().next().flatten();
     let experts = model_runner.experts();
-    let ((group_idx, block_checks), (planned, meta)) = std::thread::scope(|scope| -> Result<_> {
-        let model_runner_ref = &model_runner;
-        let experts_ref = &experts;
-        let meta_ctx = crate::process::control::host::SlotContext::current();
-        let meta_thread = std::thread::Builder::new()
-            .name(format!("rank-meta-{}", model_runner_ref.rank()))
-            .spawn_scoped(scope, move || {
-                let _ctx = meta_ctx.enter();
-                let planned = MetaWeights::new();
-                let meta = model_runner_ref
-                    .load_text(&planned, experts_ref)
-                    .context("loading the epoch's model from its checkpoint's headers")?;
-                Ok::<_, anyhow::Error>((planned, meta))
-            })
-            .context("starting the rank's meta load")?;
-        let group_idx = match model_runner.parallel_groups()? {
-            Some(collective) => {
-                let idx = collective.member.map(|(index, _)| index);
-                groups_guard.group = group_over(
-                    &host,
-                    device,
-                    &collective,
-                    client.is_some(),
-                    meet,
-                    step_barrier,
-                )
-                .context("forming the worker group's communicator")?;
-                idx
+    let ((group_idx, group_members, block_checks), (planned, meta)) =
+        std::thread::scope(|scope| -> Result<_> {
+            let model_runner_ref = &model_runner;
+            let experts_ref = &experts;
+            let meta_ctx = crate::process::control::host::SlotContext::current();
+            let meta_thread = std::thread::Builder::new()
+                .name(format!("rank-meta-{}", model_runner_ref.rank()))
+                .spawn_scoped(scope, move || {
+                    let _ctx = meta_ctx.enter();
+                    let planned = MetaWeights::new();
+                    let meta = model_runner_ref
+                        .load_text(&planned, experts_ref)
+                        .context("loading the epoch's model from its checkpoint's headers")?;
+                    Ok::<_, anyhow::Error>((planned, meta))
+                })
+                .context("starting the rank's meta load")?;
+            let (group_idx, group_members) = match model_runner.parallel_groups()? {
+                Some(collective) => {
+                    let idx = collective.member.map(|(index, _)| index);
+                    let members = idx.and_then(|i| collective.groups.get(i).cloned());
+                    groups_guard.group =
+                        group_over(&host, device, &collective, client.is_some(), meet)
+                            .context("forming the worker group's communicator")?;
+                    (idx, members)
+                }
+                None => (None, None),
+            };
+            // Every rank forms every block's groups in one order, so each identifier broadcast has
+            // the whole host group ([`communicator_over`]); a rank keeps the groups that hold it.
+            // Store indices into `groups_guard.block_axes` instead of extra `Arc` clones so
+            // `RankGroupsGuard::drop` always holds exclusive ownership on unwind.
+            struct BlockAxisCheck {
+                label: String,
+                index: Option<usize>,
+                axis_slot: Option<usize>,
+                members: Option<Vec<usize>>,
             }
-            None => None,
-        };
-        // Every rank forms every block's groups in one order, so each identifier broadcast has
-        // the whole host group ([`communicator_over`]); a rank keeps the groups that hold it.
-        // Store indices into `groups_guard.block_axes` instead of extra `Arc` clones so
-        // `RankGroupsGuard::drop` always holds exclusive ownership on unwind.
-        let mut block_checks: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
-        for kind in model_runner.block_collectives()? {
-            let idx = kind.collective.member.map(|(index, _)| index);
-            let formed = group_over(
-                &host,
-                device,
-                &kind.collective,
-                client.is_some(),
-                None,
-                None,
-            )
-            .with_context(|| {
-                format!(
-                    "forming the communicator of block `{}` along the {:?} axis",
-                    kind.block, kind.axis
-                )
-            })?;
-            let axis_slot = formed.map(|formed| {
-                let slot = groups_guard.block_axes.len();
-                groups_guard
-                    .block_axes
-                    .push((kind.block.clone(), kind.axis, formed));
-                slot
-            });
-            block_checks.push((
-                format!("block `{}` {:?}", kind.block, kind.axis),
-                idx,
-                axis_slot,
-            ));
-        }
-        let loaded = meta_thread
-            .join()
-            .map_err(|_| anyhow::anyhow!("the rank's meta load panicked"))??;
-        Ok(((group_idx, block_checks), loaded))
-    })?;
+            let mut block_checks: Vec<BlockAxisCheck> = Vec::new();
+            for kind in model_runner.block_collectives()? {
+                let idx = kind.collective.member.map(|(index, _)| index);
+                let members = idx.and_then(|i| kind.collective.groups.get(i).cloned());
+                let formed = group_over(&host, device, &kind.collective, client.is_some(), None)
+                    .with_context(|| {
+                        format!(
+                            "forming the communicator of block `{}` along the {:?} axis",
+                            kind.block, kind.axis
+                        )
+                    })?;
+                let axis_slot = formed.map(|formed| {
+                    let slot = groups_guard.block_axes.len();
+                    groups_guard
+                        .block_axes
+                        .push((kind.block.clone(), kind.axis, formed));
+                    slot
+                });
+                block_checks.push(BlockAxisCheck {
+                    label: format!("block `{}` {:?}", kind.block, kind.axis),
+                    index: idx,
+                    axis_slot,
+                    members,
+                });
+            }
+            let loaded = meta_thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("the rank's meta load panicked"))??;
+            Ok(((group_idx, group_members, block_checks), loaded))
+        })?;
     let layout = Arc::new(model_runner.cache_layout(meta.as_ref())?);
     let least = fewest_units(&layout, META_UNIT);
     // The element types the rank keeps each recurrent state in, as the model declared them: the
@@ -1369,7 +1365,16 @@ fn load_rank(
         ProfileRole::Follower(_) | ProfileRole::Solo => None,
     };
 
-    let (profiles, keys, peaks, has_content) = if let Some(shared) = adopted {
+    let (
+        profiles,
+        keys,
+        peaks,
+        has_content,
+        deferred_symmetric,
+        symmetric_demands,
+        symmetric_commit_guard,
+        adopted_commit_ready,
+    ) = if let Some(shared) = adopted {
         let mut keys = shared.keys;
         keys.extend(meta.open_keys().iter().cloned());
         tracing::info!(
@@ -1377,7 +1382,16 @@ fn load_rank(
             elapsed_ms = elapsed_ms(),
             "the rank adopted its symmetric group's profile"
         );
-        (shared.profiles, keys, shared.peaks, shared.has_content)
+        (
+            shared.profiles,
+            keys,
+            shared.peaks,
+            shared.has_content,
+            Vec::new(),
+            shared.symmetric_demands,
+            None,
+            Some(shared.commit_ready),
+        )
     } else if !super::model::computes_tokens(meta.as_ref()) {
         // A model of no token step: its calls are profiled once each over the deployment's
         // largest requests, which states the kernels they launch and the media region one call's
@@ -1388,7 +1402,7 @@ fn load_rank(
             .media_records(&processors, &modules)
             .context("lowering the deployment's largest requests for the rank's profile run")?;
         let partitionings = model_runner.partitionings(&groups_guard.block_axes);
-        let (mut keys, measured) = profile_media(
+        let (mut keys, measured, deferred) = profile_media(
             &model_runner,
             (meta.as_ref(), &experts),
             &functions,
@@ -1400,16 +1414,34 @@ fn load_rank(
         keys.extend(meta.open_keys().iter().cloned());
         let peaks = super::media::media_peaks(measured);
         let profiles = Profiles::default();
-        if let Some(guard) = lead_guard {
+        let demands = ops::collective::symmetric_demand_bytes(&deferred)
+            .context("computing declared media symmetric buffer demand")?;
+        let commit_guard = if let Some(guard) = lead_guard {
+            let commit_ready = Arc::new(ProfileShare::new());
+            let commit_guard = LeadGuard::new(Arc::clone(&commit_ready));
             guard.complete(SharedProfile {
                 symmetric: has_symmetric,
+                symmetric_demands: demands.clone(),
+                commit_ready,
                 profiles: profiles.clone(),
                 keys: keys.clone(),
                 peaks,
                 has_content: false,
             });
-        }
-        (profiles, keys, peaks, false)
+            Some(commit_guard)
+        } else {
+            None
+        };
+        (
+            profiles,
+            keys,
+            peaks,
+            false,
+            deferred,
+            demands,
+            commit_guard,
+            None,
+        )
     } else {
         let meta_member = match &union {
             Some((group, targets, place, multiprocessors)) => model_runner.union_member(
@@ -1440,7 +1472,7 @@ fn load_rank(
         if has_content {
             profiled.set_content()?;
         }
-        let profiles = match backing {
+        let (profiles, mut deferred) = match backing {
             // A shadow rank's buckets are probe steps, each of which projects its logits rows'
             // logits beside the step (`step::ModelRunner::shadow_forward`). Defer symmetric buffer
             // carving across all probe buckets so `commit_symmetric` packs every buffer of this
@@ -1463,10 +1495,7 @@ fn load_rank(
                 graphs.set_defer_profile_symmetric(false);
                 let deferred = graphs.take_deferred_profile_symmetric();
                 profiled_result?;
-                ops::collective::commit_symmetric(deferred).context(
-                    "reserving the sanitizer rank's symmetric buffers in canonical order",
-                )?;
-                graphs.profiles()
+                (graphs.profiles(), deferred)
             }
             Backing::Serving { .. } | Backing::Meta { .. } => {
                 // The instances beside the profiled runner, each over a meta model and owners of
@@ -1530,7 +1559,8 @@ fn load_rank(
             }
         };
         let peaks = match widest {
-            Some(widest) => {
+            Some((widest, widest_deferred)) => {
+                deferred.extend(widest_deferred);
                 tracing::info!(
                     rank = model_runner.rank(),
                     serving = serving.graph,
@@ -1551,16 +1581,34 @@ fn load_rank(
             let (encode_keys, _) = ContentState::profile_encode(meta.as_ref(), &unserved)?;
             keys.extend(encode_keys);
         }
-        if let Some(guard) = lead_guard {
+        let demands = ops::collective::symmetric_demand_bytes(&deferred)
+            .context("computing declared symmetric buffer demand")?;
+        let commit_guard = if let Some(guard) = lead_guard {
+            let commit_ready = Arc::new(ProfileShare::new());
+            let commit_guard = LeadGuard::new(Arc::clone(&commit_ready));
             guard.complete(SharedProfile {
                 symmetric: has_symmetric,
+                symmetric_demands: demands.clone(),
+                commit_ready,
                 profiles: profiles.clone(),
                 keys: keys.clone(),
                 peaks,
                 has_content,
             });
-        }
-        (profiles, keys, peaks, has_content)
+            Some(commit_guard)
+        } else {
+            None
+        };
+        (
+            profiles,
+            keys,
+            peaks,
+            has_content,
+            deferred,
+            demands,
+            commit_guard,
+            None,
+        )
     };
     tracing::info!(
         rank = model_runner.rank(),
@@ -1572,7 +1620,70 @@ fn load_rank(
         "the rank's runner was profiled: the bytes of its region and inputs"
     );
 
+    // Materialize any deferred multi-host MNNVL fabric arenas from the exact symmetric buffer
+    // demand declared during profiling (double-buffered for concurrent serving + trial hot
+    // updates; zero bytes allocated if no symmetric buffers were declared on that axis), then
+    // commit all deferred buffers in strict canonical order.
+    let materialize_pending =
+        |label: &str, group: Option<&Arc<ops::Group>>, members: Option<&[usize]>| -> Result<()> {
+            if let (Some(group), Some(members)) = (group, members)
+                && let Some(heap) = group.communicator().symmetric()
+                && heap.is_fabric_pending()
+            {
+                let demand = symmetric_demands.get(&heap.team_id()).copied().unwrap_or(0);
+                let arena_bytes = demand.saturating_mul(2);
+                let exchange = |send: &[u8]| -> platform::Result<Vec<u8>> {
+                    let total = send.len().checked_mul(members.len()).ok_or_else(|| {
+                        platform::Error::InvalidArgument(
+                            "host exchange buffer length overflow".to_owned(),
+                        )
+                    })?;
+                    let mut records = vec![0u8; total];
+                    host.all_gather_subgroup(members, send, &mut records)
+                        .map_err(|err| platform::Error::InvalidArgument(err.to_string()))?;
+                    Ok(records)
+                };
+                heap.materialize_fabric(&exchange, arena_bytes)
+                    .with_context(|| {
+                        format!(
+                            "materializing fabric multicast arena for {label} \
+                             (requested {arena_bytes} bytes)"
+                        )
+                    })?;
+            }
+            Ok(())
+        };
+    materialize_pending(
+        "worker group",
+        groups_guard.group.as_ref(),
+        group_members.as_deref(),
+    )?;
+    for check in &block_checks {
+        let axis_group = check
+            .axis_slot
+            .and_then(|slot| groups_guard.block_axes.get(slot))
+            .map(|(_, _, g)| g);
+        materialize_pending(&check.label, axis_group, check.members.as_deref())?;
+    }
+    ops::collective::commit_symmetric(deferred_symmetric)
+        .context("reserving the rank's symmetric buffers in canonical order")?;
+    if let Some(guard) = symmetric_commit_guard {
+        guard.complete(());
+    }
+    if let Some(commit_ready) = adopted_commit_ready {
+        commit_ready
+            .wait()
+            .map_err(|msg| anyhow::anyhow!("rank 0 symmetric buffer commit failed: {msg}"))?;
+    }
+
     if matches!(backing, Backing::Serving { .. }) {
+        if peaks.inputs > 0 {
+            let warm_bytes = usize::try_from(peaks.inputs)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(2);
+            platform::warm_pinned(device, warm_bytes)
+                .context("warming page-locked host staging slab for rank inputs")?;
+        }
         let group_digest = groups_guard
             .group
             .as_ref()
@@ -1588,14 +1699,20 @@ fn load_rank(
                 "verified matching fabric symmetric buffer layout across hosts"
             );
         }
-        for (label, idx, axis_slot) in &block_checks {
-            let digest = axis_slot
+        for check in &block_checks {
+            let digest = check
+                .axis_slot
                 .and_then(|slot| groups_guard.block_axes.get(slot))
                 .and_then(|(_, _, g)| g.communicator().symmetric())
                 .and_then(|heap| heap.layout_digest());
-            check_fabric_layout_digests(&host, label, *idx, digest).with_context(|| {
-                format!("verifying cross-host fabric symmetric buffer layout for {label}")
-            })?;
+            check_fabric_layout_digests(&host, &check.label, check.index, digest).with_context(
+                || {
+                    format!(
+                        "verifying cross-host fabric symmetric buffer layout for {}",
+                        check.label
+                    )
+                },
+            )?;
         }
     }
 
@@ -1739,36 +1856,29 @@ fn load_rank(
     // 2. Compile and host-stage the rank's model kernels (`compiler.prepare_load`, zero CUDA
     //    calls, coalesced across local ranks by `StageCache`) on a scoped thread concurrently with
     //    `WeightStore` setup, `offload`, and `derive::derive`.
-    // 3. Load the newly staged CUDA images on `device` inside `measure_process_with_oom_retry`
+    // 3. Load the newly staged CUDA images on `device` inside `measure_process`
     //    (`finish_load_ref`) right before `load_model_weights`.
     let built = &model_runner.launch.engine_config;
     let sources = crate::modules::sources(&built.builtins, built.package.as_ref(), None)
         .context("reading the kernel sources of the weights' conversions")?;
     let converter = if let Some(global_compiler) = crate::modules::kernels::compiler() {
         let mut converter_error: Option<anyhow::Error> = None;
-        let (converter, _converter_bytes) =
-            platform::private::measure_process_with_oom_retry(device, 64 << 20, || {
-                match Converter::new(global_compiler, &sources, device).map(Arc::new) {
-                    Ok(converter) => Ok(converter),
-                    Err(error) => {
-                        let anyhow_error = anyhow::Error::from(error);
-                        if let Some(platform_err) = anyhow_error.downcast_ref::<platform::Error>()
-                            && platform_err.is_out_of_memory()
-                        {
-                            return Err(platform_err.clone());
-                        }
-                        converter_error = Some(anyhow_error);
-                        Err(platform::Error::InvalidArgument(
-                            "non-OOM converter kernel load failure".to_owned(),
-                        ))
-                    }
+        let (converter, _converter_bytes) = platform::private::measure_process(device, || {
+            match Converter::new(global_compiler, &sources, device).map(Arc::new) {
+                Ok(converter) => Ok(converter),
+                Err(error) => {
+                    converter_error = Some(anyhow::Error::from(error));
+                    Err(platform::Error::InvalidArgument(
+                        "converter kernel load failure".to_owned(),
+                    ))
                 }
-            })
-            .map_err(|error| {
-                converter_error
-                    .unwrap_or_else(|| anyhow::Error::new(error))
-                    .context("loading the gather of runs of the weights' conversions")
-            })?;
+            }
+        })
+        .map_err(|error| {
+            converter_error
+                .unwrap_or_else(|| anyhow::Error::new(error))
+                .context("loading the gather of runs of the weights' conversions")
+        })?;
         Some(converter)
     } else {
         None
@@ -1906,28 +2016,22 @@ fn load_rank(
     let modules = match (compiler, prepared_modules) {
         (Some(compiler), Some(prepared)) if prepared.needs_load() => {
             let mut load_error: Option<anyhow::Error> = None;
-            let (modules, _modules_bytes) =
-                platform::private::measure_process_with_oom_retry(device, 64 << 20, || {
-                    match compiler.finish_load_ref(&prepared) {
-                        Ok(modules) => Ok(modules),
-                        Err(error) => {
-                            if let Some(platform_err) = error.downcast_ref::<platform::Error>()
-                                && platform_err.is_out_of_memory()
-                            {
-                                return Err(platform_err.clone());
-                            }
-                            load_error = Some(error);
-                            Err(platform::Error::InvalidArgument(
-                                "non-OOM kernel load failure".to_owned(),
-                            ))
-                        }
+            let (modules, _modules_bytes) = platform::private::measure_process(device, || {
+                match compiler.finish_load_ref(&prepared) {
+                    Ok(modules) => Ok(modules),
+                    Err(error) => {
+                        load_error = Some(error);
+                        Err(platform::Error::InvalidArgument(
+                            "kernel load failure".to_owned(),
+                        ))
                     }
-                })
-                .map_err(|error| {
-                    load_error
-                        .unwrap_or_else(|| anyhow::Error::new(error))
-                        .context("loading the rank's kernels")
-                })?;
+                }
+            })
+            .map_err(|error| {
+                load_error
+                    .unwrap_or_else(|| anyhow::Error::new(error))
+                    .context("loading the rank's kernels")
+            })?;
             modules
         }
         (Some(compiler), Some(prepared)) => compiler
@@ -2263,11 +2367,8 @@ fn plan_load(
     let mut used = crate::runner::graphs::FirstUses::new();
     let mut reached = std::collections::HashMap::new();
     let mut planned = ops::plan::Planned::default();
-    // Do NOT hold `driver_gate::enter_background` across `graphs.plan`: workspace growth inside
-    // `VirtualPool` calls `StorageClient::reserve_tag` (a blocking Storage Server RPC that may
-    // trigger in-process `SwitchReclaim`). Native plan invocations inside `ops::plan` acquire
-    // Tier-1 `enter_plan` (capture exclusion) and yield once to active serving collectives without
-    // holding Tier-2 `driver_gate` across multi-millisecond vendor planning.
+    // Native plan calls inside `ops::plan` acquire `driver_gate::enter_plan` for capture
+    // exclusion without holding any process-wide serialization lock across workspace growth RPCs.
     for bucket in &buckets {
         check_slot_alive()?;
         let first = graphs.first_uses(bucket, None, kernels, &used)?;
@@ -2404,6 +2505,7 @@ fn profile_media(
 ) -> Result<(
     crate::modules::kernels::Keys,
     crate::runner::media::Measured,
+    Vec<ops::collective::DeferredSymmetric>,
 )> {
     let planned = MediaRunner::whole_plans(records);
     let count = profilers
@@ -2471,9 +2573,7 @@ fn profile_media(
         measured.state = measured.state.max(each.state);
         deferred.extend(thread_deferred);
     }
-    ops::collective::commit_symmetric(deferred)
-        .context("reserving the rank's media symmetric buffers in canonical order")?;
-    Ok((keys, measured))
+    Ok((keys, measured, deferred))
 }
 
 /// The most meta instances of the model one rank's media profile runs on at once: each holds a
@@ -2499,7 +2599,7 @@ fn widest_peaks(
         Option<crate::runner::step::plan::Member>,
     ),
     content: bool,
-) -> Result<Option<Peaks>> {
+) -> Result<Option<(Peaks, Vec<ops::collective::DeferredSymmetric>)>> {
     if model_runner
         .widest
         .iter()
@@ -2535,15 +2635,16 @@ fn widest_peaks(
     graphs.set_defer_profile_symmetric(false);
     let deferred = graphs.take_deferred_profile_symmetric();
     profiled?;
-    ops::collective::commit_symmetric(deferred)
-        .context("reserving the widest buckets' symmetric buffers in canonical order")?;
-    Ok(Some(Peaks {
-        graph: graphs.peak(),
-        widest: 0,
-        inputs: graphs.input_peak(),
-        buffers: 0,
-        state: 0,
-    }))
+    Ok(Some((
+        Peaks {
+            graph: graphs.peak(),
+            widest: 0,
+            inputs: graphs.input_peak(),
+            buffers: 0,
+            state: 0,
+        },
+        deferred,
+    )))
 }
 
 fn profile_instances(
@@ -2666,7 +2767,6 @@ pub(crate) fn group_over(
     collective: &Collective,
     communicates: bool,
     meet: Option<Meet>,
-    step_barrier: Option<Arc<ops::collective::StepBarrier>>,
 ) -> Result<Option<Arc<ops::Group>>> {
     let communicator = communicator_over(host, device, collective, communicates)?;
 
@@ -2682,46 +2782,9 @@ pub(crate) fn group_over(
             if let Some(meet) = meet {
                 group = group.with_meet(meet);
             }
-            if let Some(barrier) = step_barrier {
-                group = group.with_step_barrier(barrier);
-            }
             Ok(Arc::new(group))
         })
         .transpose()
-}
-
-/// Per rank of `model_runners`: a lock-free per-step spin-barrier shared across local ranks of
-/// each text tensor-parallel group (`local.len() > 1`), used right before `cuGraphLaunch` to
-/// eliminate Layer-0 cross-rank launch stagger.
-pub(crate) fn step_barriers(
-    model_runners: &[ModelRunner],
-) -> Result<Vec<Option<Arc<ops::collective::StepBarrier>>>> {
-    let groups: Vec<Option<usize>> = model_runners
-        .iter()
-        .map(|mr| {
-            Ok(mr
-                .parallel_groups()?
-                .and_then(|collective| collective.member.map(|(group, _)| group)))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let mut barriers: Vec<Option<Arc<ops::collective::StepBarrier>>> = vec![None; groups.len()];
-    for (index, group) in groups.iter().enumerate() {
-        if group.is_none() || barriers[index].is_some() {
-            continue;
-        }
-        let local: Vec<usize> = (0..groups.len())
-            .filter(|other| groups[*other] == *group)
-            .collect();
-        if local.len() <= 1 {
-            continue;
-        }
-        let barrier = Arc::new(ops::collective::StepBarrier::new(local.len()));
-        for member in local {
-            barriers[member] = Some(Arc::clone(&barrier));
-        }
-    }
-    Ok(barriers)
 }
 
 /// Per rank of `model_runners`, this process's, in their order: the host meeting of each of its
@@ -2864,30 +2927,20 @@ fn communicator_over(
             let initialized = if all_local {
                 platform::Communicator::init_local(device, size, member, &id)
             } else {
-                struct SubgroupExchange<'a> {
-                    host: &'a HostGroup,
-                    members: &'a [usize],
-                }
-                impl platform::HostExchange for SubgroupExchange<'_> {
-                    fn all_gather(&self, send: &[u8]) -> platform::Result<Vec<u8>> {
-                        let total =
-                            send.len().checked_mul(self.members.len()).ok_or_else(|| {
-                                platform::Error::InvalidArgument(
-                                    "host exchange buffer length overflow".to_owned(),
-                                )
-                            })?;
-                        let mut records = vec![0u8; total];
-                        self.host
-                            .all_gather_subgroup(self.members, send, &mut records)
-                            .map_err(|err| platform::Error::InvalidArgument(err.to_string()))?;
-                        Ok(records)
-                    }
-                }
-                let exchange = SubgroupExchange {
-                    host,
-                    members: group,
+                let exchange = |send: &[u8]| -> platform::Result<Vec<u8>> {
+                    let total = send.len().checked_mul(group.len()).ok_or_else(|| {
+                        platform::Error::InvalidArgument(
+                            "host exchange buffer length overflow".to_owned(),
+                        )
+                    })?;
+                    let mut records = vec![0u8; total];
+                    host.all_gather_subgroup(group, send, &mut records)
+                        .map_err(|err| platform::Error::InvalidArgument(err.to_string()))?;
+                    Ok(records)
                 };
-                platform::Communicator::init_with_exchange(device, size, member, &exchange, &id)
+                platform::Communicator::init_with_exchange(
+                    device, size, member, &exchange, None, &id,
+                )
             };
             outcome = initialized.map(Some);
         }

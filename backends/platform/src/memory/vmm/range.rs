@@ -4,10 +4,7 @@ use std::ffi::c_void;
 
 use super::handle::{OwnedAllocationHandle, Protection};
 use super::physical::count_created;
-use super::release::{
-    RELEASE_DRIVER_BATCH, SET_ACCESS_CHUNK_BYTES, SerializedDriverOp, UNMAP_CHUNK_BYTES,
-    coalesce_unmap_runs, coalesce_unmap_runs_indexed, enter_vmm_driver_op,
-};
+use super::release::{coalesce_unmap_runs, coalesce_unmap_runs_indexed};
 use crate::driver::{driver, in_context, reserve_addresses};
 use crate::regions::Region;
 use crate::sys::cuda as sys;
@@ -63,25 +60,6 @@ impl VirtualRange {
         self.address
     }
 
-    /// Enters the crate-wide serialized VMM driver gate for one leaf VMM/memory driver call,
-    /// ensuring at most one VMM driver op holds `driver_gate` at a time and foreground serving
-    /// collectives wake before the next queued VMM op enters.
-    #[track_caller]
-    pub(crate) fn enter_vmm_op(tag: &'static str) -> impl Drop {
-        enter_vmm_driver_op(tag)
-    }
-
-    /// Enters a serialized leaf driver operation guarded by `serializer` outside `driver_gate`,
-    /// dropping `DriverOpGuard` BEFORE releasing `serializer` so waiting foreground collectives
-    /// wake ahead of the next queued background caller.
-    #[track_caller]
-    pub(crate) fn enter_serialized(
-        serializer: &'static std::sync::Mutex<()>,
-        tag: &'static str,
-    ) -> impl Drop {
-        SerializedDriverOp::enter(serializer, tag)
-    }
-
     /// Creates a physical allocation owned by this range and returns its handle.
     pub(crate) fn create(
         &mut self,
@@ -89,7 +67,7 @@ impl VirtualRange {
         properties: &sys::CUmemAllocationProp,
     ) -> Result<u64> {
         let driver = driver()?;
-        let _op = enter_vmm_driver_op("cuMemCreate");
+        let _op = crate::driver_gate::enter_driver_op("cuMemCreate");
         let mut handle = 0;
         driver.check(
             // SAFETY: the driver reads the borrowed properties and writes one handle
@@ -178,7 +156,7 @@ impl VirtualRange {
         let driver = driver()?;
         let address = self.address + offset as u64;
         {
-            let _op = enter_vmm_driver_op("cuMemMap");
+            let _op = crate::driver_gate::enter_driver_op("cuMemMap");
             driver.check(
                 // SAFETY: the target lies inside the reserved range, unmapped so far.
                 unsafe { driver.mem_map(address, bytes, 0, handle, 0) },
@@ -270,7 +248,7 @@ impl VirtualRange {
         for &(address, bytes) in &source.mapped {
             let mut handle = 0;
             {
-                let _op = enter_vmm_driver_op("cuMemRetainAllocationHandle");
+                let _op = crate::driver_gate::enter_driver_op("cuMemRetainAllocationHandle");
                 driver.check(
                     // SAFETY: source owns a live mapping beginning at address.
                     unsafe {
@@ -288,12 +266,12 @@ impl VirtualRange {
             .enumerate()
             .map(|(index, &(addr, bytes))| (addr, bytes, index))
             .collect();
-        let runs = coalesce_unmap_runs_indexed(spans, UNMAP_CHUNK_BYTES);
+        let runs = coalesce_unmap_runs_indexed(spans);
         let mut unmapped = vec![false; self.mapped.len()];
         let mut unmap_err = None;
-        for (run_idx, (address, bytes, tags)) in runs.iter().enumerate() {
+        for (address, bytes, tags) in &runs {
             let status = {
-                let _op = enter_vmm_driver_op("cuMemUnmap");
+                let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: this range owns every mapped segment in `[address, address + bytes)`
                 // and all users drained it under `quiet`.
                 driver.check(unsafe { driver.mem_unmap(*address, *bytes) }, "cuMemUnmap")
@@ -302,9 +280,6 @@ impl VirtualRange {
                 Ok(()) => {
                     for &tag in tags {
                         unmapped[tag] = true;
-                    }
-                    if run_idx + 1 < runs.len() {
-                        std::thread::yield_now();
                     }
                 }
                 Err(error) => {
@@ -330,19 +305,14 @@ impl VirtualRange {
     /// over a mapped range changes its access in place, at an unchanged
     /// address.
     ///
-    /// When individual mapped segments are tracked in `self.mapped`, coalesces them into runs
-    /// capped at [`SET_ACCESS_CHUNK_BYTES`] so multi-GiB ranges release `driver_gate` between
-    /// chunks without ever splitting a segment.
+    /// When individual mapped segments are tracked in `self.mapped`, coalesces contiguous segments
+    /// into maximal runs to amortize `cuMemSetAccess`.
     pub(crate) fn grant(&self, devices: &[DeviceId], protection: Protection) -> Result<()> {
         if self.mapped.is_empty() {
             return grant_devices(self.address, self.reserved, devices, protection);
         }
-        let runs = coalesce_unmap_runs(self.mapped.clone(), SET_ACCESS_CHUNK_BYTES);
-        for (run_idx, (addr, len)) in runs.iter().enumerate() {
-            grant_devices(*addr, *len, devices, protection)?;
-            if run_idx + 1 < runs.len() {
-                std::thread::yield_now();
-            }
+        for (addr, len) in coalesce_unmap_runs(self.mapped.clone()) {
+            grant_devices(addr, len, devices, protection)?;
         }
         Ok(())
     }
@@ -390,48 +360,33 @@ impl VirtualRange {
                 // possible is released; the first failure is reported. Stop
                 // immediately if the process began context reset for exit.
                 let mut result = Ok(());
-                let unmap_runs = coalesce_unmap_runs(mapped, UNMAP_CHUNK_BYTES);
-                let unmap_count = unmap_runs.len();
-                for (run_idx, (segment, bytes)) in unmap_runs.into_iter().enumerate() {
+                let unmap_runs = coalesce_unmap_runs(mapped);
+                for (segment, bytes) in unmap_runs {
                     if reclaim::discarding() {
                         return result;
                     }
-                    {
-                        let _op = enter_vmm_driver_op("cuMemUnmap");
-                        // SAFETY: each segment was mapped by this range.
-                        let status = unsafe { driver.mem_unmap(segment, bytes) };
-                        result = result.and(driver.check(status, "cuMemUnmap"));
-                    }
-                    if run_idx + 1 < unmap_count {
-                        std::thread::yield_now();
-                    }
+                    let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                    // SAFETY: each segment was mapped by this range.
+                    let status = unsafe { driver.mem_unmap(segment, bytes) };
+                    result = result.and(driver.check(status, "cuMemUnmap"));
                 }
                 if address != 0 {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _op = enter_vmm_driver_op("cuMemAddressFree");
+                    let _op = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     // SAFETY: the range was reserved by this owner.
                     let status = unsafe { driver.mem_address_free(address, reserved) };
                     result = result.and(driver.check(status, "cuMemAddressFree"));
                 }
-                let release_batches = handles.chunks(RELEASE_DRIVER_BATCH);
-                let batch_count = release_batches.len();
-                for (batch_idx, batch) in release_batches.enumerate() {
+                for handle in handles {
                     if reclaim::discarding() {
                         return result;
                     }
-                    {
-                        let _op = enter_vmm_driver_op("cuMemRelease");
-                        for &handle in batch {
-                            // SAFETY: each handle is one reference owned by this range.
-                            let status = unsafe { driver.mem_release(handle) };
-                            result = result.and(driver.check(status, "cuMemRelease"));
-                        }
-                    }
-                    if batch_idx + 1 < batch_count {
-                        std::thread::yield_now();
-                    }
+                    let _op = crate::driver_gate::enter_driver_op("cuMemRelease");
+                    // SAFETY: each handle is one reference owned by this range.
+                    let status = unsafe { driver.mem_release(handle) };
+                    result = result.and(driver.check(status, "cuMemRelease"));
                 }
                 // Decrement `CREATED` only after `cuMemRelease` has executed,
                 // preventing drift against NVML accounting.
@@ -489,7 +444,7 @@ pub(super) fn grant_devices(
         .collect::<Result<Vec<_>>>()?;
 
     let driver = driver()?;
-    let _op = enter_vmm_driver_op("cuMemSetAccess");
+    let _op = crate::driver_gate::enter_driver_op("cuMemSetAccess");
     driver.check(
         // SAFETY: the caller guarantees `[address, address + bytes)` is mapped and `descriptors`
         // stays live for the call.
@@ -508,7 +463,7 @@ pub(super) fn create_local_allocation(
     let driver = driver()?;
     let properties =
         sys::CUmemAllocationProp::device(device.handle()?, sys::CU_MEM_HANDLE_TYPE_NONE);
-    let _op = enter_vmm_driver_op("cuMemCreate");
+    let _op = crate::driver_gate::enter_driver_op("cuMemCreate");
     let mut handle = 0;
     driver.check(
         // SAFETY: the driver reads `properties` and writes one fresh handle to `handle`.

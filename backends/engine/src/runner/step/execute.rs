@@ -247,9 +247,10 @@ impl ModelRunner {
     /// tokens.
     ///
     /// Every token's logits are `logits(start, count)`, the bucket's tokens `start..start +
-    /// count`: projected in chunks of [`SCORE_ROWS`] by the model's head, so the working set does
-    /// not grow with the bucket (a chunk is a fixed sequence of launches and the graph holds one
-    /// per chunk). A token that names no target is scored all the same and reports rank zero.
+    /// count`: projected in chunks bounded by the runner's largest single-step logits width so
+    /// prompt scoring never expands the runner's scratch footprint beyond its declared decode /
+    /// verify buckets (each chunk is a fixed sequence of launches). A token that names no target
+    /// is scored all the same and reports rank zero.
     fn score_prompt(
         &self,
         bucket: &Bucket,
@@ -257,11 +258,19 @@ impl ModelRunner {
     ) -> Result<Vec<Tensor>> {
         let tokens = bucket.tokens as usize;
         let targets = self.column(Column::Targets, tokens)?;
+        let chunk_rows = self
+            .active
+            .buckets
+            .iter()
+            .map(Bucket::logits)
+            .max()
+            .unwrap_or(1)
+            .max(1) as usize;
 
         let mut chunks: Vec<Vec<Tensor>> = Vec::new();
         let mut start = 0;
         while start < tokens {
-            let count = SCORE_ROWS.min(tokens - start);
+            let count = chunk_rows.min(tokens - start);
 
             // The chunk's logits are returned to the allocator before the next chunk's are
             // taken.
@@ -709,7 +718,7 @@ impl Forward for ModelRunner {
         self.active
             .buckets
             .capture_order()
-            .filter(|bucket| policy.captures(bucket))
+            .filter(|bucket| policy.captures(bucket) && !self.prefers_eager(bucket))
             .cloned()
             .collect()
     }
@@ -719,7 +728,7 @@ impl Forward for ModelRunner {
         self.active
             .buckets
             .capture_order()
-            .filter(|bucket| !policy.captures(bucket))
+            .filter(|bucket| !policy.captures(bucket) || self.prefers_eager(bucket))
             .cloned()
             .chain(self.settle_buckets())
             .collect()
@@ -804,6 +813,7 @@ impl Runner for ModelRunner {
                 && let Some(bucket) = self.active.buckets.iter().find(|bucket| {
                     bucket.holds(&shape) && policy::shape(bucket).is_some_and(|held| held == graph)
                 })
+                && !self.prefers_eager(bucket)
                 && let Some(generation) = self.active.graphs.needs_capture(bucket)
             {
                 return vec![(bucket.clone(), generation)];
@@ -813,6 +823,7 @@ impl Runner for ModelRunner {
 
         if self.union.is_none() {
             if let Some(bucket) = self.active.config.buckets.select(&shape)
+                && !self.prefers_eager(&bucket)
                 && let Some(generation) = self.active.graphs.needs_capture(&bucket)
             {
                 return vec![(bucket, generation)];
@@ -848,20 +859,6 @@ impl Runner for ModelRunner {
         self.union.take().map(crate::runner::UnionMember::new)
     }
 
-    fn has_retired_buffers(&self) -> bool {
-        self.flight.has_retired()
-            || self.active.slots.has_retired()
-            || self.shapes.any(|shape| shape.slots.has_retired())
-    }
-
-    fn drain_retired(&mut self) -> usize {
-        let mut drained = self.flight.drain_retired() + self.active.slots.drain_retired();
-        self.shapes.for_each_mut(|shape| {
-            drained += shape.slots.drain_retired();
-        });
-        drained
-    }
-
     /// The runner's forward over `graphs`: the model, the slot state, the cache and the state
     /// buffers, the content staging and the union's regions are the runner's own, which idle
     /// inputs address only at their padding rows and pages.
@@ -870,16 +867,6 @@ impl Runner for ModelRunner {
             .active
             .for_capture(Arc::clone(&self.active.model), graphs);
         Ok(Box::new(self.instance(shape)))
-    }
-
-    fn parallel_capturers(&self, count: usize) -> Result<Vec<Box<dyn Forward>>> {
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let model = self.active.model.clone_instance()?;
-            let shape = self.active.for_capture(model, self.active.graphs.beside()?);
-            out.push(Box::new(self.instance(shape)) as Box<dyn Forward>);
-        }
-        Ok(out)
     }
 
     /// The forward of a shape of `options` over graphs that hold no device, for the profile run

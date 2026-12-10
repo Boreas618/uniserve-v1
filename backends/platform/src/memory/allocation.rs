@@ -3,7 +3,6 @@
 use std::ffi::c_void;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::ptr::NonNull;
-use std::sync::Mutex;
 
 use super::vmm::{Protection, VirtualRange, import_descriptor};
 use crate::driver::{driver, in_context};
@@ -14,30 +13,8 @@ use crate::{
     ShareableHandle, reclaim,
 };
 
-/// Process-wide leaf serializer for host page-pinning CUDA calls (`cuMemHostRegister_v2`,
-/// `cuMemHostUnregister`, `cuMemHostAlloc`, `cuMemFreeHost`).
-///
-/// Lock order is strictly acyclic:
-/// `background_lane < capture_plan_gate < private::lock_device_window(device) < HOST_PIN_DRIVER_LOCK < driver_gate < CUDA driver locks`.
-///
-/// Unregistration and `cuMemFreeHost` never acquire `background_lane` (preventing allocation-vs-reclaim
-/// AB-BA deadlocks), while sharing `HOST_PIN_DRIVER_LOCK` outside `driver_gate` prevents multiple
-/// ranks dropping host slices simultaneously from piling up on Linux `mm->mmap_lock` + NVIDIA RM
-/// inside `driver_gate` (`active_b > 1`) and stalling foreground `collective_submit`.
-static HOST_PIN_DRIVER_LOCK: Mutex<()> = Mutex::new(());
-
-#[track_caller]
-fn enter_host_pin_op(tag: &'static str) -> impl Drop {
-    VirtualRange::enter_serialized(&HOST_PIN_DRIVER_LOCK, tag)
-}
-
-#[track_caller]
-fn enter_host_pin_op_defer_heavy(tag: &'static str) -> impl Drop {
-    crate::driver_gate::enter_serialized_defer_heavy(&HOST_PIN_DRIVER_LOCK, tag)
-}
-
 /// Non-destructively faults physical pages and installs PTEs for `[pointer, pointer + len)`
-/// BEFORE entering `background_lane`, `HOST_PIN_DRIVER_LOCK`, or `driver_gate`.
+/// BEFORE entering `driver_gate`.
 ///
 /// On Linux `memfd` mappings (e.g. `TransferServer` host transfers or calibration), newly extended
 /// pages are sparse holes until first fault; faulting them outside `driver_gate` prevents kernel
@@ -146,19 +123,11 @@ impl Drop for LinearMemory {
             if reclaim::discarding() {
                 return Ok(());
             }
-            // Defer `cuMemFree_v2` (which implicitly synchronizes in-flight GPU work inside
-            // `libcuda.so`) outside `VMM_DRIVER_LOCK` and `driver_gate` across heavy GPU steps.
-            crate::driver_gate::wait_heavy_step_idle(context.device());
-            if reclaim::discarding() {
-                return Ok(());
-            }
-            let result = in_context(context.raw(), |driver| {
-                let _op = VirtualRange::enter_vmm_op("cuMemFree_v2");
+            in_context(context.raw(), |driver| {
+                let _gate = crate::driver_gate::enter_driver_op("cuMemFree_v2");
                 // SAFETY: the allocation is owned and freed once.
                 driver.check(unsafe { driver.mem_free(address) }, "cuMemFree_v2")
-            });
-            std::thread::yield_now();
-            result
+            })
         });
     }
 }
@@ -180,7 +149,7 @@ impl DeviceAllocation {
 
         let mut address = 0;
         {
-            let _op = VirtualRange::enter_vmm_op("cuMemAlloc_v2");
+            let _gate = crate::driver_gate::enter_driver_op("cuMemAlloc_v2");
             driver.check(
                 // SAFETY: the driver writes the base of a new allocation to the local
                 // `address`, in the context the guard made current.
@@ -368,159 +337,6 @@ impl DeviceAllocation {
     }
 }
 
-/// Page-locked host storage (`cuMemHostAlloc`, portable and device-mapped across contexts).
-///
-/// The buffer is addressable both by DMA copies and directly by device kernels via
-/// [`Self::device_address`]. Its owner drains every copy or kernel that reads or writes it before
-/// reading it on the host, resizing or dropping it. Dropping queues `cuMemFreeHost` to the
-/// [`crate::reclaim`]er.
-pub struct PinnedBuffer {
-    context: PrimaryContext,
-    pointer: NonNull<u8>,
-    device_address: u64,
-    bytes: usize,
-}
-
-// SAFETY: the buffer is plain host storage owned by this value. Shared access
-// exposes only its address and unsafe views whose callers exclude DMA races.
-unsafe impl Send for PinnedBuffer {}
-// SAFETY: as for Send above; safe methods of a shared reference only read the
-// address and length, and the host views are unsafe for the same reason.
-unsafe impl Sync for PinnedBuffer {}
-
-impl PinnedBuffer {
-    /// Allocates `bytes` of device-mapped pinned host storage. `device`'s primary context
-    /// performs the allocation and is retained until the buffer is freed.
-    pub fn new(device: DeviceId, bytes: usize) -> Result<Self> {
-        require_bytes(bytes)?;
-        let context = PrimaryContext::retain(device)?;
-        let _guard = context.enter()?;
-        let driver = driver()?;
-
-        let mut pointer = std::ptr::null_mut();
-        {
-            let _op = enter_host_pin_op_defer_heavy("cuMemHostAlloc");
-            driver.check(
-                // SAFETY: the driver writes the base of a new host allocation to the
-                // local `pointer`.
-                unsafe {
-                    driver.mem_host_alloc(
-                        &mut pointer,
-                        bytes,
-                        sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP,
-                    )
-                },
-                "cuMemHostAlloc",
-            )?;
-        }
-        let pointer = NonNull::new(pointer.cast::<u8>())
-            .ok_or_else(|| Error::invalid("cuMemHostAlloc returned a null pointer"))?;
-
-        let mut device_address = 0_u64;
-        if let Err(error) = driver.check(
-            // SAFETY: `pointer` is a valid `CU_MEMHOSTALLOC_DEVICEMAP` allocation in `context`.
-            unsafe {
-                (driver.mem_host_get_device_pointer)(
-                    &mut device_address,
-                    pointer.as_ptr().cast(),
-                    0,
-                )
-            },
-            "cuMemHostGetDevicePointer_v2",
-        ) {
-            let _op = enter_host_pin_op("cuMemFreeHost");
-            // SAFETY: release the allocation we just created before propagating the error.
-            let _ = unsafe { driver.mem_free_host(pointer.as_ptr().cast()) };
-            return Err(error);
-        }
-
-        Ok(Self {
-            context,
-            pointer,
-            device_address,
-            bytes,
-        })
-    }
-
-    pub fn as_ptr(&self) -> *mut u8 {
-        self.pointer.as_ptr()
-    }
-
-    /// The host-side address as DMA copy operands take it.
-    pub fn address(&self) -> u64 {
-        self.pointer.as_ptr() as u64
-    }
-
-    /// The device-mapped address (`cuMemHostGetDevicePointer_v2`) directly readable by GPU
-    /// kernels without an intermediate host-to-device copy.
-    pub fn device_address(&self) -> u64 {
-        self.device_address
-    }
-
-    pub fn len(&self) -> usize {
-        self.bytes
-    }
-
-    /// Whether the region holds no bytes.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Views the buffer on the host.
-    ///
-    /// # Safety
-    /// No device copy that writes the buffer may be pending.
-    pub unsafe fn as_slice(&self) -> &[u8] {
-        // SAFETY: the allocation spans `bytes` bytes; the caller excludes DMA.
-        unsafe { std::slice::from_raw_parts(self.pointer.as_ptr(), self.bytes) }
-    }
-
-    /// Views the buffer mutably on the host.
-    ///
-    /// # Safety
-    /// No device copy that reads or writes the buffer may be pending.
-    pub unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: the allocation spans `bytes` bytes; the caller excludes DMA.
-        unsafe { std::slice::from_raw_parts_mut(self.pointer.as_ptr(), self.bytes) }
-    }
-}
-
-/// Provenance-preserving `Send` wrapper for deferring `cuMemFreeHost` on a live host allocation.
-struct SendHostPtr(NonNull<u8>);
-
-// SAFETY: ownership of the allocation moves exclusively to the reclaimer closure, which frees it
-// once via `cuMemFreeHost`.
-unsafe impl Send for SendHostPtr {}
-
-impl Drop for PinnedBuffer {
-    fn drop(&mut self) {
-        if reclaim::discarding() {
-            return;
-        }
-        let context = self.context.clone();
-        let pointer = SendHostPtr(self.pointer);
-        reclaim::defer(move || {
-            let pointer = pointer;
-            if reclaim::discarding() {
-                return Ok(());
-            }
-            let result = in_context(context.raw(), |driver| {
-                // `enter_host_pin_op_defer_heavy` defers `cuMemFreeHost` across active heavy GPU
-                // steps outside `HOST_PIN_DRIVER_LOCK` and `driver_gate` with one atomic
-                // `HeavyDeferBudget`.
-                let _op = enter_host_pin_op_defer_heavy("cuMemFreeHost");
-                // SAFETY: `pointer.0` is owned and freed once without stripping pointer provenance.
-                driver.check(
-                    unsafe { driver.mem_free_host(pointer.0.as_ptr().cast()) },
-                    "cuMemFreeHost",
-                )
-            });
-            std::thread::yield_now();
-            result
-        });
-    }
-}
-
 /// A page-locked registration of existing host storage (`cuMemHostRegister_v2`,
 /// portable), for example a POSIX shared-memory mapping used as a DMA source
 /// or destination.
@@ -532,10 +348,8 @@ impl Drop for PinnedBuffer {
 /// know their transfer unit boundaries (such as unit-indexed KV host parts) must slice into
 /// multiple `HostRegistration` owners at unit- and OS-page-aligned boundaries themselves.
 ///
-/// Registration serializes through [`crate::driver_gate::enter_background`] and
-/// [`crate::driver_gate::enter_driver_op`], while unregistration defers to live serving
-/// collectives via [`crate::driver_gate::enter_driver_op`] alone so host-region teardown during
-/// reclaim never blocks behind `BACKGROUND_LANE`.
+/// Registration and unregistration both pass through [`crate::driver_gate::enter_driver_op`] so
+/// host-memory pinning never races active collective submissions.
 ///
 /// Unregistration is synchronous, on the dropping thread, because the owner
 /// unmaps the storage right after: a deferred unregister could run after the
@@ -606,31 +420,18 @@ impl HostRegistration {
         let driver = driver()?;
 
         let read_only = (flags & sys::CU_MEMHOSTREGISTER_READ_ONLY) != 0;
-        // Pre-fault backing host pages outside `background_lane`, `HOST_PIN_DRIVER_LOCK`, and
-        // `driver_gate` so sparse memfd allocations never hold `driver_gate` across OS page faults.
         prefault_host_range(pointer.as_ptr(), bytes, read_only);
 
-        // Defer `cuMemHostRegister_v2` (`CU_MEMHOSTREGISTER_PORTABLE`) across process-wide heavy
-        // GPU steps while releasing both `HOST_PIN_DRIVER_LOCK` and `BACKGROUND_LANE` on retry so
-        // live prefills on any device never turn host-region registration into ~50-60 ms stalls.
         {
-            let _op = crate::driver_gate::enter_background_serialized_defer_heavy(
-                "cuMemHostRegister_v2",
-                &HOST_PIN_DRIVER_LOCK,
-                "cuMemHostRegister_v2",
-            );
+            let _gate = crate::driver_gate::enter_driver_op("cuMemHostRegister_v2");
             driver.check(
                 // SAFETY: the caller guarantees `[pointer, pointer + bytes)` is mapped and stays
                 // mapped until unregistered. Pinning the whole range in one `cuMemHostRegister_v2`
-                // call preserves the single-UVA-allocation contract of `DeviceRange` (CUDA refuses
-                // single `cuMemcpy*Async` calls spanning separate host registrations).
+                // call preserves the single-UVA-allocation contract of `DeviceRange`.
                 unsafe { driver.mem_host_register(pointer.as_ptr().cast(), bytes, flags) },
                 "cuMemHostRegister_v2",
             )?;
         }
-        // Cooperatively yield after releasing `driver_gate`, `HOST_PIN_DRIVER_LOCK`, and
-        // `BACKGROUND_LANE` so multi-slice host registrations interleave cleanly with serving.
-        std::thread::yield_now();
 
         Ok(Self {
             context,
@@ -661,19 +462,13 @@ impl Drop for HostRegistration {
         }
         let pointer = self.pointer.as_ptr();
         let _ = in_context(self.context.raw(), |driver| {
-            // `enter_host_pin_op_defer_heavy` defers `cuMemHostUnregister`
-            // (`CU_MEMHOSTREGISTER_PORTABLE`) across active process-wide heavy GPU steps outside
-            // `HOST_PIN_DRIVER_LOCK` and `driver_gate` with one atomic `HeavyDeferBudget`.
-            let _op = enter_host_pin_op_defer_heavy("cuMemHostUnregister");
+            let _gate = crate::driver_gate::enter_driver_op("cuMemHostUnregister");
             // SAFETY: `pointer` was registered by this owner and is still mapped.
             driver.check(
                 unsafe { driver.mem_host_unregister(pointer.cast()) },
                 "cuMemHostUnregister",
             )
         });
-        // Cooperatively yield after releasing `driver_gate` and `HOST_PIN_DRIVER_LOCK` so tight
-        // slice-teardown loops (`HostMapping::drop`) let waiting collectives run between slices.
-        std::thread::yield_now();
     }
 }
 
@@ -890,7 +685,7 @@ impl PeerMapping {
         for part in parts {
             let mut handle = 0;
             {
-                let _op = VirtualRange::enter_vmm_op("cuMemRetainAllocationHandle");
+                let _op = crate::driver_gate::enter_driver_op("cuMemRetainAllocationHandle");
                 driver.check(
                     // SAFETY: the part's base address is a live VMM mapping; the
                     // driver writes one new reference to its physical allocation.
@@ -955,9 +750,9 @@ impl From<&DeviceAllocation> for DeviceRange {
     }
 }
 
-impl From<&PinnedBuffer> for DeviceRange {
+impl From<&crate::PinnedBuffer> for DeviceRange {
     /// The buffer at its unified address, which copies on a stream take.
-    fn from(buffer: &PinnedBuffer) -> Self {
+    fn from(buffer: &crate::PinnedBuffer) -> Self {
         Self::new(DevicePtr::from_address(buffer.address()), buffer.len())
     }
 }
@@ -980,34 +775,7 @@ impl From<&PeerMapping> for DeviceRange {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::{enter_host_pin_op, prefault_host_range};
-
-    #[test]
-    fn host_pin_driver_op_serializes_concurrent_pin_and_unpin_ops() {
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let mut workers = Vec::new();
-        for _ in 0..4 {
-            let active = Arc::clone(&active);
-            let peak = Arc::clone(&peak);
-            workers.push(std::thread::spawn(move || {
-                for _ in 0..40 {
-                    let _op = enter_host_pin_op("cuMemHostUnregister");
-                    let now = active.fetch_add(1, Ordering::AcqRel) + 1;
-                    peak.fetch_max(now, Ordering::AcqRel);
-                    std::thread::yield_now();
-                    active.fetch_sub(1, Ordering::AcqRel);
-                }
-            }));
-        }
-        for w in workers {
-            w.join().ok();
-        }
-        assert_eq!(peak.load(Ordering::Acquire), 1);
-    }
+    use super::prefault_host_range;
 
     #[cfg(target_os = "linux")]
     #[test]

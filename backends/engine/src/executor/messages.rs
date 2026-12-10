@@ -317,11 +317,8 @@ pub(crate) enum DataOperation {
     /// Re-settles exact `Item::Process` bytes on each device of the peer's ranks after a
     /// co-resident predecessor epoch retires.
     SettleProcess,
-    /// Queues deferred background cold bucket captures on the peer's workers once the predecessor's
-    /// device storage has retired.
-    WarmUpCold,
-    /// Updates whether the head's serving schedulers are currently idle, gating unplanned cold
-    /// bucket planning (`ops::plan`) on the peer's capture threads.
+    /// Updates whether the head's serving schedulers are currently idle, updating the live-serving
+    /// compilation concurrency guard on the peer.
     ServingIdle { idle: bool },
     /// Instantiates every graph of the ranks' warm-up the probe left (`WeightBinding::instantiate_graphs`).
     InstantiateGraphs,
@@ -480,8 +477,8 @@ pub(crate) struct AdapterReport {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OperatedReply {
     /// Acknowledgement for operations that return no payload (`SetFractions`, `SetDualRwDemand`,
-    /// `SuspendGraphs`, `RestoreGraphs`, `ReserveServing`, `SettleProcess`, `WarmUpCold`,
-    /// `ServingIdle`, `InstantiateGraphs`, `LoadModules`, `PrepareWorkers`, `Reclaim`,
+    /// `SuspendGraphs`, `RestoreGraphs`, `ReserveServing`, `SettleProcess`, `ServingIdle`,
+    /// `InstantiateGraphs`, `LoadModules`, `PrepareWorkers`, `Reclaim`,
     /// `StartSanitizerMember`, `EndSanitizerMember`, `AttachHost`, `DetachHost`,
     /// `ReportReclaimed`).
     Unit,
@@ -1045,7 +1042,6 @@ mod link_tests {
             DataOperation::RestoreGraphs,
             DataOperation::ReserveServing,
             DataOperation::SettleProcess,
-            DataOperation::WarmUpCold,
             DataOperation::ServingIdle { idle: false },
             DataOperation::InstantiateGraphs,
             DataOperation::CommitExperts { order },

@@ -4,6 +4,7 @@ pub(crate) mod allocation;
 pub(crate) mod allocator;
 pub(crate) mod copy;
 pub(crate) mod lease;
+pub(crate) mod pinned;
 pub(crate) mod pool;
 pub mod private;
 pub(crate) mod vmm;

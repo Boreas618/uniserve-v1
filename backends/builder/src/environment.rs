@@ -137,12 +137,10 @@ impl Environment {
             return Ok(environment);
         }
 
-        // The project's own `.venv`, whatever environment the caller runs in: `uv run` names its
-        // own project's environment in `VIRTUAL_ENV`, and `UV_PROJECT_ENVIRONMENT` would move
-        // this project's.
-        // Bound `uv sync` to a wall-clock ceiling so a stalled network/registry fetch never hangs
-        // engine startup indefinitely, without introducing polling sleeps.
-        const SYNC_TIMEOUT: Duration = Duration::from_secs(600);
+        // Sync concurrency and timeout come from the canonical `BuilderConfig` schema.
+        let defaults = proto::config::BuilderConfig::default();
+        let concurrency = defaults.max_jobs.get();
+        let sync_timeout = defaults.timeout;
         let sync = |reinstall: &[String]| -> Result<()> {
             let mut command = Command::new(uv);
             command
@@ -155,8 +153,8 @@ impl Environment {
                 )
                 .env_remove("VIRTUAL_ENV")
                 .env_remove("UV_PROJECT_ENVIRONMENT")
-                .env("RAYON_NUM_THREADS", "4")
-                .env("UV_CONCURRENT_INSTALLS", "4")
+                .env("RAYON_NUM_THREADS", concurrency.to_string())
+                .env("UV_CONCURRENT_INSTALLS", concurrency.to_string())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
             // SAFETY: `lower_child_priority` executes only async-signal-safe Linux syscalls
@@ -179,7 +177,7 @@ impl Environment {
             std::thread::spawn(move || {
                 let _ = tx.send(child.wait_with_output());
             });
-            let synced = match rx.recv_timeout(SYNC_TIMEOUT) {
+            let synced = match rx.recv_timeout(sync_timeout) {
                 Ok(output) => output.map_err(|error| {
                     missing(format!(
                         "the compile environment cannot be created: waiting for {} failed \
@@ -196,7 +194,7 @@ impl Environment {
                         "{} sync --locked --project {} timed out after {}s",
                         uv.display(),
                         project.display(),
-                        SYNC_TIMEOUT.as_secs()
+                        sync_timeout.as_secs()
                     )));
                 }
             };
@@ -292,11 +290,12 @@ impl Environment {
     /// [`Error::Toolchain`] naming why the environment cannot describe itself: its program
     /// cannot be run, fails, runs past its limits, or prints no description.
     pub fn describe(&self) -> Result<Toolchain> {
+        let defaults = proto::config::BuilderConfig::default();
         let missing = |message: String| Error::Toolchain {
             kind: None,
             message,
         };
-        let described = Child::new(&self.program, DESCRIBE_TIMEOUT, DESCRIBE_MEMORY)
+        let described = Child::new(&self.program, defaults.timeout, defaults.peak_memory.triton)
             .args(["toolchain", "--json"])
             .stdout(Sink::Capture)
             .stderr(Sink::Capture)
@@ -355,14 +354,6 @@ impl Environment {
             .args(["-m", "hlse_compile", "compile"])
     }
 }
-
-/// The wall-clock limit of describing the environment: its program imports the environment's
-/// compilers once, which takes seconds.
-const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// The memory limit of describing the environment, whose program imports Triton, the CuTe DSL
-/// and the CUDA bindings.
-const DESCRIBE_MEMORY: u64 = 8 << 30;
 
 /// A toolchain entry of the environment's description: what the host has, or why it has none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

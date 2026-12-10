@@ -290,12 +290,6 @@ pub(crate) mod readback {
     pub(crate) struct Readback {
         device: DeviceId,
         turns: Vec<Turn>,
-        /// Superseded page-locked buffers retained until the next quiescent generation boundary
-        /// ([`Self::drain_retired`] followed by `platform::reclaim::flush()`) or runner shutdown so
-        /// serving steps never invoke `cuMemFreeHost` on `cuda-reclaim` while another TP rank is
-        /// inside an NCCL collective (which would AB-BA deadlock with `cuMemHostAlloc` on the CUDA
-        /// driver memory lock).
-        retired: Vec<Arc<PinnedBuffer>>,
         /// Recycled timing CUDA events used to measure per-batch `gpu_exec` and `inter_step_gap`
         /// without `cuEventCreate`/`cuEventDestroy` churn on the hot path.
         timing_pool: Vec<CudaEvent>,
@@ -407,7 +401,6 @@ pub(crate) mod readback {
             Self {
                 device,
                 turns: Vec::new(),
-                retired: Vec::new(),
                 timing_pool: Vec::new(),
                 last_step_end: None,
             }
@@ -456,22 +449,6 @@ pub(crate) mod readback {
             let since_launch_s = landed.saturating_duration_since(launch_done).as_secs_f64();
             let queue_delay_s = (since_launch_s - gpu_exec_s).max(0.0);
             Some((queue_delay_s, gpu_exec_s, inter_step_gap_s))
-        }
-
-        /// Whether any retired page-locked turn buffers are waiting for a quiescent boundary drain.
-        pub(crate) fn has_retired(&self) -> bool {
-            !self.retired.is_empty()
-        }
-
-        /// Drops superseded page-locked turn buffers retained from earlier growths, returning the
-        /// number of buffers released.
-        ///
-        /// Call only inside a quiescent batch boundary (zero NCCL collectives in flight), followed by
-        /// `platform::reclaim::flush()`.
-        pub(crate) fn drain_retired(&mut self) -> usize {
-            let count = self.retired.len();
-            self.retired.clear();
-            count
         }
 
         /// Issues the copy of `outputs`, device tensors in contiguous memory, to a free turn on
@@ -564,15 +541,11 @@ pub(crate) mod readback {
                 .as_ref()
                 .map_or(0, |memory| memory.len());
             if bytes > held {
-                // Retain the old page-locked buffer until the next quiescent generation boundary
-                // (`drain_retired` + `platform::reclaim::flush()`): `cuMemFreeHost` synchronizes the
-                // device under the CUDA driver lock and AB-BA deadlocks with TP ranks executing NCCL
-                // collectives and another rank calling `cuMemHostAlloc`. Geometric power-of-two sizing
-                // bounds total retained memory below the final buffer's size between boundaries.
+                // `PinnedBuffer` sub-allocates from the process-lifetime pinned slab pool;
+                // replacing the previous buffer returns its range in O(1) without calling
+                // `cuMemFreeHost`.
                 let grown = Arc::new(PinnedBuffer::new(self.device, bytes.next_power_of_two())?);
-                if let Some(old) = self.turns[turn].memory.replace(grown) {
-                    self.retired.push(old);
-                }
+                self.turns[turn].memory = Some(grown);
             }
             Ok(turn)
         }
