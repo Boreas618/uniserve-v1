@@ -1,46 +1,54 @@
-//! Each GPU's CUDA context, held only while the Transfer Server has work on
-//! the GPU, and reserved in the GPU's quotas only while held.
+//! Each GPU's CUDA context, kept resident across work on the GPU and reserved
+//! in the GPU's quotas only while retained.
 //!
 //! A primary context takes device storage whether or not anything runs in it
 //! (the host's calibration states how much on each GPU), and the Transfer
-//! Server runs on every host with a Storage Server, so it holds a context only
-//! for the work that needs one, as an update's preparation does:
+//! Server runs on every host with a Storage Server, so its context lifecycle
+//! is driven purely by active execution holds and explicit Storage Server
+//! release/shutdown events — hardware-agnostic across both Fabric and
+//! non-Fabric GPUs, with zero idle timers:
 //!
-//! - A [`Hold`] is a claim on one GPU, counted per GPU, and taking or
-//!   dropping one waits for no CUDA call and no quota. Every piece of a
-//!   task holds the GPUs it reads, writes or runs on; a GPU copy thread holds its
-//!   GPU while its thread runs; an exposure to another host holds the GPU of
-//!   each device allocation it exposes, until that host ends it.
-//!   An explicit transfer session also holds its operation's GPUs between
-//!   tasks, until its client closes the session or disconnects, and starts
-//!   each GPU's session as it opens, on a thread of its own
-//!   ([`Contexts::hold_started`]): its client opens it ahead of copies whose
-//!   latency counts (an epoch update's switch), so that none of them waits
-//!   for a context to start.
+//! - A [`Hold`] is an active execution claim on one GPU (`holders`), counted
+//!   per GPU, and taking or dropping one waits for no CUDA call and no quota.
+//!   Every piece of a task holds the GPUs it reads, writes or runs on; an
+//!   allocator job holds its GPU; a GPU copy thread holds its GPU while its
+//!   thread runs; an exposure to another host holds the GPU of each device
+//!   allocation it exposes, until that host ends it. An explicit transfer
+//!   session also holds its operation's GPUs between tasks, until its client
+//!   closes the session or disconnects, and starts each GPU's session as it
+//!   opens, on a thread of its own ([`Contexts::hold_started`]). While
+//!   `holders > 0`, the GPU's session cannot close.
 //! - The first use of a GPU under its holds starts a [`Session`]
 //!   ([`Slot::retain`]): the context is reserved in every quota of the
 //!   GPU, at the bytes the Transfer Server measured it at when it started,
-//!   and then the GPU's primary context is retained. A quota that has no
-//!   room for it refuses the reservation, and the use fails, so a quota never
-//!   passes its quota for the context. Everything the Transfer Server
-//!   creates in the context lives in the session or under one of its holds:
-//!   device mappings of the server's allocations, host allocations
-//!   registered for the GPU's copy engines, the RDMA registrations of device
-//!   storage this host's own READs and WRITEs with another host take, and the
-//!   copy threads' streams and events. Those streams are transient
-//!   (`platform::Stream::transient`): a stream the platform kept idle for
-//!   reuse would retain the context past its session. An exposure to another host registers
-//!   its ranges apart and holds them itself, until the server ends it
-//!   ([`super::network::Exposure`]): none of them stays in the session, or
-//!   usable by another host, past the exposure.
-//! - When the last hold of a GPU ends, its session closes ([`Slot::release`]):
-//!   the registrations, then the mappings, then the context are released,
-//!   the process waits for the driver calls it deferred (`platform::reclaim`),
-//!   so that the driver destroyed the context and NVML lists the process on
-//!   the GPU no more, and then the reservation ends. The next hold that uses the
-//!   GPU starts a new session. A release waits for the driver, so the main
-//!   thread hands the holds it ends to the contexts' release thread
-//!   ([`Contexts::release`]), which drops them in turn.
+//!   and then the GPU's primary context is retained. Once retained, the
+//!   session stays resident across idle gaps between consecutive RPCs
+//!   (`Event::Allocate`, `Event::AllocateBatch`, `Event::Task`,
+//!   `Event::Register`) on every GPU (Fabric and non-Fabric alike) with one
+//!   retain and zero spurious context/RDMA teardown-rebuilds. Everything the
+//!   Transfer Server creates in the context lives in the session or under one
+//!   of its holds: device mappings of the server's allocations, host
+//!   allocations registered for the GPU's copy engines, the RDMA registrations
+//!   of device storage this host's own READs and WRITEs with another host
+//!   take, and the copy threads' streams and events. Those streams are
+//!   transient (`platform::Stream::transient`): a stream the platform kept
+//!   idle for reuse would retain the context past its session. An exposure to
+//!   another host registers its ranges apart and holds them itself, until the
+//!   server ends it ([`super::network::Exposure`]): none of them stays in the
+//!   session, or usable by another host, past the exposure.
+//! - A GPU's session closes immediately via `hlse-transfer-release`
+//!   ([`Slot::release`]) and settles `StorageTag::TransferContext = 0` only on
+//!   explicit release events once `holders == 0`:
+//!   1. The Storage Server sends `Event::Reclaim` (`Contexts::request_release`),
+//!      either because all non-`TransferContext` storage/reservations/work on
+//!      that GPU ended (guaranteeing `0 MiB` on stop across all GPU types) or
+//!      because GPU quota/device memory pressure needs the ~715 MiB primary
+//!      context headroom;
+//!   2. Process shutdown (`Contexts::begin_shutdown` / `Contexts::drop`).
+//!
+//!   Closing releases the registrations, then the mappings, then the context,
+//!   waits for deferred driver calls (`platform::reclaim::flush`), and settles
+//!   the reservation to 0.
 //!
 //! - A peer's staging on a GPU ([`super::staging`]) is device storage the Transfer Server
 //!   creates for that peer alone, so its bytes count in every quota of the GPU too, as
@@ -226,8 +234,9 @@ impl Contexts {
                     stopping: Arc::clone(&stopping),
                     state: Mutex::new(State {
                         holders: 0,
+                        release_requested: false,
                         session: None,
-                        changing: false,
+                        phase: Phase::Idle,
                         queued_for_release: false,
                     }),
                     changed: Condvar::new(),
@@ -308,6 +317,29 @@ impl Contexts {
         Ok(hold)
     }
 
+    /// Requests an explicit release of `device`'s CUDA primary context once all active [`Hold`]s
+    /// end (`holders == 0`), triggered by Storage Server `Event::Reclaim` either when the GPU has
+    /// no remaining non-`TransferContext` usage/work or under quota/device memory pressure.
+    ///
+    /// If no session is currently retained or retaining (e.g. already released or already closing),
+    /// this is a no-op so a stale release signal never poisons a later session.
+    pub(super) fn request_release(&self, device: DeviceId) {
+        let Some(slot) = self.slots.iter().find(|slot| slot.gpu.device == device) else {
+            return;
+        };
+        let enqueue = {
+            let mut state = slot.lock();
+            if state.session.is_none() && state.phase != Phase::Retaining {
+                return;
+            }
+            state.release_requested = true;
+            slot.should_enqueue_release(&mut state)
+        };
+        if enqueue {
+            slot.enqueue_release();
+        }
+    }
+
     /// Drop what every live session made for the allocation `id`: the server
     /// took it back and no piece copies it any more.
     pub(super) fn forget(&self, id: u64) {
@@ -339,12 +371,27 @@ pub(super) struct Slot {
     staging: Mutex<u64>,
 }
 
+/// In-flight out-of-lock lifecycle transition for a GPU [`Slot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// No retain or release is currently running outside the slot lock.
+    Idle,
+    /// A thread holding a [`Hold`] is currently running [`Slot::retain`].
+    Retaining,
+    /// `hlse-transfer-release` (or shutdown) is currently running [`Slot::release`].
+    Releasing,
+}
+
 struct State {
+    /// Active execution pins ([`Hold`]). While `holders > 0`, the session cannot close.
     holders: usize,
+    /// Explicit release flag (`Event::Reclaim` from Storage Server on empty GPU or memory
+    /// pressure); once `holders == 0`, closes the session immediately and resets.
+    release_requested: bool,
     session: Option<Arc<Session>>,
     /// Whether a session is starting or closing, outside the lock: its
     /// reservation waits for the server, and its release for the driver.
-    changing: bool,
+    phase: Phase,
     /// Whether this slot is currently queued in `release_queue` awaiting `release_if_idle`.
     queued_for_release: bool,
 }
@@ -352,6 +399,32 @@ struct State {
 impl Slot {
     fn lock(&self) -> MutexGuard<'_, State> {
         ::service::lock(&self.state)
+    }
+
+    /// Whether an idle session on this slot should tear down now: `holders == 0` and either
+    /// Storage Server requested explicit release (empty GPU or memory pressure) or the Transfer
+    /// Server is shutting down.
+    fn should_release(&self, state: &State) -> bool {
+        state.holders == 0 && (state.release_requested || self.stopping.load(Ordering::Acquire))
+    }
+
+    /// Marks this slot queued if it should release an active session and is not already queued.
+    fn should_enqueue_release(&self, state: &mut State) -> bool {
+        if self.should_release(state) && state.session.is_some() && !state.queued_for_release {
+            state.queued_for_release = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn enqueue_release(self: &Arc<Self>) {
+        let (lock, cv) = &*self.release_queue;
+        let mut queue = ::service::lock(lock);
+        if !queue.closed {
+            queue.pending.push_back(Arc::clone(self));
+            cv.notify_one();
+        }
     }
 
     /// The session, started when there is none. One session starts or
@@ -372,21 +445,24 @@ impl Slot {
             if let Some(session) = &state.session {
                 return Ok(Arc::clone(session));
             }
-            if !state.changing {
+            if state.phase == Phase::Idle {
                 break;
             }
             state = ::service::wait(&self.changed, state);
         }
-        state.changing = true;
+        state.phase = Phase::Retaining;
         drop(state);
 
         // The caller's hold keeps the slot's holders above 0 meanwhile, so
         // no close runs beside the start.
         let started = start();
         let mut state = self.lock();
-        state.changing = false;
+        state.phase = Phase::Idle;
         if let Ok(session) = &started {
             state.session = Some(Arc::clone(session));
+        } else {
+            // No session exists after a failed retain; clear any pressure flag targeting it.
+            state.release_requested = false;
         }
         drop(state);
         self.changed.notify_all();
@@ -545,32 +621,35 @@ impl Slot {
     }
 
     /// Runs on `hlse-transfer-release` (or during final `Contexts::drop`) to tear down an idle
-    /// GPU session when `holders == 0`. Returns immediately if a new hold arrived meanwhile.
+    /// GPU session when [`Self::should_release`] holds. Returns immediately if a new hold arrived
+    /// meanwhile or passive ownership still keeps the context resident without pressure.
     fn release_if_idle(&self) {
         let session = {
             let mut state = self.lock();
             state.queued_for_release = false;
             loop {
-                if state.holders > 0 {
+                if !self.should_release(&state) {
                     return;
                 }
-                if !state.changing {
+                if state.phase == Phase::Idle {
                     break;
                 }
                 state = ::service::wait(&self.changed, state);
             }
-            if state.holders > 0 {
+            if !self.should_release(&state) {
                 return;
             }
             let Some(session) = state.session.take() else {
+                state.release_requested = false;
                 return;
             };
-            state.changing = true;
+            state.release_requested = false;
+            state.phase = Phase::Releasing;
             session
         };
         let stopping = self.stopping.load(Ordering::Acquire);
         self.release(&session, stopping);
-        self.lock().changing = false;
+        self.lock().phase = Phase::Idle;
         self.changed.notify_all();
     }
 
@@ -654,20 +733,10 @@ impl Drop for Guard {
         let enqueue = {
             let mut state = self.slot.lock();
             state.holders -= 1;
-            if state.holders == 0 && state.session.is_some() && !state.queued_for_release {
-                state.queued_for_release = true;
-                true
-            } else {
-                false
-            }
+            self.slot.should_enqueue_release(&mut state)
         };
         if enqueue {
-            let (lock, cv) = &*self.slot.release_queue;
-            let mut queue = ::service::lock(lock);
-            if !queue.closed {
-                queue.pending.push_back(Arc::clone(&self.slot));
-                cv.notify_one();
-            }
+            self.slot.enqueue_release();
         }
     }
 }
@@ -1071,9 +1140,11 @@ mod tests {
         assert!(contexts.slots[0].lock().session.is_some());
 
         // Dropping the last hold on the SAME thread that owns `receiver` (simulating the Transfer
-        // Server main thread in `Event::PeerEnded` or `transfer()`) MUST return immediately
-        // without blocking on `WindowBegin`, then let this same thread service `WindowBegin` and
-        // `WindowEnd(0)` cleanly.
+        // Server main thread in `Event::PeerEnded` or `transfer()`) keeps the session warm until
+        // an explicit release (`Event::Reclaim`), which MUST return immediately without blocking
+        // on `WindowBegin`, then let this same thread service `WindowBegin` and `WindowEnd(0)`.
+        contexts.request_release(DeviceId(0));
+        assert!(contexts.slots[0].lock().session.is_some());
         drop(hold_b);
         let msg = receiver
             .recv_timeout(std::time::Duration::from_secs(2))
@@ -1357,5 +1428,229 @@ mod tests {
             vec![(gpu1, 715_128_832), (gpu0, 715_128_832)],
             "GPU 1 must complete WindowEnd before GPU 0 unblocks"
         );
+    }
+
+    #[test]
+    fn sequential_short_holds_keep_context_warm_with_single_retain_until_explicit_release() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (_reader, writer) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let gpu0 = [31u8; 16];
+        let measured = 715_128_832_u64;
+        let contexts = Contexts::new(
+            vec![GpuContext {
+                device: DeviceId(0),
+                uuid: gpu0,
+                total: 8 << 30,
+                context_bytes: measured,
+                read_only_registration: false,
+            }],
+            Reservations {
+                sender,
+                wake: Arc::new(writer),
+            },
+        )
+        .unwrap();
+
+        let slot = Arc::clone(&contexts.slots[0]);
+        let retains = Arc::new(AtomicUsize::new(0));
+        let retains_for_retain = Arc::clone(&retains);
+        let make_session = move |device: DeviceId, read_only_registration: bool| {
+            retains_for_retain.fetch_add(1, Ordering::AcqRel);
+            Ok((
+                Arc::new(Session {
+                    device,
+                    read_only_registration,
+                    live: Mutex::new(None),
+                }),
+                measured,
+                0,
+                measured,
+            ))
+        };
+
+        // First hold retains the context (representing either a Fabric or non-Fabric GPU).
+        let first_hold = contexts.hold(DeviceId(0)).unwrap();
+        let slot_for_retain = Arc::clone(&slot);
+        let retain_thread = std::thread::spawn(move || {
+            slot_for_retain.session_with(|| slot_for_retain.retain_with(make_session))
+        });
+
+        match receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("initial retain must issue WindowBegin")
+        {
+            Reservation::WindowBegin { gpu, response } => {
+                assert_eq!(gpu, gpu0);
+                response.send(Ok(())).unwrap();
+            }
+            _ => panic!("expected WindowBegin for initial retain"),
+        }
+        match receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("initial retain must issue WindowEnd")
+        {
+            Reservation::WindowEnd {
+                gpu,
+                bytes,
+                response,
+                ..
+            } => {
+                assert_eq!((gpu, bytes), (gpu0, measured));
+                response.unwrap().send(Ok(())).unwrap();
+            }
+            _ => panic!("expected WindowEnd for initial retain"),
+        }
+        let first_session = retain_thread.join().unwrap().unwrap();
+        drop(first_hold);
+
+        // Five consecutive short `Hold`s reuse the exact same session with zero releases and
+        // zero additional retains (hardware-agnostic across Fabric and non-Fabric GPUs).
+        for _ in 0..5 {
+            let hold = contexts.hold(DeviceId(0)).unwrap();
+            let reused = slot
+                .session_with(|| panic!("warm resident context must not re-retain"))
+                .unwrap();
+            assert!(Arc::ptr_eq(&first_session, &reused));
+            drop(hold);
+        }
+        assert_eq!(retains.load(Ordering::Acquire), 1);
+        assert!(slot.lock().session.is_some());
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "no release RPC may fire across consecutive short holds before explicit release"
+        );
+
+        // Explicit release (empty-GPU or memory-pressure `Event::Reclaim`) while `holders == 0`
+        // releases immediately and settles `StorageTag::TransferContext = 0`.
+        contexts.request_release(DeviceId(0));
+        match receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("explicit release must trigger WindowBegin")
+        {
+            Reservation::WindowBegin { gpu, response } => {
+                assert_eq!(gpu, gpu0);
+                response.send(Ok(())).unwrap();
+            }
+            _ => panic!("expected WindowBegin for explicit release"),
+        }
+        match receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("explicit release must settle TransferContext to 0")
+        {
+            Reservation::WindowEnd {
+                gpu, tag, bytes, ..
+            } => {
+                assert_eq!((gpu, tag, bytes), (gpu0, StorageTag::TransferContext, 0));
+            }
+            _ => panic!("expected WindowEnd(TransferContext, 0)"),
+        }
+        assert!(slot.lock().session.is_none());
+
+        drop(slot);
+        drop(contexts);
+    }
+
+    #[test]
+    fn explicit_release_evicts_idle_context_defers_while_held_and_ignores_stale_requests() {
+        let (_reader, writer) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let gpu0 = [32u8; 16];
+        let contexts = Contexts::new(
+            vec![GpuContext {
+                device: DeviceId(0),
+                uuid: gpu0,
+                total: 8 << 30,
+                context_bytes: 512 << 20,
+                read_only_registration: false,
+            }],
+            Reservations {
+                sender,
+                wake: Arc::new(writer),
+            },
+        )
+        .unwrap();
+
+        let slot = Arc::clone(&contexts.slots[0]);
+
+        // Helper: install a fresh session and await its async release settlement to 0.
+        let install_session = |slot: &Slot| {
+            slot.lock().session = Some(Arc::new(Session {
+                device: DeviceId(0),
+                read_only_registration: false,
+                live: Mutex::new(None),
+            }));
+        };
+        let expect_release_to_zero = |rx: &mpsc::Receiver<Reservation>| {
+            match rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("expected async WindowBegin")
+            {
+                Reservation::WindowBegin { gpu, response } => {
+                    assert_eq!(gpu, gpu0);
+                    response.send(Ok(())).unwrap();
+                }
+                _ => panic!("expected WindowBegin"),
+            }
+            match rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("expected async WindowEnd(0)")
+            {
+                Reservation::WindowEnd {
+                    gpu, tag, bytes, ..
+                } => {
+                    assert_eq!((gpu, tag, bytes), (gpu0, StorageTag::TransferContext, 0));
+                }
+                _ => panic!("expected WindowEnd(TransferContext, 0)"),
+            }
+        };
+
+        // 1) Idle (`holders == 0`): explicit release tears down immediately and settles to 0.
+        install_session(&slot);
+        contexts.request_release(DeviceId(0));
+        expect_release_to_zero(&receiver);
+        assert!(slot.lock().session.is_none());
+        assert!(!slot.lock().release_requested);
+
+        // 2) Stale release when no session is held must NOT poison a subsequent session.
+        contexts.request_release(DeviceId(0));
+        assert!(!slot.lock().release_requested);
+        let warm_hold = contexts.hold(DeviceId(0)).unwrap();
+        install_session(&slot);
+        drop(warm_hold);
+        assert!(slot.lock().session.is_some());
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "subsequent session must stay warm after earlier stale release"
+        );
+
+        // 3) Active `Hold` (`holders == 1`): explicit release defers teardown until `Hold` drops,
+        //    then releases immediately and settles to 0.
+        let active_hold = contexts.hold(DeviceId(0)).unwrap();
+        contexts.request_release(DeviceId(0));
+        assert!(slot.lock().session.is_some());
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "explicit release must never tear down an actively held session"
+        );
+        drop(active_hold);
+        expect_release_to_zero(&receiver);
+        assert!(slot.lock().session.is_none());
+
+        drop(slot);
+        drop(contexts);
     }
 }

@@ -59,7 +59,7 @@ pub(super) struct Pending {
     alloc: PendingAlloc,
     client: ClientId,
     request: u64,
-    gpu: [u8; 16],
+    pub(super) gpu: [u8; 16],
     settlement_retries: u8,
 }
 
@@ -317,16 +317,32 @@ impl Server {
             Reserver::Worker { .. } => self.proc_caller(id),
             Reserver::Transfer => super::reclaim::Caller::Host,
         };
-        if raises_bytes > 0
-            && (self.must_queue_on(location, owner)
-                || self.compute_shortfall(caller, location, raises_bytes, in_quota, limit) > 0)
-        {
+        let current_limit = match &reserver {
+            Reserver::Worker { deployment, .. } => self
+                .store
+                .names
+                .find_deployment(deployment)
+                .and_then(|dep| self.store.ledger.quota(dep, location).limit),
+            Reserver::Transfer => None,
+        };
+        let tightens_limit = match (limit, current_limit) {
+            (Some(proposed), Some(existing)) => proposed < existing,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let quota_in_scope = in_quota || tightens_limit;
+        let shortfall = if raises_bytes > 0 || tightens_limit {
+            self.compute_shortfall(caller, location, raises_bytes, quota_in_scope, limit)
+        } else {
+            0
+        };
+        if (raises_bytes > 0 && self.must_queue_on(location, owner)) || shortfall > 0 {
             if let Some(held) = self.try_enqueue_admission(
                 (id, request_id),
                 owner,
                 caller,
                 location,
-                (raises_bytes, in_quota),
+                (raises_bytes, quota_in_scope),
                 super::reclaim::Waiter::Quota {
                     reserver: reserver.clone(),
                     gpu,
@@ -339,9 +355,7 @@ impl Server {
             ) {
                 return Ok(held);
             }
-            if self.pending_derive_rounding(location) > 0
-                && self.compute_shortfall(caller, location, raises_bytes, in_quota, limit) > 0
-            {
+            if raises_bytes > 0 && self.pending_derive_rounding(location) > 0 && shortfall > 0 {
                 return Err((
                     ErrorKind::Quota,
                     format!(
@@ -365,13 +379,15 @@ impl Server {
                 }
                 Ok(handling)
             }
-            Err(ReserveError::Reclaimable((ErrorKind::Quota, msg))) if raises_bytes > 0 => {
+            Err(ReserveError::Reclaimable((ErrorKind::Quota, msg)))
+                if raises_bytes > 0 || tightens_limit =>
+            {
                 if let Some(held) = self.try_enqueue_admission(
                     (id, request_id),
                     owner,
                     caller,
                     location,
-                    (raises_bytes, in_quota),
+                    (raises_bytes, quota_in_scope),
                     super::reclaim::Waiter::Quota {
                         reserver,
                         gpu,
@@ -732,8 +748,12 @@ impl Server {
                 // Zero-shortfall single-epoch KV segment growth arriving behind a transient
                 // measurement window or queue falls through to `ReclaimQueue` FIFO wait (`#334`);
                 // any other non-reclaimable allocation runs immediately and returns the standard
-                // quota refusal if it exceeds the limit.
+                // quota refusal if it exceeds the limit (while asking an idle Transfer Server to
+                // release its primary context so subsequent grows see the reclaimed headroom).
                 if shortfall > 0 || !self.must_queue_on(location_id, owner) {
+                    if shortfall > 0 {
+                        self.request_transfer_context_release(location_id, shortfall);
+                    }
                     return self.try_allocate_immediate(
                         (id, request),
                         location,

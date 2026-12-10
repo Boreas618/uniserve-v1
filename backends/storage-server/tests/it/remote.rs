@@ -522,15 +522,25 @@ mod device {
         peer.unexpose(exposure, false).unwrap();
         assert_eq!(reserved(&mut head, ::storage::StorageTag::Staging), staged);
 
-        // Once the peer's connection ends, its staging and GPU context are released promptly.
+        // Once the peer's connection ends, its staging is released promptly; once the source
+        // worker and its live device storage also retire, the GPU context is released as well.
         drop(peer);
+        let mut source = Some((_source, source_worker));
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         while reserved(&mut head, ::storage::StorageTag::Staging) > 0
             || reserved(&mut head, ::storage::StorageTag::TransferContext) > 0
         {
+            if reserved(&mut head, ::storage::StorageTag::Staging) == 0
+                && let Some((storage, worker)) = source.take()
+            {
+                drop(storage);
+                drop(worker);
+                head.unclaim(0, vec![scope("text", 0)]).unwrap();
+                continue;
+            }
             assert!(
                 Instant::now() < deadline,
-                "the quota still reserves the peer's staging or the context after the peer left"
+                "the quota still reserves the peer's staging or the context after retirement"
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
