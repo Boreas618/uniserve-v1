@@ -132,6 +132,13 @@ pub enum CaptureInput {
     FailReadiness { generation: GenId },
     /// Forget readiness tracking after `generation` commits.
     ForgetReadiness { generation: GenId },
+    /// Reversibly pause asynchronous cold captures for generations strictly older than `below`
+    /// while `below` prepares or runs on trial.
+    PauseCold { below: GenId },
+    /// Resume asynchronous cold captures after rollback (`commit == false`, lifting a matching
+    /// `paused_below == Some(generation)`) or commit (`commit == true`, advancing `committed_gen`
+    /// to at least `generation` and lifting any pause `<= generation`).
+    ResumeCold { generation: GenId, commit: bool },
 }
 
 /// Outputs emitted by [`CaptureCoordinator`] as a [`Machine`].
@@ -163,6 +170,13 @@ pub struct CaptureCoordinator {
     /// Lower bound on generations permitted to run background captures (raised by
     /// `cancel_background_older_than(next)`).
     pub min_bg_gen: GenId,
+    /// Reversible cold-capture pause watermark set by `pause_cold(below)` for `g < below` and
+    /// cleared by `resume_cold(generation, false)` on rollback/prepare-failure or
+    /// `resume_cold(generation, true)` on commit.
+    pub paused_below: Option<GenId>,
+    /// Permanent minimum generation eligible for asynchronous cold capture, advanced monotonically
+    /// by `resume_cold(generation, true)` on commit.
+    pub committed_gen: GenId,
     /// Lower bound below which every non-zero generation (`1 <= g < drained_below`) is retired,
     /// background-cancelled, and confirmed completely drained of capture-thread leases.
     pub drained_below: GenId,
@@ -222,6 +236,17 @@ impl CaptureCoordinator {
     /// Spec predicate: whether generation `g` is completely drained of capture-thread leases.
     pub closed spec fn spec_is_drained(&self, g: GenId) -> bool {
         self.spec_below_drained(g) || self.drained.dom_spec().contains(g)
+    }
+
+    /// Spec predicate: whether asynchronous cold capture for generation `g` is currently blocked
+    /// (below the committed floor, retired, or reversibly paused below a preparing generation).
+    pub closed spec fn spec_is_cold_blocked(&self, g: GenId) -> bool {
+        g < self.committed_gen
+            || self.spec_is_retired(g)
+            || match self.paused_below {
+                Some(next) => g < next,
+                None => false,
+            }
     }
 
     /// Spec invariant: no background-cancelled generation has any entry in `stash`.
@@ -306,6 +331,8 @@ impl CaptureCoordinator {
             completed: DenseMap::new(),
             bg_cancelled: DenseMap::new(),
             min_bg_gen: 0,
+            paused_below: None,
+            committed_gen: 0,
             drained_below: 1,
             retired: DenseMap::new(),
             pending_drains: Vec::new(),
@@ -442,6 +469,109 @@ impl CaptureCoordinator {
     {
         (generation > 0 && generation < self.drained_below)
             || self.retired.contains_key(&generation)
+    }
+
+    /// Whether asynchronous cold capture for `generation` is currently blocked (permanently
+    /// superseded below `committed_gen`, retired, or reversibly paused below `paused_below`).
+    pub fn is_cold_blocked(&self, generation: GenId) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res <==> self.spec_is_cold_blocked(generation),
+    {
+        if generation < self.committed_gen || self.is_retired(generation) {
+            return true;
+        }
+        match self.paused_below {
+            Some(next) => generation < next,
+            None => false,
+        }
+    }
+
+    /// Reversibly pauses asynchronous cold captures for all generations strictly older than
+    /// `below` (preserving any higher active pause watermark).
+    pub fn pause_cold(&mut self, below: GenId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).committed_gen == old(self).committed_gen,
+            match final(self).paused_below {
+                Some(p) => p >= below && match old(self).paused_below {
+                    Some(prev) => p == (if prev >= below { prev } else { below }),
+                    None => p == below,
+                },
+                None => false,
+            },
+            forall|g: GenId| g < below ==> final(self).spec_is_cold_blocked(g),
+            forall|g: GenId|
+                old(self).spec_is_cold_blocked(g) ==> final(self).spec_is_cold_blocked(g),
+    {
+        let next = match self.paused_below {
+            Some(cur) if cur >= below => cur,
+            _ => below,
+        };
+        self.paused_below = Some(next);
+    }
+
+    /// Resumes asynchronous cold captures after rollback (`commit == false`) or commit
+    /// (`commit == true`).
+    ///
+    /// - When `commit == true`: monotonically advances `committed_gen` to at least `generation`
+    ///   (permanently blocking cold capture for all `g < generation`) and lifts any pause
+    ///   watermark `<= generation`.
+    /// - When `commit == false`: clears `paused_below` if and only if it matches
+    ///   `Some(generation)`, restoring cold-capture eligibility for every non-retired generation
+    ///   `>= committed_gen`.
+    ///
+    /// Returns `true` when an active `paused_below` watermark was lifted.
+    pub fn resume_cold(&mut self, generation: GenId, commit: bool) -> (resumed: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            commit ==> (
+                final(self).committed_gen >= generation
+                    && final(self).committed_gen >= old(self).committed_gen
+                    && (forall|g: GenId| g < generation ==> final(self).spec_is_cold_blocked(g))
+                    && match final(self).paused_below {
+                        Some(p) => p > generation,
+                        None => true,
+                    }
+            ),
+            !commit ==> (
+                final(self).committed_gen == old(self).committed_gen
+                    && (old(self).paused_below == Some(generation) ==> (
+                        resumed
+                            && final(self).paused_below.is_none()
+                            && (forall|g: GenId|
+                                g >= old(self).committed_gen && !old(self).spec_is_retired(g)
+                                    ==> !final(self).spec_is_cold_blocked(g))
+                    ))
+                    && (old(self).paused_below != Some(generation) ==> (
+                        !resumed && final(self).paused_below == old(self).paused_below
+                    ))
+            ),
+    {
+        if commit {
+            if generation > self.committed_gen {
+                self.committed_gen = generation;
+            }
+            match self.paused_below {
+                Some(p) if p <= generation => {
+                    self.paused_below = None;
+                    true
+                }
+                _ => false,
+            }
+        } else if self.paused_below == Some(generation) {
+            self.paused_below = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether `generation` has been completely drained of all capture-thread leases.
@@ -1921,6 +2051,32 @@ impl CaptureCoordinator {
             CaptureInput::ForgetReadiness { generation } => out == CaptureOutput::Ack
                 && !post.readiness_order.dom_spec().contains(generation)
                 && !post.readiness_failed.dom_spec().contains(generation),
+            CaptureInput::PauseCold { below } => out == CaptureOutput::Ack
+                && post.committed_gen == pre.committed_gen
+                && (forall|g: GenId| g < below ==> post.spec_is_cold_blocked(g))
+                && (forall|g: GenId|
+                    pre.spec_is_cold_blocked(g) ==> post.spec_is_cold_blocked(g)),
+            CaptureInput::ResumeCold { generation, commit } => out == CaptureOutput::Ack
+                && (commit ==> (
+                    post.committed_gen >= generation
+                        && post.committed_gen >= pre.committed_gen
+                        && (forall|g: GenId| g < generation ==> post.spec_is_cold_blocked(g))
+                        && match post.paused_below {
+                            Some(p) => p > generation,
+                            None => true,
+                        }
+                ))
+                && (!commit ==> (
+                    post.committed_gen == pre.committed_gen
+                        && (pre.paused_below == Some(generation) ==> (
+                            post.paused_below.is_none()
+                                && (forall|g: GenId|
+                                    g >= pre.committed_gen && !pre.spec_is_retired(g)
+                                        ==> !post.spec_is_cold_blocked(g))
+                        ))
+                        && (pre.paused_below != Some(generation)
+                            ==> post.paused_below == pre.paused_below)
+                )),
         }
     }
 
@@ -2005,6 +2161,14 @@ impl CaptureCoordinator {
                 self.forget_readiness(generation);
                 CaptureOutput::Ack
             }
+            CaptureInput::PauseCold { below } => {
+                self.pause_cold(below);
+                CaptureOutput::Ack
+            }
+            CaptureInput::ResumeCold { generation, commit } => {
+                let _ = self.resume_cold(generation, commit);
+                CaptureOutput::Ack
+            }
         }
     }
 }
@@ -2053,10 +2217,18 @@ impl Machine for CaptureCoordinator {
 
     fn take(&mut self, input: Self::Input) {
         let out = self.step(input);
+        let ghost post_step = *self;
         self.outputs.push_back(out);
         proof {
             assert(self.outputs.view().drop_last() =~= old(self).outputs.view());
             assert(self.outputs.view().last() == out);
+            assert forall|g: GenId|
+                #[trigger] self.spec_is_cold_blocked(g)
+                implies post_step.spec_is_cold_blocked(g) by {};
+            assert forall|g: GenId|
+                post_step.spec_is_cold_blocked(g)
+                implies #[trigger] self.spec_is_cold_blocked(g) by {};
+            assert(Self::spec_step_out(*old(self), *self, input, out));
         }
     }
 
