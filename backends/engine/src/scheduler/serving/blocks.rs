@@ -9,11 +9,11 @@ use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
-use super::super::Scheduler;
 use super::super::block_tracker::Pinning;
-use super::super::handoff::Moving;
+use super::super::handoff::{BlockRanges, ImportPhase, ImportTransfer, MoveStage};
 use super::super::probes::{BlockEvent, DEVICE};
 use super::super::types::Error;
+use super::super::{PendingImport, Scheduler};
 
 impl Scheduler {
     /// `Publish`: a `Commit` of each block under its key, the block's identity learned once every
@@ -278,15 +278,19 @@ impl Scheduler {
             }
         }
         // A move's commit of a copied block.
-        if let Some(moving) = self.handoff.moving.get_mut(owner)
-            && let Some(commit) = moving
-                .commits
+        if let Some(entry) = self.handoff.imports.get_mut(owner)
+            && let ImportPhase::Moving {
+                commits,
+                stage: MoveStage::Committing,
+                ..
+            } = &mut entry.phase
+            && let Some(commit) = commits
                 .iter_mut()
                 .find(|commit| commit.0 == *class && commit.1 == *at && commit.3.is_none())
         {
             let commit_key = commit.2;
             commit.3 = Some(identity);
-            let done = moving.commits.iter().all(|commit| commit.3.is_some());
+            let done = commits.iter().all(|commit| commit.3.is_some());
             if done {
                 self.moved(*owner);
             }
@@ -1269,6 +1273,18 @@ impl Scheduler {
     /// commit publishes ([`Scheduler::checkpoint`]).
     pub(super) fn import(&mut self, import: hlse_core::serving::Import) {
         let id = RequestId(import.request());
+        if self.serving.view(id.0).is_none() {
+            if let Some(owner) = self
+                .requests
+                .get(&id)
+                .and_then(|entry| entry.owner)
+                .map(|(owner, _)| owner)
+            {
+                self.release_adopted(owner);
+            }
+            self.take(import.failed());
+            return;
+        }
         let Some(entry) = self.requests.get(&id) else {
             self.count_import(None);
             self.take(import.failed());
@@ -1370,14 +1386,23 @@ impl Scheduler {
             transport,
             trace,
         };
-        self.handoff.importing.insert(
+        self.handoff.imports.insert(
             owner,
-            super::super::PendingImport {
-                token: import,
-                request,
-                began: self.clock.now(),
-                submitted_at: None,
-                needs,
+            PendingImport {
+                owner,
+                home: index,
+                lender: Some((lend.session, OwnerId(lend.owner))),
+                held: BlockRanges::default(),
+                phase: ImportPhase::Handoff {
+                    token: import,
+                    transfer: ImportTransfer {
+                        request,
+                        began: self.clock.now(),
+                        submitted_at: None,
+                        shortage_wait: false,
+                        needs,
+                    },
+                },
             },
         );
         self.submit_roomed_imports();
@@ -1440,12 +1465,15 @@ impl Scheduler {
         self.take(input);
     }
 
-    /// Per-arena byte sum of currently submitted in-flight imports.
+    /// Per-arena byte sum of currently submitted in-flight imports across both cross-replica
+    /// handoffs and intra-engine group migrations.
     fn in_flight_import_needs(&self) -> HashMap<u32, u64> {
         let mut in_flight: HashMap<u32, u64> = HashMap::new();
-        for pending in self.handoff.importing.values() {
-            if self.serving.is_import_submitted(pending.token.request()) {
-                for (&arena, &bytes) in &pending.needs {
+        for pending in self.handoff.imports.values() {
+            if let Some(transfer) = pending.transfer()
+                && transfer.submitted_at.is_some()
+            {
+                for (&arena, &bytes) in &transfer.needs {
                     *in_flight.entry(arena).or_insert(0) += bytes;
                 }
             }
@@ -1474,75 +1502,146 @@ impl Scheduler {
         needs
     }
 
-    /// Wakes shortage-parked imports and ready requests in `Serving` after an arena grows or pages
-    /// free so they are reconsidered on the next step.
+    /// Wakes shortage-parked imports (both cross-replica handoffs and intra-engine group moves)
+    /// and ready requests in `Serving` after an arena grows or pages free so they are reconsidered
+    /// on the next step.
     pub(in crate::scheduler) fn wake_short_imports(&mut self) {
+        for entry in self.handoff.imports.values_mut() {
+            if let Some(transfer) = entry.transfer_mut() {
+                transfer.shortage_wait = false;
+            }
+        }
         self.take(Input::WakeShortage { group: None });
         self.perform();
     }
 
-    /// Submits pending imports in `Serving::pending_import_order()` (most-progressed first) whose
-    /// target arenas hold their pages now, subtracting already-submitted in-flight imports so
-    /// dual-arena `rw` pipelines imports cleanly.
+    /// Submits pending room-gated imports (both cross-replica `Handoff` imports in
+    /// `Serving::pending_import_order()` and intra-engine `Moving` imports ordered most-progressed
+    /// first) whose target arenas hold their pages now, subtracting already-submitted in-flight
+    /// imports so dual-arena `rw` pipelines imports cleanly.
     ///
     /// - Any unsubmitted import (including one parked in `shortage_wait`) that has waited past
-    ///   `self.config.lease` is failed cleanly so it computes its prompt here and never pins
-    ///   `has_pending_imports()` (or blocks waiting non-continuations) forever.
-    /// - When a pending import's nominal needs exceed current `rw` room, asks the verified
-    ///   [`DualExpandPolicy`] to expand `kv_rw` (from `free_pool` or from `kv_ro` whenever `ro`
-    ///   holds more than its 1-segment floor).
+    ///   `self.config.lease` is failed cleanly so it never pins pending-import state or leaks
+    ///   lent source owners forever.
+    /// - When a pending import's nominal needs exceed current arena room, asks
+    ///   [`DualExpandPolicy`] to expand `kv_rw` (dual-arena) or evicts unheld cached blocks
+    ///   (single-arena) to relieve pressure.
     /// - When no `rw` expansion was just launched and no import is in flight on its arenas, a
-    ///   local cross-representation import still probes `BufferPool::import` so session-scoped
-    ///   `imported_sources` deduplication can land the import without waiting on nominal full
-    ///   size (and, if it genuinely falls short, `BufferPool` reclaims unheld `imported_sources`
-    ///   and `import_short` parks it via `Input::DeferShortage` with zero spin).
+    ///   local cross-representation handoff import still probes `BufferPool::import` so
+    ///   session-scoped `imported_sources` deduplication can land the import without waiting on
+    ///   nominal full size.
     pub(in crate::scheduler) fn submit_roomed_imports(&mut self) {
-        if !self.serving.has_pending_imports() {
+        if !self.serving.has_pending_imports() && !self.handoff.has_pending_transfers() {
             return;
         }
         let now = self.clock.now();
-        let mut expired: Vec<(u64, OwnerId)> = if let Some(lease) = self.policy.config.lease {
+        // Reclaim any unsubmitted cross-replica handoff whose request was cancelled while waiting
+        // for room or parked in `shortage_wait` (`Serving` defers `Output::Forget` until the
+        // `Import` token returns).
+        let mut cancelled_handoffs: Vec<(u64, OwnerId)> = self
+            .handoff
+            .imports
+            .iter()
+            .filter_map(|(&owner, pending)| match &pending.phase {
+                ImportPhase::Handoff { token, transfer }
+                    if transfer.submitted_at.is_none()
+                        && self.serving.view(token.request()).is_none() =>
+                {
+                    Some((token.request(), owner))
+                }
+                _ => None,
+            })
+            .collect();
+        cancelled_handoffs.sort_unstable_by_key(|&(req_id, _)| req_id);
+        let mut dropped_handoff = !cancelled_handoffs.is_empty();
+        for (_, owner) in cancelled_handoffs {
+            if let Some(pending) = self.handoff.imports.remove(&owner) {
+                if let ImportPhase::Handoff { token, .. } = pending.phase {
+                    self.release_adopted(owner);
+                    self.take(token.failed());
+                    self.perform();
+                } else {
+                    self.handoff.imports.insert(owner, pending);
+                }
+            }
+        }
+        let mut expired: Vec<(u64, OwnerId, bool)> = if let Some(lease) = self.policy.config.lease {
             self.handoff
-                .importing
+                .imports
                 .iter()
                 .filter_map(|(&owner, pending)| {
-                    let req_id = pending.token.request();
-                    (!self.serving.is_import_submitted(req_id)
-                        && now.saturating_duration_since(pending.began) >= lease)
-                        .then_some((req_id, owner))
+                    let transfer = pending.transfer()?;
+                    let req_id = pending.transfer_request_id()?;
+                    let is_move = matches!(pending.phase, ImportPhase::Moving { .. });
+                    let unsubmitted = if is_move {
+                        transfer.submitted_at.is_none()
+                    } else {
+                        !self.serving.is_import_submitted(req_id)
+                    };
+                    (unsubmitted && now.saturating_duration_since(transfer.began) >= lease)
+                        .then_some((req_id, owner, is_move))
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        expired.sort_unstable_by_key(|&(req_id, _)| req_id);
-        let expired_any = !expired.is_empty();
-        for (req_id, owner) in expired {
-            if let Some(pending) = self.handoff.importing.remove(&owner) {
-                let waited_ms = now.saturating_duration_since(pending.began).as_millis() as u64;
-                tracing::warn!(
-                    request = req_id,
-                    waited_ms,
-                    "an import waited past the lend lease for room: the request computes its \
-                     prompt here"
-                );
-                self.count_import(None);
-                self.release_adopted(owner);
-                self.take(pending.token.failed());
-                self.perform();
+        expired.sort_unstable_by_key(|&(req_id, _, _)| req_id);
+        for (req_id, owner, is_move) in expired {
+            if is_move {
+                if let Some(waited_ms) = self
+                    .handoff
+                    .imports
+                    .get(&owner)
+                    .and_then(PendingImport::transfer)
+                    .map(|transfer| {
+                        now.saturating_duration_since(transfer.began).as_millis() as u64
+                    })
+                {
+                    tracing::warn!(
+                        request = req_id,
+                        waited_ms,
+                        "a group move waited past the lend lease for room: the request ends"
+                    );
+                    self.fail_group_move(
+                        owner,
+                        "the buffer pool had no room to copy the request's positions to another \
+                         group within the lend lease"
+                            .to_owned(),
+                    );
+                }
+            } else if let Some(pending) = self.handoff.imports.remove(&owner) {
+                if let ImportPhase::Handoff { token, transfer } = pending.phase {
+                    dropped_handoff = true;
+                    let waited_ms =
+                        now.saturating_duration_since(transfer.began).as_millis() as u64;
+                    tracing::warn!(
+                        request = req_id,
+                        waited_ms,
+                        "an import waited past the lend lease for room: the request computes its \
+                         prompt here"
+                    );
+                    self.count_import(None);
+                    self.release_adopted(owner);
+                    self.take(token.failed());
+                    self.perform();
+                } else {
+                    self.handoff.imports.insert(owner, pending);
+                }
             }
         }
-        if expired_any && !self.serving.has_pending_imports() {
+        if dropped_handoff && !self.serving.has_pending_imports() {
             self.admit();
-            return;
+            if !self.handoff.has_pending_transfers() {
+                return;
+            }
         }
 
         let mut in_flight = self.in_flight_import_needs();
 
-        let order = self.serving.pending_import_order();
-        let mut short_groups: Vec<usize> = Vec::new();
-        for (req_id, group, top) in order {
-            let index = group as usize;
+        // Collect both cross-replica handoffs (in Serving's priority order) and unsubmitted
+        // intra-engine moves (most-progressed first) into one candidate pass.
+        let mut candidates: Vec<(OwnerId, u64, usize, usize, bool)> = Vec::new();
+        for (req_id, group, top) in self.serving.pending_import_order() {
             let Some(owner) = self
                 .requests
                 .get(&RequestId(req_id))
@@ -1551,79 +1650,245 @@ impl Scheduler {
             else {
                 continue;
             };
-            let never = !self.numbered_holds(index, top, true) || self.lifecycle.draining.is_some();
-            if never {
-                if let Some(pending) = self.handoff.importing.remove(&owner) {
-                    tracing::warn!(
-                        request = pending.token.request(),
-                        "no room will hold the pages of an import: the request computes its \
-                         prompt here"
-                    );
-                    self.count_import(None);
-                    self.release_adopted(owner);
-                    self.take(pending.token.failed());
-                    self.perform();
+            if matches!(
+                self.handoff.imports.get(&owner).map(|entry| &entry.phase),
+                Some(ImportPhase::Handoff { .. })
+            ) {
+                candidates.push((owner, req_id, group as usize, top, false));
+            }
+        }
+        let mut move_candidates: Vec<(OwnerId, u64, usize, usize)> = self
+            .handoff
+            .imports
+            .values()
+            .filter_map(|entry| match &entry.phase {
+                ImportPhase::Moving {
+                    migrate,
+                    stage: MoveStage::Importing(transfer),
+                    ..
+                } if transfer.submitted_at.is_none() && !transfer.shortage_wait => {
+                    let req_id = migrate.request();
+                    let top = self.serving.view(req_id).map_or(0, |view| view.computed);
+                    Some((entry.owner, req_id, entry.home, top))
                 }
-                if !self.serving.has_pending_imports() {
-                    self.admit();
+                _ => None,
+            })
+            .collect();
+        move_candidates.sort_unstable_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
+        candidates.extend(
+            move_candidates
+                .into_iter()
+                .map(|(owner, req_id, index, top)| (owner, req_id, index, top, true)),
+        );
+
+        let mut short_handoff_groups: Vec<usize> = Vec::new();
+        let mut short_single_arena: Vec<(usize, HashMap<u32, u64>)> = Vec::new();
+        for (owner, req_id, index, top, is_move) in candidates {
+            let writes = if is_move {
+                self.requests
+                    .get(&RequestId(req_id))
+                    .is_none_or(|entry| entry.binding.writes)
+            } else {
+                true
+            };
+            let never =
+                !self.numbered_holds(index, top, writes) || self.lifecycle.draining.is_some();
+            if never {
+                if is_move {
+                    tracing::warn!(
+                        request = req_id,
+                        "no room will hold the pages of a group move: the request ends"
+                    );
+                    self.fail_group_move(
+                        owner,
+                        "no room will hold the request's pages on the target group".to_owned(),
+                    );
+                } else {
+                    if let Some(pending) = self.handoff.imports.remove(&owner) {
+                        if let ImportPhase::Handoff { token, .. } = pending.phase {
+                            tracing::warn!(
+                                request = token.request(),
+                                "no room will hold the pages of an import: the request computes \
+                                 its prompt here"
+                            );
+                            self.count_import(None);
+                            self.release_adopted(owner);
+                            self.take(token.failed());
+                            self.perform();
+                        } else {
+                            self.handoff.imports.insert(owner, pending);
+                        }
+                    }
+                    if !self.serving.has_pending_imports() {
+                        self.admit();
+                    }
                 }
                 continue;
             }
-            let fits_now = self.handoff.importing.get(&owner).is_some_and(|pending| {
-                pending.needs.iter().all(|(&arena, &need)| {
-                    let (held, capacity) = self.allocator.usage(arena);
-                    let reserved = in_flight.get(&arena).copied().unwrap_or(0);
-                    need <= capacity.saturating_sub(held).saturating_sub(reserved)
-                })
-            });
+            let fits_now = self
+                .handoff
+                .imports
+                .get(&owner)
+                .and_then(PendingImport::transfer)
+                .is_some_and(|transfer| {
+                    transfer.needs.iter().all(|(&arena, &need)| {
+                        let (held, capacity) = self.allocator.usage(arena);
+                        let reserved = in_flight.get(&arena).copied().unwrap_or(0);
+                        need <= capacity.saturating_sub(held).saturating_sub(reserved)
+                    })
+                });
             if !fits_now {
-                let (needs, local_import, zero_in_flight) = match self.handoff.importing.get(&owner)
+                let (needs, local_import, zero_in_flight) = match self
+                    .handoff
+                    .imports
+                    .get(&owner)
+                    .and_then(PendingImport::transfer)
                 {
-                    Some(pending) => {
+                    Some(transfer) => {
                         let local = matches!(
-                            &pending.request,
+                            &transfer.request,
                             runtime::Request::Import { lender, .. } if lender.endpoint.is_none()
                         );
-                        let idle = pending
+                        let idle = transfer
                             .needs
                             .keys()
                             .all(|arena| in_flight.get(arena).copied().unwrap_or(0) == 0);
-                        (pending.needs.clone(), local, idle)
+                        (transfer.needs.clone(), local, idle)
                     }
                     None => continue,
                 };
                 let expanded = self.expand_for_import_shortage(&needs, &in_flight);
                 let any_expanding = needs.keys().any(|&arena| self.arenas.is_expanding(arena));
-                let cross_repr = self.requests.get(&RequestId(req_id)).is_some_and(|entry| {
-                    entry
-                        .input
-                        .lend
-                        .as_ref()
-                        .is_some_and(|lend| lend.root != Some(self.lend_root(index)))
-                });
+                let cross_repr = !is_move
+                    && self.requests.get(&RequestId(req_id)).is_some_and(|entry| {
+                        entry
+                            .input
+                            .lend
+                            .as_ref()
+                            .is_some_and(|lend| lend.root != Some(self.lend_root(index)))
+                    });
                 let probe_dedup =
                     !expanded && !any_expanding && local_import && cross_repr && zero_in_flight;
                 if !probe_dedup {
-                    if !short_groups.contains(&index) {
-                        short_groups.push(index);
+                    if !is_move && !short_handoff_groups.contains(&index) {
+                        short_handoff_groups.push(index);
                     }
+                    short_single_arena.push((index, needs));
                     continue;
                 }
             }
-            let Some(pending) = self.handoff.importing.get_mut(&owner) else {
+            let Some(transfer) = self
+                .handoff
+                .imports
+                .get_mut(&owner)
+                .and_then(PendingImport::transfer_mut)
+            else {
                 continue;
             };
-            for (&arena, &bytes) in &pending.needs {
+            for (&arena, &bytes) in &transfer.needs {
                 *in_flight.entry(arena).or_insert(0) += bytes;
             }
-            pending.submitted_at = Some(now);
-            let rpc = pending.request.clone();
+            transfer.submitted_at = Some(now);
+            let rpc = transfer.request.clone();
             self.pair.submit(rpc);
-            self.take(Input::ImportSubmitted { request: req_id });
+            if !is_move {
+                self.take(Input::ImportSubmitted { request: req_id });
+            }
         }
-        for index in short_groups {
+        // Note: never call `yield_non_continuations_for_imports` for intra-engine `Moving`
+        // imports, because `Serving` already places the moving non-continuation on the target
+        // group with zero steps in flight, which would self-preempt the moving request.
+        for index in short_handoff_groups {
             self.yield_non_continuations_for_imports(index);
         }
+        for (index, needs) in short_single_arena {
+            self.reclaim_unheld_for_import(index, &needs, &in_flight, false);
+        }
+    }
+
+    /// Evicts oldest unheld cached blocks on single-arena classes of group `index` whose arena
+    /// lacks room for an import's `needs` (skipping dual-arena `rw`, whose cached blocks live in
+    /// `ro` and are relieved through [`Scheduler::expand_for_import_shortage`]).
+    fn reclaim_unheld_for_import(
+        &mut self,
+        index: usize,
+        needs: &HashMap<u32, u64>,
+        in_flight: &HashMap<u32, u64>,
+        force_on_shortage: bool,
+    ) {
+        let mut classes: Vec<u8> = self.arenas.contexts.clone();
+        classes.sort_unstable();
+        classes.dedup();
+        let mut unheld: Vec<usize> = Vec::new();
+        for class in classes {
+            let Some(region) = self
+                .groups
+                .get(index)
+                .and_then(|group| group.regions(class).first().copied())
+            else {
+                continue;
+            };
+            let arena = self.arena(region);
+            // In dual-arena mode, published cache blocks live in `ro`, not `rw`.
+            if self.dual_pair(arena).is_some_and(|(rw, _)| arena == rw) {
+                continue;
+            }
+            let Some(&need) = needs.get(&arena) else {
+                continue;
+            };
+            let (held, capacity) = self.allocator.usage(arena);
+            let reserved = in_flight.get(&arena).copied().unwrap_or(0);
+            let avail = capacity.saturating_sub(held).saturating_sub(reserved);
+            let deficit = need.saturating_sub(avail);
+            if deficit == 0 && !force_on_shortage {
+                continue;
+            }
+            let block_bytes = self.class_block_bytes(class).max(1);
+            let target_bytes = if deficit > 0 { deficit } else { need };
+            let want = usize::try_from(target_bytes.div_ceil(block_bytes)).unwrap_or(usize::MAX);
+            if self.arenas.overwritten.contains(&class) {
+                self.ensure_shared_prefix_snapshots_anchored();
+            }
+            let contexts = self.serving.contexts();
+            let adopted_holders = &self.handoff.adopted_holders;
+            let eviction_demotes = &self.tier.eviction_demotes;
+            let storing = &self.tier.storing;
+            let oldest = self.blocks.catalogue.oldest_unheld_skipping(
+                class,
+                want.max(1),
+                |key| adopted_holders.effective_holder_count(contexts, index, key),
+                |key| {
+                    eviction_demotes.contains(key)
+                        || storing.get(key).is_some_and(|store| store.demotes())
+                },
+            );
+            unheld.extend(oldest.into_iter().map(|(block, _)| block));
+        }
+        if unheld.is_empty() {
+            return;
+        }
+        let mut demote_keys = Vec::new();
+        for &block in &unheld {
+            if let Some(key) = self.can_demote_on_evict(block) {
+                if self.tier.storing.contains_key(&key) {
+                    self.tier.eviction_demotes.insert(key);
+                } else {
+                    self.tier.offered.insert(key);
+                    self.take(Input::Demote { block });
+                    demote_keys.push(key);
+                }
+            } else {
+                self.take(Input::Reclaim { block });
+            }
+        }
+        self.perform();
+        for key in demote_keys {
+            if self.tier.storing.contains_key(&key) {
+                self.tier.eviction_demotes.insert(key);
+            }
+        }
+        self.flush_evicts();
+        self.flush_stores();
     }
 
     /// Asks the verified [`DualExpandPolicy`] to expand any dual-arena mutable partner (`rw`)
@@ -1662,23 +1927,43 @@ impl Scheduler {
     }
 
     /// The pool answered the import of `owner` short of room for its pages, which it gave up
-    /// whole: park the import in `Serving` until a room-increasing completion (`Resized`, `Freed`,
-    /// `Imported`, or `Evicted`) wakes it, while requesting dual-arena `rw` expansion and yielding
-    /// non-continuations if needed.
+    /// whole: park the import (cross-replica handoff or intra-engine group move) until a
+    /// room-increasing completion (`Resized`, `Freed`, `Imported`, `Detach`, or `Evicted`) wakes
+    /// it via [`Scheduler::wake_short_imports`], while requesting dual-arena `rw` expansion,
+    /// single-arena unheld cache eviction, and (for handoffs) non-continuation yield if needed.
+    ///
+    /// For intra-engine moves, `BufferPool` keeps the old owner lent on `Shortage`, so the old
+    /// group's slot stays held until the retried import reaches a final outcome.
     pub(super) fn import_short(&mut self, owner: OwnerId) {
-        let info = self.handoff.importing.get_mut(&owner).map(|pending| {
-            pending.submitted_at = None;
-            (
-                pending.token.request(),
-                pending.token.group() as usize,
-                pending.needs.clone(),
-            )
+        let info = self.handoff.imports.get_mut(&owner).and_then(|pending| {
+            let index = pending.home;
+            let (is_move, req_id, needs) = match &mut pending.phase {
+                ImportPhase::Handoff { token, transfer } => {
+                    transfer.submitted_at = None;
+                    transfer.shortage_wait = true;
+                    (false, token.request(), transfer.needs.clone())
+                }
+                ImportPhase::Moving {
+                    migrate,
+                    stage: MoveStage::Importing(transfer),
+                    ..
+                } => {
+                    transfer.submitted_at = None;
+                    transfer.shortage_wait = true;
+                    (true, migrate.request(), transfer.needs.clone())
+                }
+                _ => return None,
+            };
+            Some((is_move, req_id, index, needs))
         });
-        if let Some((req_id, index, needs)) = info {
-            self.take(Input::DeferShortage { request: req_id });
+        if let Some((is_move, req_id, index, needs)) = info {
             let in_flight = self.in_flight_import_needs();
             self.expand_for_import_shortage(&needs, &in_flight);
-            self.yield_non_continuations_for_imports(index);
+            if !is_move {
+                self.take(Input::DeferShortage { request: req_id });
+                self.yield_non_continuations_for_imports(index);
+            }
+            self.reclaim_unheld_for_import(index, &needs, &in_flight, true);
         }
     }
 
@@ -1702,18 +1987,19 @@ impl Scheduler {
     }
 
     /// `Migrate`: request `id` moved to another group of this scheduler with every position it
-    /// holds. A new owner on the new group imports each of them from the old owner, which the pool
-    /// lends for it (an appended context's blocks through its committed positions, an overwritten
-    /// context's live value), then commits the shared blocks the new group did not know under
-    /// their keys; the old owner is the lend's from then on, released when the import ends. The
-    /// request forms no step until the copy ends ([`Scheduler::moved`]); its sampling state starts
-    /// again on the new group's slot.
+    /// holds. The request keeps its old owner, home group, and live state until `Request::Lend`
+    /// takes effect ([`Scheduler::move_lent`]); only then does the scheduler attach the new owner
+    /// on the target group and drive `Request::Import` through the shared room-gated
+    /// [`ImportTransfer`] machine. The old group's slot is released only once `Import` lands (or
+    /// via explicit `Detach` if cancelled/failed), and copied shared blocks are registered in
+    /// `blocks.publishes` only when `Request::Commit` is actually submitted.
     pub(super) fn migrate(&mut self, migrate: hlse_core::serving::Migrate) {
         let id = RequestId(migrate.request());
         let to = migrate.to() as usize;
         let computed = self.serving.view(id.0).map_or(0, |view| view.computed);
-        let (Some(group), Some(entry)) = (
+        let (Some(group), Some(from_home), Some(entry)) = (
             self.groups.get(to).map(|group| group.id()),
+            self.requests.homes.get(&id).copied(),
             self.requests.get(&id),
         ) else {
             return;
@@ -1764,25 +2050,52 @@ impl Scheduler {
             })
             .collect();
 
-        let owner = self.alloc_owner();
-        self.set_entry_owner(id, owner, group);
+        // A request holding zero computed positions needs no lend or import: swap owners directly.
+        if tables.is_empty() {
+            let new_owner = self.alloc_owner();
+            self.exec.detaching.insert(from, from_home);
+            self.pair.submit(runtime::Request::Detach {
+                owner: from,
+                after: Vec::new(),
+            });
+            self.requests.homes.insert(id, to);
+            if let Some(joined) = self.groups.get_mut(to) {
+                joined.held += 1;
+            }
+            self.pair.submit(runtime::Request::Attach {
+                owner: new_owner,
+                group,
+            });
+            self.set_entry_owner(id, new_owner, group);
+            if let Some(entry) = self.requests.get_mut(&id) {
+                entry.apply_group_move_owner();
+            }
+            self.clear_adopted_holders_for_request(id);
+            self.take(migrate.migrated(Vec::new()));
+            self.perform();
+            self.release_held(id);
+            return;
+        }
+
+        if self.handoff.transports.is_empty() {
+            tracing::warn!(
+                request = id.0,
+                "the Storage Server states no transport: cross-group move failed"
+            );
+            self.refuse(
+                id,
+                "the buffer pool states no transport to copy the request's positions to another \
+                 group"
+                    .to_owned(),
+            );
+            self.perform();
+            return;
+        }
+
+        let new_owner = self.alloc_owner();
         if let Some(entry) = self.requests.get_mut(&id) {
             entry.begin_group_move();
         }
-        for &(_, _, key, _) in &commits {
-            self.record_committing_key(key);
-        }
-        // The old owner, lent for the import, holds its slot row of the group it leaves until
-        // the pool takes the import, which gives the lend back: the group counts it held until
-        // the import is answered ([`Scheduler::detached`]).
-        if let Some(home) = self.requests.homes.get(&id).copied() {
-            self.exec.detaching.insert(from, home);
-        }
-        self.requests.homes.insert(id, to);
-        if let Some(joined) = self.groups.get_mut(to) {
-            joined.held += 1;
-        }
-
         let lease = self.policy.config.lease.map_or(u64::MAX, |duration| {
             u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
         });
@@ -1791,14 +2104,20 @@ impl Scheduler {
             lease,
             after: Vec::new(),
         });
-        self.pair.submit(runtime::Request::Attach { owner, group });
-        self.handoff.moving.insert(
-            owner,
-            Moving {
-                migrate,
-                from,
-                tables,
-                commits,
+        self.handoff.imports.insert(
+            new_owner,
+            PendingImport {
+                owner: new_owner,
+                home: to,
+                lender: Some((self.handoff.session, from)),
+                held: BlockRanges::default(),
+                phase: ImportPhase::Moving {
+                    migrate,
+                    from_home,
+                    tables,
+                    commits,
+                    stage: MoveStage::Lending,
+                },
             },
         );
     }
@@ -1806,19 +2125,25 @@ impl Scheduler {
     /// The end of a move's copy: the machine learns the identities of the blocks committed in
     /// the new group, and the request's held answer is given.
     pub(super) fn moved(&mut self, owner: OwnerId) {
-        let Some(moving) = self.handoff.moving.remove(&owner) else {
+        let Some(pending) = self.handoff.imports.remove(&owner) else {
             return;
         };
-        let id = RequestId(moving.migrate.request());
-        let ids: Vec<usize> = moving
-            .commits
+        let ImportPhase::Moving {
+            migrate, commits, ..
+        } = pending.phase
+        else {
+            self.handoff.imports.insert(owner, pending);
+            return;
+        };
+        let id = RequestId(migrate.request());
+        let ids: Vec<usize> = commits
             .iter()
             .map_while(|(.., identity)| identity.flatten())
             .collect();
         if let Some(entry) = self.requests.get_mut(&id) {
             entry.handoff.moving = false;
         }
-        self.take(moving.migrate.migrated(ids));
+        self.take(migrate.migrated(ids));
         self.perform();
         self.release_held(id);
     }
@@ -1833,73 +2158,160 @@ impl Scheduler {
         )));
     }
 
-    /// A move's old owner `from` was lent: submits the new owner's `Import` of its positions.
+    /// A move's old owner `from` was lent: switches ownership to the new owner on the target
+    /// group, holds `from` in `exec.detaching` until the import reaches a final outcome, and
+    /// enters the shared room-gated [`ImportTransfer`] path.
     pub(super) fn move_lent(&mut self, from: OwnerId) {
         let found = self
             .handoff
-            .moving
+            .imports
             .iter()
-            .find(|(_, moving)| moving.from == from)
-            .map(|(new, moving)| (*new, moving.tables.clone(), moving.migrate.request()));
-        if let Some((new, tables, request)) = found {
-            let Some(&transport) = self.handoff.transports.first() else {
-                tracing::warn!(
-                    request,
-                    "the Storage Server states no transport: cross-group move failed"
-                );
-                self.move_failed(from);
-                return;
-            };
+            .find_map(|(&new, entry)| match &entry.phase {
+                ImportPhase::Moving {
+                    migrate,
+                    from_home,
+                    tables,
+                    stage: MoveStage::Lending,
+                    ..
+                } if entry.lender == Some((self.handoff.session, from)) => Some((
+                    new,
+                    entry.home,
+                    *from_home,
+                    tables.clone(),
+                    migrate.request(),
+                )),
+                _ => None,
+            });
+        let Some((new, to, from_home, tables, request)) = found else {
+            return;
+        };
+        let Some(&transport) = self.handoff.transports.first() else {
             self.pair.lent(from);
-            let trace = self
-                .requests
-                .get(&RequestId(request))
-                .map_or(0, |entry| entry.input.trace);
-            self.pair.submit(runtime::Request::Import {
-                owner: new,
-                tables,
-                lender: runtime::Lender {
-                    endpoint: None,
-                    session: self.handoff.session,
-                    owner: from,
-                },
-                push: false,
-                transport,
-                trace,
+            tracing::warn!(
+                request,
+                "the Storage Server states no transport: cross-group move failed"
+            );
+            self.fail_group_move(
+                new,
+                "the buffer pool states no transport to copy the request's positions to another \
+                 group"
+                    .to_owned(),
+            );
+            return;
+        };
+        let Some(to_group) = self.groups.get(to).map(|group| group.id()) else {
+            self.pair.lent(from);
+            self.fail_group_move(
+                new,
+                "the target worker group is no longer available for cross-group move".to_owned(),
+            );
+            return;
+        };
+
+        self.pair.lent(from);
+        // The old owner, now lent, holds its slot row on `from_home` until the import lands (or
+        // an explicit `Detach` cleans it up on failure or cancellation).
+        self.exec.detaching.insert(from, from_home);
+        self.groups[to].held += 1;
+        self.pair.submit(runtime::Request::Attach {
+            owner: new,
+            group: to_group,
+        });
+        let id = RequestId(request);
+        self.set_entry_owner(id, new, to_group);
+        self.requests.homes.insert(id, to);
+        if let Some(entry) = self.requests.get_mut(&id) {
+            entry.apply_group_move_owner();
+        }
+        let trace = self.requests.get(&id).map_or(0, |entry| entry.input.trace);
+        let needs = self.import_needs(to, &tables);
+        let import_req = runtime::Request::Import {
+            owner: new,
+            tables,
+            lender: runtime::Lender {
+                endpoint: None,
+                session: self.handoff.session,
+                owner: from,
+            },
+            push: false,
+            transport,
+            trace,
+        };
+        if let Some(entry) = self.handoff.imports.get_mut(&new)
+            && let ImportPhase::Moving { stage, .. } = &mut entry.phase
+        {
+            *stage = MoveStage::Importing(ImportTransfer {
+                request: import_req,
+                began: self.clock.now(),
+                submitted_at: None,
+                shortage_wait: false,
+                needs,
             });
         }
+        self.submit_roomed_imports();
     }
 
-    /// A move's import on `owner` landed: commits every copied shared block under its key, or
-    /// completes the move immediately if none were copied.
+    /// A move's import on `owner` landed: releases the old owner's source-group slot, registers
+    /// and submits commits for every copied shared block (or completes the move immediately if
+    /// none were copied), and wakes shortage-waiting imports.
     pub(super) fn move_imported(&mut self, owner: OwnerId) {
+        let Some(pending) = self.handoff.imports.get(&owner) else {
+            return;
+        };
+        let from = pending.lender.map(|(_, lender)| lender);
+        let ImportPhase::Moving {
+            migrate,
+            tables,
+            commits,
+            stage: MoveStage::Importing(_),
+            ..
+        } = &pending.phase
+        else {
+            return;
+        };
+        let moving_req = RequestId(migrate.request());
         // The import placed the live page of each overwritten context it named for the new
         // owner, of which the machine has no cell.
-        let moving = &self.handoff.moving[&owner];
-        let live: Vec<(u8, u32)> = moving
-            .tables
+        let live: Vec<(u8, u32)> = tables
             .iter()
             .filter(|(class, at, _)| *at == 0 && self.arenas.overwritten.contains(class))
             .map(|(class, at, _)| (*class, *at))
             .collect();
-        let moving_req = RequestId(moving.migrate.request());
+        let imported_runs = tables.clone();
+        let commit_list: Vec<(u8, u32, Key)> = commits
+            .iter()
+            .map(|(class, at, key, _)| (*class, *at, *key))
+            .collect();
+
+        // Only now that `Completion::Imported` succeeded has `BufferPool` given back the old
+        // owner's lend and released its slot row on the source group.
+        if let Some(from) = from {
+            self.detached(from, &[]);
+        }
         if let Some(entry) = self.requests.get_mut(&moving_req) {
             entry.binding.strays.extend(live);
         }
         // The cross-group import released the old owner's lend on the source group; any in-place
         // adopted shared references it held on that source group are now gone.
         self.clear_adopted_holders_for_request(moving_req);
-        let commits: Vec<(u8, u32, Key)> = self.handoff.moving[&owner]
-            .commits
-            .iter()
-            .map(|(class, at, key, _)| (*class, *at, *key))
-            .collect();
-        if commits.is_empty() {
+        if let Some(pending) = self.handoff.imports.get_mut(&owner) {
+            for (class, at, count) in imported_runs {
+                pending.held.insert_range(class, at, count);
+            }
+            if !commit_list.is_empty()
+                && let ImportPhase::Moving { stage, .. } = &mut pending.phase
+            {
+                *stage = MoveStage::Committing;
+            }
+        }
+        if commit_list.is_empty() {
             self.moved(owner);
+            self.wake_short_imports();
             return;
         }
         let tokens = u16::try_from(self.arenas.block_size).unwrap_or(u16::MAX);
-        for (class, at, key) in commits {
+        for (class, at, key) in commit_list {
+            self.record_committing_key(key);
             self.pair.submit(runtime::Request::Commit {
                 owner,
                 class,
@@ -1909,37 +2321,129 @@ impl Scheduler {
                 after: Vec::new(),
             });
         }
+        self.wake_short_imports();
+    }
+
+    /// Single reclamation entry point for all active request-owned imports in `HandoffState::imports`
+    /// (`Adopting`, `Handoff`, and `Moving` across `Lending`, `Importing`, and `Committing`),
+    /// called from [`Scheduler::forget`].
+    ///
+    /// Returns `(dropped_handoff, dropped_active_transfer)` so `forget` can wake shortage-waiting
+    /// transfers or admit waiting requests once pending handoff imports clear.
+    pub(super) fn cleanup_request_import(
+        &mut self,
+        id: RequestId,
+        owner: Option<OwnerId>,
+    ) -> (bool, bool) {
+        let key_owner = owner
+            .filter(|o| {
+                self.handoff.imports.get(o).is_some_and(|entry| {
+                    matches!(
+                        entry.phase,
+                        ImportPhase::Adopting { .. }
+                            | ImportPhase::Handoff { .. }
+                            | ImportPhase::Moving { .. }
+                    )
+                })
+            })
+            .or_else(|| owner.and_then(|o| self.handoff.move_owner_matching(o)))
+            .or_else(|| self.handoff.move_owner_for_request(id.0));
+        let Some(key_owner) = key_owner else {
+            return (false, false);
+        };
+        let Some(pending) = self.handoff.imports.remove(&key_owner) else {
+            return (false, false);
+        };
+        match pending.phase {
+            ImportPhase::Adopting { .. } => {
+                self.handoff.adopted.remove(&key_owner);
+                self.handoff.adoptions_done.remove(&key_owner);
+                self.handoff.in_place.remove(&key_owner);
+                (true, false)
+            }
+            ImportPhase::Handoff { transfer, .. } => {
+                self.handoff.adopted.remove(&key_owner);
+                self.handoff.adoptions_done.remove(&key_owner);
+                self.handoff.in_place.remove(&key_owner);
+                (true, transfer.submitted_at.is_some())
+            }
+            ImportPhase::Moving { commits, stage, .. } => match stage {
+                MoveStage::Lending => {
+                    // `from` is still `entry.owner`, so `forget` detaches it cleanly and no
+                    // target-group slot or committing prefix key was ever claimed.
+                    (false, false)
+                }
+                MoveStage::Importing(transfer) => {
+                    // `from` is already lent and tracked in `exec.detaching` on `from_home`:
+                    // detach it explicitly so its KV and source-group slot reclaim immediately
+                    // even with an infinite lease (`lease = None` -> `u64::MAX`).
+                    if let Some((_, from)) = pending.lender {
+                        self.pair.submit(runtime::Request::Detach {
+                            owner: from,
+                            after: Vec::new(),
+                        });
+                    }
+                    (false, transfer.submitted_at.is_some())
+                }
+                MoveStage::Committing => {
+                    for (_, _, key, identity) in commits {
+                        if identity.is_none() {
+                            self.finish_committing_key(key);
+                        }
+                    }
+                    (false, false)
+                }
+            },
+            other => {
+                self.handoff.imports.insert(
+                    key_owner,
+                    PendingImport {
+                        phase: other,
+                        ..pending
+                    },
+                );
+                (false, false)
+            }
+        }
+    }
+
+    /// Ends an intra-engine group migration on failure or lease expiration through the single
+    /// cancellation/reclamation path (`refuse` -> `forget` -> `cleanup_request_import`).
+    pub(super) fn fail_group_move(&mut self, owner: OwnerId, message: String) -> bool {
+        let Some(new_owner) = self.handoff.move_owner_matching(owner) else {
+            return false;
+        };
+        let Some(request) =
+            self.handoff
+                .imports
+                .get(&new_owner)
+                .and_then(|entry| match &entry.phase {
+                    ImportPhase::Moving { migrate, .. } => Some(migrate.request()),
+                    _ => None,
+                })
+        else {
+            return false;
+        };
+        let id = RequestId(request);
+        if let Some(entry) = self.requests.get_mut(&id) {
+            entry.handoff.moving = false;
+        }
+        self.refuse(id, message);
+        self.perform();
+        if self.handoff.imports.contains_key(&new_owner) {
+            let _ = self.cleanup_request_import(id, Some(new_owner));
+        }
+        self.wake_short_imports();
+        true
     }
 
     /// Handles a failed or refused `Lend`/`Import` for `owner` when it belongs to an active
     /// group migration, returning `true` if a move was matched and refused.
     pub(super) fn move_failed(&mut self, owner: OwnerId) -> bool {
-        let found = self
-            .handoff
-            .moving
-            .iter()
-            .find(|(new, moving)| **new == owner || moving.from == owner)
-            .map(|(new, moving)| (*new, moving.migrate.request()));
-        let Some((new, request)) = found else {
-            return false;
-        };
-        if let Some(moving) = self.handoff.moving.remove(&new) {
-            for (_, _, key, identity) in moving.commits {
-                if identity.is_none() {
-                    self.finish_committing_key(key);
-                }
-            }
-        }
-        self.clear_adopted_holders_for_request(RequestId(request));
-        if let Some(entry) = self.requests.get_mut(&RequestId(request)) {
-            entry.handoff.moving = false;
-        }
-        self.refuse(
-            RequestId(request),
+        self.fail_group_move(
+            owner,
             "the buffer pool could not copy the request's positions to another group".to_owned(),
-        );
-        self.perform();
-        true
+        )
     }
 }
 

@@ -1,0 +1,1342 @@
+//! Behavioral regression tests for intra-engine group migration (`Migrate`):
+//! - shortage parking, retry, and deferred old-group slot release (`HANDOFF.md:265-272`)
+//! - deferred owner switch until `Lend` succeeds and zero-leak cleanup on failure (`HANDOFF.md:797-802`)
+//! - complete state reclamation on mid-migration cancellation across all stages (`HANDOFF.md:274-281`)
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use crossbeam_channel::{Receiver, unbounded};
+use hlse_core::serving::Input;
+use proto::config::{DeviceKind, SchedulerConfig, WorkerGroupConfig};
+use proto::request::{
+    CachePolicy, Event, FinishReason, GenerationLimits, GenerationRequest, Request, RequestId,
+    SamplingParams,
+};
+use service::lock;
+use storage::runtime::{
+    Cause, Class, Completion, Context, Group, GroupId, Medium, Open, Opened, OwnerId, Region,
+    Registers, Request as PoolRequest, RequestId as PoolRequestId, Segments, TransportCode,
+    VERSIONS,
+};
+use storage::{Key, QueuePair};
+
+use crate::batch::cache::ContextPolicy;
+use crate::batch::capacity::CapturedShapes;
+use crate::batch::{
+    BatchOutput, CallOutput, CallStatus, Generations, Numerics, ScheduleOutput, Shape, StepMode,
+    TimingCounters,
+};
+use crate::scheduler::tests::{built_in, capacity, tuned};
+use crate::scheduler::{Executor, Message, Output, Scheduler};
+
+type SharedBatches = Arc<Mutex<Vec<ScheduleOutput>>>;
+type SharedStamped = Arc<Mutex<Vec<PoolRequest>>>;
+
+struct RecordingExecutor {
+    batches: SharedBatches,
+    stamped: SharedStamped,
+}
+
+impl RecordingExecutor {
+    fn new() -> (Self, SharedBatches, SharedStamped) {
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let stamped = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                batches: Arc::clone(&batches),
+                stamped: Arc::clone(&stamped),
+            },
+            batches,
+            stamped,
+        )
+    }
+}
+
+impl Executor for RecordingExecutor {
+    fn submit(&self, batch: ScheduleOutput) {
+        lock(&self.batches).push(batch);
+    }
+
+    fn map(
+        &self,
+        _group: GroupId,
+        _slot: u32,
+        _id: PoolRequestId,
+        _request: Option<PoolRequest>,
+        _completion: Completion,
+    ) {
+    }
+
+    fn stamp(&self, _group: GroupId, requests: Vec<PoolRequest>) {
+        lock(&self.stamped).extend(requests);
+    }
+}
+
+fn cached_builtins() -> registry::Module {
+    static BUILTINS: LazyLock<registry::Module> = LazyLock::new(|| built_in().0);
+    BUILTINS.clone()
+}
+
+struct TwoGroupFixture {
+    sched: Scheduler,
+    pool: QueuePair,
+    batches: Arc<Mutex<Vec<ScheduleOutput>>>,
+    stamped: Arc<Mutex<Vec<PoolRequest>>>,
+    out_rx: Receiver<Output>,
+    next_slot: [u32; 2],
+}
+
+impl TwoGroupFixture {
+    fn new(lease: Option<Duration>) -> Self {
+        let mut pool_pair = QueuePair::create(1 << 20, 1).expect("QueuePair::create");
+        let sched_pair =
+            QueuePair::open(pool_pair.duplicate().expect("QueuePair::duplicate"), true)
+                .expect("QueuePair::open");
+        let mut scratch = Vec::new();
+        while pool_pair.next_request(&mut scratch).expect("drain init") {}
+
+        let block_size = 16u32;
+        let classes = vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [1; 32],
+                encoding: [0x11; 32],
+                context: Some(Context::Appended {
+                    positions: block_size,
+                }),
+                pages: vec![(64, 64)],
+            },
+            Class {
+                units: 1,
+                host: None,
+                tensors: [2; 32],
+                encoding: [0x22; 32],
+                context: Some(Context::Overwritten),
+                pages: vec![(64, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ];
+        let regions = vec![
+            Region {
+                name: "kv-g0".to_owned(),
+                tier: Medium::Device,
+                space: "kv-g0".to_owned(),
+                unit_bytes: 64,
+                part_bytes: 64,
+                reserved: 0,
+                units: 128,
+                limit: 128,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-g1".to_owned(),
+                tier: Medium::Device,
+                space: "kv-g1".to_owned(),
+                unit_bytes: 64,
+                part_bytes: 64,
+                reserved: 0,
+                units: 128,
+                limit: 128,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ];
+        let open = Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions,
+            classes,
+            trajectory: 2,
+            groups: vec![
+                Group {
+                    id: GroupId(0),
+                    memory: "mem-g0".to_owned(),
+                    slots: 8,
+                    regions: vec![vec![0], vec![0], Vec::new()],
+                    receives: Vec::new(),
+                    parts: Vec::new(),
+                },
+                Group {
+                    id: GroupId(1),
+                    memory: "mem-g1".to_owned(),
+                    slots: 8,
+                    regions: vec![vec![1], vec![1], Vec::new()],
+                    receives: Vec::new(),
+                    parts: Vec::new(),
+                },
+            ],
+            schedulers: vec![vec![GroupId(0), GroupId(1)]],
+        };
+        let opened = Opened {
+            regions: vec![(0, 128), (1, 128)],
+            segments: vec![Segments::default(); 2],
+            limits: vec![128, 128],
+            registers: vec![Registers {
+                completed: vec![0, 0],
+            }],
+            session: 7,
+            version: Some(VERSIONS.newest()),
+            transports: vec![TransportCode(0)],
+        };
+
+        let make_cap = || {
+            let mut cap = capacity();
+            cap.slots = 8;
+            cap.call_window = 1;
+            cap.kv_cache = Some(proto::config::KvCacheConfig {
+                block_size: std::num::NonZeroU32::new(16),
+                host_tier: false,
+                ..proto::config::KvCacheConfig::default()
+            });
+            cap.functions.insert("prefill".to_owned(), 8);
+            cap.functions.insert("decode".to_owned(), 8);
+            cap.buckets = CapturedShapes::from(vec![
+                Shape::prefill(8, 64, StepMode::PREFILL_GREEDY),
+                Shape::prefill(8, 64, StepMode::PREFILL_WRITE),
+                Shape::prefill(8, 64, StepMode::PREFILL_OUTPUT),
+                Shape::decode(8, true),
+                Shape::decode(8, false),
+            ]);
+            cap.cache_groups = vec![
+                (ContextPolicy::append(), 16),
+                (ContextPolicy::overwrite(), 16),
+            ];
+            cap.seeds = vec![Key([0x11; 32]), Key([0x22; 32])];
+            cap
+        };
+
+        let group_cfgs = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            DeviceKind::Cpu,
+            2,
+            1,
+            2,
+            BTreeMap::new(),
+        );
+        let groups: Vec<_> = group_cfgs
+            .into_iter()
+            .map(|cfg| (cfg, make_cap()))
+            .collect();
+        assert_eq!(groups.len(), 2);
+
+        let tuning_arc = tuned();
+        let mut tuning = (**tuning_arc.load()).clone();
+        tuning.prefix_caching = true;
+        let tuning_arc = Arc::new(ArcSwap::from_pointee(tuning));
+
+        let builtins = cached_builtins();
+        let (executor, batches, stamped) = RecordingExecutor::new();
+        let (out_tx, out_rx) = unbounded();
+        let mut sched = Scheduler::new(
+            SchedulerConfig {
+                max_running_requests: 16,
+                lease,
+                ..Default::default()
+            },
+            GenerationLimits {
+                features: proto::request::GenerationFeatures::UNDERSTANDING,
+                ..GenerationLimits::default()
+            },
+            &open,
+            &opened,
+            0,
+            sched_pair,
+            groups,
+            (builtins, None, Numerics(Key([0xAA; 32]))),
+            Box::new(executor),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuning_arc,
+        )
+        .expect("construct two-group test scheduler");
+
+        // Drain initial List if emitted.
+        sched.step();
+        let mut fix = Self {
+            sched,
+            pool: pool_pair,
+            batches,
+            stamped,
+            out_rx,
+            next_slot: [0, 0],
+        };
+        let init_reqs = fix.drain_pool_requests();
+        for (id, req) in init_reqs {
+            if matches!(req, PoolRequest::List) {
+                fix.push_completion(id, Completion::Listing { keys: Vec::new() });
+            }
+        }
+        fix.sched.step();
+        fix
+    }
+
+    fn drain_pool_requests(&mut self) -> Vec<(PoolRequestId, PoolRequest)> {
+        // Flush any stamped requests that the executor intercepted back onto the pool queue.
+        let stamped = std::mem::take(&mut *lock(&self.stamped));
+        if !stamped.is_empty() {
+            self.sched.apply(Message::Submit(stamped));
+            self.sched.step();
+        }
+        let mut out = Vec::new();
+        let mut record = Vec::new();
+        while self.pool.next_request(&mut record).expect("next_request") {
+            out.push(PoolRequest::decode(&record).expect("decode PoolRequest"));
+        }
+        out
+    }
+
+    fn flush_stamped_for(&mut self, _group: GroupId) -> Vec<(PoolRequestId, PoolRequest)> {
+        let stamped = std::mem::take(&mut *lock(&self.stamped));
+        if !stamped.is_empty() {
+            self.sched.apply(Message::Submit(stamped));
+            self.sched.step();
+        }
+        let mut out = Vec::new();
+        let mut record = Vec::new();
+        while self.pool.next_request(&mut record).expect("next_request") {
+            out.push(PoolRequest::decode(&record).expect("decode PoolRequest"));
+        }
+        out
+    }
+
+    fn push_completion(&mut self, id: PoolRequestId, completion: Completion) {
+        let mut record = Vec::new();
+        completion.encode(id, &mut record);
+        assert!(self.pool.complete(&record).expect("complete"));
+    }
+
+    fn take_batches(&self) -> Vec<ScheduleOutput> {
+        std::mem::take(&mut *lock(&self.batches))
+    }
+
+    fn drain_outputs(&self) -> Vec<Output> {
+        let mut out = Vec::new();
+        while let Ok(item) = self.out_rx.try_recv() {
+            out.push(item);
+        }
+        out
+    }
+
+    fn submit_request(&mut self, id: u64, prompt: Vec<u32>, max_tokens: usize) {
+        let req = Request::Generation(Box::new(GenerationRequest {
+            request_id: RequestId(id),
+            prompt_token_ids: prompt,
+            multimodal_inputs: Default::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: max_tokens,
+            priority: 0,
+            cache: CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+            extras: Default::default(),
+            trace: 0,
+        }));
+        self.sched.apply(Message::AddRequest(
+            req,
+            std::num::NonZeroU32::new(64).expect("nonzero window"),
+            Vec::new(),
+        ));
+    }
+
+    /// Drives request `id` through admission, prefill, and shared-block commits on Group 0 so it
+    /// is running, idle (no steps in flight), holding committed shared blocks and an overwritten
+    /// live state page on Group 0. Returns `(owner, committed_keys)`.
+    fn land_prefill_on_group0(&mut self, id: u64, prompt: Vec<u32>) -> (OwnerId, Vec<Key>) {
+        self.submit_request(id, prompt, 16);
+        let mut owner: Option<OwnerId> = None;
+        let mut committed_keys = Vec::new();
+        let mut prefill_completed = false;
+
+        for _ in 0..16 {
+            self.sched.step();
+            let reqs = self.flush_stamped_for(GroupId(0));
+            let mut progress = !reqs.is_empty();
+            for (pid, req) in reqs {
+                match req {
+                    PoolRequest::Attach { owner: o, group } => {
+                        let g = group.0 as usize;
+                        let slot = self.next_slot[g];
+                        self.next_slot[g] += 1;
+                        if owner.is_none() && g == 0 {
+                            owner = Some(o);
+                        }
+                        self.push_completion(pid, Completion::Attached { slot });
+                    }
+                    PoolRequest::Grow { items, .. } => {
+                        for (o, reaches) in items {
+                            let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                            let mut blocks = Vec::new();
+                            for (class, _) in reaches {
+                                if class == 1 {
+                                    blocks.push((1u8, 0u32, Vec::new()));
+                                }
+                            }
+                            self.push_completion(
+                                pid,
+                                Completion::Place {
+                                    owner: o,
+                                    blocks,
+                                    through,
+                                },
+                            );
+                        }
+                    }
+                    PoolRequest::Commit { key, .. } => {
+                        committed_keys.push(key);
+                        self.push_completion(pid, Completion::Committed);
+                    }
+                    PoolRequest::Release { .. } => {
+                        self.push_completion(pid, Completion::Done);
+                    }
+                    other => panic!(
+                        "unexpected setup pool request: {other:?}; prefill_completed={prefill_completed}; outputs={:?}",
+                        self.drain_outputs()
+                    ),
+                }
+            }
+
+            let batches = self.take_batches();
+            if !batches.is_empty() {
+                progress = true;
+            }
+            for batch in batches {
+                if !prefill_completed {
+                    let any_samples = batch.columns.rows.logits_rows.iter().any(|&row| row >= 0);
+                    if any_samples {
+                        prefill_completed = true;
+                        // Pause scheduling before completing the final prefill chunk so request 1
+                        // settles cleanly idle (`in_flight == 0`) with its committed blocks ready
+                        // for `Input::MoveGroup`.
+                        self.sched.lifecycle.paused = true;
+                    }
+                    let calls = batch
+                        .requests
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| {
+                            let samples =
+                                batch.columns.rows.logits_rows.get(i).copied().unwrap_or(-1) >= 0;
+                            let span = batch
+                                .columns
+                                .rows
+                                .query_offsets
+                                .get(i + 1)
+                                .zip(batch.columns.rows.query_offsets.get(i))
+                                .map_or(1, |(&end, &start)| (end - start).max(1) as u32);
+                            CallOutput {
+                                status: CallStatus::Ok,
+                                error_code: None,
+                                error_message: None,
+                                tokens: if samples { vec![99] } else { Vec::new() },
+                                committed: span,
+                                token_logprobs: Vec::new(),
+                                prompt_logprobs: Vec::new(),
+                                media_output: None,
+                            }
+                        })
+                        .collect();
+                    self.sched.apply(Message::Output(
+                        batch,
+                        Ok(BatchOutput {
+                            calls,
+                            timing: TimingCounters::default(),
+                            forward_stats: None,
+                        }),
+                    ));
+                } else {
+                    lock(&self.batches).push(batch);
+                    progress = false;
+                }
+            }
+            if prefill_completed && !committed_keys.is_empty() && !progress {
+                break;
+            }
+        }
+
+        // Wait until no step is in flight (if a decode batch was already launched, don't start it
+        // — we pause before triggering MoveGroup by making sure `preemptible` contains `id`).
+        let owner = owner.expect("request 1 must have attached on group 0");
+        assert!(
+            !committed_keys.is_empty(),
+            "prefill must commit at least one shared block before migration"
+        );
+        assert_eq!(self.sched.groups[0].held, 1);
+        assert_eq!(self.sched.groups[1].held, 0);
+        (owner, committed_keys)
+    }
+
+    /// Ensures request `id` is idle in `Serving` (finishing any in-flight step while paused so no
+    /// new step launches) and initiates `Input::MoveGroup { request: id, group: to }`.
+    fn start_move_to_group(&mut self, id: u64, to: u32) {
+        // Pause scheduling so completing any in-flight decode batch leaves `id` idle for MoveGroup.
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        self.sched.apply(Message::Pause(tx));
+        self.sched.step();
+        let in_flight = self.take_batches();
+        for batch in in_flight {
+            let calls = batch
+                .requests
+                .iter()
+                .map(|_| CallOutput {
+                    status: CallStatus::Ok,
+                    error_code: None,
+                    error_message: None,
+                    tokens: vec![100],
+                    committed: 1,
+                    token_logprobs: Vec::new(),
+                    prompt_logprobs: Vec::new(),
+                    media_output: None,
+                })
+                .collect();
+            self.sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        self.sched.step();
+        for (pid, req) in self.flush_stamped_for(GroupId(0)) {
+            if matches!(req, PoolRequest::Commit { .. }) {
+                self.push_completion(pid, Completion::Committed);
+            }
+        }
+        self.sched.step();
+
+        assert!(
+            self.sched.serving.preemptible().contains(&id),
+            "request {id} must be idle before MoveGroup"
+        );
+        self.sched.take(Input::MoveGroup {
+            request: id,
+            group: to,
+        });
+        self.sched.perform();
+        self.sched.apply(Message::Resume);
+        self.sched.step();
+    }
+}
+
+/// Blocking Defect 1a (`HANDOFF.md:265-272`):
+/// Intra-engine group migration hitting `Completion::Shortage` on its `Request::Import` MUST NOT
+/// prematurely release the old group's slot and MUST NOT stall forever: once space frees and
+/// `wake_short_imports()` runs, the scheduler retries `Request::Import`, releases the old group's
+/// slot ONLY after the final `Completion::Imported` outcome, commits the copied shared blocks,
+/// and resumes decoding on Group 1.
+#[test]
+fn group_move_shortage_waits_retries_and_releases_old_group_only_on_final_outcome() {
+    let mut fix = TwoGroupFixture::new(Some(Duration::from_secs(30)));
+    let (from_owner, _) = fix.land_prefill_on_group0(1, (10..42).collect());
+
+    fix.start_move_to_group(1, 1);
+
+    // 1. Answer `Lend { owner: from_owner }` -> `Completion::Done`.
+    let reqs = fix.flush_stamped_for(GroupId(0));
+    let lend_id = reqs
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Lend { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("MoveGroup must submit Request::Lend for old owner");
+    fix.push_completion(lend_id, Completion::Done);
+    fix.sched.step();
+
+    // 2. Capture `Attach { owner: new_owner, group: 1 }` and `Import { owner: new_owner }`.
+    let reqs = fix.flush_stamped_for(GroupId(1));
+    let mut new_owner = None;
+    let mut first_import = None;
+    for (pid, req) in reqs {
+        match req {
+            PoolRequest::Attach {
+                owner,
+                group: GroupId(1),
+            } => {
+                new_owner = Some(owner);
+                fix.push_completion(pid, Completion::Attached { slot: 0 });
+            }
+            PoolRequest::Import { owner, lender, .. } => {
+                assert_eq!(lender.owner, from_owner);
+                first_import = Some((pid, owner));
+            }
+            other => panic!("unexpected pool request after Lend: {other:?}"),
+        }
+    }
+    let new_owner = new_owner.expect("Attach for new group owner must be submitted after Lend");
+    let (import_id, import_owner) = first_import.expect("initial move Import must be submitted");
+    assert_eq!(import_owner, new_owner);
+    assert_eq!(
+        fix.sched.groups[0].held, 1,
+        "old group slot must stay held while move Import is in flight"
+    );
+    assert_eq!(fix.sched.groups[1].held, 1);
+
+    // 3. Pool answers `Completion::Shortage` on the move's `Request::Import`.
+    fix.push_completion(
+        import_id,
+        Completion::Shortage {
+            owner: Some(new_owner),
+            rollback_pages: Vec::new(),
+        },
+    );
+    fix.sched.step();
+    let _ = fix.flush_stamped_for(GroupId(1));
+
+    // Old group's slot MUST still be held because the lend did NOT end on `Shortage`.
+    assert_eq!(
+        fix.sched.groups[0].held, 1,
+        "Completion::Shortage must NOT release the old group's slot prematurely"
+    );
+    assert_eq!(fix.sched.groups[1].held, 1);
+
+    // 4. Space frees on Group 1 -> `wake_short_imports` + `step` MUST retry `Request::Import`.
+    fix.sched.wake_short_imports();
+    fix.sched.step();
+    let retry_reqs = fix.flush_stamped_for(GroupId(1));
+    let retry_import_id = retry_reqs
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Import { owner, lender, .. }
+                if *owner == new_owner && lender.owner == from_owner =>
+            {
+                Some(*pid)
+            }
+            _ => None,
+        })
+        .expect("shortage-parked group move must retry Request::Import after room wakes");
+
+    // 5. Answer retried `Request::Import` -> `Completion::Imported`.
+    fix.push_completion(retry_import_id, Completion::Imported { pages: Vec::new() });
+    fix.sched.step();
+
+    // NOW and ONLY now the old group's slot is released.
+    assert_eq!(
+        fix.sched.groups[0].held, 0,
+        "old group's slot must be released once move Import reaches final Imported outcome"
+    );
+    assert_eq!(fix.sched.groups[1].held, 1);
+
+    // 6. Answer copied shared block commits on Group 1 -> request finishes moving and runs on Group 1.
+    let commit_reqs = fix.flush_stamped_for(GroupId(1));
+    let mut commit_count = 0usize;
+    for (pid, req) in commit_reqs {
+        if let PoolRequest::Commit { owner, .. } = req {
+            assert_eq!(owner, new_owner);
+            commit_count += 1;
+            fix.push_completion(pid, Completion::Committed);
+        }
+    }
+    assert!(
+        commit_count > 0,
+        "group move must commit copied shared blocks after Import lands"
+    );
+    fix.sched.step();
+
+    // Verify request is no longer blocked as moving and schedules on Group 1.
+    let mut progressed_on_g1 = false;
+    for _ in 0..4 {
+        let reqs = fix.flush_stamped_for(GroupId(1));
+        for (pid, req) in reqs {
+            if let PoolRequest::Grow { items, .. } = req {
+                for (o, reaches) in items {
+                    assert_eq!(o, new_owner);
+                    let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                    fix.push_completion(
+                        pid,
+                        Completion::Place {
+                            owner: o,
+                            blocks: Vec::new(),
+                            through,
+                        },
+                    );
+                }
+            }
+        }
+        fix.sched.step();
+        let batches = fix.take_batches();
+        if batches
+            .iter()
+            .any(|b| b.group == GroupId(1) && b.requests.contains(&RequestId(1)))
+        {
+            progressed_on_g1 = true;
+            break;
+        }
+    }
+    assert!(
+        progressed_on_g1,
+        "migrated request must resume executing steps on Group 1 after shortage retry succeeds"
+    );
+}
+
+/// Architectural Defect (`HANDOFF.md:797-802`):
+/// During an intra-engine group move, the scheduler MUST NOT switch ownership away from the old
+/// owner before `Request::Lend` takes effect. If `Lend` is refused, the old owner is cleanly
+/// detached (releasing all its KV blocks and its Group 0 slot) and Group 1 is never leaked.
+#[test]
+fn group_move_lend_refusal_keeps_old_owner_and_detaches_without_leak() {
+    let mut fix = TwoGroupFixture::new(None);
+    let (from_owner, _) = fix.land_prefill_on_group0(1, (10..42).collect());
+
+    fix.start_move_to_group(1, 1);
+
+    // Before `Lend` completes, request 1 MUST still own `from_owner` on Group 0 and Group 1 MUST
+    // NOT have a prematurely attached owner holding a slot.
+    assert_eq!(
+        fix.sched.groups[1].held, 0,
+        "target group slot must not be claimed before Lend takes effect"
+    );
+    assert_eq!(
+        fix.sched.request_of(from_owner),
+        Some(RequestId(1)),
+        "old owner must remain bound to request until Lend takes effect"
+    );
+
+    let reqs = fix.flush_stamped_for(GroupId(0));
+    let lend_id = reqs
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Lend { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("MoveGroup must submit Request::Lend for old owner");
+
+    // Pool refuses `Lend` -> request fails cleanly and detaches `from_owner` on Group 0.
+    fix.push_completion(
+        lend_id,
+        Completion::Refused {
+            cause: Cause::Request,
+        },
+    );
+    fix.sched.step();
+
+    let after = fix.flush_stamped_for(GroupId(0));
+    let detach_from = after
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Detach { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("Lend refusal must detach old owner instead of leaking its KV and slot");
+
+    fix.push_completion(detach_from, Completion::Done);
+    fix.sched.step();
+
+    assert_eq!(fix.sched.groups[0].held, 0, "old group slot must be freed");
+    assert_eq!(
+        fix.sched.groups[1].held, 0,
+        "target group slot must remain 0"
+    );
+    assert!(
+        fix.sched.exec.detaching.is_empty(),
+        "no stale detaching entry may remain"
+    );
+    let outputs = fix.drain_outputs();
+    assert!(
+        outputs.iter().any(|o| matches!(
+            o,
+            Output::Events(events)
+                if events.iter().any(|(id, ev)| *id == RequestId(1) && matches!(ev, Event::Error { .. }))
+        )),
+        "failed migration must surface an error terminal to the client"
+    );
+}
+
+/// Architectural Defect (`HANDOFF.md:797-802`, post-`Lend` failure with infinite lease):
+/// When `Lend` succeeds with `lease = None` (`u64::MAX`) and the subsequent `Request::Import`
+/// fails (`Completion::Failed`, which does NOT call `BufferPool::give_back`), the scheduler MUST
+/// detach BOTH the lent old owner (releasing its KV & Group 0 slot) AND the new owner (releasing
+/// Group 1 slot) so nothing leaks forever.
+#[test]
+fn group_move_import_failure_after_lend_detaches_both_owners_without_leak() {
+    let mut fix = TwoGroupFixture::new(None);
+    let (from_owner, _) = fix.land_prefill_on_group0(1, (10..42).collect());
+
+    fix.start_move_to_group(1, 1);
+
+    let reqs = fix.flush_stamped_for(GroupId(0));
+    let lend_id = reqs
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Lend { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("Lend submitted");
+    fix.push_completion(lend_id, Completion::Done);
+    fix.sched.step();
+
+    let reqs = fix.flush_stamped_for(GroupId(1));
+    let mut new_owner = None;
+    let mut import_id = None;
+    for (pid, req) in reqs {
+        match req {
+            PoolRequest::Attach {
+                owner,
+                group: GroupId(1),
+            } => {
+                new_owner = Some(owner);
+                fix.push_completion(pid, Completion::Attached { slot: 0 });
+            }
+            PoolRequest::Import { owner, .. } => {
+                import_id = Some((pid, owner));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+    let new_owner = new_owner.expect("new owner attached");
+    let (import_id, _) = import_id.expect("move Import submitted");
+
+    // Pool returns `Completion::Failed` synchronously (does NOT call `give_back`).
+    fix.push_completion(import_id, Completion::Failed);
+    fix.sched.step();
+
+    let mut detaches = Vec::new();
+    detaches.extend(fix.flush_stamped_for(GroupId(0)));
+    detaches.extend(fix.flush_stamped_for(GroupId(1)));
+    let detach_from = detaches
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Detach { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect(
+            "post-Lend Import failure must Detach old owner so infinite-lease lend cannot leak",
+        );
+    let detach_new = detaches
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Detach { owner, .. } if *owner == new_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("post-Lend Import failure must Detach new owner on target group");
+
+    fix.push_completion(detach_from, Completion::Done);
+    fix.push_completion(detach_new, Completion::Done);
+    fix.sched.step();
+
+    assert_eq!(fix.sched.groups[0].held, 0, "Group 0 slot must be freed");
+    assert_eq!(fix.sched.groups[1].held, 0, "Group 1 slot must be freed");
+    assert!(
+        fix.sched.exec.detaching.is_empty(),
+        "exec.detaching must be completely empty after both owners detach"
+    );
+}
+
+/// Blocking Defect 2 (`HANDOFF.md:274-281`) — Part A (cancel while Import is in flight / parked):
+/// Canceling a request mid-migration MUST reclaim ALL migration state through the single cleanup
+/// entry point (import entry, old-group hold, new-group hold), MUST NOT have registered prefix
+/// commit keys before actually submitting `Request::Commit`, and MUST allow a subsequent request
+/// hitting the exact same prefix on Group 1 to proceed immediately without hanging.
+#[test]
+fn cancel_mid_group_migration_during_import_reclaims_all_state_and_unblocks_same_prefix() {
+    let mut fix = TwoGroupFixture::new(None);
+    let prompt: Vec<u32> = (20..52).collect();
+    let (from_owner, committed_keys) = fix.land_prefill_on_group0(1, prompt.clone());
+
+    fix.start_move_to_group(1, 1);
+
+    // Even while `Lend` is in flight, no prefix commit keys may be registered yet.
+    for key in &committed_keys {
+        assert!(
+            !fix.sched.committing(key),
+            "prefix key must NOT be registered as committing before Request::Commit is submitted"
+        );
+    }
+
+    let reqs = fix.flush_stamped_for(GroupId(0));
+    let lend_id = reqs
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Lend { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("Lend submitted");
+    fix.push_completion(lend_id, Completion::Done);
+    fix.sched.step();
+
+    let reqs = fix.flush_stamped_for(GroupId(1));
+    let mut new_owner = None;
+    let mut import_id = None;
+    for (pid, req) in reqs {
+        match req {
+            PoolRequest::Attach {
+                owner,
+                group: GroupId(1),
+            } => {
+                new_owner = Some(owner);
+                fix.push_completion(pid, Completion::Attached { slot: 0 });
+            }
+            PoolRequest::Import { owner, .. } => {
+                import_id = Some((pid, owner));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+    let new_owner = new_owner.expect("new owner attached");
+    let (import_id, _) = import_id.expect("move Import submitted");
+
+    // Still ZERO committing prefix keys while Import is in flight!
+    for key in &committed_keys {
+        assert!(
+            !fix.sched.committing(key),
+            "prefix key must NOT be registered as committing while Import is still in flight"
+        );
+    }
+
+    // Cancel request 1 mid-migration while Import is in flight!
+    fix.sched.cancel(RequestId(1), FinishReason::Cancelled);
+    fix.sched.step();
+
+    let mut detaches = Vec::new();
+    detaches.extend(fix.flush_stamped_for(GroupId(0)));
+    detaches.extend(fix.flush_stamped_for(GroupId(1)));
+    let detach_from = detaches
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Detach { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("cancel mid-migration must detach old lent owner");
+    let detach_new = detaches
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Detach { owner, .. } if *owner == new_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("cancel mid-migration must detach new owner");
+
+    // Answer detaches and deliver a late Import completion: must not panic or double-unhold.
+    fix.push_completion(detach_from, Completion::Done);
+    fix.push_completion(detach_new, Completion::Done);
+    fix.push_completion(import_id, Completion::Failed);
+    fix.sched.step();
+
+    assert_eq!(fix.sched.groups[0].held, 0);
+    assert_eq!(fix.sched.groups[1].held, 0);
+    assert!(fix.sched.exec.detaching.is_empty());
+    for key in &committed_keys {
+        assert!(
+            !fix.sched.committing(key),
+            "no stale committing key may remain after cancellation"
+        );
+    }
+
+    // Now submit a new request with the EXACT SAME prefix and verify it is NOT blocked waiting on
+    // any stuck committing key (zero entries stuck in `blocks.pins`).
+    fix.submit_request(2, prompt, 8);
+    fix.sched.step();
+    let req2_pool = fix.flush_stamped_for(GroupId(0));
+    let mut req2_attached = false;
+    for (pid, req) in req2_pool {
+        match req {
+            PoolRequest::Attach { .. } => {
+                req2_attached = true;
+                fix.push_completion(pid, Completion::Attached { slot: 0 });
+            }
+            PoolRequest::Pin { keys, .. } => {
+                // Whether on Group 0 (cached) or Group 1 (miss), Pin must be submitted immediately
+                // and NEVER parked forever waiting on a dead committing key.
+                fix.push_completion(
+                    pid,
+                    Completion::Pinned {
+                        blocks: vec![Vec::new(); keys.len()],
+                        host: 0,
+                    },
+                );
+            }
+            PoolRequest::Grow { items, .. } => {
+                for (o, _) in items {
+                    fix.push_completion(
+                        pid,
+                        Completion::Place {
+                            owner: o,
+                            blocks: Vec::new(),
+                            through: 0,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        req2_attached,
+        "subsequent request 2 must be admitted cleanly"
+    );
+    fix.sched.step();
+    assert!(
+        !fix.sched.blocks.pins.has_pending_for(RequestId(2)),
+        "subsequent same-prefix request must NEVER hang waiting on a cancelled move's prefix key"
+    );
+}
+
+/// Blocking Defect 2 (`HANDOFF.md:274-281`) — Part B (cancel during `Committing` stage):
+/// Once `Import` lands and `Request::Commit` is actually submitted for copied shared blocks on
+/// Group 1, those keys ARE registered as committing; if request 1 is then cancelled BEFORE its
+/// `Commit` completions return, cleanup immediately clears those committing keys and wakes any
+/// waiting `Pin` for another request hitting the same prefix on Group 1, and late `Committed`
+/// replies for the cancelled owner do not underflow or panic.
+#[test]
+fn cancel_mid_group_migration_during_commit_releases_committing_keys_and_wakes_waiting_pin() {
+    let mut fix = TwoGroupFixture::new(None);
+    let prompt: Vec<u32> = (30..62).collect();
+    let (from_owner, _) = fix.land_prefill_on_group0(1, prompt.clone());
+
+    fix.start_move_to_group(1, 1);
+
+    let reqs = fix.flush_stamped_for(GroupId(0));
+    let lend_id = reqs
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Lend { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("Lend submitted");
+    fix.push_completion(lend_id, Completion::Done);
+    fix.sched.step();
+
+    let reqs = fix.flush_stamped_for(GroupId(1));
+    let mut new_owner = None;
+    let mut import_id = None;
+    for (pid, req) in reqs {
+        match req {
+            PoolRequest::Attach {
+                owner,
+                group: GroupId(1),
+            } => {
+                new_owner = Some(owner);
+                fix.push_completion(pid, Completion::Attached { slot: 0 });
+            }
+            PoolRequest::Import { owner, .. } => {
+                import_id = Some((pid, owner));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+    let new_owner = new_owner.expect("new owner attached");
+    let (import_id, _) = import_id.expect("move Import submitted");
+
+    // Import lands -> Group 0 slot releases, and `Request::Commit`s are submitted on Group 1.
+    fix.push_completion(import_id, Completion::Imported { pages: Vec::new() });
+    fix.sched.step();
+    assert_eq!(fix.sched.groups[0].held, 0);
+
+    let commit_reqs: Vec<(PoolRequestId, Key)> = fix
+        .flush_stamped_for(GroupId(1))
+        .into_iter()
+        .filter_map(|(pid, req)| match req {
+            PoolRequest::Commit { owner, key, .. } if owner == new_owner => Some((pid, key)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !commit_reqs.is_empty(),
+        "move Import landing must submit Commit for copied shared blocks"
+    );
+    for &(_, key) in &commit_reqs {
+        assert!(
+            fix.sched.committing(&key),
+            "prefix key must be registered as committing once Request::Commit is submitted"
+        );
+    }
+
+    // Submit Request 2 hitting the exact same cached prefix while Request 1's copied-block commits
+    // are still in flight: its `Pin` MUST park behind the committing keys.
+    fix.submit_request(2, prompt, 8);
+    fix.sched.step();
+    for (pid, req) in fix.flush_stamped_for(GroupId(0)) {
+        if let PoolRequest::Attach { .. } = req {
+            fix.push_completion(pid, Completion::Attached { slot: 1 });
+        }
+    }
+    fix.sched.step();
+    assert!(
+        fix.sched.blocks.pins.has_pending_for(RequestId(2)),
+        "Request 2's same-prefix Pin must wait while Request 1's move Commit is in flight"
+    );
+
+    // Cancel request 1 BEFORE its `Commit` completions return!
+    fix.sched.cancel(RequestId(1), FinishReason::Cancelled);
+    fix.sched.step();
+
+    for &(_, key) in &commit_reqs {
+        assert!(
+            !fix.sched.committing(&key),
+            "cancelling during Committing must immediately release every unanswered committing key"
+        );
+    }
+    assert!(
+        !fix.sched.blocks.pins.has_pending_for(RequestId(2)),
+        "cancelling Request 1 during Committing must immediately wake Request 2's waiting Pin"
+    );
+
+    let mut after_cancel = Vec::new();
+    after_cancel.extend(fix.flush_stamped_for(GroupId(0)));
+    after_cancel.extend(fix.flush_stamped_for(GroupId(1)));
+    assert!(
+        after_cancel
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Pin { .. })),
+        "waking Request 2's pending Pin must immediately submit Request::Pin to the pool"
+    );
+    let detach_new = after_cancel
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Detach { owner, .. } if *owner == new_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("cancelling during Committing must detach new owner");
+    fix.push_completion(detach_new, Completion::Done);
+    // Deliver late `Completion::Committed` replies for the cancelled owner: must be safe no-ops.
+    for (pid, _) in commit_reqs {
+        fix.push_completion(pid, Completion::Committed);
+    }
+    fix.sched.step();
+
+    // Request 2 now holds the single slot on Group 0; Group 1 is completely free and no detach
+    // state leaked.
+    assert_eq!(fix.sched.groups[0].held, 1);
+    assert_eq!(fix.sched.groups[1].held, 0);
+    assert!(fix.sched.exec.detaching.is_empty());
+}
+
+/// Blocking Defect 2 (`HANDOFF.md:274-281`) — Part C (cancel during `Lending` stage):
+/// Canceling a request while `Request::Lend` is still in flight cleans up the migration record
+/// immediately, detaches `from_owner`, leaves Group 1 completely untouched, and safely ignores
+/// the late `Lend` completion.
+#[test]
+fn cancel_mid_group_migration_during_lending_reclaims_old_owner_without_touching_target_group() {
+    let mut fix = TwoGroupFixture::new(None);
+    let (from_owner, _) = fix.land_prefill_on_group0(1, (40..72).collect());
+
+    fix.start_move_to_group(1, 1);
+
+    let reqs = fix.flush_stamped_for(GroupId(0));
+    let lend_id = reqs
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Lend { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("Lend submitted");
+    assert_eq!(fix.sched.groups[1].held, 0);
+
+    // Cancel BEFORE `Lend` completes!
+    fix.sched.cancel(RequestId(1), FinishReason::Cancelled);
+    fix.sched.step();
+
+    let after = fix.flush_stamped_for(GroupId(0));
+    let detach_from = after
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Detach { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("cancel during Lending must detach old owner");
+
+    // Late `Lend` completes followed by `Detach`: must NOT attach new owner or leak Group 0/1 slots.
+    fix.push_completion(lend_id, Completion::Done);
+    fix.push_completion(detach_from, Completion::Done);
+    fix.sched.step();
+
+    let stray = fix.flush_stamped_for(GroupId(1));
+    assert!(
+        stray.is_empty(),
+        "late Lend completion after cancel must not submit Attach or Import: {stray:?}"
+    );
+    assert_eq!(fix.sched.groups[0].held, 0);
+    assert_eq!(fix.sched.groups[1].held, 0);
+    assert!(fix.sched.exec.detaching.is_empty());
+}
+
+/// Consolidation 3 (`HANDOFF.md:605`):
+/// A group move parked in `shortage_wait` that waits past `SchedulerConfig::lease` MUST fail
+/// through the shared room-gated `ImportTransfer` timeout path, detaching both the lent old
+/// owner and the new target-group owner with zero leaks.
+#[test]
+fn group_move_shortage_past_lease_expires_and_detaches_both_owners() {
+    let mut fix = TwoGroupFixture::new(Some(Duration::ZERO));
+    let (from_owner, _) = fix.land_prefill_on_group0(1, (50..82).collect());
+
+    fix.start_move_to_group(1, 1);
+
+    let reqs = fix.flush_stamped_for(GroupId(0));
+    let lend_id = reqs
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Lend { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("Lend submitted");
+    fix.push_completion(lend_id, Completion::Done);
+    fix.sched.step();
+
+    // With `lease = Duration::ZERO`, `submit_roomed_imports()` inside `move_lent` immediately
+    // expires the unsubmitted `MoveStage::Importing` transfer and detaches both owners.
+    let mut after = Vec::new();
+    after.extend(fix.flush_stamped_for(GroupId(0)));
+    after.extend(fix.flush_stamped_for(GroupId(1)));
+    let detach_from = after
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Detach { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("lease-expired group move must detach old lent owner");
+    let detach_new = after
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Detach { owner, .. } if *owner != from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("lease-expired group move must detach new target-group owner");
+    fix.push_completion(detach_from, Completion::Done);
+    fix.push_completion(detach_new, Completion::Done);
+    fix.sched.step();
+
+    assert_eq!(fix.sched.groups[0].held, 0);
+    assert_eq!(fix.sched.groups[1].held, 0);
+    assert!(fix.sched.exec.detaching.is_empty());
+    assert!(
+        fix.sched.handoff.imports.is_empty(),
+        "expired move must leave HandoffState::imports empty"
+    );
+}
+
+/// Consolidation 3 (`HANDOFF.md:605`):
+/// Pre-copy holders, in-place `Adopting` continuations, and intra-engine `Moving` transfers all
+/// coexist cleanly inside the single `OwnerId`-keyed `HandoffState::imports` table, and cancelling
+/// an `Adopting` continuation reclaims its entry through the single `cleanup_request_import` path
+/// without disturbing unrelated holders or active group moves.
+#[test]
+fn single_import_table_coexists_precopy_adopting_and_moving_and_reclaims_cleanly() {
+    let mut fix = TwoGroupFixture::new(Some(Duration::from_secs(30)));
+    let (from_owner, _) = fix.land_prefill_on_group0(1, (60..92).collect());
+
+    // 1. Put Request 1 into `ImportPhase::Moving { stage: MoveStage::Lending }` in `imports`.
+    fix.start_move_to_group(1, 1);
+    assert_eq!(fix.sched.handoff.imports.len(), 1);
+
+    // 2. Submit a continuation arriving with a same-pool `Lend` so it enters
+    // `ImportPhase::Adopting` in the SAME `HandoffState::imports` table.
+    let cont_req = Request::Generation(Box::new(GenerationRequest {
+        request_id: RequestId(2),
+        prompt_token_ids: (100..133).collect(),
+        multimodal_inputs: Default::default(),
+        sampling: SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: None,
+            session: 99,
+            owner: 777,
+            tokens: 32,
+            stored: 0,
+            root: Some(fix.sched.lend_root_for_test(0)),
+        }),
+        extras: Default::default(),
+        trace: 0,
+    }));
+    fix.sched.apply(Message::AddRequest(
+        cont_req,
+        std::num::NonZeroU32::new(64).expect("nonzero window"),
+        Vec::new(),
+    ));
+    fix.sched.step();
+    let reqs = fix.flush_stamped_for(GroupId(0));
+    let mut cont_owner = None;
+    let mut take_ids = Vec::new();
+    for (pid, req) in reqs {
+        match req {
+            PoolRequest::Attach { owner, .. } => {
+                cont_owner = Some(owner);
+                fix.push_completion(pid, Completion::Attached { slot: 1 });
+            }
+            PoolRequest::Take { owner, .. } => {
+                take_ids.push((pid, owner));
+            }
+            PoolRequest::Lend { owner, .. } if owner == from_owner => {}
+            _ => {}
+        }
+    }
+    let cont_owner = cont_owner.expect("continuation must attach an owner");
+    assert!(
+        !take_ids.is_empty(),
+        "local-pool continuation must enter ImportPhase::Adopting via Request::Take"
+    );
+    assert!(
+        fix.sched.adoption_taking(cont_owner),
+        "continuation owner must be tracked as Adopting in HandoffState::imports"
+    );
+    assert_eq!(
+        fix.sched.handoff.imports.len(),
+        2,
+        "Moving and Adopting entries must coexist in the single HandoffState::imports table"
+    );
+
+    // 3. Cancel Request 2 while `Request::Take` is still in flight: `Serving` defers
+    // `Output::Forget` until `Take` settles so the pool cannot race `Detach` against the in-flight
+    // `Take`, and once `Completion::Taken` arrives, `adopted_in_place` detects the cancellation,
+    // skips `Request::Import`, returns `token.failed()`, emits `Output::Forget` -> `Detach`, and
+    // leaves Request 1's `Moving` entry completely intact with zero leaked `adoptions_done`.
+    fix.sched.cancel(RequestId(2), FinishReason::Cancelled);
+    fix.sched.step();
+    for (pid, _) in take_ids {
+        fix.push_completion(pid, Completion::Taken { blocks: Vec::new() });
+    }
+    fix.sched.step();
+    assert!(
+        !fix.sched.adoption_taking(cont_owner),
+        "settling Take on a cancelled continuation must remove the Adopting entry from imports"
+    );
+    assert_eq!(
+        fix.sched.handoff.imports.len(),
+        1,
+        "Request 1's Moving entry must stay intact when Request 2 cancels"
+    );
+    assert!(
+        !fix.sched.handoff.adoptions_done.contains(&cont_owner),
+        "cancelling during Adopting must not leak adoptions_done"
+    );
+    let after = fix.flush_stamped_for(GroupId(0));
+    assert!(
+        !after.iter().any(
+            |(_, req)| matches!(req, PoolRequest::Import { owner, .. } if *owner == cont_owner)
+        ),
+        "cancelled Adopting continuation must NEVER submit a follow-up Request::Import"
+    );
+    let detach_cont = after
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Detach { owner, .. } if *owner == cont_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("settling cancelled Adopting continuation must immediately Detach its owner");
+    fix.push_completion(detach_cont, Completion::Done);
+    fix.sched.step();
+    assert_eq!(
+        fix.sched.groups[0].held, 1,
+        "only Request 1's Group 0 hold must remain after Request 2 detaches"
+    );
+}

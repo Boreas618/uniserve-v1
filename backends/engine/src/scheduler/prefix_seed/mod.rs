@@ -259,30 +259,6 @@ pub(super) enum SeedCommitPlan {
     Consumed,
 }
 
-/// Lifecycle phase of one temporary `seed_owner` on the target scheduler.
-pub(super) enum SeedOwnerPhase {
-    Importing,
-    /// `Request::Import` landed; waiting for all sibling `Importing` owners to finish before
-    /// submitting `Request::Commit` so `BufferPool::has_inflight_import_reuse` is guaranteed false
-    /// across overlapping multi-group shared prefixes.
-    Imported,
-    Committing {
-        remaining: usize,
-    },
-    Done,
-}
-
-/// One in-flight temporary helper owner on the target importing and committing one prefix into one
-/// target group.
-pub(super) struct SeedingOwner {
-    pub(super) owner: OwnerId,
-    pub(super) home: usize,
-    pub(super) prefix: PinnedSharedPrefix,
-    pub(super) phase: SeedOwnerPhase,
-    pub(super) imported_blocks: u64,
-    pub(super) committed_blocks: u64,
-}
-
 /// Passive post-seed index mapping `(home, pred_session, pred_owner)` ->
 /// `(class -> (block_pos -> target_key))` for appended blocks committed into the target's prefix
 /// cache so `PrecopyDemand` and `Precopy` skip/zero-copy `Request::Pin` them.
@@ -290,11 +266,11 @@ pub(super) type SeededOwners = HashMap<(usize, u32, u64), BTreeMap<u8, BTreeMap<
 
 /// Lifecycle state of target-side prefix seeding (`Message::SeedSharedPrefixes`) and the passive
 /// post-seed owner index retained for the immediately following `PrecopyDemand` / `Precopy`.
+/// Per-owner import/commit progress lives in `HandoffState::imports` (`ImportPhase::Seed`).
 pub(super) enum PrefixSeedState {
     Active {
         reply: Sender<SeedSummary>,
         began: Instant,
-        owners: HashMap<OwnerId, SeedingOwner>,
         /// Precomputed target-rooted commits overlapped with Phase 1 GPU imports.
         commit_plan: SeedCommitPlan,
         /// Total prefix-group pairs seeded (`committed_blocks > 0`).
