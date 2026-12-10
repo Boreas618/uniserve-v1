@@ -85,16 +85,31 @@ fn create() -> Result<Arena, i32> {
     })
 }
 
-/// The background threads that run the automatic arenas' decay. Purging is a light, mostly
-/// sleeping workload, and each thread serves the arenas whose index falls to it, so a few cover
-/// every arena of the process.
-const BACKGROUND_THREADS: usize = 4;
+/// Computes jemalloc's background decay thread ceiling from the process's worker concurrency,
+/// clamped to available CPUs so constrained containers never oversubscribe cores while many-core
+/// hosts (144–256 CPUs) never inflate a single engine/sanitizer process to hundreds of decay
+/// threads.
+fn background_thread_limit(workers: std::num::NonZeroUsize, available_cpus: usize) -> usize {
+    workers.get().min(available_cpus.max(1))
+}
 
 /// Hands the decay of the automatic arenas to jemalloc's background threads, so that no thread
-/// of the process purges pages as it allocates or frees. Call it once, at the start of the engine
-/// or shadow process, after the steps that must run before any thread exists (it starts threads).
+/// of the process purges pages as it allocates or frees. Starts with a single background decay
+/// thread (sufficient to offload all automatic-arena decay off serving threads without scaling
+/// linearly with host CPU count); callers with explicit rank concurrency may call
+/// [`start_for_workers`]. Call it once, at the start of the engine or shadow process, after the
+/// steps that must run before any thread exists (it starts threads).
 pub(crate) fn start() {
-    if let Err(error) = write(c"max_background_threads", BACKGROUND_THREADS) {
+    start_for_workers(std::num::NonZeroUsize::MIN);
+}
+
+/// Hands automatic-arena decay to at most `workers` jemalloc background threads, clamped to the
+/// process's available CPU parallelism.
+pub(crate) fn start_for_workers(workers: std::num::NonZeroUsize) {
+    let available_cpus =
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let limit = background_thread_limit(workers, available_cpus);
+    if let Err(error) = write(c"max_background_threads", limit) {
         tracing::warn!(
             error,
             "the number of the C allocator's background threads was not set"
@@ -392,5 +407,22 @@ mod tests {
             assert_eq!(read, 0, "mincore failed");
         }
         states.iter().filter(|&&state| state & 1 == 1).count()
+    }
+
+    #[test]
+    fn background_thread_limit_bounds_decay_threads_by_workers_and_available_cpus() {
+        use std::num::NonZeroUsize;
+
+        // Default single-worker cap never inflates to host CPU count on 144–256-core servers.
+        assert_eq!(background_thread_limit(NonZeroUsize::MIN, 144), 1);
+        assert_eq!(background_thread_limit(NonZeroUsize::MIN, 256), 1);
+
+        // Multi-rank engine processes scale with explicit worker concurrency rather than host cores.
+        let eight = NonZeroUsize::new(8).expect("8 is non-zero");
+        assert_eq!(background_thread_limit(eight, 144), 8);
+
+        // Constrained cpusets/cgroups clamp worker concurrency and never collapse below 1.
+        assert_eq!(background_thread_limit(eight, 2), 2);
+        assert_eq!(background_thread_limit(eight, 0), 1);
     }
 }

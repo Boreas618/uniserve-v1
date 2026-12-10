@@ -44,16 +44,10 @@ use service::{lock, wait};
 
 use crate::stats::{Dropped, Store};
 
-/// The most step spans waiting for the probe thread: a probe slower than the calls it observes
-/// drops the step spans beyond, counted in the owning [`Store`], and never slows the loop.
+/// Default bounded capacity of each probe span lane (step and request lanes): a probe slower than
+/// the calls it observes drops spans beyond capacity, counted in the owning [`Store`], and never
+/// slows the loop or grows memory unboundedly.
 const QUEUE: usize = 1 << 16;
-
-/// Bounded capacity of the request lane so a stalled probe thread cannot grow memory unboundedly.
-const REQUEST_QUEUE: usize = 1 << 16;
-
-/// Maximum time an HTTP response waits for `close_sync` before returning empty samples rather
-/// than hanging the request indefinitely.
-const CLOSE_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum cached `(builtins, package) -> device probe points` entries.
 const MAX_DEVICE_CACHE: usize = 64;
@@ -223,11 +217,22 @@ impl Probing {
         }
     }
 
-    /// Closes `closed` (a request span) on this runtime's probe thread and waits for its samples.
+    /// Closes `closed` (a request span) on this runtime's probe thread and waits until the probe
+    /// thread replies (bounded by its WASM runtime execution budget) or shuts down.
     pub(crate) fn close_sync(&self, closed: Closed) -> Vec<Sample> {
+        self.close_sync_within(closed, None)
+    }
+
+    /// Closes `closed` (a request span) on this runtime's probe thread, waiting up to `timeout`
+    /// when `Some`, or until completion or probe-thread shutdown when `None`.
+    pub(crate) fn close_sync_within(
+        &self,
+        closed: Closed,
+        timeout: Option<Duration>,
+    ) -> Vec<Sample> {
         self.lanes
             .as_ref()
-            .map_or_else(Vec::new, |lanes| lanes.close_sync(closed))
+            .map_or_else(Vec::new, |lanes| lanes.close_sync(closed, timeout))
     }
 
     /// Returns the device functions that `builtins` and `package` attach probes to, caching results
@@ -327,7 +332,7 @@ impl Lanes {
     /// The lanes, a step lane of `capacity` spans, and the receiving sides the probe thread
     /// reads ([`run`]); the spans dropped are counted in `dropped`.
     fn new(capacity: usize, dropped: Arc<Dropped>) -> (Self, Received) {
-        let (requests, requests_received) = crossbeam_channel::bounded(REQUEST_QUEUE);
+        let (requests, requests_received) = crossbeam_channel::bounded(QUEUE);
         let (steps, steps_received) = crossbeam_channel::bounded(capacity);
         let lanes = Self {
             requests,
@@ -363,9 +368,9 @@ impl Lanes {
         }
     }
 
-    /// Closes a request's span on the thread and waits up to [`CLOSE_SYNC_TIMEOUT`] for the
-    /// samples it produced.
-    fn close_sync(&self, closed: Closed) -> Vec<Sample> {
+    /// Closes a request's span on the thread and waits for the samples it produced: up to
+    /// `timeout` when `Some`, or until the probe thread replies or disconnects when `None`.
+    fn close_sync(&self, closed: Closed, timeout: Option<Duration>) -> Vec<Sample> {
         let (reply, replied) = std::sync::mpsc::sync_channel(1);
         if self
             .requests
@@ -375,16 +380,19 @@ impl Lanes {
             self.dropped.add(1);
             return Vec::new();
         }
-        match replied.recv_timeout(CLOSE_SYNC_TIMEOUT) {
-            Ok(samples) => samples,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                tracing::warn!(
-                    timeout_ms = CLOSE_SYNC_TIMEOUT.as_millis() as u64,
-                    "timed out waiting for probe close_sync"
-                );
-                Vec::new()
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        match timeout {
+            Some(limit) => match replied.recv_timeout(limit) {
+                Ok(samples) => samples,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    tracing::warn!(
+                        timeout_ms = limit.as_millis() as u64,
+                        "timed out waiting for probe close_sync"
+                    );
+                    Vec::new()
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+            },
+            None => replied.recv().unwrap_or_default(),
         }
     }
 }
@@ -801,6 +809,16 @@ mod tests {
                 .any(|s| s.name == "request_success_total"),
             "{sync_samples:?}"
         );
+        let bounded_samples = probing_a.close_sync_within(
+            respond(14_000_000, Vec::new(), 1, 0),
+            Some(Duration::from_secs(5)),
+        );
+        assert!(
+            bounded_samples
+                .iter()
+                .any(|s| s.name == "request_success_total"),
+            "{bounded_samples:?}"
+        );
 
         drop(probing_a);
         drop(probing_b);
@@ -813,5 +831,43 @@ mod tests {
             "{samples_a:?}"
         );
         assert!(store_b.take().is_empty());
+    }
+
+    #[test]
+    fn probing_close_sync_within_honors_caller_timeout_and_unblocks_on_disconnect() {
+        let store = Arc::new(Store::new());
+        let (lanes, received) = Lanes::new(2, store.spans_dropped());
+        let probing = Probing {
+            lanes: Some(lanes),
+            attached: Arc::new(ArcSwap::from_pointee(Probes::default())),
+            loader: Arc::new(LoadSlot::new()),
+            device_cache: Mutex::new(DevicePointsCache::default()),
+            store,
+            egress: test_egress(),
+            loader_thread: None,
+            probes_thread: None,
+        };
+
+        // Explicit `Some(timeout)` returns promptly when no probe thread is servicing the lane.
+        let timeout = Duration::from_millis(20);
+        let started = std::time::Instant::now();
+        let samples =
+            probing.close_sync_within(respond(10_000_000, Vec::new(), 1, 0), Some(timeout));
+        let elapsed = started.elapsed();
+
+        assert!(samples.is_empty());
+        assert!(elapsed >= timeout, "returned too early: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "exceeded caller timeout bound: {elapsed:?}"
+        );
+
+        // Unbounded `close_sync` (`timeout = None`) returns cleanly once the receiver disconnects.
+        drop(received);
+        assert!(
+            probing
+                .close_sync(respond(11_000_000, Vec::new(), 1, 0))
+                .is_empty()
+        );
     }
 }

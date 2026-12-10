@@ -980,7 +980,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use service::Connection;
 
@@ -1048,23 +1048,17 @@ mod tests {
 
     #[test]
     fn remote_distinguishes_orderly_closing_frame_from_abrupt_eof() {
-        let wait_until = |cond: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !cond() {
-                assert!(Instant::now() < deadline, "timed out waiting for peer link");
-                std::thread::yield_now();
-            }
-        };
-
         // 1. Orderly peer shutdown (`MainProcessResponse::Closing` followed by socket close):
         //    marks `peer_closed_in_order()` and still wakes the scheduler node.
         let (a, b) = UnixStream::pair().expect("unix stream pair");
         let head = Connection::new(a).expect("head connection");
         let mut peer = Connection::new(b).expect("peer connection");
         let wakes = Arc::new(AtomicUsize::new(0));
+        let (woke_tx, woke_rx) = std::sync::mpsc::sync_channel(4);
         let wakes_cb = Arc::clone(&wakes);
         let liveness = Liveness::new(Arc::new(move || {
             wakes_cb.fetch_add(1, Ordering::AcqRel);
+            let _ = woke_tx.send(());
         }));
         let remote = Remote::spawn(4, head, Arc::clone(&liveness)).expect("spawn remote");
 
@@ -1076,7 +1070,10 @@ mod tests {
         peer.flush().expect("flush Closing");
         peer.shutdown();
 
-        wait_until(&|| liveness.lost().is_some());
+        woke_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for orderly peer link close");
+        assert!(liveness.lost().is_some());
         assert!(liveness.peer_closed_in_order());
         assert_eq!(wakes.load(Ordering::Acquire), 1);
         remote.close();
@@ -1087,16 +1084,21 @@ mod tests {
         let head = Connection::new(a).expect("head connection");
         let peer = Connection::new(b).expect("peer connection");
         let wakes = Arc::new(AtomicUsize::new(0));
+        let (woke_tx, woke_rx) = std::sync::mpsc::sync_channel(4);
         let wakes_cb = Arc::clone(&wakes);
         let liveness = Liveness::new(Arc::new(move || {
             wakes_cb.fetch_add(1, Ordering::AcqRel);
+            let _ = woke_tx.send(());
         }));
         let remote = Remote::spawn(4, head, Arc::clone(&liveness)).expect("spawn remote");
 
         peer.shutdown();
         drop(peer);
 
-        wait_until(&|| liveness.lost().is_some());
+        woke_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for abrupt peer link EOF");
+        assert!(liveness.lost().is_some());
         assert!(!liveness.peer_closed_in_order());
         assert_eq!(wakes.load(Ordering::Acquire), 1);
         remote.close();
