@@ -155,72 +155,27 @@ impl StorageServer {
         let children = storage_server::Children::of(program, NODE, &settings, None, None).unwrap();
         let server = Self::serve(Some(children), settings, listen_tcp);
 
-        // Wait event-driven on the Storage Server's own `OpenSession` barrier (`Handling::Wait`
-        // while `transfers.awaiting_measurement()` is true) until the Transfer Server connects and
-        // reports its measured GPU contexts — zero polling or sleep loops.
-        let mut probe = storage::Client::connect(
-            &server.socket,
-            storage::Role::Head {
-                deployment: "_testkit_transfer_readiness".to_owned(),
-                epoch: 0,
-                generation: 0,
-                claim: None,
-            },
-        )
-        .unwrap();
-        let deadline = std::time::Instant::now() + LONG;
-        let req = probe
-            .submit(
-                &storage::protocol::Request::OpenSession { gpus: Vec::new() },
-                &[],
-            )
-            .unwrap();
-        match probe.wait_response(req, None, Some(deadline)).unwrap() {
-            storage::client::Wait::Done((
-                storage::protocol::Response::SessionOpened { session },
-                _,
-            )) => {
-                probe.close_session(session).unwrap();
-            }
-            storage::client::Wait::Done((
-                storage::protocol::Response::Error { kind, message },
-                _,
-            )) => {
-                let mut operator =
-                    storage::Client::connect(&server.socket, storage::Role::Operator).unwrap();
-                let listing = operator.list().unwrap();
-                panic!(
-                    "Transfer Server failed before listing GPU contexts ({kind:?}: {message}): {:?}",
-                    listing.children
-                );
-            }
-            storage::client::Wait::Done((other, _)) => {
-                panic!("unexpected response awaiting Transfer Server readiness: {other:?}");
-            }
-            storage::client::Wait::TimedOut | storage::client::Wait::Interrupted => {
-                let mut operator =
-                    storage::Client::connect(&server.socket, storage::Role::Operator).unwrap();
-                let listing = operator.list().unwrap();
-                panic!(
-                    "no Transfer Server listed a GPU's context within {LONG:?}: {:?}",
-                    listing.children
-                );
-            }
-        }
-        probe.close().unwrap();
-
-        // Confirm the Transfer Server's measured contexts are visible in the listing.
+        // The Transfer Server connects and states the context its calibration measured on each
+        // GPU in its first report, which the listing shows.
         let mut operator =
             storage::Client::connect(&server.socket, storage::Role::Operator).unwrap();
-        let listing = operator.list().unwrap();
-        assert!(
-            listing
+        let deadline = std::time::Instant::now() + LONG;
+        loop {
+            let listing = operator.list().unwrap();
+            if listing
                 .transfer
                 .as_ref()
-                .is_some_and(|transfer| !transfer.contexts.is_empty()),
-            "Transfer Server connected without reporting any GPU context: {:?}",
-            listing.children
-        );
+                .is_some_and(|transfer| !transfer.contexts.is_empty())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no Transfer Server listed a GPU's context within {LONG:?}: {:?}",
+                listing.children
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         server
     }
 

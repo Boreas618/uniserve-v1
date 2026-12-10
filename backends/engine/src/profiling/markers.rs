@@ -46,7 +46,8 @@
 //! **Spans.** At a step's end, its stamps are sorted by time and each instance's entry is paired
 //! with its next exit: one span of the instance's function, its times converted from
 //! `%globaltimer` to the host's clock through the device's latest calibration (a clock kernel's
-//! read against the host's clock around it, refreshed at the configured calibration interval), its
+//! read against the host's clock around it, taken at startup and optionally refreshed at the
+//! configured calibration interval), its
 //! step the batch's id. The spans go to the process's probe runtime (`crate::probes::close`).
 //!
 //! **One process, many ranks.** The markers are the process's: every rank of a block registers
@@ -270,8 +271,9 @@ pub(crate) struct Markers {
     /// Whether some generation places points: only then does a step carry its step markers.
     recording: AtomicBool,
     sink: RwLock<DynSink>,
-    /// Interval after which a device's host/GPU clock calibration is refreshed asynchronously.
-    calibration_interval: std::time::Duration,
+    /// Optional interval after which a device's host/GPU clock calibration is refreshed
+    /// asynchronously (`None` disables periodic recalibration after startup calibration).
+    calibration_interval: Option<std::time::Duration>,
     /// Lazy background recalibration worker; per-device `calibrating` flags strictly bound the
     /// channel to at most one queued request per installed device without an arbitrary fixed cap.
     calibrator: Mutex<Option<CalibratorWorker>>,
@@ -377,8 +379,9 @@ fn install_missing<I, T>(
 
 impl Markers {
     /// Creates an isolated [`Markers`] instance owning per-device buffers for `kernels` and
-    /// delivering completed spans to `sink`, refreshing device clock calibrations on the engine's
-    /// default telemetry report cadence ([`proto::config::DEFAULT_REPORT_PERIOD`]).
+    /// delivering completed spans to `sink`. Retains each device's initial startup calibration
+    /// without periodic recalibration unless a positive interval is supplied via
+    /// [`Self::with_calibration_interval`].
     ///
     /// # Errors
     ///
@@ -387,10 +390,12 @@ impl Markers {
         kernels: Vec<(DeviceId, Kernels)>,
         sink: Arc<dyn Fn(Closed) + Send + Sync>,
     ) -> Result<Arc<Self>> {
-        Self::with_calibration_interval(kernels, sink, proto::config::DEFAULT_REPORT_PERIOD)
+        Self::with_calibration_interval(kernels, sink, None)
     }
 
-    /// Creates an isolated [`Markers`] instance with an explicit `calibration_interval`.
+    /// Creates an isolated [`Markers`] instance with an optional periodic `calibration_interval`.
+    /// Passing `None` or `Some(Duration::ZERO)` disables periodic recalibration while retaining
+    /// each device's initial startup calibration.
     ///
     /// # Errors
     ///
@@ -398,8 +403,9 @@ impl Markers {
     pub(crate) fn with_calibration_interval(
         kernels: Vec<(DeviceId, Kernels)>,
         sink: Arc<dyn Fn(Closed) + Send + Sync>,
-        calibration_interval: std::time::Duration,
+        calibration_interval: Option<std::time::Duration>,
     ) -> Result<Arc<Self>> {
+        let calibration_interval = calibration_interval.filter(|interval| !interval.is_zero());
         let markers = Arc::new(Self {
             devices: RwLock::new(BTreeMap::new()),
             install_gate: Mutex::new(()),
@@ -573,16 +579,23 @@ impl Markers {
         }
     }
 
+    /// Whether `held` needs an asynchronous calibration: always when absent, or when a positive
+    /// `self.calibration_interval` has elapsed since `taken`.
+    fn should_recalibrate(&self, held: Option<(Clock, std::time::Instant)>) -> bool {
+        match held {
+            None => true,
+            Some((_, taken)) => self
+                .calibration_interval
+                .is_some_and(|interval| taken.elapsed() >= interval),
+        }
+    }
+
     /// Returns `device`'s latest calibration without blocking the caller; if the calibration is
-    /// absent or at least `self.calibration_interval` old, schedules an asynchronous recalibration
-    /// on the background `marker-clock` thread.
+    /// absent or a configured positive `self.calibration_interval` has elapsed, schedules an
+    /// asynchronous recalibration on the background `marker-clock` thread.
     fn clock_for(&self, device: &Arc<DeviceMarkers>) -> Option<Clock> {
         let held = *lock(&device.clock);
-        let stale = match held {
-            Some((_, taken)) => taken.elapsed() >= self.calibration_interval,
-            None => true,
-        };
-        if stale
+        if self.should_recalibrate(held)
             && device
                 .calibrating
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
