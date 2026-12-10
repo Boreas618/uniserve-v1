@@ -21,10 +21,15 @@
 (*    `DrainGeneration` lease safety, and high-priority `Renew`            *)
 (*    preemption over cold captures.                                       *)
 (*                                                                         *)
-(* 4. Two-tier bipartite gate & lock ordering (`TwoTierGate`):             *)
-(*    Tier 1 (`Capture` vs `Plan`) and Tier 2 (`CollectiveSubmit` vs       *)
-(*    `DriverOp`) phase-alternating mutual exclusion plus per-thread       *)
-(*    acyclic lock ordering (`Tier 1 < Tier 2` and `Capture != Plan`).     *)
+(* 4. Production two-tier bipartite gates, GroupHold & five-rank lock      *)
+(*    ordering (`BipartiteGate`, `ThreadLockState`, `GateSystem`):         *)
+(*    Tier 1 (`Capture` vs `Plan` / `GroupHold(Eager)`), Tier 2            *)
+(*    (`GroupHold` / solo `GraphLaunch` vs `DriverOp` with strict-priority *)
+(*    deferral), per-device window (`DeviceWindow`), `GRAPH_DRIVER_LOCK`,  *)
+(*    explicit waiting states, cross-thread `GroupHold` acquire/join/      *)
+(*    leave/release, and strict five-rank wait-graph acyclicity            *)
+(*    (`LaunchBarrier < DeviceWindow < CapturePlan < GraphDriver <         *)
+(*     DriverGate`).                                                       *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -89,35 +94,54 @@ VARIABLES
     renewPending,
     staleInstallViolation,
     renewBlockedViolation,
-    \* 4. Two-tier gate state (`gateVars`)
+    \* 4. Production gate, GroupHold & five-rank wait state (`gateVars`)
     cpActiveA,
     cpActiveB,
     cpWaitA,
     cpWaitB,
+    cpDeferB,
     cpPreferA,
     drActiveA,
     drActiveB,
     drWaitA,
     drWaitB,
+    drDeferB,
     drPreferA,
+    devWinHolder,
+    graphDrvHolder,
+    grpGraphHeld,
+    grpGraphMembers,
+    grpEagerHeld,
+    grpEagerMembers,
+    tEagerAcq,
+    tDevWin,
     tCapDepth,
     tPlanDepth,
+    tGraphDrv,
+    tGraphLaunch,
+    tGroupGraph,
+    tGroupEager,
     tDrvDepth,
-    tSubmitActive,
-    lockOrderViolation
+    tWait
 
 leaseVars == <<mapped, epoch, owned, gstate, names, leases, launched, observed, queue, replays, retargeted>>
 lcVars == <<serving, phase, nextGen, keptGen, examined, pending, switched, held, unexamined, active, evictedUnexamined>>
 capVars == <<activeWork, queuedWork, defaultInst, stash, bgCancelled, retired, pendingDrains, drained,
              renewPending, staleInstallViolation, renewBlockedViolation>>
-gateVars == <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpPreferA,
-              drActiveA, drActiveB, drWaitA, drWaitB, drPreferA,
-              tCapDepth, tPlanDepth, tDrvDepth, tSubmitActive, lockOrderViolation>>
+gateVars == <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+              drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+              devWinHolder, graphDrvHolder,
+              grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+              tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+              tGroupGraph, tGroupEager, tDrvDepth, tWait>>
 vars == <<leaseVars, lcVars, capVars, gateVars>>
 
 Items == [kind : {"replay", "point"}, g : Graphs]
 WorkerKeys == Runners \X WorkerBuckets
 MaxGateActive == Cardinality(Threads)
+WaitStates == {"none", "devWin", "tier1A", "tier1B", "eagerTier1B",
+               "graphDrv", "tier2A", "grpGraphTier2A", "eagerTier2A",
+               "tier2DeferB", "tier2B"}
 
 \* ---------------------------------------------------------------------------
 \* Helper operators
@@ -156,7 +180,7 @@ LcChosen(b, stamp) ==
        THEN IF <<b, top>> \in active THEN top ELSE 0
        ELSE LcServedGen(b, top)
 
-\* Bipartite gate entry predicates with hazard `GateMutualExclusionBroken`.
+\* Bipartite gate entry & strict-priority deferral predicates.
 CpCanEnterA ==
     /\ (cpActiveB = 0 \/ "GateMutualExclusionBroken" \in Hazards)
     /\ ~(cpWaitB > 0 /\ ~cpPreferA)
@@ -172,6 +196,77 @@ DrCanEnterA ==
 DrCanEnterB ==
     /\ (drActiveA = 0 \/ "GateMutualExclusionBroken" \in Hazards)
     /\ ~(drWaitA > 0 /\ drPreferA)
+
+DrShouldDeferB == drActiveA > 0 \/ drWaitA > 0
+
+\* Lock-rank mapping matching `core/src/graph_lease/gate.rs::LockRank`:
+\*   LaunchBarrier (0) < DeviceWindow (1) < CapturePlan (2) < GraphDriver (3) < DriverGate (4).
+WaitRank(w) ==
+    IF w = "devWin" THEN 1
+    ELSE IF w \in {"tier1A", "tier1B", "eagerTier1B"} THEN 2
+    ELSE IF w = "graphDrv" THEN 3
+    ELSE IF w \in {"tier2A", "grpGraphTier2A", "eagerTier2A", "tier2DeferB", "tier2B"} THEN 4
+    ELSE 0
+
+\* Whether thread `t`'s `ThreadLockState` records any lock at rank >= `r`.
+THoldsAtOrAbove(t, r) ==
+    LET h4 == tDrvDepth[t] > 0 \/ tGraphLaunch[t] \/ tGroupGraph[t] \/ tGroupEager[t]
+        h3 == tGraphDrv[t] \/ h4
+        h2 == tCapDepth[t] > 0 \/ tPlanDepth[t] > 0 \/ tEagerAcq[t] \/ h3
+        h1 == tDevWin[t] \/ h2
+    IN IF r = 4 THEN h4
+       ELSE IF r = 3 THEN h3
+       ELSE IF r = 2 THEN h2
+       ELSE h1
+
+TNeedsGraphLaunchLock(t) ==
+    /\ tDrvDepth[t] = 0
+    /\ tCapDepth[t] = 0
+    /\ ~tGroupGraph[t]
+    /\ ~tGroupEager[t]
+    /\ ~tGraphLaunch[t]
+    /\ ~tEagerAcq[t]
+
+CanTryCapture(t) ==
+    /\ tPlanDepth[t] = 0 /\ ~tGroupEager[t] /\ ~tEagerAcq[t]
+    /\ (~THoldsAtOrAbove(t, 3) \/ "ReverseTierOrder" \in Hazards)
+
+CanTryPlan(t) ==
+    /\ tCapDepth[t] = 0 /\ ~tEagerAcq[t]
+    /\ (~THoldsAtOrAbove(t, 3) \/ "ReverseTierOrder" \in Hazards)
+
+CanTryDriverOp(t) ==
+    /\ ~tGraphLaunch[t] /\ ~tGroupGraph[t] /\ ~tGroupEager[t] /\ ~tEagerAcq[t]
+
+CanAcquireGroupGraph(t) ==
+    /\ ~THoldsAtOrAbove(t, 4) /\ ~tEagerAcq[t]
+
+CanAcquireGroupEager(t) ==
+    /\ ~THoldsAtOrAbove(t, 2)
+
+CanJoinGroupGraph(t) ==
+    /\ tDrvDepth[t] = 0 /\ ~tGroupEager[t] /\ ~tGraphLaunch[t] /\ ~tEagerAcq[t]
+
+CanJoinGroupEager(t) ==
+    /\ tCapDepth[t] = 0 /\ tPlanDepth[t] = 0 /\ ~tGraphDrv[t]
+    /\ ~tGraphLaunch[t] /\ ~tGroupGraph[t] /\ tDrvDepth[t] = 0 /\ ~tEagerAcq[t]
+
+\* True physical wait-for graph (using real physical group membership `grpGraphMembers` /
+\* `grpEagerMembers`, not only thread-local `ThreadLockState`, so omitting group-hold
+\* participation recording produces a genuine wait-for cycle!).
+WaitsOn(waiter, holder) ==
+    /\ tWait[waiter] # "none"
+    /\ IF tWait[waiter] = "devWin" THEN
+           devWinHolder = holder
+       ELSE IF tWait[waiter] \in {"tier1A", "tier1B", "eagerTier1B"} THEN
+           tCapDepth[holder] > 0 \/ tPlanDepth[holder] > 0
+           \/ tEagerAcq[holder] \/ holder \in grpEagerMembers
+       ELSE IF tWait[waiter] = "graphDrv" THEN
+           graphDrvHolder = holder
+       ELSE IF tWait[waiter] \in {"tier2A", "grpGraphTier2A", "eagerTier2A", "tier2DeferB", "tier2B"} THEN
+           tDrvDepth[holder] > 0 \/ tGraphLaunch[holder]
+           \/ holder \in grpGraphMembers \/ holder \in grpEagerMembers
+       ELSE FALSE
 
 \* ---------------------------------------------------------------------------
 \* Type Invariant
@@ -214,16 +309,27 @@ TypeOK ==
     /\ renewPending \in SUBSET (Runners \X CaptureGens)
     /\ staleInstallViolation \in BOOLEAN
     /\ renewBlockedViolation \in BOOLEAN
-    \* 4. Two-tier gate
-    /\ cpActiveA \in Nat /\ cpActiveB \in Nat /\ cpWaitA \in Nat /\ cpWaitB \in Nat
+    \* 4. Production gate, GroupHold & five-rank wait state
+    /\ cpActiveA \in Nat /\ cpActiveB \in Nat /\ cpWaitA \in Nat /\ cpWaitB \in Nat /\ cpDeferB \in Nat
     /\ cpPreferA \in BOOLEAN
-    /\ drActiveA \in Nat /\ drActiveB \in Nat /\ drWaitA \in Nat /\ drWaitB \in Nat
+    /\ drActiveA \in Nat /\ drActiveB \in Nat /\ drWaitA \in Nat /\ drWaitB \in Nat /\ drDeferB \in Nat
     /\ drPreferA \in BOOLEAN
+    /\ devWinHolder \in Threads \cup {0}
+    /\ graphDrvHolder \in Threads \cup {0}
+    /\ grpGraphHeld \in BOOLEAN
+    /\ grpGraphMembers \in SUBSET Threads
+    /\ grpEagerHeld \in BOOLEAN
+    /\ grpEagerMembers \in SUBSET Threads
+    /\ tEagerAcq \in [Threads -> BOOLEAN]
+    /\ tDevWin \in [Threads -> BOOLEAN]
     /\ tCapDepth \in [Threads -> 0..MaxDepth]
     /\ tPlanDepth \in [Threads -> 0..MaxDepth]
+    /\ tGraphDrv \in [Threads -> BOOLEAN]
+    /\ tGraphLaunch \in [Threads -> BOOLEAN]
+    /\ tGroupGraph \in [Threads -> BOOLEAN]
+    /\ tGroupEager \in [Threads -> BOOLEAN]
     /\ tDrvDepth \in [Threads -> 0..MaxDepth]
-    /\ tSubmitActive \in [Threads -> BOOLEAN]
-    /\ lockOrderViolation \in BOOLEAN
+    /\ tWait \in [Threads -> WaitStates]
 
 \* ---------------------------------------------------------------------------
 \* Initial State
@@ -266,14 +372,23 @@ Init ==
     /\ renewPending = {}
     /\ staleInstallViolation = FALSE
     /\ renewBlockedViolation = FALSE
-    \* 4. Two-tier gate
-    /\ cpActiveA = 0 /\ cpActiveB = 0 /\ cpWaitA = 0 /\ cpWaitB = 0 /\ cpPreferA = TRUE
-    /\ drActiveA = 0 /\ drActiveB = 0 /\ drWaitA = 0 /\ drWaitB = 0 /\ drPreferA = TRUE
+    \* 4. Production gate, GroupHold & five-rank wait state
+    /\ cpActiveA = 0 /\ cpActiveB = 0 /\ cpWaitA = 0 /\ cpWaitB = 0 /\ cpDeferB = 0 /\ cpPreferA = TRUE
+    /\ drActiveA = 0 /\ drActiveB = 0 /\ drWaitA = 0 /\ drWaitB = 0 /\ drDeferB = 0 /\ drPreferA = TRUE
+    /\ devWinHolder = 0
+    /\ graphDrvHolder = 0
+    /\ grpGraphHeld = FALSE /\ grpGraphMembers = {}
+    /\ grpEagerHeld = FALSE /\ grpEagerMembers = {}
+    /\ tEagerAcq = [t \in Threads |-> FALSE]
+    /\ tDevWin = [t \in Threads |-> FALSE]
     /\ tCapDepth = [t \in Threads |-> 0]
     /\ tPlanDepth = [t \in Threads |-> 0]
+    /\ tGraphDrv = [t \in Threads |-> FALSE]
+    /\ tGraphLaunch = [t \in Threads |-> FALSE]
+    /\ tGroupGraph = [t \in Threads |-> FALSE]
+    /\ tGroupEager = [t \in Threads |-> FALSE]
     /\ tDrvDepth = [t \in Threads |-> 0]
-    /\ tSubmitActive = [t \in Threads |-> FALSE]
-    /\ lockOrderViolation = FALSE
+    /\ tWait = [t \in Threads |-> "none"]
 
 \* ===========================================================================
 \* PART 1: Graph Region Leases & Retarget Inheritance
@@ -627,27 +742,108 @@ CapTakeForInstall(g, k) ==
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 \* ===========================================================================
-\* PART 4: Two-Tier Bipartite Gate & Lock-Order Acyclicity
+\* PART 4: Production Gates, GroupHold, Explicit Waiting & Five-Rank Order
 \* ===========================================================================
+
+\* --- Rank 1: Per-device window lock (`private::lock_device_window`) ---
+
+GateBeginWaitDevWin(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ ~THoldsAtOrAbove(t, 1)
+    /\ devWinHolder # 0
+    /\ tWait' = [tWait EXCEPT ![t] = "devWin"]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateEnterDevWin(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ devWinHolder = 0
+    /\ \/ tWait[t] = "devWin"
+       \/ (tWait[t] = "none" /\ ~THoldsAtOrAbove(t, 1))
+    /\ devWinHolder' = t
+    /\ tDevWin' = [tDevWin EXCEPT ![t] = TRUE]
+    /\ tWait' = [tWait EXCEPT ![t] = "none"]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateExitDevWin(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ devWinHolder = t /\ tDevWin[t]
+    /\ devWinHolder' = 0
+    /\ tDevWin' = [tDevWin EXCEPT ![t] = FALSE]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth, tWait>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+\* --- Rank 2 Side A: Tier 1 Stream Capture (`CAPTURE_PLAN_GATE` Side A) ---
+
+GateBeginWaitCapture(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ tCapDepth[t] = 0
+    /\ CanTryCapture(t)
+    /\ ~CpCanEnterA
+    /\ cpWaitA' = cpWaitA + 1
+    /\ cpPreferA' = IF cpActiveB > 0 THEN TRUE ELSE cpPreferA
+    /\ tWait' = [tWait EXCEPT ![t] = "tier1A"]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitB, cpDeferB,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
 
 GateEnterCapture(t) ==
     /\ EnableGate
     /\ t \in Threads
     /\ tCapDepth[t] < MaxDepth
-    /\ LET badOrder == tPlanDepth[t] > 0 \/ tDrvDepth[t] > 0 \/ tSubmitActive[t]
-       IN /\ ~badOrder \/ "LockOrderInversion" \in Hazards
+    /\ \/ /\ tWait[t] = "tier1A"
+          /\ tCapDepth[t] = 0
+          /\ CpCanEnterA
+          /\ cpWaitA > 0
+          /\ cpWaitA' = cpWaitA - 1
+          /\ cpActiveA' = cpActiveA + 1
+          /\ tCapDepth' = [tCapDepth EXCEPT ![t] = 1]
+          /\ tWait' = [tWait EXCEPT ![t] = "none"]
+       \/ /\ tWait[t] = "none"
+          /\ CanTryCapture(t)
           /\ (tCapDepth[t] > 0 \/ CpCanEnterA)
+          /\ cpWaitA' = cpWaitA
           /\ cpActiveA' = IF tCapDepth[t] = 0 THEN cpActiveA + 1 ELSE cpActiveA
           /\ tCapDepth' = [tCapDepth EXCEPT ![t] = @ + 1]
-          /\ lockOrderViolation' = (lockOrderViolation \/ badOrder)
-    /\ UNCHANGED <<cpActiveB, cpWaitA, cpWaitB, cpPreferA,
-                   drActiveA, drActiveB, drWaitA, drWaitB, drPreferA,
-                   tPlanDepth, tDrvDepth, tSubmitActive>>
+          /\ tWait' = tWait
+    /\ UNCHANGED <<cpActiveB, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
     /\ UNCHANGED <<leaseVars, lcVars, capVars>>
 
 GateExitCapture(t) ==
     /\ EnableGate
-    /\ t \in Threads /\ tCapDepth[t] > 0
+    /\ t \in Threads /\ tWait[t] = "none" /\ tCapDepth[t] > 0
     /\ LET release == tCapDepth[t] = 1
        IN /\ tCapDepth' = [tCapDepth EXCEPT ![t] = @ - 1]
           /\ cpActiveA' = IF release /\ cpActiveA > 0 THEN cpActiveA - 1 ELSE cpActiveA
@@ -656,92 +852,525 @@ GateExitCapture(t) ==
                                ELSE IF cpWaitA > 0 THEN TRUE
                                ELSE cpPreferA
                           ELSE cpPreferA
-    /\ UNCHANGED <<cpActiveB, cpWaitA, cpWaitB,
-                   drActiveA, drActiveB, drWaitA, drWaitB, drPreferA,
-                   tPlanDepth, tDrvDepth, tSubmitActive, lockOrderViolation>>
+    /\ UNCHANGED <<cpActiveB, cpWaitA, cpWaitB, cpDeferB,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth, tWait>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+\* --- Rank 2 Side B: Tier 1 Plan / Library Load (`CAPTURE_PLAN_GATE` Side B) ---
+
+GateBeginWaitPlan(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ tPlanDepth[t] = 0
+    /\ CanTryPlan(t)
+    /\ ~CpCanEnterB
+    /\ cpWaitB' = cpWaitB + 1
+    /\ tWait' = [tWait EXCEPT ![t] = "tier1B"]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
     /\ UNCHANGED <<leaseVars, lcVars, capVars>>
 
 GateEnterPlan(t) ==
     /\ EnableGate
     /\ t \in Threads
     /\ tPlanDepth[t] < MaxDepth
-    /\ LET badOrder == tCapDepth[t] > 0 \/ tDrvDepth[t] > 0 \/ tSubmitActive[t]
-       IN /\ ~badOrder \/ "LockOrderInversion" \in Hazards
+    /\ \/ /\ tWait[t] = "tier1B"
+          /\ tPlanDepth[t] = 0
+          /\ CpCanEnterB
+          /\ cpWaitB > 0
+          /\ cpWaitB' = cpWaitB - 1
+          /\ cpActiveB' = cpActiveB + 1
+          /\ tPlanDepth' = [tPlanDepth EXCEPT ![t] = 1]
+          /\ tWait' = [tWait EXCEPT ![t] = "none"]
+       \/ /\ tWait[t] = "none"
+          /\ CanTryPlan(t)
           /\ (tPlanDepth[t] > 0 \/ CpCanEnterB)
+          /\ cpWaitB' = cpWaitB
           /\ cpActiveB' = IF tPlanDepth[t] = 0 THEN cpActiveB + 1 ELSE cpActiveB
           /\ tPlanDepth' = [tPlanDepth EXCEPT ![t] = @ + 1]
-          /\ lockOrderViolation' = (lockOrderViolation \/ badOrder)
-    /\ UNCHANGED <<cpActiveA, cpWaitA, cpWaitB, cpPreferA,
-                   drActiveA, drActiveB, drWaitA, drWaitB, drPreferA,
-                   tCapDepth, tDrvDepth, tSubmitActive>>
+          /\ tWait' = tWait
+    /\ UNCHANGED <<cpActiveA, cpWaitA, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
     /\ UNCHANGED <<leaseVars, lcVars, capVars>>
 
 GateExitPlan(t) ==
     /\ EnableGate
-    /\ t \in Threads /\ tPlanDepth[t] > 0
+    /\ t \in Threads /\ tWait[t] = "none" /\ tPlanDepth[t] > 0
     /\ LET release == tPlanDepth[t] = 1
        IN /\ tPlanDepth' = [tPlanDepth EXCEPT ![t] = @ - 1]
           /\ cpActiveB' = IF release /\ cpActiveB > 0 THEN cpActiveB - 1 ELSE cpActiveB
           /\ cpPreferA' = IF release /\ cpActiveB = 1 /\ cpWaitA > 0 THEN TRUE ELSE cpPreferA
-    /\ UNCHANGED <<cpActiveA, cpWaitA, cpWaitB,
-                   drActiveA, drActiveB, drWaitA, drWaitB, drPreferA,
-                   tCapDepth, tDrvDepth, tSubmitActive, lockOrderViolation>>
+    /\ UNCHANGED <<cpActiveA, cpWaitA, cpWaitB, cpDeferB,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth, tWait>>
     /\ UNCHANGED <<leaseVars, lcVars, capVars>>
 
-GateEnterSubmit(t) ==
+\* --- Rank 3: Process-wide `GRAPH_DRIVER_LOCK` ---
+
+GateBeginWaitGraphDrv(t) ==
     /\ EnableGate
-    /\ t \in Threads /\ ~tSubmitActive[t]
-    /\ LET badOrder == tDrvDepth[t] > 0
-       IN /\ ~badOrder \/ "LockOrderInversion" \in Hazards
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ ~THoldsAtOrAbove(t, 3)
+    /\ ~tEagerAcq[t]
+    /\ graphDrvHolder # 0
+    /\ tWait' = [tWait EXCEPT ![t] = "graphDrv"]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateEnterGraphDrv(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ graphDrvHolder = 0
+    /\ \/ tWait[t] = "graphDrv"
+       \/ (tWait[t] = "none" /\ ~THoldsAtOrAbove(t, 3) /\ ~tEagerAcq[t])
+    /\ graphDrvHolder' = t
+    /\ tGraphDrv' = [tGraphDrv EXCEPT ![t] = TRUE]
+    /\ tWait' = [tWait EXCEPT ![t] = "none"]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateExitGraphDrv(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ graphDrvHolder = t /\ tGraphDrv[t]
+    /\ graphDrvHolder' = 0
+    /\ tGraphDrv' = [tGraphDrv EXCEPT ![t] = FALSE]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth, tWait>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+\* --- Rank 4 Side A (solo): `enter_graph_launch` ---
+
+GateBeginWaitGraphLaunch(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ TNeedsGraphLaunchLock(t)
+    /\ ~DrCanEnterA
+    /\ drWaitA' = drWaitA + 1
+    /\ drPreferA' = IF drActiveB > 0 THEN TRUE ELSE drPreferA
+    /\ tWait' = [tWait EXCEPT ![t] = "tier2A"]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitB, drDeferB,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateEnterGraphLaunch(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ ~tGraphLaunch[t]
+    /\ \/ /\ tWait[t] = "tier2A"
           /\ DrCanEnterA
+          /\ drWaitA > 0
+          /\ drWaitA' = drWaitA - 1
           /\ drActiveA' = drActiveA + 1
-          /\ tSubmitActive' = [tSubmitActive EXCEPT ![t] = TRUE]
-          /\ lockOrderViolation' = (lockOrderViolation \/ badOrder)
-    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpPreferA,
-                   drActiveB, drWaitA, drWaitB, drPreferA,
-                   tCapDepth, tPlanDepth, tDrvDepth>>
+          /\ tGraphLaunch' = [tGraphLaunch EXCEPT ![t] = TRUE]
+          /\ tWait' = [tWait EXCEPT ![t] = "none"]
+       \/ /\ tWait[t] = "none"
+          /\ TNeedsGraphLaunchLock(t)
+          /\ DrCanEnterA
+          /\ drWaitA' = drWaitA
+          /\ drActiveA' = drActiveA + 1
+          /\ tGraphLaunch' = [tGraphLaunch EXCEPT ![t] = TRUE]
+          /\ tWait' = tWait
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveB, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
     /\ UNCHANGED <<leaseVars, lcVars, capVars>>
 
-GateExitSubmit(t) ==
+GateExitGraphLaunch(t) ==
     /\ EnableGate
-    /\ t \in Threads /\ tSubmitActive[t] /\ drActiveA > 0
-    /\ tSubmitActive' = [tSubmitActive EXCEPT ![t] = FALSE]
+    /\ t \in Threads /\ tWait[t] = "none" /\ tGraphLaunch[t] /\ drActiveA > 0
+    /\ tGraphLaunch' = [tGraphLaunch EXCEPT ![t] = FALSE]
     /\ drActiveA' = drActiveA - 1
     /\ drPreferA' = IF drActiveA = 1
                     THEN IF drWaitB > 0 THEN FALSE
                          ELSE IF drWaitA > 0 THEN TRUE
                          ELSE drPreferA
                     ELSE drPreferA
-    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpPreferA,
-                   drActiveB, drWaitA, drWaitB,
-                   tCapDepth, tPlanDepth, tDrvDepth, lockOrderViolation>>
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveB, drWaitA, drWaitB, drDeferB,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv,
+                   tGroupGraph, tGroupEager, tDrvDepth, tWait>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+\* --- Rank 4 Side B: `DriverOp` with strict-priority deferral (`should_defer_b`) ---
+
+GateBeginDeferDriverOp(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ tDrvDepth[t] = 0
+    /\ CanTryDriverOp(t)
+    /\ DrShouldDeferB
+    /\ drDeferB' = drDeferB + 1
+    /\ tWait' = [tWait EXCEPT ![t] = "tier2DeferB"]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateEndDeferDriverOp(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "tier2DeferB"
+    /\ ~DrShouldDeferB
+    /\ drDeferB > 0
+    /\ drDeferB' = drDeferB - 1
+    /\ tWait' = [tWait EXCEPT ![t] = "none"]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateBeginWaitDriverOp(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ tDrvDepth[t] = 0
+    /\ CanTryDriverOp(t)
+    /\ ~DrShouldDeferB
+    /\ ~DrCanEnterB
+    /\ drWaitB' = drWaitB + 1
+    /\ tWait' = [tWait EXCEPT ![t] = "tier2B"]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
     /\ UNCHANGED <<leaseVars, lcVars, capVars>>
 
 GateEnterDriverOp(t) ==
     /\ EnableGate
     /\ t \in Threads
     /\ tDrvDepth[t] < MaxDepth
-    /\ LET badOrder == tSubmitActive[t]
-       IN /\ ~badOrder \/ "LockOrderInversion" \in Hazards
-          /\ (tDrvDepth[t] > 0 \/ DrCanEnterB)
+    /\ \/ /\ tWait[t] = "tier2B"
+          /\ tDrvDepth[t] = 0
+          /\ DrCanEnterB
+          /\ drWaitB > 0
+          /\ drWaitB' = drWaitB - 1
+          /\ drActiveB' = drActiveB + 1
+          /\ tDrvDepth' = [tDrvDepth EXCEPT ![t] = 1]
+          /\ tWait' = [tWait EXCEPT ![t] = "none"]
+       \/ /\ tWait[t] = "none"
+          /\ CanTryDriverOp(t)
+          /\ (tDrvDepth[t] > 0 \/ (~DrShouldDeferB /\ DrCanEnterB))
+          /\ drWaitB' = drWaitB
           /\ drActiveB' = IF tDrvDepth[t] = 0 THEN drActiveB + 1 ELSE drActiveB
           /\ tDrvDepth' = [tDrvDepth EXCEPT ![t] = @ + 1]
-          /\ lockOrderViolation' = (lockOrderViolation \/ badOrder)
-    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpPreferA,
-                   drActiveA, drWaitA, drWaitB, drPreferA,
-                   tCapDepth, tPlanDepth, tSubmitActive>>
+          /\ tWait' = tWait
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drWaitA, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager>>
     /\ UNCHANGED <<leaseVars, lcVars, capVars>>
 
 GateExitDriverOp(t) ==
     /\ EnableGate
-    /\ t \in Threads /\ tDrvDepth[t] > 0
+    /\ t \in Threads /\ tWait[t] = "none" /\ tDrvDepth[t] > 0
     /\ LET release == tDrvDepth[t] = 1
        IN /\ tDrvDepth' = [tDrvDepth EXCEPT ![t] = @ - 1]
           /\ drActiveB' = IF release /\ drActiveB > 0 THEN drActiveB - 1 ELSE drActiveB
           /\ drPreferA' = IF release /\ drActiveB = 1 /\ drWaitA > 0 THEN TRUE ELSE drPreferA
-    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpPreferA,
-                   drActiveA, drWaitA, drWaitB,
-                   tCapDepth, tPlanDepth, tSubmitActive, lockOrderViolation>>
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drWaitA, drWaitB, drDeferB,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tWait>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+\* --- Cross-thread `GroupHold(GraphSubmit)`: Tier 2 Side A ---
+
+GateBeginWaitGroupGraph(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ ~grpGraphHeld
+    /\ CanAcquireGroupGraph(t)
+    /\ ~DrCanEnterA
+    /\ drWaitA' = drWaitA + 1
+    /\ drPreferA' = IF drActiveB > 0 THEN TRUE ELSE drPreferA
+    /\ tWait' = [tWait EXCEPT ![t] = "grpGraphTier2A"]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitB, drDeferB,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateAcquireGroupGraph(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ ~grpGraphHeld
+    /\ \/ /\ tWait[t] = "grpGraphTier2A"
+          /\ DrCanEnterA
+          /\ drWaitA > 0
+          /\ drWaitA' = drWaitA - 1
+          /\ drActiveA' = drActiveA + 1
+          /\ grpGraphHeld' = TRUE
+          /\ tWait' = [tWait EXCEPT ![t] = "none"]
+       \/ /\ tWait[t] = "none"
+          /\ CanAcquireGroupGraph(t)
+          /\ DrCanEnterA
+          /\ drWaitA' = drWaitA
+          /\ drActiveA' = drActiveA + 1
+          /\ grpGraphHeld' = TRUE
+          /\ tWait' = tWait
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveB, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+\* Participating thread joins `GroupHold(GraphSubmit)`.
+\* Hazard `OmitGroupParticipation`: joins physical group without recording `tGroupGraph[t]`.
+GateJoinGroupGraph(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ grpGraphHeld
+    /\ t \notin grpGraphMembers
+    /\ CanJoinGroupGraph(t)
+    /\ grpGraphMembers' = grpGraphMembers \cup {t}
+    /\ tGroupGraph' = IF "OmitGroupParticipation" \in Hazards
+                      THEN tGroupGraph
+                      ELSE [tGroupGraph EXCEPT ![t] = TRUE]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupEager, tDrvDepth, tWait>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateLeaveGroupGraph(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ t \in grpGraphMembers
+    /\ grpGraphMembers' = grpGraphMembers \ {t}
+    /\ tGroupGraph' = [tGroupGraph EXCEPT ![t] = FALSE]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupEager, tDrvDepth, tWait>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateReleaseGroupGraph ==
+    /\ EnableGate
+    /\ grpGraphHeld /\ grpGraphMembers = {} /\ drActiveA > 0
+    /\ grpGraphHeld' = FALSE
+    /\ drActiveA' = drActiveA - 1
+    /\ drPreferA' = IF drActiveA = 1
+                    THEN IF drWaitB > 0 THEN FALSE
+                         ELSE IF drWaitA > 0 THEN TRUE
+                         ELSE drPreferA
+                    ELSE drPreferA
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveB, drWaitA, drWaitB, drDeferB,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth, tWait>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+\* --- Cross-thread `GroupHold(Eager)`: Tier 1 Side B -> Tier 2 Side A ---
+
+GateBeginWaitGroupEagerT1(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ ~grpEagerHeld /\ ~tEagerAcq[t]
+    /\ CanAcquireGroupEager(t)
+    /\ ~CpCanEnterB
+    /\ cpWaitB' = cpWaitB + 1
+    /\ tWait' = [tWait EXCEPT ![t] = "eagerTier1B"]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateAcquireGroupEagerT1(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ ~grpEagerHeld /\ ~tEagerAcq[t]
+    /\ \A t2 \in Threads : ~tEagerAcq[t2]
+    /\ \/ /\ tWait[t] = "eagerTier1B"
+          /\ CpCanEnterB
+          /\ cpWaitB > 0
+          /\ cpWaitB' = cpWaitB - 1
+          /\ cpActiveB' = cpActiveB + 1
+          /\ tEagerAcq' = [tEagerAcq EXCEPT ![t] = TRUE]
+          /\ tWait' = [tWait EXCEPT ![t] = "none"]
+       \/ /\ tWait[t] = "none"
+          /\ CanAcquireGroupEager(t)
+          /\ CpCanEnterB
+          /\ cpWaitB' = cpWaitB
+          /\ cpActiveB' = cpActiveB + 1
+          /\ tEagerAcq' = [tEagerAcq EXCEPT ![t] = TRUE]
+          /\ tWait' = tWait
+    /\ UNCHANGED <<cpActiveA, cpWaitA, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateBeginWaitGroupEagerT2(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ tEagerAcq[t]
+    /\ ~DrCanEnterA
+    /\ drWaitA' = drWaitA + 1
+    /\ drPreferA' = IF drActiveB > 0 THEN TRUE ELSE drPreferA
+    /\ tWait' = [tWait EXCEPT ![t] = "eagerTier2A"]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitB, drDeferB,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateAcquireGroupEagerT2(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tEagerAcq[t] /\ ~grpEagerHeld
+    /\ \/ /\ tWait[t] = "eagerTier2A"
+          /\ DrCanEnterA
+          /\ drWaitA > 0
+          /\ drWaitA' = drWaitA - 1
+          /\ drActiveA' = drActiveA + 1
+          /\ tEagerAcq' = [tEagerAcq EXCEPT ![t] = FALSE]
+          /\ grpEagerHeld' = TRUE
+          /\ tWait' = [tWait EXCEPT ![t] = "none"]
+       \/ /\ tWait[t] = "none"
+          /\ DrCanEnterA
+          /\ drWaitA' = drWaitA
+          /\ drActiveA' = drActiveA + 1
+          /\ tEagerAcq' = [tEagerAcq EXCEPT ![t] = FALSE]
+          /\ grpEagerHeld' = TRUE
+          /\ tWait' = tWait
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveB, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerMembers,
+                   tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateJoinGroupEager(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ grpEagerHeld
+    /\ t \notin grpEagerMembers
+    /\ CanJoinGroupEager(t)
+    /\ grpEagerMembers' = grpEagerMembers \cup {t}
+    /\ tGroupEager' = IF "OmitGroupParticipation" \in Hazards
+                      THEN tGroupEager
+                      ELSE [tGroupEager EXCEPT ![t] = TRUE]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tDrvDepth, tWait>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateLeaveGroupEager(t) ==
+    /\ EnableGate
+    /\ t \in Threads
+    /\ tWait[t] = "none"
+    /\ t \in grpEagerMembers
+    /\ grpEagerMembers' = grpEagerMembers \ {t}
+    /\ tGroupEager' = [tGroupEager EXCEPT ![t] = FALSE]
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
+                   drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerHeld,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tDrvDepth, tWait>>
+    /\ UNCHANGED <<leaseVars, lcVars, capVars>>
+
+GateReleaseGroupEager ==
+    /\ EnableGate
+    /\ grpEagerHeld /\ grpEagerMembers = {} /\ drActiveA > 0 /\ cpActiveB > 0
+    /\ grpEagerHeld' = FALSE
+    /\ drActiveA' = drActiveA - 1
+    /\ drPreferA' = IF drActiveA = 1
+                    THEN IF drWaitB > 0 THEN FALSE
+                         ELSE IF drWaitA > 0 THEN TRUE
+                         ELSE drPreferA
+                    ELSE drPreferA
+    /\ cpActiveB' = cpActiveB - 1
+    /\ cpPreferA' = IF cpActiveB = 1 /\ cpWaitA > 0 THEN TRUE ELSE cpPreferA
+    /\ UNCHANGED <<cpActiveA, cpWaitA, cpWaitB, cpDeferB,
+                   drActiveB, drWaitA, drWaitB, drDeferB,
+                   devWinHolder, graphDrvHolder,
+                   grpGraphHeld, grpGraphMembers, grpEagerMembers,
+                   tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
+                   tGroupGraph, tGroupEager, tDrvDepth, tWait>>
     /\ UNCHANGED <<leaseVars, lcVars, capVars>>
 
 \* ===========================================================================
@@ -767,14 +1396,46 @@ Next ==
     \/ \E k \in WorkerKeys : CapFinishBgBucket(k)
     \/ CapFinishActiveWork
     \/ \E g \in CaptureGens, k \in WorkerKeys : CapTakeForInstall(g, k)
-    \* Part 4: Two-tier gate
+    \* Part 4: Production gates, GroupHold & five-rank wait protocol
     \/ \E t \in Threads :
-         GateEnterCapture(t) \/ GateExitCapture(t)
-         \/ GateEnterPlan(t) \/ GateExitPlan(t)
-         \/ GateEnterSubmit(t) \/ GateExitSubmit(t)
-         \/ GateEnterDriverOp(t) \/ GateExitDriverOp(t)
+         GateBeginWaitDevWin(t) \/ GateEnterDevWin(t) \/ GateExitDevWin(t)
+         \/ GateBeginWaitCapture(t) \/ GateEnterCapture(t) \/ GateExitCapture(t)
+         \/ GateBeginWaitPlan(t) \/ GateEnterPlan(t) \/ GateExitPlan(t)
+         \/ GateBeginWaitGraphDrv(t) \/ GateEnterGraphDrv(t) \/ GateExitGraphDrv(t)
+         \/ GateBeginWaitGraphLaunch(t) \/ GateEnterGraphLaunch(t) \/ GateExitGraphLaunch(t)
+         \/ GateBeginDeferDriverOp(t) \/ GateEndDeferDriverOp(t)
+         \/ GateBeginWaitDriverOp(t) \/ GateEnterDriverOp(t) \/ GateExitDriverOp(t)
+         \/ GateBeginWaitGroupGraph(t) \/ GateAcquireGroupGraph(t)
+         \/ GateJoinGroupGraph(t) \/ GateLeaveGroupGraph(t)
+         \/ GateBeginWaitGroupEagerT1(t) \/ GateAcquireGroupEagerT1(t)
+         \/ GateBeginWaitGroupEagerT2(t) \/ GateAcquireGroupEagerT2(t)
+         \/ GateJoinGroupEager(t) \/ GateLeaveGroupEager(t)
+    \/ GateReleaseGroupGraph \/ GateReleaseGroupEager
 
 Spec == Init /\ [][Next]_vars
+
+\* Mutually exclusive Tier 1 (Capture vs. Plan) exits merged into one pair per thread.
+GateExitTier1(t) == GateExitCapture(t) \/ GateExitPlan(t)
+GateExitTier1Outer(t) ==
+    MaxDepth > 1 /\ ((tCapDepth[t] = 1 /\ GateExitCapture(t)) \/ (tPlanDepth[t] = 1 /\ GateExitPlan(t)))
+
+\* All 10 wait-completion transitions, two-phase `tEagerAcq` completion, and outermost `DriverOp`
+\* release (`tDrvDepth[t] = 1`, which implies `tWait[t] = "none" /\ ~tEagerAcq[t]`) are mutually
+\* exclusive on thread `t`'s state, so one strong-fairness clause per thread covers all of them.
+GateWakeOrExitDrv(t) ==
+    \/ (tDrvDepth[t] = 1 /\ GateExitDriverOp(t))
+    \/ (tWait[t] = "none" /\ tEagerAcq[t] /\ GateAcquireGroupEagerT2(t))
+    \/ /\ tWait[t] # "none"
+       /\ \/ GateEnterDevWin(t)
+          \/ GateEnterCapture(t)
+          \/ GateEnterPlan(t)
+          \/ GateEnterGraphDrv(t)
+          \/ GateEnterGraphLaunch(t)
+          \/ GateEndDeferDriverOp(t)
+          \/ GateEnterDriverOp(t)
+          \/ GateAcquireGroupGraph(t)
+          \/ GateAcquireGroupEagerT1(t)
+          \/ GateAcquireGroupEagerT2(t)
 
 FairSpec ==
     /\ Spec
@@ -785,8 +1446,16 @@ FairSpec ==
     /\ \A r \in Runners, g \in CaptureGens : WF_vars(CapRunRenew(r, g))
     /\ \A g \in CaptureGens : WF_vars(CapCompleteDrain(g))
     /\ \A t \in Threads :
-         WF_vars(GateExitCapture(t)) /\ WF_vars(GateExitPlan(t))
-         /\ WF_vars(GateExitSubmit(t)) /\ WF_vars(GateExitDriverOp(t))
+         SF_vars(GateExitDevWin(t))
+         /\ SF_vars(GateExitTier1(t))
+         /\ (IF MaxDepth > 1 THEN SF_vars(GateExitTier1Outer(t)) ELSE TRUE)
+         /\ SF_vars(GateExitGraphDrv(t))
+         /\ WF_vars(GateExitGraphLaunch(t))
+         /\ WF_vars(GateExitDriverOp(t))
+         /\ WF_vars(GateLeaveGroupGraph(t)) /\ WF_vars(GateLeaveGroupEager(t))
+         /\ SF_vars(GateWakeOrExitDrv(t))
+    /\ SF_vars(GateReleaseGroupGraph)
+    /\ SF_vars(GateReleaseGroupEager)
 
 \* ===========================================================================
 \* Safety & Liveness Properties
@@ -828,10 +1497,24 @@ GateMutualExclusion ==
     /\ ~(cpActiveA > 0 /\ cpActiveB > 0)
     /\ ~(drActiveA > 0 /\ drActiveB > 0)
 
+\* No thread waits on itself (directly or via its own active GroupHold).
+NoSelfWait == \A t \in Threads : ~WaitsOn(t, t)
+
+\* No two-thread AB-BA wait cycle exists in the physical wait-for graph.
+NoTwoCycle == \A t1, t2 \in Threads : ~(WaitsOn(t1, t2) /\ WaitsOn(t2, t1))
+
+\* Strict rank ascent across every wait-for edge guarantees acyclicity for cycles of ANY length.
+WaitGraphAcyclic ==
+    /\ NoSelfWait
+    /\ NoTwoCycle
+    /\ \A t1, t2 \in Threads :
+           (WaitsOn(t1, t2) /\ tWait[t2] # "none") => WaitRank(tWait[t1]) < WaitRank(tWait[t2])
+
 LockOrderAcyclic ==
-    /\ ~lockOrderViolation
-    /\ \A t \in Threads : ~(tCapDepth[t] > 0 /\ tPlanDepth[t] > 0)
-    /\ \A t \in Threads : ~(tSubmitActive[t] /\ tDrvDepth[t] > 0)
+    /\ WaitGraphAcyclic
+    /\ \A t \in Threads : ~(tCapDepth[t] > 0 /\ (tPlanDepth[t] > 0 \/ tGroupEager[t] \/ tEagerAcq[t]))
+    /\ \A t \in Threads : ~((tGraphLaunch[t] \/ tGroupGraph[t] \/ tGroupEager[t]) /\ tDrvDepth[t] > 0)
+    /\ \A t \in Threads : ~(tGroupGraph[t] /\ tGroupEager[t])
 
 Safety ==
     /\ TypeOK
@@ -846,17 +1529,27 @@ Safety ==
     /\ GateMutualExclusion
     /\ LockOrderAcyclic
 
-\* Liveness properties
+\* Liveness properties.
+\* Under strict serving priority (`DrShouldDeferB`), deferred DriverOps progress only when
+\* submissions have gaps (`[]<>~DrShouldDeferB`), reflecting the deliberate production priority
+\* contract.
 RetiredReleased == \A r \in Ranges : (mapped[r] /\ ~owned[r]) ~> ~mapped[r]
 RenewEventually == \A r \in Runners, g \in CaptureGens : (<<r, g>> \in renewPending) ~> (<<r, g>> \notin renewPending)
 DrainedEventually ==
     \A g \in CaptureGens :
         (g \in pendingDrains /\ \A r \in Runners : defaultInst[r] # g) ~> (g \in drained)
 GateProgress ==
-    /\ \A t \in Threads : (tCapDepth[t] = MaxDepth) ~> (tCapDepth[t] < MaxDepth)
-    /\ \A t \in Threads : (tPlanDepth[t] = MaxDepth) ~> (tPlanDepth[t] < MaxDepth)
-    /\ \A t \in Threads : (tDrvDepth[t] = MaxDepth) ~> (tDrvDepth[t] < MaxDepth)
-    /\ \A t \in Threads : tSubmitActive[t] ~> ~tSubmitActive[t]
+    \* Unconditional serving & active DriverOp progress (even without serving gaps):
+    \* `tGraphLaunch[t]` and `tDrvDepth[t] > 0` are mutually exclusive on `t`.
+    /\ \A t \in Threads :
+         (tGraphLaunch[t] \/ tDrvDepth[t] = MaxDepth) ~> (~tGraphLaunch[t] /\ tDrvDepth[t] < MaxDepth)
+    /\ \A t \in Threads :
+         (tWait[t] \in {"tier2A", "grpGraphTier2A", "eagerTier2A"}) ~> (tWait[t] = "none")
+    \* Under serving gaps (`[]<>~DrShouldDeferB`), EVERY waiting thread and outer scope progresses:
+    \* `tCapDepth[t] > 0` and `tPlanDepth[t] > 0` are mutually exclusive on `t`.
+    /\ ([]<>~DrShouldDeferB) => \A t \in Threads :
+         (tCapDepth[t] = MaxDepth \/ tPlanDepth[t] = MaxDepth) ~> (tCapDepth[t] < MaxDepth /\ tPlanDepth[t] < MaxDepth)
+    /\ ([]<>~DrShouldDeferB) => \A t \in Threads : (tWait[t] # "none") ~> (tWait[t] = "none")
 
 \* ===========================================================================
 \* Non-Vacuity Witnesses (each MUST be violated in the design)
@@ -870,5 +1563,7 @@ NoUnexaminedCommitWitness == evictedUnexamined = {}
 NoUnexaminedTrialWitness == ~(phase = "trial" /\ unexamined # {})
 NoDrainedWitness == drained = {}
 NoRenewWitness == ~\E r \in Runners : defaultInst[r] # (IF CaptureGens = {} THEN 1 ELSE CHOOSE g \in CaptureGens : \A g2 \in CaptureGens : g <= g2)
-NoValidNestingWitness == ~\E t \in Threads : tPlanDepth[t] > 0 /\ tDrvDepth[t] > 0
+NoValidNestingWitness == ~\E t \in Threads : tDevWin[t] /\ tPlanDepth[t] > 0 /\ tGraphDrv[t] /\ tDrvDepth[t] > 0
+NoGroupHoldWitness == ~(grpGraphHeld /\ grpGraphMembers # {})
+NoWaitDeferWitness == ~\E t \in Threads : tWait[t] = "tier2DeferB"
 =============================================================================
