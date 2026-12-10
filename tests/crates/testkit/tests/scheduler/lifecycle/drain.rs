@@ -168,7 +168,7 @@ fn a_shrinking_drain_resizes_the_arenas_after_its_requests_owners_left() {
         .position(|request| matches!(request, Request::Detach { .. }));
     let shrunk = taken
         .iter()
-        .position(|request| matches!(request, Request::Resize { bytes: 0, .. }));
+        .position(|request| matches!(request, Request::SetTarget { bytes: 0, .. }));
     assert!(
         matches!((detached, shrunk), (Some(detached), Some(shrunk)) if detached < shrunk),
         "the pool took the Detach at {detached:?} and the shrink at {shrunk:?}"

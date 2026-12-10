@@ -455,7 +455,7 @@ fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
     // Cap `copy_budget` to 1 block so a 2-block `DemoteUnheld` submits 1 store and leaves the
     // second queued in `pending_stores`.
     let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
-    custom_tuning.copy_budget = PAGE;
+    custom_tuning.copy_budget = Some(PAGE);
     sched.policy.tuning.store(Arc::new(custom_tuning));
     sched.policy.budget.copy_budget = PAGE;
 
@@ -482,7 +482,7 @@ fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
 
     // Queue 2 class-0 stores: `gpu_a` submits immediately, `gpu_b` stays queued in `pending_stores`.
     let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(0, vec![gpu_a, gpu_b], demote_tx));
+    sched.apply(Message::DemoteUnheld(0, 0, demote_tx));
     sched.pair.post().unwrap();
     let reqs_before_detach = drain_requests(&mut pool);
     assert!(
@@ -710,7 +710,14 @@ fn eviction_demotes_unheld_blocks_to_switch_host_and_falls_back_on_shortage() {
             _ => None,
         })
         .expect("snap_b store submitted");
-    push_completion(&mut pool, store_b, Completion::Shortage { owner: None });
+    push_completion(
+        &mut pool,
+        store_b,
+        Completion::Shortage {
+            owner: None,
+            rollback_pages: Vec::new(),
+        },
+    );
     sched.step();
     let fallback_reqs = drain_requests(&mut pool);
     assert!(
@@ -779,7 +786,7 @@ fn background_store_copy_piggybacks_on_active_decode_and_carries_when_idle() {
     let _ = drain_requests(&mut pool);
 
     let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(0, vec![key], demote_tx));
+    sched.apply(Message::DemoteUnheld(0, 0, demote_tx));
     sched.step();
     let store_id = drain_requests(&mut pool)
         .into_iter()
@@ -1112,37 +1119,39 @@ fn demote_unheld_and_inspect_tail_filter_superseded_and_tail_blocks() {
     assert!(sched.blocks.catalogue.is_superseded(id_superseded));
     assert!(sched.blocks.catalogue.is_tail(id_tail));
 
-    let (inspect_tx, inspect_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::InspectTail(
-        0,
-        0,
-        vec![snap_live, snap_superseded, kv_tail],
-        inspect_tx,
-    ));
+    let (inspect0_tx, inspect0_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::InspectTail(0, 0, inspect0_tx));
+    let (inspect1_tx, inspect1_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::InspectTail(1, 0, inspect1_tx));
     sched.step();
-    let tail_state = inspect_rx
+    let tail_state_0 = inspect0_rx
         .try_recv()
-        .expect("InspectTail replies immediately");
+        .expect("InspectTail(region 0) replies immediately");
+    let tail_state_1 = inspect1_rx
+        .try_recv()
+        .expect("InspectTail(region 1) replies immediately");
     assert_eq!(
-        tail_state.tail_by_class.get(1).copied(),
+        tail_state_1.tail_by_class.get(1).copied(),
         Some(1),
         "only live full snapshot should count in tail_by_class[1]: {:?}",
-        tail_state.tail_by_class
+        tail_state_1.tail_by_class
     );
     assert_eq!(
-        tail_state.tail_by_class.first().copied(),
-        Some(0),
+        tail_state_0.tail_by_class.first().copied().unwrap_or(0),
+        0,
         "sub-block tail must be excluded from tail_by_class[0]: {:?}",
-        tail_state.tail_by_class
+        tail_state_0.tail_by_class
     );
 
+    let (demote0_tx, demote0_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(0, 0, demote0_tx));
     let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(
-        0,
-        vec![snap_live, snap_superseded, kv_tail],
-        demote_tx,
-    ));
+    sched.apply(Message::DemoteUnheld(1, 0, demote_tx));
     sched.step();
+    let demoted0 = demote0_rx
+        .try_recv()
+        .expect("DemoteUnheld(region 0) replies immediately after reclaiming sub-block tail");
+    assert_eq!(demoted0.blocks, 0);
     let reqs = drain_requests(&mut pool);
     let mut stored_keys = Vec::new();
     let mut evicted_keys = Vec::new();
@@ -1232,11 +1241,7 @@ fn demote_unheld_and_inspect_tail_filter_superseded_and_tail_blocks() {
     sched_nohost.blocks.catalogue.supersede(id_sup_2);
 
     let (demote_tx2, demote_rx2) = crossbeam_channel::bounded(1);
-    sched_nohost.apply(Message::DemoteUnheld(
-        0,
-        vec![snap_live_2, snap_superseded_2],
-        demote_tx2,
-    ));
+    sched_nohost.apply(Message::DemoteUnheld(1, 0, demote_tx2));
     sched_nohost.step();
     let nohost_reqs = drain_requests(&mut pool_nohost);
     assert!(
@@ -1384,7 +1389,7 @@ fn demote_unheld_offloads_large_batch_within_copy_budget() {
 
     // Pace stores to 32 blocks at a time via `copy_budget`.
     let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
-    custom_tuning.copy_budget = 32 * PAGE;
+    custom_tuning.copy_budget = Some(32 * PAGE);
     sched.policy.tuning.store(Arc::new(custom_tuning));
     sched.policy.budget.copy_budget = 32 * PAGE;
 
@@ -1412,7 +1417,7 @@ fn demote_unheld_offloads_large_batch_within_copy_budget() {
     );
 
     let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(0, keys.clone(), demote_tx));
+    sched.apply(Message::DemoteUnheld(0, 0, demote_tx));
     assert!(
         demote_rx.try_recv().is_err(),
         "DemoteUnheld must not reply before all stores complete"
@@ -1573,7 +1578,7 @@ fn demote_unheld_falls_back_to_reclaim_on_host_shortage_and_fast_circuits_class(
     // Pace stores to 32 blocks per in-flight batch via `copy_budget` so 70 blocks split into
     // 32 submitted + 38 queued in `pending_stores`.
     let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
-    custom_tuning.copy_budget = 32 * PAGE;
+    custom_tuning.copy_budget = Some(32 * PAGE);
     sched.policy.tuning.store(Arc::new(custom_tuning));
     sched.policy.budget.copy_budget = 32 * PAGE;
 
@@ -1598,7 +1603,7 @@ fn demote_unheld_falls_back_to_reclaim_on_host_shortage_and_fast_circuits_class(
     assert_eq!(sched.blocks.catalogue.len(), 70);
 
     let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(0, keys, demote_tx));
+    sched.apply(Message::DemoteUnheld(0, 0, demote_tx));
     sched.pair.post().unwrap();
 
     // First batch submits 32 keys (`copy_budget`); simulate a 100%-full host region (`Shortage`).
@@ -1621,7 +1626,14 @@ fn demote_unheld_falls_back_to_reclaim_on_host_shortage_and_fast_circuits_class(
         "first batch must submit 32 store keys"
     );
     for id in wave1_store_ids {
-        push_completion(&mut pool, id, Completion::Shortage { owner: None });
+        push_completion(
+            &mut pool,
+            id,
+            Completion::Shortage {
+                owner: None,
+                rollback_pages: Vec::new(),
+            },
+        );
     }
 
     // All 70 keys (32 failed + 38 queued) must immediately fall back to `PoolRequest::Evict` with
@@ -1896,7 +1908,7 @@ fn bounded_immutable_evicts_cross_class_whole_cell_when_tail_class_has_no_unheld
     sched.apply(Message::Bound(
         1,
         4,
-        Instant::now() + std::time::Duration::from_secs(30),
+        Some(Instant::now() + std::time::Duration::from_secs(30)),
         false,
         bound_tx,
     ));
@@ -2046,7 +2058,14 @@ fn detach_host_waits_for_in_flight_load_and_guards_load_room() {
 
     // Put class 0 into `loading.short` via `Completion::Shortage`; `Pair::post` now releases
     // class 1's queued `Request::Load` in flight.
-    push_completion(&mut pool, load_0_id, Completion::Shortage { owner: None });
+    push_completion(
+        &mut pool,
+        load_0_id,
+        Completion::Shortage {
+            owner: None,
+            rollback_pages: Vec::new(),
+        },
+    );
     sched.step();
     let load_1_id = drain_requests(&mut pool)
         .into_iter()
@@ -2238,7 +2257,7 @@ fn store_shortage_fast_circuits_only_the_failing_group_bucket() {
 
     // Cap `copy_budget` to 1 page per group so each group submits 1 store and queues 1 store.
     let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
-    custom_tuning.copy_budget = PAGE;
+    custom_tuning.copy_budget = Some(PAGE);
     sched.policy.tuning.store(Arc::new(custom_tuning));
     sched.policy.budget.copy_budget = PAGE;
 
@@ -2263,12 +2282,10 @@ fn store_shortage_fast_circuits_only_the_failing_group_bucket() {
         ],
     );
 
-    let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(
-        0,
-        vec![g0_a, g0_b, g1_a, g1_b],
-        demote_tx,
-    ));
+    let (demote_tx0, _demote_rx0) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(0, 0, demote_tx0));
+    let (demote_tx1, _demote_rx1) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(1, 0, demote_tx1));
     sched.pair.post().unwrap();
     let submitted = drain_requests(&mut pool);
     let g0_store_id = submitted
@@ -2283,7 +2300,14 @@ fn store_shortage_fast_circuits_only_the_failing_group_bucket() {
 
     // Fail group 0's store with `Shortage`: ONLY `(g0, 0)` pending queue (`g0_b`) is aborted;
     // `(g1, 0)` pending queue (`g1_b`) MUST stay intact!
-    push_completion(&mut pool, g0_store_id, Completion::Shortage { owner: None });
+    push_completion(
+        &mut pool,
+        g0_store_id,
+        Completion::Shortage {
+            owner: None,
+            rollback_pages: Vec::new(),
+        },
+    );
     sched.step();
     let reqs = drain_requests(&mut pool);
     let evicted: Vec<Key> = reqs
@@ -2429,4 +2453,334 @@ fn learn_catalogue_with_cancel_wakes_immediately_on_cancel_fd() {
         started.elapsed() < Duration::from_secs(2),
         "learn_catalogue_with_cancel must wake immediately on cancel_fd"
     );
+}
+
+/// Builds a two-group scheduler whose groups `g0` (`region 0`) and `g1` (`region 1`) own disjoint
+/// KV arenas on class 0, with switch-host attached on class 0.
+fn make_two_group_disjoint_region_scheduler() -> (Scheduler, QueuePair) {
+    let mut pool = QueuePair::create(1 << 20, 2).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+
+    let g0 = GroupId(0);
+    let g1 = GroupId(1);
+    let layout = Open {
+        oldest: storage::runtime::VERSIONS.oldest(),
+        newest: Some(storage::runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-0".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 8,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-1".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 8,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 4,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(PAGE, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![
+            Group {
+                id: g0,
+                memory: "m0".to_owned(),
+                slots: 16,
+                regions: vec![vec![0], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            },
+            Group {
+                id: g1,
+                memory: "m1".to_owned(),
+                slots: 16,
+                regions: vec![vec![1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            },
+        ],
+        schedulers: vec![vec![g0, g1]],
+    };
+    let opened = Opened {
+        regions: vec![(0, 8), (1, 8), (2, 4)],
+        segments: vec![Segments::default(); 3],
+        limits: vec![8, 8, 4],
+        registers: vec![Registers { completed: vec![0] }; 2],
+        session: 1,
+        version: Some(storage::runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+    let mut cap = capacity();
+    cap.kv_cache = Some(KvCacheConfig {
+        block_size: NonZeroU32::new(16),
+        host_tier: false,
+        ..KvCacheConfig::default()
+    });
+    cap.cache_groups = vec![(ContextPolicy::append(), 16)];
+    cap.functions.insert("prefill".to_owned(), 16);
+    cap.functions.insert("decode".to_owned(), 16);
+    cap.buckets = CapturedShapes::from(vec![
+        Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+        Shape::prefill(16, 64, StepMode::PREFILL_WRITE),
+        Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
+        Shape::decode(16, true),
+        Shape::decode(16, false),
+    ]);
+    let group_cfgs: Vec<(WorkerGroupConfig, _)> = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        2,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .into_iter()
+    .map(|cfg| (cfg, cap.clone()))
+    .collect();
+    let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+    let mut sched = Scheduler::new(
+        SchedulerConfig::default(),
+        GenerationLimits {
+            features: GenerationFeatures::UNDERSTANDING,
+            ..GenerationLimits::default()
+        },
+        &layout,
+        &opened,
+        0,
+        engine,
+        group_cfgs,
+        built_in(),
+        Box::new(TestExecutor::default()),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("two-group scheduler initializes");
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+    (sched, pool)
+}
+
+/// Regression for `#1702` (a): when two disjoint device regions (`region 0` on `g0` and `region 1`
+/// on `g1`) cache the exact same prefix `Key` under distinct `Contexts` block identities and
+/// invoke `Message::DemoteUnheld` concurrently, `stored()` must notify BOTH waiting regions
+/// (preventing permanent deadlock in the second region's reply), release BOTH device copies, and
+/// leave `demoting_unheld` completely empty.
+#[test]
+fn concurrent_multi_region_demote_unheld_shared_key_settles_both_regions() {
+    let (mut sched, mut pool) = make_two_group_disjoint_region_scheduler();
+    let shared_key = Key([0xD1; 32]);
+    let digest = hlse_core::key::Key(shared_key.0);
+
+    // Seed `shared_key` on `g0` (region 0) via listing, then learn a distinct `Contexts` block id
+    // for the same prefix `Key` on `g1` (region 1).
+    sched.apply(Message::Relist);
+    finish_listing(&mut sched, &mut pool, vec![(shared_key, 0, 16, 0, 1, 0)]);
+    let block_a = sched
+        .serving
+        .contexts()
+        .shared_entry(0, &digest)
+        .and_then(|s| s.id)
+        .expect("g0 holds shared_key");
+    let block_b = block_a + 100;
+    sched.take(hlse_core::serving::Catalogue::learned(
+        1,
+        vec![(block_b, digest, 0, KeyForm::Prefix)],
+        Vec::new(),
+    ));
+    sched.perform();
+    assert_eq!(
+        sched
+            .serving
+            .contexts()
+            .shared_entry(1, &digest)
+            .and_then(|s| s.id),
+        Some(block_b)
+    );
+
+    // Concurrently trigger `DemoteUnheld` on region 0 then region 1 while the host `Store` for
+    // `shared_key` is still in flight.
+    let (tx0, rx0) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(0, 0, tx0));
+    let (tx1, rx1) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(1, 0, tx1));
+    sched.pair.post().unwrap();
+
+    assert!(rx0.try_recv().is_err(), "region 0 waits for host store");
+    assert!(rx1.try_recv().is_err(), "region 1 waits for host store");
+
+    let store_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Store { keys, .. } if keys == vec![shared_key] => Some(id),
+            _ => None,
+        })
+        .expect("shared_key submitted once to host tier");
+
+    push_completion(
+        &mut pool,
+        store_id,
+        Completion::Stored {
+            keys: vec![shared_key],
+        },
+    );
+    sched.step();
+
+    let done0 = rx0
+        .try_recv()
+        .expect("region 0 DemoteUnheld must receive reply");
+    let done1 = rx1
+        .try_recv()
+        .expect("region 1 DemoteUnheld must receive reply without deadlocking");
+    assert_eq!(done0.blocks, 1);
+    assert_eq!(done1.blocks, 1);
+    assert!(
+        sched.serving.contexts().shared_entry(0, &digest).is_none(),
+        "region 0 device block must be demoted"
+    );
+    assert!(
+        sched.serving.contexts().shared_entry(1, &digest).is_none(),
+        "region 1 device block must be demoted"
+    );
+    assert!(
+        sched.tier.demoting_unheld.is_empty(),
+        "no region may remain pending after shared store settles"
+    );
+}
+
+/// Regression for `#1702` (b): when `region 0` (`g0`) has an in-flight write-through
+/// `Input::Store` (`demotes == false`) for `shared_key` and `region 1` (`g1`) concurrently calls
+/// `Message::DemoteUnheld(1, 0, tx1)` for the same `Key`, settling the store (both on `Held` and
+/// on `Failed`/`Shortage`) must demote/reclaim ONLY `region 1`'s block while preserving `region 0`'s
+/// device block untouched, and reply promptly on `tx1`.
+#[test]
+fn demote_unheld_joining_other_region_write_through_store_preserves_other_region() {
+    for succeed in [true, false] {
+        let (mut sched, mut pool) = make_two_group_disjoint_region_scheduler();
+        let shared_key = Key([0xD2; 32]);
+        let digest = hlse_core::key::Key(shared_key.0);
+
+        sched.apply(Message::Relist);
+        finish_listing(&mut sched, &mut pool, vec![(shared_key, 0, 16, 0, 1, 0)]);
+        let block_a = sched
+            .serving
+            .contexts()
+            .shared_entry(0, &digest)
+            .and_then(|s| s.id)
+            .expect("g0 holds shared_key");
+        let block_b = block_a + 100;
+        sched.take(hlse_core::serving::Catalogue::learned(
+            1,
+            vec![(block_b, digest, 0, KeyForm::Prefix)],
+            Vec::new(),
+        ));
+        sched.perform();
+
+        // Start a non-demoting write-through `Input::Store` on `region 0` (`block_a`).
+        sched.take(hlse_core::serving::Input::Store { block: block_a });
+        sched.perform();
+        sched.flush_stores();
+        sched.pair.post().unwrap();
+        let store_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| match req {
+                PoolRequest::Store { keys, .. } if keys == vec![shared_key] => Some(id),
+                _ => None,
+            })
+            .expect("write-through Store submitted for g0");
+        assert!(
+            sched
+                .tier
+                .storing
+                .get(&shared_key)
+                .is_some_and(|s| s.block() == block_a && !s.demotes()),
+            "g0 write-through store must be in flight with demotes=false"
+        );
+
+        // Concurrently issue `DemoteUnheld` on `region 1` (`block_b`) joining the in-flight store.
+        let (tx1, rx1) = crossbeam_channel::bounded(1);
+        sched.apply(Message::DemoteUnheld(1, 0, tx1));
+        sched.pair.post().unwrap();
+        assert!(rx1.try_recv().is_err(), "region 1 waits for shared store");
+
+        let completion = if succeed {
+            Completion::Stored {
+                keys: vec![shared_key],
+            }
+        } else {
+            Completion::Shortage {
+                owner: None,
+                rollback_pages: Vec::new(),
+            }
+        };
+        push_completion(&mut pool, store_id, completion);
+        sched.step();
+
+        let done1 = rx1
+            .try_recv()
+            .expect("region 1 DemoteUnheld must reply once shared store settles");
+        assert_eq!(done1.blocks, u32::from(succeed));
+        assert!(
+            sched.serving.contexts().shared_entry(1, &digest).is_none(),
+            "region 1 device block must be released (succeed={succeed})"
+        );
+        assert!(
+            sched.serving.contexts().shared_entry(0, &digest).is_some(),
+            "unrelated region 0 write-through block must remain resident on GPU (succeed={succeed})"
+        );
+        assert!(
+            sched.tier.demoting_unheld.is_empty(),
+            "demoting_unheld must drain cleanly (succeed={succeed})"
+        );
+    }
 }

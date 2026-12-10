@@ -450,36 +450,6 @@ impl StorageClient {
         }
     }
 
-    /// Reads the authoritative arena reach, pinned running reach, and unheld cached keys strictly
-    /// past `bound_bytes` for device region `region` from the Storage Server buffer pool.
-    pub(crate) fn region_tail(
-        &self,
-        region: &str,
-        bound_bytes: u64,
-    ) -> anyhow::Result<(u64, u64, Vec<storage::Key>)> {
-        match self
-            .inner
-            .transport
-            .request(&Request::Tail {
-                region: region.to_owned(),
-                bound_bytes,
-            })
-            .with_context(|| format!("reading authoritative tail state of region {region}"))?
-            .0
-        {
-            Response::Tail {
-                reach_bytes,
-                running_reach_bytes,
-                unheld_keys,
-            } => Ok((reach_bytes, running_reach_bytes, unheld_keys)),
-            other => Err(
-                anyhow::Error::new(unexpected_response("tail", &other)).context(format!(
-                    "reading authoritative tail state of region {region}"
-                )),
-            ),
-        }
-    }
-
     /// Replaces the local cached segment table for the memory space of `region` with `entries`
     /// without issuing a Storage Server RPC (used to sync the head's view to what its ranks map).
     pub(crate) fn set_local_table(&self, region: &str, entries: Segments) {

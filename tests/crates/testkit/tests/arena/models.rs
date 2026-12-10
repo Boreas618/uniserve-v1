@@ -55,6 +55,7 @@ fn run(model: &Model, allocator: &mut dyn Allocator) -> Measures {
         medium: Medium::Device,
         bytes: arena,
         pages: Vec::new(),
+        granularity: 2 << 20,
     });
 
     base.run(|| replay(&trace(), model, arena, allocator))
@@ -67,7 +68,7 @@ fn every_model_places_its_pages_with_either_allocator() {
     for model in Model::all() {
         for (name, measures) in [
             ("slab", run(&model, &mut allocators::slab::Slabs::new(64))),
-            ("bands", run(&model, &mut allocators::bands::Bands::new())),
+            ("bands", run(&model, &mut allocators::bands::Bands::new(0))),
         ] {
             assert_eq!(
                 measures.refused, 0,

@@ -69,18 +69,19 @@ use hlse_core::scheduler::Budget as CoreBudget;
 use hlse_core::serving::{Input, Serving, ServingConfig};
 use proto::config::{SchedulerConfig, Tuning, WorkerGroupConfig};
 use proto::request::{Event, FinishReason, GenerationLimits, MigrationCause, RequestId};
+use storage::queue::Lane;
 use storage::runtime::{self, GroupId, OwnerId};
 use storage::{Interest, QueuePair, Signals};
 
 use crate::batch::{BatchId, BatchOutput, Capacity, Generations, Numerics, ScheduleOutput};
 
-use arenas::{ArenaState, ContextDecls, Owed};
+use arenas::{ArenaState, ContextDecls};
 use block_tracker::BlockTracker;
 use execution::ExecutionState;
 pub(crate) use group::WorkerGroup;
 use group::{declarations, resolved};
 use handoff::{HandoffState, PendingImport};
-use lifecycle::{DRAIN_PROMOTION_FLUSH_CAP, DRAIN_TICK, LifecycleState};
+use lifecycle::LifecycleState;
 use observability::Observability;
 pub use package::Fault;
 pub(crate) use package::ISOLATION_KEY;
@@ -194,7 +195,7 @@ pub enum Message {
     /// Reports the open session count naming device region `u8`.
     RegionSessions(u8, u32),
     /// Bound the region (by number) to `units`, which the pages it holds may still reach past.
-    Bound(u8, u32, Instant, bool, Sender<Bounded>),
+    Bound(u8, u32, Option<Instant>, bool, Sender<Bounded>),
     /// Store to the host tier the cached blocks the shrink to `units` evicts that have no host
     /// copy; reply with the blocks demoted once every store issued ended.
     Demote(u8, u32, Sender<u32>),
@@ -204,12 +205,13 @@ pub enum Message {
     /// Copy the committed blocks of the predecessor's running requests into holder owners of this
     /// scheduler in bounded rounds (`serving::precopy`), replying once the rounds end.
     Precopy(Sender<()>),
-    /// Inspects occupancy past `units` on device region `region` (by number) using authoritative
-    /// unheld tail keys from `BufferPool::tail_unheld_blocks`.
-    InspectTail(u8, u32, Vec<storage::Key>, Sender<TailState>),
-    /// Stores to the host tier the unheld published cached blocks (`holder_count == 0`) named
-    /// by `BufferPool::tail_unheld_blocks` on device region `region`.
-    DemoteUnheld(u8, Vec<storage::Key>, Sender<DemotedUnheld>),
+    /// Inspects occupancy past `units` on device region `region` (by number) using the
+    /// scheduler's own allocator and published block catalogue.
+    InspectTail(u8, u32, Sender<TailState>),
+    /// Reclaims superseded checkpoints and sub-block tails, and stores unheld published cached
+    /// blocks (`holder_count == 0`) covering unowned occupancy past `units` on device region
+    /// `region` to the host tier (or all unheld blocks on `region` when `units == 0`).
+    DemoteUnheld(u8, u32, Sender<DemotedUnheld>),
     /// Enables switch-time temporary host offload/load for the given context classes.
     AttachHost(Vec<u8>, Option<u64>, Sender<()>),
     /// Disables switch-time temporary host offload/load for the given context classes once a
@@ -630,9 +632,21 @@ impl Scheduler {
     /// The queue pair's failure, cancellation/shutdown, timeout, or a pool that closes before
     /// answering.
     pub(crate) fn learn_catalogue(&mut self) -> Result<(), Error> {
-        let timeout = (!self.policy.config.starvation_timeout.is_zero())
-            .then_some(self.policy.config.starvation_timeout);
-        self.learn_catalogue_with_cancel(None, timeout)
+        let cancel = crate::process::control::host::current_cancel();
+        let cancel_fd = cancel
+            .as_ref()
+            .and_then(|signal| signal.wake_fd())
+            .map(|fd| {
+                // SAFETY: `cancel` owns the underlying eventfd and outlives the synchronous
+                // `learn_catalogue_with_cancel` call below.
+                unsafe { BorrowedFd::borrow_raw(fd) }
+            });
+        let timeout = self
+            .policy
+            .config
+            .starvation_timeout
+            .filter(|duration| !duration.is_zero());
+        self.learn_catalogue_with_cancel(cancel_fd, timeout)
     }
 
     /// Waits for the buffer pool's catalogue with an explicit event-driven cancel descriptor and
@@ -749,21 +763,36 @@ impl Scheduler {
                     Err(TryRecvError::Disconnected) => return self.abandon(),
                 }
             } else {
-                let deadline = self.next_deadline();
-                let received = crossbeam_channel::select! {
-                    recv(inbox) -> message => message.map(Some),
-                    recv(relay.rings) -> ring => match ring {
-                        Ok(()) => Ok(None),
-                        Err(_) => {
-                            self.pair.disarm();
-                            self.fail(Error::Storage(
-                                "the buffer pool doorbell closed".into(),
-                            ));
-                            return;
-                        }
+                let received = match self.next_deadline() {
+                    Some(deadline) => crossbeam_channel::select! {
+                        recv(inbox) -> message => message.map(Some),
+                        recv(relay.rings) -> ring => match ring {
+                            Ok(()) => Ok(None),
+                            Err(_) => {
+                                self.pair.disarm();
+                                self.fail(Error::Storage(
+                                    "the buffer pool doorbell closed".into(),
+                                ));
+                                return;
+                            }
+                        },
+                        recv(self.chains.ready()) -> _ => Ok(None),
+                        default(deadline.saturating_duration_since(Instant::now())) => Ok(None),
                     },
-                    recv(self.chains.ready()) -> _ => Ok(None),
-                    default(deadline.saturating_duration_since(Instant::now())) => Ok(None),
+                    None => crossbeam_channel::select! {
+                        recv(inbox) -> message => message.map(Some),
+                        recv(relay.rings) -> ring => match ring {
+                            Ok(()) => Ok(None),
+                            Err(_) => {
+                                self.pair.disarm();
+                                self.fail(Error::Storage(
+                                    "the buffer pool doorbell closed".into(),
+                                ));
+                                return;
+                            }
+                        },
+                        recv(self.chains.ready()) -> _ => Ok(None),
+                    },
                 };
                 self.pair.disarm();
                 match received {
@@ -975,11 +1004,11 @@ impl Scheduler {
             Message::SeedSharedPrefixes(prefixes, reply) => {
                 self.start_seed_shared_prefixes(prefixes, reply);
             }
-            Message::InspectTail(region, units, unheld_keys, reply) => {
-                self.inspect_tail(region, units, &unheld_keys, reply);
+            Message::InspectTail(region, units, reply) => {
+                self.inspect_tail(region, units, reply);
             }
-            Message::DemoteUnheld(region, unheld_keys, reply) => {
-                self.demote_unheld(region, &unheld_keys, reply);
+            Message::DemoteUnheld(region, units, reply) => {
+                self.demote_unheld(region, units, reply);
             }
             Message::AttachHost(classes, bps, reply) => {
                 self.tier.attach_switch_host(classes, bps);
@@ -1001,6 +1030,14 @@ impl Scheduler {
         request: Option<runtime::Request>,
         completion: storage::runtime::Completion,
     ) {
+        if let storage::runtime::Completion::Shortage { rollback_pages, .. } = &completion
+            && !rollback_pages.is_empty()
+        {
+            self.handle_freed(rollback_pages);
+            if self.lifecycle.stopped {
+                return;
+            }
+        }
         if !self.prefix_seed_complete(number, request.as_ref(), &completion) {
             self.copied(number, request.as_ref(), &completion);
             self.responded(request, completion);
@@ -1097,7 +1134,6 @@ impl Scheduler {
         self.flush_deferred_lends();
         self.respond_to_drain();
         self.give_back();
-        self.retry_drain_shrink(false);
         self.retry_mapped_shrink();
 
         self.pair.flush(self.executor.as_ref());
@@ -1184,7 +1220,7 @@ impl Scheduler {
         self.obs.report_idle(self.requests.is_idle());
         self.sync_live_counters();
         let now = self.clock.now();
-        if now >= self.stats_due() && self.block_events_observed() {
+        if self.stats_due().is_some_and(|due| now >= due) && self.block_events_observed() {
             self.close_block_event(&BlockEvent::Flush);
         }
         if self.obs.stats_dirty {
@@ -1200,15 +1236,14 @@ impl Scheduler {
         self.groups.iter().map(|group| group.submitted).sum()
     }
 
-    /// Until when the loop may block after a step that formed no batch.
-    fn next_deadline(&self) -> Instant {
+    /// Until when the loop may block after a step that formed no batch (`None` sleeps strictly
+    /// event-driven until inbox, doorbell, or prompt-hashing activity arrives).
+    fn next_deadline(&self) -> Option<Instant> {
         let wall_now = Instant::now();
         let clock_now = self.clock.now();
-        let mut deadline = wall_now + self.stats_due().saturating_duration_since(clock_now);
-        if self.lifecycle.draining.is_some() {
-            deadline = deadline.min(wall_now + DRAIN_TICK);
-        }
-        for due in [
+        [
+            self.stats_due(),
+            self.drain_due(),
             self.bounds_due(),
             self.arenas.mapped_shrink_retry_at,
             self.withheld_due(),
@@ -1216,17 +1251,18 @@ impl Scheduler {
         ]
         .into_iter()
         .flatten()
-        {
-            deadline = deadline.min(wall_now + due.saturating_duration_since(clock_now));
-        }
-        deadline
+        .map(|due| wall_now + due.saturating_duration_since(clock_now))
+        .min()
     }
 
     /// What the loop waits for on the queue pair while it sleeps.
     fn interest(&self) -> Interest {
         let mut interest = Interest::RECORDS;
-        if self.pair.holds() {
-            interest |= Interest::ROOM;
+        if self.pair.holds_on(Lane::Hot) {
+            interest |= Interest::HOT_ROOM;
+        }
+        if self.pair.holds_on(Lane::Cold) {
+            interest |= Interest::COLD_ROOM;
         }
         interest
     }

@@ -66,7 +66,7 @@ use storage::runtime::{Open, Opened};
 use storage::{Claim, Client, Key, Location, Quota, Role, Scope, StorageTag, TensorRecord};
 
 use accounting::{DeviceAccounting, ServingAccounting, ShadowAccounting};
-pub(crate) use accounting::{ReclaimGpuInfo, SlotAccountingGuard, take_last_quota_refusal};
+pub(crate) use accounting::{ReclaimGpuInfo, SlotAccountingGuard};
 #[cfg(test)]
 pub(in crate::storage) use rpc::available_device_room_from_quotas;
 use transport::{FullDuplex, unexpected_response};

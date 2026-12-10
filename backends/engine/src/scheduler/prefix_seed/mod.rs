@@ -41,13 +41,6 @@ mod seed;
 #[cfg(test)]
 mod tests;
 
-/// Compile seam for forbidden `process/control/host.rs` (`#1590`) until Wave 1
-/// (`@arch-engine-process`) retires `unregister_epoch` and `slots_prefix_compatible`; the
-/// process-local `prefix_seed::REGISTRY` global has been removed.
-pub(crate) fn unregister_epoch(_deployment: &str, _epoch: u64) {
-    let _ = crate::process::control::host::slots_prefix_compatible as fn(&str, u64, u64) -> bool;
-}
-
 /// One deduplicated shared prefix pinned on a live predecessor scheduler, ready for cross-layout
 /// `Request::Import` + `Request::Commit` seeding on the target scheduler.
 #[derive(Clone, Debug)]

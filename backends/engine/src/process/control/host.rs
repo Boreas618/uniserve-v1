@@ -188,6 +188,7 @@ impl ModelSignature {
         }
     }
 
+    #[cfg(test)]
     fn same_weights_and_kv_encoding(&self, other: &Self) -> bool {
         self.model == other.model
             && self.base == other.base
@@ -207,6 +208,7 @@ type EpochModelMap = Arc<Mutex<HashMap<EpochKey, ModelSignature>>>;
 /// Returns `true` iff both `pred_epoch` and `target_epoch` of `deployment` are registered in the
 /// active [`Process`]'s [`SlotContext`] with identical model weights and KV-cache element
 /// encodings and `target_epoch` has prefix caching enabled.
+#[cfg(test)]
 pub(crate) fn slots_prefix_compatible(
     deployment: &str,
     pred_epoch: u64,

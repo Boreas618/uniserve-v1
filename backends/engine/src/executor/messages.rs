@@ -878,7 +878,7 @@ mod link_tests {
             kernels: 3,
             schedule: 3,
             revision: 0,
-            copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+            copy_budget: 0,
             shape: batch::Shape::decode(2, false),
             requests: vec![RequestId(1), RequestId(2)],
             columns: batch::Columns {

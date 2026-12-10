@@ -182,7 +182,7 @@ pub(crate) fn release(
                         .send(Message::Bound(
                             info.peer_region,
                             target_peer_units,
-                            Instant::now() + Duration::from_millis(50),
+                            Some(Instant::now() + Duration::from_millis(50)),
                             false,
                             bound_tx,
                         ))

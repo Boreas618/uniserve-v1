@@ -433,23 +433,16 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
         "epoch 2 must hold the settled window bytes"
     );
 
-    // Verify `ServingAccounting::charge` captures typed quota refusals in `take_last_quota_refusal`
-    // and preserves them across a rollback lowering `charge(committed)` (matching
-    // `platform::private::reserve`'s multi-round rollback path).
-    let _ = take_last_quota_refusal();
+    // Verify `ServingAccounting::charge` surfaces typed `platform::Error::Quota` directly on
+    // Storage Server `ErrorKind::Quota` refusal, and that a subsequent rollback lowering charge
+    // still succeeds cleanly.
     slot2.charge(device, 1 << 30).unwrap();
-    assert!(slot2.charge(device, limit + (1 << 30)).is_err());
-    // Simulate `private::reserve` rolling back to `committed = 1 << 30` on the same thread:
-    // this succeeding lowering charge MUST NOT wipe the just-recorded `ErrorKind::Quota`.
+    let refusal = slot2.charge(device, limit + (1 << 30)).unwrap_err();
+    assert!(
+        matches!(refusal, platform::Error::Quota(_)) && refusal.is_quota(),
+        "expected typed platform::Error::Quota, got {refusal:?}"
+    );
     slot2.charge(device, 1 << 30).unwrap();
-    assert!(
-        take_last_quota_refusal().is_some(),
-        "quota refusal must survive same-thread rollback lowering charge"
-    );
-    assert!(
-        take_last_quota_refusal().is_none(),
-        "consuming the refusal leaves the thread-local slot empty"
-    );
 }
 
 /// Retiring an earlier co-resident `EpochSlot` must zero `StorageTag::Process` on its

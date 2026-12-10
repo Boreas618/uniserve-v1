@@ -6,40 +6,24 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use hlse_core::Machine as _;
-use hlse_core::dual_pool::expand::{low_watermark_units, steady_rw_headroom_units};
+use hlse_core::dual_pool::expand::{lookahead_watermark_units, rw_headroom_units};
 use hlse_core::dual_pool::{DualExpandPolicy, ExpandInput, ExpandOutput};
 use storage::runtime;
 
 use super::allocator::Allocator;
-use super::lifecycle::DRAIN_TICK;
 use super::serving::Bound;
 use super::types::Output;
 use super::{Scheduler, WorkerGroup};
 
-/// Maximum number of `Request::Lease` + `Request::Resize` retries when the buffer pool refuses a
-/// `Resize` with `Cause::Class` (transient lease contention on a shared region during promotion).
-pub(super) const MAX_RESIZE_LEASE_RETRIES: u8 = 4;
-
-/// What the `Resized` of a `Resize` the scheduler submitted is owed to.
-pub(super) enum Owed {
-    /// A `Message::Resize`'s reply: the units the arena reached; with the bytes the resize asked
-    /// for, past which, and past the bytes the allocator was given, a shrink the pool took short
-    /// holds the allocator (`Scheduler::hold_shrink`).
-    Reply(Sender<u32>, u64),
-    /// A shrinking drain's give-back or final shrink (`Scheduler::give_back`), carrying the
-    /// target bytes requested so a shrink (`asked < given`) triggers `Scheduler::relist_shrunk`.
-    Drain { asked: u64 },
-    /// A bound's shrink toward it (`Scheduler::approach_bounds`); `evicts` when cached blocks
-    /// lay past the bound as it was asked, which the shrink evicts.
-    Bound { evicts: bool },
-}
-
-/// An unanswered `Request::Resize` submitted to the buffer pool, tracked in submission FIFO order.
-pub(super) struct PendingResize {
+/// An unanswered declarative `Request::SetTarget` submitted to the buffer pool, tracked in
+/// submission FIFO order.
+pub(super) struct PendingTarget {
     pub(super) arena: u32,
-    pub(super) bytes: u64,
-    pub(super) retries: u8,
-    pub(super) owed: Owed,
+    pub(super) asked: u64,
+    /// Present only for an explicit `Message::Resize` whose caller waits for the reached units.
+    pub(super) reply: Option<Sender<u32>>,
+    /// Ensures at most one automatic `Request::Lease` re-acquisition on `Cause::Class` refusal.
+    pub(super) lease_retried: bool,
 }
 
 /// Owns the session's context/region layout metadata, mapped-segment ceilings, dual-arena
@@ -77,8 +61,8 @@ pub(super) struct ArenaState {
     pub(super) expand: DualExpandPolicy,
     /// Exact most-recent unsatisfied byte demand observed for each writable dual-arena (`kv_rw`).
     pub(super) rw_shortage_bytes: HashMap<u32, u64>,
-    /// Each `Resize` the pool has not answered, in submission FIFO order.
-    pub(super) resizing: Vec<PendingResize>,
+    /// Each `SetTarget` the pool has not answered, in submission FIFO order.
+    pub(super) resizing: Vec<PendingTarget>,
     /// Bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
     pub(super) bounds: Vec<Bound>,
 }
@@ -173,12 +157,25 @@ impl ArenaState {
                         let ro_mapped =
                             u32::try_from(allocator.bytes(ro) / ro_part).unwrap_or(u32::MAX);
                         let pool_units = rw_mapped.saturating_add(ro_mapped);
+                        let quantum_units = opened
+                            .segments
+                            .get(usize::from(regs[0]))
+                            .and_then(|segs| segs.first().map(|&(_, _, units)| units))
+                            .or_else(|| {
+                                opened
+                                    .segments
+                                    .get(usize::from(regs[1]))
+                                    .and_then(|segs| segs.first().map(|&(_, _, units)| units))
+                            })
+                            .unwrap_or(1)
+                            .max(1);
                         expand.take(ExpandInput::RegisterPair {
                             rw_arena: rw,
                             ro_arena: ro,
                             rw_mapped,
                             ro_mapped,
                             pool_units,
+                            quantum_units,
                         });
                         while expand.next().is_some() {}
                     }
@@ -325,19 +322,31 @@ impl Scheduler {
     }
 
     /// Proactive lookahead low-watermark (in bytes) for dual-arena pair keyed by `rw`, computed by
-    /// the verified [`low_watermark_units`] formula.
-    pub(in crate::scheduler) fn dual_low_watermark_bytes(&self, rw: u32) -> u64 {
+    /// the verified [`lookahead_watermark_units`] formula from one step's demand aligned to the
+    /// physical segment quantum.
+    pub(in crate::scheduler) fn dual_low_watermark_bytes(
+        &self,
+        rw: u32,
+        step_demand_bytes: u64,
+    ) -> u64 {
         let part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
-        let pool_units = self.arenas.expand.pool_units(rw).unwrap_or(0);
-        u64::from(low_watermark_units(pool_units)).saturating_mul(part)
+        let step_units = u32::try_from(step_demand_bytes.div_ceil(part)).unwrap_or(u32::MAX);
+        let quantum = self.arenas.expand.quantum_units(rw).unwrap_or(1).max(1);
+        u64::from(lookahead_watermark_units(step_units, quantum)).saturating_mul(part)
     }
 
     /// Steady-state `kv_rw` headroom cushion (in bytes) for dual-arena pair keyed by `rw` when
-    /// `free_pool == 0`, computed by the verified [`steady_rw_headroom_units`] formula.
-    pub(in crate::scheduler) fn dual_steady_rw_headroom_bytes(&self, rw: u32) -> u64 {
+    /// `free_pool == 0`, computed by the verified [`rw_headroom_units`] formula aligned to the
+    /// physical segment quantum.
+    pub(in crate::scheduler) fn dual_steady_rw_headroom_bytes(
+        &self,
+        rw: u32,
+        rw_reserve_bytes: u64,
+    ) -> u64 {
         let part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
-        let pool_units = self.arenas.expand.pool_units(rw).unwrap_or(0);
-        u64::from(steady_rw_headroom_units(pool_units)).saturating_mul(part)
+        let reserve_units = u32::try_from(rw_reserve_bytes.div_ceil(part)).unwrap_or(u32::MAX);
+        let quantum = self.arenas.expand.quantum_units(rw).unwrap_or(1).max(1);
+        u64::from(rw_headroom_units(reserve_units, quantum)).saturating_mul(part)
     }
 
     /// Delegates dual-arena expansion admission and coarse batch sizing to the verified
@@ -483,17 +492,18 @@ impl Scheduler {
         if self.context_arenas().contains(&arena) {
             self.pair.submit(runtime::Request::Lease { arena });
         }
-        self.submit_resize(arena, bytes, Owed::Reply(reply, bytes));
+        self.submit_target(arena, bytes, Some(reply));
     }
 
-    /// Submits `Resize { arena, bytes }` to the pool, its `Resized` owed to `owed`.
-    pub(super) fn submit_resize(&mut self, arena: u32, bytes: u64, owed: Owed) {
-        self.pair.submit(runtime::Request::Resize { arena, bytes });
-        self.arenas.resizing.push(PendingResize {
+    /// Submits declarative `SetTarget { arena, bytes }` to the pool.
+    pub(super) fn submit_target(&mut self, arena: u32, bytes: u64, reply: Option<Sender<u32>>) {
+        self.pair
+            .submit(runtime::Request::SetTarget { arena, bytes });
+        self.arenas.resizing.push(PendingTarget {
             arena,
-            bytes,
-            retries: 0,
-            owed,
+            asked: bytes,
+            reply,
+            lease_retried: false,
         });
         self.expand_take(ExpandInput::SetResizing {
             arena,
@@ -501,13 +511,13 @@ impl Scheduler {
         });
     }
 
-    /// Whether a `Resize` of `arena` is still unanswered.
+    /// Whether a `SetTarget` of `arena` is still unanswered.
     pub(super) fn resizing(&self, arena: u32) -> bool {
         self.arenas.is_resizing(arena)
     }
 
-    /// Handles `Completion::Refused { cause }` for an in-flight `Request::Resize { arena, bytes }`.
-    pub(super) fn resize_refused(&mut self, arena: u32, bytes: u64, cause: runtime::Cause) {
+    /// Handles `Completion::Refused { cause }` for an in-flight `Request::SetTarget { arena, bytes }`.
+    pub(super) fn target_refused(&mut self, arena: u32, bytes: u64, cause: runtime::Cause) {
         let Some(position) = self
             .arenas
             .resizing
@@ -518,38 +528,34 @@ impl Scheduler {
                 arena,
                 bytes,
                 ?cause,
-                "the buffer pool refused an untracked Resize request"
+                "the buffer pool refused an untracked SetTarget request"
             );
             return;
         };
         let mut pending = self.arenas.resizing.remove(position);
-        let retry_relevant = match &pending.owed {
-            Owed::Reply(..) => true,
-            Owed::Drain { .. } => self
+        let retry_relevant = pending.reply.is_some()
+            || self
                 .lifecycle
                 .draining
                 .as_ref()
-                .is_some_and(|drain| drain.shrink),
-            Owed::Bound { .. } => self.arenas.bounds.iter().any(|bound| bound.arena == arena),
-        };
+                .is_some_and(|drain| drain.shrink)
+            || self.arenas.bounds.iter().any(|bound| bound.arena == arena);
         if cause == runtime::Cause::Class
             && retry_relevant
             && self.context_arenas().contains(&arena)
-            && pending.retries < MAX_RESIZE_LEASE_RETRIES
+            && !pending.lease_retried
         {
-            pending.retries += 1;
+            pending.lease_retried = true;
             tracing::warn!(
                 arena,
                 bytes,
-                retries = pending.retries,
                 ?cause,
-                "the buffer pool refused a Resize after a lost lease; re-acquiring lease and \
-                 retrying"
+                "the buffer pool refused a SetTarget after a lost lease; re-acquiring lease once"
             );
             self.pair.submit(runtime::Request::Lease { arena });
-            self.pair.submit(runtime::Request::Resize {
+            self.pair.submit(runtime::Request::SetTarget {
                 arena,
-                bytes: pending.bytes,
+                bytes: pending.asked,
             });
             self.arenas.resizing.push(pending);
             self.expand_take(ExpandInput::SetResizing {
@@ -562,9 +568,8 @@ impl Scheduler {
         tracing::warn!(
             arena,
             bytes,
-            retries = pending.retries,
             ?cause,
-            "the buffer pool refused a Resize request; settling waiter with current arena units"
+            "the buffer pool refused a SetTarget request; settling waiter with current arena units"
         );
         let cur_bytes = self.allocator.bytes(arena);
         let part = self
@@ -585,41 +590,30 @@ impl Scheduler {
         if was_expanding && !self.arenas.expand.is_expanding(arena) {
             self.wake_short_imports();
         }
-        match pending.owed {
-            Owed::Reply(reply, _) => {
-                let _ = reply.send(cur_units);
-            }
-            Owed::Drain { .. } => {
-                if let Some(drain) = self
-                    .lifecycle
-                    .draining
-                    .as_mut()
-                    .filter(|drain| drain.shrink)
-                {
-                    if let Some(pos) = drain.giving.iter().position(|known| *known == arena) {
-                        drain.giving.remove(pos);
-                    } else if let Some(pending_shrink) = drain.shrinking.as_mut()
-                        && pending_shrink.contains(&arena)
-                    {
-                        if !drain.retry_shrink.contains(&arena) {
-                            drain.retry_shrink.push(arena);
-                        }
-                        drain.retry_shrink_at = Some(self.clock.now() + DRAIN_TICK);
-                    }
-                    // Advance `respond_to_drain` before `give_back` so once the last `giving`
-                    // shrink finishes on a drained scheduler it claims `drain.shrinking` instead
-                    // of letting `give_back` re-issue another `giving` resize on the same arena.
-                    self.respond_to_drain();
-                    self.give_back();
-                }
-            }
-            Owed::Bound { .. } => {
-                self.bound_resized(arena, cur_bytes);
-            }
+        if let Some(reply) = pending.reply {
+            let _ = reply.send(cur_units);
         }
+        if let Some(drain) = self
+            .lifecycle
+            .draining
+            .as_mut()
+            .filter(|drain| drain.shrink)
+        {
+            if let Some(pos) = drain.giving.iter().position(|known| *known == arena) {
+                drain.giving.remove(pos);
+            } else if let Some(pending_shrink) = drain.shrinking.as_mut()
+                && pending_shrink.contains(&arena)
+                && !drain.retry_shrink.contains(&arena)
+            {
+                drain.retry_shrink.push(arena);
+            }
+            self.respond_to_drain();
+            self.give_back();
+        }
+        self.bound_resized(arena, cur_bytes);
     }
 
-    /// The `Resized` of the first unanswered `Resize` of `arena`, which takes `bytes`.
+    /// The `Resized` of the first unanswered `SetTarget` of `arena`, which takes `bytes`.
     pub(super) fn resized(&mut self, arena: u32, bytes: u64, given: u64) {
         let part = self
             .arenas
@@ -630,12 +624,12 @@ impl Scheduler {
             .max(1);
         let units = u32::try_from(bytes / part).unwrap_or(u32::MAX);
         let given_units = u32::try_from(given / part).unwrap_or(u32::MAX);
-        let owed = self
+        let pending = self
             .arenas
             .resizing
             .iter()
             .position(|entry| entry.arena == arena)
-            .map(|position| self.arenas.resizing.remove(position).owed);
+            .map(|position| self.arenas.resizing.remove(position));
         let still_resizing = self.resizing(arena);
         let was_expanding = self.arenas.expand.is_expanding(arena);
         self.expand_take(ExpandInput::SetResizing {
@@ -653,79 +647,87 @@ impl Scheduler {
         if bytes > given || (was_expanding && !self.arenas.expand.is_expanding(arena)) {
             self.wake_short_imports();
         }
-        match owed {
-            Some(Owed::Reply(reply, asked)) => {
-                let _ = reply.send(units);
-                if asked < given
-                    && self.context_arenas().contains(&arena)
-                    && self.has_cached_evictables()
-                {
-                    self.relist_shrunk();
-                }
-                let mapped = self
-                    .arenas
-                    .mapped_limit
-                    .get(&arena)
-                    .copied()
-                    .unwrap_or(u64::MAX);
-                let kept = asked.max(given).min(mapped);
-                if bytes > kept && self.context_arenas().contains(&arena) {
-                    self.hold_shrink(arena, kept);
-                    return;
-                }
-                if asked < given
-                    && bytes <= asked
-                    && let Some(limit) = self.arenas.mapped_limit.get_mut(&arena)
-                    && bytes < *limit
-                {
-                    *limit = bytes;
-                    self.allocator.set_mapped_limit(arena, bytes);
-                }
-            }
-            Some(Owed::Drain { asked }) => {
-                if let Some(drain) = self
-                    .lifecycle
-                    .draining
-                    .as_mut()
-                    .filter(|drain| drain.shrink)
-                {
-                    if let Some(position) = drain.giving.iter().position(|known| *known == arena) {
-                        drain.giving.remove(position);
-                    } else if let Some(pending) = drain.shrinking.as_mut()
-                        && let Some(position) = pending.iter().position(|known| *known == arena)
-                    {
-                        if bytes == 0 {
-                            pending.remove(position);
-                            drain.retry_shrink.retain(|&known| known != arena);
-                            if drain.retry_shrink.is_empty() {
-                                drain.retry_shrink_at = None;
-                            }
-                        } else {
-                            if !drain.retry_shrink.contains(&arena) {
-                                drain.retry_shrink.push(arena);
-                            }
-                            drain.retry_shrink_at = Some(self.clock.now() + DRAIN_TICK);
-                        }
-                    }
-                    if let Ok(region) = u8::try_from(arena) {
-                        self.emit(Output::Shrunk(region, units));
-                    }
-                    // Advance `respond_to_drain` before `give_back` so once the last `giving`
-                    // shrink finishes on a drained scheduler it claims `drain.shrinking` instead
-                    // of letting `give_back` re-issue another `giving` resize on the same arena.
-                    self.respond_to_drain();
-                    self.give_back();
-                    if asked < given
-                        && self.lifecycle.draining.is_some()
-                        && self.has_cached_evictables()
-                    {
-                        self.relist_shrunk();
-                    }
-                }
-            }
-            Some(Owed::Bound { evicts: true }) => self.relist_shrunk(),
-            Some(Owed::Bound { evicts: false }) | None => {}
+
+        let is_context = self.context_arenas().contains(&arena);
+        let asked = pending.as_ref().map_or(bytes, |entry| entry.asked);
+        let is_reply = pending.as_ref().is_some_and(|entry| entry.reply.is_some());
+        if let Some(reply) = pending.and_then(|entry| entry.reply) {
+            let _ = reply.send(units);
         }
+
+        // Any shrinking `SetTarget` (`asked < given`) may have evicted unheld cached blocks past
+        // `asked` server-side via `ConvergeTarget`; reconcile the scheduler's catalogue once
+        // whenever cached keys may still exist or a final drain shrink stopped short of `asked`.
+        let final_drain_short = bytes > asked
+            && self.lifecycle.draining.as_ref().is_some_and(|drain| {
+                drain.shrink
+                    && drain
+                        .shrinking
+                        .as_ref()
+                        .is_some_and(|pending| pending.contains(&arena))
+            });
+        if (asked < given || bytes < given)
+            && is_context
+            && (self.has_cached_evictables() || final_drain_short)
+        {
+            self.relist_shrunk();
+        }
+
+        if is_reply {
+            let mapped = self
+                .arenas
+                .mapped_limit
+                .get(&arena)
+                .copied()
+                .unwrap_or(u64::MAX);
+            let kept = asked.max(given).min(mapped);
+            if bytes > kept && is_context {
+                self.hold_shrink(arena, kept);
+                return;
+            }
+            if asked < given
+                && bytes <= asked
+                && let Some(limit) = self.arenas.mapped_limit.get_mut(&arena)
+                && bytes < *limit
+            {
+                *limit = bytes;
+                self.allocator.set_mapped_limit(arena, bytes);
+            }
+        }
+
+        if let Some(drain) = self
+            .lifecycle
+            .draining
+            .as_mut()
+            .filter(|drain| drain.shrink)
+        {
+            let mut drain_updated = false;
+            if let Some(position) = drain.giving.iter().position(|known| *known == arena) {
+                drain.giving.remove(position);
+                drain_updated = true;
+            } else if let Some(pending_shrink) = drain.shrinking.as_mut()
+                && let Some(position) = pending_shrink.iter().position(|known| *known == arena)
+            {
+                if bytes == 0 {
+                    pending_shrink.remove(position);
+                    drain.retry_shrink.retain(|&known| known != arena);
+                } else if !drain.retry_shrink.contains(&arena) {
+                    drain.retry_shrink.push(arena);
+                }
+                drain_updated = true;
+            }
+            if drain_updated {
+                if let Ok(region) = u8::try_from(arena) {
+                    self.emit(Output::Shrunk(region, units));
+                }
+                // Advance `respond_to_drain` before `give_back` so once the last `giving`
+                // shrink finishes on a drained scheduler it claims `drain.shrinking` instead of
+                // letting `give_back` re-issue another `giving` SetTarget on the same arena.
+                self.respond_to_drain();
+                self.give_back();
+            }
+        }
+
         self.bound_resized(arena, bytes);
     }
 }

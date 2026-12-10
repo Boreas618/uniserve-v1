@@ -33,9 +33,10 @@
 //! that fail; requests refused for a cause the case names; clones answered short of room. The
 //! records: every request taken and every completion written, in order.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 
+use storage::queue::Lane;
 use storage::runtime::{self, Cause, Completion, GroupId, Open, Opened, Registers, Request};
 use storage::{Key, QueuePair, ServerSettings};
 use storage_server::buffer_pool::{
@@ -62,10 +63,28 @@ enum Question {
 /// A completion produced and not yet written: due at a turn, or withheld until released.
 struct Delayed {
     queue: QueueId,
+    lane: Lane,
     id: runtime::RequestId,
     completion: Completion,
     due: u64,
     withheld: bool,
+}
+
+/// Priority lane index (`0` = [`Lane::Hot`], `1` = [`Lane::Cold`]).
+const fn lane_index(lane: Lane) -> usize {
+    match lane {
+        Lane::Hot => 0,
+        Lane::Cold => 1,
+    }
+}
+
+/// Per-request tracking record for translating between per-lane engine wire `RequestId`s and
+/// strictly monotonic `BufferPool` internal `RequestId`s, mirroring `storage-server`.
+struct InFlight {
+    lane: Lane,
+    engine_id: runtime::RequestId,
+    remaining: usize,
+    finish_copy: Option<u64>,
 }
 
 /// The buffer pool's end of one scheduler's queue pair.
@@ -76,8 +95,22 @@ struct Served {
     /// Per group of the scheduler, its id, the register of its `completed` word and the value
     /// the pool was last given.
     completed: Vec<(GroupId, usize, u64)>,
-    /// Completion records that found no room, in order.
-    pending: VecDeque<Vec<u8>>,
+    /// Highest engine wire `RequestId` accepted on each submission lane (`[Hot, Cold]`) for v4
+    /// R1 per-lane strict monotonicity enforcement.
+    last_engine_id: [u64; 2],
+    /// Next strictly monotonic `BufferPool` internal `RequestId` synthesized across both lanes so
+    /// hot-lane preemption of earlier-numbered cold requests never triggers false `Cause::Request`.
+    next_pool_id: u64,
+    /// In-flight requests indexed by synthesized `BufferPool` `RequestId`, preserving original
+    /// submission lane and engine wire `RequestId` for symmetric lane completion routing.
+    in_flight: BTreeMap<u64, InFlight>,
+    /// Active copy requests indexed by engine wire `RequestId` -> synthesized `BufferPool`
+    /// `RequestId` so `Request::Finish { copy }` translates accurately back to `BufferPool`.
+    active_copies: BTreeMap<u64, u64>,
+    /// Completion records that found no room on [`Lane::Hot`], in order.
+    pending_hot: VecDeque<Vec<u8>>,
+    /// Completion records that found no room on [`Lane::Cold`], in order.
+    pending_cold: VecDeque<Vec<u8>>,
 }
 
 /// A deployment's buffer pool, served on the test's thread.
@@ -220,7 +253,12 @@ impl InProcessPool {
                     .zip(0..)
                     .map(|(group, at)| (*group, at, 0))
                     .collect(),
-                pending: VecDeque::new(),
+                last_engine_id: [0, 0],
+                next_pool_id: 1,
+                in_flight: BTreeMap::new(),
+                active_copies: BTreeMap::new(),
+                pending_hot: VecDeque::new(),
+                pending_cold: VecDeque::new(),
             });
             registers.push(Registers { completed });
         }
@@ -266,20 +304,24 @@ impl InProcessPool {
             }
         }
 
-        // 2. The requests, in the order each submission queue holds them.
+        // 2. The requests, prioritized Hot before Cold, mirroring `storage-server`.
         let mut record = Vec::new();
         for index in 0..self.queues.len() {
             let queue = self.queues[index].queue;
-            while self.queues[index].pair.next_request(&mut record)? {
+            while let Some(lane) = self.queues[index]
+                .pair
+                .next_request_prioritized(&mut record)?
+            {
                 match Request::decode(&record) {
-                    Ok((id, request)) => self.take(index, id, request),
-                    // A record of no request is refused where its number can be read.
+                    Ok((id, request)) => self.take(index, lane, id, request),
+                    // A record of no request is refused on the lane it arrived on where its number
+                    // can be read.
                     Err(_) => {
                         if let Some(id) = runtime::number(&record) {
                             let refused = Completion::Refused {
                                 cause: Cause::Request,
                             };
-                            self.produced(queue, id, refused);
+                            self.produced_on(queue, id, lane, refused);
                         }
                     }
                 }
@@ -296,8 +338,8 @@ impl InProcessPool {
 
         // 4. The clock, and 5. the completions that are due.
         self.pool.tick(runtime::monotonic_nanos());
-        while let Some((queue, id, completion)) = self.pool.next_completion() {
-            self.produced(queue, id, completion);
+        while let Some((queue, pool_id, completion)) = self.pool.next_completion() {
+            self.produced_from_pool(queue, pool_id, completion);
         }
         while let Some(output) = self.pool.next_asked() {
             self.asked(output);
@@ -307,29 +349,82 @@ impl InProcessPool {
         Ok(())
     }
 
-    /// Takes one request of the queue pair at `index`: a reply consumes the token it names, and
-    /// any other request is the pool's to respond to.
-    fn take(&mut self, index: usize, id: runtime::RequestId, request: Request) {
-        let served = &self.queues[index];
-        served.executor.taken(id, &request);
-        self.requests.insert((served.queue, id.0), request.clone());
-        self.taken.push((served.queue, id, request.clone()));
-        let queue = served.queue;
+    /// Takes one request of the queue pair at `index` from submission lane `lane`: a reply
+    /// consumes the token it names, and any other request is validated per-lane for R1
+    /// monotonicity, remapped to a strictly monotonic internal `BufferPool` `RequestId`, and
+    /// handed to the pool.
+    fn take(&mut self, index: usize, lane: Lane, id: runtime::RequestId, mut request: Request) {
+        let queue = self.queues[index].queue;
+        self.queues[index].executor.taken(id, &request);
+        self.requests.insert((queue, id.0), request.clone());
+        self.taken.push((queue, id, request.clone()));
         if matches!(request, Request::Reply { .. } | Request::Moved { .. }) {
             return self.reply(queue, request);
         }
-        // A refused request changes nothing.
+        // R1 per-lane strict monotonicity: each lane tracks its own engine wire `RequestId`
+        // sequence, independent of cross-lane Hot-over-Cold preemption.
+        let li = lane_index(lane);
+        if id.0 == 0 || id.0 <= self.queues[index].last_engine_id[li] {
+            return self.produced_on(
+                queue,
+                id,
+                lane,
+                Completion::Refused {
+                    cause: Cause::Request,
+                },
+            );
+        }
+        self.queues[index].last_engine_id[li] = id.0;
+        // A refused request changes nothing and returns on its original submission lane.
         if let Some(cause) = self.refuse.as_ref().and_then(|refuse| refuse(&request)) {
-            return self.produced(queue, id, Completion::Refused { cause });
+            return self.produced_on(queue, id, lane, Completion::Refused { cause });
         }
         // A clone short of room changes nothing either: the pool gives its page set up.
         if let Request::Clone { owner, .. } = &request
             && self.short.as_ref().is_some_and(|short| short(&request))
         {
             let owner = Some(*owner);
-            return self.produced(queue, id, Completion::Shortage { owner });
+            return self.produced_on(
+                queue,
+                id,
+                lane,
+                Completion::Shortage {
+                    owner,
+                    rollback_pages: Vec::new(),
+                },
+            );
         }
-        self.pool.take(queue, id, request);
+        let served = &mut self.queues[index];
+        let pool_id = runtime::RequestId(id.0.max(served.next_pool_id));
+        served.next_pool_id = pool_id.0.saturating_add(1);
+        let remaining = match &request {
+            Request::Grow { items, .. } => items.len().max(1),
+            _ => 1,
+        };
+        let mut finish_copy = None;
+        if let Request::Finish { copy, .. } = &mut request
+            && let Some(&pool_copy) = served.active_copies.get(&copy.0)
+        {
+            finish_copy = Some(copy.0);
+            *copy = runtime::RequestId(pool_copy);
+        }
+        let is_empty_grow = matches!(&request, Request::Grow { items, .. } if items.is_empty());
+        served.in_flight.insert(
+            pool_id.0,
+            InFlight {
+                lane,
+                engine_id: id,
+                remaining,
+                finish_copy,
+            },
+        );
+        self.pool.take(queue, pool_id, request);
+        if is_empty_grow {
+            while let Some((c_queue, c_pool_id, completion)) = self.pool.next_completion() {
+                self.produced_from_pool(c_queue, c_pool_id, completion);
+            }
+            self.queues[index].in_flight.remove(&pool_id.0);
+        }
     }
 
     /// A scheduler's reply on `queue`: the pool's input made by consuming the token it names, an
@@ -386,7 +481,7 @@ impl InProcessPool {
             } => (queue, Completion::Fixed { pages, fixed }),
             _ => return,
         };
-        self.produced(queue, runtime::RequestId(0), completion);
+        self.produced_on(queue, runtime::RequestId(0), Lane::Hot, completion);
     }
 
     /// Runs a task the pool started to its end: a crossing or an import copies everything, a
@@ -419,8 +514,54 @@ impl InProcessPool {
         self.pool.ended(task, ok);
     }
 
-    /// A completion the pool produced: due after the turns of delay, or withheld.
-    fn produced(&mut self, queue: QueueId, id: runtime::RequestId, completion: Completion) {
+    /// Resolves a `BufferPool` completion back to its original `(lane, engine_id)` via the queue's
+    /// `in_flight` map (mirroring `storage-server`), then enqueues it on that exact lane.
+    fn produced_from_pool(
+        &mut self,
+        queue: QueueId,
+        pool_id: runtime::RequestId,
+        completion: Completion,
+    ) {
+        let (lane, wire_id) = if pool_id.0 == 0 {
+            (Lane::Hot, runtime::RequestId(0))
+        } else if let Some(served) = self.queues.iter_mut().find(|served| served.queue == queue) {
+            if let Some(entry) = served.in_flight.get_mut(&pool_id.0) {
+                let out_lane = entry.lane;
+                let out_id = entry.engine_id;
+                let terminal =
+                    matches!(completion, Completion::Refused { .. }) || entry.remaining <= 1;
+                if terminal {
+                    let removed = served.in_flight.remove(&pool_id.0);
+                    if matches!(completion, Completion::Copy { .. }) {
+                        served.active_copies.insert(out_id.0, pool_id.0);
+                    }
+                    if let Some(orig_copy) = removed.and_then(|r| r.finish_copy)
+                        && !matches!(completion, Completion::Refused { .. })
+                    {
+                        served.active_copies.remove(&orig_copy);
+                    }
+                } else {
+                    entry.remaining -= 1;
+                }
+                (out_lane, out_id)
+            } else {
+                (Lane::Hot, pool_id)
+            }
+        } else {
+            (Lane::Hot, pool_id)
+        };
+        self.produced_on(queue, wire_id, lane, completion);
+    }
+
+    /// A completion produced for `queue` under wire number `id` on `lane`: due after the turns of
+    /// delay, or withheld.
+    fn produced_on(
+        &mut self,
+        queue: QueueId,
+        id: runtime::RequestId,
+        lane: Lane,
+        completion: Completion,
+    ) {
         let request = self.requests.get(&(queue, id.0));
         let withheld = self
             .withhold
@@ -429,6 +570,7 @@ impl InProcessPool {
             .is_some_and(|(withhold, request)| withhold(request, &completion));
         self.delayed.push(Delayed {
             queue,
+            lane,
             id,
             completion,
             due: self.turns + self.delay,
@@ -460,18 +602,27 @@ impl InProcessPool {
             served.executor.responded(delayed.id, &delayed.completion);
             let mut record = Vec::new();
             delayed.completion.encode(delayed.id, &mut record);
-            served.pending.push_back(record);
+            match delayed.lane {
+                Lane::Hot => served.pending_hot.push_back(record),
+                Lane::Cold => served.pending_cold.push_back(record),
+            }
             self.written
                 .push((delayed.queue, delayed.id, delayed.completion));
         }
 
         for served in &mut self.queues {
-            while let Some(record) = served.pending.front() {
-                match served.pair.complete(record) {
-                    Ok(true) => {
-                        served.pending.pop_front();
+            for lane in [Lane::Hot, Lane::Cold] {
+                let pending = match lane {
+                    Lane::Hot => &mut served.pending_hot,
+                    Lane::Cold => &mut served.pending_cold,
+                };
+                while let Some(record) = pending.front() {
+                    match served.pair.complete_on(lane, record) {
+                        Ok(true) => {
+                            pending.pop_front();
+                        }
+                        Ok(false) | Err(_) => break,
                     }
-                    Ok(false) | Err(_) => break,
                 }
             }
         }
@@ -596,15 +747,6 @@ impl InProcessPool {
             return (true, true);
         };
         self.pool.detach_host(client, number)
-    }
-
-    /// Authoritative unheld cached keys of `region` with pages reaching at or past `min_bytes`.
-    pub fn tail_unheld_keys(&self, region: u8, min_bytes: u64) -> Vec<storage::Key> {
-        self.pool
-            .tail_unheld_blocks(region, min_bytes)
-            .into_iter()
-            .map(|(_, k, _)| storage::Key(k.0))
-            .collect()
     }
 
     /// The blocks of the context classes held privately for requests: [`Self::held_blocks`]
@@ -899,7 +1041,7 @@ mod tests {
             kernels: 0,
             schedule: 0,
             revision: 0,
-            copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+            copy_budget: 0,
             shape: Shape::step("prefill", StepMode::PREFILL_OUTPUT, 1, tokens as u32),
             requests: vec![proto::request::RequestId(1)],
             columns: Columns {
@@ -1137,5 +1279,116 @@ mod tests {
         assert!(bench.submit(&attach(2, A)));
         bench.pool.turn().unwrap();
         assert!(bench.read().is_empty());
+    }
+
+    #[test]
+    fn hot_preempting_earlier_cold_request_succeeds_without_false_r1_refusal() {
+        let mut bench = bench(4096);
+        // Submit Cold #1 first, then Hot #2 before turning: `next_request_prioritized` serves Hot
+        // #2 ahead of Cold #1. Per-lane R1 remapping must let both succeed under their original
+        // wire IDs and return each on its own lane.
+        let mut cold_rec = Vec::new();
+        Request::List.encode(runtime::RequestId(1), &mut cold_rec);
+        assert!(bench.engine.submit_on(Lane::Cold, &cold_rec).unwrap());
+
+        let mut hot_rec = Vec::new();
+        attach(1, A).encode(runtime::RequestId(2), &mut hot_rec);
+        assert!(bench.engine.submit_on(Lane::Hot, &hot_rec).unwrap());
+
+        bench.pool.turn().unwrap();
+
+        let mut hot_completions = Vec::new();
+        let mut cold_completions = Vec::new();
+        let mut rec = Vec::new();
+        while bench
+            .engine
+            .next_completion_on(Lane::Hot, &mut rec)
+            .unwrap()
+        {
+            hot_completions.push(Completion::decode(&rec).unwrap());
+        }
+        while bench
+            .engine
+            .next_completion_on(Lane::Cold, &mut rec)
+            .unwrap()
+        {
+            cold_completions.push(Completion::decode(&rec).unwrap());
+        }
+
+        assert_eq!(
+            hot_completions,
+            vec![(runtime::RequestId(2), Completion::Attached { slot: 1 })],
+            "Hot #2 must complete on Lane::Hot under its wire ID"
+        );
+        assert_eq!(
+            cold_completions,
+            vec![(
+                runtime::RequestId(1),
+                Completion::Listing { keys: Vec::new() }
+            )],
+            "Cold #1 preempted by Hot #2 must succeed on Lane::Cold under wire ID 1 without Cause::Request"
+        );
+    }
+
+    #[test]
+    fn refused_cold_requests_return_on_cold_lane_symmetrically() {
+        let mut bench = bench(4096);
+        // (1) Refused by pool hook (`Cause::Class`) on Cold lane -> Completion::Refused on Cold.
+        bench
+            .pool
+            .refuse(|req| matches!(req, Request::SetTarget { .. }).then_some(Cause::Class));
+        let mut rec = Vec::new();
+        Request::SetTarget {
+            arena: 0,
+            bytes: 64,
+        }
+        .encode(runtime::RequestId(5), &mut rec);
+        assert!(bench.engine.submit_on(Lane::Cold, &rec).unwrap());
+
+        // (2) Non-monotonic / duplicate ID on Cold lane -> R1 refusal on Cold (never Hot).
+        rec.clear();
+        Request::List.encode(runtime::RequestId(5), &mut rec);
+        assert!(bench.engine.submit_on(Lane::Cold, &rec).unwrap());
+
+        bench.pool.turn().unwrap();
+
+        let mut hot_out = Vec::new();
+        let mut cold_out = Vec::new();
+        while bench
+            .engine
+            .next_completion_on(Lane::Hot, &mut rec)
+            .unwrap()
+        {
+            hot_out.push(Completion::decode(&rec).unwrap());
+        }
+        while bench
+            .engine
+            .next_completion_on(Lane::Cold, &mut rec)
+            .unwrap()
+        {
+            cold_out.push(Completion::decode(&rec).unwrap());
+        }
+
+        assert!(
+            hot_out.is_empty(),
+            "Cold refusals must never leak onto Lane::Hot: {hot_out:?}"
+        );
+        assert_eq!(
+            cold_out,
+            vec![
+                (
+                    runtime::RequestId(5),
+                    Completion::Refused {
+                        cause: Cause::Class
+                    }
+                ),
+                (
+                    runtime::RequestId(5),
+                    Completion::Refused {
+                        cause: Cause::Request
+                    }
+                ),
+            ]
+        );
     }
 }

@@ -434,8 +434,15 @@ impl Scheduler {
         }
 
         // Proactive lookahead for dual-arena `rw`: fire a coarse batch `ExpandArena` once `rw`
-        // free bytes fall below the lookahead low-watermark so background VMM mapping overlaps
-        // GPU compute well before `free == 0`.
+        // free bytes fall below the one-step lookahead low-watermark so background VMM mapping
+        // overlaps GPU compute well before `free == 0`.
+        let mut one_step_rw = Places::default();
+        for class in &classes {
+            let step_demand = self.step_blocks(index, class.class) as u64;
+            one_step_rw.add_all(&class.places, step_demand);
+        }
+        let rw_step_bytes = one_step_rw.bytes();
+        let rw_returning_bytes = returning.bytes();
         let mut seen_rw = Vec::new();
         for class in &classes {
             let Some(rw_reg) = self
@@ -458,20 +465,23 @@ impl Scheduler {
             seen_rw.push(rw);
             let (rw_held, rw_size) = self.allocator.usage(rw);
             let rw_free = rw_size.saturating_sub(rw_held);
+            let step_demand = rw_step_bytes.get(&rw).copied().unwrap_or(0);
             if self.free_pool_bytes(rw, ro) > 0 {
-                let low = self.dual_low_watermark_bytes(rw);
+                let low = self.dual_low_watermark_bytes(rw, step_demand);
                 if rw_free < low {
                     let lack = low.saturating_sub(rw_free);
                     self.request_arena_expansion(rw, lack, false, 0);
                 }
             } else if self.allocator.bytes(ro) > 0 {
                 // Once `free_pool == 0`, trigger proactive `RoToRw` only below the compact
-                // steady-state headroom band (`steady_rw_headroom_units`) and only when `ro`
+                // steady-state headroom band (`rw_headroom_units`) and only when `ro`
                 // holds at least one whole free segment or an unheld cached block (never
-                // sub-segment tail fragmentation).
-                let steady = self.dual_steady_rw_headroom_bytes(rw);
-                if rw_free < steady && self.immutable_has_shiftable_room(index, ro) {
-                    let lack = steady.saturating_sub(rw_free);
+                // sub-segment tail fragmentation) and returning `rw` frees do not already cover it.
+                let steady = self.dual_steady_rw_headroom_bytes(rw, step_demand);
+                let rw_effective_free =
+                    rw_free.saturating_add(rw_returning_bytes.get(&rw).copied().unwrap_or(0));
+                if rw_effective_free < steady && self.immutable_has_shiftable_room(index, ro) {
+                    let lack = steady.saturating_sub(rw_effective_free);
                     self.request_arena_expansion(rw, lack, false, 0);
                 }
             }
@@ -531,7 +541,8 @@ impl Scheduler {
                 if self.free_pool_bytes(rw, ro) > 0 {
                     let (ro_held, ro_size) = self.allocator.usage(ro);
                     let ro_free = ro_size.saturating_sub(ro_held);
-                    let low = self.dual_low_watermark_bytes(rw);
+                    let ro_step_demand = ro_need.bytes().get(&ro).copied().unwrap_or(0);
+                    let low = self.dual_low_watermark_bytes(rw, ro_step_demand);
                     let step_lack = ro_wanted_bytes.get(&ro).copied().unwrap_or(0);
                     let lack = step_lack.max(low.saturating_sub(ro_free));
                     if lack > 0 {

@@ -414,7 +414,7 @@ fn ask_bound_unblocks_and_sends_lift_bound_when_cancelled_mid_wait() {
     let started = Instant::now();
     let outcome = super::ask_bound_with_state(
         &tx,
-        (0, 1, 200, Instant::now() + Duration::from_secs(30)),
+        (0, 1, 200, Some(Instant::now() + Duration::from_secs(30))),
         &switch_host,
         (gpu, start_lift_epoch),
     )
@@ -744,7 +744,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         let sched_thread = std::thread::spawn(move || {
             while let Ok(msg) = rx.recv() {
                 match msg {
-                    Message::InspectTail(region, kept, _, reply) => {
+                    Message::InspectTail(region, kept, reply) => {
                         let reach = if region == rw_num {
                             rw_running_reach
                         } else {
@@ -777,8 +777,10 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                             }
                         } else {
                             ro_bounds_bg.fetch_add(1, Ordering::AcqRel);
-                            let wait = deadline.saturating_duration_since(Instant::now());
-                            if !wait.is_zero() {
+                            if let Some(wait) =
+                                deadline.map(|d| d.saturating_duration_since(Instant::now()))
+                                && !wait.is_zero()
+                            {
                                 let _ = rx.recv_timeout(wait);
                             }
                             let _ = reply.send(crate::scheduler::Bounded::Held {
@@ -802,7 +804,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
             &switch_host,
             gpu,
             u64::from(2 * SEG_UNITS) * UNIT_BYTES,
-            wait_budget,
+            Some(wait_budget),
         )
         .expect("reclaim succeeds");
         let elapsed = started.elapsed();
@@ -1092,7 +1094,7 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
         let mut saw_lift = false;
         while let Ok(msg) = rx0.recv() {
             match msg {
-                Message::InspectTail(_, kept, _, reply) => {
+                Message::InspectTail(_, kept, reply) => {
                     let reach = 2 * SEG_UNITS - 1;
                     let _ = reply.send(crate::scheduler::TailState {
                         reach,
@@ -1125,7 +1127,7 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
     let s1 = std::thread::spawn(move || {
         while let Ok(msg) = rx1.recv() {
             match msg {
-                Message::InspectTail(_, kept, _, reply) => {
+                Message::InspectTail(_, kept, reply) => {
                     let reach = 2 * SEG_UNITS - 1;
                     let _ = reply.send(crate::scheduler::TailState {
                         reach,
@@ -1156,7 +1158,7 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
         &switch_host,
         gpu,
         u64::from(SEG_UNITS) * UNIT_BYTES,
-        Duration::from_secs(5),
+        Some(Duration::from_secs(5)),
     );
     let err = result.expect_err("disconnected Stage-2 scheduler must error");
     assert!(
