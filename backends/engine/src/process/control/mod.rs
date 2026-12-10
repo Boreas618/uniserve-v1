@@ -1390,7 +1390,13 @@ impl EpochLoop {
                 group.queue_depth = depth.get();
             }
         }
+        if let Some(sanitizer) = &self.sanitizer.handle {
+            sanitizer.apply_engine_config(&self.launch.engine_config);
+        }
         if let Some(engine) = self.engine.as_ref() {
+            if let Some(member) = engine.peers.sanitizer_member.as_ref() {
+                member.apply_engine_config(&self.launch.engine_config);
+            }
             engine.observability.apply_tuning(&tuning);
         }
         self.telemetry.record_tuning(tuning, Instant::now());
@@ -1782,5 +1788,78 @@ mod tests {
             "failed Engine::close teardown must escalate to sticky_fault"
         );
         assert!(failed.engine.is_none());
+    }
+
+    /// `EpochLoop::retune` must push the full tuned `EngineConfig` (including
+    /// `chunked_prefill_size` and sanitizer settings) into both the colocated `Sanitizer` and any
+    /// peer `SanitizerMember`, eliminating cold-start config drift across in-place `Tune`.
+    #[test]
+    fn retune_propagates_tuned_engine_config_to_sanitizer_and_peer_member() {
+        use std::num::NonZeroUsize;
+
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut launch = testkit::serving::launch();
+        launch.engine_config.scheduler.chunked_prefill_size = NonZeroUsize::new(1024);
+
+        let mut main = EpochLoop::new(
+            Connection::new(engine_requests).unwrap(),
+            std::num::NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+
+        let storage = crate::storage::client::StorageLaunch {
+            socket: "/tmp/test-storage.sock".to_owned(),
+            deployment: launch.deployment.clone(),
+            claim: [0; 16],
+            tcp: None,
+            peers: Vec::new(),
+            epoch: launch.epoch,
+            standby: false,
+            standby_storage: proto::request::StandbyStorage::Auto,
+        };
+        let sanitizer = crate::process::sanitizer::Sanitizer::spawn(
+            launch.clone(),
+            storage.clone(),
+            launch.engine_config.graph_options(),
+            None,
+        );
+        let peer_member = Arc::new(crate::process::sanitizer::SanitizerMember::new(
+            launch.clone(),
+            storage,
+            4,
+        ));
+
+        let mut engine = started_test_engine(&launch.engine_config, Box::new(|| Ok(())));
+        engine.peers.sanitizer_member = Some(Arc::clone(&peer_member));
+        let tuning_slot = Arc::clone(&engine.schedulers.tuning);
+        main.engine = Some(engine);
+        main.sanitizer.handle = Some(Arc::clone(&sanitizer));
+
+        let mut next_config = launch.engine_config.clone();
+        next_config.scheduler.chunked_prefill_size = NonZeroUsize::new(512);
+        next_config.sanitizer.tolerance = 3.5;
+        let next_tuning = proto::config::Tuning::of(&next_config, launch.revision + 1);
+        tuning_slot.store(Arc::new(next_tuning));
+
+        main.retune();
+
+        assert_eq!(
+            main.launch.engine_config.scheduler.chunked_prefill_size,
+            NonZeroUsize::new(512)
+        );
+        assert_eq!(
+            sanitizer.launch_config().scheduler.chunked_prefill_size,
+            NonZeroUsize::new(512)
+        );
+        assert_eq!(sanitizer.settings().tolerance, 3.5);
+        assert_eq!(
+            peer_member.launch_config().scheduler.chunked_prefill_size,
+            NonZeroUsize::new(512)
+        );
+        assert_eq!(peer_member.launch_config().sanitizer.tolerance, 3.5);
     }
 }

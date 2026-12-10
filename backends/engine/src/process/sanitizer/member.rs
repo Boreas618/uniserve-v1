@@ -25,9 +25,10 @@ use super::{MemberStart, Role, SanitizerSpec, kill_group, spawn_process};
 
 /// A peer engine's member of its scheduler node's sandbox (module documentation).
 pub(crate) struct SanitizerMember {
-    /// The peer engine's launch, the Storage Server its ranks map the serving weights from, and
-    /// the first rank it holds, which orders the member among the others.
-    launch: EngineArgs,
+    /// The peer engine's launch (updated in place on `Tune` and from `MemberStart`), the Storage
+    /// Server its ranks map the serving weights from, and the first rank it holds, which orders
+    /// the member among the others.
+    launch: Mutex<EngineArgs>,
     storage: StorageLaunch,
     first_rank: u32,
     /// The program the member runs: this process's own image.
@@ -55,7 +56,7 @@ impl SanitizerMember {
     /// first rank is `first_rank`; it holds no member until the scheduler node starts one.
     pub(crate) fn new(launch: EngineArgs, storage: StorageLaunch, first_rank: u32) -> Self {
         Self {
-            launch,
+            launch: Mutex::new(launch),
             storage,
             first_rank,
             // `/proc/self/exe` is this process's image even when its file was replaced on disk.
@@ -65,26 +66,35 @@ impl SanitizerMember {
         }
     }
 
+    /// Synchronizes the peer's tuned [`proto::config::EngineConfig`] from `EpochLoop::retune`.
+    pub(crate) fn apply_engine_config(&self, config: &proto::config::EngineConfig) {
+        service::lock(&self.launch).engine_config = config.clone();
+    }
+
+    /// Returns a snapshot of this peer member's current [`proto::config::EngineConfig`].
+    #[cfg(test)]
+    pub(crate) fn launch_config(&self) -> proto::config::EngineConfig {
+        service::lock(&self.launch).engine_config.clone()
+    }
+
     fn shutdown_timeout(&self) -> Duration {
-        self.launch
+        let launch = service::lock(&self.launch);
+        launch
             .engine_config
             .sanitizer
             .timeout
-            .min(self.launch.engine_config.worker.join_timeout)
+            .min(launch.engine_config.worker.join_timeout)
     }
 
-    /// Starts the member of sandbox `start.instance`, after ending the member the peer held.
-    ///
-    /// # Errors
-    ///
-    /// A member that does not spawn, or whose reaper does not start (the member is then killed).
-    pub(crate) fn start(&self, start: &MemberStart) -> Result<()> {
-        let mut running = service::lock(&self.running);
-        if let Some(earlier) = running.take() {
-            Self::end_running(earlier, self.section.as_deref(), self.shutdown_timeout());
-        }
-
-        let mut launch = self.launch.clone();
+    /// Builds the [`SanitizerSpec`] for `start`, applying the scheduler node's authoritative
+    /// `start.engine_config` so peer members always match the leader's tuned `chunked_prefill_size`
+    /// and sanitizer settings even if `StartSanitizerMember` arrives before peer `retune()`.
+    pub(super) fn build_spec(&self, start: &MemberStart) -> SanitizerSpec {
+        let mut launch = {
+            let mut held = service::lock(&self.launch);
+            held.engine_config = (*start.engine_config).clone();
+            held.clone()
+        };
         super::merge_loaded_module_keys(&mut launch);
         let devices: Vec<platform::DeviceId> = launch
             .devices
@@ -92,7 +102,7 @@ impl SanitizerMember {
             .filter_map(|&d| i32::try_from(d).ok().map(platform::DeviceId))
             .collect();
         let multicast_probed = platform::Communicator::local_multicast_probed(&devices);
-        let spec = SanitizerSpec {
+        SanitizerSpec {
             launch,
             storage: self.storage.clone(),
             golden: (*start.golden).clone(),
@@ -107,7 +117,21 @@ impl SanitizerMember {
             replay_tokens: start.replay_tokens,
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
             multicast_probed,
-        };
+        }
+    }
+
+    /// Starts the member of sandbox `start.instance`, after ending the member the peer held.
+    ///
+    /// # Errors
+    ///
+    /// A member that does not spawn, or whose reaper does not start (the member is then killed).
+    pub(crate) fn start(&self, start: &MemberStart) -> Result<()> {
+        let mut running = service::lock(&self.running);
+        if let Some(earlier) = running.take() {
+            Self::end_running(earlier, self.section.as_deref(), self.shutdown_timeout());
+        }
+
+        let spec = self.build_spec(start);
         let spawned = spawn_process(&spec, &self.program, self.section.as_ref(), None, &[])?;
         let (mut child, pid) = (spawned.child, spawned.pid);
         let section = self.section.clone();

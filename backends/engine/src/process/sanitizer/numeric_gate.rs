@@ -358,12 +358,29 @@ impl GateTally {
         let mut tally = Self::default();
         let mut step_works: Vec<StepWork> = Vec::new();
         let mut row_tasks: Vec<(&[f32], &[f32])> = Vec::new();
+        let plan_scored: Vec<(usize, &super::replay::ReplayStep)> = plan
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.scored)
+            .collect();
 
         for (reference, candidate) in references.iter().zip(candidates) {
             let (Some(reference), Some(candidate)) = (reference, candidate) else {
                 continue;
             };
-            if reference.steps.len() != candidate.steps.len() {
+            // `candidate` was executed against `plan`, so its steps must match `plan` 1-to-1;
+            // `reference` may originate from a predecessor epoch with a different
+            // `chunked_prefill_size` (different number of leading unscored prefill chunks) and is
+            // aligned semantically by scored steps.
+            let candidate_matches_plan = candidate.steps.len() == plan.steps.len()
+                && candidate
+                    .steps
+                    .iter()
+                    .zip(&plan.steps)
+                    .all(|(out, step)| out.scored == step.scored);
+            let ref_scored = reference.scored_steps();
+            if !candidate_matches_plan || ref_scored.len() != plan_scored.len() {
                 step_works.push(StepWork {
                     index: 0,
                     label: "suite length mismatch".into(),
@@ -372,13 +389,8 @@ impl GateTally {
                 continue;
             }
             let mut diverged = BTreeSet::new();
-            for (index, (kept, next)) in reference.steps.iter().zip(&candidate.steps).enumerate() {
-                let Some(step) = plan.steps.get(index) else {
-                    continue;
-                };
-                if !step.scored {
-                    continue;
-                }
+            for (&(index, step), &kept) in plan_scored.iter().zip(&ref_scored) {
+                let next = &candidate.steps[index];
                 if next.logits.len() != kept.logits.len() || next.rows != kept.rows {
                     step_works.push(StepWork {
                         index,

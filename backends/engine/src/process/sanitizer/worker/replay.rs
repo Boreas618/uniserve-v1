@@ -352,6 +352,11 @@ pub(crate) fn run_replay_steps(
     side.start(plan)?;
 
     let mut steps = Vec::with_capacity(plan.steps.len());
+    // Align teacher-forcing by scored step ordinal so a predecessor reference captured under a
+    // different `chunked_prefill_size` (different leading unscored prefill chunk count) still
+    // feeds every scored decode/prefill step in exact semantic order.
+    let ref_scored = reference.map(SuiteOutputs::scored_steps);
+    let mut scored_ordinal = 0_usize;
     for index in 0..plan.steps.len() {
         let step = &plan.steps[index];
         if !step.force_before.is_empty() {
@@ -370,36 +375,40 @@ pub(crate) fn run_replay_steps(
         };
 
         // Teacher-force subsequent steps onto `reference`'s next inputs whenever present.
-        if let Some(kept) = reference.and_then(|ref_suite| ref_suite.steps.get(index))
-            && step.scored
-        {
-            let bucket = &plan.buckets[step.bucket];
-            if plan.speculates() && !kept.futures.is_empty() {
-                let mut updates = Vec::new();
-                let futures = step.columns.slots.iter().zip(&outputs.futures);
-                for ((&slot, next), kept) in futures.zip(&kept.futures) {
-                    let width = next.len().min(kept.len());
-                    if width > 0 && next[..width] != kept[..width] {
-                        let slot = u32::try_from(slot).context("a replay slot past u32")?;
-                        updates.push((slot, &kept[..width]));
+        if step.scored {
+            let kept = ref_scored
+                .as_ref()
+                .and_then(|scored| scored.get(scored_ordinal).copied());
+            scored_ordinal += 1;
+            if let Some(kept) = kept {
+                let bucket = &plan.buckets[step.bucket];
+                if plan.speculates() && !kept.futures.is_empty() {
+                    let mut updates = Vec::new();
+                    let futures = step.columns.slots.iter().zip(&outputs.futures);
+                    for ((&slot, next), kept) in futures.zip(&kept.futures) {
+                        let width = next.len().min(kept.len());
+                        if width > 0 && next[..width] != kept[..width] {
+                            let slot = u32::try_from(slot).context("a replay slot past u32")?;
+                            updates.push((slot, &kept[..width]));
+                        }
                     }
-                }
-                if !updates.is_empty() {
-                    side.force_batch(&updates)?;
-                }
-            } else {
-                let forced_tokens: Vec<(u32, [u32; 1])> =
-                    last_choices((step, bucket), &outputs, kept)
-                        .into_iter()
-                        .filter(|&(_, chose, kept_tok)| chose != kept_tok)
-                        .map(|(slot, _, kept_tok)| (slot, [kept_tok]))
-                        .collect();
-                if !forced_tokens.is_empty() {
-                    let updates: Vec<(u32, &[u32])> = forced_tokens
-                        .iter()
-                        .map(|(slot, tok)| (*slot, tok.as_slice()))
-                        .collect();
-                    side.force_batch(&updates)?;
+                    if !updates.is_empty() {
+                        side.force_batch(&updates)?;
+                    }
+                } else {
+                    let forced_tokens: Vec<(u32, [u32; 1])> =
+                        last_choices((step, bucket), &outputs, kept)
+                            .into_iter()
+                            .filter(|&(_, chose, kept_tok)| chose != kept_tok)
+                            .map(|(slot, _, kept_tok)| (slot, [kept_tok]))
+                            .collect();
+                    if !forced_tokens.is_empty() {
+                        let updates: Vec<(u32, &[u32])> = forced_tokens
+                            .iter()
+                            .map(|(slot, tok)| (*slot, tok.as_slice()))
+                            .collect();
+                        side.force_batch(&updates)?;
+                    }
                 }
             }
         }
@@ -418,18 +427,34 @@ pub(in crate::process::sanitizer) fn needs_forced_rerun(
     predecessor: &SuiteOutputs,
     own: &SuiteOutputs,
 ) -> bool {
-    if predecessor.steps.len() != own.steps.len() || predecessor.steps.len() != plan.steps.len() {
+    if own.steps.len() != plan.steps.len()
+        || !own
+            .steps
+            .iter()
+            .zip(&plan.steps)
+            .all(|(out, step)| out.scored == step.scored)
+    {
         return true;
     }
-    let Some(last_scored) = plan.steps.iter().rposition(|step| step.scored) else {
+    let plan_scored: Vec<usize> = plan
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| step.scored)
+        .map(|(index, _)| index)
+        .collect();
+    let pred_scored = predecessor.scored_steps();
+    if pred_scored.len() != plan_scored.len() {
+        return true;
+    }
+    if plan_scored.len() <= 1 {
         return false;
-    };
-    for index in 0..last_scored {
+    }
+    for (&index, &kept) in plan_scored[..plan_scored.len() - 1]
+        .iter()
+        .zip(&pred_scored)
+    {
         let step = &plan.steps[index];
-        if !step.scored {
-            continue;
-        }
-        let kept = &predecessor.steps[index];
         let next = &own.steps[index];
         let bucket = &plan.buckets[step.bucket];
         if plan.speculates() && !kept.futures.is_empty() {
@@ -474,10 +499,12 @@ pub(super) fn project_forced_for_half(
     let mut prefill_futures: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
     let mut decode_steps: Vec<BTreeMap<usize, ForcedRowInputs>> = Vec::new();
 
-    for (step, out) in full_plan.steps.iter().zip(&full_outputs.steps) {
-        if !step.scored {
-            continue;
-        }
+    for (step, out) in full_plan
+        .steps
+        .iter()
+        .filter(|step| step.scored)
+        .zip(full_outputs.scored_steps())
+    {
         let is_decode = full_plan.buckets[step.bucket].is_decode();
         if is_decode {
             let mut per_row: BTreeMap<usize, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
@@ -600,7 +627,10 @@ pub(in crate::process::sanitizer) fn project_published_row_prefix(
     let indices: Vec<usize> = (0..pred_batch.rows.len()).collect();
     let pred_plan =
         ReplayPlan::build_subset(&pred_batch.rows, &indices, shape, page, false).ok()?;
-    if pred_plan.steps.len() != pred_outputs.steps.len() {
+    let pred_plan_scored: Vec<&ReplayStep> =
+        pred_plan.steps.iter().filter(|step| step.scored).collect();
+    let pred_out_scored = pred_outputs.scored_steps();
+    if pred_plan_scored.is_empty() || pred_plan_scored.len() != pred_out_scored.len() {
         return None;
     }
 
@@ -608,13 +638,7 @@ pub(in crate::process::sanitizer) fn project_published_row_prefix(
     let mut prefill_rows: BTreeMap<usize, RowStepProjection<'_>> = BTreeMap::new();
     let mut decode_steps: Vec<BTreeMap<usize, RowStepProjection<'_>>> = Vec::new();
 
-    for (step, out) in pred_plan.steps.iter().zip(&pred_outputs.steps) {
-        if step.scored != out.scored {
-            return None;
-        }
-        if !step.scored {
-            continue;
-        }
+    for (step, out) in pred_plan_scored.into_iter().zip(pred_out_scored) {
         if out.rows == 0
             || out.rows != step.logical_rows.len()
             || out.chosen.len() != out.rows

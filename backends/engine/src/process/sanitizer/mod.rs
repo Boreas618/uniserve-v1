@@ -129,6 +129,10 @@ pub(crate) struct MemberStart {
     pub instance: u64,
     pub link: String,
     pub rendezvous: String,
+    /// Latest tuned [`proto::config::EngineConfig`] from the scheduler node so multi-host members
+    /// always share identical replay parameters (including `chunked_prefill_size`) without racing
+    /// peer control-thread retune ticks.
+    pub engine_config: Box<proto::config::EngineConfig>,
     pub golden: Box<GraphOptions>,
     pub batches: Vec<ReplayBatch>,
     pub memory_limit: u64,
@@ -512,7 +516,7 @@ struct SanitizerState {
 /// delegates all lifecycle, concurrency, hold, and promotion gating to [`SanitizerMachine`], and
 /// consumes only real traffic delivered by the daemon leader or published references.
 pub(crate) struct Sanitizer {
-    launch: EngineArgs,
+    launch: Mutex<EngineArgs>,
     storage: StorageLaunch,
     /// Pinned Gen 0 `GoldenRef` options for this epoch (immutable across intermediate commits).
     golden: GraphOptions,
@@ -590,7 +594,7 @@ impl Sanitizer {
         machine: SanitizerMachine,
     ) -> Arc<Self> {
         Arc::new(Self {
-            launch,
+            launch: Mutex::new(launch),
             storage,
             golden,
             settings: Mutex::new(settings),
@@ -611,16 +615,19 @@ impl Sanitizer {
 
     /// Orderly teardown and control-reply bound derived from typed engine configuration.
     fn shutdown_timeout(&self) -> Duration {
-        self.settings()
-            .timeout
-            .min(self.launch.engine_config.worker.join_timeout)
+        let join_timeout = service::lock(&self.launch)
+            .engine_config
+            .worker
+            .join_timeout;
+        self.settings().timeout.min(join_timeout)
     }
 
     /// First rank this engine serves on the current host, matching the
     /// `(SANITIZER_BASELINE_GROUP, first_rank)` Storage Server scope claimed at startup and opened
     /// by the sanitizer worker session.
     fn baseline_rank(&self) -> u32 {
-        crate::process::topology::ranks::members(&self.launch)
+        let launch = service::lock(&self.launch);
+        crate::process::topology::ranks::members(&launch)
             .ok()
             .and_then(|members| members.first().map(|&(rank, ..)| rank))
             .unwrap_or(0)
@@ -747,11 +754,26 @@ impl Sanitizer {
         *service::lock(&self.settings) = settings;
     }
 
+    /// Synchronizes the full tuned [`proto::config::EngineConfig`] (including
+    /// `scheduler.chunked_prefill_size`, `max_num_batched_tokens`, `worker`, and `sanitizer`)
+    /// from the control thread so subsequent sanitizer spawns never drift back to cold-start
+    /// config snapshots.
+    pub(crate) fn apply_engine_config(&self, config: &proto::config::EngineConfig) {
+        service::lock(&self.launch).engine_config = config.clone();
+        *service::lock(&self.settings) = SanitizerSettings::from_config(config.sanitizer);
+    }
+
+    /// Returns a snapshot of the sanitizer's current [`proto::config::EngineConfig`].
+    #[cfg(test)]
+    pub(crate) fn launch_config(&self) -> proto::config::EngineConfig {
+        service::lock(&self.launch).engine_config.clone()
+    }
+
     /// Builds a [`SanitizerSpec`] with the parent engine's already-loaded module keys (so cache
     /// lookup hits `by_record` without regenerating requests) and pre-resolved builder
     /// `(Environment, Toolchain)`.
     fn build_spec(&self, settings: &SanitizerSettings, batches: Vec<ReplayBatch>) -> SanitizerSpec {
-        let mut launch = self.launch.clone();
+        let mut launch = service::lock(&self.launch).clone();
         merge_loaded_module_keys(&mut launch);
         let devices: Vec<platform::DeviceId> = launch
             .devices
@@ -1304,6 +1326,7 @@ impl Sanitizer {
             instance,
             link: endpoint(&link)?,
             rendezvous: endpoint(&ranks)?,
+            engine_config: Box::new(spec.launch.engine_config.clone()),
             golden: Box::new(spec.golden.clone()),
             batches: spec.batches.clone(),
             memory_limit: spec.memory_limit,
