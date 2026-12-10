@@ -21,7 +21,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use builder::child::{Child, Outcome, Sink};
-use builder::{Cache, File, Jobs, Key, Request, Source, Target, Value};
+use builder::{Cache, File, Jobs, Key, Request, Target};
+use hlse::compute::{Source, Value};
 use proto::config::{BuilderConfig, PeakMemory};
 use sha2::Digest as _;
 
@@ -161,7 +162,7 @@ def compile(request):
 "#,
 }];
 
-const ATTACK_SOURCE: Source = Source::Cuda {
+const ATTACK_SOURCE: Source<&'static str, &'static [File]> = Source::Cuda {
     files: ATTACK,
     module: "build",
 };
@@ -179,7 +180,7 @@ def compile(request):
 "#,
 }];
 
-const VICTIM_SOURCE: Source = Source::Cuda {
+const VICTIM_SOURCE: Source<&'static str, &'static [File]> = Source::Cuda {
     files: VICTIM,
     module: "build",
 };
@@ -213,12 +214,11 @@ fn a_compile_job_writes_only_its_own_directories_and_its_processes_end_with_it()
     let victim_key: Key = other.key(&VICTIM_SOURCE, &victim_constants).unwrap();
 
     let outside = root.path().join("outside.txt");
+    let outside_path = outside.display().to_string();
+    let victim_path = other_root.join(victim_key.as_str()).display().to_string();
     let constants = [
-        ("outside", Value::from(outside.display().to_string())),
-        (
-            "victim",
-            Value::from(other_root.join(victim_key.as_str()).display().to_string()),
-        ),
+        ("outside", Value::from(outside_path.as_str())),
+        ("victim", Value::from(victim_path.as_str())),
     ];
     let key = own.key(&ATTACK_SOURCE, &constants).unwrap();
     let published = own
@@ -312,7 +312,7 @@ def compile(request):
 "#,
 }];
 
-const HOG_SOURCE: Source = Source::Cuda {
+const HOG_SOURCE: Source<&'static str, &'static [File]> = Source::Cuda {
     files: HOG,
     module: "build",
 };
@@ -517,7 +517,7 @@ def compile(request):
 "#,
 }];
 
-const PIPE_SOURCE: Source = Source::Cuda {
+const PIPE_SOURCE: Source<&'static str, &'static [File]> = Source::Cuda {
     files: PIPE,
     module: "build",
 };
@@ -534,7 +534,7 @@ def compile(request):
 "#,
 }];
 
-const OTHER_SOURCE: Source = Source::Cuda {
+const OTHER_SOURCE: Source<&'static str, &'static [File]> = Source::Cuda {
     files: OTHER,
     module: "build",
 };
@@ -672,7 +672,7 @@ def compile(request):
 "#,
 }];
 
-const PINNED_SOURCE: Source = Source::Cuda {
+const PINNED_SOURCE: Source<&'static str, &'static [File]> = Source::Cuda {
     files: PINNED,
     module: "build",
 };

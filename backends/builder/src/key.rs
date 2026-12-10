@@ -8,10 +8,11 @@
 
 use std::fmt;
 
+use hlse::compute::{Source, Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::source::{File, Kind, Source, Value};
+use crate::source::{File, JsonValue, Kind};
 use crate::{Error, Result};
 
 /// The digest a compiled module is stored under, in lowercase hexadecimal.
@@ -124,14 +125,14 @@ impl Build {
 
 /// The canonical record a key digests: every input in a fixed order.
 #[derive(Serialize)]
-struct Inputs<'a> {
+struct Inputs<'a, S: AsRef<str>> {
     kind: &'static str,
     module: &'a str,
     kernel: Option<&'a str>,
     /// Each file's path and the digest of its text, by path.
     files: Vec<(&'a str, String)>,
     /// The constants by name.
-    constants: Vec<(&'a str, &'a Value)>,
+    constants: Vec<(&'a str, JsonValue<'a, S>)>,
     toolchain: &'a str,
     target: &'a str,
     device: &'a str,
@@ -145,7 +146,7 @@ impl Key {
     /// [`Error::Constants`] when two constants share a name: a compilation binds a name once.
     pub fn new<S: AsRef<str>, F: AsRef<[File<S>]>>(
         source: &Source<S, F>,
-        constants: &[(S, Value)],
+        constants: &[(S, Value<S>)],
         build: &Build,
     ) -> Result<Self> {
         let files: Vec<(&str, String)> = source
@@ -153,7 +154,7 @@ impl Key {
             .iter()
             .map(|file| (file.path.as_ref(), digest(file.text.as_ref().as_bytes())))
             .collect();
-        let entry = (source.kind(), source.module(), source.kernel());
+        let entry = (Kind::of(source), source.module(), source.kernel());
         Self::of(entry, &files, constants, build)
     }
 
@@ -169,7 +170,7 @@ impl Key {
     pub fn of<S: AsRef<str>>(
         (kind, module, kernel): (Kind, &str, Option<&str>),
         files: &[(&str, String)],
-        constants: &[(S, Value)],
+        constants: &[(S, Value<S>)],
         build: &Build,
     ) -> Result<Self> {
         let source_name = || match kernel {
@@ -188,7 +189,7 @@ impl Key {
 
         // Validate float finiteness and canonicalize `-0.0` to `0.0` so distinct non-finite
         // values never collide onto JSON `null` and equal floats produce identical keys.
-        let mut normalized: Vec<(&str, Value)> = Vec::with_capacity(constants.len());
+        let mut normalized: Vec<(&str, Value<&str>)> = Vec::with_capacity(constants.len());
         for (name, value) in constants {
             let value = match value {
                 Value::Float(number) if !number.is_finite() => {
@@ -199,7 +200,15 @@ impl Key {
                     )));
                 }
                 Value::Float(number) if *number == 0.0 => Value::Float(0.0),
-                other => other.clone(),
+                Value::Integer(value) => Value::Integer(*value),
+                Value::Float(value) => Value::Float(*value),
+                Value::Bool(value) => Value::Bool(*value),
+                Value::Text(text) => Value::Text(text.as_ref()),
+                Value::Type { name, aligned } => Value::Type {
+                    name: name.as_ref(),
+                    aligned: *aligned,
+                },
+                Value::List(values) => Value::List(values.clone()),
             };
             normalized.push((name.as_ref(), value));
         }
@@ -211,9 +220,9 @@ impl Key {
                 window[0].0
             )));
         }
-        let named: Vec<(&str, &Value)> = normalized
+        let named: Vec<(&str, JsonValue<'_, &str>)> = normalized
             .iter()
-            .map(|(name, value)| (*name, value))
+            .map(|(name, value)| (*name, JsonValue(value)))
             .collect();
 
         let inputs = Inputs {
@@ -310,7 +319,7 @@ mod tests {
         text: "@triton.jit\ndef kernel(x_ptr, BLOCK: tl.constexpr): pass\n",
     }];
 
-    const SOURCE: Source = Source::Triton {
+    const SOURCE: Source<&'static str, &'static [File]> = Source::Triton {
         files: FILES,
         module: "norm",
         kernel: "kernel",
@@ -446,7 +455,7 @@ mod tests {
             path: "build.py",
             text: "def compile(req): pass\n",
         }];
-        const CUDA_SOURCE: Source = Source::Cuda {
+        const CUDA_SOURCE: Source<&'static str, &'static [File]> = Source::Cuda {
             files: CUDA_FILES,
             module: "build",
         };
@@ -480,6 +489,73 @@ mod tests {
             Key::new(&CUDA_SOURCE, &[], &first).unwrap(),
             Key::new(&CUDA_SOURCE, &[], &second).unwrap(),
             "CUDA key must change when CUDA toolchain identity changes"
+        );
+    }
+
+    #[test]
+    fn canonical_cache_keys_remain_bit_for_bit_stable_across_all_variants() {
+        let triton_key = Key::new(
+            &SOURCE,
+            &[
+                ("ZERO", Value::Float(-0.0)),
+                ("SECTIONS", Value::List(vec![16, 32, 64])),
+                ("RAW", Value::of("i32")),
+                ("FLAG", Value::Bool(true)),
+                ("EPS", Value::Float(0.25)),
+                ("DTYPE", Value::from("bf16")),
+                ("BLOCK", Value::from(128_i64)),
+                ("ALIGNED", Value::aligned("*bf16")),
+            ],
+            &build(),
+        )
+        .unwrap();
+        assert_eq!(
+            triton_key.as_str(),
+            "207f62666affcc364387c9ba3ba4c60bab0290dc75c0765cec60511cb553bee7"
+        );
+
+        const CUTE_FILES: &[File] = &[File {
+            path: "spec_mod.py",
+            text: "def spec(req): pass\n",
+        }];
+        const CUTE_SOURCE: Source<&'static str, &'static [File]> = Source::CuteDsl {
+            files: CUTE_FILES,
+            module: "spec_mod",
+        };
+        let cute_key = Key::new(
+            &CUTE_SOURCE,
+            &[("TILE", Value::from(64_i64)), ("DTYPE", Value::from("fp8"))],
+            &build(),
+        )
+        .unwrap();
+        assert_eq!(
+            cute_key.as_str(),
+            "a299c7a42991baa3c49bfa0cfb911b759ead7e91075bc18f5270433e25a4a650"
+        );
+
+        const CUDA_FILES: &[File] = &[
+            File {
+                path: "kernel.cu",
+                text: "__global__ void k() {}\n",
+            },
+            File {
+                path: "build.py",
+                text: "def compile(req): pass\n",
+            },
+        ];
+        const CUDA_SOURCE: Source<&'static str, &'static [File]> = Source::Cuda {
+            files: CUDA_FILES,
+            module: "build",
+        };
+        let cuda_key = Key::new(
+            &CUDA_SOURCE,
+            &[("function", Value::from("stamp"))],
+            &build(),
+        )
+        .unwrap();
+        assert_eq!(
+            cuda_key.as_str(),
+            "d1b2cdfe3a84bb7495b8fd28bf9ffea515a2863a8aec59995fbbcc1eff2e3f9d"
         );
     }
 }

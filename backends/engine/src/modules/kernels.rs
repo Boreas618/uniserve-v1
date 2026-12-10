@@ -987,21 +987,23 @@ impl Compiler {
         unloaded
     }
 
-    /// The modules of `sources`, each a source and its constants, loaded on `device`: what a
-    /// part of the engine that launches modules itself (the range markers) compiles at the start.
+    /// The modules of `source` compiled for each constant set in `variants`, loaded on `device`:
+    /// what a part of the engine that launches modules itself (the range markers, weight layout
+    /// conversion) compiles at the start.
     ///
     /// # Errors
     ///
     /// Two constants of one module sharing a name, a compile job's failure, or a module the device
     /// does not load.
-    pub(crate) fn images(
+    pub(crate) fn images<S: AsRef<str>, F: AsRef<[builder::File<S>]>>(
         &self,
         device: DeviceId,
-        sources: &[(builder::OwnedSource, Vec<builder::OwnedConstant>)],
+        source: &hlse::compute::Source<S, F>,
+        variants: &[Vec<hlse::compute::Constant<S>>],
     ) -> Result<Vec<Arc<Image>>> {
-        let requests = sources
+        let requests = variants
             .iter()
-            .map(|(source, constants)| {
+            .map(|constants| {
                 Ok(builder::Request::new(
                     self.jobs.key(source, constants)?,
                     source,
@@ -1621,11 +1623,9 @@ mod tests {
         let meta_scope =
             ops::SourceScope::with_build_and_sources(Some(super::meta_build()), Some(sources));
         let meta_gen = super::generation_in(&meta_scope, 7);
-        let src = ops::compute::Named {
-            kind: builder::Kind::Nvcc,
+        let src = hlse::compute::Source::Cuda {
             module: "k".to_owned(),
-            kernel: None,
-            files: vec![ops::compute::NamedFile {
+            files: vec![hlse::compute::File {
                 path: "k.cu".to_owned(),
                 package: "test-pkg".to_owned(),
                 file: "op/k.cu".to_owned(),

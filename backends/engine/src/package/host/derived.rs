@@ -19,7 +19,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
-use builder::Value;
+use hlse::compute::Value;
 use ops::LaunchGrid;
 use ops::compute::{Arg, Module};
 use sha2::{Digest, Sha256};
@@ -1126,7 +1126,7 @@ pub(super) fn bytes_origin(tag: &[u8], dtype: DType, shape: &[usize], bytes: &[u
 fn hash_module(hasher: &mut Sha256, module: &Module) {
     if let Some(request) = ops::compute::request(module.key()) {
         hasher.update(b"src\0");
-        hash_str(hasher, request.source.kind().name());
+        hash_str(hasher, builder::Kind::of(&request.source).name());
         hash_str(hasher, request.source.module());
         if let Some(kernel) = request.source.kernel() {
             hasher.update([1]);
@@ -1137,12 +1137,12 @@ fn hash_module(hasher: &mut Sha256, module: &Module) {
         let files = request.source.files();
         hasher.update((files.len() as u64).to_le_bytes());
         for file in files {
-            hash_str(hasher, file.path.as_ref());
-            hash_str(hasher, file.text.as_ref());
+            hash_str(hasher, &file.path);
+            hash_str(hasher, &file.text);
         }
         hasher.update((request.constants.len() as u64).to_le_bytes());
         for (name, value) in &request.constants {
-            hash_str(hasher, name.as_ref());
+            hash_str(hasher, name);
             hash_value(hasher, value);
         }
     } else {
@@ -1151,7 +1151,7 @@ fn hash_module(hasher: &mut Sha256, module: &Module) {
     }
 }
 
-fn hash_value(hasher: &mut Sha256, value: &Value) {
+fn hash_value(hasher: &mut Sha256, value: &Value<String>) {
     match value {
         Value::Integer(v) => {
             hasher.update([1]);
@@ -1166,7 +1166,7 @@ fn hash_value(hasher: &mut Sha256, value: &Value) {
         }
         Value::Text(s) => {
             hasher.update([4]);
-            hash_str(hasher, s.as_ref());
+            hash_str(hasher, s);
         }
         Value::List(list) => {
             hasher.update([5]);
@@ -1177,7 +1177,7 @@ fn hash_value(hasher: &mut Sha256, value: &Value) {
         }
         Value::Type { name, aligned } => {
             hasher.update([6, u8::from(*aligned)]);
-            hash_str(hasher, name.as_ref());
+            hash_str(hasher, name);
         }
     }
 }

@@ -5,7 +5,7 @@
 //! ([`launch`]). A runner executes a call on every rank ([`execute`]), or captures it once and
 //! replays it ([`capture`], [`replay`]).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::abi::{self, Argument};
@@ -22,14 +22,17 @@ use crate::tensor::{DType, Tensor};
 /// never holds its text, so an edit of a kernel source leaves the module as it is and changes only
 /// the modules the base compiles for the calls whose sources name the file. Written
 /// [`crate::kernel_file!`], which names the file of the calling package.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct File {
+///
+/// Packages instantiate `File` with the default `'static` strings so descriptors stay `const` and
+/// `Copy`; the host instantiates it with owned `String` when decoding module messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct File<S = &'static str> {
     /// The file's path in the compile job's workspace, as the source's modules name it.
-    pub path: &'static str,
+    pub path: S,
     /// The package whose `kernels` directory holds the file, by its name.
-    pub package: &'static str,
+    pub package: S,
     /// The file's path in that directory.
-    pub file: &'static str,
+    pub file: S,
 }
 
 /// The directories of a package's tree that hold no source: build products — cargo's `target`,
@@ -61,85 +64,249 @@ macro_rules! kernel_file {
     };
 }
 
-/// The source of a kernel, in the language of its toolchain: what the base's compile cache
-/// compiles (`builder::Source`), each kind a compiler of its compile environment.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub enum Source {
+/// The source of a kernel, in the language of its toolchain: each variant names one compiler of
+/// the compile environment (`Triton`, `CuteDsl`, `Cuda`).
+///
+/// Packages use the default borrowed `'static` representation (`&'static str`, `&'static [File]`)
+/// so source declarations remain `const` and `Copy`. The host, operator dispatch, and compile
+/// cache instantiate `Source` with owned strings (`String`) and their file collections (`Vec`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Source<S = &'static str, F = &'static [File<S>]> {
     /// A Triton program: the `@triton.jit` function `kernel` of the Python module `module`.
-    Triton {
-        files: &'static [File],
-        module: &'static str,
-        kernel: &'static str,
-    },
+    Triton { files: F, module: S, kernel: S },
     /// A CuTe DSL program: the build module `module`, whose `spec(request)` states the
     /// compilation.
-    CuteDsl {
-        files: &'static [File],
-        module: &'static str,
-    },
+    CuteDsl { files: F, module: S },
     /// CUDA C++ compiled by nvcc: the build module `module`, whose `compile(request)` compiles it.
-    Cuda {
-        files: &'static [File],
-        module: &'static str,
-    },
+    Cuda { files: F, module: S },
+}
+
+impl<S: AsRef<str>, F> Source<S, F> {
+    /// The module the compilation imports from the workspace.
+    pub fn module(&self) -> &str {
+        match self {
+            Self::Triton { module, .. }
+            | Self::CuteDsl { module, .. }
+            | Self::Cuda { module, .. } => module.as_ref(),
+        }
+    }
+
+    /// The Triton function a Triton program compiles; `None` for another kind.
+    pub fn kernel(&self) -> Option<&str> {
+        match self {
+            Self::Triton { kernel, .. } => Some(kernel.as_ref()),
+            Self::CuteDsl { .. } | Self::Cuda { .. } => None,
+        }
+    }
+
+    /// A name for the source in logs and refusals: its module and, for Triton, its kernel.
+    pub fn name(&self) -> String {
+        match self.kernel() {
+            Some(kernel) => format!("{}.{kernel}", self.module()),
+            None => self.module().to_owned(),
+        }
+    }
+}
+
+impl<S, F> Source<S, F> {
+    /// The source's files as a slice.
+    pub fn files<T>(&self) -> &[T]
+    where
+        F: AsRef<[T]>,
+    {
+        match self {
+            Self::Triton { files, .. } | Self::CuteDsl { files, .. } | Self::Cuda { files, .. } => {
+                files.as_ref()
+            }
+        }
+    }
+
+    /// Transforms this source's strings and files while preserving its toolchain variant.
+    pub fn map<S2, F2>(
+        &self,
+        map_str: impl Fn(&S) -> S2,
+        map_files: impl FnOnce(&F) -> F2,
+    ) -> Source<S2, F2> {
+        match self
+            .try_map::<S2, F2, core::convert::Infallible>(map_str, |files| Ok(map_files(files)))
+        {
+            Ok(source) => source,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Fallibly transforms this source's strings and files while preserving its toolchain variant.
+    pub fn try_map<S2, F2, E>(
+        &self,
+        map_str: impl Fn(&S) -> S2,
+        map_files: impl FnOnce(&F) -> std::result::Result<F2, E>,
+    ) -> std::result::Result<Source<S2, F2>, E> {
+        match self {
+            Self::Triton {
+                files,
+                module,
+                kernel,
+            } => Ok(Source::Triton {
+                files: map_files(files)?,
+                module: map_str(module),
+                kernel: map_str(kernel),
+            }),
+            Self::CuteDsl { files, module } => Ok(Source::CuteDsl {
+                files: map_files(files)?,
+                module: map_str(module),
+            }),
+            Self::Cuda { files, module } => Ok(Source::Cuda {
+                files: map_files(files)?,
+                module: map_str(module),
+            }),
+        }
+    }
 }
 
 /// A value compiled into a kernel.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub enum Value {
+///
+/// Variant declaration order defines the `postcard` wire discriminant across the module boundary
+/// and must stay aligned with guest encoding and host decoding.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Value<S = &'static str> {
     Integer(i64),
     Float(f64),
     Bool(bool),
-    /// A name: an element type as the compile environment spells it, a variant.
-    Text(&'static str),
-    /// A Triton argument's launch type (`*bf16`, `i32`), aligned when it is a multiple of
-    /// sixteen.
+    /// A name: an element type as the compile environment spells it (`bf16`), a variant, or a
+    /// definition's token sequence.
+    Text(S),
+    /// The launch type of a Triton argument (`*bf16`, `i32`, `fp32`), aligned when it is a
+    /// multiple of sixteen.
     Type {
-        name: &'static str,
+        name: S,
         aligned: bool,
     },
     /// Extents, such as rotary sections or tiles.
     List(Vec<i64>),
 }
 
-impl From<Vec<i64>> for Value {
-    fn from(values: Vec<i64>) -> Self {
-        Self::List(values)
+impl<S> Value<S> {
+    /// The launch type `name` of an argument Triton may not assume aligned.
+    pub fn of(name: impl Into<S>) -> Self {
+        Self::Type {
+            name: name.into(),
+            aligned: false,
+        }
+    }
+
+    /// The launch type `name` of an argument that is a multiple of sixteen.
+    pub fn aligned(name: impl Into<S>) -> Self {
+        Self::Type {
+            name: name.into(),
+            aligned: true,
+        }
     }
 }
 
-impl From<&[i64]> for Value {
-    fn from(values: &[i64]) -> Self {
-        Self::List(values.to_vec())
+impl<S: AsRef<str>> Value<S> {
+    /// Converts this value into an owned [`Value<String>`].
+    pub fn to_owned_value(&self) -> Value<String> {
+        match self {
+            Self::Integer(value) => Value::Integer(*value),
+            Self::Float(value) => Value::Float(*value),
+            Self::Bool(value) => Value::Bool(*value),
+            Self::Text(text) => Value::Text(text.as_ref().to_owned()),
+            Self::Type { name, aligned } => Value::Type {
+                name: name.as_ref().to_owned(),
+                aligned: *aligned,
+            },
+            Self::List(values) => Value::List(values.clone()),
+        }
     }
 }
 
-impl From<DType> for Value {
-    fn from(dtype: DType) -> Self {
-        Self::Text(dtype.name())
+impl<S> From<i64> for Value<S> {
+    fn from(value: i64) -> Self {
+        Self::Integer(value)
     }
 }
 
-impl From<usize> for Value {
+impl<S> From<u32> for Value<S> {
+    fn from(value: u32) -> Self {
+        Self::Integer(i64::from(value))
+    }
+}
+
+impl<S> From<i32> for Value<S> {
+    fn from(value: i32) -> Self {
+        Self::Integer(i64::from(value))
+    }
+}
+
+impl<S> From<u64> for Value<S> {
+    /// An extent or a count; one beyond `i64::MAX` is no extent a device has.
+    fn from(value: u64) -> Self {
+        Self::Integer(i64::try_from(value).unwrap_or(i64::MAX))
+    }
+}
+
+impl<S> From<usize> for Value<S> {
     fn from(value: usize) -> Self {
-        Self::Integer(value as i64)
+        Self::from(value as u64)
     }
 }
 
-impl From<f32> for Value {
+impl<S> From<f32> for Value<S> {
     fn from(value: f32) -> Self {
         Self::Float(f64::from(value))
     }
 }
 
-impl From<bool> for Value {
+impl<S> From<f64> for Value<S> {
+    fn from(value: f64) -> Self {
+        Self::Float(value)
+    }
+}
+
+impl<S> From<bool> for Value<S> {
     fn from(value: bool) -> Self {
         Self::Bool(value)
     }
 }
 
+impl<S> From<Vec<i64>> for Value<S> {
+    fn from(values: Vec<i64>) -> Self {
+        Self::List(values)
+    }
+}
+
+impl<S> From<&[i64]> for Value<S> {
+    fn from(values: &[i64]) -> Self {
+        Self::List(values.to_vec())
+    }
+}
+
+impl<S: From<&'static str>> From<DType> for Value<S> {
+    fn from(dtype: DType) -> Self {
+        Self::Text(dtype.name().into())
+    }
+}
+
+impl<'a> From<&'a str> for Value<&'a str> {
+    fn from(value: &'a str) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl From<String> for Value<String> {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl From<&str> for Value<String> {
+    fn from(value: &str) -> Self {
+        Self::Text(value.to_owned())
+    }
+}
+
 /// A named value a kernel is compiled for.
-pub type Constant = (&'static str, Value);
+pub type Constant<S = &'static str> = (S, Value<S>);
 
 /// The properties of the rank's device ([`Properties`]).
 ///
@@ -378,4 +545,96 @@ pub fn capture(bucket: &Bucket) -> Result<Graph> {
 /// Replays a captured graph on `batch`.
 pub fn replay(graph: &Graph, batch: &mut Batch) -> Result<()> {
     base::replay(graph.id, batch.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Constant, File, Source, Value};
+    use crate::abi;
+
+    /// A static `(Source, &[Constant])` encoded by a package decodes directly into the owned
+    /// generic instantiation without intermediate wire types, across all toolchain variants and
+    /// all constant value variants.
+    #[test]
+    fn static_source_and_values_round_trip_to_owned_over_postcard() {
+        const FILES: &[File] = &[
+            File {
+                path: "kernel.py",
+                package: "builtin-kernels",
+                file: "core/kernel.py",
+            },
+            File {
+                path: "helper.py",
+                package: "builtin-kernels",
+                file: "core/helper.py",
+            },
+        ];
+        let constants: Vec<Constant> = vec![
+            ("INT", Value::Integer(-42)),
+            ("FLT", Value::Float(0.25)),
+            ("BOOL", Value::Bool(true)),
+            ("TEXT", Value::Text("bf16")),
+            ("TYPE_ALIGNED", Value::aligned("*bf16")),
+            ("TYPE_RAW", Value::of("i32")),
+            ("LIST", Value::List(vec![16, 32, 64])),
+        ];
+        let expected_constants: Vec<Constant<String>> = constants
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.to_owned_value()))
+            .collect();
+        let expected_files: Vec<File<String>> = FILES
+            .iter()
+            .map(|file| File {
+                path: file.path.to_owned(),
+                package: file.package.to_owned(),
+                file: file.file.to_owned(),
+            })
+            .collect();
+
+        let cases = [
+            (
+                Source::Triton {
+                    files: FILES,
+                    module: "kernel",
+                    kernel: "run",
+                },
+                Source::Triton {
+                    files: expected_files.clone(),
+                    module: "kernel".to_owned(),
+                    kernel: "run".to_owned(),
+                },
+            ),
+            (
+                Source::CuteDsl {
+                    files: FILES,
+                    module: "spec",
+                },
+                Source::CuteDsl {
+                    files: expected_files.clone(),
+                    module: "spec".to_owned(),
+                },
+            ),
+            (
+                Source::Cuda {
+                    files: FILES,
+                    module: "build",
+                },
+                Source::Cuda {
+                    files: expected_files,
+                    module: "build".to_owned(),
+                },
+            ),
+        ];
+
+        type Decoded = (Source<String, Vec<File<String>>>, Vec<Constant<String>>);
+        for (static_source, expected_source) in cases {
+            let encoded = abi::encode(&(static_source, constants.as_slice())).unwrap();
+            let (decoded_source, decoded_constants): Decoded = abi::decode(&encoded).unwrap();
+            assert_eq!(decoded_source, expected_source);
+            assert_eq!(decoded_constants, expected_constants);
+            assert_eq!(decoded_source.name(), static_source.name());
+            assert_eq!(decoded_source.module(), static_source.module());
+            assert_eq!(decoded_source.kernel(), static_source.kernel());
+        }
+    }
 }

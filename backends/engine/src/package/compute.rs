@@ -10,61 +10,10 @@
 //! which a profile run's launch table records and the base compiles while it prepares; under a
 //! launching context the module is the one the generation loaded, and a miss is an error.
 
-use builder::{Kind, Value};
 use ops::LaunchGrid;
-use ops::compute::{Arg, Module, Named, NamedFile};
+use ops::compute::{Arg, Module};
 use registry::Argument;
-use serde::Deserialize;
 use tensor::Tensor;
-
-/// A source as a package's module encodes it (`hlse::compute::Source`).
-#[derive(Deserialize)]
-enum Encoded {
-    Triton {
-        files: Vec<EncodedFile>,
-        module: String,
-        kernel: String,
-    },
-    CuteDsl {
-        files: Vec<EncodedFile>,
-        module: String,
-    },
-    Cuda {
-        files: Vec<EncodedFile>,
-        module: String,
-    },
-}
-
-/// A file of a source as a package's module encodes it (`hlse::compute::File`).
-#[derive(Deserialize)]
-struct EncodedFile {
-    path: String,
-    package: String,
-    file: String,
-}
-
-/// A constant's value as a package's module encodes it (`hlse::compute::Value`).
-#[derive(Deserialize)]
-enum EncodedValue {
-    Integer(i64),
-    Float(f64),
-    Bool(bool),
-    Text(String),
-    Type { name: String, aligned: bool },
-    List(Vec<i64>),
-}
-
-/// The files a package's module named, as the base names them.
-fn named_files(files: Vec<EncodedFile>) -> Vec<NamedFile> {
-    files
-        .into_iter()
-        .map(|file| NamedFile {
-            path: file.path,
-            package: file.package,
-            file: file.file,
-        })
-        .collect()
-}
 
 /// The module of the `(source, constants)` message a package's kernel sent, through
 /// `ops::compute::module_message` under the context installed on this thread: the context's
@@ -76,56 +25,10 @@ fn named_files(files: Vec<EncodedFile>) -> Vec<NamedFile> {
 /// A message that does not decode, or the module's refusal (no device to compile for, a file the
 /// generation's kernel sources do not hold, a module the generation did not load).
 pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
-    ops::compute::module_message(message, decode_module).map_err(|error| error.to_string())
-}
-
-/// The source and constants of a `(source, constants)` module message.
-fn decode_module(message: &[u8]) -> Result<(Named, Vec<(String, Value)>), String> {
-    let (source, constants): (Encoded, Vec<(String, EncodedValue)>) =
-        hlse::abi::decode(message).map_err(|error| error.to_string())?;
-
-    let source = match source {
-        Encoded::Triton {
-            files,
-            module,
-            kernel,
-        } => Named {
-            kind: Kind::Triton,
-            module,
-            kernel: Some(kernel),
-            files: named_files(files),
-        },
-        Encoded::CuteDsl { files, module } => Named {
-            kind: Kind::CuteDsl,
-            module,
-            kernel: None,
-            files: named_files(files),
-        },
-        Encoded::Cuda { files, module } => Named {
-            kind: Kind::Nvcc,
-            module,
-            kernel: None,
-            files: named_files(files),
-        },
-    };
-    let constants: Vec<(String, Value)> = constants
-        .into_iter()
-        .map(|(name, value)| {
-            let value = match value {
-                EncodedValue::Integer(value) => Value::Integer(value),
-                EncodedValue::Float(value) => Value::Float(value),
-                EncodedValue::Bool(value) => Value::Bool(value),
-                EncodedValue::Text(text) => Value::from(text),
-                EncodedValue::List(values) => Value::List(values),
-                EncodedValue::Type { name, aligned } => Value::Type {
-                    name: name.into(),
-                    aligned,
-                },
-            };
-            (name, value)
-        })
-        .collect();
-    Ok((source, constants))
+    ops::compute::module_message(message, |bytes| {
+        hlse::abi::decode(bytes).map_err(|error| error.to_string())
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// Launches `module` over `grid` with `arguments`, each tensor the one `tensor` responds for its
@@ -259,7 +162,8 @@ fn with_arguments<T>(
 mod tests {
     use std::sync::Arc;
 
-    use builder::{Build, File, Key, Source, Value};
+    use builder::{Build, File, Key};
+    use hlse::compute::{Source, Value};
     use ops::compute::Sources;
     use ops::{Context, Generation};
 
@@ -300,7 +204,7 @@ mod tests {
             file: "element/dyn_add.py",
         }];
         let payload = hlse::abi::encode(&(
-            hlse::compute::Source::Triton {
+            Source::Triton {
                 files: NAMED,
                 module: "dyn_add",
                 kernel: "add_kernel",
@@ -308,12 +212,12 @@ mod tests {
             vec![
                 (
                     "x_ptr",
-                    hlse::compute::Value::Type {
+                    Value::Type {
                         name: "*bf16",
                         aligned: true,
                     },
                 ),
-                ("BLOCK", hlse::compute::Value::Integer(64)),
+                ("BLOCK", Value::Integer(64)),
             ],
         ))
         .unwrap();

@@ -62,7 +62,7 @@ A compile job is one process,
 <interpreter> -m hlse_compile compile
 ```
 
-run in a workspace directory beside the module's temporary directory in the writable root, into which the cache has written the source's files at the paths the source names (`builder::Source`); `-m` puts the workspace first on the import path, so the source's modules import as any program's own. The compile request arrives as one JSON object on standard input (`hlse_compile.request.Request`) and is the whole interface: a compilation reads no environment variable and looks nothing up, so what it builds is a function of the request and of the workspace's files, which is what the key digests.
+run in a workspace directory beside the module's temporary directory in the writable root, into which the cache has written the source's files at the paths the source names (`hlse::compute::Source`); `-m` puts the workspace first on the import path, so the source's modules import as any program's own. The compile request arrives as one JSON object on standard input (`hlse_compile.request.Request`) and is the whole interface: a compilation reads no environment variable and looks nothing up, so what it builds is a function of the request and of the workspace's files, which is what the key digests.
 
 | field | value |
 |---|---|
