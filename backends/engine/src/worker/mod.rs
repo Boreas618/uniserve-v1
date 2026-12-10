@@ -781,6 +781,12 @@ pub struct Worker {
     counters: Arc<Counters>,
     /// The device's fault, which the worker thread settles; see [`Worker::on_fault`].
     fault: Arc<Fault>,
+    /// Non-owning abort handles for every NCCL communicator used by this worker's runners, so
+    /// epoch shutdown can abort stuck collectives before joining the worker thread without
+    /// holding an extra strong reference to [`ops::Group`].
+    communicators: Vec<platform::nccl::AbortHandle>,
+    #[cfg(test)]
+    on_abort: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -886,13 +892,17 @@ impl Worker {
         )?;
 
         // The communicators the runners issue on, each once: several runners of a rank may share
-        // a group.
+        // a group. Extract non-owning abort handles before moving `groups` onto the worker thread
+        // so `Arc::into_inner(group)` still succeeds during orderly `Thread::retire`, while forced
+        // teardown can abort stuck collectives before joining the thread.
         let mut groups: Vec<Arc<ops::Group>> = Vec::new();
         for group in runners.iter().flat_map(|runner| runner.groups()) {
             if !groups.iter().any(|held| Arc::ptr_eq(held, &group)) {
                 groups.push(group);
             }
         }
+        let communicators: Vec<platform::nccl::AbortHandle> =
+            groups.iter().map(|group| group.abort_handle()).collect();
 
         // The streams an update makes beside serving (the graphs of its instances, their groups'
         // side streams and the branches their started launches run on) are taken from streams
@@ -966,6 +976,9 @@ impl Worker {
             queue,
             counters,
             fault,
+            communicators,
+            #[cfg(test)]
+            on_abort: Mutex::new(Vec::new()),
             thread: Some(thread),
         })
     }
@@ -985,9 +998,58 @@ impl Worker {
         self.rank
     }
 
-    /// Closes the worker's queue so its thread exits after draining queued work, without joining.
-    pub(crate) fn close_queue(&self) {
-        self.queue.close();
+    /// Phase 1 of queue shutdown: rejects new submissions, cancels pending/parked jobs, and
+    /// atomically reports in-flight and cancelled-execute state while holding an idle worker
+    /// inside `Queue::next()` so it cannot enter `Thread::retire()` / `Communicator::try_destroy`
+    /// before [`Self::abort_communicators`] runs.
+    pub(crate) fn begin_close_queue(&self) -> queue::CloseReport {
+        self.queue.begin_close()
+    }
+
+    /// Phase 2 of queue shutdown: wakes the worker thread out of `Queue::next()` so it enters
+    /// `Thread::retire()`.
+    pub(crate) fn finish_close_queue(&self) {
+        self.queue.finish_close();
+    }
+
+    /// Closes the worker's queue in one step so its thread exits after draining queued work,
+    /// without joining.
+    ///
+    /// Returns `true` if closing the queue cancelled a pending or parked batch execution turn.
+    pub(crate) fn close_queue(&self) -> bool {
+        self.queue.close()
+    }
+
+    /// Aborts every NCCL communicator owned by this worker's thread locally (`ncclCommAbort`)
+    /// without waiting for the worker thread to exit first.
+    ///
+    /// Safe and idempotent to call before joining a worker thread that may be blocked inside a
+    /// collective with a lost or wedged peer: once aborted, `Thread::retire`'s `Group::destroy`
+    /// becomes a clean no-op instead of double-destroying the communicator.
+    pub(crate) fn abort_communicators(&self) {
+        for handle in &self.communicators {
+            if let Err(error) = handle.abort() {
+                tracing::warn!(
+                    device = ?self.device,
+                    %error,
+                    "aborting a worker communicator before join failed"
+                );
+            }
+        }
+        #[cfg(test)]
+        {
+            let hooks = std::mem::take(&mut *service::lock(&self.on_abort));
+            for hook in hooks {
+                hook();
+            }
+        }
+    }
+
+    /// Registers a test callback invoked by [`Self::abort_communicators`] (modeling `ncclCommAbort`
+    /// unblocking a collective on CPU-only test runs).
+    #[cfg(test)]
+    pub(crate) fn on_communicator_abort(&self, hook: impl FnOnce() + Send + 'static) {
+        service::lock(&self.on_abort).push(Box::new(hook));
     }
 
     /// The function names the runners serve, in the runners' order: during a kernel generation

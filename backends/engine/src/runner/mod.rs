@@ -777,9 +777,11 @@ impl<T: Send + 'static> Lander<T> {
         mut land: impl FnMut(T) + Send + 'static,
     ) -> Result<Self> {
         let (items, landings) = crossbeam_channel::unbounded::<T>();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         let thread = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
+                let _ctx = slot_ctx.enter();
                 for item in landings {
                     land(item);
                 }

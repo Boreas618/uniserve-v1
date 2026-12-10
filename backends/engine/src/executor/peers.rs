@@ -56,7 +56,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::os::fd::AsRawFd as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -534,6 +534,48 @@ fn deliver_cold(cold: &Mutex<ColdDispatch>, group: GroupId, generation: u64, key
     }
 }
 
+/// Outcome of Phase 1 of two-phase orderly close ([`Remote::begin_close`]) for one peer link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerCloseAck {
+    /// The peer acknowledged Phase 1 (`CloseAck` or prior orderly `Closing`), confirming it
+    /// stopped accepting new batches and entered Phase 2 worker teardown.
+    Prepared,
+    /// The peer link died abruptly or failed to acknowledge Phase 1 within the close bound;
+    /// local shutdown must abort communicators before joining worker threads.
+    Lost,
+}
+
+/// Shared one-shot Phase-1 close acknowledgement state between `remote_link` and
+/// [`Remote::wait_close_ack`].
+#[derive(Default)]
+struct CloseAckState {
+    result: Mutex<Option<PeerCloseAck>>,
+    ready: Condvar,
+}
+
+impl CloseAckState {
+    fn set(&self, ack: PeerCloseAck) {
+        let mut guard = lock(&self.result);
+        if guard.is_none() {
+            *guard = Some(ack);
+            self.ready.notify_all();
+        }
+    }
+
+    fn wait(&self) -> PeerCloseAck {
+        let mut guard = lock(&self.result);
+        loop {
+            if let Some(ack) = *guard {
+                return ack;
+            }
+            guard = self
+                .ready
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
 /// The scheduler node's link to one peer engine process: where a group's jobs for the peer's
 /// ranks go, and how what they return comes back.
 pub struct Remote {
@@ -551,6 +593,10 @@ pub struct Remote {
     /// Until when the link waits, once it sent the `Close`, for the peer to close the
     /// connection ([`Remote::end_epoch`]); set before the `Close` is queued.
     ending: Arc<Mutex<Instant>>,
+    /// Phase-1 acknowledgement settled when the peer replies [`MainProcessResponse::CloseAck`]
+    /// (or [`MainProcessResponse::Closing`]), or [`PeerCloseAck::Lost`] if the link dies or
+    /// times out first.
+    close_ack: Arc<CloseAckState>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -568,6 +614,7 @@ impl Remote {
         let cold: Arc<Mutex<ColdDispatch>> = Arc::default();
         let closing = Arc::new(AtomicBool::new(false));
         let ending = Arc::new(Mutex::new(Instant::now()));
+        let close_ack = Arc::new(CloseAckState::default());
         let wake = channel.wake();
 
         let thread = {
@@ -577,6 +624,7 @@ impl Remote {
             let liveness = Arc::clone(&liveness);
             let closing = Arc::clone(&closing);
             let ending = Arc::clone(&ending);
+            let close_ack = Arc::clone(&close_ack);
 
             std::thread::Builder::new()
                 .name(format!("peer-{rank}"))
@@ -592,7 +640,7 @@ impl Remote {
                         &queued,
                         sinks,
                         &liveness,
-                        (&closing, &ending),
+                        (&closing, &ending, &close_ack),
                     );
                 })
                 .map_err(|error| Error::transport_source("starting a peer link", error))?
@@ -609,6 +657,7 @@ impl Remote {
             liveness,
             closing,
             ending,
+            close_ack,
             thread: Mutex::new(Some(thread)),
         }))
     }
@@ -749,10 +798,12 @@ impl Remote {
         Ok(submission)
     }
 
-    /// Ends the epoch on the peer: sends the `Close`, which the peer reads as the epoch's end and
-    /// ends in order on, and has the link wait up to `bound` from now for the peer to close the
-    /// connection, which it does at the end of its own orderly close. Returns at once;
-    /// [`Remote::close`] waits for the link. A second call changes nothing.
+    /// Ends the epoch on the peer (Phase 1): sends `MainProcessRequest::Close`, which tells the
+    /// peer to stop accepting new batches, reply [`MainProcessResponse::CloseAck`], and begin
+    /// Phase 2 worker teardown, while keeping the link waiting up to `bound` for the peer to close
+    /// the connection at the end of its own orderly close. Returns at once;
+    /// [`Remote::wait_close_ack`] waits for the Phase-1 acknowledgement and [`Remote::close`]
+    /// waits for the peer's final Phase-2 connection close. A second call changes nothing.
     pub fn end_epoch(&self, bound: Duration) {
         if self.closing.swap(true, Ordering::AcqRel) {
             return;
@@ -767,12 +818,27 @@ impl Remote {
                 "the epoch's scheduler node closed its peer links".to_owned()
             });
             let id = self.next.fetch_add(1, Ordering::Relaxed);
-            let _ = self.outbox.send(ToPeer {
-                id,
-                request: MainProcessRequest::close(),
-            });
+            if self
+                .outbox
+                .send(ToPeer {
+                    id,
+                    request: MainProcessRequest::close(),
+                })
+                .is_err()
+            {
+                // The link thread already exited before we queued `Close`; ensure waiters see a
+                // terminal outcome if it did not already settle `close_ack`.
+                self.close_ack.set(PeerCloseAck::Lost);
+            }
         }
         self.wake.wake();
+    }
+
+    /// Waits for this peer's Phase-1 close acknowledgement ([`MainProcessResponse::CloseAck`] or
+    /// prior orderly [`MainProcessResponse::Closing`]), bounded by the timeout passed to
+    /// [`Self::end_epoch`].
+    pub(crate) fn wait_close_ack(&self) -> PeerCloseAck {
+        self.close_ack.wait()
     }
 
     /// Closes the link: ends the epoch on the peer ([`Remote::end_epoch`]) unless that was done,
@@ -834,7 +900,7 @@ fn remote_link(
     queued: &Receiver<ToPeer>,
     sinks: LinkSinks<'_>,
     liveness: &Liveness,
-    (closing, ending): (&AtomicBool, &Mutex<Instant>),
+    (closing, ending, close_ack): (&AtomicBool, &Mutex<Instant>, &CloseAckState),
 ) {
     let mut peer_closing = false;
     let failure = loop {
@@ -842,20 +908,24 @@ fn remote_link(
 
         while let Ok(frame) = queued.try_recv() {
             let close = matches!(frame.request, MainProcessRequest::Close);
-            if let Err(error) = channel.send(&frame) {
+            if !peer_closing && let Err(error) = channel.send(&frame) {
                 failed = Some(format!("sending to rank {rank}'s engine process: {error}"));
                 break;
             }
             if close {
-                // An orderly close: the frame goes out, and the connection stays until the peer
-                // closed it at the end of its own close or the bound passed.
-                let _ = channel.flush();
+                // An orderly close: the frame goes out (unless the peer already sent `Closing`),
+                // Phase 1 completes as soon as the peer replies `CloseAck` (or `Closing`), and
+                // the connection stays until the peer closes it at the end of its own close or
+                // the bound passes.
+                if !peer_closing {
+                    let _ = channel.flush();
+                }
                 fail_open(
                     sinks.in_flight,
                     "the epoch's scheduler node closed its peer links",
                 );
                 let deadline = *lock(ending);
-                if !peer_closed(&mut channel, deadline) {
+                if !await_peer_close(&mut channel, deadline, close_ack) {
                     tracing::warn!(
                         rank,
                         "the peer did not end its close within its bound: the scheduler node \
@@ -876,11 +946,16 @@ fn remote_link(
                     response: MainProcessResponse::Closing,
                     ..
                 })) => {
-                    peer_closing = true;
-                    failed = Some(format!(
-                        "rank {rank}'s engine process closed its link in order"
-                    ));
-                    break;
+                    if !peer_closing {
+                        peer_closing = true;
+                        let reason =
+                            format!("rank {rank}'s engine process closed its link in order");
+                        fail_open(sinks.in_flight, &reason);
+                        close_ack.set(PeerCloseAck::Prepared);
+                        if !closing.load(Ordering::Acquire) {
+                            liveness.peer_closing(reason);
+                        }
+                    }
                 }
                 Ok(Some(frame)) => settle(rank, &sinks, frame),
                 Ok(None) => break,
@@ -901,35 +976,53 @@ fn remote_link(
         }
     };
 
-    fail_open(sinks.in_flight, &failure);
+    if !peer_closing {
+        fail_open(sinks.in_flight, &failure);
+        close_ack.set(PeerCloseAck::Lost);
 
-    // A close this side asked for is not a loss of the peer.
-    if !closing.load(Ordering::Acquire) {
-        if peer_closing {
-            liveness.peer_closing(failure);
-        } else {
+        // A close this side asked for is not a loss of the peer.
+        if !closing.load(Ordering::Acquire) {
             liveness.lose(failure);
         }
     }
 }
 
-/// Whether the peer at the other end of `channel` closed it before `deadline`. What it still
-/// sends is read and dropped: every submission and request it could respond to has failed already.
-fn peer_closed(channel: &mut Connection, deadline: Instant) -> bool {
+/// Waits up to `deadline` for the peer to finish its orderly close after `MainProcessRequest::Close`.
+///
+/// Immediately settles `close_ack` with [`PeerCloseAck::Prepared`] upon receiving the peer's
+/// Phase-1 [`MainProcessResponse::CloseAck`] (or [`MainProcessResponse::Closing`]) while continuing
+/// to hold the channel until the peer drops its connection at the end of Phase 2 (or `deadline`
+/// expires, settling [`PeerCloseAck::Lost`] if Phase 1 never acknowledged).
+fn await_peer_close(
+    channel: &mut Connection,
+    deadline: Instant,
+    close_ack: &CloseAckState,
+) -> bool {
     loop {
         loop {
             match channel.try_recv::<FromPeer>() {
+                Ok(Some(FromPeer {
+                    response: MainProcessResponse::CloseAck | MainProcessResponse::Closing,
+                    ..
+                })) => {
+                    close_ack.set(PeerCloseAck::Prepared);
+                }
                 Ok(Some(_)) => {}
                 Ok(None) => break,
-                Err(_) => return true,
+                Err(_) => {
+                    close_ack.set(PeerCloseAck::Lost);
+                    return true;
+                }
             }
         }
 
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            close_ack.set(PeerCloseAck::Lost);
             return false;
         }
         if channel.wait(left).is_err() {
+            close_ack.set(PeerCloseAck::Lost);
             return true;
         }
     }

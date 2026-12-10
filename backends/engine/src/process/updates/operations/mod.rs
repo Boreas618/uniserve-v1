@@ -507,10 +507,14 @@ fn read_spans(since: u64) -> Vec<service::span::Span> {
 }
 
 /// What a peer runs each operation of the scheduler node's data plane with
-/// (`crate::executor::upstream::Upstream::serve`): [`operate`] on `binding` and `workers`, this
-/// process's, with `tuning`, the peer's step values, which a relayed `Tune` replaces.
+/// (`crate::executor::upstream::Upstream::serve`): [`operate`] on `binding` and non-owning weak
+/// references to `workers`, this process's, with `tuning`, the peer's step values, which a
+/// relayed `Tune` replaces.
+///
+/// Holding [`std::sync::Weak`] instead of [`Arc`] preserves [`ExecutionPlane`](crate::process::topology::start::planes::ExecutionPlane)
+/// as the single strong owner of peer worker threads during orderly shutdown.
 pub(crate) fn operator(
-    (binding, workers): (Arc<WeightBinding>, Vec<Arc<Worker>>),
+    (binding, workers): (Arc<WeightBinding>, Vec<std::sync::Weak<Worker>>),
     (peer_modules, sanitizer, hosts): (Arc<PeerModules>, Arc<SanitizerMember>, StorageClient),
     tuning: Arc<ArcSwap<Tuning>>,
     (nvtx_ranges, kernel_records, probing): (
@@ -538,7 +542,7 @@ pub(crate) fn operator(
 ///
 /// What the operation fails with.
 fn operate(
-    (binding, workers): (&Arc<WeightBinding>, &[Arc<Worker>]),
+    (binding, workers): (&Arc<WeightBinding>, &[std::sync::Weak<Worker>]),
     (peer_modules, sanitizer, hosts, tuning, module_wait): (
         &Arc<PeerModules>,
         &SanitizerMember,
@@ -575,7 +579,15 @@ fn operate(
             OperatedReply::Unit
         }
         Operation::Reclaim => {
-            super::generation::reclaim_local(workers, binding)?;
+            let live_workers: Vec<Arc<Worker>> = workers
+                .iter()
+                .map(|worker| {
+                    worker
+                        .upgrade()
+                        .ok_or_else(|| anyhow::anyhow!("peer worker closed before reclaim"))
+                })
+                .collect::<Result<_>>()?;
+            super::generation::reclaim_local(&live_workers, binding)?;
             OperatedReply::Unit
         }
         Operation::StartSanitizerMember(start) => {
