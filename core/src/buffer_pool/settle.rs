@@ -1898,6 +1898,15 @@ impl BufferPool {
                 key,
                 new_entry,
             );
+            super::lemma_extents_unheld_sound_cache_update(
+                self.paging.ledgers.map_view(),
+                self.paging.places.map_view(),
+                self.store.blocks@,
+                pre_cache,
+                self.store.cache.vals_spec(),
+                self.handoffs.imported_by_block.dom_spec(),
+                cidx as int,
+            );
             assert(block_roles_ok_fields(
                 pre_cache,
                 pre_owners,
@@ -2116,6 +2125,7 @@ impl BufferPool {
                 self._ghost_commit@,
             );
         }
+        self.mark_block_unheld(block);
     }
 
 

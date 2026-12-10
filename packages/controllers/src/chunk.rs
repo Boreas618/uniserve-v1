@@ -42,26 +42,34 @@ pub struct Bounds {
     pub high: u32,
 }
 
-/// The controller; its bounds are all its state.
+/// The controller; its bounds and observation period are all its state.
 pub struct Chunk {
     bounds: Bounds,
+    period: Duration,
 }
 
 impl Chunk {
-    /// The controller of `bounds`.
+    /// The controller of `bounds`, observing over a window derived from the TTFT target (at least
+    /// one second).
     pub fn new(bounds: Bounds) -> Self {
-        Self { bounds }
+        let period = bounds.ttft.max(secs(1));
+        Self::with_period(bounds, period)
+    }
+
+    /// The controller of `bounds`, observing and tuning every `period` (at least one second).
+    pub fn with_period(bounds: Bounds, period: Duration) -> Self {
+        Self {
+            bounds,
+            period: period.max(secs(1)),
+        }
     }
 }
-
-/// How often the controller reads and the span it reads over.
-const PERIOD: Duration = secs(10);
 
 impl hlse::Checkpointable for Chunk {}
 
 impl Controller for Chunk {
     fn period(&self) -> Duration {
-        PERIOD
+        self.period
     }
 
     fn tune(&mut self, options: &Options) -> Option<Options> {
@@ -71,8 +79,8 @@ impl Controller for Chunk {
             low,
             high,
         } = self.bounds;
-        let tpots = stats(TPOT).window(PERIOD).p99();
-        let ttfts = stats(TTFT).window(PERIOD).p99();
+        let tpots = stats(TPOT).window(self.period).p99();
+        let ttfts = stats(TTFT).window(self.period).p99();
 
         // The step never computes more than its token budget, whatever the chunk.
         let ceiling = match options.max_num_batched_tokens {

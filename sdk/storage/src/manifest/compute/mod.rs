@@ -17,6 +17,18 @@ use draft::Draft;
 pub(super) use placement::{costs, place};
 pub(super) use verify::verify;
 
+/// Selects a worker thread count for parallel manifest cell evaluation based on available host
+/// parallelism and work size so small manifests avoid thread-spawn overhead while large manifests
+/// scale without hardcoded thread bounds.
+pub(super) fn worker_count(items: usize) -> usize {
+    let available = service::fork_join_threads();
+    if available <= 1 || items < available.saturating_mul(64) {
+        1
+    } else {
+        available.min(items)
+    }
+}
+
 pub(super) fn compute(request: &Request) -> Result<Manifest> {
     let started = Instant::now();
     // `request.digest()` depends only on immutable `request`; run it concurrently with planning

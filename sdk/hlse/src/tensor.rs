@@ -424,13 +424,13 @@ mod tests {
     use crate::interface::output;
     use std::collections::BTreeMap;
 
-    /// The base's tensors, as the boundary answers a module: each handle's shape and type.
-    struct TensorHost {
+    /// Fake tensor registry answering `Tensor` boundary methods in unit tests.
+    struct FakeTensors {
         next_handle: u32,
         tensors: BTreeMap<u32, (Vec<u64>, u32)>,
     }
 
-    impl TensorHost {
+    impl FakeTensors {
         fn new() -> Self {
             let mut tensors = BTreeMap::new();
             tensors.insert(7, (vec![4, 8], abi::dtype_code(DType::Bf16)));
@@ -441,7 +441,7 @@ mod tests {
         }
     }
 
-    impl Dispatcher for TensorHost {
+    impl Dispatcher for FakeTensors {
         fn call(
             &mut self,
             handle: u32,
@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn views_and_temporaries_state_their_shape_and_type() {
-        scope(Box::new(TensorHost::new()), || {
+        scope(Box::new(FakeTensors::new()), || {
             let borrowed = Tensor::from_handle(7);
             assert_eq!(borrowed.shape(), vec![4, 8]);
             assert_eq!(borrowed.len(), 4);

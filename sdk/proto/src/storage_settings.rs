@@ -42,6 +42,7 @@ impl From<&storage::Settings> for StorageSettings {
                 .unwrap_or_default(),
             directory_period_ms: server.directory_period_ms,
             peer_hosts: server.peer_hosts,
+            peer_staging_bytes: server.peer_staging_bytes,
             handoff_transports: server
                 .handoff_transports
                 .iter()
@@ -151,6 +152,7 @@ impl TryFrom<&StorageSettings> for storage::Settings {
                 shoot_down_s: message.shoot_down_s,
                 directory: endpoint(&message.directory)?,
                 peer_hosts: message.peer_hosts,
+                peer_staging_bytes: message.peer_staging_bytes,
                 directory_period_ms: message.directory_period_ms,
                 handoff_transports,
             },
@@ -184,6 +186,7 @@ mod tests {
                 child_restart_max_s: 600,
                 directory: Some("10.0.0.1:7100".parse().unwrap()),
                 peer_hosts: 1,
+                peer_staging_bytes: Some(128 << 20),
                 directory_period_ms: 250,
                 handoff_transports: vec![hlse::kv::Transport::Mooncake, hlse::kv::Transport::Nixl],
                 shoot_down_s: 30,

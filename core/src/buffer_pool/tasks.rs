@@ -507,7 +507,7 @@ impl BufferPool {
             let size = sz as u32;
             // A receiving region's run takes its free units: the crossing waits for none.
             if size > 0 && !self.topology.regions[region as usize].holds_free_run(size) {
-                return Ok(Some(Completion::Shortage { owner: Some(owner) }));
+                return Ok(Some(Completion::Shortage { owner: Some(owner), rollback_pages: Vec::new() }));
             }
             taken.push((region, size));
             ti = ti + 1;

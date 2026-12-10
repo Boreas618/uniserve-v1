@@ -46,17 +46,6 @@ const MILLISECOND: u64 = 1_000_000;
 /// Maximum supported data-parallel ranks encoded in the 10-bit rank field of [`publisher_id`].
 pub const MAX_DP_RANKS: u32 = 1 << 10;
 
-/// Maximum per-call etcd timeout permitted on the shared probe thread, preventing multi-second
-/// network stalls from blocking synchronous response-close spans (`CloseSync`).
-const PROBE_ETCD_MAX_TIMEOUT: hlse::time::Duration = hlse::time::Duration::from_millis(500);
-
-/// Initial retry backoff after an etcd refresh failure on the event plane (1 second).
-const INITIAL_RETRY_BACKOFF_NS: u64 = 1_000_000_000;
-
-/// Maximum exponential backoff shift (`2^4 = 16x` initial retry backoff, capped at lease refresh
-/// period).
-const MAX_RETRY_SHIFT: u32 = 4;
-
 /// The storage tier Dynamo's router names `medium` by.
 fn storage_tier(medium: Medium) -> &'static str {
     match medium {
@@ -266,7 +255,7 @@ pub struct EventPlane {
 impl EventPlane {
     /// The event plane of the worker of `settings`, whose [`Settings::events`] states its port.
     pub fn new(settings: Settings) -> Self {
-        let probe_timeout = settings.timeout.min(PROBE_ETCD_MAX_TIMEOUT);
+        let probe_timeout = settings.timeout.min(settings.probe_timeout);
         Self {
             etcd: Etcd::new(settings.etcd.clone(), probe_timeout),
             settings,
@@ -363,12 +352,16 @@ impl EventPlane {
             return;
         }
         let period = u64::try_from(self.settings.lease_ttl.as_nanos() / 3).unwrap_or(u64::MAX);
+        let initial_backoff = u64::try_from(self.settings.retry_backoff.as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let max_shift = self.settings.max_retry_shift.min(63);
         let schedule_backoff = |failures: &mut u32, next_refresh_ns: &mut u64| {
-            let shift = (*failures).min(MAX_RETRY_SHIFT);
+            let shift = (*failures).min(max_shift);
             *failures = failures.saturating_add(1);
-            let delay = INITIAL_RETRY_BACKOFF_NS
+            let delay = initial_backoff
                 .saturating_mul(1u64 << shift)
-                .min(period.max(INITIAL_RETRY_BACKOFF_NS));
+                .min(period.max(initial_backoff));
             *next_refresh_ns = now.saturating_add(delay);
         };
 

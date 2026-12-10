@@ -70,8 +70,8 @@ mod versions;
 pub use checkpoint::{Checkpointable, FdTable};
 pub use connection::{
     Cancel, Cancellation, Connection, ConnectionSnapshot, Hangup, Listener, ListenerSnapshot,
-    Liveness, Message, Socket, Wake, Waker, poll_fd, readable_fd, receive_buffer_bytes, wait_ready,
-    wait_until,
+    Liveness, Message, Socket, Wake, Waker, keep_alive, poll_fd, readable_fd, receive_buffer_bytes,
+    wait_ready, wait_until,
 };
 pub use directories::{
     cache_directory, data_directory, deployment, keep_kernel_source, kernel_source, source_copies,
@@ -101,11 +101,13 @@ use std::time::{Duration, Instant};
 /// What a thread that finds a lock poisoned states as it panics too.
 const POISONED: &str = "a thread panicked while it held the lock";
 
-/// The threads [`fork_join`] runs at most: enough to keep a network file system's round trips
-/// overlapped, few enough to leave the host's cores to serving.
-pub const FORK_JOIN_THREADS: usize = 16;
+/// The parallelism [`fork_join`] uses on this host: derived from the host's available CPU
+/// parallelism rather than a fixed thread count.
+pub fn fork_join_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
 
-/// `work` applied to every item of `items`, on at most [`FORK_JOIN_THREADS`] scoped threads
+/// `work` applied to every item of `items`, on at most [`fork_join_threads`] scoped threads
 /// that each take the next item not yet taken (fork-join), the results in the items' order. A
 /// single item runs on the calling thread. What a caller reads, writes or syncs files with, each
 /// a round trip a network file system serves at its own latency: a sync of a few milliseconds
@@ -116,7 +118,7 @@ pub const FORK_JOIN_THREADS: usize = 16;
 /// lowest priority (`nice` 19): on a busy host a serving thread always takes a CPU first, and a
 /// preparation's burst of threads delays no step.
 pub fn fork_join<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = FORK_JOIN_THREADS.min(items.len());
+    let threads = fork_join_threads().min(items.len());
     if threads <= 1 {
         return items.iter().map(work).collect();
     }

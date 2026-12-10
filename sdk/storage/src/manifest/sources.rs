@@ -16,14 +16,13 @@
 //!   ([`Rates::duplex`]): a GPU that sends and receives at once moves less than its egress and
 //!   ingress added;
 //! - a pool carries every copy over any of its links at its rate ([`Rates::pools`]): links of
-//!   several ends that cross one piece of hardware, which the host's hardware plugin names and
-//!   its calibration measures (the chip-to-chip interconnect of a Grace, which both directions
-//!   of both its GPUs' copies to and from host storage share);
+//!   several ends that cross one shared interconnect, which the host's NUMA topology names and
+//!   its calibration measures (such as a host NUMA node bus shared across both directions of
+//!   attached GPUs' host-storage transfers);
 //! - and an end that states its egress, ingress and duplex shares its duplex evenly between
 //!   its directions while both run ([`Rates::phases`]): each runs at half the duplex (or its own
-//!   rate, if less) until the shorter ends, and the longer then at its own rate. Measured on
-//!   GB200, a GPU's directions ran at 823 GB/s alone and at 737-744 GB/s each while both ran,
-//!   whatever bytes each carried, so no division of the duplex is the LP's to choose.
+//!   rate, if less) until the shorter ends, and the longer then at its own rate, so no division
+//!   of the duplex is the LP's to choose.
 //!
 //! The copies finish after the longest of the resources' times, bytes over rate: the makespan.
 //! A copy within one storage (a GPU to itself) crosses its own link and no end.
@@ -59,7 +58,7 @@
 //! its directions while both run and `In` and `Eg` alone, `O/o + (I − O·i/o)/In` when the
 //! sending ends first (`O/o ≤ I/i`) and `I/i + (O − I·o/i)/Eg` otherwise. Both are linear, they
 //! agree where the directions end together, and each is the larger on its own side exactly
-//! when `i/In + o/Eg ≥ 1` (0.9 + 0.89 on GB200): the time is then the larger of the two, so two
+//! when `i/In + o/Eg ≥ 1`: the time is then the larger of the two, so two
 //! rows state it with no choice of side. Were a host's rates below that, the larger of the two
 //! would overstate the time on each side: a conservative bound, no longer the optimum.
 //!

@@ -14,36 +14,111 @@ use crate::machine::Machine;
 
 verus! {
 
-/// Lookahead low-watermark floor (in segments) for dual-arena proactive expansion.
-pub const DUAL_LOW_WATERMARK_MIN_UNITS: u32 = 8;
+/// Rounds `units` up to the next multiple of the physical VMM segment `quantum_units` (`>= 1`),
+/// saturating at `u32::MAX`. Returns `0` when `units == 0`.
+pub open spec fn spec_round_up_to_quantum(units: u32, quantum_units: u32) -> u32 {
+    if units == 0 || quantum_units == 0 {
+        0u32
+    } else {
+        let q = quantum_units as int;
+        let rounded = (((units as int) + q - 1) / q) * q;
+        if rounded > (u32::MAX as int) {
+            u32::MAX
+        } else {
+            rounded as u32
+        }
+    }
+}
 
-/// Coarse expansion batch floor (in segments) so each VMM round-trip amortizes across segments.
-pub const DUAL_EXPAND_BATCH_MIN_UNITS: u32 = 16;
+/// Executable counterpart of [`spec_round_up_to_quantum`].
+pub fn round_up_to_quantum(units: u32, quantum_units: u32) -> (u: u32)
+    requires
+        quantum_units >= 1,
+    ensures
+        u == spec_round_up_to_quantum(units, quantum_units),
+        units > 0 ==> u >= units && u >= quantum_units,
+{
+    if units == 0 {
+        return 0;
+    }
+    let q = quantum_units as u64;
+    let sum = (units as u64) + (q - 1);
+    let chunks = sum / q;
+    proof {
+        assert(chunks * q <= sum) by (nonlinear_arith)
+            requires
+                q >= 1,
+                chunks == sum / q;
+        assert(chunks * q >= (units as u64)) by (nonlinear_arith)
+            requires
+                q >= 1,
+                units >= 1,
+                sum == (units as u64) + (q - 1),
+                chunks == sum / q;
+        assert(chunks >= 1) by (nonlinear_arith)
+            requires
+                q >= 1,
+                units >= 1,
+                sum == (units as u64) + (q - 1),
+                chunks == sum / q;
+        assert(chunks * q >= q) by (nonlinear_arith)
+            requires
+                q >= 1,
+                chunks >= 1;
+    }
+    let prod = chunks * q;
+    if prod > (u32::MAX as u64) {
+        u32::MAX
+    } else {
+        prod as u32
+    }
+}
 
-/// Upper cap (in segments) on proactive lookahead watermark and coarse expansion batch.
-pub const DUAL_EXPAND_CAP_UNITS: u32 = 256;
+/// Proactive lookahead watermark (in segments) derived strictly from one step's demand aligned to
+/// the physical VMM segment `quantum_units` (floored at one quantum).
+pub open spec fn spec_lookahead_watermark_units(step_demand_units: u32, quantum_units: u32) -> u32 {
+    if quantum_units == 0 {
+        0u32
+    } else if step_demand_units == 0 {
+        quantum_units
+    } else {
+        spec_round_up_to_quantum(step_demand_units, quantum_units)
+    }
+}
 
-/// Target fraction divisor (`pool_units / 25`, i.e. 4%) for lookahead watermark and expand batch.
-pub const DUAL_EXPAND_FRACTION_DIVISOR: u32 = 25;
+/// Executable counterpart of [`spec_lookahead_watermark_units`].
+pub fn lookahead_watermark_units(step_demand_units: u32, quantum_units: u32) -> (u: u32)
+    requires
+        quantum_units >= 1,
+    ensures
+        u == spec_lookahead_watermark_units(step_demand_units, quantum_units),
+        u >= quantum_units,
+        u >= step_demand_units,
+{
+    if step_demand_units == 0 {
+        quantum_units
+    } else {
+        round_up_to_quantum(step_demand_units, quantum_units)
+    }
+}
 
-/// Tiny-pool scale-down divisor (`pool_units / 6`) bounding proactive lookahead watermark.
-pub const DUAL_LOW_WATERMARK_TINY_POOL_DIVISOR: u32 = 6;
+/// Steady-state `kv_rw` headroom cushion (in segments) derived strictly from `rw_reserve_units`
+/// aligned to the physical VMM segment `quantum_units` (floored at one quantum).
+pub open spec fn spec_rw_headroom_units(rw_reserve_units: u32, quantum_units: u32) -> u32 {
+    spec_lookahead_watermark_units(rw_reserve_units, quantum_units)
+}
 
-/// Tiny-pool scale-down divisor (`pool_units / 4`) bounding coarse expansion batch size.
-pub const DUAL_EXPAND_BATCH_TINY_POOL_DIVISOR: u32 = 4;
-
-/// Minimum steady-state `kv_rw` headroom cushion (in segments) kept when `free_pool == 0`.
-pub const DUAL_STEADY_RW_HEADROOM_MIN_UNITS: u32 = 2;
-
-/// Upper cap (in segments) on steady-state `kv_rw` headroom cushion when `free_pool == 0`, so
-/// large pools (`2000+` segments) never trap a percentage of VRAM in `kv_rw`.
-pub const DUAL_STEADY_RW_HEADROOM_CAP_UNITS: u32 = 16;
-
-/// Target fraction divisor (`pool_units / 64`) for steady-state `kv_rw` headroom cushion.
-pub const DUAL_STEADY_RW_HEADROOM_FRACTION_DIVISOR: u32 = 64;
-
-/// Tiny-pool scale-down divisor (`pool_units / 8`) bounding steady-state `kv_rw` headroom cushion.
-pub const DUAL_STEADY_RW_HEADROOM_TINY_POOL_DIVISOR: u32 = 8;
+/// Executable counterpart of [`spec_rw_headroom_units`].
+pub fn rw_headroom_units(rw_reserve_units: u32, quantum_units: u32) -> (u: u32)
+    requires
+        quantum_units >= 1,
+    ensures
+        u == spec_rw_headroom_units(rw_reserve_units, quantum_units),
+        u >= quantum_units,
+        u >= rw_reserve_units,
+{
+    lookahead_watermark_units(rw_reserve_units, quantum_units)
+}
 
 /// Active in-flight expansion emitted by [`DualExpandPolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +167,8 @@ pub enum ExpandRule {
 pub struct DualPairState {
     pub rw_arena: u32,
     pub ro_arena: u32,
+    /// Physical VMM allocation/migration quantum (in segments, `>= 1`).
+    pub quantum_units: u32,
     /// Total physical segments (`ro + rw + free`) backing this dual-arena pool.
     pub pool_units: u32,
     /// Currently mapped segments in `MutableArena` (`kv_rw`).
@@ -116,6 +193,7 @@ pub struct DualPairState {
 impl DualPairState {
     pub open spec fn wf(self) -> bool {
         &&& self.rw_arena != self.ro_arena
+        &&& self.quantum_units >= 1
         &&& (self.rw_mapped as int) + (self.ro_mapped as int) <= (self.pool_units as int)
         &&& match self.in_flight {
             None => true,
@@ -141,172 +219,18 @@ impl DualPairState {
     }
 }
 
-/// Proactive lookahead low-watermark (in segments) for a dual-arena pool of `pool_units` segments:
-/// `4%` clamped to `8..=256`, scaled down for tiny pools (`<= (pool_units / 6).max(1)`).
-pub open spec fn spec_low_watermark_units(pool_units: u32) -> u32 {
-    if pool_units == 0 {
-        0u32
-    } else {
-        let frac = pool_units / DUAL_EXPAND_FRACTION_DIVISOR;
-        let clamped = if frac < DUAL_LOW_WATERMARK_MIN_UNITS {
-            DUAL_LOW_WATERMARK_MIN_UNITS
-        } else if frac > DUAL_EXPAND_CAP_UNITS {
-            DUAL_EXPAND_CAP_UNITS
-        } else {
-            frac
-        };
-        let cap = if pool_units / DUAL_LOW_WATERMARK_TINY_POOL_DIVISOR == 0 {
-            1u32
-        } else {
-            pool_units / DUAL_LOW_WATERMARK_TINY_POOL_DIVISOR
-        };
-        if clamped < cap { clamped } else { cap }
-    }
-}
-
-/// Executable counterpart of [`spec_low_watermark_units`].
-pub fn low_watermark_units(pool_units: u32) -> (u: u32)
-    ensures
-        u == spec_low_watermark_units(pool_units),
-{
-    if pool_units == 0 {
-        return 0;
-    }
-    let frac = pool_units / DUAL_EXPAND_FRACTION_DIVISOR;
-    let floored = if frac < DUAL_LOW_WATERMARK_MIN_UNITS {
-        DUAL_LOW_WATERMARK_MIN_UNITS
-    } else {
-        frac
-    };
-    let clamped = if floored > DUAL_EXPAND_CAP_UNITS {
-        DUAL_EXPAND_CAP_UNITS
-    } else {
-        floored
-    };
-    let cap = if pool_units / DUAL_LOW_WATERMARK_TINY_POOL_DIVISOR == 0 {
-        1
-    } else {
-        pool_units / DUAL_LOW_WATERMARK_TINY_POOL_DIVISOR
-    };
-    if clamped < cap { clamped } else { cap }
-}
-
-/// Coarse expansion batch size (in segments) for a dual-arena pool of `pool_units` segments:
-/// `4%` clamped to `16..=256`, scaled down for tiny pools (`<= (pool_units / 4).max(1)`).
-pub open spec fn spec_expand_batch_units(pool_units: u32) -> u32 {
-    if pool_units == 0 {
-        1u32
-    } else {
-        let frac = pool_units / DUAL_EXPAND_FRACTION_DIVISOR;
-        let clamped = if frac < DUAL_EXPAND_BATCH_MIN_UNITS {
-            DUAL_EXPAND_BATCH_MIN_UNITS
-        } else if frac > DUAL_EXPAND_CAP_UNITS {
-            DUAL_EXPAND_CAP_UNITS
-        } else {
-            frac
-        };
-        let cap = if pool_units / DUAL_EXPAND_BATCH_TINY_POOL_DIVISOR == 0 {
-            1u32
-        } else {
-            pool_units / DUAL_EXPAND_BATCH_TINY_POOL_DIVISOR
-        };
-        if clamped < cap { clamped } else { cap }
-    }
-}
-
-/// Executable counterpart of [`spec_expand_batch_units`].
-pub fn expand_batch_units(pool_units: u32) -> (u: u32)
-    ensures
-        u == spec_expand_batch_units(pool_units),
-        u >= 1,
-{
-    if pool_units == 0 {
-        return 1;
-    }
-    let frac = pool_units / DUAL_EXPAND_FRACTION_DIVISOR;
-    let floored = if frac < DUAL_EXPAND_BATCH_MIN_UNITS {
-        DUAL_EXPAND_BATCH_MIN_UNITS
-    } else {
-        frac
-    };
-    let clamped = if floored > DUAL_EXPAND_CAP_UNITS {
-        DUAL_EXPAND_CAP_UNITS
-    } else {
-        floored
-    };
-    let cap = if pool_units / DUAL_EXPAND_BATCH_TINY_POOL_DIVISOR == 0 {
-        1
-    } else {
-        pool_units / DUAL_EXPAND_BATCH_TINY_POOL_DIVISOR
-    };
-    if clamped < cap { clamped } else { cap }
-}
-
-/// Steady-state `kv_rw` headroom cushion (in segments) when `free_pool == 0`:
-/// `pool_units / 64` clamped to `2..=16`, scaled down for tiny pools (`<= (pool_units / 8).max(1)`).
-///
-/// Establishes a compact, non-overlapping hysteresis band between proactive `RoToRw` lookahead
-/// (`rw_free < headroom`) and `RwToRo` donor shifts (`rw_mapped >= rw_keep + headroom`, where
-/// `rw_keep = rw_held + rw_reserve + headroom`), avoiding both ping-pong and multi-GiB static
-/// capacity loss in `kv_rw`.
-pub open spec fn spec_steady_rw_headroom_units(pool_units: u32) -> u32 {
-    if pool_units == 0 {
-        0u32
-    } else {
-        let frac = pool_units / DUAL_STEADY_RW_HEADROOM_FRACTION_DIVISOR;
-        let clamped = if frac < DUAL_STEADY_RW_HEADROOM_MIN_UNITS {
-            DUAL_STEADY_RW_HEADROOM_MIN_UNITS
-        } else if frac > DUAL_STEADY_RW_HEADROOM_CAP_UNITS {
-            DUAL_STEADY_RW_HEADROOM_CAP_UNITS
-        } else {
-            frac
-        };
-        let cap = if pool_units / DUAL_STEADY_RW_HEADROOM_TINY_POOL_DIVISOR == 0 {
-            1u32
-        } else {
-            pool_units / DUAL_STEADY_RW_HEADROOM_TINY_POOL_DIVISOR
-        };
-        if clamped < cap { clamped } else { cap }
-    }
-}
-
-/// Executable counterpart of [`spec_steady_rw_headroom_units`].
-pub fn steady_rw_headroom_units(pool_units: u32) -> (u: u32)
-    ensures
-        u == spec_steady_rw_headroom_units(pool_units),
-{
-    if pool_units == 0 {
-        return 0;
-    }
-    let frac = pool_units / DUAL_STEADY_RW_HEADROOM_FRACTION_DIVISOR;
-    let floored = if frac < DUAL_STEADY_RW_HEADROOM_MIN_UNITS {
-        DUAL_STEADY_RW_HEADROOM_MIN_UNITS
-    } else {
-        frac
-    };
-    let clamped = if floored > DUAL_STEADY_RW_HEADROOM_CAP_UNITS {
-        DUAL_STEADY_RW_HEADROOM_CAP_UNITS
-    } else {
-        floored
-    };
-    let cap = if pool_units / DUAL_STEADY_RW_HEADROOM_TINY_POOL_DIVISOR == 0 {
-        1
-    } else {
-        pool_units / DUAL_STEADY_RW_HEADROOM_TINY_POOL_DIVISOR
-    };
-    if clamped < cap { clamped } else { cap }
-}
-
 /// Input accepted by [`DualExpandPolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpandInput {
-    /// Register a dual-arena pair `(rw_arena, ro_arena)` with initial mapped & total pool units.
+    /// Register a dual-arena pair `(rw_arena, ro_arena)` with initial mapped, total pool units,
+    /// and physical VMM segment quantum (`quantum_units >= 1`).
     RegisterPair {
         rw_arena: u32,
         ro_arena: u32,
         rw_mapped: u32,
         ro_mapped: u32,
         pool_units: u32,
+        quantum_units: u32,
     },
     /// Update total physical pool capacity (`Message::PoolCapacity`).
     SetPoolCapacity { rw_arena: u32, pool_units: u32 },
@@ -494,6 +418,17 @@ impl DualExpandPolicy {
         }
     }
 
+    /// Physical VMM segment quantum (in segments) for the pair containing `arena`.
+    pub fn quantum_units(&self, arena: u32) -> (u: Option<u32>)
+        requires
+            self.inv(),
+    {
+        match self.find_pair(arena) {
+            Some(i) => Some(self.pairs[i].quantum_units),
+            None => None,
+        }
+    }
+
     /// Whether `arena` is currently marked as a pinned donor.
     pub fn donor_pinned(&self, arena: u32) -> (pinned: bool)
         requires
@@ -540,6 +475,7 @@ impl DualExpandPolicy {
         rw_mapped: u32,
         ro_mapped: u32,
         pool_units: u32,
+        quantum_units: u32,
     )
         requires
             old(self).inv(),
@@ -547,6 +483,7 @@ impl DualExpandPolicy {
             final(self).inv(),
             final(self).spec_draining() == old(self).spec_draining(),
             if rw_arena == ro_arena
+                || quantum_units == 0
                 || (rw_mapped as int) + (ro_mapped as int) > (pool_units as int)
                 || has_arena(old(self).spec_pairs(), rw_arena)
                 || has_arena(old(self).spec_pairs(), ro_arena)
@@ -561,10 +498,11 @@ impl DualExpandPolicy {
                 &&& final(self).spec_pairs().last().rw_arena == rw_arena
                 &&& final(self).spec_pairs().last().ro_arena == ro_arena
                 &&& final(self).spec_pairs().last().pool_units == pool_units
+                &&& final(self).spec_pairs().last().quantum_units == quantum_units
                 &&& final(self).spec_outputs() == old(self).spec_outputs()
             },
     {
-        if rw_arena == ro_arena {
+        if rw_arena == ro_arena || quantum_units == 0 {
             return self.refuse(ExpandRule::InvalidPair);
         }
         if (rw_mapped as u64) + (ro_mapped as u64) > (pool_units as u64) {
@@ -576,6 +514,7 @@ impl DualExpandPolicy {
         self.pairs.push(DualPairState {
             rw_arena,
             ro_arena,
+            quantum_units,
             pool_units,
             rw_mapped,
             ro_mapped,
@@ -1021,17 +960,15 @@ impl DualExpandPolicy {
                 if ro_has_reclaimable {
                     return self.refuse(ExpandRule::RoReclaimable);
                 }
-                let headroom = steady_rw_headroom_units(p.pool_units);
-                let rw_keep: u64 = (rw_held_units as u64)
-                    + (rw_reserve_units as u64)
-                    + (headroom as u64);
-                let rw_high: u64 = rw_keep + (headroom as u64);
+                let headroom = rw_headroom_units(rw_reserve_units, p.quantum_units);
+                let rw_keep: u64 = (rw_held_units as u64) + (headroom as u64);
+                let rw_high: u64 = rw_keep + (p.quantum_units as u64);
                 if (p.rw_mapped as u64) < rw_high {
                     return self.refuse(ExpandRule::InsufficientRwHeadroom);
                 }
                 // Clamp the shift to `rw_mapped - rw_keep` so `kv_rw` always retains
-                // `rw_held + rw_reserve + headroom` (strictly above `RoToRw`'s `headroom`
-                // lookahead trigger) and never drops below `MIN_DONOR_SEGS >= 1`.
+                // `rw_held + max(rw_reserve, quantum_units)` (aligned to VMM quantum) and leaves
+                // a one-quantum non-overlapping hysteresis band above `RoToRw` lookahead.
                 let avail: u64 = (p.rw_mapped as u64) - rw_keep;
                 rw_max_shift = if avail > (donor_units as u64) {
                     donor_units
@@ -1044,17 +981,15 @@ impl DualExpandPolicy {
             }
         }
 
-        let batch = expand_batch_units(p.pool_units);
-        let units = if from_free {
-            let b = if batch < free { batch } else { free };
-            let want = if missing_units > b { missing_units } else { b };
-            if want < free { want } else { free }
+        let aligned = round_up_to_quantum(missing_units, p.quantum_units);
+        let cap = if from_free {
+            free
+        } else if is_rw {
+            donor_units
         } else {
-            let cap = if is_rw { donor_units } else { rw_max_shift };
-            let b = if batch < cap { batch } else { cap };
-            let want = if missing_units > b { missing_units } else { b };
-            if want < cap { want } else { cap }
+            rw_max_shift
         };
+        let units = if aligned < cap { aligned } else { cap };
         p.in_flight = Some(ExpandFlight {
             target: target_side,
             donor: donor_side,
@@ -1125,9 +1060,11 @@ impl Machine for DualExpandPolicy {
                 rw_mapped,
                 ro_mapped,
                 pool_units,
+                quantum_units,
             } => {
                 &&& post.spec_draining() == pre.spec_draining()
                 &&& if rw_arena == ro_arena
+                    || quantum_units == 0
                     || (rw_mapped as int) + (ro_mapped as int) > (pool_units as int)
                     || has_arena(pre.spec_pairs(), rw_arena)
                     || has_arena(pre.spec_pairs(), ro_arena)
@@ -1142,6 +1079,7 @@ impl Machine for DualExpandPolicy {
                     &&& post.spec_pairs().last().rw_arena == rw_arena
                     &&& post.spec_pairs().last().ro_arena == ro_arena
                     &&& post.spec_pairs().last().pool_units == pool_units
+                    &&& post.spec_pairs().last().quantum_units == quantum_units
                     &&& post.spec_outputs() == pre.spec_outputs()
                 }
             }
@@ -1319,7 +1257,15 @@ impl Machine for DualExpandPolicy {
                 rw_mapped,
                 ro_mapped,
                 pool_units,
-            } => self.register_pair(rw_arena, ro_arena, rw_mapped, ro_mapped, pool_units),
+                quantum_units,
+            } => self.register_pair(
+                rw_arena,
+                ro_arena,
+                rw_mapped,
+                ro_mapped,
+                pool_units,
+                quantum_units,
+            ),
             ExpandInput::SetPoolCapacity { rw_arena, pool_units } => {
                 self.set_pool_capacity(rw_arena, pool_units)
             }
@@ -1371,6 +1317,7 @@ mod tests {
             rw_mapped: 16,
             ro_mapped: 48,
             pool_units: 64,
+            quantum_units: 16,
         });
         assert!(drain(&mut pol).is_empty());
 
@@ -1535,35 +1482,53 @@ mod tests {
     }
 
     #[test]
-    fn steady_rw_headroom_and_rw_to_ro_clamp_preserve_keep_floor() {
-        assert_eq!(steady_rw_headroom_units(0), 0);
-        assert_eq!(steady_rw_headroom_units(4), 1);
-        assert_eq!(steady_rw_headroom_units(8), 1);
-        assert_eq!(steady_rw_headroom_units(16), 2);
-        assert_eq!(steady_rw_headroom_units(64), 2);
-        assert_eq!(steady_rw_headroom_units(256), 4);
-        assert_eq!(steady_rw_headroom_units(2281), 16);
-        assert_eq!(steady_rw_headroom_units(6024), 16);
+    fn quantum_aligned_headroom_and_rw_to_ro_clamp_preserve_keep_floor() {
+        assert_eq!(round_up_to_quantum(0, 16), 0);
+        assert_eq!(round_up_to_quantum(1, 16), 16);
+        assert_eq!(round_up_to_quantum(16, 16), 16);
+        assert_eq!(round_up_to_quantum(17, 16), 32);
+        assert_eq!(lookahead_watermark_units(0, 8), 8);
+        assert_eq!(lookahead_watermark_units(10, 8), 16);
+        assert_eq!(rw_headroom_units(0, 16), 16);
+        assert_eq!(rw_headroom_units(20, 16), 32);
 
-        // Model the steady-state 2281-segment dual pool (`rw_held = 30`, `rw_reserve = 20`,
-        // `headroom = 16`, `rw_keep = 66`, `rw_high = 82`, `batch = 91`): `kv_ro` must expand in
-        // coarse 91-unit batches and clamp the final shift to `rw_mapped - rw_keep` so `kv_ro`
-        // reaches 2215/2281 (97.1%) without ever dropping `kv_rw` below `rw_keep`.
+        // Zero quantum_units must be refused as InvalidPair.
+        let mut bad = DualExpandPolicy::new();
+        bad.take(ExpandInput::RegisterPair {
+            rw_arena: 0,
+            ro_arena: 1,
+            rw_mapped: 8,
+            ro_mapped: 8,
+            pool_units: 16,
+            quantum_units: 0,
+        });
+        assert_eq!(
+            drain(&mut bad),
+            vec![ExpandOutput::Refused {
+                rule: ExpandRule::InvalidPair
+            }]
+        );
+
+        // With `quantum_units = 16`, `rw_held = 30`, `rw_reserve = 20`:
+        // `headroom = round_up_to_quantum(20, 16) = 32`, `rw_keep = 62`, `rw_high = 78`.
+        // `kv_ro` expands in quantum-aligned batches (64 when `missing_units = 64`) and clamps
+        // the final shift to `rw_mapped - rw_keep` without dropping `kv_rw` below `rw_keep`.
         let mut pol = DualExpandPolicy::new();
         pol.take(ExpandInput::RegisterPair {
             rw_arena: 0,
             ro_arena: 1,
-            rw_mapped: 582,
-            ro_mapped: 1699,
-            pool_units: 2281,
+            rw_mapped: 200,
+            ro_mapped: 800,
+            pool_units: 1000,
+            quantum_units: 16,
         });
-        let mut rw_mapped = 582u32;
-        let mut ro_mapped = 1699u32;
+        let mut rw_mapped = 200u32;
+        let mut ro_mapped = 800u32;
         let mut shifts = Vec::new();
         loop {
             pol.take(ExpandInput::RequestExpand {
                 target_arena: 1,
-                missing_units: 1,
+                missing_units: 50,
                 ro_has_reclaimable: false,
                 rw_held_units: 30,
                 rw_reserve_units: 20,
@@ -1602,9 +1567,10 @@ mod tests {
                 other => panic!("unexpected RwToRo output: {other:?}"),
             }
         }
-        assert_eq!(shifts, vec![91, 91, 91, 91, 91, 61]);
-        assert_eq!(rw_mapped, 66);
-        assert_eq!(ro_mapped, 2215);
+        // `round_up_to_quantum(50, 16) = 64`; 200 - 64 = 136 >= 78 -> 136 - 64 = 72 (< 78 -> stop).
+        assert_eq!(shifts, vec![64, 64]);
+        assert_eq!(rw_mapped, 72);
+        assert_eq!(ro_mapped, 928);
 
         // Even a huge `missing_units` request must clamp strictly to `rw_mapped - rw_keep`
         // instead of draining `kv_rw` below `rw_keep`.
@@ -1613,8 +1579,9 @@ mod tests {
             rw_arena: 0,
             ro_arena: 1,
             rw_mapped: 90,
-            ro_mapped: 2191,
-            pool_units: 2281,
+            ro_mapped: 910,
+            pool_units: 1000,
+            quantum_units: 16,
         });
         clamped.take(ExpandInput::RequestExpand {
             target_arena: 1,
@@ -1628,7 +1595,7 @@ mod tests {
             vec![ExpandOutput::Expand {
                 target_arena: 1,
                 donor_arena: 0,
-                units: 24,
+                units: 28,
                 from_free: false,
             }]
         );

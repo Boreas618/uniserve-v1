@@ -134,7 +134,15 @@ fn base(cluster: &Arc<Mutex<Cluster>>) -> Base {
 }
 
 fn worker() -> Worker {
-    Worker::new(Settings::new(ETCD, ADDRESS, 16))
+    Worker::new(Settings::new(
+        ETCD,
+        ADDRESS,
+        16,
+        hlse::time::Duration::from_secs(30),
+        hlse::time::Duration::from_secs(5),
+        hlse::time::Duration::from_millis(500),
+        (hlse::time::Duration::from_secs(1), 4),
+    ))
 }
 
 /// The base's refusal of the options the worker proposed, as it lends it.

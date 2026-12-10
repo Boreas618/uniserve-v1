@@ -83,19 +83,7 @@ fn tactic(tokens: usize, top: usize, held: usize, (width, hidden): (usize, usize
         true => &TILE_TOKENS[..],
         false => &TILE_TOKENS[..3],
     };
-    // For BF16 routed GEMMs at `routes >= held`, raise the token-tile floor to reduce redundant
-    // BF16 weight reads on hot experts under Zipfian routing skew:
-    // - `even < 4` (BS=8/16 on Qwen3.6): 16-row `tcgen05` tiles (with `s4` min-SMEM FC2 PDL).
-    // - `even >= 4` (BS=32/64 on Qwen3.6): 32-row `tcgen05` tiles (cuts working tiles ~35-42%
-    //   under Zipfian skew, saving ~140-168 us/step at BS=32 and BS=64 on GB200).
-    let mut tile = token_tile(routes, held, tiles);
-    if routes >= held && routes >= 128 {
-        let even = routes / held.max(1);
-        let floor = if even >= 4 { 32 } else { 16 };
-        if tile < floor {
-            tile = floor;
-        }
-    }
+    let tile = token_tile(routes, held, tiles);
     let cluster = cluster(tile, (width, hidden));
 
     Tactic::Tiles { tile, cluster }
@@ -113,11 +101,7 @@ fn tactic(tokens: usize, top: usize, held: usize, (width, hidden): (usize, usize
 /// captured step launches the modules its capture compiled.
 pub(crate) fn token_tile(routes: usize, held: usize, tiles: &[usize]) -> usize {
     let even = routes / held.max(1);
-    let min_tile = if even >= 4 { 16 } else { 8 };
-    let busiest = (even * IMBALANCE_TENTHS / 10)
-        .max(1)
-        .next_power_of_two()
-        .max(min_tile);
+    let busiest = (even * IMBALANCE_TENTHS / 10).max(1).next_power_of_two();
     let largest = tiles[tiles.len() - 1];
     tiles
         .iter()
@@ -980,7 +964,7 @@ fn extents(name: &str, b: &Block<'_>, out: &Tensor) -> Result<(usize, usize, usi
 /// Whether a tiled step's shared expert joins the routed products in the Tensor-Core combine
 /// ([`tiles_combine_shared`]): `moeUnpermute` fused into the shared expert's epilogue with
 /// shared-memory staging and 128-bit coalesced `uint4` loads and stores, the shared-expert MMA
-/// overlapping the second product (`down`) through Blackwell PDL.
+/// overlapping the second product (`down`) through Programmatic Dependent Launch (PDL).
 fn combines_shared(
     b: &Block<'_>,
     out: &Tensor,
@@ -1280,13 +1264,11 @@ fn topk_sort_bf16(
 /// Routed BF16 tile products over a step's routes sorted by `route` (their weights and
 /// [`Sorted`] maps), combined with the sigmoid-gated shared expert.
 ///
-/// A decode or verification step (`tokens <= 512`) starts the shared expert's Tensor-Core product
-/// beside the forward (`compute::start`) before `route` sorts the routes, so it runs on the SMs
-/// the sort leaves idle, waits for it between the two routed products (`gate_up` and `down`
-/// cannot share an SM, so the shared expert is done by then, and waiting there leaves `down` the
-/// direct PDL predecessor of the combine), and adds it in a zero-smem, 1-token-per-CTA coalesced
-/// `uint4` PDL combine. A larger prefill (`tokens > 512`) adds it in the fused
-/// `combine_shared_expert_large_bf16` kernel.
+/// When the shared expert's Tensor-Core grid fits within one hardware SM wave on the device, it
+/// starts beside the forward (`compute::start`) before `route` sorts the routes so it runs on SMs
+/// the sort leaves idle, completes by the end of `gate_up` (leaving `down` as the direct PDL
+/// predecessor of the combine), and adds into the routed products in a zero-smem coalesced `uint4`
+/// PDL combine. Larger grids add the shared expert in the fused `SHARED_EXPERT` combine kernel.
 fn tiles_combine_shared<W: Borrow<Tensor>>(
     b: &Block<'_>,
     out: &mut Tensor,
@@ -1295,20 +1277,29 @@ fn tiles_combine_shared<W: Borrow<Tensor>>(
     (width, hidden, shared_k): (usize, usize, usize),
     (tile, (cluster_rows, cluster_columns)): (usize, (usize, usize)),
 ) -> Result<()> {
-    // The shared expert's unrounded FP32 product, `[tokens, hidden]`, for a step that computes
-    // it beside the routed experts; the combine kernel reads whole 8-column vectors of it.
-    let mut shared_out = (tokens <= 512 && hidden.is_multiple_of(8))
+    // Select the 32-row tile when all tokens fit in a single 32-row MMA tile; otherwise use the
+    // 64-row coalesced-epilogue tile.
+    let (overlap_kernel, tile_rows) = if tokens <= 32 {
+        ("hlse_shared_expert_write_f32_32", 32)
+    } else {
+        ("hlse_shared_expert_write_f32_64", 64)
+    };
+    let grid_x = hidden.div_ceil(tile_rows);
+    let grid_y = tokens.div_ceil(tile_rows);
+    let shared_ctas = grid_x.saturating_mul(grid_y);
+    let fits_one_wave = crate::triton::multiprocessors().is_ok_and(|sms| shared_ctas <= sms);
+
+    // The shared expert's unrounded FP32 product, `[tokens, hidden]`, for a step that overlaps
+    // within one SM wave beside the routed experts; the combine reads whole 8-column vectors.
+    let mut shared_out = (fits_one_wave && hidden.is_multiple_of(8))
         .then(|| Tensor::temporary(&[tokens, hidden], DType::F32));
     let started = match &mut shared_out {
         Some(buf) => {
-            let (kernel, tile_rows) = match tokens {
-                0..=128 => ("hlse_shared_expert_write_f32_32", 32),
-                _ => ("hlse_shared_expert_write_f32_64", 64),
-            };
-            let module = compute::module(SHARED_OVERLAP, &[("KERNEL", Value::Text(kernel))])?;
+            let module =
+                compute::module(SHARED_OVERLAP, &[("KERNEL", Value::Text(overlap_kernel))])?;
             Some(compute::start(
                 &module,
-                Grid::new([hidden.div_ceil(tile_rows), tokens.div_ceil(tile_rows), 1]),
+                Grid::new([grid_x, grid_y, 1]),
                 vec![
                     Arg::Read(b.shared_gate),
                     Arg::Read(b.shared_up),
@@ -1373,16 +1364,10 @@ fn tiles_combine_shared<W: Borrow<Tensor>>(
     compute::launch(&gate_up, Grid::linear(1), &mut arguments)?;
     drop(permuted_to_token);
 
-    // For under-saturated batches (`tokens <= 128`), the shared expert finishes during `topk_sort`
-    // + `gate_up` (FC1), so joining here incurs zero wait and leaves `down` (FC2) as the direct
-    // PDL predecessor of `combine`. For saturated batches (`tokens > 128`, e.g. BS=64), joining
-    // after `down` avoids stalling FC2 while `shared_expert_write_f32_64` finishes concurrently.
-    let started = if tokens <= 128 {
-        started.map(compute::Started::wait).transpose()?;
-        None
-    } else {
-        started
-    };
+    // Because `started` is only launched when its grid fits inside a single hardware SM wave, it
+    // finishes during `topk_sort` + `gate_up`, leaving `down` as the direct PDL predecessor of
+    // `combine`.
+    started.map(compute::Started::wait).transpose()?;
 
     let mut products = Tensor::temporary(&[rows, hidden], DType::Bf16);
     let down = compute::module(DOWN, &constants)?;
@@ -1403,8 +1388,6 @@ fn tiles_combine_shared<W: Borrow<Tensor>>(
     compute::launch(&down, Grid::linear(1), &mut arguments)?;
     drop((gated, workspace, tile_to_expert, tile_to_limit));
     drop((permuted_to_expanded, padded, working));
-
-    started.map(compute::Started::wait).transpose()?;
 
     if let Some(buf) = &shared_out {
         let module = compute::module(

@@ -3044,7 +3044,7 @@ fn a_placement_needs_a_gpu_for_each_rank() {
     assert!(place(&ragged).is_err());
 }
 
-/// Host storage bound to the Grace of NUMA node 0, holding the `u32` matrix `tensor` of `rows`
+/// Host storage bound to NUMA node 0, holding the `u32` matrix `tensor` of `rows`
 /// rows of 4: one chunk per page, every chunk in host storage.
 fn hosted(tensor: &str, rows: u64) -> Storage {
     let mut held = storage(vec![matrix(tensor, rows)]);
@@ -3067,9 +3067,9 @@ fn link(source: LinkEnd, destination: LinkEnd, bytes_per_second: u64) -> LinkBan
     }
 }
 
-/// The Grace pool of GPUs `gpus`: both directions of each one's link to host storage, sharing
+/// The host-node pool of GPUs `gpus`: both directions of each one's link to host storage, sharing
 /// `bytes_per_second`.
-fn grace(gpus: &[usize], bytes_per_second: u64) -> crate::transfer::PoolBandwidth {
+fn host_node_pool(gpus: &[usize], bytes_per_second: u64) -> crate::transfer::PoolBandwidth {
     let links = gpus
         .iter()
         .flat_map(|&index| {
@@ -3088,22 +3088,22 @@ fn grace(gpus: &[usize], bytes_per_second: u64) -> crate::transfer::PoolBandwidt
         .collect();
     crate::transfer::PoolBandwidth {
         pool: crate::transfer::Pool {
-            kind: crate::transfer::PoolKind::Grace { numa_node: 0 },
+            kind: crate::transfer::PoolKind::HostNode { numa_node: 0 },
             links,
         },
         bytes_per_second,
     }
 }
 
-/// The two GPUs of one Grace restore their weights from its memory: 16,000 bytes each over links
-/// of 200 bytes per second, which alone take 80 s. The Grace's chip-to-chip interconnect carries
-/// both at 320 bytes per second together (GB200: 192-209 GB/s per GPU alone, 331-364 GB/s per
-/// Grace), so the copies take 32,000 / 320 = 100 s, and a plan that ignored the pool would
-/// promise 80 s. With a third GPU on another Grace holding both weights in device storage, the
+/// Two GPUs on one host NUMA node restore their weights from its memory: 16,000 bytes each over
+/// links of 200 bytes per second, which alone take 80 s. The shared host-node interconnect carries
+/// both at 320 bytes per second together, so the copies take 32,000 / 320 = 100 s, and a plan that
+/// ignored the pool would promise 80 s. With a third GPU on another host node holding both weights
+/// in device storage, the
 /// division reads over its NVLink egress (100 bytes per second) what the pool cannot carry in
 /// time: 32,000 / (320 + 100) s, the lower bound of the two budgets together.
 #[test]
-fn a_grace_pool_bounds_the_host_copies_of_both_its_gpus() {
+fn a_host_node_pool_bounds_the_host_copies_of_both_its_gpus() {
     let host_links = vec![
         link(LinkEnd::Host, LinkEnd::Device { gpu: gpu(0) }, 200),
         link(LinkEnd::Host, LinkEnd::Device { gpu: gpu(1) }, 200),
@@ -3127,7 +3127,7 @@ fn a_grace_pool_bounds_the_host_copies_of_both_its_gpus() {
     let alone = Manifest::compute(&request).unwrap();
     assert!((alone.makespan - 80.0).abs() < 1e-9, "{}", alone.makespan);
 
-    request.pools = vec![grace(&[0, 1], 320)];
+    request.pools = vec![host_node_pool(&[0, 1], 320)];
     let pooled = Manifest::compute(&request).unwrap();
     assert_fields_equal(&request, &apply(&request, &pooled));
     assert!(
@@ -3136,7 +3136,7 @@ fn a_grace_pool_bounds_the_host_copies_of_both_its_gpus() {
         pooled.makespan
     );
 
-    // GPU 2, on another Grace, holds both weights on the device.
+    // GPU 2, on another host node, holds both weights on the device.
     request.source.ranks.push(Rank {
         gpu: Some(gpu(2)),
         storages: vec![
@@ -3164,7 +3164,7 @@ fn a_grace_pool_bounds_the_host_copies_of_both_its_gpus() {
         .sum();
     assert!(
         from_host as f64 <= 320.0 * routed.makespan + 1e-6,
-        "{from_host} bytes cross the Grace in {} s",
+        "{from_host} bytes cross the host node in {} s",
         routed.makespan
     );
 }
@@ -3275,7 +3275,7 @@ fn a_placement_costs_the_time_through_the_pools_of_its_inbound_links() {
     let alone = Manifest::costs(&request).unwrap();
     assert!((alone.seconds[0][0] - 80.0).abs() < 1e-9, "{alone:?}");
 
-    request.pools = vec![grace(&[0], 100)];
+    request.pools = vec![host_node_pool(&[0], 100)];
     let pooled = Manifest::costs(&request).unwrap();
     assert!((pooled.seconds[0][0] - 160.0).abs() < 1e-9, "{pooled:?}");
 }
@@ -4297,7 +4297,7 @@ fn all_twelve_topology_edges_tp4_tep4_dp4_dep4_verify_and_reconstruct_bytes() {
         )
     };
 
-    let gb200_links = || {
+    let sample_links = || {
         let mut ls = Vec::new();
         for s in 0..4 {
             for d in 0..4 {
@@ -4316,7 +4316,7 @@ fn all_twelve_topology_edges_tp4_tep4_dp4_dep4_verify_and_reconstruct_bytes() {
         }
         ls
     };
-    let gb200_ends = || {
+    let sample_ends = || {
         (0..4)
             .map(|i| EndBandwidth {
                 end: LinkEnd::Device { gpu: gpu(i) },
@@ -4344,8 +4344,8 @@ fn all_twelve_topology_edges_tp4_tep4_dp4_dep4_verify_and_reconstruct_bytes() {
                         source: source.clone(),
                         target,
                         gpus: vec![gpu(g)],
-                        links: gb200_links(),
-                        ends: gb200_ends(),
+                        links: sample_links(),
+                        ends: sample_ends(),
                         task_ns: 0,
                         pools: Vec::new(),
                         rows: Vec::new(),
@@ -4374,8 +4374,8 @@ fn all_twelve_topology_edges_tp4_tep4_dp4_dep4_verify_and_reconstruct_bytes() {
                     source: source.clone(),
                     target,
                     gpus: (0..4).map(gpu).collect(),
-                    links: gb200_links(),
-                    ends: gb200_ends(),
+                    links: sample_links(),
+                    ends: sample_ends(),
                     task_ns: 0,
                     pools: Vec::new(),
                     rows: Vec::new(),

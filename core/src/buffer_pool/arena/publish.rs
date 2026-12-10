@@ -5,13 +5,13 @@ use vstd::prelude::*;
 use crate::collections::{DenseMap, FifoQueue};
 use crate::storage::{Location, Page};
 
-#[cfg(verus_keep_ghost)]
-use super::extents;
 use super::invariants::*;
 #[cfg(verus_keep_ghost)]
 use super::migrate::*;
 use super::types::*;
 use super::{Arenas, BlockId};
+#[cfg(verus_keep_ghost)]
+use super::{extents, unheld_monotone};
 
 verus! {
 
@@ -238,6 +238,7 @@ impl Arenas {
             old(self).publish_demand_counts.wf(),
             spec_publish_index_wf(base_q, base_pp, old(self).publish_demand_counts.map_view()),
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).view() == old(self).view(),
             final(self).outputs == old(self).outputs,
             final(self).pending == old(self).pending,
@@ -264,6 +265,7 @@ impl Arenas {
         while i < demands.len()
             invariant
                 0 <= i <= demands@.len(),
+                self.arenas@ == old(self).arenas@,
                 self.view() == old(self).view(),
                 self.outputs == old(self).outputs,
                 self.pending == old(self).pending,
@@ -347,6 +349,7 @@ impl Arenas {
                 &&& (!old(self).publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
             },
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).view() == old(self).view(),
             final(self).outputs == old(self).outputs,
             final(self).pending == old(self).pending,
@@ -369,6 +372,7 @@ impl Arenas {
         while i > 0
             invariant
                 0 <= i <= demands@.len(),
+                self.arenas@ == old(self).arenas@,
                 self.view() == old(self).view(),
                 self.outputs == old(self).outputs,
                 self.pending == old(self).pending,
@@ -455,6 +459,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::Publish { demands }),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         let ghost input = Input::Publish { demands };
@@ -655,6 +660,7 @@ impl Arenas {
                 final(self).publish_demand_counts.map_view(),
             ),
             migrating(pre, final(self).view()),
+            unheld_monotone(*old(self), *final(self)),
             forall|j: int| 0 <= j < final(move_fixed)@.len() ==> stated_fixity(final(self).view(), #[trigger] final(move_fixed)@[j], true),
     {
         let ghost c0 = self.view();
@@ -765,6 +771,7 @@ impl Arenas {
             forall|j: int| 0 <= j < move_fixed@.len() ==> stated_fixity(old(self).view(), #[trigger] move_fixed@[j], true),
             forall|j: int| 0 <= j < dealloc_pages@.len() ==> free_page(old(self).view(), #[trigger] dealloc_pages@[j]),
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).outputs.wf(),
             final(self).pending.wf(),
             final(self).pending_publishes.wf(),
@@ -891,6 +898,7 @@ impl Arenas {
                 0 <= k < ctx.1.len() && k < ctx.0.offsets@.len()
                     && breaks(ctx.2, #[trigger] ctx.1[k], ctx.0.offsets@[k]) ==> refused > 0,
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).wf(),
             spec_take(ctx.2, final(self).view(), Input::Answered(ctx.0)),
     {
@@ -903,6 +911,7 @@ impl Arenas {
         while ci < candidates_dealloc.len()
             invariant
                 0 <= ci <= candidates_dealloc@.len(),
+                self.arenas@ == old(self).arenas@,
                 self.view() == c,
                 spec_arenas_wf(c),
                 forall|j: int| 0 <= j < dealloc_pages@.len() ==> free_page(c, #[trigger] dealloc_pages@[j]),
@@ -972,6 +981,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(pre, final(self).view(), Input::Answered(ans)),
+            unheld_monotone(*old(self), *final(self)),
     {
         proof {
             reveal(spec_publish_index_wf);
@@ -1008,6 +1018,7 @@ impl Arenas {
                 self.names.wf(),
                 self.indices_wf(),
                 migrating(pre, self.view()),
+                unheld_monotone(*old(self), *self),
                 forall|j: int| 0 <= j < move_fixed@.len() ==> stated_fixity(self.view(), #[trigger] move_fixed@[j], true),
                 forall|k: int| 0 <= k < i && k < ans.offsets@.len()
                     && breaks(pre, #[trigger] demands@[k], ans.offsets@[k]) ==> refused > 0,
@@ -1142,6 +1153,7 @@ impl Arenas {
             final(self).view().arenas == old(self).view().arenas,
             final(self).view().flights == old(self).view().flights,
             final(self).view().retirements == old(self).view().retirements,
+            unheld_monotone(*old(self), *final(self)),
     {
         let k = page_key(page);
         if self.publish_demand_counts.find(&k).is_none() {

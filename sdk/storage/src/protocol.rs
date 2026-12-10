@@ -256,8 +256,6 @@ use crate::runtime::{Open, Opened};
 /// minimum units mapped by any other open session sharing the region (`peer_mapped_units`) and
 /// the total open session count (`sessions`) so a promoting successor never grows a shared region
 /// past what a still-open peer maps.
-/// In version 55 [`Request::Tail`] / [`Response::Tail`] reports the authoritative arena reach,
-/// pinned running reach, and unheld cached keys strictly past `bound_bytes` from the buffer pool.
 /// In version 56 a worker may release retention of specific keys directly without resending every
 /// still-retained key over the wire ([`Request::Unretain`]).
 /// In version 57 the server may delegate same-PID device-to-device buffer-pool import spans
@@ -271,13 +269,6 @@ pub const VERSIONS: service::Versions = service::Versions::new(56, 57);
 /// First storage protocol version supporting same-PID in-engine local copy delegation
 /// ([`Event::LocalCopy`] / [`Request::LocalCopyDone`]).
 pub const LOCAL_COPY_VERSION: u32 = 57;
-
-/// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
-/// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
-/// staging a host keeps for one peer on each end. 512 MiB holds nine handoffs of a 512-token
-/// prompt of Qwen3.6-35B-A3B (53.7 MB each), whose WRITE between two GB200 hosts takes about
-/// 41 ms, so a link at the rate of such handoffs keeps several in flight.
-pub const STAGING_BYTES: u64 = 512 << 20;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -625,8 +616,8 @@ pub enum Request {
     /// [`Response::Exposed`] once they are placed; refused when a range does not lie within its
     /// region, when a region is not storage of the deployment, when `write` names a read-only
     /// tensor, when a range holds blocks of a lend whose borrow is being revoked, when no
-    /// Transfer Server is connected, when the peer's live exposures and these would take more
-    /// than [`STAGING_BYTES`] of its staging on an end that already holds some, or when it
+    /// Transfer Server is connected, when the peer's live exposures and these would exceed the
+    /// server's configured `peer_staging_bytes` cap on an end that already holds some, or when it
     /// cannot place them. The peer's operations reach the places alone, never the ranges or
     /// another peer's staging. The places stay the exposure's until the peer ends it
     /// ([`Request::Unexpose`]) or its connection closes, the server revokes it (a borrow of
@@ -941,10 +932,6 @@ pub enum Request {
     /// authoritative segment table currently held by the buffer pool for the memory space of
     /// device region `region`. Responded with [`Response::Segments`].
     Segments { region: String },
-    /// From the connection that opened its engine's session, on the host (version 55): read the
-    /// authoritative reach, running reach, and unheld cached keys strictly past `bound_bytes` for
-    /// device region `region`. Responded with [`Response::Tail`].
-    Tail { region: String, bound_bytes: u64 },
     /// From an engine head (version 57): report completion of a delegated [`Event::LocalCopy`]
     /// task `number`. When `fallback` is true, the engine host could not resolve all spans in
     /// process and the server dispatches the same spans through the Transfer Server instead.
@@ -1220,14 +1207,6 @@ pub enum Response {
         #[serde(default)]
         sessions: Option<u32>,
     },
-    /// The authoritative arena reach, pinned running reach, and unheld cached keys strictly past
-    /// `bound_bytes` ([`Request::Tail`], version 55).
-    Tail {
-        reach_bytes: u64,
-        running_reach_bytes: u64,
-        #[serde(with = "compact_keys")]
-        unheld_keys: Vec<Key>,
-    },
     /// A [`Request::LocalCopyDone`] completion report was recorded (version 57).
     LocalCopyNoted,
     Error {
@@ -1477,7 +1456,7 @@ impl service::Message for ServerMessage {
 ///
 /// Encodes `N` 32-byte keys as a single `32 * N`-byte binary blob instead of `N` nested 32-element
 /// integer arrays, avoiding tens of millions of per-byte integer deserializations on large
-/// `Request::Holdings` / `Response::Tail` / `Request::Hits` frames without changing `Key`'s global
+/// `Request::Holdings` / `Request::Hits` frames without changing `Key`'s global
 /// `Serialize`/`Deserialize` representation.
 mod compact_keys {
     use std::fmt;
@@ -1833,15 +1812,6 @@ mod tests {
             assert_eq!(decode::<Request>(&wire).unwrap(), request);
         }
 
-        let tail = Response::Tail {
-            reach_bytes: 1 << 30,
-            running_reach_bytes: 1 << 29,
-            unheld_keys: sample.clone(),
-        };
-        let tail_wire = encode(&tail).unwrap();
-        assert!(tail_wire.len() < sample.len() * 32 + 256);
-        assert_eq!(decode::<Response>(&tail_wire).unwrap(), tail);
-
         // `Key`'s global `Serialize`/`Deserialize` (used by JSON, WAL, and manifests) stays
         // unchanged as a 32-element byte array.
         let global_key = sample[0];
@@ -1880,17 +1850,6 @@ mod tests {
             },
         }
 
-        #[derive(Serialize)]
-        #[serde(rename_all = "snake_case")]
-        enum RawResponse {
-            Tail {
-                reach_bytes: u64,
-                running_reach_bytes: u64,
-                #[serde(with = "serde_bytes")]
-                unheld_keys: Vec<u8>,
-            },
-        }
-
         for bad_len in [1_usize, 15, 31, 33, 63, 65] {
             let holdings = RawRequest::Holdings {
                 deployment: "d".to_owned(),
@@ -1911,14 +1870,6 @@ mod tests {
                 ],
             };
             let err = decode::<Request>(&encode(&hits).unwrap()).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-
-            let tail = RawResponse::Tail {
-                reach_bytes: 0,
-                running_reach_bytes: 0,
-                unheld_keys: vec![0xEF; bad_len],
-            };
-            let err = decode::<Response>(&encode(&tail).unwrap()).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
 

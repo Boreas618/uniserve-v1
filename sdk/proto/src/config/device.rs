@@ -361,35 +361,21 @@ impl TryFrom<BuilderConfigStated> for BuilderConfig {
     }
 }
 
-/// The peak host memory of one compile job of each toolchain, in bytes
-/// (`builder_config.peak_memory`): what a job reserves before it starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Optional per-toolchain host memory reservation overrides, in bytes
+/// (`builder_config.peak_memory`). When unset (`None`), the builder derives concurrency and
+/// memory budgets dynamically from host available memory rather than chip-specific estimates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PeakMemory {
-    /// A Triton job: the kernel's IR, its LLVM module and ptxas at once.
-    #[serde(with = "values::bytes")]
-    pub triton: u64,
-    /// A CuTe DSL job: the kernel traced in its interpreter, ptxas and the host link.
-    #[serde(with = "values::bytes")]
-    pub cute_dsl: u64,
-    /// A CUDA job: nvcc, cicc and ptxas over its translation units, `max_jobs` of them at once.
-    /// Multi-unit CUTLASS Blackwell packages (such as `fused-layers/qsa`, four translation units
-    /// compiled in parallel under the default `max_jobs = 4`) exceed 4 GiB in the CUDA front end
-    /// on GB200 with CUDA 13; 8 GiB leaves comfortable headroom for four concurrent units.
-    #[serde(with = "values::bytes")]
-    pub cuda: u64,
-}
-
-impl Default for PeakMemory {
-    /// 8 GiB for Triton, 10 GiB for the CuTe DSL, 8 GiB for CUDA.
-    fn default() -> Self {
-        const GIB: u64 = 1 << 30;
-        Self {
-            triton: 8 * GIB,
-            cute_dsl: 10 * GIB,
-            cuda: 8 * GIB,
-        }
-    }
+    /// Optional reservation for a Triton compile job.
+    #[serde(with = "values::optional_bytes")]
+    pub triton: Option<u64>,
+    /// Optional reservation for a CuTe DSL compile job.
+    #[serde(with = "values::optional_bytes")]
+    pub cute_dsl: Option<u64>,
+    /// Optional reservation for a CUDA compile job.
+    #[serde(with = "values::optional_bytes")]
+    pub cuda: Option<u64>,
 }
 
 /// The options a kernel generation captures the engines' CUDA graphs for: the buckets
@@ -578,13 +564,13 @@ impl TryFrom<crate::common::GraphOptions> for GraphOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
-    /// Time a job of a rank's worker may stay in flight before it is reported `Stalled`, which
-    /// fails the epoch: its worker group is replaced, and an update on trial rolls back. Every main
-    /// process's watchdog takes a change at its engine's next step values
-    /// ([`Tuning`](crate::config::Tuning)).
-    #[serde(with = "values::duration")]
+    /// Optional time a job of a rank's worker may stay in flight before it is reported `Stalled`,
+    /// which fails the epoch: its worker group is replaced, and an update on trial rolls back.
+    /// Every main process's watchdog takes a change at its engine's next step values
+    /// ([`Tuning`](crate::config::Tuning)). `None` leaves the watchdog bound unconfigured.
+    #[serde(with = "values::optional_duration")]
     #[reload(step)]
-    pub watchdog_timeout: Duration,
+    pub watchdog_timeout: Option<Duration>,
     /// How long the main processes of an epoch whose ranks span several hosts
     /// wait for one another as they start: the scheduler node for every peer's
     /// registration, a peer for the scheduler node's acceptance, and every
@@ -621,20 +607,18 @@ pub struct WorkerConfig {
     /// use them anew.
     #[reload(epoch)]
     pub standby_storage: StandbyStorage,
-    /// How often each main process states its metrics and each scheduler its statistics to the
-    /// daemon, each report covering the period since the last ([`DEFAULT_REPORT_PERIOD`] unless
-    /// stated). A change takes effect with the engine's next step values
-    /// ([`Tuning`](crate::config::Tuning)).
-    #[serde(with = "values::duration")]
+    /// Optional reporting interval for each main process's metrics and each scheduler's
+    /// statistics to the daemon. A change takes effect with the engine's next step values
+    /// ([`Tuning`](crate::config::Tuning)). `None` leaves the cadence to the runtime.
+    #[serde(with = "values::optional_duration")]
     #[reload(step)]
-    pub report_period: Duration,
-    /// The bytes, summed over a worker group's ranks, that the copies started with one batch may
-    /// move together beside its forward; a larger copy starts alone ([`DEFAULT_COPY_BUDGET`]
-    /// unless stated). Each batch carries the budget of the step that assembled it, so every
-    /// rank of a group starts the same copies with it, from the next step on.
-    #[serde(with = "values::bytes")]
+    pub report_period: Option<Duration>,
+    /// Optional per-step byte cap summed over a worker group's ranks for copies started alongside
+    /// a forward batch; a larger copy starts alone. When unset (`None`), the runtime derives the
+    /// copy budget dynamically from measured transfer bandwidth and step cadence.
+    #[serde(with = "values::optional_bytes")]
     #[reload(step)]
-    pub copy_budget: u64,
+    pub copy_budget: Option<u64>,
     /// The threads of a main process's host work: the width of its media pool, each with
     /// `host_queue_depth` tasks of room, and the threads a conversion of a request's condition
     /// media shares its work over. Half the CPUs the process may run on (its affinity mask within
@@ -650,8 +634,8 @@ pub struct WorkerConfig {
     /// Check every device operation of the engine processes against the device interface's
     /// model as it is made (`platform::trace::check_device_interface`): the live ledger over the
     /// Verus `DeviceModel`, in the mode that reports. A refused operation goes on; the process
-    /// counts it and keeps its first ones, which its metrics state and the gate
-    /// `tools/verification/device/scripts/live_gate.py` reads. A process starts its ledger before
+    /// counts it and keeps its first ones, which its metrics state and the native `hlse live-gate`
+    /// check reads. A process starts its ledger before
     /// its first device operation, so a change starts a new epoch.
     #[reload(epoch)]
     pub device_check: bool,
@@ -660,12 +644,12 @@ pub struct WorkerConfig {
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
-            watchdog_timeout: DEFAULT_WATCHDOG_TIMEOUT,
+            watchdog_timeout: None,
             join_timeout: DEFAULT_JOIN_TIMEOUT,
             standby: false,
             standby_storage: StandbyStorage::Auto,
-            report_period: DEFAULT_REPORT_PERIOD,
-            copy_budget: DEFAULT_COPY_BUDGET,
+            report_period: None,
+            copy_budget: None,
             host_threads: None,
             host_queue_depth: positive(DEFAULT_HOST_QUEUE_DEPTH),
             device_check: false,
@@ -778,31 +762,10 @@ impl TryFrom<SanitizerConfigStated> for SanitizerConfig {
     }
 }
 
-/// How often the engine's processes and schedulers report, when the deployment states no period
-/// (`worker_config.report_period`): a second, the interval of the daemon's metrics and of the
-/// step times the interference guard compares (`update_config.transfer_slowdown`).
-pub const DEFAULT_REPORT_PERIOD: Duration = Duration::from_secs(1);
-
-/// The bytes a batch's copies may move together, summed over a worker group's ranks, when the
-/// deployment states no budget (`worker_config.copy_budget`): 512 MiB. Host storage fed a GB200
-/// GPU at 209 GB/s in the Transfer Server's interference measurement (`docs/configuration.md`
-/// under `transfer_slowdown`), so the budget is at most 2.6 ms of copying on one device of that
-/// host, an eighth of the measurement's 20.5 ms decode step, in which copies from host storage at
-/// a quarter of the link's bandwidth slowed the steps by 2% and at a sixteenth by none. A host
-/// of another link bandwidth or step time states its own.
-pub const DEFAULT_COPY_BUDGET: u64 = 512 << 20;
-
 /// The tasks one thread of the media pool has room for when the deployment states none
 /// (`worker_config.host_queue_depth`): four, a pipelining depth that keeps tasks queued behind
 /// the one each thread runs, so a thread takes its next task without waiting for a step.
 pub const DEFAULT_HOST_QUEUE_DEPTH: usize = 4;
-
-/// How long a job may stay in flight before it is reported stalled and its worker group is
-/// replaced, when the deployment states no bound (`worker_config.watchdog_timeout`): two and a half
-/// minutes, a policy bound above the longest step a served model takes (a denoising step of the
-/// longest video, a prefill of the longest prompt) and below what an operator waits before
-/// replacing a stuck group by hand.
-pub const DEFAULT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// How long the main processes of a multi-host epoch wait for one another as they start, when the
 /// deployment states no bound (`worker_config.join_timeout`): five minutes, a policy bound above

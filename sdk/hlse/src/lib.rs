@@ -140,6 +140,32 @@ pub trait Checkpointable {
     }
 }
 
+/// Encodes versioned soft-state payload `value` under a 4-byte `tag` and `version` header for
+/// [`Checkpointable::save`].
+pub fn encode_checkpoint<T: serde::Serialize>(tag: [u8; 4], version: u8, value: &T) -> Vec<u8> {
+    let Ok(payload) = abi::encode(value) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.extend_from_slice(&tag);
+    out.push(version);
+    out.extend_from_slice(&payload);
+    out
+}
+
+/// Decodes a versioned soft-state payload produced by [`encode_checkpoint`], returning `None` on
+/// mismatched tag, mismatched version, or malformed bytes.
+pub fn decode_checkpoint<T: serde::de::DeserializeOwned>(
+    tag: [u8; 4],
+    version: u8,
+    bytes: &[u8],
+) -> Option<T> {
+    if bytes.len() < 5 || bytes[..4] != tag || bytes[4] != version {
+        return None;
+    }
+    abi::decode(&bytes[5..]).ok()
+}
+
 mod boundary {
     //! Serializable domain value types exchanged across the base/package boundary and
     //! re-exported at each type's canonical public module.
@@ -277,6 +303,10 @@ mod boundary {
         /// `slab`'s cells) reads them the first time it names the arena, both to size its cells
         /// and to adopt held pages at their aligned slot size.
         pub pages: Vec<(u64, u64)>,
+        /// Backing allocation granularity of this arena in bytes, queried from the device/OS
+        /// runtime (`0` when unspecified by the host).
+        #[serde(default)]
+        pub granularity: u64,
     }
 
     /// A page's place: its arena and its bytes there.

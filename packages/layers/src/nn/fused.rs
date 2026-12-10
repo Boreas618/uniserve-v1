@@ -92,9 +92,8 @@ pub fn ar_grn_direct_publish_mode(axis: Axis, tokens: usize, hidden: usize) -> R
     Ok(0)
 }
 
-/// Whether the active device is a Blackwell-family (`sm_10x`, `major == 10`) GPU that supports
-/// the fused SM10x decoder layer modules. Returns `false` when no GPU device is attached (e.g.
-/// CPU-only runs).
+/// Whether the active device is an SM10x (`major == 10`) GPU that supports the fused SM10x
+/// decoder layer modules. Returns `false` when no GPU device is attached (e.g. CPU-only runs).
 pub(super) fn supports_sm10x() -> bool {
     compute::properties().is_ok_and(|properties| properties.capability.0 == 10)
 }

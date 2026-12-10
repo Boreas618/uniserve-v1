@@ -94,7 +94,7 @@ fn arena_records_round_trip() {
         },
         Request::Instance,
         Request::Lease { arena: 3 },
-        Request::Resize {
+        Request::SetTarget {
             arena: 3,
             bytes: 8_523_776_000,
         },
@@ -173,8 +173,12 @@ fn arena_records_round_trip() {
         },
         Completion::Shortage {
             owner: Some(OwnerId(4)),
+            rollback_pages: vec![page],
         },
-        Completion::Shortage { owner: None },
+        Completion::Shortage {
+            owner: None,
+            rollback_pages: Vec::new(),
+        },
         Completion::Resized { bytes: 1 << 33 },
         Completion::Taken {
             blocks: vec![vec![page], vec![page, page]],
