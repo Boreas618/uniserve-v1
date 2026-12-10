@@ -12,10 +12,7 @@ use super::handle::{
 };
 use super::physical::PhysicalAllocation;
 use super::range::{VirtualRange, create_local_allocation, grant_devices};
-use super::release::{
-    ReleasedItem, ReleasedSegments, coalesce_access_runs, coalesce_unmap_runs_indexed,
-    defer_backing,
-};
+use super::release::{ReleasedItem, ReleasedSegments, defer_backing};
 use crate::driver::{Driver, driver};
 use crate::regions::Region;
 use crate::{
@@ -507,8 +504,8 @@ pub struct DualMapAbort {
     indices: Vec<usize>,
 }
 
-/// Pre-authorized unmap work prepared under a brief [`DualMapping`] lock so coalesced `cuMemUnmap`
-/// driver calls execute completely outside the mapping mutex.
+/// Pre-authorized unmap work prepared under a brief [`DualMapping`] lock so per-segment
+/// `cuMemUnmap` driver calls execute completely outside the mapping mutex.
 #[must_use]
 pub struct DualUnmapPlan {
     device: DeviceId,
@@ -579,7 +576,7 @@ struct DualMoveSource {
     rw_region: Option<Region>,
 }
 
-/// Pre-authorized range-migration plan prepared under a brief [`DualMapping`] lock so coalesced
+/// Pre-authorized range-migration plan prepared under a brief [`DualMapping`] lock so per-segment
 /// `cuMemUnmap`, `cuMemMap`, `cuMemSetAccess`, and any rollback remap execute completely outside
 /// the mapping mutex.
 #[must_use]
@@ -657,13 +654,6 @@ struct PendingMap {
     reservation: Option<crate::private::PrivateReservation>,
 }
 
-/// One coalesced contiguous run of segments targeted by [`DualMapping::protect_segments`].
-struct ProtectRun {
-    offset: usize,
-    bytes: usize,
-    members: Vec<(usize, usize, usize, Protection)>,
-}
-
 /// Validated entry ready for [`DualMapping::map_segments_in_context`] in ascending kernel-offset
 /// order, carrying its caller `order` so rollback restores the exact input vector.
 struct PlannedMap {
@@ -676,7 +666,7 @@ struct PlannedMap {
 }
 
 /// Staged entry whose driver mappings and `PermissionMap` regions succeeded, awaiting final
-/// coalesced access grants before committing into `DualMapping::segments`.
+/// per-segment access grants before committing into `DualMapping::segments`.
 struct StagedMap {
     order: usize,
     index: usize,
@@ -1822,7 +1812,7 @@ impl DualMapping {
         }
     }
 
-    /// Maps a batch of `(index, slabs)` entries in one context entry, coalescing contiguous
+    /// Maps a batch of `(index, slabs)` entries in one context entry, issuing per-segment
     /// `cuMemSetAccess` grants on both `kernel_range` and `rw_range`, with zero `cuMemCreate` /
     /// `cuMemImport` calls and `offset = 0` per slab.
     ///
@@ -1907,7 +1897,7 @@ impl DualMapping {
     }
 
     /// Maps every `(index, descriptor)` in `imports` in one context entry, using parallel
-    /// descriptor import for large pools and coalescing contiguous `cuMemSetAccess` grants on both
+    /// descriptor import for large pools and per-segment `cuMemSetAccess` grants on both
     /// `kernel_range` and `rw_range`.
     ///
     /// Transactionally imports every descriptor before mapping any segment and unwinds all partial
@@ -1938,14 +1928,14 @@ impl DualMapping {
         self.release_segments(&[index])
     }
 
-    /// Unmaps every mapped segment in `indices` in one context entry using coalesced
+    /// Unmaps every mapped segment in `indices` in one context entry using per-segment
     /// `cuMemUnmap` calls per alias and releases their physical handles synchronously. Unmapped or
     /// [`SegmentKind::Guard`] segments in `indices` are no-ops once bounds are checked.
     pub fn release_segments(&mut self, indices: &[usize]) -> Result<()> {
         self.take_release_segments(indices)?.release()
     }
 
-    /// Unmaps every mapped segment in `indices` in one context entry using coalesced
+    /// Unmaps every mapped segment in `indices` in one context entry using per-segment
     /// `cuMemUnmap` calls per alias and returns their detached physical handles in a
     /// [`ReleasedSegments`] batch so callers can run `cuMemRelease` outside the mapping mutex.
     /// Unmapped or [`SegmentKind::Guard`] segments in `indices` are no-ops once bounds are
@@ -1963,8 +1953,8 @@ impl DualMapping {
 
     /// Migrates `count` contiguous mapped segments `[src_start, src_start + count)` directly into
     /// unmapped segments `[dst_start, dst_start + count)` in LIFO tail order using one context
-    /// entry, one coalesced `cuMemUnmap` per alias, and one coalesced `cuMemSetAccess` per alias
-    /// (zero physical HBM allocation/deallocation churn).
+    /// entry and per-segment `cuMemUnmap` and `cuMemSetAccess` calls per alias (zero physical HBM
+    /// allocation/deallocation churn).
     ///
     /// On a destination mapping or access-grant failure, restores all physical handles back to
     /// `[src_start, src_start + count)` so handles are never silently dropped.
@@ -1991,7 +1981,7 @@ impl DualMapping {
     }
 
     /// Unmaps `count` contiguous mapped segments `[start, start + count)` in one context entry
-    /// with coalesced `cuMemUnmap` and parks their physical handles in the free pool.
+    /// with per-segment `cuMemUnmap` calls and parks their physical handles in the free pool.
     ///
     /// `reverse = true` pushes in LIFO tail-retirement order (`start + count - 1` down to `start`);
     /// `reverse = false` pushes in ascending slot order (`start` up to `start + count - 1`).
@@ -2011,8 +2001,9 @@ impl DualMapping {
 
     /// Extracts the parked physical handles at `parked_indices` (distinct pre-operation indices
     /// into `self.parked`, in exact mapping order) and maps them into contiguous unmapped segments
-    /// `[start, start + parked_indices.len())` in one context entry with one coalesced
-    /// `cuMemSetAccess` per alias, preserving the relative order of all remaining parked handles.
+    /// `[start, start + parked_indices.len())` in one context entry with per-segment
+    /// `cuMemSetAccess` calls per alias, preserving the relative order of all remaining parked
+    /// handles.
     ///
     /// On any mapping or access-grant failure, every selected handle is restored to its exact
     /// pre-call position in `self.parked` (`DriverHostStateSync`, `NoHandleLeak`).
@@ -2158,14 +2149,13 @@ impl DualMapping {
 
     /// Changes the kernel-facing access protection of every mapped [`SegmentKind::ReadWrite`]
     /// segment in `indices` in one context entry, authorized through the permission map under
-    /// `quiet` and coalescing contiguous mapped runs into a single `cuMemSetAccess` call per run
-    /// so freezing/thawing a multi-GiB arena during `"trial"` mode avoids per-segment driver
-    /// overhead.
+    /// `quiet` and issuing `cuMemSetAccess` at natural single-segment granularity so foreground
+    /// serving collectives interleave cleanly across multi-GiB arenas.
     ///
     /// Validates every index before issuing any driver call: refuses out-of-range, unmapped,
-    /// [`SegmentKind::Guard`], and [`SegmentKind::DualReadOnly`] segments. If a later run fails
-    /// after earlier runs succeeded, reverts the earlier runs and updates `kernel_protection` for
-    /// any segment whose driver protection remains changed.
+    /// [`SegmentKind::Guard`], and [`SegmentKind::DualReadOnly`] segments. If a later segment
+    /// fails after earlier segments succeeded, reverts the earlier segments and updates
+    /// `kernel_protection` for any segment whose driver protection remains changed.
     pub fn protect_segments(
         &mut self,
         indices: &[usize],
@@ -2200,25 +2190,6 @@ impl DualMapping {
         selected.sort_unstable_by_key(|&(offset, ..)| offset);
         selected.dedup_by_key(|entry| entry.0);
 
-        let mut runs: Vec<ProtectRun> = Vec::new();
-        for &item in &selected {
-            let (offset, bytes, _, _) = item;
-            match runs.last_mut() {
-                Some(run)
-                    if run.offset.checked_add(run.bytes) == Some(offset)
-                        && run.bytes.checked_add(bytes).is_some() =>
-                {
-                    run.bytes += bytes;
-                    run.members.push(item);
-                }
-                _ => runs.push(ProtectRun {
-                    offset,
-                    bytes,
-                    members: vec![item],
-                }),
-            }
-        }
-
         let regions: Vec<&Region> = selected
             .iter()
             .map(|&(_, _, index, _)| {
@@ -2235,25 +2206,32 @@ impl DualMapping {
         let rebind_result = Region::rebind_many(&regions, quiet, || {
             let context = PrimaryContext::retain(self.table.device)?;
             let _guard = context.enter()?;
-            for (applied_runs, run) in runs.iter().enumerate() {
+            // Issue `cuMemSetAccess` at natural single-segment granularity (releasing
+            // `driver_gate` between segments) so multi-segment protection changes never stall
+            // foreground `collective_submit`.
+            for (applied_count, &(offset, bytes, _, _)) in selected.iter().enumerate() {
+                if bytes == 0 {
+                    continue;
+                }
                 if let Err(error) = grant_devices(
-                    self.table.kernel_address + run.offset as u64,
-                    run.bytes,
+                    self.table.kernel_address + offset as u64,
+                    bytes,
                     &self.table.access,
                     protection,
                 ) {
-                    for applied in &runs[..applied_runs] {
-                        for &(seg_off, seg_bytes, idx, old_prot) in &applied.members {
-                            if grant_devices(
-                                self.table.kernel_address + seg_off as u64,
-                                seg_bytes,
-                                &self.table.access,
-                                old_prot,
-                            )
-                            .is_err()
-                            {
-                                stuck_changed.push((idx, seg_off));
-                            }
+                    for &(seg_off, seg_bytes, idx, old_prot) in &selected[..applied_count] {
+                        if seg_bytes == 0 {
+                            continue;
+                        }
+                        if grant_devices(
+                            self.table.kernel_address + seg_off as u64,
+                            seg_bytes,
+                            &self.table.access,
+                            old_prot,
+                        )
+                        .is_err()
+                        {
+                            stuck_changed.push((idx, seg_off));
                         }
                     }
                     return Err(error);
@@ -2387,7 +2365,7 @@ impl DualMapping {
 }
 
 /// Standalone transactional batch mapper over pre-validated `(DualSlotTarget, PendingMap)` pairs,
-/// executing `PermissionMap` region registration, `cuMemMap`, and coalesced `cuMemSetAccess`
+/// executing `PermissionMap` region registration, `cuMemMap`, and per-segment `cuMemSetAccess`
 /// completely outside any [`DualMapping`] mutex.
 ///
 /// Unwinds every mapped alias and region on error and returns every caller [`PendingMap`] in exact
@@ -2543,29 +2521,33 @@ fn map_targets_in_context(
         return Err((error, unwind(staged, Some((order, entry)), iter)));
     }
 
-    let kernel_runs = coalesce_access_runs(
-        staged
-            .iter()
-            .map(|item| (item.kernel_offset, item.bytes, item.protection)),
-    );
+    // Grant access at natural single-segment physical VMM granularity (matching `cuMemMap` /
+    // `cuMemRelease` symmetry) instead of coalescing across segments so every `cuMemSetAccess`
+    // releases `driver_gate` after one segment and lets live `collective_submit` preempt.
     let mut rw_mapped: Vec<(usize, usize)> = staged
         .iter()
-        .filter_map(|item| item.rw_target.map(|(rw_off, _)| (rw_off, item.bytes)))
+        .filter_map(|item| {
+            (item.bytes > 0)
+                .then(|| item.rw_target.map(|(rw_off, _)| (rw_off, item.bytes)))
+                .flatten()
+        })
         .collect();
-    for (offset, bytes, protection) in kernel_runs {
-        if let Err(error) = grant_devices(kernel_address + offset as u64, bytes, access, protection)
-        {
+    for item in &staged {
+        if item.bytes == 0 {
+            continue;
+        }
+        if let Err(error) = grant_devices(
+            kernel_address + item.kernel_offset as u64,
+            item.bytes,
+            access,
+            item.protection,
+        ) {
             return Err((error, unwind(staged, None, iter)));
         }
     }
     if let Some(rw_base) = rw_address {
-        rw_mapped.sort_by_key(|&(offset, _)| offset);
-        let rw_runs = coalesce_access_runs(
-            rw_mapped
-                .into_iter()
-                .map(|(offset, bytes)| (offset, bytes, ())),
-        );
-        for (offset, bytes, ()) in rw_runs {
+        rw_mapped.sort_unstable_by_key(|&(offset, _)| offset);
+        for (offset, bytes) in rw_mapped {
             if let Err(error) = grant_devices(
                 rw_base + offset as u64,
                 bytes,
@@ -2580,44 +2562,57 @@ fn map_targets_in_context(
     Ok(staged)
 }
 
-/// Executes coalesced `cuMemUnmap` runs per alias outside any [`DualMapping`] mutex.
+/// Executes per-segment `cuMemUnmap` operations per alias outside any [`DualMapping`] mutex,
+/// acquiring and releasing `driver_gate` around each individual physical segment so foreground
+/// `collective_submit` preempts between segments rather than waiting behind a monolithic
+/// multi-GiB unmap.
 fn execute_unmap_spans(
     driver: &Driver,
     count: usize,
     rw_spans: Vec<(u64, usize, usize)>,
     kernel_spans: Vec<(u64, usize, usize)>,
 ) -> (Result<()>, Vec<bool>, Vec<bool>) {
+    execute_unmap_spans_with(count, rw_spans, kernel_spans, |addr, bytes| {
+        // SAFETY: `[addr, addr + bytes)` is one mapped segment owned by this mapping.
+        driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap")
+    })
+}
+
+/// Runs `unmap` once per non-empty segment in ascending address order (first `rw_spans`, then
+/// `kernel_spans`) with a dedicated `driver_gate::enter_driver_op("cuMemUnmap")` guard around
+/// every segment.
+fn execute_unmap_spans_with(
+    count: usize,
+    mut rw_spans: Vec<(u64, usize, usize)>,
+    mut kernel_spans: Vec<(u64, usize, usize)>,
+    mut unmap: impl FnMut(u64, usize) -> Result<()>,
+) -> (Result<()>, Vec<bool>, Vec<bool>) {
     let mut rw_unmapped = vec![false; count];
     let mut kernel_unmapped = vec![false; count];
     let mut unmap_result = Ok(());
 
-    for (rw_addr, bytes, tags) in coalesce_unmap_runs_indexed(rw_spans) {
+    rw_spans.retain(|&(_, bytes, _)| bytes > 0);
+    rw_spans.sort_unstable_by_key(|&(addr, _, _)| addr);
+    for (rw_addr, bytes, pos) in rw_spans {
         let res = {
             let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-            // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
-            driver.check(unsafe { driver.mem_unmap(rw_addr, bytes) }, "cuMemUnmap")
+            unmap(rw_addr, bytes)
         };
         if res.is_ok() {
-            for pos in tags {
-                rw_unmapped[pos] = true;
-            }
+            rw_unmapped[pos] = true;
         }
         unmap_result = unmap_result.and(res);
     }
 
-    for (kernel_addr, bytes, tags) in coalesce_unmap_runs_indexed(kernel_spans) {
+    kernel_spans.retain(|&(_, bytes, _)| bytes > 0);
+    kernel_spans.sort_unstable_by_key(|&(addr, _, _)| addr);
+    for (kernel_addr, bytes, pos) in kernel_spans {
         let res = {
             let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-            // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
-            driver.check(
-                unsafe { driver.mem_unmap(kernel_addr, bytes) },
-                "cuMemUnmap",
-            )
+            unmap(kernel_addr, bytes)
         };
         if res.is_ok() {
-            for pos in tags {
-                kernel_unmapped[pos] = true;
-            }
+            kernel_unmapped[pos] = true;
         }
         unmap_result = unmap_result.and(res);
     }
@@ -2885,7 +2880,7 @@ impl DualUnmapPlan {
         }
     }
 
-    /// Executes coalesced `cuMemUnmap` runs for every alias in this plan completely outside any
+    /// Executes per-segment `cuMemUnmap` calls for every alias in this plan completely outside any
     /// [`DualMapping`] mutex.
     pub fn execute(self) -> DualUnmapOutcome {
         let count = self.authorized.len();
@@ -3996,5 +3991,130 @@ mod tests {
         assert!(!table.segments[1].in_flight && !table.segments[5].in_flight);
 
         let _ = table.drain_for_drop();
+    }
+
+    #[test]
+    fn execute_unmap_spans_runs_per_segment_without_coalescing_and_tracks_partial_errors() {
+        use std::sync::{Arc, Barrier};
+
+        // Contiguous `rw` and `kernel` spans passed out of order plus zero-byte spans must never
+        // be coalesced into monolithic multi-segment `cuMemUnmap` calls: each physical segment
+        // executes individually in ascending address order under its own `driver_gate` guard.
+        let rw_spans = vec![
+            (0x3000, 0x1000, 2),
+            (0x1000, 0x1000, 0),
+            (0x4000, 0, 3),
+            (0x2000, 0x1000, 1),
+        ];
+        let kernel_spans = vec![
+            (0x1_3000, 0x1000, 3),
+            (0x1_1000, 0x1000, 1),
+            (0x1_2000, 0x1000, 2),
+            (0x1_0000, 0x1000, 0),
+        ];
+        let mut observed = Vec::new();
+        let (result, rw_unmapped, kernel_unmapped) =
+            execute_unmap_spans_with(4, rw_spans, kernel_spans, |addr, bytes| {
+                observed.push((addr, bytes));
+                if addr == 0x1_2000 {
+                    Err(Error::invalid("injected segment unmap error"))
+                } else {
+                    Ok(())
+                }
+            });
+
+        assert!(result.is_err());
+        assert_eq!(
+            observed,
+            vec![
+                (0x1000, 0x1000),
+                (0x2000, 0x1000),
+                (0x3000, 0x1000),
+                (0x1_0000, 0x1000),
+                (0x1_1000, 0x1000),
+                (0x1_2000, 0x1000),
+                (0x1_3000, 0x1000),
+            ]
+        );
+        assert_eq!(rw_unmapped, vec![true, true, true, false]);
+        assert_eq!(kernel_unmapped, vec![true, true, false, true]);
+
+        // Verify a per-segment unmap holds `driver_gate` Side B while executing (blocking
+        // concurrent Side-A `collective_submit` until the segment exits) and releases it on exit.
+        // Complete every barrier handshake and thread join BEFORE asserting so a failure can never
+        // leave a helper thread holding `driver_gate`.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        let enter_seg = Arc::new(Barrier::new(2));
+        let leave_seg = Arc::new(Barrier::new(2));
+        let enter_bg = Arc::clone(&enter_seg);
+        let leave_bg = Arc::clone(&leave_seg);
+        let unmapper = std::thread::spawn(move || {
+            execute_unmap_spans_with(1, vec![(0x1000, 0x1000, 0)], Vec::new(), |_addr, _bytes| {
+                enter_bg.wait();
+                leave_bg.wait();
+                Ok(())
+            })
+        });
+
+        enter_seg.wait();
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let side_a_entered = Arc::new(AtomicBool::new(false));
+        let s_bg = Arc::clone(&started);
+        let a_bg = Arc::clone(&side_a_entered);
+        let side_a = std::thread::spawn(move || {
+            {
+                let mut ready = s_bg.0.lock().unwrap();
+                *ready = true;
+                s_bg.1.notify_all();
+            }
+            crate::driver_gate::enter_collective_submit();
+            a_bg.store(true, Ordering::Release);
+            crate::driver_gate::exit_collective_submit();
+        });
+        {
+            let mut ready = started.0.lock().unwrap();
+            while !*ready {
+                ready = started.1.wait(ready).unwrap();
+            }
+        }
+        let entered_while_unmapping = side_a_entered.load(Ordering::Acquire);
+        leave_seg.wait();
+        let (res, rw, kern) = unmapper
+            .join()
+            .expect("per-segment unmap thread must not panic");
+        side_a
+            .join()
+            .expect("Side-A collective_submit thread must not panic");
+        assert!(res.is_ok());
+        assert_eq!(rw, vec![true]);
+        assert_eq!(kern, vec![false]);
+        assert!(!entered_while_unmapping);
+        assert!(side_a_entered.load(Ordering::Acquire));
+
+        // Concurrent 32-round stress: contiguous multi-segment unmaps and foreground Side-A
+        // `collective_submit` interleave cleanly with zero deadlock.
+        let start = Arc::new(Barrier::new(2));
+        let start_bg = Arc::clone(&start);
+        let stress_bg = std::thread::spawn(move || {
+            start_bg.wait();
+            for _ in 0..32 {
+                let spans: Vec<(u64, usize, usize)> = (0..8)
+                    .map(|i| (0x10_0000 + (i as u64) * 0x1000, 0x1000, i))
+                    .collect();
+                let (res, _, kern) = execute_unmap_spans_with(8, Vec::new(), spans, |_, _| Ok(()));
+                assert!(res.is_ok());
+                assert!(kern.iter().all(|&done| done));
+            }
+        });
+        start.wait();
+        for _ in 0..32 {
+            crate::driver_gate::enter_collective_submit();
+            crate::driver_gate::exit_collective_submit();
+        }
+        stress_bg
+            .join()
+            .expect("concurrent VMM unmap stress must succeed");
     }
 }
