@@ -23,7 +23,7 @@
 use std::fs::File;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::sync::{Arc, OnceLock};
 
 use reqwest::header::{ACCEPT, LOCATION};
@@ -370,13 +370,13 @@ fn embedded_v4(address: Ipv6Addr) -> Option<Ipv4Addr> {
 
 /// A new anonymous memory file that may be sealed.
 fn memory_file() -> std::io::Result<File> {
-    service::sealable_memfd(c"hlse-media")
+    service::shm::anonymous(c"hlse-media", None)
 }
 
 /// Seals `file` against writes, size changes and further seals, as a medium that crosses a
 /// process boundary must be before its reader maps it (`proto::MappedMedia::map`).
 fn seal(file: &File) -> std::io::Result<()> {
-    service::seal_memfd(file.as_fd())
+    service::shm::seal(file)
 }
 
 #[cfg(test)]

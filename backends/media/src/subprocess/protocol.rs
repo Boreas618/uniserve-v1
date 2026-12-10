@@ -163,8 +163,8 @@ pub(crate) fn seal_from_writer(
     len: usize,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<OwnedFd> {
-    let mut file =
-        service::shm::anonymous(len).map_err(|error| Error::io("allocating media memfd", error))?;
+    let mut file = service::shm::anonymous(c"hlse-media", Some(len))
+        .map_err(|error| Error::io("allocating media memfd", error))?;
     write(&mut file).map_err(|error| Error::io("writing media memfd", error))?;
     service::shm::seal(&file).map_err(|error| Error::io("sealing media memfd", error))?;
     Ok(file.into())
