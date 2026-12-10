@@ -89,9 +89,9 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
         service::msgpack::decode(&encoded).context("decoding the sanitizer specification")?;
     let turnstile = spec
         .turnstile_fd
-        .map(|fd| TurnstileClient::from_inherited(fd, spec.turnstile_event_fd))
+        .map(TurnstileClient::from_inherited)
         .transpose()
-        .context("attaching to parent GPU gang-window turnstile")?
+        .context("attaching to parent GPU idle gate")?
         .map(Arc::new);
     if let Some(supported) = spec.multicast_probed {
         let devices: Vec<platform::DeviceId> = spec

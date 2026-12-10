@@ -1,13 +1,14 @@
 //! Epoch transition lifecycle: drain, segment release, transfer sessions, pre-copy beside a
 //! serving predecessor, and promotion opening.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use crossbeam_channel::{Receiver, Sender};
 use proto::config::ParallelConfig;
 use proto::request::MigrationCause;
+use storage::runtime::GroupId;
 
 use super::dual_arena::{
     dual_mutable_regions, dual_pairs, region_segment_table, try_rehome_unmapped_ro_tail,
@@ -18,12 +19,9 @@ use super::rpc::{
     scheduler_of, session, stopped, unshared_kv_units,
 };
 use crate::process::topology::binding::{Released, WeightBinding};
+use crate::scheduler::prefix_seed::PinnedSharedPrefix;
 use crate::scheduler::{self, Message};
 use crate::storage::client::StorageClient;
-
-/// Target byte batch per rank when [`precopy_beside`] grows an unshared cross-layout target arena
-/// to cover exact `Completion::Owners` demand before pre-copy begins.
-const PRECOPY_GROW_BATCH_BYTES: u64 = 512 << 20;
 
 /// Starts the drain of every scheduler: each admits nothing
 /// new from here on, ends its waiting requests as migratable at once and its running ones by
@@ -458,62 +456,84 @@ pub(crate) fn ready_promotion(
     opening.growth_ms = elapsed_ms(began);
 
     let began = Instant::now();
-    precopy_beside(schedulers, head, binding, epoch)
-        .context("pre-copying the predecessor's running requests")?;
-    let (deployment, has_unshared_kv) = {
-        let (open, opened) = session(head)?;
-        let dual_mutable = dual_mutable_regions(&open);
-        let mut ro_kv = kv_regions(&open)
-            .into_iter()
-            .filter(|index| !dual_mutable.contains(index))
-            .peekable();
-        // Seed whenever at least one read-only/unsplit device KV region holds no segments from a
-        // predecessor epoch (covers both full cross-layout switches like `TP4 <-> TP2`/`EP4`/`TP8`
-        // and DP scale-outs where newly added replicas open fresh arenas beside shared ones; pure
-        // same-layout epochs inherit every `ro_kv` region and skip seeding immediately).
-        let unshared = ro_kv.peek().is_some()
-            && ro_kv.any(|index| {
-                !opened
-                    .segments
-                    .get(index)
-                    .is_some_and(|segs| segs.iter().any(|(seg, ..)| seg.epoch != epoch))
-            });
-        (head.deployment().to_owned(), unshared)
-    };
+    // Phase 1: resize all unshared KV regions to their already-granted initial segments so target
+    // schedulers know their initial capacity before shared-prefix seeding or pre-copy begins.
+    let (unshared_dual_rw, deployment, has_unshared_kv) =
+        resize_unshared_initial(schedulers, head, binding, epoch)
+            .context("sizing unshared KV regions before pre-copy")?;
+
+    // Phase 2: seed deduplicated shared prefixes BEFORE pre-copy. Pinning first reveals the exact
+    // deduplicated shared-prefix byte footprint (~1-2 GiB instead of N * 1.5 GiB across all
+    // running requests) so we grow `kv_rw` only for unique shared blocks, never evict the
+    // predecessor's live shared prefix, and let `PrecopyDemand` + `Precopy` skip / zero-copy
+    // `Request::Pin` every seeded prefix block.
+    let mut seeded_bytes: BTreeMap<(usize, u8), u64> = BTreeMap::new();
     if has_unshared_kv {
         let predecessors = crate::process::control::host::compatible_predecessor_schedulers();
-        let seeded = crate::scheduler::prefix_seed::seed_from_predecessors(
-            &deployment,
-            epoch,
-            &predecessors,
-            schedulers,
-        );
-        if seeded.committed_blocks > 0 {
-            tracing::info!(
-                deployment = %deployment,
+        if let Some((pred_epoch, pinned, _unpin)) =
+            crate::scheduler::prefix_seed::pin_from_predecessors(&predecessors)
+        {
+            let pinned_bytes = pinned_bytes_by_region(head, &pinned, &unshared_dual_rw)?;
+            if !pinned_bytes.is_empty() {
+                grow_dual_rw_regions(
+                    schedulers,
+                    head,
+                    binding,
+                    &unshared_dual_rw,
+                    &pinned_bytes,
+                    "prefix_seed",
+                )
+                .context("growing unshared cross-layout kv_rw for shared prefix seeding")?;
+            }
+            let seeded = crate::scheduler::prefix_seed::seed_into_targets(
+                &deployment,
                 epoch,
-                prefixes = seeded.prefixes,
-                imported_blocks = seeded.imported_blocks,
-                committed_blocks = seeded.committed_blocks,
-                elapsed_ms = seeded.elapsed_ms,
-                "seeded cross-layout shared prefixes before parking"
+                pred_epoch,
+                &pinned,
+                schedulers,
             );
+            if seeded.committed_blocks > 0 {
+                seeded_bytes = pinned_bytes;
+                tracing::info!(
+                    deployment = %deployment,
+                    epoch,
+                    prefixes = seeded.prefixes,
+                    imported_blocks = seeded.imported_blocks,
+                    committed_blocks = seeded.committed_blocks,
+                    elapsed_ms = seeded.elapsed_ms,
+                    "seeded cross-layout shared prefixes before pre-copy"
+                );
+            }
         }
     }
+
+    // Phase 3: query unseeded `PrecopyDemand`, partition across sibling target schedulers, grow
+    // `kv_rw` concurrently only for remaining unseeded decode-tail deficits, and run `Precopy`.
+    precopy_beside(schedulers, head, binding, &unshared_dual_rw, &seeded_bytes)
+        .context("pre-copying the predecessor's running requests")?;
     opening.precopy_ms = elapsed_ms(began);
     Ok(opening)
 }
 
-/// Resizes each unshared device KV region owned solely by `epoch` to its already-granted segments
-/// (leaving any region shared with the serving predecessor untouched until promotion) and runs
-/// `Message::Precopy` on every scheduler concurrently.
-fn precopy_beside(
+/// Unshared target `kv_rw` dual-arena descriptor collected during [`resize_unshared_initial`].
+struct UnsharedDualRw {
+    scheduler: usize,
+    rw_num: u8,
+    max_served: u32,
+    part_bytes: u64,
+    groups: Vec<GroupId>,
+}
+
+/// Resizes each unshared device KV region owned solely by `epoch` to its already-granted initial
+/// segments (leaving any region shared with the serving predecessor untouched until promotion) and
+/// returns `(unshared_dual_rw, deployment, has_unshared_kv)`.
+fn resize_unshared_initial(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     epoch: u64,
-) -> Result<()> {
-    let (mut targets, unshared_dual_rw) = {
+) -> Result<(Vec<UnsharedDualRw>, String, bool)> {
+    let (mut targets, unshared_dual_rw, deployment, has_unshared_kv) = {
         let (open, opened) = session(head)?;
         let targets: Vec<(usize, u8, u32)> = (0..schedulers.len())
             .flat_map(|scheduler| {
@@ -538,16 +558,43 @@ fn precopy_beside(
                     .iter()
                     .any(|&(s, r, _)| s == scheduler && r == rw_num)
             {
-                unshared_dual_rw.push((scheduler, rw_num, max_served, stated.part_bytes, groups));
+                unshared_dual_rw.push(UnsharedDualRw {
+                    scheduler,
+                    rw_num,
+                    max_served,
+                    part_bytes: stated.part_bytes,
+                    groups,
+                });
             }
         }
-        (targets, unshared_dual_rw)
+        let dual_mutable = dual_mutable_regions(&open);
+        let mut ro_kv = kv_regions(&open)
+            .into_iter()
+            .filter(|index| !dual_mutable.contains(index))
+            .peekable();
+        // Seed whenever at least one read-only/unsplit device KV region holds no segments from a
+        // predecessor epoch (covers both full cross-layout switches like `TP4 <-> TP2`/`EP4`/`TP8`
+        // and DP scale-outs where newly added replicas open fresh arenas beside shared ones; pure
+        // same-layout epochs inherit every `ro_kv` region and skip seeding immediately).
+        let has_unshared_kv = ro_kv.peek().is_some()
+            && ro_kv.any(|index| {
+                !opened
+                    .segments
+                    .get(index)
+                    .is_some_and(|segs| segs.iter().any(|(seg, ..)| seg.epoch != epoch))
+            });
+        (
+            targets,
+            unshared_dual_rw,
+            head.deployment().to_owned(),
+            has_unshared_kv,
+        )
     };
-    for &(scheduler, rw_num, max_served, _, ref groups) in &unshared_dual_rw {
-        if let Some((_, rw_units, _, _)) = binding.dual_pool_units(groups, rw_num)? {
-            let units = rw_units.min(max_served);
+    for region in &unshared_dual_rw {
+        if let Some((_, rw_units, _, _)) = binding.dual_pool_units(&region.groups, region.rw_num)? {
+            let units = rw_units.min(region.max_served);
             if units > 0 {
-                targets.push((scheduler, rw_num, units));
+                targets.push((region.scheduler, region.rw_num, units));
             }
         }
     }
@@ -564,133 +611,344 @@ fn precopy_beside(
         resizes.push((scheduler, region, replied));
     }
     reached(resizes)?;
+    Ok((unshared_dual_rw, deployment, has_unshared_kv))
+}
 
-    // For cross-layout targets whose `kv_rw` is private to this epoch, query the Storage Server's
-    // exact `Owners` listing (`Message::PrecopyDemand`) and grow `kv_rw` to cover the predecessor's
-    // running KV footprint before pre-copy begins. Calling `binding.create_segments` directly lets
-    // Storage Server's `AllocateWaiter` trigger `Event::Reclaim` on the predecessor's unpinned
-    // `kv_ro` cache instead of aborting pre-copy on Round 0 with only the minimal initial arena.
+/// Computes the exact deduplicated byte footprint of `pinned` shared prefixes per unshared target
+/// `(scheduler, rw_num)` region from the target session's class block layouts.
+fn pinned_bytes_by_region(
+    head: &StorageClient,
+    pinned: &[PinnedSharedPrefix],
+    unshared_dual_rw: &[UnsharedDualRw],
+) -> Result<BTreeMap<(usize, u8), u64>> {
+    let mut totals = BTreeMap::new();
+    if pinned.is_empty() || unshared_dual_rw.is_empty() {
+        return Ok(totals);
+    }
+    let (open, opened) = session(head)?;
+    let unshared_set: BTreeSet<(usize, u8)> = unshared_dual_rw
+        .iter()
+        .map(|r| (r.scheduler, r.rw_num))
+        .collect();
+    let class_bytes: Vec<u64> = open
+        .classes
+        .iter()
+        .map(|c| {
+            c.pages
+                .iter()
+                .map(|&(bytes, _)| bytes)
+                .fold(0u64, u64::saturating_add)
+        })
+        .collect();
+
+    for group in &open.groups {
+        for prefix in pinned {
+            for &(class, _, count) in &prefix.tables {
+                let bytes = u64::from(count)
+                    .saturating_mul(class_bytes.get(usize::from(class)).copied().unwrap_or(0));
+                if bytes == 0 {
+                    continue;
+                }
+                let Some(region_idx) = group
+                    .regions
+                    .get(usize::from(class))
+                    .and_then(|r| r.first())
+                    .copied()
+                else {
+                    continue;
+                };
+                let Some(&(rw_num, _)) = opened.regions.get(usize::from(region_idx)) else {
+                    continue;
+                };
+                let Ok(scheduler) = scheduler_of(&open, &opened, rw_num) else {
+                    continue;
+                };
+                if unshared_set.contains(&(scheduler, rw_num)) {
+                    let entry = totals.entry((scheduler, rw_num)).or_insert(0u64);
+                    *entry = entry.saturating_add(bytes);
+                }
+            }
+        }
+    }
+    Ok(totals)
+}
+
+/// Computes per-region target total bytes for `precopy_beside` by dividing session-wide raw
+/// unseeded `PrecopyDemand` evenly across `scheduler_count` sibling target schedulers and adding
+/// each region's already-committed `seeded_bytes`.
+fn target_bytes_for_precopy(
+    raw_unseeded_demand: &BTreeMap<(usize, u8), u64>,
+    seeded_bytes: &BTreeMap<(usize, u8), u64>,
+    scheduler_count: usize,
+) -> BTreeMap<(usize, u8), u64> {
+    let share_div = scheduler_count.max(1) as u64;
+    let mut totals = BTreeMap::new();
+    for (&key, &raw_needed) in raw_unseeded_demand {
+        let fair_share = raw_needed.div_ceil(share_div);
+        let held = seeded_bytes.get(&key).copied().unwrap_or(0);
+        let required = held.saturating_add(fair_share);
+        if required > 0 {
+            totals.insert(key, required);
+        }
+    }
+    totals
+}
+
+/// Grows one region from `initial_owned` toward `target_owned`: attempts `target_owned` directly
+/// in one call and only bisects `(cur_owned, failed_to - 1)` on capacity refusal, rolling back any
+/// asymmetric partial rank allocation cleanly before each retry (zero hardcoded batch constants).
+/// Exits early before issuing another allocation if `should_stop()` becomes true (e.g. epoch
+/// shutdown/abort).
+fn grow_region_to_target(
+    initial_owned: u32,
+    initial_mapped: u32,
+    target_owned: u32,
+    should_stop: impl Fn() -> bool,
+    mut try_create: impl FnMut(u32) -> Result<Option<(u32, u32)>>,
+    mut rollback: impl FnMut(u32, u32) -> Result<()>,
+) -> Result<u32> {
+    let mut cur_owned = initial_owned;
+    let mut cur_mapped = initial_mapped;
+    if target_owned <= cur_owned || should_stop() {
+        return Ok(cur_owned);
+    }
+
+    match try_create(target_owned) {
+        Ok(updated) => {
+            if let Some((owned, _)) = updated {
+                return Ok(owned.max(cur_owned));
+            }
+            return Ok(target_owned);
+        }
+        Err(_) => {
+            rollback(cur_owned, cur_mapped)?;
+        }
+    }
+
+    let mut lo = cur_owned;
+    let mut hi = target_owned.saturating_sub(1);
+    while lo < hi && !should_stop() {
+        let mid = lo + (hi - lo).div_ceil(2);
+        match try_create(mid) {
+            Ok(updated) => {
+                let (next_owned, next_mapped) = updated.unwrap_or((mid, cur_mapped));
+                if next_owned <= cur_owned {
+                    break;
+                }
+                cur_owned = next_owned;
+                cur_mapped = next_mapped;
+                lo = cur_owned;
+            }
+            Err(_) => {
+                rollback(cur_owned, cur_mapped)?;
+                hi = mid.saturating_sub(1);
+            }
+        }
+    }
+    Ok(cur_owned)
+}
+
+/// Concurrently grows every unshared `kv_rw` region in `unshared_dual_rw` whose current owned
+/// capacity falls below `required_bytes[(scheduler, rw_num)]`, then runs `place_peers` and sends
+/// `Message::Resize` to each grown scheduler.
+fn grow_dual_rw_regions(
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    unshared_dual_rw: &[UnsharedDualRw],
+    required_bytes: &BTreeMap<(usize, u8), u64>,
+    purpose: &'static str,
+) -> Result<()> {
+    struct GrowPlan<'a> {
+        region: &'a UnsharedDualRw,
+        initial_owned: u32,
+        initial_mapped: u32,
+        target_owned: u32,
+        deficit_bytes: u64,
+    }
+
+    let mut plans = Vec::new();
+    for region in unshared_dual_rw {
+        let Some(&required) = required_bytes.get(&(region.scheduler, region.rw_num)) else {
+            continue;
+        };
+        let Some(info) = binding.dual_layout(&region.groups, region.rw_num)? else {
+            continue;
+        };
+        let seg_bytes = u64::from(info.seg_units).saturating_mul(region.part_bytes);
+        if info.seg_units == 0 || seg_bytes == 0 {
+            continue;
+        }
+        let cur_capacity = u64::from(info.owned).saturating_mul(seg_bytes);
+        let deficit_bytes = required.saturating_sub(cur_capacity);
+        if deficit_bytes == 0 {
+            continue;
+        }
+        let max_segs = region.max_served / info.seg_units;
+        let needed_total = u32::try_from(required.div_ceil(seg_bytes)).unwrap_or(u32::MAX);
+        let target_owned = needed_total.min(max_segs);
+        if target_owned <= info.owned {
+            continue;
+        }
+        binding.set_dual_rw_demand(&region.groups, region.rw_num, target_owned)?;
+        tracing::info!(
+            purpose,
+            region = region.rw_num,
+            required_bytes = required,
+            deficit_bytes,
+            initial_owned = info.owned,
+            target_owned,
+            "growing unshared cross-layout kv_rw"
+        );
+        plans.push(GrowPlan {
+            region,
+            initial_owned: info.owned,
+            initial_mapped: info.mapped,
+            target_owned,
+            deficit_bytes,
+        });
+    }
+    if plans.is_empty() || crate::process::control::host::epoch_shutting_down() {
+        return Ok(());
+    }
+
+    let slot_ctx = crate::process::control::host::EpochContext::current();
+    let outcomes: Vec<Result<(&UnsharedDualRw, bool)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = plans
+            .into_iter()
+            .map(|plan| {
+                let slot_ctx = slot_ctx.clone();
+                scope.spawn(move || -> Result<(&UnsharedDualRw, bool)> {
+                    let _ctx = slot_ctx.enter();
+                    let region = plan.region;
+                    let rw_num = region.rw_num;
+                    let groups = &region.groups;
+                    let final_owned = grow_region_to_target(
+                        plan.initial_owned,
+                        plan.initial_mapped,
+                        plan.target_owned,
+                        crate::process::control::host::epoch_shutting_down,
+                        |next_to| {
+                            binding.create_segments(groups, rw_num, Some(next_to))?;
+                            Ok(binding
+                                .dual_layout(groups, rw_num)?
+                                .map(|updated| (updated.owned, updated.mapped)))
+                        },
+                        |cur_owned, cur_mapped| {
+                            tracing::info!(
+                                purpose,
+                                region = rw_num,
+                                cur_owned,
+                                target_owned = plan.target_owned,
+                                deficit_bytes = plan.deficit_bytes,
+                                "rolling back partial kv_rw grow after capacity refusal before bisecting"
+                            );
+                            binding
+                                .release_segments_bounded(groups, rw_num, cur_owned, cur_mapped)
+                                .map(|_| ())
+                                .map_err(|rollback_error| {
+                                    tracing::error!(
+                                        purpose,
+                                        region = rw_num,
+                                        cur_owned,
+                                        cur_mapped,
+                                        rollback_error = %format!("{rollback_error:#}"),
+                                        "kv_rw rollback failed after capacity refusal; \
+                                         rank segment tables may be asymmetric"
+                                    );
+                                    anyhow::Error::from(rollback_error)
+                                })
+                        },
+                    )?;
+                    if final_owned > plan.initial_owned {
+                        if let Some(updated) = binding.dual_layout(groups, rw_num)?
+                            && updated.parked_owned > 0
+                        {
+                            let _ =
+                                binding.map_free_segments(groups, rw_num, updated.parked_owned)?;
+                        }
+                        return Ok((region, true));
+                    }
+                    Ok((region, false))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("concurrent kv_rw grow thread panicked"))?
+            })
+            .collect()
+    });
+
+    let mut grow_resizes = Vec::new();
+    for outcome in outcomes {
+        let (region, grew) = outcome?;
+        if !grew {
+            continue;
+        }
+        binding.place_peers(head, Some(&region.groups))?;
+        if let Some((_, rw_units, _, _)) = binding.dual_pool_units(&region.groups, region.rw_num)? {
+            let units = rw_units.min(region.max_served);
+            let inbox = schedulers
+                .get(region.scheduler)
+                .ok_or_else(|| stopped(region.scheduler))?;
+            let (reply, replied) = crossbeam_channel::bounded(1);
+            inbox
+                .send(Message::Resize(region.rw_num, units, reply))
+                .map_err(|_| stopped(region.scheduler))?;
+            grow_resizes.push((region.scheduler, region.rw_num, replied));
+        }
+    }
+    reached(grow_resizes)?;
+    Ok(())
+}
+
+/// Queries unseeded `Message::PrecopyDemand`, grows unshared target `kv_rw` arenas concurrently
+/// for the fair-shared unseeded deficit, and runs `Message::Precopy` on every scheduler
+/// concurrently.
+fn precopy_beside(
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    unshared_dual_rw: &[UnsharedDualRw],
+    seeded_bytes: &BTreeMap<(usize, u8), u64>,
+) -> Result<()> {
     if !unshared_dual_rw.is_empty() {
         let mut demand_replies = Vec::new();
         let mut queried = BTreeSet::new();
-        for &(scheduler, ..) in &unshared_dual_rw {
-            if queried.insert(scheduler) {
+        for region in unshared_dual_rw {
+            if queried.insert(region.scheduler) {
                 let inbox = schedulers
-                    .get(scheduler)
-                    .ok_or_else(|| stopped(scheduler))?;
+                    .get(region.scheduler)
+                    .ok_or_else(|| stopped(region.scheduler))?;
                 let (reply, replied) = crossbeam_channel::bounded(1);
                 inbox
                     .send(Message::PrecopyDemand(reply))
-                    .map_err(|_| stopped(scheduler))?;
-                demand_replies.push((scheduler, replied));
+                    .map_err(|_| stopped(region.scheduler))?;
+                demand_replies.push((region.scheduler, replied));
             }
         }
-        let mut deficits: std::collections::BTreeMap<(usize, u8), u64> =
-            std::collections::BTreeMap::new();
+        let mut raw_unseeded: BTreeMap<(usize, u8), u64> = BTreeMap::new();
         for (scheduler, replied) in demand_replies {
             for (region, bytes) in replied.recv().map_err(|_| stopped(scheduler))? {
                 if bytes > 0 {
-                    *deficits.entry((scheduler, region)).or_insert(0) += bytes;
+                    *raw_unseeded.entry((scheduler, region)).or_insert(0) += bytes;
                 }
             }
         }
-
-        let mut grow_resizes = Vec::new();
-        for (scheduler, rw_num, max_served, part_bytes, groups) in unshared_dual_rw {
-            let Some(&deficit_bytes) = deficits.get(&(scheduler, rw_num)) else {
-                continue;
-            };
-            let Some(info) = binding.dual_layout(&groups, rw_num)? else {
-                continue;
-            };
-            let seg_bytes = u64::from(info.seg_units).saturating_mul(part_bytes);
-            if info.seg_units == 0 || seg_bytes == 0 {
-                continue;
-            }
-            let max_segs = max_served / info.seg_units;
-            let needed_add = u32::try_from(deficit_bytes.div_ceil(seg_bytes)).unwrap_or(u32::MAX);
-            let target_owned = info.owned.saturating_add(needed_add).min(max_segs);
-            if target_owned <= info.owned {
-                continue;
-            }
-            binding.set_dual_rw_demand(&groups, rw_num, target_owned)?;
-            let batch_segs = u32::try_from(PRECOPY_GROW_BATCH_BYTES.div_ceil(seg_bytes))
-                .unwrap_or(16)
-                .clamp(8, 32);
-            let initial_owned = info.owned;
-            let mut cur_owned = info.owned;
-            let mut cur_mapped = info.mapped;
-            tracing::info!(
-                region = rw_num,
-                deficit_bytes,
-                initial_owned,
-                target_owned,
-                batch_segs,
-                "growing unshared cross-layout kv_rw for pre-copy demand"
-            );
-            while cur_owned < target_owned {
-                let next_to = cur_owned.saturating_add(batch_segs).min(target_owned);
-                match binding.create_segments(&groups, rw_num, Some(next_to)) {
-                    Ok(_) => {
-                        if let Some(updated) = binding.dual_layout(&groups, rw_num)? {
-                            if updated.owned <= cur_owned {
-                                break;
-                            }
-                            cur_owned = updated.owned;
-                            cur_mapped = updated.mapped;
-                        } else {
-                            cur_owned = next_to;
-                        }
-                    }
-                    Err(error) => {
-                        tracing::info!(
-                            region = rw_num,
-                            cur_owned,
-                            next_to,
-                            target_owned,
-                            error = %format!("{error:#}"),
-                            "stopping pre-copy kv_rw grow after capacity refusal"
-                        );
-                        // Keep every rank symmetric at `cur_owned` if a subset of ranks created
-                        // segments before another GPU's Storage Server returned `Resource`.
-                        if let Err(rollback_error) =
-                            binding.release_segments_bounded(&groups, rw_num, cur_owned, cur_mapped)
-                        {
-                            tracing::error!(
-                                region = rw_num,
-                                cur_owned,
-                                cur_mapped,
-                                rollback_error = %format!("{rollback_error:#}"),
-                                "pre-copy kv_rw rollback failed after capacity refusal; \
-                                 rank segment tables may be asymmetric"
-                            );
-                            return Err(rollback_error.into());
-                        }
-                        break;
-                    }
-                }
-            }
-            if cur_owned > initial_owned {
-                if let Some(updated) = binding.dual_layout(&groups, rw_num)?
-                    && updated.parked_owned > 0
-                {
-                    let _ = binding.map_free_segments(&groups, rw_num, updated.parked_owned)?;
-                }
-                binding.place_peers(head, Some(&groups))?;
-                if let Some((_, rw_units, _, _)) = binding.dual_pool_units(&groups, rw_num)? {
-                    let units = rw_units.min(max_served);
-                    let inbox = schedulers
-                        .get(scheduler)
-                        .ok_or_else(|| stopped(scheduler))?;
-                    let (reply, replied) = crossbeam_channel::bounded(1);
-                    inbox
-                        .send(Message::Resize(rw_num, units, reply))
-                        .map_err(|_| stopped(scheduler))?;
-                    grow_resizes.push((scheduler, rw_num, replied));
-                }
-            }
+        let required = target_bytes_for_precopy(&raw_unseeded, seeded_bytes, schedulers.len());
+        if !required.is_empty() {
+            grow_dual_rw_regions(
+                schedulers,
+                head,
+                binding,
+                unshared_dual_rw,
+                &required,
+                "precopy",
+            )?;
         }
-        reached(grow_resizes)?;
     }
 
     let mut replies = Vec::with_capacity(schedulers.len());
@@ -801,4 +1059,114 @@ pub(crate) fn promote(
     }
     crate::process::control::host::publish_serving_schedulers(schedulers);
     Ok(opening)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_bytes_for_precopy_partitions_multi_dp_session_demand_and_adds_seeded_bytes() {
+        // PD S7 shape: 4 sibling target schedulers sharing one `StorageClient` session each see
+        // identical raw running KV = 9.49 GiB across all 68 owners, zero seeded prefix bytes.
+        let raw_9_49_gib: u64 = 9_490_000_000;
+        let raw_unseeded = BTreeMap::from([
+            ((0, 12), raw_9_49_gib),
+            ((1, 15), raw_9_49_gib),
+            ((2, 18), raw_9_49_gib),
+            ((3, 21), raw_9_49_gib),
+        ]);
+        let required = target_bytes_for_precopy(&raw_unseeded, &BTreeMap::new(), 4);
+        for &(sched, reg) in &[(0, 12), (1, 15), (2, 18), (3, 21)] {
+            assert_eq!(required[&(sched, reg)], raw_9_49_gib.div_ceil(4));
+            // Against 2.93 GiB initial free capacity, per-scheduler deficit is strictly 0.
+            assert_eq!(required[&(sched, reg)].saturating_sub(2_930_000_000), 0);
+        }
+
+        // Fig2 #3/#4 shape: 1 scheduler, 2.12 GiB already seeded + 400 MiB unseeded decode tails.
+        let raw_fig2 = BTreeMap::from([((0, 1), 400 << 20)]);
+        let seeded_fig2 = BTreeMap::from([((0, 1), 2_120 << 20)]);
+        let required_fig2 = target_bytes_for_precopy(&raw_fig2, &seeded_fig2, 1);
+        assert_eq!(required_fig2[&(0, 1)], (2_120 + 400) << 20);
+    }
+
+    #[test]
+    fn grow_region_to_target_uses_single_shot_when_fitting_and_bisects_cleanly_on_refusal() {
+        // Case 1: full target fits in a single `create_segments` call (0 rollbacks).
+        let mut attempts = Vec::new();
+        let mut rollbacks = 0usize;
+        let final_owned = grow_region_to_target(
+            6,
+            6,
+            20,
+            || false,
+            |to| {
+                attempts.push(to);
+                Ok(Some((to, to)))
+            },
+            |_, _| {
+                rollbacks += 1;
+                Ok(())
+            },
+        )
+        .expect("single-shot grow");
+        assert_eq!(final_owned, 20);
+        assert_eq!(attempts, vec![20]);
+        assert_eq!(rollbacks, 0);
+
+        // Case 2: hard capacity ceiling at 13 segments (initial=6, target=30):
+        // tries 30 (refused -> rollback), then bisects to exact ceiling 13 with O(log N) calls.
+        let mut bisect_attempts = Vec::new();
+        let mut rollback_targets = Vec::new();
+        let ceiling = 13_u32;
+        let final_owned = grow_region_to_target(
+            6,
+            6,
+            30,
+            || false,
+            |to| {
+                bisect_attempts.push(to);
+                if to <= ceiling {
+                    Ok(Some((to, to)))
+                } else {
+                    Err(anyhow::anyhow!("capacity refused at {to}"))
+                }
+            },
+            |cur_owned, cur_mapped| {
+                rollback_targets.push((cur_owned, cur_mapped));
+                Ok(())
+            },
+        )
+        .expect("bisect grow");
+        assert_eq!(final_owned, ceiling);
+        assert!(
+            bisect_attempts.len() <= 7,
+            "bisection must converge in O(log N) attempts, got {bisect_attempts:?}"
+        );
+        assert!(
+            rollback_targets
+                .iter()
+                .all(|&(o, m)| o == m && o <= ceiling),
+            "every refusal must roll back symmetrically to last committed owned/mapped"
+        );
+
+        // Case 3: `should_stop()` exits cleanly without issuing further growth retries.
+        let mut stop_calls = 0usize;
+        let stopped = std::cell::Cell::new(false);
+        let final_owned = grow_region_to_target(
+            6,
+            6,
+            30,
+            || stopped.get(),
+            |_| {
+                stop_calls += 1;
+                stopped.set(true);
+                Err(anyhow::anyhow!("refused before abort"))
+            },
+            |_, _| Ok(()),
+        )
+        .expect("stopped cleanly");
+        assert_eq!(final_owned, 6);
+        assert_eq!(stop_calls, 1, "must not bisect once should_stop() is true");
+    }
 }
