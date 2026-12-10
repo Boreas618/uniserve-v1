@@ -49,7 +49,7 @@ fn page(offset: u64, bytes: u64) -> Page {
 #[test]
 fn a_shortage_moves_just_enough_pages_of_the_other_band() {
     let mut base = base();
-    let mut bands = Bands::new();
+    let mut bands = Bands::new(0);
     let placed = base.run(|| {
         bands.allocate(&[
             demand(0, MIB),
@@ -92,7 +92,7 @@ fn an_instance_that_takes_over_places_nothing_over_held_pages() {
     for held in [page(0, MIB), page(5 * MIB, MIB), page(7 * MIB, MIB)] {
         base.hold(held);
     }
-    let mut bands = Bands::new();
+    let mut bands = Bands::new(0);
 
     let placed = base.run(|| {
         bands.allocate(&[
@@ -126,7 +126,7 @@ fn dual_arenas_share_kv_and_gated_delta_and_retain_required_checkpoints() {
         bytes: 16 * MIB,
         pages: Vec::new(),
     });
-    let mut bands = Bands::new();
+    let mut bands = Bands::new(0);
 
     let mut rw_kv = demand(0, MIB);
     rw_kv.arena = 0;

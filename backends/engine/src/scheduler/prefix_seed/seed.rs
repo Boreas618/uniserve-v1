@@ -9,57 +9,46 @@ use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::{
-    PinnedSharedPrefix, PrefixSeed, SEED_TIMEOUT, SeedCommitPlan, SeedOwnerPhase, SeedSummary,
-    SeedingOwner, TargetCommits, decls_keying_compatible, hash_prefix_trie,
+    PinnedSharedPrefix, PrefixSeed, SeedCommitPlan, SeedOwnerPhase, SeedSummary, SeedingOwner,
+    TargetCommits, decls_keying_compatible, hash_prefix_trie,
 };
 use crate::scheduler::Scheduler;
 
-/// Target layout metadata captured once so target-rooted commit planning can run off the
-/// scheduler thread on the `chains` hashing pool.
-struct CommitPlanContext {
-    ver: usize,
-    block_size: usize,
-    decls: Vec<ContextDecl>,
-    contexts: Vec<u8>,
-    overwritten: Vec<u8>,
-    first_appended: Option<usize>,
-}
-
-/// One queued target seed owner's inputs to the background trie commit planner.
-struct CommitPlanSpec {
-    owner: OwnerId,
-    salt: Vec<u8>,
-    prompt_prefix: Vec<u32>,
-    blocks: usize,
-    tables: Vec<(u8, u32, u32)>,
-}
+/// One queued target seed owner's `(owner, salt, prompt_prefix, blocks, tables)` input to the
+/// background trie commit planner.
+type SeedSpec = (OwnerId, Vec<u8>, Vec<u32>, usize, Vec<(u8, u32, u32)>);
 
 /// Builds target-rooted commits and snapshot anchors for a batch of owners using trie-incremental
 /// hashing ([`hash_prefix_trie`]).
 fn build_target_commit_map(
-    specs: Vec<CommitPlanSpec>,
-    ctx: &CommitPlanContext,
+    specs: Vec<SeedSpec>,
+    ver: usize,
+    block_size: usize,
+    decls: &[ContextDecl],
+    contexts: &[u8],
+    overwritten: &[u8],
+    first_appended: Option<usize>,
 ) -> HashMap<OwnerId, TargetCommits> {
     let hash_items: Vec<(Vec<u8>, Vec<u32>)> = specs
         .iter()
-        .map(|spec| (spec.salt.clone(), spec.prompt_prefix.clone()))
+        .map(|(_, salt, prompt_prefix, _, _)| (salt.clone(), prompt_prefix.clone()))
         .collect();
-    let chains = hash_prefix_trie(&hash_items, ctx.block_size, ctx.ver, &ctx.decls);
+    let chains = hash_prefix_trie(&hash_items, block_size, ver, decls);
     let mut map = HashMap::with_capacity(specs.len());
-    for (spec, chained) in specs.into_iter().zip(chains) {
+    for ((owner, _, _, blocks, tables), chained) in specs.into_iter().zip(chains) {
         let target_commits = match chained {
             Some(chained) => target_commits_from_chained(
                 &chained,
-                ctx.ver,
-                spec.blocks,
-                &spec.tables,
-                &ctx.contexts,
-                &ctx.overwritten,
-                ctx.first_appended,
+                ver,
+                blocks,
+                &tables,
+                contexts,
+                overwritten,
+                first_appended,
             ),
             None => TargetCommits::default(),
         };
-        map.insert(spec.owner, target_commits);
+        map.insert(owner, target_commits);
     }
     map
 }
@@ -247,15 +236,11 @@ impl Scheduler {
         // overlaps with Phase 1 GPU `Request::Import` copies instead of stalling the scheduler
         // thread when the final `Completion::Imported` arrives.
         let ver = self.serving.contexts().version();
-        let plan_ctx = CommitPlanContext {
-            ver,
-            block_size: self.arenas.block_size,
-            decls: target_decls,
-            contexts: self.arenas.contexts.clone(),
-            overwritten: self.arenas.overwritten.clone(),
-            first_appended: self.first_appended(),
-        };
-        let specs: Vec<CommitPlanSpec> = owners
+        let block_size = self.arenas.block_size;
+        let contexts = self.arenas.contexts.clone();
+        let overwritten = self.arenas.overwritten.clone();
+        let first_appended = self.first_appended();
+        let specs: Vec<SeedSpec> = owners
             .values()
             .map(|state| {
                 let root = self.key_root(state.home);
@@ -264,18 +249,26 @@ impl Scheduler {
                     state.prefix.isolation_key,
                     state.prefix.adapter,
                 );
-                CommitPlanSpec {
-                    owner: state.owner,
+                (
+                    state.owner,
                     salt,
-                    prompt_prefix: state.prefix.prompt_prefix.clone(),
-                    blocks: state.prefix.blocks,
-                    tables: state.prefix.tables.clone(),
-                }
+                    state.prefix.prompt_prefix.clone(),
+                    state.prefix.blocks,
+                    state.prefix.tables.clone(),
+                )
             })
             .collect();
         let (tx, rx) = mpsc::sync_channel(1);
         let work = Box::new(move || {
-            let commits = build_target_commit_map(specs, &plan_ctx);
+            let commits = build_target_commit_map(
+                specs,
+                ver,
+                block_size,
+                &target_decls,
+                &contexts,
+                &overwritten,
+                first_appended,
+            );
             let _ = tx.send(commits);
         });
         let commit_plan = if let Some(inline_work) = self.chains.spawn_task(work) {
@@ -291,7 +284,6 @@ impl Scheduler {
         self.handoff.prefix_seed = Some(PrefixSeed {
             reply,
             began,
-            deadline: began + SEED_TIMEOUT,
             owners,
             commit_plan,
             seeded_prefixes: 0,
@@ -504,15 +496,8 @@ impl Scheduler {
                 }
             });
         let mut commit_map = precomputed.unwrap_or_else(|| {
-            let plan_ctx = CommitPlanContext {
-                ver: current_ver,
-                block_size: self.arenas.block_size,
-                decls: self.serving.contexts().decls().to_vec(),
-                contexts: self.arenas.contexts.clone(),
-                overwritten: self.arenas.overwritten.clone(),
-                first_appended: self.first_appended(),
-            };
-            let specs: Vec<CommitPlanSpec> = imported_owners
+            let decls = self.serving.contexts().decls().to_vec();
+            let specs: Vec<SeedSpec> = imported_owners
                 .iter()
                 .map(|(owner, home, prefix)| {
                     let root = self.key_root(*home);
@@ -521,16 +506,24 @@ impl Scheduler {
                         prefix.isolation_key,
                         prefix.adapter,
                     );
-                    CommitPlanSpec {
-                        owner: *owner,
+                    (
+                        *owner,
                         salt,
-                        prompt_prefix: prefix.prompt_prefix.clone(),
-                        blocks: prefix.blocks,
-                        tables: prefix.tables.clone(),
-                    }
+                        prefix.prompt_prefix.clone(),
+                        prefix.blocks,
+                        prefix.tables.clone(),
+                    )
                 })
                 .collect();
-            build_target_commit_map(specs, &plan_ctx)
+            build_target_commit_map(
+                specs,
+                current_ver,
+                self.arenas.block_size,
+                &decls,
+                &self.arenas.contexts,
+                &self.arenas.overwritten,
+                self.first_appended(),
+            )
         });
 
         let tokens = u16::try_from(self.arenas.block_size).unwrap_or(u16::MAX);

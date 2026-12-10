@@ -4,8 +4,7 @@
 //! - [`PublishTable`]: in-flight `Publish`es indexed by `(owner, class, at)`, `owner`, and
 //!   committing [`Key`];
 //! - [`PinTable`]: admission-map runs waiting for in-flight commits, indexed by blocking [`Key`];
-//! - [`EvictionQueue`]: granted reclaims, kept/aside retry sets, vanished identities, superseded
-//!   decode checkpoints, and bounded-wave unlisted forgets.
+//! - [`EvictionQueue`]: granted reclaims, kept/aside retry sets, and vanished identities.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -17,13 +16,6 @@ use storage::runtime::OwnerId;
 use super::Scheduler;
 use super::catalogue::{Blocks, FastBuildHasher};
 use super::serving;
-
-/// Number of superseded decode checkpoints accumulated before automatically triggering one
-/// batched `Input::Reclaim` -> `Request::Evict` pass on batch completion (`P0-5`).
-pub(super) const SUPERSEDED_RECLAIM_BATCH: usize = 16;
-
-/// Maximum unlisted blocks forgotten per scheduler tick by `Scheduler::forget_unlisted` (`P0-5`).
-pub(super) const FORGET_WAVE_BLOCKS: usize = 128;
 
 /// A block a `Publish` commits: its owner, class, position and key, and the identity the pool's
 /// answer gave it (`Some(None)`: not published; `None`: not answered yet).
@@ -284,8 +276,7 @@ impl PinTable {
     }
 }
 
-/// Eviction batching, kept/aside retry queues, vanished-block tracking, superseded decode
-/// checkpoints, and bounded-wave unlisted forgets.
+/// Eviction batching, kept/aside retry queues, and vanished-block tracking.
 #[derive(Default)]
 pub(super) struct EvictionQueue {
     /// The keys of granted reclaims waiting to be submitted together as ring-sized `Evict`
@@ -302,12 +293,6 @@ pub(super) struct EvictionQueue {
     /// Machine identities of blocks whose device copies the pool no longer holds (another session
     /// evicted them): their reclaim forgets them without an `Evict`.
     pub(super) vanished: HashSet<usize, FastBuildHasher>,
-    /// Superseded decode checkpoint block IDs (`Blocks::supersede`) queued for batched
-    /// `Input::Reclaim` -> `Request::Evict`.
-    pub(super) pending_superseded_reclaims: Vec<usize>,
-    /// Unlisted blocks `(block_id, is_tiered)` queued for bounded-wave forgetting
-    /// (`FORGET_WAVE_BLOCKS`) after a large `Listing::Shrunk` / catalogue reconciliation.
-    pub(super) pending_forgets: VecDeque<(usize, bool)>,
 }
 
 impl EvictionQueue {
@@ -356,7 +341,7 @@ pub(super) struct BlockTracker {
     pub(super) pins: PinTable,
     /// In-flight `Publish` commits and their secondary lookup indices.
     pub(super) publishes: PublishTable,
-    /// Eviction batching, kept/aside retries, vanished blocks, and wave forgets.
+    /// Eviction batching, kept/aside retries, and vanished blocks.
     pub(super) evicts: EvictionQueue,
     /// Each tail's clone the pool is copying, by the number of its `Clone`.
     pub(super) cloning: HashMap<u64, (OwnerId, u8, u32, Key)>,
@@ -368,7 +353,7 @@ pub(super) struct BlockTracker {
     /// Owners whose admission map was a miss while their request could not be preempted.
     pub(super) deferred_misses: HashSet<OwnerId>,
     /// Whether active shared-prefix overwritten snapshot anchors may be missing and must be
-    /// synchronized before evicting any overwritten class or sorting pre-detach host reloads.
+    /// synchronized before evicting any overwritten class.
     pub(super) shared_snapshot_anchors_dirty: bool,
     /// The blocks of the first appended context a `Publish` named in this pass, whose events are
     /// stated once the pass's tokens are recorded.
@@ -402,74 +387,6 @@ impl BlockTracker {
 }
 
 impl Scheduler {
-    /// Reclaims queued superseded decode checkpoints (`pending_superseded_reclaims`) via batched
-    /// `Input::Reclaim` -> `Request::Evict` once [`SUPERSEDED_RECLAIM_BATCH`] accumulate (or
-    /// immediately when `force` is true before `InspectTail` / `DemoteUnheld` / `Drain`).
-    /// Skips any block reused by another request (`!is_superseded`) or still actively held.
-    pub(in crate::scheduler) fn flush_superseded_reclaims(&mut self, force: bool) {
-        if self.blocks.evicts.pending_superseded_reclaims.is_empty()
-            || (!force
-                && self.blocks.evicts.pending_superseded_reclaims.len() < SUPERSEDED_RECLAIM_BATCH)
-        {
-            return;
-        }
-        let blocks = std::mem::take(&mut self.blocks.evicts.pending_superseded_reclaims);
-        let mut reclaimed = false;
-        for block in blocks {
-            if !self.blocks.catalogue.is_superseded(block) {
-                continue;
-            }
-            let Some(key) = self.blocks.catalogue.key_of(block) else {
-                continue;
-            };
-            if (0..self.groups.len()).all(|group| self.effective_holder_count(group, &key) == 0) {
-                self.take(Input::Reclaim { block });
-                reclaimed = true;
-            }
-        }
-        if reclaimed {
-            self.perform();
-            self.flush_evicts();
-        }
-    }
-
-    /// Processes up to [`FORGET_WAVE_BLOCKS`] queued unlisted blocks from `pending_forgets`.
-    pub(in crate::scheduler) fn advance_pending_forgets(&mut self) {
-        self.drain_pending_forgets(FORGET_WAVE_BLOCKS);
-    }
-
-    /// Processes all remaining queued unlisted blocks in `pending_forgets` before a
-    /// synchronization boundary (`admit` with waiting arrivals, `InspectTail`, or `DemoteUnheld`).
-    pub(in crate::scheduler) fn flush_pending_forgets_all(&mut self) {
-        let len = self.blocks.evicts.pending_forgets.len();
-        if len > 0 {
-            self.drain_pending_forgets(len);
-        }
-    }
-
-    fn drain_pending_forgets(&mut self, limit: usize) {
-        let mut processed = 0usize;
-        while processed < limit {
-            let Some((block, is_tiered)) = self.blocks.evicts.pending_forgets.pop_front() else {
-                break;
-            };
-            if self.blocks.catalogue.key_of(block).is_none() {
-                self.blocks.evicts.vanished.remove(&block);
-                continue;
-            }
-            self.blocks.evicts.vanished.insert(block);
-            if is_tiered {
-                self.take(Input::Demote { block });
-            } else {
-                self.take(Input::Reclaim { block });
-            }
-            processed += 1;
-        }
-        if processed > 0 {
-            self.perform();
-        }
-    }
-
     /// `Flush`: every block the scheduler published that no request holds is reclaimed (the
     /// machine grants each no request of its group holds) and evicted.
     pub(super) fn flush(&mut self) {

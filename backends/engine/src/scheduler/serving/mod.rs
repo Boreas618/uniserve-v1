@@ -1213,6 +1213,7 @@ impl Scheduler {
         self.perform();
         // The loads waiting behind this one may start now that it holds no room unfilled.
         self.start_loads();
+        self.try_finish_detach_host();
     }
 
     /// Ends the load at `position` of [`Scheduler::loading`] that gave way
@@ -1240,6 +1241,7 @@ impl Scheduler {
         }
         self.submit_evicts(evicts);
         self.tier.loads_waiting.push_front(loading.load);
+        self.try_finish_detach_host();
     }
 
     /// `Forget`: the request's owner is detached and its entry leaves. Its home group holds the
@@ -1937,19 +1939,47 @@ impl Scheduler {
                         .defer_publish(question, arena, &demands, held)
                 } else if migrate && demands.is_empty() && self.allocator.migrates_nothing(arena) {
                     self.allocator
-                        .answer((question, true), arena, &demands, held, |_| None)
+                        .answer((question, true), arena, &demands, held, |_| None, |_| 0)
                 } else {
-                    let inputs = self.inputs();
-                    self.schedule.serve(inputs);
+                    if !self.allocator.uses_builtin() {
+                        let inputs = self.inputs();
+                        self.schedule.serve(inputs);
+                    }
                     if demands.is_empty() {
-                        self.allocator
-                            .answer((question, migrate), arena, &demands, held, |_| None)
+                        self.allocator.answer(
+                            (question, migrate),
+                            arena,
+                            &demands,
+                            held,
+                            |_| None,
+                            |_| 0,
+                        )
                     } else {
                         let requests = &self.requests;
-                        self.allocator
-                            .answer((question, migrate), arena, &demands, held, |owner| {
-                                requests.request_of(owner)
-                            })
+                        let serving = &self.serving;
+                        self.allocator.answer(
+                            (question, migrate),
+                            arena,
+                            &demands,
+                            held,
+                            |owner| requests.request_of(owner),
+                            |req_id| {
+                                let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+                                if serving.view(req_id.0).is_some() {
+                                    return serving.stated(req_id.0).unwrap_or(0);
+                                }
+                                if let Some(record) = serving
+                                    .requests()
+                                    .get(req_id.0)
+                                    .filter(|_| requests.preempted.contains(&req_id))
+                                {
+                                    return count(record.prompt.len() + record.generated.len());
+                                }
+                                requests
+                                    .get(&req_id)
+                                    .map_or(0, |entry| count(entry.prompt.len()))
+                            },
+                        )
                     }
                 };
                 super::spans::answered(question, &demands, read);
@@ -2049,27 +2079,10 @@ impl Scheduler {
         self.wake_short_imports();
     }
 
-    /// Processes a (possibly coalesced) batch of unsolicited `Completion::Freed` pages with a
-    /// single WASM `deallocate`, a single `give_back` / `approach_bounds` pass, and a single
-    /// drain/evict wakeup.
+    /// Processes a (possibly coalesced) batch of unsolicited `Completion::Freed` pages directly
+    /// into the native slab allocator (or custom WASM fallback), followed by a single `give_back`
+    /// and `approach_bounds` pass.
     pub(super) fn handle_freed(&mut self, pages: &[runtime::Page]) {
-        // When an idle shrinking drain (`running == 0`, no lent requests remaining) receives
-        // freed pages from a bulk `Resize(0)`, discard the stateless built-in `slab` WASM mirror
-        // once so hundreds of thousands of freed pages update host `places.held` without running
-        // fuel-metered WebAssembly `deallocate` across every wave.
-        if !pages.is_empty()
-            && self
-                .lifecycle
-                .draining
-                .as_ref()
-                .is_some_and(|drain| drain.shrink && drain.lent.is_empty())
-            && self.serving.drained()
-            && self.requests.is_empty()
-            && let Err(fault) = self.allocator.reset_builtin_if_called()
-        {
-            self.fail(Error::Schedule(fault));
-            return;
-        }
         let answers = self.allocator.freed(pages);
         // Notify verified `DualExpandPolicy` when live mutable pages are freed in `rw` so a
         // pinned `rw` donor wakes deterministically. (`ro` frees only occur from evicting
@@ -2102,21 +2115,16 @@ impl Scheduler {
             self.wake_short_imports();
             self.blocks.evicts.asked_idle.clear();
         }
-        // Defer resize / eviction follow-ups until the final wave of a large freed burst drains so
-        // mid-burst waves do not emit premature `Resize`/`Evict` requests.
-        if self.pending_freed.is_empty() {
-            self.respond_to_drain();
-            self.give_back();
-            self.approach_bounds(Some(pages));
-            // Freed places may be the last holder of a kept block letting go or the last retiring
-            // page a shrinking drain waits on before its final shrink to zero.
-            if !pages.is_empty() {
-                self.evict_kept();
-                self.advance_switch_host_detach();
-            }
-            self.retry_drain_shrink(!pages.is_empty());
-            self.respond_to_drain();
+        self.respond_to_drain();
+        self.give_back();
+        self.approach_bounds(Some(pages));
+        // Freed places may be the last holder of a kept block letting go or the last retiring
+        // page a shrinking drain waits on before its final shrink to zero.
+        if !pages.is_empty() {
+            self.evict_kept();
         }
+        self.retry_drain_shrink(!pages.is_empty());
+        self.respond_to_drain();
         match answers {
             Ok(answers) => {
                 for answer in answers {

@@ -47,6 +47,7 @@
 //!   ([`Pair::map`]).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::os::fd::{AsRawFd as _, BorrowedFd};
 use std::time::{Duration, Instant};
 
 use storage::runtime::{self, Completion, GroupId, OwnerId, Page};
@@ -54,6 +55,19 @@ use storage::{Interest, QueuePair, Signals};
 
 use super::types::{Error, GrowItem, Relay, stamps_of, storage_error};
 use super::{Executor, LENGTH_WORD};
+
+/// Outcome of blocking on the queue pair's doorbell while outside [`super::Scheduler::run`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WaitOutcome {
+    /// The buffer pool published at least one completion after `seen`.
+    Ready,
+    /// The buffer pool closed the doorbell peer without publishing a completion.
+    Closed,
+    /// The caller's cancel descriptor fired or the enclosing host slot began shutting down.
+    Cancelled,
+    /// The optional wait deadline elapsed before a completion arrived.
+    TimedOut,
+}
 
 /// The slot row no owner holds: a completion that names no owner is mapped under it.
 pub(super) const NO_SLOT: u32 = u32::MAX;
@@ -337,17 +351,70 @@ impl Pair {
         self.queue.arm(interest, seen)
     }
 
-    /// Blocks until the pool publishes a completion after `seen`, or `timeout` passes: the
-    /// wait of a scheduler that is not running its loop yet. True when a completion was
-    /// published, false when the time passed first.
+    /// Blocks until the pool publishes a completion after `seen`, `cancel_fd` becomes readable or
+    /// closes, the enclosing host slot begins shutting down, `deadline` elapses, or the pool
+    /// closes the doorbell: the wait of a scheduler that is not running its loop yet.
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] when the doorbell cannot be polled.
-    pub(super) fn wait(&self, seen: Signals, timeout: Duration) -> Result<bool, Error> {
-        self.queue
-            .wait(Interest::RECORDS, seen, Some(timeout))
-            .map_err(storage_error)
+    /// [`Error::Storage`] when polling the doorbell descriptor fails.
+    pub(super) fn wait(
+        &self,
+        seen: Signals,
+        cancel_fd: Option<BorrowedFd<'_>>,
+        deadline: Option<Instant>,
+    ) -> Result<WaitOutcome, Error> {
+        loop {
+            if crate::process::control::host::slot_shutting_down() {
+                return Ok(WaitOutcome::Cancelled);
+            }
+            if !self.queue.arm(Interest::RECORDS, seen) {
+                return Ok(WaitOutcome::Ready);
+            }
+            if crate::process::control::host::slot_shutting_down() {
+                self.queue.disarm();
+                return Ok(WaitOutcome::Cancelled);
+            }
+            if deadline.is_some_and(|bound| Instant::now() >= bound) {
+                self.queue.disarm();
+                return Ok(WaitOutcome::TimedOut);
+            }
+
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.queue.doorbell().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: cancel_fd.map_or(-1, |fd| fd.as_raw_fd()),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let count = if cancel_fd.is_some() { 2 } else { 1 };
+            let polled = service::wait_until(&mut fds[..count], deadline);
+            self.queue.disarm();
+            self.queue.drain();
+            if let Err(error) = polled {
+                return Err(Error::Storage(format!(
+                    "polling the queue pair doorbell failed: {error}"
+                )));
+            }
+            if count == 2
+                && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                    != 0
+            {
+                return Ok(WaitOutcome::Cancelled);
+            }
+            if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                if !self.queue.arm(Interest::RECORDS, seen) {
+                    return Ok(WaitOutcome::Ready);
+                }
+                self.queue.disarm();
+                return Ok(WaitOutcome::Closed);
+            }
+        }
     }
 
     /// Disarms the queue pair's doorbell after waking.
@@ -387,6 +454,22 @@ impl Pair {
         // digest, source/destination pages, and written parts mask, plus record framing.
         let per_key = KEY + 2 * PAGE * pages + 8;
         let overhead = 8 + 1 + 2 + 4 * LIST + 8 + LENGTH_WORD;
+        let budget = self.ring() / 4;
+        budget
+            .saturating_sub(overhead)
+            .checked_div(per_key)
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    /// Maximum keys per `Request::Pin` on `class` so both the request and its `Completion::Pinned`
+    /// response fit comfortably within a quarter of the queue ring.
+    pub(super) fn max_pin_keys(&self, class: u8) -> usize {
+        let pages = self
+            .shape(class)
+            .map_or_else(|| self.max_class_pages(), |shape| shape.pages.max(1));
+        let per_key = KEY.max(LIST + PAGE * pages);
+        let overhead = 8 + 1 + 8 + 1 + 4 + LIST + 4 + LENGTH_WORD;
         let budget = self.ring() / 4;
         budget
             .saturating_sub(overhead)
@@ -2136,5 +2219,38 @@ mod tests {
             assert!(same_ignoring_stamps(a, b), "expected match: {a:?} vs {b:?}");
         }
         assert!(!same_ignoring_stamps(&cases[0].0, &cases[1].0));
+    }
+
+    #[test]
+    fn pair_wait_wakes_immediately_on_cancel_fd_and_timeout() {
+        use std::io::Write as _;
+        use std::os::fd::AsFd as _;
+        use std::os::unix::net::UnixStream;
+
+        let (pair, _pool) = test_pair();
+        let seen = pair.signals();
+
+        // A ready cancel descriptor interrupts wait immediately without waiting for the deadline.
+        let (mut tx, rx) = UnixStream::pair().unwrap();
+        tx.write_all(&[1u8]).unwrap();
+        let started = Instant::now();
+        let outcome = pair
+            .wait(
+                seen,
+                Some(rx.as_fd()),
+                Some(Instant::now() + Duration::from_secs(30)),
+            )
+            .expect("cancel wait succeeds");
+        assert_eq!(outcome, WaitOutcome::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel_fd must wake Pair::wait immediately"
+        );
+
+        // An expired deadline returns TimedOut without blocking.
+        let timeout_outcome = pair
+            .wait(seen, None, Some(Instant::now()))
+            .expect("deadline wait succeeds");
+        assert_eq!(timeout_outcome, WaitOutcome::TimedOut);
     }
 }
