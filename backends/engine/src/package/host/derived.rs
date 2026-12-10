@@ -185,7 +185,7 @@ struct PendingBuffer {
     shape: Vec<usize>,
     dtype: DType,
     cell: Arc<OnceLock<Tensor>>,
-    /// Cache key for `TensorHost::opened` (`open_tensor_{seq}`) so `PackageModel::reload` and
+    /// Cache key for `Runtime::weights.tensors` (`open_tensor_{seq}`) so `PackageModel::reload` and
     /// `clone_instance` reuse the finalized tensor without re-running `open` kernels.
     open_key: Option<String>,
     /// True once materialized directly as a host->device constant or eager fallback.
@@ -749,7 +749,7 @@ impl DerivedGraph {
     /// Executes one recorded `Step` against `local` (the writable/ephemeral buffers of this
     /// replay) and already-populated `self.buffers[i].cell`s.
     fn execute_step(&self, step: &Step, local: &HashMap<usize, Tensor>) -> Result<(), String> {
-        let active_device = super::launch::active_device();
+        let active_device = super::cuda::active_device();
         let resolve_pending = |buf_id: usize, views: &[ViewOp]| -> Result<Tensor, String> {
             let base = local
                 .get(&buf_id)
@@ -836,7 +836,7 @@ impl DerivedGraph {
                 let src = src
                     .to_dtype(*to_dtype)
                     .map_err(|error| format!("copy to dtype: {error}"))?;
-                super::launch::run_copy_strided(&src, &dst)
+                super::cuda::run_copy_strided(&src, &dst)
             }
         }
     }

@@ -14,7 +14,7 @@ use anyhow::{Result, bail};
 use proto::request::{ArtifactMedia, RequestId, wire};
 
 use super::control::MainProcess;
-use super::control::jobs::{Job, Lane, OperatedJob, QUERY_POOL_THREADS, WORK_POOL_THREADS};
+use super::control::jobs::{FnJob, Lane, OperatedJob};
 
 /// The daemon's answer to an ask a request's handler made while it handles the request.
 pub(in crate::process) enum IngressAnswer {
@@ -78,7 +78,7 @@ fn write_lock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_,
 
 /// Pool of engine-hosted wasm protocol `HandlerHost` instances, split into:
 /// - a pooled set for concurrent inference `HandleBytes` / `FormatEvents` calls,
-/// - a pooled set of [`QUERY_POOL_THREADS`] for `/admin/query` statements, and
+/// - a pooled set for `/admin/query` statements, and
 /// - a dedicated `admin` slot for `/metrics` and the other `/admin*` routes, so observability
 ///   traffic never serializes or stalls token streaming, nor waits behind a statement.
 ///
@@ -90,6 +90,8 @@ fn write_lock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_,
 /// update replaced may still come back (or be built for a request accepted before the update)
 /// after the update, and its faults are not the new program's.
 pub(in crate::process) struct HandlerPool {
+    work_threads: usize,
+    query_threads: usize,
     pool: std::sync::RwLock<Arc<PoolSlot>>,
     queries: std::sync::RwLock<Arc<PoolSlot>>,
     admin: std::sync::Mutex<Option<handlers::HandlerHost>>,
@@ -106,13 +108,28 @@ pub(in crate::process) struct HandlerPool {
 }
 
 impl HandlerPool {
+    #[cfg(test)]
     pub(in crate::process) fn new(
         store: Arc<crate::stats::Store>,
         egress: Arc<dyn registry::Egress>,
     ) -> Self {
+        let (work_threads, query_threads) = super::control::jobs::pool_thread_counts(None);
+        Self::with_threads(store, egress, work_threads, query_threads)
+    }
+
+    pub(in crate::process) fn with_threads(
+        store: Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
+        work_threads: usize,
+        query_threads: usize,
+    ) -> Self {
+        let work_threads = work_threads.max(1);
+        let query_threads = query_threads.max(1);
         Self {
-            pool: std::sync::RwLock::new(PoolSlot::new(0, WORK_POOL_THREADS, Vec::new())),
-            queries: std::sync::RwLock::new(PoolSlot::new(0, QUERY_POOL_THREADS, Vec::new())),
+            work_threads,
+            query_threads,
+            pool: std::sync::RwLock::new(PoolSlot::new(0, work_threads, Vec::new())),
+            queries: std::sync::RwLock::new(PoolSlot::new(0, query_threads, Vec::new())),
             admin: std::sync::Mutex::new(None),
             epoch: AtomicU64::new(0),
             has_disabled: AtomicBool::new(false),
@@ -150,8 +167,8 @@ impl HandlerPool {
 
     fn replace_all(&self, hosts: Vec<handlers::HandlerHost>) {
         let next_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        let next_pool = PoolSlot::new(next_epoch, WORK_POOL_THREADS, hosts);
-        let next_queries = PoolSlot::new(next_epoch, QUERY_POOL_THREADS, Vec::new());
+        let next_pool = PoolSlot::new(next_epoch, self.work_threads, hosts);
+        let next_queries = PoolSlot::new(next_epoch, self.query_threads, Vec::new());
 
         let old_pool = std::mem::replace(&mut *write_lock(&self.pool), next_pool);
         let old_queries = std::mem::replace(&mut *write_lock(&self.queries), next_queries);
@@ -759,133 +776,139 @@ impl MainProcess {
         } else {
             Lane::WorkPool
         };
-        self.dispatch(DynamicReplyJob {
+        self.dispatch(FnJob::new(
             lane,
-            front,
-            reply_to,
-            work: move || {
-                // The request is the pooled thread's while it handles it: a service its packages
-                // call meanwhile (the media a processor reads) records its stages under the
-                // request's id.
-                let _attached = service::span::attach(trace);
-                let capabilities =
-                    video::capabilities(req.capabilities, chat.media(), &modules, &engine_config);
-                let context = handlers::HandlerContext {
-                    models: req.models,
-                    capabilities,
-                    stats_json: req.stats_json,
-                    events_json: Vec::new(),
-                    fetch,
-                    generation_config: chat.generation_config().to_vec(),
-                };
-                // One route policy bounds request bodies: the daemon states the general limit,
-                // and a video submission takes the deployment's media allowance above it.
-                let max_request_body = usize::try_from(req.max_request_body).unwrap_or(0);
-                let policy = handlers::RequestPolicy {
-                    is_admin: req.is_admin,
-                    api_key: req.api_key,
-                    max_request_body,
-                    max_video_body: proto::config::video_body_bytes(
-                        max_request_body,
-                        &engine_config.media,
-                    ),
-                    max_request_head: usize::try_from(req.max_request_head).unwrap_or(0),
-                    max_request_id: usize::try_from(req.max_request_id).unwrap_or(usize::MAX),
-                    request_id_headers: req.request_id_headers,
-                };
-                let mut pooled_host: Option<PooledHandler<'_>> = None;
-                let parsing = service::span::now();
-                let accepted = if is_observability && !is_query {
-                    handlers.with_admin(&builtins, package.as_ref(), context, |host| {
-                        host.accept_with(&req.input, &policy)
-                    })?
-                } else {
-                    let mut pooled = if is_query {
-                        handlers.checkout_query(&builtins, package.as_ref(), context)?
-                    } else {
-                        handlers.checkout(&builtins, package.as_ref(), context)?
-                    };
-                    match pooled.get_mut()?.accept_with(&req.input, &policy) {
-                        Ok(frame) => {
-                            pooled_host = Some(pooled);
-                            frame
-                        }
-                        Err(err) => {
-                            if matches!(err, registry::Error::Fault(_) | registry::Error::Ended(_))
-                            {
-                                pooled.discard();
-                            }
-                            return Err(anyhow::anyhow!("{err}"));
-                        }
-                    }
-                };
-                // The handler framed and parsed a request: bytes that complete none parse nothing.
-                if trace != 0 && !matches!(accepted, handlers::AcceptedFrame::NeedMore) {
-                    service::span::interval(
-                        service::span::Stage::Parse,
-                        trace,
-                        parsing,
-                        service::span::now(),
+            move || {
+                let result = (|| -> Result<Option<wire::operated::Reports>> {
+                    // The request is the pooled thread's while it handles it: a service its packages
+                    // call meanwhile (the media a processor reads) records its stages under the
+                    // request's id.
+                    let _attached = service::span::attach(trace);
+                    let capabilities = video::capabilities(
+                        req.capabilities,
+                        chat.media(),
+                        &modules,
+                        &engine_config,
                     );
-                }
-                let handled = match accepted {
-                    handlers::AcceptedFrame::NeedMore => wire::HandledBytes {
-                        need_more: true,
-                        need_bytes: u64::try_from(handlers::low_water_mark(&req.input))
-                            .unwrap_or(u64::MAX),
-                        consumed: 0,
-                        response: Vec::new(),
-                        close_after: false,
-                        compute: None,
-                        subscription: None,
-                        job: None,
-                    },
-                    handlers::AcceptedFrame::Reply { consumed, bytes } => wire::HandledBytes {
-                        need_more: false,
-                        need_bytes: 0,
-                        consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
-                        response: bytes,
-                        close_after: false,
-                        compute: None,
-                        subscription: None,
-                        job: None,
-                    },
-                    handlers::AcceptedFrame::Close { consumed, bytes } => wire::HandledBytes {
-                        need_more: false,
-                        need_bytes: 0,
-                        consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
-                        response: bytes,
-                        close_after: true,
-                        compute: None,
-                        subscription: None,
-                        job: None,
-                    },
-                    handlers::AcceptedFrame::Compute {
-                        consumed,
-                        key,
-                        request,
-                        request_id,
-                    } => {
-                        let mut pooled = match pooled_host.take() {
-                            Some(pooled) => pooled,
-                            None => handlers.checkout(
-                                &builtins,
-                                package.as_ref(),
-                                handlers::HandlerContext::default(),
-                            )?,
+                    let context = handlers::HandlerContext {
+                        models: req.models,
+                        capabilities,
+                        stats_json: req.stats_json,
+                        events_json: Vec::new(),
+                        fetch,
+                        generation_config: chat.generation_config().to_vec(),
+                    };
+                    // One route policy bounds request bodies: the daemon states the general limit,
+                    // and a video submission takes the deployment's media allowance above it.
+                    let max_request_body = usize::try_from(req.max_request_body).unwrap_or(0);
+                    let policy = handlers::RequestPolicy {
+                        is_admin: req.is_admin,
+                        api_key: req.api_key,
+                        max_request_body,
+                        max_video_body: proto::config::video_body_bytes(
+                            max_request_body,
+                            &engine_config.media,
+                        ),
+                        max_request_head: usize::try_from(req.max_request_head).unwrap_or(0),
+                        max_request_id: usize::try_from(req.max_request_id).unwrap_or(usize::MAX),
+                        request_id_headers: req.request_id_headers,
+                    };
+                    let mut pooled_host: Option<PooledHandler<'_>> = None;
+                    let parsing = service::span::now();
+                    let accepted = if is_observability && !is_query {
+                        handlers.with_admin(&builtins, package.as_ref(), context, |host| {
+                            host.accept_with(&req.input, &policy)
+                        })?
+                    } else {
+                        let mut pooled = if is_query {
+                            handlers.checkout_query(&builtins, package.as_ref(), context)?
+                        } else {
+                            handlers.checkout(&builtins, package.as_ref(), context)?
                         };
-                        let host = pooled.get_mut()?;
-                        let respond_failed =
-                            |host: &mut handlers::HandlerHost,
-                             key: &str,
-                             request: &hlse::request::Request,
-                             failure: hlse::handler::Failure|
-                             -> Result<wire::HandledBytes> {
-                                // A request answered elsewhere (`Request::reply_to`) that is refused
-                                // before computing is answered once, on its own connection, with no
-                                // head: its head would accept it.
-                                let response =
-                                    if request.is_streamed() && request.replies_to().is_none() {
+                        match pooled.get_mut()?.accept_with(&req.input, &policy) {
+                            Ok(frame) => {
+                                pooled_host = Some(pooled);
+                                frame
+                            }
+                            Err(err) => {
+                                if matches!(
+                                    err,
+                                    registry::Error::Fault(_) | registry::Error::Ended(_)
+                                ) {
+                                    pooled.discard();
+                                }
+                                return Err(anyhow::anyhow!("{err}"));
+                            }
+                        }
+                    };
+                    // The handler framed and parsed a request: bytes that complete none parse nothing.
+                    if trace != 0 && !matches!(accepted, handlers::AcceptedFrame::NeedMore) {
+                        service::span::interval(
+                            service::span::Stage::Parse,
+                            trace,
+                            parsing,
+                            service::span::now(),
+                        );
+                    }
+                    let handled = match accepted {
+                        handlers::AcceptedFrame::NeedMore => wire::HandledBytes {
+                            need_more: true,
+                            need_bytes: u64::try_from(handlers::low_water_mark(&req.input))
+                                .unwrap_or(u64::MAX),
+                            consumed: 0,
+                            response: Vec::new(),
+                            close_after: false,
+                            compute: None,
+                            subscription: None,
+                            job: None,
+                        },
+                        handlers::AcceptedFrame::Reply { consumed, bytes } => wire::HandledBytes {
+                            need_more: false,
+                            need_bytes: 0,
+                            consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                            response: bytes,
+                            close_after: false,
+                            compute: None,
+                            subscription: None,
+                            job: None,
+                        },
+                        handlers::AcceptedFrame::Close { consumed, bytes } => wire::HandledBytes {
+                            need_more: false,
+                            need_bytes: 0,
+                            consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                            response: bytes,
+                            close_after: true,
+                            compute: None,
+                            subscription: None,
+                            job: None,
+                        },
+                        handlers::AcceptedFrame::Compute {
+                            consumed,
+                            key,
+                            request,
+                            request_id,
+                        } => {
+                            let mut pooled = match pooled_host.take() {
+                                Some(pooled) => pooled,
+                                None => handlers.checkout(
+                                    &builtins,
+                                    package.as_ref(),
+                                    handlers::HandlerContext::default(),
+                                )?,
+                            };
+                            let host = pooled.get_mut()?;
+                            let respond_failed =
+                                |host: &mut handlers::HandlerHost,
+                                 key: &str,
+                                 request: &hlse::request::Request,
+                                 failure: hlse::handler::Failure|
+                                 -> Result<wire::HandledBytes> {
+                                    // A request answered elsewhere (`Request::reply_to`) that is refused
+                                    // before computing is answered once, on its own connection, with no
+                                    // head: its head would accept it.
+                                    let response = if request.is_streamed()
+                                        && request.replies_to().is_none()
+                                    {
                                         let head = host
                                             .respond(key, request, &[])
                                             .map_err(|err| anyhow::anyhow!("{err}"))?;
@@ -912,344 +935,356 @@ impl MainProcess {
                                         .map_err(|err| anyhow::anyhow!("{err}"))?
                                         .bytes
                                     };
-                                Ok(wire::HandledBytes {
-                                    need_more: false,
-                                    need_bytes: 0,
-                                    consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
-                                    response: handlers::with_request_id(
-                                        response,
-                                        request_id.as_deref(),
-                                    ),
-                                    close_after: false,
-                                    compute: None,
-                                    subscription: None,
-                                    job: None,
-                                })
-                            };
-                        // An operation on a background request's record is the leader
-                        // daemon's to serve: it holds the records.
-                        if let Some(asked) = job_operation(&request) {
-                            if agreed.0 < proto::JOBS {
-                                let failure = hlse::handler::Failure {
-                                    status: 501,
-                                    code: "unsupported_action".to_owned(),
-                                    message: "this deployment's daemon keeps no background \
+                                    Ok(wire::HandledBytes {
+                                        need_more: false,
+                                        need_bytes: 0,
+                                        consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                                        response: handlers::with_request_id(
+                                            response,
+                                            request_id.as_deref(),
+                                        ),
+                                        close_after: false,
+                                        compute: None,
+                                        subscription: None,
+                                        job: None,
+                                    })
+                                };
+                            // An operation on a background request's record is the leader
+                            // daemon's to serve: it holds the records.
+                            if let Some(asked) = job_operation(&request) {
+                                if agreed.0 < proto::JOBS {
+                                    let failure = hlse::handler::Failure {
+                                        status: 501,
+                                        code: "unsupported_action".to_owned(),
+                                        message: "this deployment's daemon keeps no background \
                                               requests"
-                                        .to_owned(),
-                                    param: None,
+                                            .to_owned(),
+                                        param: None,
+                                    };
+                                    return Ok(Some(wire::operated::Reports::HandledBytes(
+                                        respond_failed(host, &key, &request, failure)?,
+                                    )));
+                                }
+                                let session = handlers::Subscription {
+                                    key,
+                                    request: request.accepted(),
+                                    request_id: request_id.clone(),
                                 };
+                                let session =
+                                    service::msgpack::encode(&session).map_err(|err| {
+                                        anyhow::anyhow!("encoding a job session: {err}")
+                                    })?;
                                 return Ok(Some(wire::operated::Reports::HandledBytes(
-                                    respond_failed(host, &key, &request, failure)?,
+                                    wire::HandledBytes {
+                                        need_more: false,
+                                        need_bytes: 0,
+                                        consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                                        response: Vec::new(),
+                                        close_after: false,
+                                        compute: None,
+                                        subscription: None,
+                                        job: Some(wire::JobRequest {
+                                            session,
+                                            kind: Some(asked),
+                                        }),
+                                    },
                                 )));
                             }
-                            let session = handlers::Subscription {
-                                key,
-                                request: request.accepted(),
-                                request_id: request_id.clone(),
-                            };
-                            let session = service::msgpack::encode(&session)
-                                .map_err(|err| anyhow::anyhow!("encoding a job session: {err}"))?;
-                            return Ok(Some(wire::operated::Reports::HandledBytes(
-                                wire::HandledBytes {
-                                    need_more: false,
-                                    need_bytes: 0,
-                                    consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
-                                    response: Vec::new(),
-                                    close_after: false,
-                                    compute: None,
-                                    subscription: None,
-                                    job: Some(wire::JobRequest {
-                                        session,
-                                        kind: Some(asked),
-                                    }),
-                                },
-                            )));
-                        }
-                        // A video request lowers through its model's processor into one media
-                        // request: a background one becomes a job of the leader daemon, which
-                        // keeps its record; a synchronous one is computed as any request.
-                        if let Some(hlse::request::Action::Video { content_type, body }) =
-                            request.action()
-                        {
-                            if agreed.0 < proto::MEDIA_REQUESTS
-                                || (request.is_background() && agreed.0 < proto::JOBS)
+                            // A video request lowers through its model's processor into one media
+                            // request: a background one becomes a job of the leader daemon, which
+                            // keeps its record; a synchronous one is computed as any request.
+                            if let Some(hlse::request::Action::Video { content_type, body }) =
+                                request.action()
                             {
-                                let failure = hlse::handler::Failure {
+                                if agreed.0 < proto::MEDIA_REQUESTS
+                                    || (request.is_background() && agreed.0 < proto::JOBS)
+                                {
+                                    let failure = hlse::handler::Failure {
+                                        status: 501,
+                                        code: "unsupported_action".to_owned(),
+                                        message:
+                                            "this deployment's daemon submits no media request"
+                                                .to_owned(),
+                                        param: None,
+                                    };
+                                    return Ok(Some(wire::operated::Reports::HandledBytes(
+                                        respond_failed(host, &key, &request, failure)?,
+                                    )));
+                                }
+                                let (processors, max_model_len) = chat.media();
+                                let lowered = video::served(&engine_config, max_model_len)
+                                    .map_err(|message| hlse::handler::Failure {
+                                        status: 500,
+                                        code: "server_error".to_owned(),
+                                        message,
+                                        param: None,
+                                    })
+                                    .and_then(|served| {
+                                        // A request that states no seed draws one: the arrival
+                                        // instant, apart from any other request's by its count.
+                                        let parse = service::span::request(
+                                            service::span::Stage::Parse,
+                                            trace,
+                                        );
+                                        let parsed = video::parse(
+                                            content_type,
+                                            body,
+                                            || {
+                                                arrived_at.rotate_left(17)
+                                                    ^ probes.fetch_add(1, Ordering::Relaxed)
+                                            },
+                                            &engine_config.media,
+                                            resolve_media,
+                                        )?;
+                                        drop(parse);
+                                        // The processor lowers the video's conditions: each medium
+                                        // it reads and each image it resizes is a stage of the
+                                        // request (`fetch`, `preprocess`; `crate::package::media`).
+                                        video::lower(processors, &modules, parsed, &served, None)
+                                    });
+                                let mut lowered = match lowered {
+                                    Ok(lowered) => lowered,
+                                    Err(failure) => {
+                                        return Ok(Some(wire::operated::Reports::HandledBytes(
+                                            respond_failed(host, &key, &request, failure)?,
+                                        )));
+                                    }
+                                };
+                                lowered.request.trace = trace;
+                                // The deployment's routing program places token requests by their
+                                // prompts' cached prefixes; a media request names no slot, and the
+                                // leader's route of it (`Route`) takes the scheduler of the fewest
+                                // running requests.
+                                let (prefill_slot, decode_slot) = (None, None);
+                                let background = request.is_background();
+                                let media = &lowered.request.media;
+                                let record = wire::JobRecord {
+                                    model: lowered.model.clone().unwrap_or_default(),
+                                    seconds: format!(
+                                        "{}",
+                                        f64::from(media.frames) / f64::from(media.fps.max(1))
+                                    ),
+                                    num_frames: media.frames,
+                                    fps: media.fps,
+                                    size: format!("{}x{}", media.width, media.height),
+                                    total_steps: lowered.request.total_steps(),
+                                    ..wire::JobRecord::default()
+                                };
+                                // A video request answers where its handler named, as a token
+                                // request does (`Request::reply_to`).
+                                let reply_to = request.replies_to().map(|reply_to| wire::ReplyTo {
+                                    address: reply_to.address.clone(),
+                                    preamble: reply_to.preamble.clone(),
+                                });
+                                let subscription = handlers::Subscription {
+                                    key,
+                                    request: request.accepted(),
+                                    request_id: request_id.clone(),
+                                };
+                                // A job's records are the daemon's; a synchronous request's response
+                                // states its record's facts, which its session carries.
+                                let session = if background {
+                                    service::msgpack::encode(&subscription)
+                                } else {
+                                    service::msgpack::encode(&FormatSession::Video(Box::new(
+                                        handlers::VideoSession {
+                                            video: subscription,
+                                            model: record.model.clone(),
+                                            seconds: record.seconds.clone(),
+                                            num_frames: record.num_frames,
+                                            fps: record.fps,
+                                            size: record.size.clone(),
+                                            total_steps: record.total_steps,
+                                        },
+                                    )))
+                                }
+                                .map_err(|err| {
+                                    anyhow::anyhow!("encoding a video session: {err}")
+                                })?;
+                                let task = wire::ComputeTask {
+                                    request: proto::request::Request::from(lowered.request)
+                                        .encode_wire(),
+                                    session: session.clone(),
+                                    streamed: false,
+                                    return_logprobs: false,
+                                    prefill_slot,
+                                    decode_slot,
+                                    choices: Vec::new(),
+                                    reply_to,
+                                    conditions: lowered.conditions,
+                                };
+                                let handled = if background {
+                                    wire::HandledBytes {
+                                        need_more: false,
+                                        need_bytes: 0,
+                                        consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                                        response: Vec::new(),
+                                        close_after: false,
+                                        compute: None,
+                                        subscription: None,
+                                        job: Some(wire::JobRequest {
+                                            session,
+                                            kind: Some(wire::job_request::Kind::Create(
+                                                wire::JobCreate {
+                                                    task: Some(task),
+                                                    record: Some(record),
+                                                },
+                                            )),
+                                        }),
+                                    }
+                                } else {
+                                    wire::HandledBytes {
+                                        need_more: false,
+                                        need_bytes: 0,
+                                        consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                                        response: Vec::new(),
+                                        close_after: false,
+                                        compute: Some(task),
+                                        subscription: None,
+                                        job: None,
+                                    }
+                                };
+                                return Ok(Some(wire::operated::Reports::HandledBytes(handled)));
+                            }
+                            // A generation renders a conversation or tokenizes a text into each
+                            // prompt's tokens, and computes each prompt once per sample; every
+                            // choice lowers into a generation request of its own, which the rest of
+                            // this path routes, submits and formats alike. The daemon's engine
+                            // client names each request as it submits it.
+                            let lowered = match request.action() {
+                                Some(hlse::request::Action::Generate(generate)) => chat
+                                    .lower_with_extras(
+                                        &modules,
+                                        generate,
+                                        request.extras(),
+                                        (RequestId(0), trace),
+                                        (limits.as_ref(), fallback_max_logprobs),
+                                    ),
+                                _ => Err(hlse::handler::Failure {
                                     status: 501,
                                     code: "unsupported_action".to_owned(),
-                                    message: "this deployment's daemon submits no media request"
-                                        .to_owned(),
+                                    message: "action is not supported on this engine".to_owned(),
                                     param: None,
-                                };
-                                return Ok(Some(wire::operated::Reports::HandledBytes(
-                                    respond_failed(host, &key, &request, failure)?,
-                                )));
-                            }
-                            let (processors, max_model_len) = chat.media();
-                            let lowered = video::served(&engine_config, max_model_len)
-                                .map_err(|message| hlse::handler::Failure {
-                                    status: 500,
-                                    code: "server_error".to_owned(),
-                                    message,
-                                    param: None,
-                                })
-                                .and_then(|served| {
-                                    // A request that states no seed draws one: the arrival
-                                    // instant, apart from any other request's by its count.
-                                    let parse =
-                                        service::span::request(service::span::Stage::Parse, trace);
-                                    let parsed = video::parse(
-                                        content_type,
-                                        body,
-                                        || {
-                                            arrived_at.rotate_left(17)
-                                                ^ probes.fetch_add(1, Ordering::Relaxed)
-                                        },
-                                        &engine_config.media,
-                                        resolve_media,
-                                    )?;
-                                    drop(parse);
-                                    // The processor lowers the video's conditions: each medium
-                                    // it reads and each image it resizes is a stage of the
-                                    // request (`fetch`, `preprocess`; `crate::package::media`).
-                                    video::lower(processors, &modules, parsed, &served, None)
-                                });
-                            let mut lowered = match lowered {
-                                Ok(lowered) => lowered,
+                                }),
+                            };
+                            let mut choices = match lowered {
+                                Ok(choices) => choices.into_iter(),
                                 Err(failure) => {
                                     return Ok(Some(wire::operated::Reports::HandledBytes(
                                         respond_failed(host, &key, &request, failure)?,
                                     )));
                                 }
                             };
-                            lowered.request.trace = trace;
-                            // The deployment's routing program places token requests by their
-                            // prompts' cached prefixes; a media request names no slot, and the
-                            // leader's route of it (`Route`) takes the scheduler of the fewest
-                            // running requests.
-                            let (prefill_slot, decode_slot) = (None, None);
-                            let background = request.is_background();
-                            let media = &lowered.request.media;
-                            let record = wire::JobRecord {
-                                model: lowered.model.clone().unwrap_or_default(),
-                                seconds: format!(
-                                    "{}",
-                                    f64::from(media.frames) / f64::from(media.fps.max(1))
-                                ),
-                                num_frames: media.frames,
-                                fps: media.fps,
-                                size: format!("{}x{}", media.width, media.height),
-                                total_steps: lowered.request.total_steps(),
-                                ..wire::JobRecord::default()
-                            };
-                            // A video request answers where its handler named, as a token
-                            // request does (`Request::reply_to`).
+
+                            let streamed = request.is_streamed();
                             let reply_to = request.replies_to().map(|reply_to| wire::ReplyTo {
                                 address: reply_to.address.clone(),
                                 preamble: reply_to.preamble.clone(),
                             });
-                            let subscription = handlers::Subscription {
-                                key,
-                                request: request.accepted(),
-                                request_id: request_id.clone(),
-                            };
-                            // A job's records are the daemon's; a synchronous request's response
-                            // states its record's facts, which its session carries.
-                            let session = if background {
-                                service::msgpack::encode(&subscription)
+                            // Strip the prompts immediately after lowering so neither the initial
+                            // SSE head nor subsequent `FormatEvents` IPC calls copy or serialize
+                            // large prompts through msgpack or wasm linear memory.
+                            let mut request = request.accepted();
+                            let initial = if streamed {
+                                let head = host
+                                    .respond(&key, &request, &[])
+                                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                                // Every choice's session holds what the head's call kept for the
+                                // request's next call.
+                                request.keep(head.state);
+                                handlers::with_request_id(head.bytes, request_id.as_deref())
                             } else {
-                                service::msgpack::encode(&FormatSession::Video(Box::new(
-                                    handlers::VideoSession {
-                                        video: subscription,
-                                        model: record.model.clone(),
-                                        seconds: record.seconds.clone(),
-                                        num_frames: record.num_frames,
-                                        fps: record.fps,
-                                        size: record.size.clone(),
-                                        total_steps: record.total_steps,
-                                    },
-                                )))
+                                Vec::new()
+                            };
+
+                            // Each choice is routed across the serving replicas by the deployment's
+                            // wasm `Schedule`, and its probe spans name a request of its own.
+                            let slots: Vec<router::Slot> =
+                                req.slots.iter().map(router::Slot::from).collect();
+                            let mut return_logprobs = false;
+                            let mut prepare = |lowered: chat::LoweredChatRequest| {
+                                // The route the lowering proposes is asked once: a request it leaves
+                                // unrouted waits at the leader, which counts its wait under the
+                                // waiter number it gives it.
+                                let route = router_core.route(
+                                    &engine_config,
+                                    (&builtins, package.as_ref()),
+                                    &lowered.generation,
+                                    &slots,
+                                    None,
+                                );
+                                let (prefill_slot, decode_slot) = match route {
+                                    Some((prefill, decode)) => {
+                                        (u32::try_from(prefill).ok(), u32::try_from(decode).ok())
+                                    }
+                                    None => (None, None),
+                                };
+                                return_logprobs |= lowered.return_logprobs;
+                                let session = chat::ChatFormatSession::new(
+                                    key.clone(),
+                                    request.clone(),
+                                    &lowered,
+                                    probes.fetch_add(1, Ordering::Relaxed),
+                                    arrived_at,
+                                );
+                                let wire_request = proto::request::Request::Generation(Box::new(
+                                    lowered.generation,
+                                ))
+                                .encode_wire();
+                                let task = wire::ComputeChoice {
+                                    request: wire_request,
+                                    prefill_slot,
+                                    decode_slot,
+                                };
+                                (session, task)
+                            };
+                            let first = choices.next().map(&mut prepare).ok_or_else(|| {
+                                anyhow::anyhow!("a request lowered into no choice")
+                            })?;
+                            let (others, tasks): (Vec<_>, Vec<_>) = choices.map(prepare).unzip();
+
+                            let (first, first_task) = first;
+                            let mut session = chat::ChatFormatSession::response(first, others);
+                            session.request_id = request_id.clone();
+                            let encoded_session = service::msgpack::encode(&FormatSession::Chat(
+                                Box::new(session),
+                            ))
+                            .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
+                            wire::HandledBytes {
+                                need_more: false,
+                                need_bytes: 0,
+                                consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                                response: initial,
+                                close_after: false,
+                                compute: Some(wire::ComputeTask {
+                                    request: first_task.request,
+                                    session: encoded_session,
+                                    streamed,
+                                    return_logprobs,
+                                    prefill_slot: first_task.prefill_slot,
+                                    decode_slot: first_task.decode_slot,
+                                    choices: tasks,
+                                    reply_to,
+                                    conditions: Vec::new(),
+                                }),
+                                subscription: None,
+                                job: None,
                             }
-                            .map_err(|err| anyhow::anyhow!("encoding a video session: {err}"))?;
-                            let task = wire::ComputeTask {
-                                request: proto::request::Request::from(lowered.request)
-                                    .encode_wire(),
-                                session: session.clone(),
-                                streamed: false,
-                                return_logprobs: false,
-                                prefill_slot,
-                                decode_slot,
-                                choices: Vec::new(),
-                                reply_to,
-                                conditions: lowered.conditions,
-                            };
-                            let handled = if background {
-                                wire::HandledBytes {
-                                    need_more: false,
-                                    need_bytes: 0,
-                                    consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
-                                    response: Vec::new(),
-                                    close_after: false,
-                                    compute: None,
-                                    subscription: None,
-                                    job: Some(wire::JobRequest {
-                                        session,
-                                        kind: Some(wire::job_request::Kind::Create(
-                                            wire::JobCreate {
-                                                task: Some(task),
-                                                record: Some(record),
-                                            },
-                                        )),
-                                    }),
-                                }
-                            } else {
-                                wire::HandledBytes {
-                                    need_more: false,
-                                    need_bytes: 0,
-                                    consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
-                                    response: Vec::new(),
-                                    close_after: false,
-                                    compute: Some(task),
-                                    subscription: None,
-                                    job: None,
-                                }
-                            };
-                            return Ok(Some(wire::operated::Reports::HandledBytes(handled)));
                         }
-                        // A generation renders a conversation or tokenizes a text into each
-                        // prompt's tokens, and computes each prompt once per sample; every
-                        // choice lowers into a generation request of its own, which the rest of
-                        // this path routes, submits and formats alike. The daemon's engine
-                        // client names each request as it submits it.
-                        let lowered = match request.action() {
-                            Some(hlse::request::Action::Generate(generate)) => chat
-                                .lower_with_extras(
-                                    &modules,
-                                    generate,
-                                    request.extras(),
-                                    (RequestId(0), trace),
-                                    (limits.as_ref(), fallback_max_logprobs),
-                                ),
-                            _ => Err(hlse::handler::Failure {
-                                status: 501,
-                                code: "unsupported_action".to_owned(),
-                                message: "action is not supported on this engine".to_owned(),
-                                param: None,
-                            }),
-                        };
-                        let mut choices = match lowered {
-                            Ok(choices) => choices.into_iter(),
-                            Err(failure) => {
-                                return Ok(Some(wire::operated::Reports::HandledBytes(
-                                    respond_failed(host, &key, &request, failure)?,
-                                )));
-                            }
-                        };
-
-                        let streamed = request.is_streamed();
-                        let reply_to = request.replies_to().map(|reply_to| wire::ReplyTo {
-                            address: reply_to.address.clone(),
-                            preamble: reply_to.preamble.clone(),
-                        });
-                        // Strip the prompts immediately after lowering so neither the initial
-                        // SSE head nor subsequent `FormatEvents` IPC calls copy or serialize
-                        // large prompts through msgpack or wasm linear memory.
-                        let mut request = request.accepted();
-                        let initial = if streamed {
-                            let head = host
-                                .respond(&key, &request, &[])
-                                .map_err(|err| anyhow::anyhow!("{err}"))?;
-                            // Every choice's session holds what the head's call kept for the
-                            // request's next call.
-                            request.keep(head.state);
-                            handlers::with_request_id(head.bytes, request_id.as_deref())
-                        } else {
-                            Vec::new()
-                        };
-
-                        // Each choice is routed across the serving replicas by the deployment's
-                        // wasm `Schedule`, and its probe spans name a request of its own.
-                        let slots: Vec<router::Slot> =
-                            req.slots.iter().map(router::Slot::from).collect();
-                        let mut return_logprobs = false;
-                        let mut prepare = |lowered: chat::LoweredChatRequest| {
-                            // The route the lowering proposes is asked once: a request it leaves
-                            // unrouted waits at the leader, which counts its wait under the
-                            // waiter number it gives it.
-                            let route = router_core.route(
-                                &engine_config,
-                                (&builtins, package.as_ref()),
-                                &lowered.generation,
-                                &slots,
-                                None,
-                            );
-                            let (prefill_slot, decode_slot) = match route {
-                                Some((prefill, decode)) => {
-                                    (u32::try_from(prefill).ok(), u32::try_from(decode).ok())
-                                }
-                                None => (None, None),
-                            };
-                            return_logprobs |= lowered.return_logprobs;
-                            let session = chat::ChatFormatSession::new(
-                                key.clone(),
-                                request.clone(),
-                                &lowered,
-                                probes.fetch_add(1, Ordering::Relaxed),
-                                arrived_at,
-                            );
-                            let wire_request =
-                                proto::request::Request::Generation(Box::new(lowered.generation))
-                                    .encode_wire();
-                            let task = wire::ComputeChoice {
-                                request: wire_request,
-                                prefill_slot,
-                                decode_slot,
-                            };
-                            (session, task)
-                        };
-                        let first = choices
-                            .next()
-                            .map(&mut prepare)
-                            .ok_or_else(|| anyhow::anyhow!("a request lowered into no choice"))?;
-                        let (others, tasks): (Vec<_>, Vec<_>) = choices.map(prepare).unzip();
-
-                        let (first, first_task) = first;
-                        let mut session = chat::ChatFormatSession::response(first, others);
-                        session.request_id = request_id.clone();
-                        let encoded_session =
-                            service::msgpack::encode(&FormatSession::Chat(Box::new(session)))
-                                .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
-                        wire::HandledBytes {
-                            need_more: false,
-                            need_bytes: 0,
-                            consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
-                            response: initial,
-                            close_after: false,
-                            compute: Some(wire::ComputeTask {
-                                request: first_task.request,
-                                session: encoded_session,
-                                streamed,
-                                return_logprobs,
-                                prefill_slot: first_task.prefill_slot,
-                                decode_slot: first_task.decode_slot,
-                                choices: tasks,
-                                reply_to,
-                                conditions: Vec::new(),
-                            }),
-                            subscription: None,
-                            job: None,
-                        }
-                    }
-                    handlers::AcceptedFrame::Subscribe {
-                        consumed,
-                        key,
-                        request,
-                        request_id,
-                    } => subscribed(consumed, key, request, request_id)?,
-                };
-                Ok(Some(wire::operated::Reports::HandledBytes(handled)))
+                        handlers::AcceptedFrame::Subscribe {
+                            consumed,
+                            key,
+                            request,
+                            request_id,
+                        } => subscribed(consumed, key, request, request_id)?,
+                    };
+                    Ok(Some(wire::operated::Reports::HandledBytes(handled)))
+                })();
+                let id = reply_to.load(Ordering::Acquire);
+                (id, result)
             },
-        });
+            move |(id, result), proc| proc.operated(front, id, result),
+        ));
     }
 
     /// `FetchResponse`: resumes the handler that waits for the rows it fetched.
@@ -1555,36 +1590,6 @@ fn ask_daemon_fetch(
     answered
         .recv()
         .map_err(|_| "the daemon's link closed before it answered the fetch".to_owned())
-}
-
-/// RPC job whose final reply command id advances mid-execution as the handler performs
-/// interactive `Fetch` / `FetchMedia` round-trips.
-struct DynamicReplyJob<F> {
-    lane: Lane,
-    front: usize,
-    reply_to: Arc<AtomicU64>,
-    work: F,
-}
-
-impl<F> Job for DynamicReplyJob<F>
-where
-    F: FnOnce() -> Result<Option<wire::operated::Reports>> + Send + 'static,
-{
-    type Output = (usize, u64, Result<Option<wire::operated::Reports>>);
-
-    fn lane(&self) -> Lane {
-        self.lane
-    }
-
-    fn run(self) -> Self::Output {
-        let result = (self.work)();
-        let id = self.reply_to.load(Ordering::Acquire);
-        (self.front, id, result)
-    }
-
-    fn finish((front, id, result): Self::Output, proc: &mut MainProcess) {
-        proc.operated(front, id, result);
-    }
 }
 
 #[cfg(test)]

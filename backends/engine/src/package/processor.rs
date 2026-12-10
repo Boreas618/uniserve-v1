@@ -37,10 +37,6 @@ const CHAT: u32 = 8;
 const TOKEN_ID: u32 = 9;
 const ENCODE: u32 = 10;
 
-/// The generations whose pools stay open: the serving one and those requests in flight still
-/// name, as an update leaves at most one generation on trial beside the kept one.
-const POOLS: usize = 4;
-
 /// The modules of a generation, as a request's session names the processor it was rendered by:
 /// the directory and digest of the built-in packages and of the deployment's package
 /// (`proto::config::Package::module`).
@@ -355,18 +351,20 @@ impl Processors {
         let Some(pool) = pool else {
             return;
         };
-        // The pools replaced are taken out under the lock every request's processor takes, and
-        // dropped beside it (`crate::reaper`).
+        // Drain idle WASM linear memories from older generation pools off the request path so
+        // superseded generations stay tiny metadata entries while active requests complete.
         let replaced = {
             let mut pools = lock(&self.pools);
             let previous = pools
                 .iter()
                 .position(|(named, _)| named == modules)
                 .and_then(|at| pools.remove(at));
+            let drained_idle: Vec<Vec<Instance>> = pools
+                .iter()
+                .map(|(_, older)| std::mem::take(&mut *lock(&older.idle)))
+                .collect();
             pools.push_front((modules.clone(), pool));
-            let kept = pools.len().min(POOLS);
-            let beyond = pools.split_off(kept);
-            (previous, beyond)
+            (previous, drained_idle)
         };
         crate::reaper::reap(replaced);
     }
@@ -396,15 +394,15 @@ impl Processors {
                 let entry = pools.remove(at).ok_or("a pool vanished from its list")?;
                 let existing = Arc::clone(&entry.1);
                 pools.push_front(entry);
-                (existing, (Some(candidate), VecDeque::new()))
+                (existing, Some(candidate))
             } else {
                 pools.push_front((modules.clone(), Arc::clone(&candidate)));
-                let kept = pools.len().min(POOLS);
-                let beyond = pools.split_off(kept);
-                (candidate, (None, beyond))
+                (candidate, None)
             }
         };
-        crate::reaper::reap(evicted);
+        if let Some(evicted) = evicted {
+            crate::reaper::reap(evicted);
+        }
         Ok(pool)
     }
 
@@ -495,9 +493,7 @@ impl Pool {
     /// instances off the request path so transient concurrency spikes do not retain unbounded
     /// Wasm linear memories.
     fn return_idle(&self, instance: Instance) {
-        let cap = std::thread::available_parallelism()
-            .map_or(4, std::num::NonZeroUsize::get)
-            .min(32);
+        let cap = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         let overflow = {
             let mut idle = lock(&self.idle);
             if idle.len() < cap {

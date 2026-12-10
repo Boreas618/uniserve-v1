@@ -34,16 +34,11 @@ use super::candidate::{
 };
 use super::ipc::{Built, Failure, SanitizerIpc, meeting};
 use super::memory::{
-    CublasLtWarmup, CublasLtWarmupGuard, LAZY_CUBIN_FIRST_FORWARD_HEADROOM,
-    cuda_module_loading_is_lazy, measure_nvml, observed_open_overhead, reserve_outside,
-    sanitizer_diagnostic_bytes, sanitizer_fixed_bytes, sanitizer_non_arena_bytes,
-    sanitizer_region_bytes, select_batch_with_lazy_headroom, settle_nvml_outside,
+    measure_nvml, observed_open_overhead, reserve_outside, sanitizer_diagnostic_bytes,
+    sanitizer_fixed_bytes, sanitizer_non_arena_bytes, sanitizer_region_bytes, settle_nvml_outside,
     settle_sanitizer_device, settle_sanitizer_devices,
 };
-use super::modules::{
-    discover_open_keys, load_golden_modules_staggered, preload_open_key_modules_staggered,
-};
-use super::pacing::{effective_intra_step_pace, staggered_device_init};
+use super::modules::{discover_open_keys, load_golden_modules, preload_open_key_modules};
 use super::rank::{
     GoldenRank, init_golden_ranks, open_sanitizer_ranks, reclaim_oversized_ranks, teardown_ranks,
 };
@@ -64,9 +59,7 @@ pub(super) struct Session {
     pub(super) staged: Option<StagedCandidate>,
     pub(super) identity: Identity,
     pub(super) publisher: Publisher,
-    pub(super) inter_step_pause: Duration,
     pub(super) golden_full_elapsed: Duration,
-    pub(super) cublaslt: Option<CublasLtWarmup>,
 }
 
 impl Session {
@@ -83,10 +76,6 @@ impl Session {
         let launch = prepare_golden_launch(spec);
         crate::modules::kernels::serve(&launch)?;
 
-        // Overlap staggered CUDA primary context retention (one GPU at a time with closed-loop
-        // pacing so all colocated GPUs never lock the NVIDIA RM driver simultaneously), builder
-        // environment/toolchain resolution, and Wasm runner module loading across host threads.
-        let ctx_preload = spawn_context_preload(&launch)?;
         let pre_resolved_env = spec.pre_resolved_env.clone();
         let environment = if pre_resolved_env.is_some() {
             None
@@ -98,13 +87,8 @@ impl Session {
         };
 
         let model_runner = ModelRunner::of(&launch, None)?;
-        let (_preloaded_contexts, preloaded_devices) = collect_preloaded_contexts(ctx_preload)?;
+        let (_preloaded_contexts, preloaded_devices) = retain_primary_contexts(&launch)?;
 
-        // Pre-initialize cuBLASLt sequentially with closed-loop pacing across preloaded GPUs
-        // overlapped with module pre-load and `load_ranks` so driver/cuBLASLt memory is resident
-        // and measured accurately before `PoisonPool` sizing. The RAII guard joins and destroys
-        // handles cleanly if any step before `finish()` returns an error.
-        let cublaslt_warmup = CublasLtWarmupGuard::spawn(preloaded_devices.clone());
         let compiler = crate::modules::kernels::start(&launch, false, || match pre_resolved_env {
             Some((env, mut toolchain)) => {
                 toolchain.rebuild_identities();
@@ -131,7 +115,6 @@ impl Session {
 
         let mut loaded =
             load_golden_ranks(spec, &launch, &compiler, model_runners, &preloaded_devices)?;
-        let cublaslt = cublaslt_warmup.finish();
         let loaded_devices: Vec<DeviceId> = loaded
             .iter()
             .filter_map(|rank| rank.model_runner.device())
@@ -152,11 +135,9 @@ impl Session {
             .min()
             .unwrap_or_default();
         let publisher = Publisher::new(spec.storage.clone(), first_rank);
-        let inter_step_pause = Duration::from_millis(spec.inter_step_pause_ms);
 
-        let mut sizer = PoisonPoolSizer::new(spec, baselines);
         let (ranks, plan, golden_full_elapsed) =
-            sizer.size_and_warm(spec, &mut loaded, &shape, page, progress, peers)?;
+            size_and_warm_golden(spec, baselines, &mut loaded, &shape, page, progress, peers)?;
 
         let identity = Identity {
             checkpoint: loaded[0].model_runner.checkpoint().display().to_string(),
@@ -180,9 +161,7 @@ impl Session {
             staged: None,
             identity,
             publisher,
-            inter_step_pause,
             golden_full_elapsed,
-            cublaslt,
         })
     }
 
@@ -204,7 +183,6 @@ impl Session {
         generation: u64,
         (stated, golden): (&GraphOptions, &GraphOptions),
         tolerance: f64,
-        inter_step_pause: Duration,
         (peers, engine): (&Peers, &SanitizerIpc),
     ) -> std::result::Result<VerifyOutcome, Failure> {
         let verify_began = Instant::now();
@@ -257,8 +235,7 @@ impl Session {
             worst: None,
         });
 
-        let pause = self.inter_step_pause.max(inter_step_pause);
-        let metrics = self.compare_staged(tolerance, pause, peers)?;
+        let metrics = self.compare_staged(tolerance, peers)?;
         let verdict = evaluate_gate(&metrics, tolerance);
 
         // Demoted per-operator diagnostic: runs ONLY offline after a NumericGate refusal (and
@@ -397,7 +374,6 @@ impl Session {
     fn compare_staged(
         &mut self,
         tolerance: f64,
-        pause: Duration,
         peers: &Peers,
     ) -> std::result::Result<GateMetrics, Failure> {
         let Some(mut staged) = self.staged.take() else {
@@ -411,7 +387,6 @@ impl Session {
             None,
             ReplayRun {
                 phase: "candidate_full",
-                pause,
                 verify_poison: true,
             },
         )
@@ -512,9 +487,6 @@ impl Session {
 
         let _ = self.compiler.release_unused_images();
         let _ = crate::modules::release_unused_modules();
-        if let Some(cublaslt) = self.cublaslt.take() {
-            cublaslt.shutdown(poisoned);
-        }
         if !poisoned {
             // Execute all queued VMM unmaps cleanly in userspace BEFORE primary context reset.
             if let Err(error) = platform::reclaim::flush() {
@@ -595,415 +567,360 @@ impl<T, F: FnOnce(Vec<T>)> Drop for TeardownGuard<T, F> {
     }
 }
 
-/// Stateful controller for the NVML-bounded `PoisonPool` sizing and first-forward reclaim-and-retry
-/// loop during [`Session::load`].
-///
-/// Tracks per-rank post-warmup baselines, observed non-arena open overhead, and strictly descending
-/// `(rows, total_tokens, arena_bytes)` retry caps so first-forward CUDA/cuBLASLt lazy runtime
-/// initialization stays strictly within `sanitizer_config.memory_limit` with zero estimation.
-struct PoisonPoolSizer {
-    memory_limit: u64,
-    prefer_verbatim: bool,
-    baselines: Vec<u64>,
-    measured_open_overheads: Vec<u64>,
-    max_rows_cap: Option<usize>,
-    max_tokens_cap: Option<usize>,
-    prev_attempt: Option<(usize, usize, u64)>,
-}
+/// Sizes the sanitizer `PoisonPool` within `spec.memory_limit`, opens ranks, runs the Gen 0
+/// `golden_full` pass, and reclaims/retries with exact measured NVML baselines if first-forward
+/// driver initialization exceeds `spec.memory_limit`.
+fn size_and_warm_golden(
+    spec: &SanitizerSpec,
+    mut baselines: Vec<u64>,
+    loaded: &mut [LoadedRank],
+    shape: &ReplayShape,
+    page: u32,
+    progress: &Progress,
+    peers: &Peers,
+) -> Result<(Vec<GoldenRank>, CalibratedPlan, Duration)> {
+    let memory_limit = spec.memory_limit;
+    // When comparing against a predecessor epoch's published `GoldenRef`, prefer narrowing
+    // verbatim row counts (`0..k`, matching `is_verbatim_row_prefix`) over prefix trimming,
+    // which alters prompt tokens and forces `Uncompared("rebuilding GoldenRef")`.
+    let prefer_verbatim = crate::process::topology::ranks::beside(&spec.launch).is_some();
+    let mut measured_open_overheads = vec![0_u64; baselines.len()];
+    let mut max_rows_cap: Option<usize> = None;
+    let mut max_tokens_cap: Option<usize> = None;
+    let mut prev_attempt: Option<(usize, usize, u64)> = None;
 
-impl PoisonPoolSizer {
-    fn new(spec: &SanitizerSpec, baselines: Vec<u64>) -> Self {
-        let count = baselines.len();
-        Self {
-            memory_limit: spec.memory_limit,
-            // When comparing against a predecessor epoch's published `GoldenRef`, prefer narrowing
-            // verbatim row counts (`0..k`, matching `is_verbatim_row_prefix`) over prefix trimming,
-            // which alters prompt tokens and forces `Uncompared("rebuilding GoldenRef")`.
-            prefer_verbatim: crate::process::topology::ranks::beside(&spec.launch).is_some(),
-            baselines,
-            measured_open_overheads: vec![0; count],
-            max_rows_cap: None,
-            max_tokens_cap: None,
-            prev_attempt: None,
-        }
-    }
+    let layout = Arc::clone(service::lock(&loaded[0].text()?.cache).layout());
+    let meta_caches: Vec<Arc<Mutex<KvStorage>>> = loaded
+        .iter()
+        .map(|rank| Ok(Arc::clone(&rank.text()?.cache)))
+        .collect::<Result<Vec<_>>>()?;
+    let base_model_runners: Vec<ModelRunner> = loaded
+        .iter()
+        .map(|rank| rank.model_runner.clone())
+        .collect();
 
-    fn agreed_avail(&self, peers: &Peers) -> Result<u64> {
-        let min_avail_bytes = self
-            .baselines
-            .iter()
-            .zip(&self.measured_open_overheads)
-            .map(|(&baseline, &overhead)| {
-                self.memory_limit
-                    .saturating_sub(baseline.saturating_add(overhead))
-            })
-            .min()
-            .unwrap_or(0);
-        peers
-            .agree(min_avail_bytes, |parts| {
-                parts.into_iter().min().unwrap_or(0)
-            })
-            .map_err(|failure| anyhow!(failure.reason))
-    }
+    loop {
+        let agreed_avail =
+            agreed_avail_bytes(memory_limit, &baselines, &measured_open_overheads, peers)?;
+        let non_arena_for_plan = |selected_slots: u32, selected_buckets: &[Bucket]| -> u64 {
+            sanitizer_non_arena_bytes(loaded, selected_slots, selected_buckets)
+        };
+        let effective_replay_tokens =
+            max_tokens_cap.map_or(spec.replay_tokens, |cap| spec.replay_tokens.min(cap));
+        let selected_batch = select_fitting_batch(
+            &spec.batches,
+            &layout,
+            shape,
+            BatchLimits {
+                max_replay_tokens: effective_replay_tokens,
+                max_rows_cap,
+                avail_bytes: agreed_avail,
+                prefer_verbatim,
+            },
+            non_arena_for_plan,
+        )
+        .ok_or_else(|| {
+            anyhow!(
+                "no real ReplayBuffer batch fits within sanitizer_config.memory_limit \
+                 ({} bytes; available budget {agreed_avail} bytes, max_rows_cap={max_rows_cap:?}, \
+                 max_tokens_cap={max_tokens_cap:?}) and replay_tokens ({})",
+                spec.memory_limit,
+                spec.replay_tokens
+            )
+        })?;
+        let plan = CalibratedPlan::build(&selected_batch, shape, page)?;
+        let selected_slots = plan.full.slots + 1;
+        let selected_non_arena = non_arena_for_plan(selected_slots, &plan.all_buckets);
+        let unit = crate::storage::pool::layout::MAX_ALIGN;
+        let arena_budget =
+            (agreed_avail.saturating_sub(selected_non_arena) / unit).saturating_mul(unit);
+        let poison_layout = build_poison_layout(&layout, &plan.full.pages, Some(arena_budget));
+        let memories = open_sanitizer_ranks(
+            loaded,
+            selected_slots,
+            poison_layout.total_bytes,
+            &plan.all_buckets,
+            &baselines,
+            memory_limit,
+        )?;
 
-    fn size_and_warm(
-        &mut self,
-        spec: &SanitizerSpec,
-        loaded: &mut [LoadedRank],
-        shape: &ReplayShape,
-        page: u32,
-        progress: &Progress,
-        peers: &Peers,
-    ) -> Result<(Vec<GoldenRank>, CalibratedPlan, Duration)> {
-        let layout = Arc::clone(service::lock(&loaded[0].text()?.cache).layout());
-        let inter_step_pause = Duration::from_millis(spec.inter_step_pause_ms);
-        let meta_caches: Vec<Arc<Mutex<KvStorage>>> = loaded
+        tracing::info!(
+            batch_seq = plan.batch.seq,
+            rows = plan.batch.rows.len(),
+            total_tokens = plan.batch.total_tokens(),
+            full_steps = plan.full.steps.len(),
+            scored_steps = plan.full.scored_step_count(),
+            halves = plan.halves.len(),
+            poison_total_bytes = poison_layout.total_bytes,
+            bystander_guards = poison_layout.bystander_ranges.len(),
+            "sanitizer configured CalibratedPlan and PoisonPool from real ReplayBuffer batch"
+        );
+
+        let watches = loaded
             .iter()
-            .map(|rank| Ok(Arc::clone(&rank.text()?.cache)))
-            .collect::<Result<Vec<_>>>()?;
-        let base_model_runners: Vec<ModelRunner> = loaded
-            .iter()
-            .map(|rank| rank.model_runner.clone())
+            .map(|rank| progress.watch(rank.model_runner.rank() as usize))
             .collect();
+        let mut ranks = TeardownGuard::new(
+            init_golden_ranks(loaded, memories, watches, &plan.full.pages, arena_budget)?,
+            move |ranks| {
+                teardown_ranks(ranks, memory_limit, false);
+                let _ = platform::reclaim::flush();
+            },
+        );
 
-        loop {
-            let agreed_avail = self.agreed_avail(peers)?;
-            let non_arena_for_plan = |selected_slots: u32, selected_buckets: &[Bucket]| -> u64 {
-                sanitizer_non_arena_bytes(loaded, selected_slots, selected_buckets)
-            };
-            let effective_replay_tokens = self
-                .max_tokens_cap
-                .map_or(spec.replay_tokens, |cap| spec.replay_tokens.min(cap));
-            let lazy_headroom = if self.prev_attempt.is_none() && cuda_module_loading_is_lazy() {
-                LAZY_CUBIN_FIRST_FORWARD_HEADROOM
-            } else {
-                0
-            };
-            let (selected_batch, sizing_avail) = select_batch_with_lazy_headroom(
-                &spec.batches,
-                &layout,
-                shape,
-                BatchLimits {
-                    max_replay_tokens: effective_replay_tokens,
-                    max_rows_cap: self.max_rows_cap,
-                    avail_bytes: agreed_avail,
-                    prefer_verbatim: self.prefer_verbatim,
-                },
-                lazy_headroom,
-                non_arena_for_plan,
-            )
-            .ok_or_else(|| {
-                anyhow!(
-                    "no real ReplayBuffer batch fits within sanitizer_config.memory_limit \
-                     ({} bytes; available budget {agreed_avail} bytes, max_rows_cap={:?}, \
-                     max_tokens_cap={:?}) and replay_tokens ({})",
-                    spec.memory_limit,
-                    self.max_rows_cap,
-                    self.max_tokens_cap,
-                    spec.replay_tokens
-                )
-            })?;
-            let plan = CalibratedPlan::build(&selected_batch, shape, page)?;
-            let selected_slots = plan.full.slots + 1;
-            let selected_non_arena = non_arena_for_plan(selected_slots, &plan.all_buckets);
-            let unit = crate::storage::pool::layout::MAX_ALIGN;
-            let arena_budget =
-                (sizing_avail.saturating_sub(selected_non_arena) / unit).saturating_mul(unit);
-            let poison_layout = build_poison_layout(&layout, &plan.full.pages, Some(arena_budget));
-            let memories = open_sanitizer_ranks(
-                loaded,
-                selected_slots,
-                poison_layout.total_bytes,
-                &plan.all_buckets,
-                &self.baselines,
-                self.memory_limit,
-            )?;
+        // Execute `golden_full` to warm first-launch driver handles, check bystander `PoisonPool`
+        // integrity on the Gen 0 baseline, and verify exact post-forward NVML storage stays
+        // strictly within `memory_limit`.
+        let full_began = Instant::now();
+        let full_outputs = run_replay_suites(
+            &mut ranks,
+            None,
+            &plan.full,
+            None,
+            ReplayRun {
+                phase: "golden_full",
+                verify_poison: true,
+            },
+        )?;
+        let full_elapsed = full_began.elapsed();
 
-            tracing::info!(
-                batch_seq = plan.batch.seq,
-                rows = plan.batch.rows.len(),
-                total_tokens = plan.batch.total_tokens(),
-                full_steps = plan.full.steps.len(),
-                scored_steps = plan.full.scored_step_count(),
-                halves = plan.halves.len(),
-                poison_total_bytes = poison_layout.total_bytes,
-                bystander_guards = poison_layout.bystander_ranges.len(),
-                "sanitizer configured CalibratedPlan and PoisonPool from real ReplayBuffer batch"
-            );
-
-            let watches = loaded
-                .iter()
-                .map(|rank| progress.watch(rank.model_runner.rank() as usize))
-                .collect();
-            let memory_limit = self.memory_limit;
-            let mut ranks = TeardownGuard::new(
-                init_golden_ranks(loaded, memories, watches, &plan.full.pages, arena_budget)?,
-                move |ranks| {
-                    teardown_ranks(ranks, memory_limit, false);
-                    let _ = platform::reclaim::flush();
-                },
-            );
-
-            // Execute `golden_full` to warm all first-launch CUDA/cuBLASLt runtime handles,
-            // check bystander `PoisonPool` integrity on the Gen 0 baseline, and verify exact
-            // post-forward NVML storage stays strictly within `memory_limit`.
-            let full_began = Instant::now();
-            let full_outputs = run_replay_suites(
-                &mut ranks,
-                None,
-                &plan.full,
-                None,
-                ReplayRun {
-                    phase: "golden_full",
-                    pause: inter_step_pause,
-                    verify_poison: true,
-                },
-            )?;
-            let full_elapsed = full_began.elapsed();
-
-            let mut local_measured: Vec<(DeviceId, Option<u64>)> = Vec::with_capacity(ranks.len());
-            let mut local_over: Option<u64> = None;
-            for (rank, loaded_rank) in ranks.iter().zip(loaded.iter()) {
-                let measured = measure_nvml(rank.device, "after_golden_full")?;
-                // Reserve room for the exact profiled offline per-operator diagnostic scratch
-                // (`shadow_peak`) so post-rejection `compare_rank_offline` stays strictly within
-                // `memory_limit` without estimation or limit relaxation.
-                let rank_diag = sanitizer_diagnostic_bytes(loaded_rank, &plan.full.buckets);
-                if let Some(bytes) = measured {
-                    let peak_with_diag = bytes.saturating_add(rank_diag);
-                    if peak_with_diag > self.memory_limit {
-                        local_over = Some(
-                            local_over.map_or(peak_with_diag, |prev| prev.max(peak_with_diag)),
-                        );
-                    }
-                }
-                local_measured.push((rank.device, measured));
-            }
-            let any_over = peers
-                .agree(local_over, |parts| parts.into_iter().flatten().max())
-                .map_err(|failure| anyhow!(failure.reason))?;
-
-            if let Some(peak_nvml) = any_over {
-                let prev_rows = plan.batch.rows.len();
-                let prev_tokens = plan.batch.total_tokens();
-                let prev_arena = poison_layout.total_bytes;
-                let already_retried_shape = self
-                    .prev_attempt
-                    .is_some_and(|(rows, tokens, _)| rows == prev_rows && tokens == prev_tokens);
-                if prev_rows > 1 || prev_tokens > 1 || !already_retried_shape {
-                    tracing::info!(
-                        prev_rows,
-                        prev_tokens,
-                        prev_arena,
-                        peak_nvml,
-                        limit = self.memory_limit,
-                        "first-forward NVML plus exact offline diagnostic scratch exceeded sanitizer_config.memory_limit; reclaiming PoisonPool/runner and retrying with exact measured baseline"
-                    );
-                    reclaim_oversized_ranks(
-                        ranks.take(),
-                        loaded,
-                        &meta_caches,
-                        &base_model_runners,
-                    );
-                    platform::reclaim::flush()
-                        .context("flushing reclaimed sanitizer PoisonPool/runner allocations")?;
-                    self.remeasure_after_reclaim(
-                        loaded,
-                        &local_measured,
-                        selected_slots,
-                        prev_arena,
-                        &plan.all_buckets,
-                    )?;
-                    if self.advance_retry_caps(
-                        spec,
-                        loaded,
-                        (&layout, shape, &plan),
-                        (prev_arena, selected_non_arena, already_retried_shape),
-                        peers,
-                    )? {
-                        continue;
-                    }
-                    // No smaller layout or row count remains: report exact measured failure cleanly.
-                    for (rank, &(_, measured)) in loaded.iter().zip(&local_measured) {
-                        if let Some(bytes) = measured {
-                            let device = rank
-                                .model_runner
-                                .device()
-                                .context("a sanitizer rank serves no device")?;
-                            reserve_outside(
-                                rank.client.as_deref(),
-                                device,
-                                bytes,
-                                self.memory_limit,
-                            )?;
-                        }
-                    }
-                    bail!(
-                        "sanitizer exceeded sanitizer_config.memory_limit ({} bytes; \
-                         peak {peak_nvml}) even at minimum row count and compact PoisonPool guards",
-                        self.memory_limit
-                    );
+        let mut local_measured: Vec<(DeviceId, Option<u64>)> = Vec::with_capacity(ranks.len());
+        let mut local_over: Option<u64> = None;
+        for (rank, loaded_rank) in ranks.iter().zip(loaded.iter()) {
+            let measured = measure_nvml(rank.device, "after_golden_full")?;
+            let rank_diag = sanitizer_diagnostic_bytes(loaded_rank, &plan.full.buckets)?;
+            if let Some(bytes) = measured {
+                let peak_with_diag = bytes.saturating_add(rank_diag);
+                if peak_with_diag > memory_limit {
+                    local_over =
+                        Some(local_over.map_or(peak_with_diag, |prev| prev.max(peak_with_diag)));
                 }
             }
-
-            // Settle driver-attributed bytes into `Item::Sanitizer` in parallel across devices
-            // and record exact post-forward NVML into `DeviceStorage` (enforcing `OutsideBound`).
-            let devices: Vec<DeviceId> = local_measured.iter().map(|&(device, _)| device).collect();
-            settle_sanitizer_devices(&devices);
-            for (rank, (_, measured)) in ranks.iter().zip(local_measured) {
-                if let Some(bytes) = measured {
-                    reserve_outside(
-                        rank.client.as_deref(),
-                        rank.device,
-                        bytes,
-                        self.memory_limit,
-                    )?;
-                }
-            }
-            for (rank, (outputs, poison)) in ranks.iter_mut().zip(full_outputs) {
-                rank.golden_outputs = outputs;
-                rank.golden_poison = poison;
-            }
-            return Ok((ranks.take(), plan, full_elapsed));
+            local_measured.push((rank.device, measured));
         }
-    }
-
-    fn remeasure_after_reclaim(
-        &mut self,
-        loaded: &[LoadedRank],
-        local_measured: &[(DeviceId, Option<u64>)],
-        selected_slots: u32,
-        prev_arena: u64,
-        all_buckets: &[Bucket],
-    ) -> Result<()> {
-        for (idx, ((rank, baseline_slot), overhead_slot)) in loaded
-            .iter()
-            .zip(self.baselines.iter_mut())
-            .zip(self.measured_open_overheads.iter_mut())
-            .enumerate()
-        {
-            let device = rank
-                .model_runner
-                .device()
-                .context("a sanitizer rank serves no device")?;
-            settle_sanitizer_device(device);
-            let post_reclaim = settle_nvml_outside(
-                rank.client.as_deref(),
-                device,
-                "after_reclaim_driver_warmup",
-                self.memory_limit,
-            )?;
-            *baseline_slot = post_reclaim.unwrap_or(0);
-            let prev_fixed = sanitizer_fixed_bytes(rank, selected_slots).unwrap_or(0);
-            let prev_region =
-                sanitizer_region_bytes(rank, selected_slots, all_buckets).unwrap_or(0);
-            if let Some(prev_measured) = local_measured[idx].1 {
-                let delta = observed_open_overhead(
-                    prev_measured,
-                    prev_arena,
-                    *baseline_slot,
-                    prev_fixed.saturating_add(prev_region),
-                );
-                *overhead_slot = (*overhead_slot).max(delta);
-            }
-            tracing::info!(
-                device = device.0,
-                post_reclaim_nvml = ?post_reclaim,
-                observed_open_overhead = *overhead_slot,
-                available = self
-                    .memory_limit
-                    .saturating_sub(baseline_slot.saturating_add(*overhead_slot)),
-                limit = self.memory_limit,
-                "sanitizer reclaimed oversized PoisonPool/runner and measured exact post-driver-init baseline"
-            );
-        }
-        Ok(())
-    }
-
-    /// Strictly descends `(rows, total_tokens, arena_bytes)`:
-    /// 1. First keep `(prev_rows, prev_tokens)` if a strictly smaller compact `PoisonPool` now fits
-    ///    (preserving `batch_digest`);
-    /// 2. Else if `prefer_verbatim` and `prev_rows > 1`, narrow row count to `prev_rows - 1`;
-    /// 3. Else keep `prev_rows` with a strictly shorter real prefix window if one fits under
-    ///    `next_agreed_avail` (preserving `B/2` batch width, e.g. `4`);
-    /// 4. Else drop row count to `prev_rows - 1` with untrimmed prefix budget.
-    fn advance_retry_caps(
-        &mut self,
-        spec: &SanitizerSpec,
-        loaded: &[LoadedRank],
-        (layout, shape, plan): (&CacheLayout, &ReplayShape, &CalibratedPlan),
-        (prev_arena, selected_non_arena, already_retried_shape): (u64, u64, bool),
-        peers: &Peers,
-    ) -> Result<bool> {
-        let prev_rows = plan.batch.rows.len();
-        let prev_tokens = plan.batch.total_tokens();
-        let next_agreed_avail = self.agreed_avail(peers)?;
-        let local_compact_fits = !already_retried_shape
-            && next_agreed_avail
-                .checked_sub(selected_non_arena)
-                .is_some_and(|budget| {
-                    let unit = crate::storage::pool::layout::MAX_ALIGN;
-                    let aligned_budget = (budget / unit).saturating_mul(unit);
-                    let compact =
-                        build_poison_layout(layout, &plan.full.pages, Some(aligned_budget));
-                    let aligned = compact.total_bytes.div_ceil(unit).saturating_mul(unit);
-                    compact.total_bytes < prev_arena && aligned <= aligned_budget
-                });
-        let local_shorter_prefix_fits = prev_tokens > 1
-            && select_fitting_batch(
-                &spec.batches,
-                layout,
-                shape,
-                BatchLimits {
-                    max_replay_tokens: spec.replay_tokens.min(prev_tokens - 1),
-                    max_rows_cap: Some(prev_rows),
-                    avail_bytes: next_agreed_avail,
-                    prefer_verbatim: false,
-                },
-                |selected_slots, selected_buckets| {
-                    sanitizer_non_arena_bytes(loaded, selected_slots, selected_buckets)
-                },
-            )
-            .is_some_and(|cand| cand.rows.len() == prev_rows && cand.total_tokens() < prev_tokens);
-        let (compact_fits, shorter_prefix_fits) = peers
-            .agree((local_compact_fits, local_shorter_prefix_fits), |parts| {
-                let mut compact_all = true;
-                let mut shorter_all = true;
-                for (c, s) in parts {
-                    compact_all &= c;
-                    shorter_all &= s;
-                }
-                (compact_all, shorter_all)
-            })
+        let any_over = peers
+            .agree(local_over, |parts| parts.into_iter().flatten().max())
             .map_err(|failure| anyhow!(failure.reason))?;
 
-        if compact_fits {
-            self.prev_attempt = Some((prev_rows, prev_tokens, prev_arena));
-            self.max_rows_cap = Some(prev_rows);
-            self.max_tokens_cap = Some(prev_tokens);
-            return Ok(true);
+        if let Some(peak_nvml) = any_over {
+            let prev_rows = plan.batch.rows.len();
+            let prev_tokens = plan.batch.total_tokens();
+            let prev_arena = poison_layout.total_bytes;
+            let already_retried_shape = prev_attempt
+                .is_some_and(|(rows, tokens, _)| rows == prev_rows && tokens == prev_tokens);
+            if prev_rows > 1 || prev_tokens > 1 || !already_retried_shape {
+                tracing::info!(
+                    prev_rows,
+                    prev_tokens,
+                    prev_arena,
+                    peak_nvml,
+                    limit = memory_limit,
+                    "first-forward NVML plus exact offline diagnostic scratch exceeded sanitizer_config.memory_limit; reclaiming PoisonPool/runner and retrying with exact measured baseline"
+                );
+                reclaim_oversized_ranks(ranks.take(), loaded, &meta_caches, &base_model_runners);
+                platform::reclaim::flush()
+                    .context("flushing reclaimed sanitizer PoisonPool/runner allocations")?;
+                remeasure_after_reclaim(
+                    memory_limit,
+                    &mut baselines,
+                    &mut measured_open_overheads,
+                    loaded,
+                    &local_measured,
+                    (selected_slots, prev_arena, &plan.all_buckets),
+                )?;
+                let next_avail =
+                    agreed_avail_bytes(memory_limit, &baselines, &measured_open_overheads, peers)?;
+                if let Some((next_rows, next_tokens)) = next_retry_caps(
+                    spec,
+                    loaded,
+                    (&layout, shape, &plan),
+                    (
+                        prev_arena,
+                        selected_non_arena,
+                        next_avail,
+                        prefer_verbatim,
+                        already_retried_shape,
+                    ),
+                    peers,
+                )? {
+                    prev_attempt = Some((prev_rows, prev_tokens, prev_arena));
+                    max_rows_cap = next_rows;
+                    max_tokens_cap = next_tokens;
+                    continue;
+                }
+                for (rank, &(_, measured)) in loaded.iter().zip(&local_measured) {
+                    if let Some(bytes) = measured {
+                        let device = rank
+                            .model_runner
+                            .device()
+                            .context("a sanitizer rank serves no device")?;
+                        reserve_outside(rank.client.as_deref(), device, bytes, memory_limit)?;
+                    }
+                }
+                bail!(
+                    "sanitizer exceeded sanitizer_config.memory_limit ({memory_limit} bytes; \
+                     peak {peak_nvml}) even at minimum row count and compact PoisonPool guards"
+                );
+            }
         }
-        let next_cap = prev_rows.saturating_sub(1);
-        if self.prefer_verbatim && next_cap >= 1 {
-            self.prev_attempt = Some((prev_rows, prev_tokens, prev_arena));
-            self.max_rows_cap = Some(next_cap);
-            self.max_tokens_cap = None;
-            return Ok(true);
+
+        let devices: Vec<DeviceId> = local_measured.iter().map(|&(device, _)| device).collect();
+        settle_sanitizer_devices(&devices);
+        for (rank, (_, measured)) in ranks.iter().zip(local_measured) {
+            if let Some(bytes) = measured {
+                reserve_outside(rank.client.as_deref(), rank.device, bytes, memory_limit)?;
+            }
         }
-        if shorter_prefix_fits {
-            self.prev_attempt = Some((prev_rows, prev_tokens, prev_arena));
-            self.max_rows_cap = Some(prev_rows);
-            self.max_tokens_cap = Some(prev_tokens - 1);
-            return Ok(true);
+        for (rank, (outputs, poison)) in ranks.iter_mut().zip(full_outputs) {
+            rank.golden_outputs = outputs;
+            rank.golden_poison = poison;
         }
-        if next_cap >= 1 {
-            self.prev_attempt = Some((prev_rows, prev_tokens, prev_arena));
-            self.max_rows_cap = Some(next_cap);
-            self.max_tokens_cap = None;
-            return Ok(true);
-        }
-        Ok(false)
+        return Ok((ranks.take(), plan, full_elapsed));
     }
+}
+
+fn agreed_avail_bytes(
+    memory_limit: u64,
+    baselines: &[u64],
+    measured_open_overheads: &[u64],
+    peers: &Peers,
+) -> Result<u64> {
+    let min_avail_bytes = baselines
+        .iter()
+        .zip(measured_open_overheads)
+        .map(|(&baseline, &overhead)| {
+            memory_limit.saturating_sub(baseline.saturating_add(overhead))
+        })
+        .min()
+        .unwrap_or(0);
+    peers
+        .agree(min_avail_bytes, |parts| {
+            parts.into_iter().min().unwrap_or(0)
+        })
+        .map_err(|failure| anyhow!(failure.reason))
+}
+
+fn remeasure_after_reclaim(
+    memory_limit: u64,
+    baselines: &mut [u64],
+    measured_open_overheads: &mut [u64],
+    loaded: &[LoadedRank],
+    local_measured: &[(DeviceId, Option<u64>)],
+    (selected_slots, prev_arena, all_buckets): (u32, u64, &[Bucket]),
+) -> Result<()> {
+    for (idx, ((rank, baseline_slot), overhead_slot)) in loaded
+        .iter()
+        .zip(baselines.iter_mut())
+        .zip(measured_open_overheads.iter_mut())
+        .enumerate()
+    {
+        let device = rank
+            .model_runner
+            .device()
+            .context("a sanitizer rank serves no device")?;
+        settle_sanitizer_device(device);
+        let post_reclaim = settle_nvml_outside(
+            rank.client.as_deref(),
+            device,
+            "after_reclaim_driver_warmup",
+            memory_limit,
+        )?;
+        *baseline_slot = post_reclaim.unwrap_or(0);
+        let prev_fixed = sanitizer_fixed_bytes(rank, selected_slots).unwrap_or(0);
+        let prev_region = sanitizer_region_bytes(rank, selected_slots, all_buckets).unwrap_or(0);
+        if let Some(prev_measured) = local_measured[idx].1 {
+            let delta = observed_open_overhead(
+                prev_measured,
+                prev_arena,
+                *baseline_slot,
+                prev_fixed.saturating_add(prev_region),
+            );
+            *overhead_slot = (*overhead_slot).max(delta);
+        }
+        tracing::info!(
+            device = device.0,
+            post_reclaim_nvml = ?post_reclaim,
+            observed_open_overhead = *overhead_slot,
+            available = memory_limit.saturating_sub(baseline_slot.saturating_add(*overhead_slot)),
+            limit = memory_limit,
+            "sanitizer reclaimed oversized PoisonPool/runner and measured exact post-driver-init baseline"
+        );
+    }
+    Ok(())
+}
+
+/// Strictly descends `(rows, total_tokens, arena_bytes)`:
+/// 1. First keep `(prev_rows, prev_tokens)` if a strictly smaller compact `PoisonPool` now fits;
+/// 2. Else if `prefer_verbatim` and `prev_rows > 1`, narrow row count to `prev_rows - 1`;
+/// 3. Else keep `prev_rows` with a strictly shorter real prefix window if one fits;
+/// 4. Else drop row count to `prev_rows - 1` with untrimmed prefix budget.
+fn next_retry_caps(
+    spec: &SanitizerSpec,
+    loaded: &[LoadedRank],
+    (layout, shape, plan): (&CacheLayout, &ReplayShape, &CalibratedPlan),
+    (prev_arena, selected_non_arena, next_agreed_avail, prefer_verbatim, already_retried_shape): (
+        u64,
+        u64,
+        u64,
+        bool,
+        bool,
+    ),
+    peers: &Peers,
+) -> Result<Option<(Option<usize>, Option<usize>)>> {
+    let prev_rows = plan.batch.rows.len();
+    let prev_tokens = plan.batch.total_tokens();
+    let local_compact_fits = !already_retried_shape
+        && next_agreed_avail
+            .checked_sub(selected_non_arena)
+            .is_some_and(|budget| {
+                let unit = crate::storage::pool::layout::MAX_ALIGN;
+                let aligned_budget = (budget / unit).saturating_mul(unit);
+                let compact = build_poison_layout(layout, &plan.full.pages, Some(aligned_budget));
+                let aligned = compact.total_bytes.div_ceil(unit).saturating_mul(unit);
+                compact.total_bytes < prev_arena && aligned <= aligned_budget
+            });
+    let local_shorter_prefix_fits = prev_tokens > 1
+        && select_fitting_batch(
+            &spec.batches,
+            layout,
+            shape,
+            BatchLimits {
+                max_replay_tokens: spec.replay_tokens.min(prev_tokens - 1),
+                max_rows_cap: Some(prev_rows),
+                avail_bytes: next_agreed_avail,
+                prefer_verbatim: false,
+            },
+            |selected_slots, selected_buckets| {
+                sanitizer_non_arena_bytes(loaded, selected_slots, selected_buckets)
+            },
+        )
+        .is_some_and(|cand| cand.rows.len() == prev_rows && cand.total_tokens() < prev_tokens);
+    let (compact_fits, shorter_prefix_fits) = peers
+        .agree((local_compact_fits, local_shorter_prefix_fits), |parts| {
+            let mut compact_all = true;
+            let mut shorter_all = true;
+            for (c, s) in parts {
+                compact_all &= c;
+                shorter_all &= s;
+            }
+            (compact_all, shorter_all)
+        })
+        .map_err(|failure| anyhow!(failure.reason))?;
+
+    if compact_fits {
+        return Ok(Some((Some(prev_rows), Some(prev_tokens))));
+    }
+    let next_cap = prev_rows.saturating_sub(1);
+    if prefer_verbatim && next_cap >= 1 {
+        return Ok(Some((Some(next_cap), None)));
+    }
+    if shorter_prefix_fits {
+        return Ok(Some((Some(prev_rows), Some(prev_tokens - 1))));
+    }
+    if next_cap >= 1 {
+        return Ok(Some((Some(next_cap), None)));
+    }
+    Ok(None)
 }
 
 fn prepare_golden_launch(spec: &SanitizerSpec) -> proto::config::EngineArgs {
@@ -1023,45 +940,17 @@ fn prepare_golden_launch(spec: &SanitizerSpec) -> proto::config::EngineArgs {
     launch
 }
 
-type PreloadedContextsHandle =
-    std::thread::JoinHandle<Vec<(DeviceId, platform::Result<platform::PrimaryContext>)>>;
-
-fn spawn_context_preload(
+fn retain_primary_contexts(
     launch: &proto::config::EngineArgs,
-) -> Result<Option<PreloadedContextsHandle>> {
-    let preload_ordinals: Vec<DeviceId> = launch
-        .devices
-        .iter()
-        .filter_map(|&ordinal| i32::try_from(ordinal).ok().map(DeviceId))
-        .collect();
-    if preload_ordinals.is_empty() {
-        return Ok(None);
-    }
-    let pace = effective_intra_step_pace(Duration::ZERO);
-    let handle = std::thread::Builder::new()
-        .name("sanitizer-ctx-preload".to_owned())
-        .spawn(move || {
-            staggered_device_init(&preload_ordinals, pace, |device| {
-                platform::PrimaryContext::retain(device)
-            })
-        })
-        .context("spawning sanitizer CUDA primary context preload thread")?;
-    Ok(Some(handle))
-}
-
-fn collect_preloaded_contexts(
-    ctx_preload: Option<PreloadedContextsHandle>,
 ) -> Result<(Vec<platform::PrimaryContext>, Vec<DeviceId>)> {
-    let preloaded_results = match ctx_preload {
-        Some(handle) => handle
-            .join()
-            .map_err(|_| anyhow!("sanitizer CUDA primary context preload panicked"))?,
-        None => Vec::new(),
-    };
-    let mut contexts = Vec::with_capacity(preloaded_results.len());
-    let mut devices = Vec::with_capacity(preloaded_results.len());
-    for (device, outcome) in preloaded_results {
-        match outcome {
+    let mut contexts = Vec::with_capacity(launch.devices.len());
+    let mut devices = Vec::with_capacity(launch.devices.len());
+    for &ordinal in &launch.devices {
+        let Ok(raw) = i32::try_from(ordinal) else {
+            continue;
+        };
+        let device = DeviceId(raw);
+        match platform::PrimaryContext::retain(device) {
             Ok(ctx) => {
                 contexts.push(ctx);
                 devices.push(device);
@@ -1069,12 +958,12 @@ fn collect_preloaded_contexts(
             Err(err) if err.is_out_of_memory() => {
                 tracing::info!(
                     %err,
-                    "sanitizer CUDA primary context preload hit OOM before registration; \
+                    "sanitizer CUDA primary context retain hit OOM before registration; \
                      deferring to rank load"
                 );
             }
             Err(err) => {
-                return Err(err).context("preloading sanitizer CUDA primary context");
+                return Err(err).context("retaining sanitizer CUDA primary context");
             }
         }
     }
@@ -1113,7 +1002,9 @@ fn build_shape_and_buckets(
             .engine_config
             .scheduler
             .chunked_prefill_size
-            .map_or(512, |size| size.get() as u32),
+            .map_or(launch.engine_config.model.max_model_len, |size| {
+                size.get() as u32
+            }),
         vocabulary: 0,
         expert_union,
     };
@@ -1138,10 +1029,6 @@ fn load_golden_ranks(
 ) -> Result<Vec<LoadedRank>> {
     let open_keys = discover_open_keys(&model_runners);
     if open_keys.as_ref().is_some_and(BTreeSet::is_empty) {
-        // Universal fast path: `load_model_weights` launches no kernels, so let `load_ranks`
-        // form the real NCCL/symmetric communicators and profile the exact sanitizer keys
-        // without loading any CUDA module, then stagger-load 100% of those exact keys one
-        // `(module, device)` pair at a time under `sanitizer_module_pacer`.
         let mut loaded = load_ranks(
             model_runners,
             Backing::Sanitizer {
@@ -1152,10 +1039,10 @@ fn load_golden_ranks(
             launch,
             meeting(spec)?,
         )?;
-        load_golden_modules_staggered(compiler, &mut loaded)?;
+        load_golden_modules(compiler, &mut loaded)?;
         Ok(loaded)
     } else {
-        preload_open_key_modules_staggered(
+        preload_open_key_modules(
             compiler,
             &model_runners,
             launch,

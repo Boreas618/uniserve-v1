@@ -4,10 +4,10 @@
 //!
 //! A registered model is opened twice:
 //!
-//! - over extents alone ([`host::ShapeHost`]), whose forward of one token states what the base
+//! - over extents alone ([`host::Meta`]), whose forward of one token states what the base
 //!   allocates before it computes anything: each attention layer's keys and values, the
 //!   hidden width, the element type and the vocabulary;
-//! - on the rank ([`host::TensorHost`]), its weights read through the rank's loader, where its
+//! - on the rank ([`host::Runtime`]), its weights read through the rank's loader, where its
 //!   forward runs once per captured bucket and is replayed from then on.
 //!
 //! A step is the model's own forward, whole: token ids in, each row's token out, the base's
@@ -28,8 +28,6 @@ pub(crate) mod dispatch;
 mod host;
 pub(crate) mod media;
 pub(crate) mod processor;
-#[cfg(test)]
-mod profile;
 mod shapes;
 
 use std::collections::BTreeMap;
@@ -54,7 +52,7 @@ use crate::runner::model::Sampling;
 use crate::storage::context::{self, ContextLayout, StateField};
 use crate::storage::pool::Blocks;
 use crate::storage::pool::View;
-use host::{Files, Overwritten, Replaced, ShapeHost, TensorHost};
+use host::{Files, Meta, Overwritten, Replaced, Runtime};
 pub(crate) use host::{element, package_element};
 use shapes::{
     COMPUTE_LOGITS, FORWARD, MODEL, NO_REQUESTS, NO_WORKSPACE, OPEN, ProbedShapes, lend_checkpoint,
@@ -72,10 +70,10 @@ const ENCODE: &str = "encode";
 const WHOLE: DeviceMesh = DeviceMesh::WHOLE;
 
 /// The live state inside [`Loaded`]: one unified [`Registry`] (`hlse-builtins` + optional
-/// deployment module), its shared [`TensorHost`], and the opened model handle.
+/// deployment module), its shared [`Runtime`], and the opened model handle.
 struct LoadedState {
     registry: Registry,
-    host: Arc<Mutex<TensorHost>>,
+    host: Arc<Mutex<Runtime>>,
     model: u64,
 }
 
@@ -83,7 +81,7 @@ struct LoadedState {
 pub(crate) struct Loaded(Mutex<LoadedState>);
 
 impl Loaded {
-    fn new(registry: Registry, host: Arc<Mutex<TensorHost>>, model: u64) -> Self {
+    fn new(registry: Registry, host: Arc<Mutex<Runtime>>, model: u64) -> Self {
         Self(Mutex::new(LoadedState {
             registry,
             host,
@@ -104,7 +102,7 @@ impl Replaced for Loaded {
         arguments: &[Argument],
         tensors: &mut Handles<ObjectEntry>,
         launched: &mut u64,
-        step: &host::StepBorrow,
+        step: &host::Step,
     ) -> Result<Option<&'static str>, String> {
         let mut loaded = lock(&self.0);
         let reference = if loaded.registry.resolves_in_deployment("Kernel", key) {
@@ -129,7 +127,7 @@ impl Replaced for Loaded {
             .iter()
             .filter_map(|&(caller, there, _)| Some((koid(tensors, caller)?, koid(callee, there)?)))
             .collect();
-        let made = TensorHost::with_reference(&host, step, &renamed, || {
+        let made = Runtime::with_reference(&host, step, &renamed, || {
             loaded
                 .registry
                 .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &listed)
@@ -151,7 +149,7 @@ impl Replaced for Loaded {
 /// module, opened over the checkpoint's extents alone, so the thread holds no weight.
 pub(crate) struct Next {
     registry: Registry,
-    host: Arc<Mutex<ShapeHost>>,
+    host: Arc<Mutex<Meta>>,
     architecture: String,
     /// Pre-encoded `(model, Request::new(RequestId(0), None))` argument payload for `Model::next`,
     /// avoiding repeated postcard serialization on every scheduler query.
@@ -198,7 +196,7 @@ impl Next {
         if !serves_architecture(builtins, module, &architecture)? {
             return Ok(None);
         }
-        // A config-only checkpoint (`load_format = "dummy"`) holds no weight shards; open `ShapeHost`
+        // A config-only checkpoint (`load_format = "dummy"`) holds no weight shards; open `Meta`
         // in `"dummy"` format so `Model::open` resolves `load/dummy` over meta extents instead of
         // querying safetensors shards on the scheduler thread.
         let load_format = if !checkpoint.is_pipeline() && checkpoint.dtypes().is_empty() {
@@ -206,7 +204,7 @@ impl Next {
         } else {
             "safetensors"
         };
-        let (objects, host) = ShapeHost::new(Arc::clone(&checkpoint))
+        let (objects, host) = Meta::new(Arc::clone(&checkpoint))
             .with_format(load_format)
             .with_drafts(drafts)
             .into_objects(store, egress);
@@ -270,8 +268,23 @@ pub(crate) fn loader<'a>(
     Ok(CheckpointLoader::new(checkpoint, weights, None))
 }
 
-/// Maximum number of open checkpoints kept in [`checkpoint_cache`] to bound open file descriptors.
-const MAX_CACHED_CHECKPOINTS: usize = 8;
+/// Returns whether the process's open file descriptors have reached half of its `RLIMIT_NOFILE`
+/// soft limit, signaling that cached checkpoint shard handles should be released.
+fn under_fd_pressure() -> bool {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid out-pointer for `RLIMIT_NOFILE`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 || limit.rlim_cur == 0 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return false;
+    };
+    let open = entries.count() as u64;
+    open >= limit.rlim_cur / 2
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CheckpointCacheKey {
@@ -391,7 +404,9 @@ pub(crate) fn open_checkpoint(
 ) -> weights::Result<weights::Checkpoint> {
     let cache = checkpoint_cache();
     let key = CheckpointCacheKey::of(root, base, drafter);
-    cache.evict_ready_to(MAX_CACHED_CHECKPOINTS);
+    if under_fd_pressure() {
+        cache.evict_ready_to(0);
+    }
     let mut own_error: Option<weights::Error> = None;
     let resolve = |cache: &StageCache<CheckpointCacheKey, weights::Checkpoint>,
                    key: CheckpointCacheKey,
@@ -515,8 +530,7 @@ pub(crate) fn blocks(
     }
     let opened = Arc::new(weights::Checkpoint::config_only(checkpoint.root()));
     let store = Arc::new(crate::stats::Store::new());
-    let (objects, _host) =
-        ShapeHost::new(opened).into_objects(&store, Arc::new(registry::Unreachable));
+    let (objects, _host) = Meta::new(opened).into_objects(&store, Arc::new(registry::Unreachable));
     let mut registry =
         Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
     let lent = lend_checkpoint(&mut registry, &architecture)?;
@@ -704,7 +718,7 @@ pub(crate) struct Opened {
     /// The registry whose instance of the model holds it.
     registry: Registry,
     /// The host the model's open borrowed its checkpoint and tensors of.
-    tensor_host: Arc<Mutex<TensorHost>>,
+    tensor_host: Arc<Mutex<Runtime>>,
     /// The model's handle in `registry`.
     model: u64,
     /// The kernels the base's calls on the model's behalf resolve in.
@@ -768,7 +782,7 @@ pub(crate) fn open_with_format(
     let files = Files::of(checkpoint)
         .with_format(load_format)
         .without(unread);
-    let tensor_host = TensorHost::new(files.clone())
+    let tensor_host = Runtime::new(files.clone())
         .with_drafts(drafts)
         .with_acceptance(acceptance.clone())
         .bracketing(bracketed.clone())
@@ -779,7 +793,7 @@ pub(crate) fn open_with_format(
     };
     let store = Arc::new(crate::stats::Store::new());
     let (tensor_objects, tensor_host) =
-        host::tensor_objects(tensor_host, &store, Arc::new(registry::Unreachable));
+        host::runtime_objects(tensor_host, &store, Arc::new(registry::Unreachable));
     let mut registry =
         Registry::with_builtins(builtins, served.as_ref(), tensor_objects, Budget::MODEL)
             .map_err(refused)?;
@@ -790,7 +804,7 @@ pub(crate) fn open_with_format(
     }
 
     let (model, finalized, open_keys) =
-        TensorHost::with_loader(&tensor_host, &mut registry, loader, |registry| {
+        Runtime::with_loader(&tensor_host, &mut registry, loader, |registry| {
             // A weight loader such as `load/dummy` may compile and launch device kernels during
             // `open`. When no execution context is installed on this thread (for example on a
             // meta/host open), install a meta context for the duration of `Model::open` and record
@@ -1005,7 +1019,7 @@ pub struct MediaCall {
 }
 
 /// Runs `body` against `loaded` with an RAII cleanup guard that unconditionally invokes
-/// [`TensorHost::end_lending`] on normal return, early `?` error, or unwind.
+/// [`Runtime::end_lending`] on normal return, early `?` error, or unwind.
 fn with_lending<R>(loaded: &mut LoadedState, body: impl FnOnce(&mut LoadedState) -> R) -> R {
     struct Cleanup<'a>(&'a mut LoadedState);
     impl Drop for Cleanup<'_> {
@@ -1141,22 +1155,20 @@ impl PackageModel {
 
     /// What the model's `next` names for the media request `media`, one call in order: its
     /// plan, whose calls are its positions, each its function and the unit it states
-    /// (`hlse::model::Forward::unit`).
+    /// (`hlse::model::Forward::unit`). Bounded across the whole plan by `Budget::MODEL.fuel`.
     ///
     /// # Errors
     ///
-    /// The model's refusal, or a plan exceeding `MAX_MEDIA_PLAN_STEPS` calls.
+    /// The model's refusal, or a plan exhausting `Budget::MODEL.fuel`.
     pub fn plan(
         &self,
         media: &Arc<hlse::request::Media>,
     ) -> weights::Result<Vec<hlse::model::Forward>> {
-        /// Upper bound on planned steps for one media request so a buggy model cannot spin
-        /// indefinitely on a worker thread.
-        const MAX_MEDIA_PLAN_STEPS: usize = 65_536;
-
         self.guarded(|model, loaded| {
             let handle = loaded.model;
+            let _ = loaded.registry.take_fuel();
             let mut plan = Vec::new();
+            let mut fuel_used: u64 = 0;
             loop {
                 let issued = u64::try_from(plan.len()).unwrap_or(u64::MAX);
                 let record = host::Record {
@@ -1175,13 +1187,16 @@ impl PackageModel {
                     )
                     .map_err(refused);
                 lock(&loaded.host).end_media_call();
+                fuel_used = fuel_used.saturating_add(loaded.registry.take_fuel());
                 match next? {
                     Some(forward) => plan.push(forward),
                     None => return Ok(plan),
                 }
-                if plan.len() > MAX_MEDIA_PLAN_STEPS {
+                if fuel_used >= Budget::MODEL.fuel {
                     return Err(refused(format!(
-                        "a media request plan exceeded {MAX_MEDIA_PLAN_STEPS} calls"
+                        "a media request plan exhausted its {} fuel budget after {} calls",
+                        Budget::MODEL.fuel,
+                        plan.len()
                     )));
                 }
             }
@@ -1304,11 +1319,11 @@ impl PackageModel {
     /// device weights from `open`), carrying forward any `taken_down` kernels.
     fn open_cached_instance(
         &self,
-        host: TensorHost,
+        host: Runtime,
         taken_down: &[(String, String)],
     ) -> weights::Result<LoadedState> {
         let store = Arc::new(crate::stats::Store::new());
-        let (objects, host) = host::tensor_objects(host, &store, Arc::new(registry::Unreachable));
+        let (objects, host) = host::runtime_objects(host, &store, Arc::new(registry::Unreachable));
         let mut registry =
             Registry::with_builtins(&self.builtins, self.module.as_ref(), objects, Budget::MODEL)
                 .map_err(refused)?;
@@ -1322,7 +1337,7 @@ impl PackageModel {
         open_ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
         let open_guard = open_ctx.enter();
         let entered = ops::packages::enter(self.packages());
-        let model = TensorHost::with_lending(&host, &mut registry, |registry| {
+        let model = Runtime::with_lending(&host, &mut registry, |registry| {
             let checkpoint = lend_checkpoint(registry, &self.architecture)?;
             registry
                 .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
@@ -1454,7 +1469,7 @@ impl PackageModel {
             // write (`context::pages`, `context::field`). The base's control data (the slots,
             // the block tables, the lengths) is lent only read-only, inside those fields and as
             // the past half; no handle lends it writable.
-            let marker = || TensorHost::present(batch.seq_lens.device()).map_err(refused);
+            let marker = || Runtime::present(batch.seq_lens.device()).map_err(refused);
             for ctx in &self.backings {
                 let name = &ctx.name;
                 let (past, present) = if ctx.is_content() {
@@ -1565,7 +1580,7 @@ impl PackageModel {
         } else {
             &requests[..]
         };
-        TensorHost::with_step(
+        Runtime::with_step(
             &host_arc,
             batch,
             appended,
@@ -1599,7 +1614,7 @@ impl PackageModel {
                         )));
                     }
 
-                    let take = |host: &mut TensorHost,
+                    let take = |host: &mut Runtime,
                                 handles: &mut Handles<ObjectEntry>,
                                 tensor: Option<&hlse::tensor::Tensor>,
                                 what| {
@@ -1712,7 +1727,7 @@ impl PackageModel {
     }
 
     /// Partitions the forwards that follow along `axes`, in the order their collectives address
-    /// them (`TensorHost::position`): the axes of the block of the function they compute, which
+    /// them (`Runtime::position`): the axes of the block of the function they compute, which
     /// the runner binds before each forward of it; `None` for a forward of one axis.
     pub(crate) fn partition(&self, axes: Option<Vec<hlse::mesh::Axis>>) {
         let loaded = lock(&self.instance.0);
@@ -1837,7 +1852,7 @@ mod tests {
     }
 
     #[test]
-    fn tensor_host_exposes_opaque_request_extras_to_model_forward() {
+    fn runtime_exposes_opaque_request_extras_to_model_forward() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.json"),
@@ -1855,10 +1870,10 @@ mod tests {
         let builtins = registry::tree_builtins().expect("build builtins");
 
         let files = super::host::Files::at(dir.path().to_path_buf());
-        let host = super::host::TensorHost::new(files);
+        let host = super::host::Runtime::new(files);
         let store = std::sync::Arc::new(crate::stats::Store::new());
         let (objects, host) =
-            super::host::tensor_objects(host, &store, std::sync::Arc::new(registry::Unreachable));
+            super::host::runtime_objects(host, &store, std::sync::Arc::new(registry::Unreachable));
         let mut reg = registry::Registry::with_builtins(
             builtins,
             Some(&deployment),
@@ -1902,7 +1917,7 @@ mod tests {
         let err = result.expect_err("TestkitAdaptiveToken::forward reports observed extra");
         assert!(
             err.to_string().contains("forward_tag=gold-42"),
-            "Model::forward must observe Request::extra via TensorHost, got: {err}"
+            "Model::forward must observe Request::extra via Runtime, got: {err}"
         );
     }
 }

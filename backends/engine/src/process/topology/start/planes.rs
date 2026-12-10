@@ -191,7 +191,7 @@ impl ExecutionPlane {
 
 impl StorageTeardown {
     /// Releases weight bindings, flushes or discards deferred CUDA unmaps, closes the Storage
-    /// Server session, and resets primary contexts on standalone (non-`EngineHost`) engines.
+    /// Server session, and resets primary contexts on standalone (non-hosted) engines.
     pub(crate) fn finish(
         self,
         streams_released: bool,
@@ -204,11 +204,11 @@ impl StorageTeardown {
             session,
         } = self;
         let mut result: Result<()> = Ok(());
-        // When running under `EngineHost` (`has_runtime()`), sibling epoch slots may still own
+        // When running under a resident `Process` (`has_runtime()`), sibling epochs may still own
         // active device streams and pooled slabs on the shared `DeviceRuntime`, so only standalone
-        // (non-hosted) engines enter `begin_discard` or `PrimaryContext::reset_all` here. Under
-        // `EngineHost`, final runtime shutdown and `reset_devices_on_exit` occur strictly when the
-        // last active slot exits.
+        // (non-hosted) engines enter `begin_discard` or `PrimaryContext::reset_all` here. Under a
+        // resident `Process`, final runtime shutdown and `reset_devices_on_exit` occur strictly
+        // when the last active epoch exits.
         let hosted = crate::process::control::host::has_runtime();
         if devices && !hosted {
             platform::reclaim::begin_discard();
@@ -218,9 +218,9 @@ impl StorageTeardown {
         let binding_refs = Arc::strong_count(&binding);
         let binding_released = Arc::into_inner(binding).is_some();
         let released = binding_released && streams_released;
-        // Under `EngineHost`, flush deferred CUDA unmaps (`WeightStore`, `KvStorage`, `GraphPool`)
-        // synchronously before returning `Stopped` so retired GPU pages and Storage Server
-        // reservations leave the device deterministically before the next epoch starts.
+        // Under a resident `Process`, flush deferred CUDA unmaps (`WeightStore`, `KvStorage`,
+        // `GraphPool`) synchronously before returning `Stopped` so retired GPU pages and Storage
+        // Server reservations leave the device deterministically before the next epoch starts.
         if devices && hosted {
             let _ = platform::reclaim::flush();
         }
@@ -302,9 +302,15 @@ impl PeerLinks {
             member.close();
         }
         // Every peer is told first, so the peers' closes run together and the wait is for the
-        // slowest of them.
+        // slowest of them, bounded by the configured `worker_config.join_timeout` carried on
+        // `Liveness`.
+        let close_timeout = liveness
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |liveness| {
+                liveness.close_timeout()
+            });
         for remote in &remotes {
-            remote.end_epoch(crate::executor::peers::PEER_CLOSE);
+            remote.end_epoch(close_timeout);
         }
         for remote in &remotes {
             remote.close();

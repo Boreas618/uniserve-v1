@@ -23,7 +23,7 @@
 //!
 //! A diagnostic comparison forward compares a call of a
 //! function the update changed as the model's instance compares its own calls
-//! (`host::TensorHost::lend_compare`): the candidate writes shadow outputs, and the reference is
+//! (`host::Compare::lend_compare`): the candidate writes shadow outputs, and the reference is
 //! the kernels of the model the update replaces, or the call's own kernel launched again under
 //! the kept generation for an update that keeps the model.
 
@@ -34,7 +34,7 @@ use hlse::kernel::Query;
 use registry::{Access, Argument, Budget, Module, Registry};
 use service::lock;
 
-use super::host::{self, Files, Replaced, TensorHost};
+use super::host::{self, Files, Replaced, Runtime};
 use super::{Loaded, LoadedState, refused};
 
 thread_local! {
@@ -61,8 +61,8 @@ impl Kernels {
     /// A module that does not instantiate.
     pub(crate) fn new(builtins: &Module, module: Option<&Module>) -> weights::Result<Self> {
         let store = Arc::new(crate::stats::Store::new());
-        let (objects, host) = super::host::tensor_objects(
-            TensorHost::new(Files::default()),
+        let (objects, host) = super::host::runtime_objects(
+            Runtime::new(Files::default()),
             &store,
             Arc::new(registry::Unreachable),
         );
@@ -153,9 +153,9 @@ impl ops::Packages for Kernels {
             launch(&mut loaded, key, arguments, extents)
         };
         drop(_calling);
-        let (path, deferred) = launched.map_err(refused)?;
-        if let Some(deferred) = deferred {
-            deferred.run().map_err(refused)?;
+        let (path, post) = launched.map_err(refused)?;
+        if let Some(post) = post {
+            post().map_err(refused)?;
         }
         Ok(path)
     }
@@ -169,7 +169,7 @@ fn launch(
     key: &str,
     arguments: &[ops::Argument<'_>],
     extents: Option<&dyn ops::Extents>,
-) -> Result<(String, Option<host::DeferredCompare>), String> {
+) -> Result<(String, Option<host::PostCompare>), String> {
     let path = loaded
         .registry
         .covering("Kernel", key)
@@ -235,8 +235,8 @@ pub(super) fn compute(
     key: &str,
     arguments: &[Argument],
     (written, extents): (&[u32], Option<&dyn ops::Extents>),
-) -> Result<Option<host::DeferredCompare>, String> {
-    let compare = lock(&loaded.host).compare_state();
+) -> Result<Option<host::PostCompare>, String> {
+    let compare = lock(&loaded.host).compare();
     let compares = compare.compares(key);
     let lent = match compares {
         true => host::compare_parts(written, extents).and_then(|parts| {
@@ -248,7 +248,7 @@ pub(super) fn compute(
     };
 
     // A candidate whose lend or launch fails refuses the update without abandoning the forward:
-    // the reference runs over the real tensors all the same (`TensorHost::refuse_call`).
+    // the reference runs over the real tensors all the same (`Compare::refuse_call`).
     let candidate = lent.and_then(|()| {
         let made = loaded
             .registry

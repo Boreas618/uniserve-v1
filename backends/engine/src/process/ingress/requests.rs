@@ -48,19 +48,16 @@ use crate::scheduler::Message;
 /// Request queued at the admission pause gate with its owning front and attached condition media.
 pub(in crate::process) type HeldRequest = (usize, wire::Request, Vec<Arc<MappedMedia>>);
 
-/// Maximum completed-request event journals retained for daemon `execve` takeover replay.
-const FINISHED_JOURNAL_CAP: usize = 4096;
-
 /// Admitted request streams, completed-request takeover journals, front-to-engine request id
 /// mapping, and admission pause gate owned by [`MainProcess`].
 pub(in crate::process) struct ServingStreams {
     /// The admitted requests' streams, by the engine's identity of each request.
     pub(in crate::process) streams: HashMap<RequestId, RequestStream>,
-    /// Recently completed requests' event journals retained across a daemon `execve` handoff.
+    /// Completed requests' event journals retained until their consumer reports `Consumed`
+    /// through the terminal event (preserving exact replay across a daemon `execve` handoff).
     pub(in crate::process) finished: HashMap<RequestId, RequestStream>,
-    /// Insertion order of `finished`, bounded by [`FINISHED_JOURNAL_CAP`].
-    finished_order: VecDeque<RequestId>,
-    /// The engine's identity of each admitted request, by `(front, front_local_id)`.
+    /// The engine's identity of each admitted or unconsumed-finished request, by
+    /// `(front, front_local_id)`.
     pub(in crate::process) named: HashMap<(usize, RequestId), RequestId>,
     /// Monotonic engine request id allocator shared with `HandleBytes` span ids.
     pub(in crate::process) next_request: Arc<AtomicU64>,
@@ -78,7 +75,6 @@ impl ServingStreams {
         Self {
             streams: HashMap::new(),
             finished: HashMap::new(),
-            finished_order: VecDeque::new(),
             named: HashMap::new(),
             next_request: Arc::new(AtomicU64::new(1)),
             held: VecDeque::new(),
@@ -114,7 +110,8 @@ impl ServingStreams {
         self.named.insert((front, local), engine_id);
     }
 
-    /// Moves a completed stream out of `streams` into the bounded takeover replay journal.
+    /// Moves a completed stream out of `streams` into `finished` until the consumer acknowledges
+    /// all sent events via `Consumed`, or reclaims it immediately if already fully consumed.
     pub(in crate::process) fn finish_stream(
         &mut self,
         id: RequestId,
@@ -122,14 +119,34 @@ impl ServingStreams {
         local: RequestId,
     ) {
         if let Some(done) = self.streams.remove(&id) {
-            self.finished.insert(id, done);
-            self.finished_order.push_back(id);
-            while self.finished_order.len() > FINISHED_JOURNAL_CAP {
-                if let Some(oldest) = self.finished_order.pop_front() {
-                    self.finished.remove(&oldest);
+            if done.is_fully_consumed() {
+                if self.named.get(&(front, local)) == Some(&id) {
+                    self.named.remove(&(front, local));
                 }
+            } else {
+                self.finished.insert(id, done);
             }
-            self.named.remove(&(front, local));
+        }
+    }
+
+    /// Advances the consumer cursor of a completed stream and reclaims its replay journal
+    /// immediately once every sent event (including the terminal event) has been consumed.
+    pub(in crate::process) fn consume_finished(
+        &mut self,
+        id: RequestId,
+        front: usize,
+        local: RequestId,
+        events: u64,
+    ) {
+        let reclaimed = self.finished.get_mut(&id).is_some_and(|stream| {
+            stream.consume(events);
+            stream.is_fully_consumed()
+        });
+        if reclaimed {
+            self.finished.remove(&id);
+            if self.named.get(&(front, local)) == Some(&id) {
+                self.named.remove(&(front, local));
+            }
         }
     }
 
@@ -140,6 +157,7 @@ impl ServingStreams {
             .into_iter()
             .map(|(front, request, _)| (RequestId(request.id), front));
         self.named.clear();
+        self.finished.clear();
         let streams = std::mem::take(&mut self.streams)
             .into_values()
             .map(|stream| (stream.local(), stream.front()));
@@ -216,6 +234,11 @@ impl RequestStream {
     /// The position the request's consumer reported it consumed.
     fn consumed(&self) -> u64 {
         self.sent - self.kept.len() as u64
+    }
+
+    /// Whether every event sent on this stream has been reported consumed.
+    pub(crate) fn is_fully_consumed(&self) -> bool {
+        self.kept.is_empty()
     }
 
     /// Records the next event written for the request, in the unit being written; returns its
@@ -346,7 +369,12 @@ impl MainProcess {
         if let Some(refusal) = self.lifecycle.refusal() {
             return self.reject(front, id, RejectionKind::Overloaded, refusal.to_owned());
         }
-        if self.requests.named.contains_key(&(front, RequestId(id))) {
+        if self
+            .requests
+            .named
+            .get(&(front, RequestId(id)))
+            .is_some_and(|engine_id| self.requests.streams.contains_key(engine_id))
+        {
             let message = format!("request {id} is in flight here already");
             return self.reject(front, id, RejectionKind::Invalid, message);
         }
@@ -485,11 +513,13 @@ impl MainProcess {
         };
         match kind {
             Kind::Consumed(consumed) => {
-                let Some(stream) = self.requests.streams.get_mut(&id) else {
-                    return;
-                };
-                let (scheduler, taken) = (stream.scheduler(), stream.consume(consumed.events));
-                self.return_credit(id, scheduler, taken);
+                if let Some(stream) = self.requests.streams.get_mut(&id) {
+                    let (scheduler, taken) = (stream.scheduler(), stream.consume(consumed.events));
+                    self.return_credit(id, scheduler, taken);
+                } else {
+                    self.requests
+                        .consume_finished(id, front, local, consumed.events);
+                }
             }
             Kind::Takeover(_) => {}
             Kind::Cancel(_) => self.finish(id, FinishReason::Cancelled),
@@ -581,11 +611,21 @@ impl MainProcess {
         }
 
         // The request may have emitted its terminal event while the previous daemon front was
-        // mid-execve; replay any unconsumed tail (including `Finished`) from the retained journal
-        // without removing it, so a rollback execve can also take over from the same cursor.
-        if let Some(stream) = self.requests.finished.get(&id) {
+        // mid-execve; replay any unconsumed tail (including `Finished`) from the retained journal,
+        // rebinding `(front, local)` so the successor's `Consumed` reclaims the journal (while
+        // retaining events past `from` until consumed so a rollback execve can also replay them).
+        if let Some(stream) = self.requests.finished.get_mut(&id) {
             match stream.replay(from) {
                 Ok(replay) => {
+                    let (previous, _, _) = stream.rebind(front, local, from);
+                    if self.requests.named.get(&previous) == Some(&id) {
+                        self.requests.named.remove(&previous);
+                    }
+                    if stream.is_fully_consumed() {
+                        self.requests.finished.remove(&id);
+                    } else {
+                        self.requests.named.insert((front, local), id);
+                    }
                     let replayed: usize = replay.iter().map(Vec::len).sum();
                     for unit in replay {
                         self.write_unit(front, local, unit);
@@ -1154,11 +1194,7 @@ mod tests {
         });
 
         main.input(Input::Terminate);
-        let ending = main
-            .shutdown
-            .ending
-            .take()
-            .expect("SIGTERM ends the control thread");
+        let ending = main.take_ending().expect("SIGTERM ends the control thread");
         assert!(main.end(ending).is_ok());
         scheduler.join().unwrap();
 
@@ -1215,5 +1251,80 @@ mod tests {
         assert_eq!(candidate(Some(4), &in_flight), 1);
         assert_eq!(candidate(Some(u32::MAX), &in_flight), 1);
         assert_eq!(candidate(None, &[]), 0);
+    }
+
+    #[test]
+    fn finished_stream_reclaims_immediately_when_consumed_reaches_terminal() {
+        let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+        let (mut main, _mailbox, _outputs) = serving(engine_front, engine_process);
+        main.requests.insert_admitted(ENGINE, 0, PREDECESSOR, 0);
+
+        // Emit two tokens then a terminal Finished event (3 events total).
+        generate(&mut main, 2);
+        main.events(vec![(
+            ENGINE,
+            Event::Finished {
+                reason: FinishReason::Stop,
+                stop_reason: None,
+                prompt_tokens: 4,
+                completion_tokens: 2,
+            },
+        )]);
+        assert!(!main.requests.streams.contains_key(&ENGINE));
+        assert!(main.requests.finished.contains_key(&ENGINE));
+
+        // Partial Consumed keeps the unconsumed terminal event journaled.
+        main.input(consumed(0, PREDECESSOR, 2));
+        assert!(main.requests.finished.contains_key(&ENGINE));
+
+        // Consumed reaching the terminal event immediately reclaims the finished journal and name.
+        main.input(consumed(0, PREDECESSOR, 3));
+        assert!(!main.requests.finished.contains_key(&ENGINE));
+        assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
+    }
+
+    #[test]
+    fn finished_stream_survives_front_close_and_reclaims_after_takeover_consumed() {
+        let (engine_front, _predecessor) = UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+        let (mut main, _mailbox, _outputs) = serving(engine_front, engine_process);
+        main.requests.insert_admitted(ENGINE, 0, PREDECESSOR, 0);
+
+        generate(&mut main, 2);
+        main.events(vec![(
+            ENGINE,
+            Event::Finished {
+                reason: FinishReason::Stop,
+                stop_reason: None,
+                prompt_tokens: 4,
+                completion_tokens: 2,
+            },
+        )]);
+        main.input(Input::FrontClosed(0));
+        assert!(
+            main.requests.finished.contains_key(&ENGINE),
+            "finished journal must survive predecessor front close during execve"
+        );
+
+        let (engine_successor, _successor) = UnixStream::pair().unwrap();
+        let successor = Connection::new(engine_successor).unwrap();
+        let window = std::num::NonZeroU32::new(WINDOW).unwrap();
+        main.attached("successor", Ok((successor, window)), None);
+
+        // Takeover from position 1 replays events 2..=3 and rebinds to the successor front.
+        let takeover = command::Kind::Takeover(wire::Takeover {
+            events: 1,
+            engine_request: ENGINE.0,
+        });
+        main.input(frame(1, SUCCESSOR, takeover));
+        assert!(main.requests.finished.contains_key(&ENGINE));
+        assert_eq!(main.requests.named.get(&(1, SUCCESSOR)), Some(&ENGINE));
+        assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
+
+        // Successor Consumed(3) immediately reclaims the finished journal.
+        main.input(consumed(1, SUCCESSOR, 3));
+        assert!(!main.requests.finished.contains_key(&ENGINE));
+        assert!(!main.requests.named.contains_key(&(1, SUCCESSOR)));
     }
 }

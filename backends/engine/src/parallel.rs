@@ -50,11 +50,7 @@ use serde::{Deserialize, Serialize};
 use service::{Connection, Endpoint, Listener, lock, poll_fd, readable_fd, wait_until};
 
 use crate::error::{Error, Result};
-
-/// Poll slice used by [`HostGroup`] waits when an `EpochSlot` shutdown flag is active so a
-/// cancelled startup (`StopEpoch`) aborts cross-host collective/rendezvous waits promptly without
-/// waiting for TCP keepalive expiry.
-const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+use crate::process::control::host::{CancelSignal, current_cancel};
 
 /// Shared lock-free abort signal for all local members of one [`HostGroup`].
 ///
@@ -564,14 +560,15 @@ impl HostGroup {
         for &member in &waiting {
             want_read[member] = true;
         }
-        let mut descriptors: Vec<libc::pollfd> = Vec::with_capacity(peer_count + 1);
+        let cancel = current_cancel();
+        let mut descriptors: Vec<libc::pollfd> = Vec::with_capacity(peer_count + 2);
 
         loop {
             if self.abort.is_aborted() {
                 return Err(Error::transport("host group aborted"));
             }
-            if crate::process::control::host::slot_shutting_down() {
-                return Err(Error::transport("epoch slot shutting down"));
+            if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+                return Err(Error::transport("epoch shutting down"));
             }
             // Every value that arrived whole is taken.
             let mut index = 0;
@@ -626,9 +623,10 @@ impl HostGroup {
                 }
             }
             descriptors.push(readable_fd(self.abort.wake_fd()));
-            let poll_deadline = crate::process::control::host::has_slot_shutdown()
-                .then(|| Instant::now() + SHUTDOWN_POLL_INTERVAL);
-            wait_until(&mut descriptors, poll_deadline)
+            if let Some(fd) = cancel.as_deref().and_then(CancelSignal::wake_fd) {
+                descriptors.push(readable_fd(fd));
+            }
+            wait_until(&mut descriptors, None)
                 .map_err(|error| Error::transport_source("waiting on a host group", error))?;
         }
     }
@@ -660,10 +658,14 @@ fn deliver_until(
     deadline: Instant,
     what: &str,
 ) -> Result<()> {
+    let cancel = current_cancel();
     connection
         .send(message)
         .map_err(|error| Error::transport_source(what, error))?;
     loop {
+        if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+            return Err(Error::transport("epoch shutting down"));
+        }
         if connection
             .try_flush()
             .map_err(|error| Error::transport_source(what, error))?
@@ -673,8 +675,12 @@ fn deliver_until(
         if Instant::now() >= deadline {
             return Err(Error::transport(format!("{what} did not finish in time")));
         }
-        let mut writable = [poll_fd(connection.as_raw_fd(), libc::POLLOUT)];
-        wait_until(&mut writable, Some(deadline))
+        let mut descriptors = Vec::with_capacity(2);
+        descriptors.push(poll_fd(connection.as_raw_fd(), libc::POLLOUT));
+        if let Some(fd) = cancel.as_deref().and_then(CancelSignal::wake_fd) {
+            descriptors.push(readable_fd(fd));
+        }
+        wait_until(&mut descriptors, Some(deadline))
             .map_err(|error| Error::transport_source(what, error))?;
     }
 }
@@ -870,28 +876,29 @@ fn join(
         "stating this process's members",
     )?;
 
+    let cancel = current_cancel();
     let response = loop {
-        if crate::process::control::host::slot_shutting_down() {
-            return Err(Error::transport("epoch slot shutting down"));
+        if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+            return Err(Error::transport("epoch shutting down"));
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(Error::transport(format!(
-                "the host group's rendezvous at {endpoint} responded with no table in time"
-            )));
-        }
-        let left = deadline.saturating_duration_since(now);
-        let slice = if crate::process::control::host::has_slot_shutdown() {
-            left.min(SHUTDOWN_POLL_INTERVAL)
-        } else {
-            left
-        };
         if let Some(frame) = connection
-            .recv::<Formation>(slice)
+            .try_recv::<Formation>()
             .map_err(|error| Error::transport_source("awaiting the host group's table", error))?
         {
             break frame;
         }
+        if Instant::now() >= deadline {
+            return Err(Error::transport(format!(
+                "the host group's rendezvous at {endpoint} responded with no table in time"
+            )));
+        }
+        let mut descriptors = Vec::with_capacity(2);
+        descriptors.push(readable_fd(connection.as_raw_fd()));
+        if let Some(fd) = cancel.as_deref().and_then(CancelSignal::wake_fd) {
+            descriptors.push(readable_fd(fd));
+        }
+        wait_until(&mut descriptors, Some(deadline))
+            .map_err(|error| Error::transport_source("awaiting the host group's table", error))?;
     };
     let Formation::Table { endpoints } = response else {
         return Err(Error::transport(
@@ -1019,10 +1026,11 @@ fn gather(
         return Ok(());
     }
 
+    let cancel = current_cancel();
     let mut pending: Vec<Connection> = Vec::new();
     loop {
-        if crate::process::control::host::slot_shutting_down() {
-            return Err(Error::transport("epoch slot shutting down"));
+        if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+            return Err(Error::transport("epoch shutting down"));
         }
         while let Some(connection) = listener
             .try_accept()
@@ -1052,14 +1060,10 @@ fn gather(
         }
         let mut descriptors: Vec<libc::pollfd> = std::iter::once(listener.as_raw_fd())
             .chain(pending.iter().map(AsRawFd::as_raw_fd))
+            .chain(cancel.as_deref().and_then(CancelSignal::wake_fd))
             .map(readable_fd)
             .collect();
-        let poll_deadline = if crate::process::control::host::has_slot_shutdown() {
-            deadline.min(Instant::now() + SHUTDOWN_POLL_INTERVAL)
-        } else {
-            deadline
-        };
-        wait_until(&mut descriptors, Some(poll_deadline))
+        wait_until(&mut descriptors, Some(deadline))
             .map_err(|error| Error::transport_source("waiting on a host group", error))?;
     }
 }

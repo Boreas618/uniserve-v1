@@ -14,7 +14,7 @@ use service::lock;
 use tensor::DType;
 
 use super::Placement;
-use super::host::{self, Paged, ShapeHost};
+use super::host::{self, Meta, Paged};
 use crate::modules::kernels::StageCache;
 use crate::storage::context::{self, ContextLayout, StateField};
 
@@ -32,9 +32,6 @@ pub(super) const NO_REQUESTS: &[Request] = &[];
 
 /// The buffers a causal step lends its model's forward: none, being no media request's call.
 pub(super) const NO_WORKSPACE: &[(String, u32)] = &[];
-
-/// Maximum number of probed model layouts kept in the shape cache across generations.
-const MAX_CACHED_SHAPES: usize = 64;
 
 /// The error of a call into the module, as the model library states a refusal.
 pub(super) fn refused(error: impl std::fmt::Display) -> weights::Error {
@@ -90,7 +87,6 @@ pub(super) fn cached_probe(
         acceptance_bits: acceptance.rates.iter().copied().map(f32::to_bits).collect(),
     };
     let cache = shape_cache();
-    cache.evict_ready_to(MAX_CACHED_SHAPES);
     let probed = cache
         .resolve_one(shape_key, || {
             probe_shapes(
@@ -148,18 +144,17 @@ fn probe_shapes(
     // The shapes are read over the checkpoint the caller opened, composed with the base it
     // continues where it is an export of one.
     let opened = Arc::clone(checkpoint);
-    let shape_host = ShapeHost::new(Arc::clone(&opened))
+    let meta = Meta::new(Arc::clone(&opened))
         .with_format(load_format)
         .with_drafts(drafts)
         .with_acceptance(acceptance.clone())
         .ordered(order.clone());
-    let shape_host = match blocks.is_empty() {
-        true => shape_host,
-        false => shape_host.placed_in(blocks.clone(), unread.to_vec()),
+    let meta = match blocks.is_empty() {
+        true => meta,
+        false => meta.placed_in(blocks.clone(), unread.to_vec()),
     };
     let store = Arc::new(crate::stats::Store::new());
-    let (shape_objects, shape_host) =
-        shape_host.into_objects(&store, Arc::new(registry::Unreachable));
+    let (shape_objects, meta) = meta.into_objects(&store, Arc::new(registry::Unreachable));
     let mut shapes =
         Registry::with_builtins(builtins, module, shape_objects, Budget::MODEL).map_err(refused)?;
     if !shapes.resolves(MODEL, architecture) {
@@ -167,21 +162,15 @@ fn probe_shapes(
             "no model is registered for {architecture}"
         )));
     }
-    // A model of blocks computes functions of its blocks (a media pipeline's encode, denoise
-    // and decode), none of which is a text `forward` of hidden states and logits: its contexts
-    // are its declaration's, and no forward borrows pages of them. A whole model is probed by
-    // its forward of one token, which states its hidden rows, its vocabulary and its pages.
     let placed_in_blocks = !blocks.is_empty();
     let contexts = if placed_in_blocks {
         declared_contexts(&mut shapes, architecture, mesh)?
     } else {
-        forward_one_token(&mut shapes, &shape_host, architecture, mesh)?
+        forward_one_token(&mut shapes, &meta, architecture, mesh)?
     };
-    // Release the meta-device `Store` and its linear memory before instantiating the CUDA rank
-    // `Store` and reading checkpoint weights.
     drop(shapes);
-    let summary = lock(&shape_host).summary();
-    drop(shape_host);
+    let summary = lock(&meta).summary();
+    drop(meta);
 
     // A model of blocks keeps no hidden rows and computes no logits: width and vocabulary 0.
     let (width, dtype) = match summary.hidden {
@@ -246,7 +235,7 @@ fn declared_contexts(
 /// of one token: the contexts it declares, as the rank holds them.
 fn forward_one_token(
     registry: &mut Registry,
-    host: &Arc<Mutex<ShapeHost>>,
+    host: &Arc<Mutex<Meta>>,
     architecture: &str,
     mesh: DeviceMesh,
 ) -> weights::Result<Vec<(String, Context)>> {

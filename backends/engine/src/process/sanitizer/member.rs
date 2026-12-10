@@ -11,8 +11,9 @@
 
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use proto::config::EngineArgs;
@@ -44,7 +45,7 @@ struct Running {
     _lifeline: OwnedFd,
     /// Whether the member was reaped, held while the reaper reaps it: a kill of its process
     /// group under the lock never reaches a group whose number another process took since.
-    reaped: Arc<Mutex<bool>>,
+    reaped: Arc<(Mutex<bool>, Condvar)>,
     /// The thread that reaps the member and removes its NCCL files.
     reaper: JoinHandle<()>,
 }
@@ -64,6 +65,14 @@ impl SanitizerMember {
         }
     }
 
+    fn shutdown_timeout(&self) -> Duration {
+        self.launch
+            .engine_config
+            .sanitizer
+            .timeout
+            .min(self.launch.engine_config.worker.join_timeout)
+    }
+
     /// Starts the member of sandbox `start.instance`, after ending the member the peer held.
     ///
     /// # Errors
@@ -72,7 +81,7 @@ impl SanitizerMember {
     pub(crate) fn start(&self, start: &MemberStart) -> Result<()> {
         let mut running = service::lock(&self.running);
         if let Some(earlier) = running.take() {
-            Self::end_running(earlier, self.section.as_deref());
+            Self::end_running(earlier, self.section.as_deref(), self.shutdown_timeout());
         }
 
         let mut launch = self.launch.clone();
@@ -96,7 +105,6 @@ impl SanitizerMember {
             batches: start.batches.clone(),
             memory_limit: start.memory_limit,
             replay_tokens: start.replay_tokens,
-            inter_step_pause_ms: start.inter_step_pause_ms,
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
             multicast_probed,
         };
@@ -104,7 +112,7 @@ impl SanitizerMember {
         let (mut child, pid) = (spawned.child, spawned.pid);
         let section = self.section.clone();
         let instance = start.instance;
-        let reaped = Arc::new(Mutex::new(false));
+        let reaped = Arc::new((Mutex::new(false), Condvar::new()));
         let reaping = Arc::clone(&reaped);
         let reaper = std::thread::Builder::new()
             .name("sanitizer-member-reaper".to_owned())
@@ -123,9 +131,11 @@ impl SanitizerMember {
                     )
                 };
                 let status = {
-                    let mut reaped = service::lock(&reaping);
+                    let (lock, cv) = &*reaping;
+                    let mut reaped = service::lock(lock);
                     let status = child.wait();
                     *reaped = true;
+                    cv.notify_all();
                     status
                 };
                 if let Some(section) = &section {
@@ -164,42 +174,40 @@ impl SanitizerMember {
 
     /// Ends the member of sandbox `instance` when the peer holds it: its leader ended.
     pub(crate) fn end(&self, instance: u64) {
-        let mut running = service::lock(&self.running);
-        if running
-            .as_ref()
-            .is_some_and(|running| running.instance == instance)
-            && let Some(running) = running.take()
-        {
-            Self::end_running(running, self.section.as_deref());
+        let taken = {
+            let mut running = service::lock(&self.running);
+            if running
+                .as_ref()
+                .is_some_and(|running| running.instance == instance)
+            {
+                running.take()
+            } else {
+                None
+            }
+        };
+        if let Some(running) = taken {
+            Self::end_running(running, self.section.as_deref(), self.shutdown_timeout());
         }
     }
 
     /// Ends whatever member the peer holds: the peer engine ends.
     pub(crate) fn close(&self) {
         if let Some(running) = service::lock(&self.running).take() {
-            Self::end_running(running, self.section.as_deref());
+            Self::end_running(running, self.section.as_deref(), self.shutdown_timeout());
         }
     }
 
-    /// Waits briefly for the member to finish orderly userspace teardown after its leader relayed
-    /// `Shutdown`, falling back to killing its process group only if it does not exit in time.
-    fn end_running(running: Running, section: Option<&ChildSection>) {
-        // Give the member process time to finish orderly userspace teardown (communicator
-        // destroy, VMM unmap flush, and context reset) before force-killing.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
-            if *service::lock(&running.reaped) {
-                let _ = running.reaper.join();
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+    /// Waits for the member to finish orderly userspace teardown via condvar notification from its
+    /// reaper thread, falling back to killing its process group only if `timeout` expires first.
+    fn end_running(running: Running, section: Option<&ChildSection>, timeout: Duration) {
+        let (lock, cv) = &*running.reaped;
+        let (reaped, _) = cv
+            .wait_timeout_while(service::lock(lock), timeout, |done| !*done)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*reaped {
+            kill_group(running.pid, section);
         }
-        {
-            let reaped = service::lock(&running.reaped);
-            if !*reaped {
-                kill_group(running.pid, section);
-            }
-        }
+        drop(reaped);
         let _ = running.reaper.join();
     }
 }

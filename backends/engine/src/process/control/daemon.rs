@@ -569,6 +569,7 @@ pub(crate) fn queue(
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsFd as _;
     use std::os::unix::net::UnixStream;
 
     use service::Listener;
@@ -668,7 +669,10 @@ mod tests {
                 if let Some(conn) = listener.try_accept().unwrap() {
                     break conn;
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                assert!(
+                    service::poll_readable(listener.as_fd(), Some(Duration::from_secs(5))).unwrap(),
+                    "timed out waiting for attach_process connection"
+                );
             };
             let hello: proto::process::Hello = next(&mut conn).unwrap();
             assert_eq!(hello.oldest, proto::HANDOVER);

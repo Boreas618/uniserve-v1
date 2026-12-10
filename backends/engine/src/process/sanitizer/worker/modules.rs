@@ -1,4 +1,4 @@
-//! Staggered GPU kernel discovery, compilation, and module loading for the sanitizer worker.
+//! GPU kernel discovery, compilation, and direct module loading for the sanitizer worker.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -13,17 +13,13 @@ use crate::process::topology::ranks::{
 
 use super::ipc::Failure;
 use super::memory::settle_sanitizer_devices;
-use super::pacing::{
-    SANITIZER_MODULE_SETTLE_STRIDE, sanitizer_module_pacer, staggered_load_schedule,
-};
 
 /// Probes on pure CPU (`MetaWeights`) whether opening any local rank's weights launches GPU
 /// kernels (`open_keys`).
 ///
 /// Deduplicates runners with identical placed block sets so symmetric TP ranks probe only once.
-/// Returns `Some(empty)` when `load_model_weights` launches no kernels (the universal fast path
-/// for safetensors models, allowing `load_ranks` to run with `compiler: None` and defer 100% of
-/// exact `rank.keys` module loading to [`load_golden_modules_staggered`]).
+/// Returns `Some(empty)` when `load_model_weights` launches no kernels (allowing `load_ranks` to
+/// run with `compiler: None` and load exact `rank.keys` modules once in [`load_golden_modules`]).
 pub(super) fn discover_open_keys(model_runners: &[ModelRunner]) -> Option<BTreeSet<builder::Key>> {
     let mut seen_blocks: HashSet<Vec<String>> = HashSet::new();
     let mut open_keys = Keys::default();
@@ -54,13 +50,9 @@ pub(super) fn discover_open_keys(model_runners: &[ModelRunner]) -> Option<BTreeS
 }
 
 /// Loads every golden module recorded in `loaded`'s exact `rank.keys` (discovered by
-/// `load_ranks(..., Backing::Sanitizer { compiler: None })` over the real NCCL/symmetric
-/// communicators) one `(module, device)` pair at a time under [`sanitizer_module_pacer`].
-///
-/// Host-stages all missing cubins/native libraries once before entering GPU loading, interleaves
-/// consecutive loads round-robin across devices via [`staggered_load_schedule`], settles NVML
-/// storage accounting periodically outside the pacer window, and binds each rank's `rank.kernels`.
-pub(super) fn load_golden_modules_staggered(
+/// `load_ranks(..., Backing::Sanitizer { compiler: None })`), settles NVML storage accounting
+/// across devices, and binds each rank's `rank.kernels`.
+pub(super) fn load_golden_modules(
     compiler: &crate::modules::kernels::Compiler,
     loaded: &mut [LoadedRank],
 ) -> Result<()> {
@@ -87,50 +79,28 @@ pub(super) fn load_golden_modules_staggered(
     }
 
     // Compile and host-stage all missing cubins/native libraries once on CPU (coalesced across
-    // ranks by `StageCache`) before touching any CUDA driver lock.
+    // ranks by `StageCache`) before loading onto devices.
     compiler
         .prepare_load(devices[0], &all_keys)
         .context("staging the sanitizer ranks' golden kernels on host")?;
 
-    let schedule = staggered_load_schedule(&per_rank_keys);
-    let mut per_rank_modules: Vec<Vec<_>> = per_rank_keys
-        .iter()
-        .map(|keys| Vec::with_capacity(keys.len()))
-        .collect();
     let mut gpu_loads = 0_usize;
-
-    for (rank_idx, key) in schedule {
-        let device = devices[rank_idx];
-        let single = BTreeSet::from([key.clone()]);
+    for ((rank, &device), keys) in loaded.iter_mut().zip(&devices).zip(&per_rank_keys) {
         let prepared = compiler
-            .prepare_load(device, &single)
-            .with_context(|| format!("preparing sanitizer golden module {key}"))?;
-        let modules = if prepared.needs_load() {
-            gpu_loads += 1;
-            let modules = sanitizer_module_pacer().run(|| -> Result<_> {
-                compiler
-                    .finish_load(prepared)
-                    .with_context(|| format!("staggered loading sanitizer golden module {key}"))
-            })?;
-            if gpu_loads.is_multiple_of(SANITIZER_MODULE_SETTLE_STRIDE) {
-                settle_sanitizer_devices(&devices);
-            }
-            modules
-        } else {
-            compiler
-                .finish_load(prepared)
-                .with_context(|| format!("reusing cached sanitizer golden module {key}"))?
-        };
-        per_rank_modules[rank_idx].extend(modules);
+            .prepare_load(device, keys)
+            .with_context(|| format!("preparing sanitizer golden modules on {device}"))?;
+        if prepared.needs_load() {
+            gpu_loads += keys.len();
+        }
+        let modules = compiler
+            .finish_load(prepared)
+            .with_context(|| format!("loading sanitizer golden modules on {device}"))?;
+        rank.kernels =
+            Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
     }
 
     if gpu_loads > 0 {
         settle_sanitizer_devices(&devices);
-    }
-
-    for (rank, modules) in loaded.iter_mut().zip(per_rank_modules) {
-        rank.kernels =
-            Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
     }
 
     tracing::info!(
@@ -138,19 +108,14 @@ pub(super) fn load_golden_modules_staggered(
         unique_keys = all_keys.len(),
         gpu_loads,
         elapsed_ms = began.elapsed().as_millis() as u64,
-        "sanitizer loaded golden modules with single-module staggered pacing"
+        "sanitizer loaded golden modules"
     );
     Ok(())
 }
 
-/// Fallback pre-loader for models whose weight opening (`load_text`) launches GPU kernels
-/// (`!open_keys.is_empty()`), so `load_ranks` must run with `compiler: Some(&compiler)`.
-///
-/// Stages and pre-loads `open_keys` (plus single-host `Backing::Meta` keys when all deployment
-/// ranks live on this host) into `compiler`'s image cache one `(module, device)` pair at a time
-/// under [`sanitizer_module_pacer`] so `load_ranks` hits cached images instead of firing parallel
-/// bulk `cuModuleLoadData` calls across all GPUs.
-pub(super) fn preload_open_key_modules_staggered(
+/// Pre-loads `open_keys` (plus single-host `Backing::Meta` keys when all deployment ranks live on
+/// this host) into `compiler`'s image cache for models whose weight opening launches GPU kernels.
+pub(super) fn preload_open_key_modules(
     compiler: &crate::modules::kernels::Compiler,
     model_runners: &[ModelRunner],
     launch: &proto::config::EngineArgs,
@@ -184,51 +149,36 @@ pub(super) fn preload_open_key_modules_staggered(
     if let Err(error) = compiler.prepare_load(devices[0], &module_keys) {
         tracing::info!(
             %error,
-            "sanitizer staggered open-key host staging fell back to rank-local loading"
+            "sanitizer open-key host staging fell back to rank-local loading"
         );
         return;
     }
 
     let mut loaded_count = 0_usize;
     let mut hit_oom = false;
-    'outer: for key in &module_keys {
-        let single = BTreeSet::from([key.clone()]);
-        for &device in devices {
-            let Ok(prepared) = compiler.prepare_load(device, &single) else {
-                break 'outer;
-            };
-            if !prepared.needs_load() {
-                continue;
-            }
-            let load_result = sanitizer_module_pacer().run(|| -> Result<()> {
-                let _ = compiler
-                    .finish_load(prepared)
-                    .with_context(|| format!("staggered pre-loading sanitizer module {key}"))?;
-                Ok(())
-            });
-            match load_result {
-                Ok(()) => {
-                    loaded_count += 1;
-                    if loaded_count.is_multiple_of(SANITIZER_MODULE_SETTLE_STRIDE) {
-                        settle_sanitizer_devices(devices);
-                    }
+    for &device in devices {
+        let Ok(prepared) = compiler.prepare_load(device, &module_keys) else {
+            break;
+        };
+        if !prepared.needs_load() {
+            continue;
+        }
+        match compiler.finish_load(prepared) {
+            Ok(images) => loaded_count += images.len(),
+            Err(error) => {
+                if error
+                    .downcast_ref::<platform::Error>()
+                    .is_some_and(platform::Error::is_out_of_memory)
+                {
+                    hit_oom = true;
                 }
-                Err(error) => {
-                    if error
-                        .downcast_ref::<platform::Error>()
-                        .is_some_and(platform::Error::is_out_of_memory)
-                    {
-                        hit_oom = true;
-                    }
-                    tracing::info!(
-                        device = device.0,
-                        %key,
-                        hit_oom,
-                        %error,
-                        "sanitizer staggered pre-load stopped; deferring remainder to load_ranks"
-                    );
-                    break 'outer;
-                }
+                tracing::info!(
+                    device = device.0,
+                    hit_oom,
+                    %error,
+                    "sanitizer open-key pre-load stopped; deferring remainder to load_ranks"
+                );
+                break;
             }
         }
     }
@@ -243,7 +193,7 @@ pub(super) fn preload_open_key_modules_staggered(
         loaded = loaded_count,
         hit_oom,
         elapsed_ms = began.elapsed().as_millis() as u64,
-        "sanitizer pre-loaded open-key golden modules with single-module staggered pacing"
+        "sanitizer pre-loaded open-key golden modules"
     );
 }
 
@@ -255,26 +205,10 @@ pub(super) fn compile_and_load(
     if missing.is_empty() {
         return Ok(Vec::new());
     }
-    // Compile and host-stage all missing modules first (pure CPU, coalesced across ranks by
-    // `StageCache`), then load onto `device` one module at a time through `sanitizer_module_pacer`
-    // so concurrent ranks never saturate the CUDA driver lock with bulk `cuModuleLoadData`.
-    let _staged = compiler
+    let prepared = compiler
         .prepare_load(device, missing)
         .map_err(|error| Failure::clean(format!("compiling candidate kernels: {error:#}")))?;
-
-    let mut loaded = Vec::with_capacity(missing.len());
-    for key in missing {
-        let single = BTreeSet::from([key.clone()]);
-        let prepared = compiler.prepare_load(device, &single).map_err(|error| {
-            Failure::clean(format!("staging candidate kernel {key}: {error:#}"))
-        })?;
-        let images = if prepared.needs_load() {
-            sanitizer_module_pacer().run(|| compiler.finish_load(prepared))
-        } else {
-            compiler.finish_load(prepared)
-        }
-        .map_err(|error| Failure::poisoned(format!("loading candidate kernel {key}: {error:#}")))?;
-        loaded.extend(images);
-    }
-    Ok(loaded)
+    compiler
+        .finish_load(prepared)
+        .map_err(|error| Failure::poisoned(format!("loading candidate kernels: {error:#}")))
 }

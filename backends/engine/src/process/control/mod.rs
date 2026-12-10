@@ -49,7 +49,6 @@ pub use host::run_host;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -65,7 +64,8 @@ use crate::executor::peers::Liveness;
 use crate::scheduler::Output;
 
 use daemon::connect;
-use jobs::{Job, JobQueue, Lane, OperatedJob, SilentJob};
+use host::CancelSignal;
+use jobs::{FnJob, Job, JobQueue, Lane, OperatedJob, SilentJob, pool_thread_counts};
 use lifecycle::Lifecycle;
 use reports::{starting, weight_reports};
 
@@ -97,8 +97,8 @@ pub(crate) enum Input {
     Terminate,
 }
 
-/// Runs the main process `launch` describes inside an `EngineHost` without a `--host-control`
-/// socket, until its daemon commands it down or its epoch fails.
+/// Runs the main process `launch` describes inside a resident [`host::Process`] without a
+/// `--host-control` socket, until its daemon commands it down or its epoch fails.
 ///
 /// # Errors
 ///
@@ -109,25 +109,24 @@ pub fn run(launch: EngineArgs) -> Result<()> {
     host::run_host(launch, None)
 }
 
-/// Runs one logical `EpochSlot` inside a resident `EngineHost`, returning its terminal
-/// [`host::SlotDone`] outcome to the host event loop.
+/// Runs one logical epoch inside a resident [`host::Process`], returning its terminal
+/// [`host::EpochExit`] outcome to the process supervisor loop.
 ///
 /// Connects (or reuses pre-connected) daemon request and process interfaces, runs the claim
-/// handshake, enters an isolated [`host::SlotContext`] binding `source_scope` and `runtime`, and
-/// drives [`MainProcess::serve`] to completion.
-pub(super) fn run_slot(
+/// handshake, enters an isolated [`host::SlotContext`] binding `source_scope`, `cancel`, and
+/// `runtime`, and drives [`MainProcess::serve`] to completion.
+pub(super) fn run_epoch(
     launch: EngineArgs,
     preconnected: (Option<Connection>, Option<Connection>),
-    mut slot_ctx: host::SlotContext,
+    mut ctx: host::SlotContext,
     inbox: (Sender<Input>, Receiver<Input>),
-    shutting_down: Arc<AtomicBool>,
-) -> host::SlotDone {
+    cancel: Arc<CancelSignal>,
+) -> host::EpochExit {
+    let deployment = launch.deployment.clone();
     let engine_id = launch.engine;
     let epoch = launch.epoch;
-    slot_ctx
-        .shutting_down
-        .get_or_insert_with(|| Arc::clone(&shutting_down));
-    let _base_ctx = slot_ctx.enter();
+    ctx.cancel.get_or_insert_with(|| Arc::clone(&cancel));
+    let _base_ctx = ctx.enter();
 
     let (req_conn, proc_conn) = preconnected;
     let mut requests = match req_conn {
@@ -141,7 +140,8 @@ pub(super) fn run_slot(
         {
             Ok(conn) => conn,
             Err(error) => {
-                return host::SlotDone {
+                return host::EpochExit {
+                    deployment,
                     engine: engine_id,
                     epoch,
                     code: 1,
@@ -155,7 +155,8 @@ pub(super) fn run_slot(
     let (window, agreed) = match connect(&mut requests, &launch) {
         Ok(pair) => pair,
         Err(error) => {
-            return host::SlotDone {
+            return host::EpochExit {
+                deployment,
                 engine: engine_id,
                 epoch,
                 code: 1,
@@ -169,7 +170,7 @@ pub(super) fn run_slot(
         engine = engine_id,
         epoch,
         version = agreed.0,
-        "the daemon serves this engine slot in its version of the engine interface"
+        "the daemon serves this engine epoch in its version of the engine interface"
     );
 
     // What fails before the control thread runs is said on the request interface: the daemon
@@ -201,7 +202,8 @@ pub(super) fn run_slot(
                 error: format!("{error:#}"),
             };
             let _ = daemon::send(&mut requests, from_engine::Kind::State(failed), None);
-            return host::SlotDone {
+            return host::EpochExit {
+                deployment,
                 engine: engine_id,
                 epoch,
                 code: 1,
@@ -216,7 +218,8 @@ pub(super) fn run_slot(
         match MainProcess::new_with_inbox(requests, window, agreed, process, launch, inbox) {
             Ok(main) => main,
             Err(error) => {
-                return host::SlotDone {
+                return host::EpochExit {
+                    deployment,
                     engine: engine_id,
                     epoch,
                     code: 1,
@@ -232,13 +235,13 @@ pub(super) fn run_slot(
     let start_egress: Arc<dyn registry::Egress> =
         Arc::clone(&main.links.egress_relay) as Arc<dyn registry::Egress>;
     let start: Start = Box::new(move |launch| {
-        let slot_ctx = host::SlotContext::current();
+        let ctx = host::SlotContext::current();
         // Load the schedule wasm module on a background thread while the ranks initialize their
         // communicators, profile models, and warm up graphs so schedule instantiation adds zero
         // wall-clock startup latency.
         let builtins = launch.engine_config.builtins.clone();
         let package = launch.engine_config.package.clone();
-        let schedule_ctx = slot_ctx.clone();
+        let schedule_ctx = ctx.clone();
         let schedule = std::thread::Builder::new()
             .name("engine-schedule-load".to_owned())
             .spawn(move || {
@@ -250,7 +253,7 @@ pub(super) fn run_slot(
         // built beside the ranks' start too: only the schedulers' keys wait for them.
         let builtins = launch.engine_config.builtins.clone();
         let package = launch.engine_config.package.clone();
-        let slices_ctx = slot_ctx;
+        let slices_ctx = ctx;
         let slices = std::thread::Builder::new()
             .name("engine-slices".to_owned())
             .spawn(move || {
@@ -259,7 +262,11 @@ pub(super) fn run_slot(
                     .context("building the packages' device slices")
             })
             .context("starting the device slices' build")?;
-        let liveness = Liveness::with_shutdown(lost, Arc::clone(&shutting_down));
+        let liveness = Liveness::with_cancel(
+            lost,
+            Arc::clone(&cancel),
+            launch.engine_config.worker.join_timeout,
+        );
 
         start::start(
             launch,
@@ -272,8 +279,9 @@ pub(super) fn run_slot(
 
     match main.serve(start, filed) {
         Ok(()) => {
-            tracing::info!(engine = engine_id, epoch, "epoch slot shut down cleanly");
-            host::SlotDone {
+            tracing::info!(engine = engine_id, epoch, "epoch shut down cleanly");
+            host::EpochExit {
+                deployment,
                 engine: engine_id,
                 epoch,
                 code: 0,
@@ -291,7 +299,7 @@ pub(super) fn run_slot(
                     epoch,
                     sticky_fault,
                     %reason,
-                    "epoch slot failed"
+                    "epoch failed"
                 );
             } else {
                 tracing::warn!(
@@ -299,10 +307,11 @@ pub(super) fn run_slot(
                     epoch,
                     sticky_fault,
                     %reason,
-                    "epoch slot failed"
+                    "epoch failed"
                 );
             }
-            host::SlotDone {
+            host::EpochExit {
+                deployment,
                 engine: engine_id,
                 epoch,
                 code: 1,
@@ -329,7 +338,7 @@ pub(crate) fn state_shared_memory() {
 }
 
 /// How the control thread ended when its epoch failed: why, whether the failure is sticky for the
-/// hosting `EngineHost`, and any unclosed `Engine` left behind on a sticky/wedged fault.
+/// hosting process, and any unclosed `Engine` left behind on a sticky/wedged fault.
 ///
 /// On a sticky fault (unrecoverable CUDA error, stalled worker/collective, dead operations lane,
 /// unexpected peer loss while active, or sanitizer memory tampering), the started epoch is passed
@@ -337,7 +346,7 @@ pub(crate) fn state_shared_memory() {
 /// would hang process termination, and its storage could still be addressed by GPU work or a peer
 /// rank. On a non-sticky failure (such as a candidate sanitizer numerical refusal or start/quota
 /// error), `MainProcess::end` closes the epoch cleanly and leaves `engine` as `None` so sibling
-/// slots inside `EngineHost` continue serving uninterrupted.
+/// epochs inside the resident process continue serving uninterrupted.
 pub struct Failed {
     /// Why the epoch failed: the start, a sanitizer refusal, a scheduler, a device, a stall, or a
     /// lost peer.
@@ -346,7 +355,7 @@ pub struct Failed {
     /// its start ended or closed cleanly during non-sticky teardown.
     pub engine: Option<Box<Engine>>,
     /// Whether this failure observed a sticky device/host/teardown fault requiring immediate
-    /// `EngineHost` process exit.
+    /// process exit.
     pub sticky_fault: bool,
 }
 
@@ -457,16 +466,23 @@ pub(crate) struct MainProcess {
     pub(in crate::process) telemetry: telemetry::Telemetry,
     /// Engine-hosted Wasm/processor runtimes (handlers, controller, router, chat engine).
     pub(in crate::process) services: telemetry::HostServices,
-    /// Control-loop termination and sticky-fault status.
-    pub(in crate::process) shutdown: telemetry::ShutdownState,
-    /// Shared orderly-shutdown flag propagated into `SlotContext` so in-flight rank startup and
-    /// `HostGroup` collectives unwind promptly when `StopEpoch` / `SIGTERM` arrives mid-start.
-    pub(in crate::process) shutting_down: Arc<AtomicBool>,
-    /// Join handle for the active `StartJob` thread while [`Lifecycle::Starting`], joined on
-    /// orderly shutdown so a cancelled startup releases communicators and `SlotAccountingGuard`s
-    /// before this `EpochSlot` reports `EpochExited`.
+    /// Why the control thread ends: orderly shutdown (`Ok(())`) or epoch failure (`Err`).
+    pub(in crate::process) ending: Option<Result<()>>,
+    /// Whether the supervising daemon ended this epoch with `SIGTERM`: active requests leave as
+    /// lost so the daemon continues them elsewhere.
+    pub(in crate::process) terminated: bool,
+    /// Whether this epoch observed a sticky fault requiring immediate process termination without
+    /// in-process teardown.
+    pub(in crate::process) sticky_fault: bool,
+    /// Shared event-driven cancellation primitive propagated into `SlotContext` and `Liveness` so
+    /// in-flight rank startup and `HostGroup` collectives unwind immediately when `StopEpoch`,
+    /// `SIGTERM`, or `Shutdown` arrives.
+    pub(in crate::process) cancel: Arc<CancelSignal>,
+    /// Join handle for the active rank-start thread while [`Lifecycle::Starting`], joined on
+    /// orderly shutdown so a cancelled startup releases communicators and accounting guards before
+    /// this epoch reports `EpochExited`.
     start_handle: Option<std::thread::JoinHandle<()>>,
-    /// One-shot handoff slot carrying `StartJob`'s `Result<Engine>` back to `MainProcess`.
+    /// One-shot handoff slot carrying the rank-start `Result<Engine>` back to `MainProcess`.
     start_result: Arc<Mutex<Option<Result<Engine>>>>,
 }
 
@@ -485,7 +501,7 @@ impl MainProcess {
     }
 
     /// Constructs the control thread over an externally owned `inbox` channel (allowing
-    /// [`host::run_host`] to route `ToHost::StopEpoch` / `SIGTERM` directly to this slot).
+    /// [`host::Process`] to route `ToHost::StopEpoch` / `SIGTERM` directly to this epoch).
     pub(in crate::process) fn new_with_inbox(
         requests: Connection,
         window: NonZeroU32,
@@ -495,13 +511,15 @@ impl MainProcess {
         inbox: (Sender<Input>, Receiver<Input>),
     ) -> Result<Self> {
         let links = links::ControlLinks::new(requests, window, agreed, process, inbox.0.clone())?;
-        let mut slot_ctx = host::SlotContext::current();
-        let shutting_down = slot_ctx
-            .shutting_down
-            .clone()
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        slot_ctx.shutting_down = Some(Arc::clone(&shutting_down));
-        let jobs = JobQueue::with_context(slot_ctx)?;
+        let mut ctx = host::SlotContext::current();
+        let cancel = match ctx.cancel.clone() {
+            Some(cancel) => cancel,
+            None => Arc::new(CancelSignal::new().context("creating epoch cancel signal")?),
+        };
+        ctx.cancel = Some(Arc::clone(&cancel));
+        let (work_threads, query_threads) =
+            pool_thread_counts(launch.engine_config.worker.host_threads);
+        let jobs = JobQueue::with_context(ctx, work_threads, query_threads)?;
 
         let report_period = launch.engine_config.worker.report_period;
         let watchdog_timeout = launch.engine_config.worker.watchdog_timeout;
@@ -509,7 +527,13 @@ impl MainProcess {
 
         let store = Arc::new(crate::stats::Store::new());
         let egress = links.egress();
-        let services = telemetry::HostServices::load(&launch, Arc::clone(&store), egress);
+        let services = telemetry::HostServices::load(
+            &launch,
+            Arc::clone(&store),
+            egress,
+            work_threads,
+            query_threads,
+        );
         let telemetry = telemetry::Telemetry::new(store, watchdog_timeout, report_period)?;
 
         Ok(Self {
@@ -525,11 +549,36 @@ impl MainProcess {
             sanitizer: crate::process::updates::state::SanitizerState::default(),
             telemetry,
             services,
-            shutdown: telemetry::ShutdownState::default(),
-            shutting_down,
+            ending: None,
+            terminated: false,
+            sticky_fault: false,
+            cancel,
             start_handle: None,
             start_result: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Requests an orderly shutdown if no failure is already recorded.
+    pub(in crate::process) fn request_orderly(&mut self) {
+        self.cancel.trigger();
+        self.ending.get_or_insert(Ok(()));
+    }
+
+    /// Marks `SIGTERM` termination so active requests leave as lost during orderly close.
+    pub(in crate::process) fn request_terminate(&mut self) {
+        self.cancel.trigger();
+        self.terminated = true;
+        self.ending.get_or_insert(Ok(()));
+    }
+
+    /// Whether shutdown or termination has already begun.
+    pub(in crate::process) fn is_ending(&self) -> bool {
+        self.terminated || self.ending.is_some()
+    }
+
+    /// Takes the pending exit outcome if shutdown has been triggered.
+    pub(in crate::process) fn take_ending(&mut self) -> Option<Result<()>> {
+        self.ending.take()
     }
 
     fn link_closed(&self) -> crate::worker::completion::Waker {
@@ -578,17 +627,35 @@ impl MainProcess {
             }
             None => None,
         };
+        let start_result = Arc::clone(&self.start_result);
         let start_handle = self
             .jobs
             .submit_detached(
                 "start",
-                StartJob {
-                    start,
-                    launch,
-                    chat,
-                    predecessor,
-                    result: Arc::clone(&self.start_result),
-                },
+                FnJob::new(
+                    Lane::Detached("start"),
+                    move || {
+                        let ctx = host::SlotContext::current();
+                        let outcome = std::thread::scope(|scope| {
+                            if let Some(modules) = &predecessor {
+                                ctx.spawn_scoped(scope, || {
+                                    open_predecessor_processor(&chat, modules);
+                                });
+                            }
+                            start(&launch)
+                        });
+                        *service::lock(&start_result) = Some(outcome);
+                    },
+                    |(), proc| {
+                        if let Some(handle) = proc.start_handle.take() {
+                            let _ = handle.join();
+                        }
+                        let started = service::lock(&proc.start_result).take();
+                        if let Some(started) = started {
+                            proc.started(started);
+                        }
+                    },
+                ),
             )
             .map_err(|(_, reason)| anyhow::anyhow!("starting the rank start's thread: {reason}"))?;
         self.start_handle = Some(start_handle);
@@ -605,7 +672,7 @@ impl MainProcess {
 
         loop {
             self.retune();
-            if let Some(ending) = self.shutdown.take_ending() {
+            if let Some(ending) = self.take_ending() {
                 return self.end(ending);
             }
 
@@ -704,7 +771,7 @@ impl MainProcess {
             Input::Faulted(rank) => self.faulted(rank),
             Input::Terminate => {
                 tracing::info!("received SIGTERM; shutting down the engine in order");
-                self.shutting_down.store(true, Ordering::Release);
+                self.request_terminate();
                 if let Some(liveness) = self
                     .engine
                     .as_ref()
@@ -712,15 +779,13 @@ impl MainProcess {
                 {
                     liveness.begin_shutdown();
                 }
-                self.shutdown.request_terminate();
             }
             Input::LinkClosed(reason) => {
                 let liveness = self
                     .engine
                     .as_ref()
                     .and_then(|engine| engine.peers.liveness.as_ref());
-                if self.shutdown.is_ending()
-                    || liveness.is_some_and(|liveness| liveness.is_shutting_down())
+                if self.is_ending() || liveness.is_some_and(|liveness| liveness.is_shutting_down())
                 {
                     tracing::info!(
                         %reason,
@@ -740,13 +805,13 @@ impl MainProcess {
                         "a peer engine closed its link in order while this parked epoch had no \
                          open front"
                     );
-                    self.shutdown.request_orderly();
+                    self.request_orderly();
                     return;
                 }
                 // The scheduler node's orderly end: this peer ends in order with it.
                 if liveness.is_some_and(|liveness| liveness.closed() && liveness.lost().is_none()) {
                     tracing::warn!("the scheduler node ended the epoch: this peer ends with it");
-                    self.shutdown.request_orderly();
+                    self.request_orderly();
                     return;
                 }
                 let peer_closed_in_order =
@@ -759,9 +824,9 @@ impl MainProcess {
                 let full_reason = format!("a main process of this epoch was lost: {reason}");
                 if peer_closed_in_order && self.lifecycle != Lifecycle::Serving {
                     // Peer closed in order (for example, cross-host `StopEpoch` skew during a
-                    // candidate rollback) while this slot was not actively serving: fail without
-                    // marking `sticky_fault` so this slot closes cleanly and keeps sibling slots
-                    // inside `EngineHost` alive.
+                    // candidate rollback) while this epoch was not actively serving: fail without
+                    // marking `sticky_fault` so this epoch closes cleanly and keeps sibling epochs
+                    // inside the resident process alive.
                     self.fail(full_reason, fault);
                 } else if self.engine.is_some() || self.start_handle.is_some() {
                     // Abrupt peer loss (or peer exit while actively serving): local workers or
@@ -779,7 +844,7 @@ impl MainProcess {
     /// the attached front serving.
     fn end_when_unserved(&mut self) {
         if self.links.is_unserved() {
-            self.shutdown.request_orderly();
+            self.request_orderly();
         }
     }
 
@@ -926,10 +991,10 @@ impl MainProcess {
 
     /// Ends the control thread: cleanly closing the epoch on orderly shutdown or on a non-sticky
     /// failure (such as a candidate sanitizer numerical refusal or recoverable start/promotion
-    /// failure), and bypassing blocking teardown on a sticky/wedged fault so `EngineHost` exits
-    /// immediately without hanging on wedged device or collective threads ([`Failed`]).
+    /// failure), and bypassing blocking teardown on a sticky/wedged fault so [`host::Process`]
+    /// exits immediately without hanging on wedged device or collective threads ([`Failed`]).
     pub(in crate::process) fn end(mut self, ending: Result<()>) -> std::result::Result<(), Failed> {
-        self.shutting_down.store(true, Ordering::Release);
+        self.cancel.trigger();
         // Stop the head reclaim watcher before closing the engine so it releases its weak ref
         // and socket fd cleanly before `Engine::close` tears down the session.
         self.storage.stop_reclaim_watch();
@@ -944,10 +1009,10 @@ impl MainProcess {
                 .any(|worker| worker.fault().is_some())
         }) || !host::runtime_healthy()
         {
-            self.shutdown.sticky_fault = true;
+            self.sticky_fault = true;
         }
 
-        if self.shutdown.sticky_fault {
+        if self.sticky_fault {
             self.sanitizer.close();
             if let Some(member) = self
                 .engine
@@ -998,12 +1063,12 @@ impl MainProcess {
             self.lifecycle = Lifecycle::Stopped;
             self.sync_cold_capture_idle();
         }
-        // If shutdown or a non-sticky failure arrived while `StartJob` was still loading ranks,
-        // wait for the cancelled start thread to unwind its communicators, weights, and
-        // `SlotAccountingGuard`s before reporting `Stopped` / `EpochExited` so no orphaned thread
-        // retains dead-epoch HBM reservations inside a resident `EngineHost`. If `StartJob`
-        // produced a started `Engine` right before shutdown began, install it so `engine.close`
-        // tears it down cleanly below.
+        // If shutdown or a non-sticky failure arrived while rank startup was still running, wait
+        // for the cancelled start thread to unwind its communicators, weights, and accounting
+        // guards before reporting `Stopped` / `EpochExited` so no orphaned thread retains
+        // dead-epoch HBM reservations inside a resident process. If startup produced a started
+        // `Engine` right before shutdown began, install it so `engine.close` tears it down cleanly
+        // below.
         if let Some(handle) = self.start_handle.take() {
             let _ = handle.join();
         }
@@ -1015,7 +1080,7 @@ impl MainProcess {
         }
         if orderly {
             self.refuse_held("the engine shut down");
-            if self.shutdown.terminated {
+            if self.terminated {
                 self.lose_requests();
             }
             self.metrics();
@@ -1186,22 +1251,33 @@ impl MainProcess {
             _ => tracing::info!(front, command = ?kind, "an engine command"),
         }
         match kind {
-            Kind::Shutdown(_) => {
-                self.shutting_down.store(true, Ordering::Release);
-                self.shutdown.ending.get_or_insert(Ok(()));
-            }
+            Kind::Shutdown(_) => self.request_orderly(),
             Kind::Attach(attach) => {
                 // The attach waits on another daemon, which welcomes this engine or closes the
                 // connection; it waits on a thread of its own, so that no operation waits behind
                 // it. When a cross-host leader handover names a new process socket, connect it
                 // before the request socket so the process link is registered before `State` arrives.
-                let job = AttachJob {
-                    engine: self.launch.engine,
-                    deployment: self.launch.deployment.clone(),
-                    agreed: self.links.agreed,
-                    requests: attach.requests,
-                    process: attach.process,
-                };
+                let engine = self.launch.engine;
+                let deployment = self.launch.deployment.clone();
+                let agreed = self.links.agreed;
+                let requests = attach.requests;
+                let process_addr = attach.process;
+                let job = FnJob::new(
+                    Lane::Detached("attach"),
+                    move || {
+                        let process = (!process_addr.is_empty()).then(|| {
+                            daemon::attach_process(&process_addr, &deployment, engine, agreed)
+                        });
+                        let attached = match &process {
+                            Some(Err(error)) => Err(anyhow::anyhow!(
+                                "process socket attach failed before request attach: {error:#}"
+                            )),
+                            _ => daemon::attach(&requests, engine, agreed),
+                        };
+                        (requests, attached, process)
+                    },
+                    |(address, result, process), proc| proc.attached(&address, result, process),
+                );
                 if let Err((_, error)) = self.jobs.submit(job) {
                     tracing::warn!(%error, "an attach did not start");
                 }
@@ -1353,91 +1429,6 @@ impl MainProcess {
     }
 }
 
-/// Starts the epoch's ranks on a dedicated tracked thread while optionally pre-opening the
-/// predecessor processor in parallel.
-struct StartJob {
-    start: Start,
-    launch: EngineArgs,
-    chat: Arc<chat::ChatEngine>,
-    predecessor: Option<crate::package::processor::Modules>,
-    result: Arc<Mutex<Option<Result<Engine>>>>,
-}
-
-impl Job for StartJob {
-    type Output = ();
-
-    fn lane(&self) -> Lane {
-        Lane::Detached("start")
-    }
-
-    fn run(self) -> Self::Output {
-        let Self {
-            start,
-            launch,
-            chat,
-            predecessor,
-            result,
-        } = self;
-        let slot_ctx = host::SlotContext::current();
-        let outcome = std::thread::scope(|scope| {
-            if let Some(modules) = &predecessor {
-                slot_ctx.spawn_scoped(scope, || open_predecessor_processor(&chat, modules));
-            }
-            start(&launch)
-        });
-        *service::lock(&result) = Some(outcome);
-    }
-
-    fn finish((): Self::Output, proc: &mut MainProcess) {
-        if let Some(handle) = proc.start_handle.take() {
-            let _ = handle.join();
-        }
-        let started = service::lock(&proc.start_result).take();
-        if let Some(started) = started {
-            proc.started(started);
-        }
-    }
-}
-
-/// Connects to an attaching daemon's optional process socket and request socket on a dedicated
-/// thread so slow connects never block operations.
-struct AttachJob {
-    engine: u64,
-    deployment: String,
-    agreed: proto::Version,
-    requests: String,
-    process: String,
-}
-
-impl Job for AttachJob {
-    type Output = (
-        String,
-        Result<(Connection, NonZeroU32)>,
-        Option<Result<Connection>>,
-    );
-
-    fn lane(&self) -> Lane {
-        Lane::Detached("attach")
-    }
-
-    fn run(self) -> Self::Output {
-        let process = (!self.process.is_empty()).then(|| {
-            daemon::attach_process(&self.process, &self.deployment, self.engine, self.agreed)
-        });
-        let attached = match &process {
-            Some(Err(error)) => Err(anyhow::anyhow!(
-                "process socket attach failed before request attach: {error:#}"
-            )),
-            _ => daemon::attach(&self.requests, self.engine, self.agreed),
-        };
-        (self.requests, attached, process)
-    }
-
-    fn finish((address, result, process): Self::Output, proc: &mut MainProcess) {
-        proc.attached(&address, result, process);
-    }
-}
-
 /// Pure gate deciding whether background unplanned cold bucket planning (`ops::plan`) may run
 /// given the process lifecycle and scheduler idle state.
 fn cold_capture_allowed(lifecycle: Lifecycle, serving_idle: bool) -> bool {
@@ -1446,6 +1437,8 @@ fn cold_capture_allowed(lifecycle: Lifecycle, serving_idle: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     #[test]
@@ -1507,7 +1500,7 @@ mod tests {
             testkit::serving::launch(),
         )
         .unwrap();
-        main.shutdown.sticky_fault = true;
+        main.sticky_fault = true;
         let failed = main
             .end(Err(anyhow::anyhow!("simulated sticky device fault")))
             .expect_err("fault end returns Err(Failed)");
@@ -1520,11 +1513,11 @@ mod tests {
         );
     }
 
-    /// Receiving `Input::Terminate` (`StopEpoch` / `SIGTERM`) while `StartJob` is still running
+    /// Receiving `Input::Terminate` (`StopEpoch` / `SIGTERM`) while rank startup is still running
     /// and blocked inside a `HostGroup` collective must propagate `slot_shutting_down()`, abort
-    /// the collective promptly, and join `StartJob` so every RAII resource guard (communicators,
-    /// `SlotAccountingGuard`) drops strictly before `MainProcess::serve` returns `Ok(())` and
-    /// announces `Stopped`.
+    /// the collective promptly, and join the start thread so every RAII resource guard
+    /// (communicators, accounting guards) drops strictly before `MainProcess::serve` returns
+    /// `Ok(())` and announces `Stopped`.
     #[test]
     fn terminate_mid_start_cancels_host_collective_and_joins_start_before_returning() {
         let (engine_requests, daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1563,14 +1556,14 @@ mod tests {
             let _ = entered_tx.send(());
             let err = rank0
                 .all_reduce_min(&[1])
-                .expect_err("HostGroup collective must abort when slot shuts down");
+                .expect_err("HostGroup collective must abort when epoch shuts down");
             assert!(
                 err.to_string().contains("shutting down"),
                 "unexpected HostGroup error: {err}"
             );
             assert!(
                 host::slot_shutting_down(),
-                "slot_shutting_down() must be true inside cancelled StartJob"
+                "slot_shutting_down() must be true inside cancelled startup"
             );
             Err(anyhow::anyhow!("{err}"))
         });
@@ -1578,7 +1571,7 @@ mod tests {
         let serve_thread = std::thread::spawn(move || main.serve(start, Vec::new()));
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("StartJob entered startup");
+            .expect("start thread entered startup");
 
         inbox_tx.send(Input::Terminate).unwrap();
         let outcome = serve_thread.join().expect("serve thread panicked");
@@ -1588,7 +1581,7 @@ mod tests {
         );
         assert!(
             unwound.load(Ordering::Acquire),
-            "StartJob RAII guards must drop strictly before MainProcess::serve returns"
+            "startup RAII guards must drop strictly before MainProcess::serve returns"
         );
 
         let mut daemon = Connection::new(daemon_requests).unwrap();
@@ -1692,7 +1685,7 @@ mod tests {
 
     /// Candidate-epoch sanitizer numerical refusal (`poison_tampered_bytes == 0`) must cleanly close
     /// the candidate `Engine` and return `Failed { sticky_fault: false, engine: None }` so sibling
-    /// serving slots inside the same `EngineHost` stay alive without interruption.
+    /// serving epochs inside the same resident `Process` stay alive without interruption.
     #[test]
     fn sanitizer_numerical_refusal_closes_candidate_engine_cleanly_without_sticky_fault() {
         let (engine_requests, daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1723,10 +1716,7 @@ mod tests {
         ));
 
         main.sanitized(Ok(Some(sanitizer_refusal(0))));
-        let ending = main
-            .shutdown
-            .take_ending()
-            .expect("refusal sets ending error");
+        let ending = main.take_ending().expect("refusal sets ending error");
         let failed = main
             .end(ending)
             .expect_err("refused candidate returns Err(Failed)");
@@ -1770,8 +1760,8 @@ mod tests {
 
     /// Candidate-epoch sanitizer refusal caused by bystander memory tampering
     /// (`poison_tampered_bytes > 0`) must escalate to `sticky_fault = true` and bypass in-process
-    /// `Engine::close` so the host exits immediately without risking memory corruption on sibling
-    /// slots.
+    /// `Engine::close` so the process exits immediately without risking memory corruption on
+    /// sibling epochs.
     #[test]
     fn sanitizer_poison_tampering_refusal_escalates_to_sticky_fault() {
         let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1803,7 +1793,6 @@ mod tests {
 
         main.sanitized(Ok(Some(sanitizer_refusal(4))));
         let ending = main
-            .shutdown
             .take_ending()
             .expect("poison refusal sets ending error");
         let failed = main
@@ -1815,7 +1804,7 @@ mod tests {
     }
 
     /// When orderly `Engine::close` fails while tearing down a non-sticky candidate failure,
-    /// `MainProcess::end` must escalate to `sticky_fault = true` because slot handles could not
+    /// `MainProcess::end` must escalate to `sticky_fault = true` because epoch handles could not
     /// be reclaimed cleanly.
     #[test]
     fn failed_teardown_of_non_sticky_candidate_escalates_to_sticky_fault() {
@@ -1842,10 +1831,7 @@ mod tests {
         ));
 
         main.sanitized(Ok(Some(sanitizer_refusal(0))));
-        let ending = main
-            .shutdown
-            .take_ending()
-            .expect("refusal sets ending error");
+        let ending = main.take_ending().expect("refusal sets ending error");
         let failed = main
             .end(ending)
             .expect_err("teardown failure returns Err(Failed)");

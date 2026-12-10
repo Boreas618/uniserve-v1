@@ -25,7 +25,6 @@ mod candidate;
 mod ipc;
 mod memory;
 mod modules;
-mod pacing;
 mod rank;
 mod replay;
 mod session;
@@ -36,7 +35,7 @@ mod tests;
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, RawFd};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow};
 
@@ -46,16 +45,7 @@ use super::{SanitizerFrame, SanitizerRequest, SanitizerSpec};
 
 pub(in crate::process::sanitizer) use self::ipc::Failure;
 #[cfg(test)]
-pub(in crate::process::sanitizer) use self::memory::{
-    LAZY_CUBIN_FIRST_FORWARD_HEADROOM, observed_open_overhead, select_batch_with_lazy_headroom,
-};
-#[cfg(test)]
-pub(in crate::process::sanitizer) use self::pacing::{
-    COLOCATED_DUTY_MULTIPLIER, COLOCATED_INTER_STEP_PAUSE,
-    COLOCATED_INTRA_STEP_COLLECTIVE_MIN_LAUNCHES, COLOCATED_INTRA_STEP_ESCALATED_MIN_CAP,
-    COLOCATED_INTRA_STEP_LAUNCH_STRIDE, COLOCATED_INTRA_STEP_MAX_YIELD,
-    COLOCATED_INTRA_STEP_MIN_YIELD, effective_inter_step_pause, effective_intra_step_pace,
-};
+pub(in crate::process::sanitizer) use self::memory::observed_open_overhead;
 #[cfg(test)]
 pub(crate) use self::replay::{
     ReplaySide, merge_calibration_baselines, resolve_publish_calibration,
@@ -69,9 +59,9 @@ pub(in crate::process::sanitizer) use self::replay::{
 use self::ipc::{Incoming, connect_ipc_and_peers};
 use self::session::Session;
 
-/// Lowered OS scheduling priority (`nice`) for the colocated sanitizer process so host-side Wasm
-/// loading, kernel cache lookups, and replay loops never preempt live serving engine threads.
-const SANITIZER_PROCESS_NICE: libc::c_int = 10;
+/// Lowest POSIX scheduling priority (`nice` range `[-20, 19]`) so sanitizer host work yields to
+/// live serving engine threads via the OS scheduler.
+const LOWEST_POSIX_NICE: libc::c_int = 19;
 
 /// Entry point of the independent non-MPS sanitizer child process.
 ///
@@ -84,7 +74,7 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
     // module loading, and replay pacing never preempt the live serving engine's threads.
     // SAFETY: `setpriority` on the calling process (`who = 0`) is safe and best-effort.
     unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, SANITIZER_PROCESS_NICE);
+        libc::setpriority(libc::PRIO_PROCESS, 0, LOWEST_POSIX_NICE);
     }
 
     // SAFETY: the parent engine created the sealed memfd exclusively for this process.
@@ -223,15 +213,8 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
                 stated,
                 golden,
                 tolerance,
-                inter_step_pause_ms,
             } => session
-                .verify(
-                    generation,
-                    (&stated, &golden),
-                    tolerance,
-                    Duration::from_millis(inter_step_pause_ms),
-                    (&peers, &engine),
-                )
+                .verify(generation, (&stated, &golden), tolerance, (&peers, &engine))
                 .map(|outcome| SanitizerFrame::Verified(Box::new(outcome))),
             SanitizerRequest::Succeed {
                 predecessor,

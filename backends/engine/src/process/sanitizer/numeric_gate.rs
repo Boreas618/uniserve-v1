@@ -448,15 +448,9 @@ impl GateTally {
         let row_results: Vec<(f64, Option<RowComparison>)> = if total_rows == 0 {
             Vec::new()
         } else {
-            let max_threads = std::thread::available_parallelism()
+            let threads = std::thread::available_parallelism()
                 .map_or(1, std::num::NonZeroUsize::get)
-                .clamp(1, 16);
-            let total_elements: usize = row_tasks.iter().map(|(kept, _)| kept.len()).sum();
-            let threads = if total_elements < 65_536 {
-                1
-            } else {
-                max_threads.min(total_rows)
-            };
+                .min(total_rows);
             if threads <= 1 {
                 let mut scratch = RowScratch::default();
                 row_tasks
