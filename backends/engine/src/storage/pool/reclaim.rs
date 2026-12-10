@@ -1,14 +1,23 @@
 //! Dual-arena pool control, region/placement bookkeeping, trial gating, and segment wake/reclaim.
 
+use std::sync::Arc;
+
+use hlse_core::dual_pool::{DualPoolOutput, Subregion};
 use platform::{Event, Pending, Recording, Stream};
 use proto::config::WriteProtection;
 
-use super::arena::{
-    ArenaSubregion, DualMapFree, DualRetireWork, MigrationDirection, SplitRelease, SplitRestore,
-};
+use super::arena::{ArenaSubregion, Extent, MigrationDirection, SplitRelease, SplitRestore};
 use super::info;
 use super::{CacheRegions, KvStorage, Placement};
 use crate::error::{Error, Result};
+use crate::storage::allocation::Storage;
+
+/// Planned out-of-lock dual-arena `MapFree` transition: `(storage, target, requested, output)`.
+pub(crate) type DualRetirePlan = (Arc<Storage>, Subregion, usize, DualPoolOutput);
+
+/// Event-driven drain snapshot for an active dual-arena retire:
+/// `(pending_events, extent, target_bytes, wait_ro, needs_publish)`.
+pub(crate) type DualRetireDrain = (Vec<Event<Pending>>, Extent, u64, bool, bool);
 
 impl KvStorage {
     /// Held segment counts `(ro_held, rw_held)` in `"always"` mode, or `None` in single-arena mode.
@@ -51,22 +60,27 @@ impl KvStorage {
         self.arena.plan_premap_initial_buffers()
     }
 
-    /// Phase 1 (under brief lock): prepares a detached [`DualMapFree`] packet for out-of-lock
-    /// `DualMapping::map_parked_indices`.
+    /// Phase 1 (under brief lock): prepares `(storage, target, requested, DualPoolOutput::MapFree)`
+    /// for out-of-lock `Storage::apply_dual_pool_output`.
     pub(crate) fn prepare_map_free(
         &mut self,
         subregion: ArenaSubregion,
         count: u32,
-    ) -> Result<Option<DualMapFree>> {
+    ) -> Result<Option<DualRetirePlan>> {
         self.arena.prepare_map_free(subregion, count)
     }
 
-    /// Phase 2 (under brief lock): commits a completed [`DualMapFree`] into `DualPool`.
-    pub(crate) fn commit_map_free(&mut self, work: DualMapFree) -> Result<u32> {
-        self.arena.commit_map_free(work)
+    /// Phase 2 (under brief lock): commits a completed `MapFree` transition into `DualPool`.
+    pub(crate) fn commit_map_free(
+        &mut self,
+        target: Subregion,
+        requested: usize,
+        planned: &DualPoolOutput,
+    ) -> Result<u32> {
+        self.arena.commit_map_free(target, requested, planned)
     }
 
-    /// Clears in-flight VMM marker after a failed out-of-lock [`DualMapFree::run`].
+    /// Clears in-flight VMM marker after a failed out-of-lock `MapFree`.
     pub(crate) fn cancel_map_free(&mut self) {
         self.arena.cancel_map_free();
     }
@@ -116,21 +130,59 @@ impl KvStorage {
         Ok(())
     }
 
-    /// Non-blocking drain poll for an active dual-arena frontier migration (checks both launch
-    /// leases and retained in-flight copy/publish work).
-    pub(crate) fn poll_dual_retire_drained(&mut self) -> Result<bool> {
+    /// Detaches pending GPU events and returns the [`Extent`] drain target for an active
+    /// dual-arena retire so the caller can await GPU event completion and [`Extent`]'s condvar
+    /// outside `Mutex<KvStorage>` without polling or `thread::sleep`.
+    pub(crate) fn take_dual_retire_drain(&mut self) -> Result<DualRetireDrain> {
+        self.reclaim_work()?;
+        let (extent, target_bytes, wait_ro, needs_publish) = self.arena.retire_drain_target()?;
+        let pending = if needs_publish {
+            self.in_flight_work.drain(..).collect()
+        } else {
+            Vec::new()
+        };
+        Ok((pending, extent, target_bytes, wait_ro, needs_publish))
+    }
+
+    /// Observes drained launch leases and publish work on an active dual-arena retire, advancing
+    /// [`hlse_core::DualPool`] to ready-for-remap once both gates have drained.
+    pub(crate) fn observe_dual_retire_drained(&mut self) -> Result<bool> {
         self.reclaim_work()?;
         self.arena
             .poll_retire_drained(self.in_flight_work.is_empty())
     }
 
-    /// Phase 2a (under brief lock): prepares a detached [`DualRetireWork`] packet for out-of-lock
-    /// batched `move_segments_range` / `park_range`.
-    pub(crate) fn prepare_complete_dual_retire(&mut self) -> Result<DualRetireWork> {
+    /// Blocking event-driven drain helper for direct single-threaded GPU unit tests.
+    #[cfg(test)]
+    pub(crate) fn wait_dual_retire_drained(&mut self, bound: std::time::Duration) -> Result<()> {
+        let deadline = std::time::Instant::now() + bound;
+        loop {
+            let (pending, extent, target_bytes, wait_ro, _needs_publish) =
+                self.take_dual_retire_drain()?;
+            for event in pending {
+                event.wait()?;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if wait_ro {
+                extent.wait_ro_returned(target_bytes, remaining)?;
+            } else {
+                extent.wait_returned(target_bytes, remaining)?;
+            }
+            if self.observe_dual_retire_drained()? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Phase 2a (under brief lock): prepares `(storage, DualPoolOutput)` for out-of-lock batched
+    /// `move_segments_range` / `park_range`.
+    pub(crate) fn prepare_complete_dual_retire(
+        &mut self,
+    ) -> Result<(Arc<Storage>, DualPoolOutput)> {
         self.arena.prepare_complete_dual_retire()
     }
 
-    /// Phase 2b (under brief lock): commits a completed [`DualRetireWork`] into `DualPool`.
+    /// Phase 2b (under brief lock): commits a completed dual retire remap into `DualPool`.
     pub(crate) fn commit_dual_retire(&mut self) -> Result<(u32, u32)> {
         self.arena.commit_dual_retire()
     }
@@ -152,7 +204,7 @@ impl KvStorage {
         self.arena.mut_va_start()
     }
 
-    /// GuardPage length in bytes (`2 MiB` on GB200 in `"always"` mode, `0` otherwise).
+    /// GuardPage length in bytes (one device VMM granularity in `"always"` mode, `0` otherwise).
     pub fn guard_bytes(&self) -> u64 {
         self.arena.guard_bytes()
     }
@@ -290,11 +342,6 @@ impl KvStorage {
         } else {
             self.placements.push((subregion, placement));
         }
-    }
-
-    /// Where the rank's part of the primary arena's units is stated, once its open stated it.
-    pub(crate) fn placement(&self) -> Option<&Placement> {
-        self.placements.first().map(|(_, placement)| placement)
     }
 
     /// Every recorded `(subregion, Placement)` pair for this arena (`[Main]` in single-arena mode;

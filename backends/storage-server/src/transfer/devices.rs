@@ -12,7 +12,7 @@ use platform::{DeviceAttribute, DeviceId, HostRegistration};
 pub(super) struct Gpu {
     pub(super) device: DeviceId,
     pub(super) uuid: [u8; 16],
-    /// Its model as the driver names it (`NVIDIA GB200`), by which a hardware plugin
+    /// Its model as the driver names it, by which a hardware plugin
     /// recognizes its platform (`storage::hardware::plugin`).
     pub(super) product: String,
     /// The host NUMA node closest to it.

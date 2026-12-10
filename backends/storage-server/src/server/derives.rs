@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::fd::OwnedFd;
 
 use ::storage::protocol::{
-    Allocation, ErrorKind, Event, FabricHandle, Location, Priority, Region, Response, Rounds,
+    Allocation, ErrorKind, Event, FabricHandle, Location, Priority, Region, Response, Role, Rounds,
     STAGING_BYTES, Span, StorageRecord, TaskStatus, TensorRecord,
 };
 use hlse_core::device_storage::{Derive, Done, Refusal, TensorId};
@@ -33,16 +33,17 @@ use super::ledger::{Answer, Backing, Input, Meta, refused};
 use super::{Handling, Server, StorageId, invalid};
 use crate::ClientId;
 
-/// Maximum aligned remote bytes exposed in one wave of a derivation: an eighth of
-/// [`STAGING_BYTES`] (64 MiB, half of a peer staging chunk). Bounding every wave here guarantees
-/// that large weights (hundreds of MiB or multi-GiB) never force a peer's staging to allocate
-/// chunks larger than `STAGING_BYTES / 4`, and that up to four concurrent ranks on a target host
-/// (TP4) stay strictly within the peer's `STAGING_BYTES` quota headroom even under worst-case
-/// chunk fragmentation.
-const REMOTE_WAVE_BYTES: u64 = STAGING_BYTES / 8;
-
 /// Page alignment of each exposed range inside a peer's staging (`transfer::staging::ALIGNMENT`).
 const STAGING_ALIGNMENT: u64 = 4096;
+
+/// Derives the per-wave remote staging byte budget by dividing the peer staging cap
+/// ([`STAGING_BYTES`]) equally across `concurrent` simultaneous derivations/workers on this host,
+/// rounded down to [`STAGING_ALIGNMENT`].
+fn remote_wave_bytes(concurrent: usize) -> u64 {
+    let shares = u64::try_from(concurrent.max(1)).unwrap_or(u64::MAX);
+    let raw = STAGING_BYTES / shares;
+    (raw / STAGING_ALIGNMENT).max(1) * STAGING_ALIGNMENT
+}
 
 /// The derivations under way.
 #[derive(Default)]
@@ -284,57 +285,30 @@ impl Server {
         }
         let owner = hlse_core::device_storage::WindowOwner::Proc(id);
         let caller = self.proc_caller(id);
-        if per_gpu_bytes.len() > 1 {
-            let needs_admission = per_gpu_bytes.iter().any(|(&loc, &needed_bytes)| {
-                let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&loc));
-                if already_dequeued {
-                    return false;
-                }
-                self.compute_shortfall(caller, loc, needed_bytes, true, None) > 0
-                    || self.must_queue_on(loc, owner)
-            });
-            if needs_admission
-                && let Some(held) = self.try_enqueue_multi_gpu_admission(
-                    (id, request),
-                    owner,
-                    caller,
-                    per_gpu_bytes.clone(),
-                    super::reclaim::MultiGpuOp::Derive {
-                        deployment: deployment.to_owned(),
-                        tensors: tensors.to_vec(),
-                        spans: spans.to_vec(),
-                        rounds: rounds.clone(),
-                    },
-                )
-            {
-                return Ok(held);
+        let needs_admission = per_gpu_bytes.iter().any(|(&loc, &needed_bytes)| {
+            let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&loc));
+            if already_dequeued {
+                return false;
             }
-        } else {
-            for (&loc, &needed_bytes) in &per_gpu_bytes {
-                let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&loc));
-                let shortfall = self.compute_shortfall(caller, loc, needed_bytes, true, None);
-                let must_queue = !already_dequeued && self.must_queue_on(loc, owner);
-                if (shortfall > 0 || must_queue)
-                    && !already_dequeued
-                    && let Some(held) = self.try_enqueue_admission(
-                        (id, request),
-                        owner,
-                        caller,
-                        loc,
-                        (needed_bytes, true),
-                        super::reclaim::Waiter::Derive {
-                            location: loc,
-                            deployment: deployment.to_owned(),
-                            tensors: tensors.to_vec(),
-                            spans: spans.to_vec(),
-                            rounds: rounds.clone(),
-                            needed_bytes,
-                        },
-                    )
-                {
-                    return Ok(held);
-                }
-            }
+            self.compute_shortfall(caller, loc, needed_bytes, true, None) > 0
+                || self.must_queue_on(loc, owner)
+        });
+        if needs_admission
+            && let Some(held) = self.try_enqueue_operation(
+                (id, request),
+                owner,
+                caller,
+                &per_gpu_bytes,
+                |members| super::reclaim::Waiter::Derive {
+                    deployment: deployment.to_owned(),
+                    tensors: tensors.to_vec(),
+                    spans: spans.to_vec(),
+                    rounds: rounds.clone(),
+                    members,
+                },
+            )
+        {
+            return Ok(held);
         }
 
         let tag = self.derives.next;
@@ -380,41 +354,23 @@ impl Server {
                 self.fail_pending_derive(derive);
             }
             let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&location_id));
-            if reclaimable && !already_dequeued {
-                if per_gpu_bytes.len() > 1 {
-                    if let Some(held) = self.try_enqueue_multi_gpu_admission(
-                        (id, request),
-                        owner,
-                        caller,
-                        per_gpu_bytes,
-                        super::reclaim::MultiGpuOp::Derive {
-                            deployment: deployment.to_owned(),
-                            tensors: tensors.to_vec(),
-                            spans: spans.to_vec(),
-                            rounds: rounds.clone(),
-                        },
-                    ) {
-                        return Ok(held);
-                    }
-                } else if let Some(&needed_bytes) = per_gpu_bytes.get(&location_id)
-                    && let Some(held) = self.try_enqueue_admission(
-                        (id, request),
-                        owner,
-                        caller,
-                        location_id,
-                        (needed_bytes, true),
-                        super::reclaim::Waiter::Derive {
-                            location: location_id,
-                            deployment: deployment.to_owned(),
-                            tensors: tensors.to_vec(),
-                            spans: spans.to_vec(),
-                            rounds: rounds.clone(),
-                            needed_bytes,
-                        },
-                    )
-                {
-                    return Ok(held);
-                }
+            if reclaimable
+                && !already_dequeued
+                && let Some(held) = self.try_enqueue_operation(
+                    (id, request),
+                    owner,
+                    caller,
+                    &per_gpu_bytes,
+                    |members| super::reclaim::Waiter::Derive {
+                        deployment: deployment.to_owned(),
+                        tensors: tensors.to_vec(),
+                        spans: spans.to_vec(),
+                        rounds: rounds.clone(),
+                        members,
+                    },
+                )
+            {
+                return Ok(held);
             }
             return Err(refusal);
         }
@@ -537,10 +493,28 @@ impl Server {
             self.end_derive(tag, Some(failure));
             return;
         }
+        // Share the remote peer's `STAGING_BYTES` cap dynamically across all concurrent workers /
+        // active derivations on this host so no fixed topology assumption (e.g. TP4) is baked in.
+        let deployment_workers = self
+            .connections
+            .clients
+            .values()
+            .filter(|client| {
+                matches!(
+                    &client.role,
+                    Some(Role::Worker { scope, .. }) if scope.deployment == deriving.deployment
+                )
+            })
+            .count();
+        let concurrent = self.derives.active.len().max(deployment_workers).max(1);
+        let wave_bytes = remote_wave_bytes(concurrent);
+        let Some(deriving) = self.derives.active.get_mut(&tag) else {
+            return;
+        };
         deriving.allocated = Some(std::time::Instant::now());
         // The spans split into waves that each expose a bounded range of another host's tensors.
         let spans = deriving.waves.pop_front().unwrap_or_default();
-        deriving.waves = VecDeque::from(remote_waves(&spans, REMOTE_WAVE_BYTES));
+        deriving.waves = VecDeque::from(remote_waves(&spans, wave_bytes));
         let (waves, bytes) = (
             deriving.waves.len(),
             deriving.observed.values().sum::<u64>(),
@@ -1000,15 +974,20 @@ mod tests {
 
     #[test]
     fn local_and_small_remote_spans_stay_in_one_wave() {
+        let wave_bytes = remote_wave_bytes(4);
+        assert_eq!(wave_bytes, STAGING_BYTES / 4);
+        assert_eq!(remote_wave_bytes(1), STAGING_BYTES);
+        assert_eq!(remote_wave_bytes(8), STAGING_BYTES / 8);
+
         let local = Span {
             source: local_region(),
             source_offset: 0,
             destination: target_region(),
             destination_offset: 0,
-            bytes: REMOTE_WAVE_BYTES * 4,
+            bytes: wave_bytes * 4,
             rows: 1,
-            source_pitch: REMOTE_WAVE_BYTES * 4,
-            destination_pitch: REMOTE_WAVE_BYTES * 4,
+            source_pitch: wave_bytes * 4,
+            destination_pitch: wave_bytes * 4,
         };
         let small_remote = Span {
             source: remote_region(),
@@ -1020,7 +999,7 @@ mod tests {
             source_pitch: 8192,
             destination_pitch: 8192,
         };
-        let waves = remote_waves(&[(0, local), (1, small_remote)], REMOTE_WAVE_BYTES);
+        let waves = remote_waves(&[(0, local), (1, small_remote)], wave_bytes);
         assert_eq!(waves.len(), 1);
         let rounds: Vec<u32> = waves[0].iter().map(|(round, _)| *round).collect();
         assert_eq!(rounds, [0, 1]);

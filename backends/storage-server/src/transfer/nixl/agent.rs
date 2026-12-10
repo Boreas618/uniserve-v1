@@ -3,8 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_void};
 use std::ptr;
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ::storage::settings::Transports;
 
@@ -730,18 +729,6 @@ impl Shared {
         ::service::lock(&self.state)
     }
 
-    /// Non-blocking lock acquisition used by polling loops to avoid futex convoying while another
-    /// thread posts a transfer or registers memory.
-    fn try_lock(&self) -> Option<MutexGuard<'_, State>> {
-        match self.state.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(TryLockError::WouldBlock) => None,
-            Err(TryLockError::Poisoned(_)) => {
-                panic!("a thread panicked while it held the agent's state");
-            }
-        }
-    }
-
     fn cached_metadata(&self) -> Option<Arc<[u8]>> {
         ::service::lock(&self.cached_metadata)
             .as_ref()
@@ -886,10 +873,6 @@ pub(crate) struct Transfer {
 // SAFETY: the request is used only under the agent's lock.
 unsafe impl Send for Transfer {}
 
-/// Maximum time [`Transfer::wait`] defers to non-blocking `try_lock` polls while the agent mutex
-/// is continuously contended before issuing one blocking poll to guarantee forward progress.
-const TRY_POLL_BUSY_FALLBACK: Duration = Duration::from_millis(2);
-
 impl Transfer {
     /// Whether every byte of the transfer has arrived. Each call drives the
     /// backend's progress.
@@ -909,24 +892,6 @@ impl Transfer {
             &mut self.request,
             &mut self.complete,
         )
-    }
-
-    /// Non-blocking status check: returns `Ok(None)` when another thread currently holds the agent
-    /// mutex so polling waiters do not pile onto the futex behind active submissions.
-    fn try_poll(&mut self) -> Result<Option<bool>> {
-        if self.complete {
-            return Ok(Some(true));
-        }
-        let Some(state) = self.shared.try_lock() else {
-            return Ok(None);
-        };
-        poll_locked(
-            self.shared.api,
-            &state,
-            &mut self.request,
-            &mut self.complete,
-        )
-        .map(Some)
     }
 }
 
@@ -971,9 +936,7 @@ impl Transfer {
     /// NIXL 1.5.1's C API offers no blocking wait for a transfer and no descriptor that becomes
     /// readable when one completes: its status call ([`Transfer::poll`]) is the only observation,
     /// so the wait polls with bounded exponential backoff (`crate::timer::poll_until`) from the
-    /// moment the bytes are due. To avoid futex convoying across concurrent copy threads, polls
-    /// use non-blocking [`Transfer::try_poll`] first and fall back to a blocking poll after
-    /// [`TRY_POLL_BUSY_FALLBACK`] of continuous lock contention or before reporting a timeout.
+    /// moment the bytes are due.
     ///
     /// # Errors
     ///
@@ -987,29 +950,7 @@ impl Transfer {
         if self.complete {
             return Ok(());
         }
-        let mut busy_since: Option<Instant> = None;
-        let result = crate::timer::wait_poll(expected, timeout, || match self.try_poll()? {
-            Some(done) => {
-                busy_since = None;
-                Ok(done)
-            }
-            None => {
-                let now = Instant::now();
-                let since = *busy_since.get_or_insert(now);
-                if now.duration_since(since) >= TRY_POLL_BUSY_FALLBACK {
-                    busy_since = None;
-                    self.poll()
-                } else {
-                    Ok(false)
-                }
-            }
-        });
-        // Guarantee a timeout is never reported solely because the agent lock was busy at the
-        // deadline tick.
-        match result {
-            Err(Error::TransferTimeout { .. }) if self.poll()? => Ok(()),
-            other => other,
-        }
+        crate::timer::wait_poll(expected, timeout, || self.poll())
     }
 }
 
@@ -1030,6 +971,8 @@ impl Drop for Transfer {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     #[test]
@@ -1582,22 +1525,25 @@ mod tests {
         }];
         let mut xfer = agent.read("peer", &span).unwrap();
 
-        // Hold the agent lock briefly while `Transfer::wait` begins polling via `try_poll`,
+        // Hold the agent lock across a deterministic barrier while `Transfer::wait` begins,
         // then mark the transfer complete and release the lock.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let holder_barrier = Arc::clone(&barrier);
         let holder_agent = agent.clone();
         let holder_counters = Arc::clone(&counters);
         let holder = std::thread::spawn(move || {
             let _guard = holder_agent.shared.lock();
-            std::thread::sleep(Duration::from_millis(5));
+            holder_barrier.wait();
             holder_counters
                 .poll_status
                 .store(capi::SUCCESS, Ordering::SeqCst);
         });
-        std::thread::sleep(Duration::from_millis(1));
-        let started = Instant::now();
-        xfer.wait(started, Duration::from_secs(2)).unwrap();
+        barrier.wait();
+        let started = std::time::Instant::now();
+        xfer.wait(started, std::time::Duration::from_secs(2))
+            .unwrap();
         holder.join().unwrap();
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert_eq!(counters.release_req_calls.load(Ordering::SeqCst), 1);
         assert_eq!(counters.destroy_req_calls.load(Ordering::SeqCst), 1);
 
@@ -1642,7 +1588,8 @@ mod tests {
                         },
                     ];
                     let mut t = a.read("peer", &batch).unwrap();
-                    t.wait(Instant::now(), Duration::from_secs(2)).unwrap();
+                    t.wait(std::time::Instant::now(), std::time::Duration::from_secs(2))
+                        .unwrap();
                     assert_eq!(a.metadata().unwrap(), b"mock-md-1");
                 }
             }));

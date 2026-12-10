@@ -53,7 +53,7 @@
 //!   units read-only takes a registration per unit (a unit is one group's page,
 //!   no multiple of the huge page the part may lie on) whose protection
 //!   follows its block's state in every process that maps the part, on
-//!   devices that register host memory read-only at all (GB200 does not), or
+//!   devices that support read-only host-memory registration at all, or
 //!   stores that only the server's Transfer Server writes. Neither exists. The
 //!   whole storages that hold published content alone, the host copies of an
 //!   epoch's weights, are sealed read-only ([`super::moves`]).
@@ -165,7 +165,7 @@ type Pages = (Vec<(Key, u32)>, Vec<usize>);
 
 /// A host region a session stated: the limit of its numbering, its bytes of
 /// a unit, summed over the parts, and the bytes of one part.
-type HostRegion = (u32, u64, u64);
+pub(in crate::server) type HostRegion = (u32, u64, u64);
 
 /// Where the parts of a host region lie ([`Sessions::part_hosts`]): how many
 /// parts a unit has, and each part known.
@@ -255,32 +255,32 @@ pub(crate) struct Sessions {
     /// The open sessions by engine, each with the client of the engine's
     /// main process that opened it, while it is connected, and its number in
     /// the pool.
-    open: BTreeMap<Engine, (ClientId, PoolSession)>,
+    pub(in crate::server) open: BTreeMap<Engine, (ClientId, PoolSession)>,
     /// The sessions whose opener's connection closed, each with its number in the pool: each
     /// closes once the server's follow of the engine's processes ends, when all of them have
     /// exited and no GPU lists them ([`Self::close_engine`]).
     gone: BTreeMap<Engine, PoolSession>,
     /// The host regions the sessions stated, by deployment and name.
-    hosts: BTreeMap<(String, String), HostRegion>,
+    pub(in crate::server) hosts: BTreeMap<(String, String), HostRegion>,
     /// The bytes of one rank's part of a unit of every region the sessions stated, by deployment
     /// and name: how the pool's pages of a region are counted in the units its ranks place
     /// ([`Self::units`]).
-    part_bytes: BTreeMap<(String, String), u64>,
+    pub(in crate::server) part_bytes: BTreeMap<(String, String), u64>,
     /// The parts of the host regions, by deployment, region and part (the
     /// index in their groups of the ranks that share it).
-    parts: BTreeMap<(String, String, u32), Part>,
+    pub(in crate::server) parts: BTreeMap<(String, String, u32), Part>,
     /// The host regions each engine's session names, by engine, while it is open or waits for
     /// its engine's processes: a host region one of them names is in use.
-    host_names: BTreeMap<Engine, Vec<String>>,
+    pub(in crate::server) host_names: BTreeMap<Engine, Vec<String>>,
     /// The host regions no session names, by deployment and name, in the order they came to be
     /// unnamed, oldest first: each keeps its parts and its cached copies, which a later session
     /// of the same layout finds, until the host tiers outgrow their share of the host's memory
     /// and it retires ([`Self::fit_host_tiers`]). A region a session names again leaves it.
-    unnamed: Vec<(String, String)>,
+    pub(in crate::server) unnamed: Vec<(String, String)>,
     /// The host regions asked to retire whose blocks were still held, by deployment and name:
     /// their parts are released once the pool reports them retired
     /// ([`Notice::HostRegionRetired`]), and stay if a session names them again first.
-    retiring: BTreeSet<(String, String)>,
+    pub(in crate::server) retiring: BTreeSet<(String, String)>,
     /// The pool number the connector maps the next part under. It passes
     /// every part's: a successor numbers its parts above those it takes
     /// over, and its connector, which starts afresh, maps them anew.
@@ -301,11 +301,11 @@ pub(crate) struct Sessions {
     /// own host. They are the engine's, as its ranks are, and go with its
     /// session: another engine of the epoch (its standby) has ranks of its
     /// own.
-    remote: BTreeMap<Engine, BTreeSet<(u32, String)>>,
+    pub(in crate::server) remote: BTreeMap<Engine, BTreeSet<(u32, String)>>,
     /// The pools' tasks that run on a child, by the number the server gave
     /// each.
     running: BTreeMap<u64, Running>,
-    next: u64,
+    pub(in crate::server) next: u64,
     /// The tasks of a child whose connection closed, with the child's
     /// process: each ends once that process has exited.
     lost: Vec<(u32, u64)>,
@@ -319,15 +319,15 @@ pub(crate) struct Sessions {
     /// here, and the pool keeps their blocks. Each keeps what holds the borrow of its import's
     /// lend of another host ([`Running::release`]). A restart in place passes them on with the
     /// pools.
-    quarantined: BTreeMap<(String, PoolTask), Option<mpsc::Sender<()>>>,
+    pub(in crate::server) quarantined: BTreeMap<(String, PoolTask), Option<mpsc::Sender<()>>>,
     /// The epochs on trial whose update was rolled back while a session of
     /// theirs was open: the pool rolls each back once its last session
     /// closes.
-    rolled: BTreeSet<(String, u64)>,
+    pub(in crate::server) rolled: BTreeSet<(String, u64)>,
     /// The version of the buffer pool's runtime interface each session agreed on when it
     /// opened, by its number in the pool, while it is open or waits for its engine's processes:
     /// its queue pair's records are of that version, and a restart's successor must speak it.
-    versions: BTreeMap<PoolSession, u32>,
+    pub(in crate::server) versions: BTreeMap<PoolSession, u32>,
     /// How long a transfer between worker groups may take. A helper that
     /// runs one on another host cancels it after that long too, and then
     /// goes on waiting for its end.
@@ -338,7 +338,7 @@ pub(crate) struct Sessions {
     transports: Vec<hlse::kv::Transport>,
     /// The deployments' peer secrets, which the server's admission checks, and which every
     /// helper that talks to another host proves there ([`super::peers`]).
-    secrets: Secrets,
+    pub(in crate::server) secrets: Secrets,
     /// Bounded cache of verified 1-block handoff copy templates avoiding repeated full
     /// `Manifest::compute` solves across concurrent imports of the same layout pair.
     import_templates: arena::TemplateCache,
@@ -350,11 +350,15 @@ pub(crate) struct Sessions {
 /// One rank's part of a host region: the storage that holds it, its bytes
 /// of a unit, and the pool number the connector maps it under.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-struct Part {
+pub(in crate::server) struct Part {
     storage: StorageId,
     bytes: u64,
     pool: u64,
 }
+
+/// Polling thread boundary payload: each deployment's boundary and its queue-pair [`service::FdTable`]
+/// descriptor slot indices.
+pub(in crate::server) type PoolBoundaries = (Vec<(String, polling::Boundary)>, Vec<usize>);
 
 /// A pool's task that runs on a child or on another host: its session and
 /// the pool's task; the keys of its copies in their order, each with
@@ -399,40 +403,6 @@ impl Running {
             import: None,
         }
     }
-}
-
-/// Serializable snapshot of [`Sessions`] crossing a server switchover boundary: what the
-/// pools' thread holds beside each pool, whose pool the successor reached from its snapshot and
-/// log ([`polling::Boundary`]), the [`service::FdTable`] slot indices of every queue pair's
-/// descriptors, and what the main loop keeps, with the version of the runtime interface each
-/// session agreed on. No task runs then.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct SessionsSnapshot {
-    pools: Vec<(String, polling::Boundary)>,
-    /// Slot indices in the boundary's [`service::FdTable`] for every queue pair's descriptors
-    /// ([`storage::QueueDescriptors::COUNT`] per queue pair).
-    pub(crate) queue_fds: Vec<usize>,
-    /// The open sessions. A session whose opener's connection closed is not among them: a
-    /// switchover waits until every such session closed, since the server's follow of its
-    /// engine's processes does not cross it.
-    open: Vec<(Engine, (ClientId, PoolSession))>,
-    hosts: Vec<((String, String), HostRegion)>,
-    part_bytes: Vec<((String, String), u64)>,
-    parts: Vec<((String, String, u32), Part)>,
-    remote: Vec<(Engine, BTreeSet<(u32, String)>)>,
-    next: u64,
-    rolled: Vec<(String, u64)>,
-    versions: Vec<(PoolSession, u32)>,
-    /// The quarantined tasks, each by its deployment, its queue pair and its request's number.
-    quarantined: Vec<(String, QueueId, u64)>,
-    /// The deployments' peer secrets.
-    secrets: Vec<(String, storage::protocol::PeerSecret)>,
-    /// The host regions each open session names.
-    host_names: Vec<(Engine, Vec<String>)>,
-    /// The host regions no session names, oldest first.
-    unnamed: Vec<(String, String)>,
-    /// The host regions retiring while blocks of theirs are held.
-    retiring: Vec<(String, String)>,
 }
 
 /// The buffer pools' thread of a switchover's successor before the boundary: it restores the
@@ -727,20 +697,26 @@ impl Sessions {
 
     /// Places the boundary of a switchover once no pool task runs on a child or another host,
     /// no part of one is lost here or on a lost child, and the pools' thread has no task
+    /// Whether main-loop-tracked pool tasks (or lost-child tasks) are still outstanding.
+    pub(crate) fn has_active_tasks(&self) -> bool {
+        !self.lost.is_empty() || !self.lost_here.is_empty() || !self.running.is_empty()
+    }
+
+    /// Stops the buffer pools' thread at a switchover boundary when no pool task is
     /// outstanding but the quarantined ones: the thread stops serving in the same call
-    /// ([`polling::Pools::boundary`]). Returns the sessions snapshot with queue descriptors
-    /// registered in `fds`; `None` while a task runs, the pools serving on. The
-    /// sessions stay this server's until the successor serves them ([`Self::retire`]) or
+    /// ([`polling::Pools::boundary`]). Returns each deployment's polling boundary and its queue
+    /// descriptor slots in `fds`; `None` while a task or maintenance sweep runs, the pools serving
+    /// on. The sessions stay this server's until the successor serves them ([`Self::retire`]) or
     /// refuses them ([`Self::resume_serving`]).
     ///
     /// # Errors
     ///
     /// Fails when the pools' thread ended or a pool's boundary cannot be placed.
-    pub(crate) fn boundary(
+    pub(in crate::server) fn boundary(
         &self,
         fds: &mut service::FdTable,
-    ) -> io::Result<Option<SessionsSnapshot>> {
-        if !self.lost.is_empty() || !self.lost_here.is_empty() || !self.running.is_empty() {
+    ) -> io::Result<Option<PoolBoundaries>> {
+        if self.has_active_tasks() {
             return Ok(None);
         }
         let quarantined: BTreeSet<(String, PoolTask)> = self.quarantined.keys().cloned().collect();
@@ -751,56 +727,7 @@ impl Sessions {
             return Ok(None);
         };
         let queue_fds = descriptors.into_iter().map(|fd| fds.push(fd)).collect();
-        let snap = SessionsSnapshot {
-            pools,
-            queue_fds,
-            open: self
-                .open
-                .iter()
-                .map(|(engine, open)| (engine.clone(), *open))
-                .collect(),
-            hosts: self
-                .hosts
-                .iter()
-                .map(|(name, host)| (name.clone(), *host))
-                .collect(),
-            part_bytes: self
-                .part_bytes
-                .iter()
-                .map(|(name, bytes)| (name.clone(), *bytes))
-                .collect(),
-            parts: self
-                .parts
-                .iter()
-                .map(|(name, part)| (name.clone(), *part))
-                .collect(),
-            remote: self
-                .remote
-                .iter()
-                .map(|(engine, parts)| (engine.clone(), parts.clone()))
-                .collect(),
-            next: self.next,
-            rolled: self.rolled.iter().cloned().collect(),
-            versions: self
-                .versions
-                .iter()
-                .map(|(session, version)| (*session, *version))
-                .collect(),
-            quarantined: self
-                .quarantined
-                .keys()
-                .map(|(deployment, (queue, request))| (deployment.clone(), *queue, request.0))
-                .collect(),
-            secrets: self.secrets.all(),
-            host_names: self
-                .host_names
-                .iter()
-                .map(|(engine, names)| (engine.clone(), names.clone()))
-                .collect(),
-            unnamed: self.unnamed.clone(),
-            retiring: self.retiring.iter().cloned().collect(),
-        };
-        Ok(Some(snap))
+        Ok(Some((pools, queue_fds)))
     }
 
     /// The switchover that carried the pools ended before a boundary: their snapshots and logs
@@ -830,55 +757,41 @@ impl Sessions {
         self.versions.values().copied().collect()
     }
 
-    /// Restores [`Sessions`] from a predecessor's [`SessionsSnapshot`] at the boundary, pulling
-    /// queue pair descriptors from `fds` and taking over `restoring`.
+    /// Restores [`Sessions`] from a predecessor's boundary polling state and queue pair
+    /// descriptors in `fds`, taking over `restoring`. The caller populates the session metadata
+    /// tables directly from `succession::State` before calling [`Self::refresh_next_pool`].
     ///
     /// # Errors
     ///
     /// Fails when a queue descriptor slot is invalid or the thread cannot take the pools over
     /// ([`polling::Pools::take_over`]).
-    pub(crate) fn restore(
-        snap: SessionsSnapshot,
+    pub(in crate::server) fn take_over_thread(
+        (pools, queue_fds): PoolBoundaries,
         fds: &mut service::FdTable,
         places: PlacesMap,
         restoring: Restoring,
         settings: &ServerSettings,
     ) -> io::Result<Self> {
-        let queues = snap
-            .queue_fds
+        let queues = queue_fds
             .into_iter()
             .map(|slot| fds.take(slot))
             .collect::<io::Result<Vec<_>>>()?;
-        let pools = snap.pools;
         restoring
             .thread
             .call(move |thread| thread.take_over(pools, queues))??;
         let mut sessions = Self::with(restoring.thread, settings)?;
-        sessions.open = snap.open.into_iter().collect();
-        sessions.hosts = snap.hosts.into_iter().collect();
-        sessions.part_bytes = snap.part_bytes.into_iter().collect();
-        sessions.parts = snap.parts.into_iter().collect();
-        sessions.next_pool = sessions
+        sessions.places = places;
+        Ok(sessions)
+    }
+
+    /// Recomputes `next_pool` above every restored host-part pool number.
+    pub(in crate::server) fn refresh_next_pool(&mut self) {
+        self.next_pool = self
             .parts
             .values()
             .map(|part| part.pool + 1)
             .max()
             .unwrap_or(1);
-        sessions.places = places;
-        sessions.remote = snap.remote.into_iter().collect();
-        sessions.next = snap.next;
-        sessions.rolled = snap.rolled.into_iter().collect();
-        sessions.versions = snap.versions.into_iter().collect();
-        sessions.quarantined = snap
-            .quarantined
-            .into_iter()
-            .map(|(deployment, queue, request)| ((deployment, (queue, RequestId(request))), None))
-            .collect();
-        sessions.secrets = Secrets::of(snap.secrets);
-        sessions.host_names = snap.host_names.into_iter().collect();
-        sessions.unnamed = snap.unnamed;
-        sessions.retiring = snap.retiring.into_iter().collect();
-        Ok(sessions)
     }
 
     /// See [`Request::Open`], from the local head `id` of `epoch` of `deployment`, the main

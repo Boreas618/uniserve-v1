@@ -379,8 +379,8 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
     server.enter_ledger(2, &role2, (pid2, pidfd2));
 
     // Part A: enqueue 3 low-priority `List` requests followed by a high-priority `Usage` request
-    // on the same client. One `serve_queues()` turn must serve `Usage` FIRST and bound the low
-    // lane to `LOW_PRIORITY_SLICE` (1 `List`), setting `pending_low_slice = true` for the rest.
+    // on the same client. One `serve_queues()` turn must serve `Usage` FIRST and advance one
+    // low-priority `List`, returning `true` to signal remaining unblocked low-priority work.
     conn_a
         .deliver(&ClientMessage::Request {
             id: 1,
@@ -407,10 +407,10 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
         .unwrap();
 
     server.read(1);
-    server.serve_queues();
+    let more_low = server.serve_queues();
     server.flush_and_reap();
     assert!(
-        server.connections.pending_low_slice,
+        more_low,
         "remaining low-priority List requests must schedule an immediate follow-up poll"
     );
 
@@ -434,21 +434,19 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
                 response: Response::Listing(_)
             }
         ),
-        "expected first low-priority List slice (id=1), got {second:?}"
+        "expected first low-priority List (id=1), got {second:?}"
     );
     assert!(
         conn_a.try_recv_with::<ServerMessage>().unwrap().is_none(),
         "only one low-priority request may run per serve_queues turn"
     );
 
-    // Drain the remaining two `List` slices; once drained, `pending_low_slice` must clear so
+    // Drain the remaining two `List` requests; once drained, `serve_queues()` returns `false` so
     // `poll(2)` does not spin.
-    server.serve_queues();
+    assert!(server.serve_queues());
     server.flush_and_reap();
-    assert!(server.connections.pending_low_slice);
-    server.serve_queues();
+    assert!(!server.serve_queues());
     server.flush_and_reap();
-    assert!(!server.connections.pending_low_slice);
     for expected_id in [2_u64, 3_u64] {
         let (msg, _) = conn_a.recv_next_with::<ServerMessage>().unwrap();
         assert!(matches!(
@@ -583,17 +581,16 @@ fn restore_waiter_enqueues_unepoched_caller_without_epoch_zero_sentinel() {
     assert_eq!(caller.deployment(), Some(dep_id));
     assert_eq!(caller.epoch(), None);
 
-    let held = server.try_enqueue_admission(
+    let per_gpu_bytes = std::collections::BTreeMap::from([(loc, 4096)]);
+    let held = server.try_enqueue_operation(
         (1, 7),
         WindowOwner::Proc(1),
         caller,
-        loc,
-        (4096, true),
-        super::reclaim::Waiter::Restore {
-            location: loc,
+        &per_gpu_bytes,
+        |members| super::reclaim::Waiter::Restore {
             deployment: "dep".to_owned(),
             epoch: 1,
-            needed_bytes: 4096,
+            members,
         },
     );
     assert!(matches!(held, Some(super::Handling::Held)));

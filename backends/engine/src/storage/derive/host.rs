@@ -8,7 +8,7 @@
 //! One manifest and one task for the host are what let the copies of all its ranks run in
 //! permutation rounds in which every GPU sends to one GPU and receives from one: a manifest per
 //! rank sees only the copies into its own GPU, so the ranks' copies would crowd each source's
-//! egress and each Grace's pool without the plan seeing it, and a task per rank would keep its
+//! egress and each host-interconnect pool without the plan seeing it, and a task per rank would keep its
 //! own rounds, which nothing aligns with another task's. The GPUs themselves were chosen before
 //! the ranks started (the leader's placement of the target, `storage::manifest::place`).
 //!

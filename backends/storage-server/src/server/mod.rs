@@ -297,6 +297,7 @@ impl Server {
     /// answer a boundary that left (`succession`).
     pub fn run(&mut self, control: &Control, lock: &service::host::SocketLock) -> io::Result<bool> {
         platform::set_slow_op_sink(service::warn_slow_op);
+        let mut poll_now = false;
         while !control.stopping() {
             if control.child_restarts_suppressed() {
                 self.kv_storage.suppress_restarts();
@@ -316,15 +317,16 @@ impl Server {
                 let _ = outcome.send(Ok(()));
                 return Ok(true);
             }
-            self.turn(control.wake())?;
+            poll_now = self.turn(control.wake(), poll_now)?;
         }
         // The state the server stops with, after the last input its ledger took.
         self.traced(|_| serde_json::json!({ "kind": "stop" }));
         Ok(false)
     }
 
-    /// One wait and the work it makes ready.
-    fn turn(&mut self, wake: BorrowedFd<'_>) -> io::Result<()> {
+    /// One wait and the work it makes ready. Returns `true` when unblocked low-priority requests
+    /// remain queued so the next turn runs a zero-wait poll before serving the next one.
+    fn turn(&mut self, wake: BorrowedFd<'_>, poll_now: bool) -> io::Result<bool> {
         let pause_clients = self
             .switching
             .as_ref()
@@ -394,29 +396,26 @@ impl Server {
         for descriptor in self.directory.descriptors() {
             fds.push(PollFd::from_borrowed_fd(descriptor, PollFlags::IN));
         }
-        // Replies from a switchover's successor wake the main loop without waiting for `STEP`.
+        // Replies from a switchover's successor wake the main loop directly via `link_fd()`.
         if let Some(switching) = &self.switching {
             fds.push(PollFd::from_borrowed_fd(switching.link_fd(), PollFlags::IN));
         }
-        // Every wait is a descriptor's: the loop sleeps until one is ready, runs a zero-wait poll
-        // when unblocked low-priority work was deferred behind a slice bound (so newly arrived
-        // high-priority frames and pool notices still preempt immediately), or sleeps until a
-        // switchover's next step is due.
-        let pending_low = std::mem::take(&mut self.connections.pending_low_slice);
-        let pending_work = pending_low || !self.pending_plan_notices.is_empty();
+        // Every wait is descriptor-driven: run a zero-wait poll only when deferred low-priority
+        // requests or copy-plan notices remain queued, or sleep until the switchover deadline.
+        let pending_work = poll_now || !self.pending_plan_notices.is_empty();
         let step = if pending_work {
             Some(rustix::time::Timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
             })
         } else {
-            self.switching.as_ref().map(|switching| {
-                let wait = switching.wait();
-                rustix::time::Timespec {
+            self.switching
+                .as_ref()
+                .and_then(succession::Switching::wait)
+                .map(|wait| rustix::time::Timespec {
                     tv_sec: wait.as_secs().try_into().unwrap_or(i64::MAX),
                     tv_nsec: i64::from(wait.subsec_nanos()),
-                }
-            })
+                })
         };
         match poll(&mut fds, step.as_ref()) {
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
@@ -480,12 +479,20 @@ impl Server {
         self.settle_lost();
         self.drain_freed_gpus();
         self.send_events();
-        self.serve_queues();
+        let mut more_low = self.serve_queues();
         // Keep draining freed GPUs, serializing newly generated events (such as `Event::Reclaim` /
         // `Event::LiftReclaim` emitted by `drain_freed_gpus` or client disconnect), and flushing
         // sockets until quiescent so `poll()` never sleeps with unsent events buffered in memory.
         loop {
+            let had_freed = self.reclaim.has_freed_gpus();
             self.drain_freed_gpus();
+            if had_freed {
+                more_low |= self
+                    .connections
+                    .clients
+                    .values()
+                    .any(|client| !client.held && !client.low.is_empty());
+            }
             self.send_events();
             self.flush_and_reap();
             if self.reclaim.has_freed_gpus()
@@ -510,7 +517,7 @@ impl Server {
                 ),
             );
         }
-        Ok(())
+        Ok(more_low)
     }
 
     /// Starts each child whose start is due, and admits the server's end of its channel as that

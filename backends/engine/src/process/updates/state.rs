@@ -84,8 +84,8 @@ impl GenerationState {
     }
 }
 
-/// Storage growth, epoch promotion/parking readiness, expert allocation room, GPU reclaim watcher,
-/// and temporary switch-time host DRAM state owned by the control thread.
+/// Storage growth, epoch promotion/parking readiness, expert allocation room, and GPU reclaim
+/// watcher state owned by the control thread.
 pub(in crate::process) struct EpochStorage {
     /// Storage Server launch info used by ranks and the colocated sanitizer.
     pub(in crate::process) launch: Option<StorageLaunch>,
@@ -107,7 +107,7 @@ pub(in crate::process) struct EpochStorage {
     pub(in crate::process) prepared_experts: BTreeMap<[u8; 16], u64>,
     /// Background watcher consuming `Event::Reclaim` / `Event::LiftReclaim` / `Event::LocalCopy`.
     pub(in crate::process) reclaim_watch: Option<operations::reclaim::ReclaimWatch>,
-    /// Active GPU reclaim pressure and temporary switch-time host regions (`host_tier = false`).
+    /// Active GPU reclaim coordination state.
     pub(in crate::process) switch_host: Arc<Mutex<operations::reclaim::SwitchHostState>>,
 }
 
@@ -133,8 +133,7 @@ impl EpochStorage {
         drop(self.reclaim_watch.take());
     }
 
-    /// Detaches temporary switch-time host regions during non-sticky shutdown (skipped on sticky
-    /// faults where workers or schedulers may be wedged).
+    /// Clears in-flight GPU reclaim coordination during non-sticky shutdown.
     pub(in crate::process) fn detach_switch_host_orderly(&self, engine: &Engine) {
         if let Some(head) = engine.execution.head.as_ref() {
             let _ = operations::reclaim::detach_switch_host(

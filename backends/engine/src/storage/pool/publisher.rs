@@ -2,10 +2,9 @@
 //! into hardware read-only `ImmutableArena` (`arena_ro`) transfers via the base-private `immut_rw`
 //! `Lease<ReadWrite>` alias.
 //!
-//! Locked to the shared [`platform::SmCopier`] batched SM copy kernel (`pdl: false` unconditionally)
-//! per the GB200 hardware gate: intra-GPU D2D `cuMemcpyBatchAsync_v2` falls back to SM on driver
-//! 580.82.07 and breaches TTFT/P2P redlines, whereas `SmCopier` publishes 61.4 MiB in ~26 µs with
-//! zero P2P interference and full static CUDA graph compatibility.
+//! Uses the shared [`platform::SmCopier`] batched SM copy kernel (`pdl: false` unconditionally)
+//! for intra-GPU D2D publication with zero P2P interference and full static CUDA graph
+//! compatibility.
 //!
 //! All live `MutableArena -> ImmutableArena` publications flow through a single path,
 //! [`super::KvStorage::move_pages`], which enforces:
