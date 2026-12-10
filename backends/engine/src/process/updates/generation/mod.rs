@@ -1569,8 +1569,11 @@ impl StageTable {
                     bail!("staging generation {generation}'s {phase} failed: {reason}");
                 }
                 Some(StagedPeer::Cancelled(reason)) => {
+                    // Retain the terminal `Cancelled` tombstone (reclaimed by `prune_stale`) so a
+                    // peer prepare thread that arrives in `stage_and_wait` /
+                    // `stage_prepare_and_wait` after `peer-operations` wakes still observes the
+                    // cancellation instead of parking indefinitely in `done_rx.recv()`.
                     let reason = reason.clone();
-                    state.entries.remove(&generation);
                     bail!(
                         "generation {generation} was cancelled while staging its {phase}: {reason}"
                     );
@@ -1590,6 +1593,10 @@ impl StageTable {
             if let Some(reason) = &state.closed {
                 bail!("the peer link closed before {phase} generation {generation}: {reason}");
             }
+            if let Some(StagedPeer::Cancelled(reason)) = state.entries.get(&generation) {
+                // Keep the `Cancelled` tombstone intact for any late-arriving prepare thread.
+                bail!("generation {generation} was cancelled before {phase}: {reason}");
+            }
             state.entries.remove(&generation)
         };
         let (load, done) = match entry {
@@ -1597,8 +1604,8 @@ impl StageTable {
             Some(StagedPeer::Failed(reason)) => {
                 bail!("staging generation {generation}'s {phase} failed: {reason}");
             }
-            Some(StagedPeer::Cancelled(reason)) => {
-                bail!("generation {generation} was cancelled before {phase}: {reason}");
+            Some(StagedPeer::Cancelled(_)) => {
+                unreachable!("Cancelled handled before removing entry")
             }
             None => return Ok(()),
         };

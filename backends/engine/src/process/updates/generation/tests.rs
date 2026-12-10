@@ -1064,18 +1064,176 @@ fn leader_prepare_cancel_broadcast_and_multi_peer_fail_fast() {
     );
     await_thread.join().unwrap();
 
-    // Peer 2 must also have received the out-of-band `CancelPrepare(4)` so staging generation 4
-    // fails immediately with the propagated reason and `upstream2.close()` does not hang.
+    // Synchronize via a solicited round-trip on generation 7 so we know `CancelPrepare(4)` has
+    // arrived on peer 2 AND peer 2's single-threaded `peer-operations` has already woken from
+    // `await_staged(4)` before the late staging calls run.
+    peer1_modules.finish_early(7, Ok(()));
+    peer2_modules.finish_early(7, Ok(()));
+    assert!(!leader_binding.await_peer_modules(7).unwrap());
+
+    // Peer 2 must also have received the out-of-band `CancelPrepare(4)` so BOTH Phase 1
+    // (`stage_and_wait`, even after `peer-operations` already woke from `await_staged(4)`) and
+    // Phase 2 (`stage_combined_and_wait`) fail immediately with the propagated reason.
+    let late_phase1 = peer2_modules
+        .stage_and_wait(4, Box::new(|| Ok(())))
+        .expect_err("peer 2 Phase 1 must reject cancelled generation 4 after await_staged woke");
+    assert!(
+        format!("{late_phase1:#}").contains("peer 1 CUDA compile error"),
+        "{late_phase1:#}"
+    );
     let late_peer2 = peer2_modules
         .stage_combined_and_wait(4, Box::new(|| Ok(())))
-        .expect_err("peer 2 must reject cancelled generation 4");
+        .expect_err("peer 2 Phase 2 must reject cancelled generation 4");
     assert!(
         format!("{late_peer2:#}").contains("peer 1 CUDA compile error"),
         "{late_peer2:#}"
+    );
+
+    // 3. Symmetric Phase 2 fail-fast (`await_peer_prepare`): peer 1 fails Phase 2 on gen 5 while
+    //    peer 2's `peer-operations` blocks inside `await_prepare(5)`; once `CancelPrepare(5)`
+    //    wakes peer 2's `await_prepare(5)`, late `stage_combined_and_wait(5)` and
+    //    `stage_prepare_and_wait(5)` must both fail immediately without blocking.
+    peer1_modules.finish_prepare_early(5, Err("peer 1 graph prepare failed".to_owned()));
+    let (prep_fail_tx, prep_fail_rx) = crossbeam_channel::bounded(1);
+    let binding_bg2 = Arc::clone(&leader_binding);
+    let await_prep_thread = std::thread::spawn(move || {
+        let _ = prep_fail_tx.send(binding_bg2.await_peer_prepare(5));
+    });
+    let err5 = prep_fail_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("await_peer_prepare must fail fast without waiting on silent peer 2")
+        .expect_err("peer 1 Phase 2 error must fail await_peer_prepare");
+    assert!(
+        format!("{err5:#}").contains("peer 1 graph prepare failed"),
+        "{err5:#}"
+    );
+    await_prep_thread.join().unwrap();
+
+    // Ensure `peer-operations` on peer 2 has already processed `CancelPrepare(5)` by running a
+    // fast solicited check on another generation (`finish_early(6)` -> `await_peer_modules(6)`),
+    // then confirm late Phase 2 staging on generation 5 still sees the retained tombstone.
+    peer1_modules.finish_early(6, Ok(()));
+    peer2_modules.finish_early(6, Ok(()));
+    assert!(!leader_binding.await_peer_modules(6).unwrap());
+
+    let late_combined = peer2_modules
+        .stage_combined_and_wait(5, Box::new(|| Ok(())))
+        .expect_err("late stage_combined_and_wait(5) must observe retained Cancelled tombstone");
+    assert!(
+        format!("{late_combined:#}").contains("peer 1 graph prepare failed"),
+        "{late_combined:#}"
+    );
+    let late_prepare = peer2_modules
+        .stage_prepare_and_wait(5, Box::new(|| Ok(())))
+        .expect_err("late stage_prepare_and_wait(5) must observe retained Cancelled tombstone");
+    assert!(
+        format!("{late_prepare:#}").contains("peer 1 graph prepare failed"),
+        "{late_prepare:#}"
     );
 
     remote1.close();
     remote2.close();
     upstream1.close();
     upstream2.close();
+}
+
+/// Regression test for `StageTable` `Cancelled` tombstone retention across both Phase 1 (`load`)
+/// and Phase 2 (`prepare`): waking `await_staged` / `await_prepare` and calling `run_load` /
+/// `run_prepare` must NOT erase `StagedPeer::Cancelled`, so a peer prepare thread arriving later
+/// in `stage_and_wait`, `stage_combined_and_wait`, or `stage_prepare_and_wait` still observes the
+/// cancellation immediately instead of blocking forever in `done_rx.recv()`.
+#[test]
+fn cancel_tombstone_persists_across_await_and_run_for_late_staging_threads() {
+    use std::time::Duration;
+
+    let modules = Arc::new(super::PeerModules::default());
+
+    // Phase 1 (`self.load`): `await_staged` wakes on cancel first, `run_load` also fails, and
+    // a subsequent `stage_and_wait` from a late prepare thread still fails immediately.
+    let (await1_tx, await1_rx) = crossbeam_channel::bounded(1);
+    let m1 = Arc::clone(&modules);
+    let await1 = std::thread::spawn(move || {
+        let _ = await1_tx.send(m1.await_staged(10));
+    });
+    modules.cancel(10, "phase 1 cancelled by leader");
+    let err_await1 = await1_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("await_staged must wake immediately on cancel")
+        .expect_err("cancelled await_staged must return Err");
+    assert!(
+        format!("{err_await1:#}").contains("phase 1 cancelled by leader"),
+        "{err_await1:#}"
+    );
+    await1.join().unwrap();
+
+    let err_run1 = modules
+        .run_load(10)
+        .expect_err("run_load must fail on retained Cancelled tombstone");
+    assert!(
+        format!("{err_run1:#}").contains("phase 1 cancelled by leader"),
+        "{err_run1:#}"
+    );
+
+    let (late1_tx, late1_rx) = crossbeam_channel::bounded(1);
+    let m1_late = Arc::clone(&modules);
+    let late1 = std::thread::spawn(move || {
+        let _ = late1_tx.send(m1_late.stage_and_wait(10, Box::new(|| Ok(()))));
+    });
+    let err_late1 = late1_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("late stage_and_wait must NOT deadlock after await_staged/run_load saw cancel")
+        .expect_err("late stage_and_wait must fail with cancel reason");
+    assert!(
+        format!("{err_late1:#}").contains("phase 1 cancelled by leader"),
+        "{err_late1:#}"
+    );
+    late1.join().unwrap();
+
+    // Phase 2 (`self.prepare`): `await_prepare` wakes on cancel first, `run_prepare` also fails,
+    // and subsequent `stage_combined_and_wait` / `stage_prepare_and_wait` both fail immediately.
+    let (await2_tx, await2_rx) = crossbeam_channel::bounded(1);
+    let m2 = Arc::clone(&modules);
+    let await2 = std::thread::spawn(move || {
+        let _ = await2_tx.send(m2.await_prepare(11));
+    });
+    modules.cancel(11, "phase 2 cancelled by leader");
+    let err_await2 = await2_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("await_prepare must wake immediately on cancel")
+        .expect_err("cancelled await_prepare must return Err");
+    assert!(
+        format!("{err_await2:#}").contains("phase 2 cancelled by leader"),
+        "{err_await2:#}"
+    );
+    await2.join().unwrap();
+
+    let err_run2 = modules
+        .run_prepare(11)
+        .expect_err("run_prepare must fail on retained Cancelled tombstone");
+    assert!(
+        format!("{err_run2:#}").contains("phase 2 cancelled by leader"),
+        "{err_run2:#}"
+    );
+
+    let (late2_tx, late2_rx) = crossbeam_channel::bounded(1);
+    let m2_late = Arc::clone(&modules);
+    let late2 = std::thread::spawn(move || {
+        let combined = m2_late.stage_combined_and_wait(11, Box::new(|| Ok(())));
+        let prepare = m2_late.stage_prepare_and_wait(11, Box::new(|| Ok(())));
+        let _ = late2_tx.send((combined, prepare));
+    });
+    let (res_combined, res_prepare) = late2_rx.recv_timeout(Duration::from_secs(2)).expect(
+        "late Phase 2 staging must NOT deadlock after await_prepare/run_prepare saw cancel",
+    );
+    let err_combined = res_combined.expect_err("late stage_combined_and_wait must fail");
+    let err_prepare = res_prepare.expect_err("late stage_prepare_and_wait must fail");
+    assert!(
+        format!("{err_combined:#}").contains("phase 2 cancelled by leader"),
+        "{err_combined:#}"
+    );
+    assert!(
+        format!("{err_prepare:#}").contains("phase 2 cancelled by leader"),
+        "{err_prepare:#}"
+    );
+    late2.join().unwrap();
 }
