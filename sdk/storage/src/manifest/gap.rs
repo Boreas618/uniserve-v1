@@ -3,9 +3,9 @@
 //! Every migration reports three headline figures — the planner's predicted copy duration
 //! (`Manifest::predicted`), the actual measured duration, and the LP lower bound over measured
 //! links, ends and pools (`Manifest::bound`) — followed by an additive breakdown of
-//! `measured - bound` sorted from largest gap to smallest. The host's hardware plugin validation
+//! `measured - bound` sorted from largest gap to smallest. The host's calibration validation
 //! state (`Platform::validated`) is always carried alongside so unmeasured vendor-specification
-//! platforms (such as GB300) are disclosed in every report.
+//! platforms are disclosed in every report.
 
 use std::fmt::Write as _;
 
@@ -239,7 +239,7 @@ mod tests {
         };
         let report = GapReport::from_migration(
             Some(Platform {
-                name: "GB300".to_owned(),
+                name: "Unmeasured-GPU".to_owned(),
                 validated: false,
             }),
             20_000_000_000,
@@ -266,7 +266,7 @@ mod tests {
         assert!((bound_sum - report.bound_seconds).abs() < 1e-12);
 
         let table = report.format_table();
-        assert!(table.contains("GB300 (UNVALIDATED vendor specification)"));
+        assert!(table.contains("Unmeasured-GPU (UNVALIDATED vendor specification)"));
         assert!(table.contains("predicted_ms"));
         assert!(table.contains("measured_ms"));
         assert!(table.contains("bound_ms"));

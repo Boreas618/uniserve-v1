@@ -7,8 +7,8 @@
 //!
 //! - a link with a deadline paces at the minimum share `bytes / (bandwidth * deadline)` needed to
 //!   meet it rather than bursting at full link rate while the predecessor serves;
-//! - concurrent links sharing an end's measured egress, ingress or duplex, or sharing a hardware
-//!   plugin pool (such as a GB200 Grace chip-to-chip interconnect), scale proportionally so their
+//! - concurrent links sharing an end's measured egress, ingress or duplex, or sharing a host
+//!   interconnect pool (such as a shared host NUMA node bus), scale proportionally so their
 //!   combined rate stays within the measured capacity;
 //! - a single uncontended link without a deadline receives `1.0`, leaving idle transfers unthrottled
 //!   until serving-step feedback (`Throttle::Halve`) lowers the link's token bucket share.
@@ -116,7 +116,7 @@ pub fn allocate(
         scale_group(&mut rates, &both, measured.duplex as f64);
     }
 
-    // Enforce hardware plugin pool capacities (for example, both GPUs sharing a Grace C2C bus).
+    // Enforce shared interconnect pool capacities (for example, GPUs sharing a host NUMA node).
     for measured in pools {
         let members: Vec<Link> = measured
             .pool
@@ -188,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_grace_pool_and_end_ingress_scale_concurrent_pre_copy_links() {
+    fn shared_host_node_pool_and_end_ingress_scale_concurrent_pre_copy_links() {
         let h2g0 = Link {
             source: LinkEnd::Host,
             destination: gpu(0),
@@ -207,10 +207,10 @@ mod tests {
                 bytes_per_second: 200_000_000_000,
             },
         ];
-        // Both GPUs share a 320 GB/s Grace C2C pool -> each scales to 160 / 200 = 0.80.
+        // Both GPUs share a 320 GB/s host-node pool -> each scales to 160 / 200 = 0.80.
         let pools = vec![PoolBandwidth {
             pool: Pool {
-                kind: PoolKind::Grace { numa_node: 0 },
+                kind: PoolKind::HostNode { numa_node: 0 },
                 links: vec![h2g0.clone(), h2g1.clone()],
             },
             bytes_per_second: 320_000_000_000,

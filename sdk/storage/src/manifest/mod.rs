@@ -717,7 +717,7 @@ impl Manifest {
                         .filter(|field| matches!(&field.encoding, Encoding::Encoded { group, .. } if group == &staging.group))
                     {
                         let extent = field.bytes();
-                        stored = stored.div_ceil(256) * 256 + extent.end - extent.start;
+                        stored = stored.next_multiple_of(FIELD_ALIGNMENT) + extent.end - extent.start;
                     }
                     bytes += stored.div_ceil(granularity) * granularity;
                 }
@@ -727,3 +727,6 @@ impl Manifest {
         peak
     }
 }
+
+/// Device global-memory alignment (in bytes) applied between packed conversion staging fields.
+pub const FIELD_ALIGNMENT: u64 = 256;

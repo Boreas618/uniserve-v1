@@ -391,6 +391,9 @@ message StorageSettings {
   uint32 peer_hosts = 20;
   // The directory of the server's own trace, for its model; empty for none.
   string server_trace = 21;
+  // Per-peer device staging window bytes for remote transfers; unset derives
+  // from device free memory / link calibration at startup.
+  optional uint64 peer_staging_bytes = 22;
 }
 
 enum HandoffTransport {

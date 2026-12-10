@@ -82,24 +82,41 @@ pub struct Settings {
     /// routers dial at the host of [`Self::address`]. The schedulers state their pages while
     /// the deployment states `kv_events_config.endpoint`.
     pub events: Option<u16>,
+    /// Maximum per-call etcd timeout permitted on the shared event-plane probe thread.
+    pub probe_timeout: Duration,
+    /// Initial retry backoff after an event-plane etcd refresh failure.
+    pub retry_backoff: Duration,
+    /// Maximum binary shift applied to [`Self::retry_backoff`] on consecutive failures.
+    pub max_retry_shift: u32,
 }
 
 impl Settings {
     /// The settings of a worker registered through the etcd gateway at `etcd`, reached at
-    /// `address`, with KV pages of `block_size` tokens: namespace `dynamo`, a 30-second lease,
-    /// 5-second calls, the served checkpoint's name, no card files, and the planner applied.
-    pub fn new(etcd: impl Into<String>, address: impl Into<String>, block_size: u32) -> Self {
+    /// `address`, with KV pages of `block_size` tokens and explicit lease, RPC, probe, and
+    /// `(retry_backoff, max_retry_shift)` parameters.
+    pub fn new(
+        etcd: impl Into<String>,
+        address: impl Into<String>,
+        block_size: u32,
+        lease_ttl: Duration,
+        timeout: Duration,
+        probe_timeout: Duration,
+        retry: (Duration, u32),
+    ) -> Self {
         Self {
             etcd: etcd.into(),
             namespace: "dynamo".to_owned(),
             address: address.into(),
-            lease_ttl: Duration::from_secs(30),
-            timeout: Duration::from_secs(5),
+            lease_ttl,
+            timeout,
             block_size,
             served_model_name: None,
             files: Map::new(),
             planner: true,
             events: None,
+            probe_timeout,
+            retry_backoff: retry.0,
+            max_retry_shift: retry.1,
         }
     }
 }
@@ -500,123 +517,50 @@ fn stated(count: u32) -> Option<u64> {
 
 /// Magic header and version tag for [`Worker`] checkpoint snapshots.
 const CHECKPOINT_MAGIC: [u8; 4] = *b"DYNW";
-const CHECKPOINT_VERSION: u8 = 1;
+const CHECKPOINT_VERSION: u8 = 2;
+
+/// Wire payload stored by [`Worker`] through [`hlse::encode_checkpoint`].
+type WorkerCheckpoint = (
+    bool,
+    Option<(i64, u64, u32)>,
+    Option<(i64, Option<u64>, bool)>,
+);
 
 impl hlse::Checkpointable for Worker {
     fn save(&mut self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + 1 + 1 + 21 + 26);
-        out.extend_from_slice(&CHECKPOINT_MAGIC);
-        out.push(CHECKPOINT_VERSION);
-        out.push(u8::from(self.retired));
-        match self.lease {
-            Some(lease) => {
-                out.push(1);
-                out.extend_from_slice(&lease.id.to_le_bytes());
-                out.extend_from_slice(&lease.instance.to_le_bytes());
-                out.extend_from_slice(&lease.ranks.to_le_bytes());
-            }
-            None => out.push(0),
-        }
-        match self.applying {
-            Some(applying) => {
-                out.push(1);
-                out.extend_from_slice(&applying.decision.to_le_bytes());
-                match applying.proposed {
-                    Some(at) => {
-                        out.push(1);
-                        out.extend_from_slice(&at.as_nanos().to_le_bytes());
-                    }
-                    None => out.push(0),
-                }
-                out.push(u8::from(applying.refused));
-            }
-            None => out.push(0),
-        }
-        out
+        let lease = self
+            .lease
+            .map(|lease| (lease.id, lease.instance, lease.ranks));
+        let applying = self.applying.map(|applying| {
+            (
+                applying.decision,
+                applying.proposed.map(Instant::as_nanos),
+                applying.refused,
+            )
+        });
+        let payload: WorkerCheckpoint = (self.retired, lease, applying);
+        hlse::encode_checkpoint(CHECKPOINT_MAGIC, CHECKPOINT_VERSION, &payload)
     }
 
     fn restore(&mut self, state: Vec<u8>) {
-        if state.len() < 7 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
-            return;
-        }
-        fn take<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = buf.split_at_checked(n)?;
-            *buf = rest;
-            Some(head)
-        }
-        let mut cursor = &state[5..];
-        let Some(&[retired]) = take(&mut cursor, 1) else {
+        let Some((retired, lease, applying)) = hlse::decode_checkpoint::<WorkerCheckpoint>(
+            CHECKPOINT_MAGIC,
+            CHECKPOINT_VERSION,
+            &state,
+        ) else {
             return;
         };
-        let Some(&[has_lease]) = take(&mut cursor, 1) else {
-            return;
-        };
-        let lease = if has_lease == 1 {
-            let Some(id_bytes) = take(&mut cursor, 8) else {
-                return;
-            };
-            let Some(inst_bytes) = take(&mut cursor, 8) else {
-                return;
-            };
-            let Some(ranks_bytes) = take(&mut cursor, 4) else {
-                return;
-            };
-            let (Ok(id), Ok(inst), Ok(ranks)) = (
-                id_bytes.try_into().map(i64::from_le_bytes),
-                inst_bytes.try_into().map(u64::from_le_bytes),
-                ranks_bytes.try_into().map(u32::from_le_bytes),
-            ) else {
-                return;
-            };
-            Some(Lease {
-                id,
-                instance: inst,
-                ranks,
-            })
-        } else {
-            None
-        };
-        let Some(&[has_applying]) = take(&mut cursor, 1) else {
-            return;
-        };
-        let applying = if has_applying == 1 {
-            let Some(dec_bytes) = take(&mut cursor, 8) else {
-                return;
-            };
-            let Some(&[has_proposed]) = take(&mut cursor, 1) else {
-                return;
-            };
-            let proposed = if has_proposed == 1 {
-                let Some(at_bytes) = take(&mut cursor, 8) else {
-                    return;
-                };
-                let Ok(at) = at_bytes.try_into().map(u64::from_le_bytes) else {
-                    return;
-                };
-                Some(Instant::from_nanos(at))
-            } else {
-                None
-            };
-            let Some(&[refused]) = take(&mut cursor, 1) else {
-                return;
-            };
-            let Ok(decision) = dec_bytes.try_into().map(i64::from_le_bytes) else {
-                return;
-            };
-            Some(Applying {
-                decision,
-                proposed,
-                refused: refused != 0,
-            })
-        } else {
-            None
-        };
-        if !cursor.is_empty() {
-            return;
-        }
-        self.retired = retired != 0;
-        self.lease = lease;
-        self.applying = applying;
+        self.retired = retired;
+        self.lease = lease.map(|(id, instance, ranks)| Lease {
+            id,
+            instance,
+            ranks,
+        });
+        self.applying = applying.map(|(decision, proposed, refused)| Applying {
+            decision,
+            proposed: proposed.map(Instant::from_nanos),
+            refused,
+        });
     }
 }
 
@@ -690,9 +634,21 @@ mod tests {
 
     use super::*;
 
+    fn test_settings() -> Settings {
+        Settings::new(
+            "127.0.0.1:2379",
+            "127.0.0.1:8000",
+            64,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+            (Duration::from_secs(1), 4),
+        )
+    }
+
     #[test]
     fn worker_checkpoint_preserves_lease_retired_and_refused_decision() {
-        let settings = Settings::new("127.0.0.1:2379", "127.0.0.1:8000", 64);
+        let settings = test_settings();
         let mut worker = Worker::new(settings.clone());
         worker.retired = true;
         worker.lease = Some(Lease {
@@ -712,5 +668,36 @@ mod tests {
         assert!(restored.retired);
         assert_eq!(restored.lease, worker.lease);
         assert_eq!(restored.applying, worker.applying);
+    }
+
+    #[test]
+    fn worker_checkpoint_rejects_legacy_v1_payload() {
+        let settings = test_settings();
+        let mut worker = Worker::new(settings);
+        worker.retired = true;
+        worker.lease = Some(Lease {
+            id: 7,
+            instance: 7,
+            ranks: 2,
+        });
+
+        // Legacy v1 hand-rolled payload (version byte == 1) must be ignored cleanly on restore.
+        let mut legacy_v1 = Vec::new();
+        legacy_v1.extend_from_slice(&CHECKPOINT_MAGIC);
+        legacy_v1.push(1);
+        legacy_v1.push(0);
+        legacy_v1.push(0);
+        legacy_v1.push(0);
+
+        worker.restore(legacy_v1);
+        assert!(worker.retired);
+        assert_eq!(
+            worker.lease,
+            Some(Lease {
+                id: 7,
+                instance: 7,
+                ranks: 2,
+            })
+        );
     }
 }

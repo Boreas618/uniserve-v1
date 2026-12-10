@@ -12,7 +12,8 @@ fn an_owner_gets_the_lowest_slot_row_and_then_the_one_given_up_last() {
     assert_eq!(
         full,
         Some(Completion::Shortage {
-            owner: Some(OwnerId(3))
+            owner: Some(OwnerId(3)),
+            rollback_pages: Vec::new(),
         })
     );
 
@@ -102,7 +103,8 @@ fn a_grow_item_is_placed_whole_or_short() {
     assert_eq!(
         fixture.grow(1, 5),
         Some(Completion::Shortage {
-            owner: Some(OwnerId(1))
+            owner: Some(OwnerId(1)),
+            rollback_pages: Vec::new(),
         })
     );
     assert_eq!(fixture.free(UNITS), 1);
@@ -392,7 +394,8 @@ fn an_eviction_while_no_batch_runs_gives_its_page_to_the_short_grow() {
     assert_eq!(
         fixture.grow(2, 1),
         Some(Completion::Shortage {
-            owner: Some(OwnerId(2))
+            owner: Some(OwnerId(2)),
+            rollback_pages: Vec::new(),
         })
     );
 
@@ -1321,7 +1324,7 @@ fn bounded_shrink_resize_evict_region_trial_lifecycle_and_close_drop() {
     fixture.pool.take_budgeted(
         QUEUE,
         resize_id,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(UNITS),
             bytes: 3 * PAGE,
         },
@@ -1474,7 +1477,7 @@ fn bounded_shrink_resize_evict_region_trial_lifecycle_and_close_drop() {
 #[test]
 fn large_cache_tail_reach_shrink_host_retire_and_trial_sweep_preserve_exact_semantics() {
     // 6,000-block paged cache + host copies + trial lifecycle exercising O(log N + |tail|)
-    // `running_reach`, `tail_unheld_blocks`, `ShrinkResize`, single-pass `holdings`,
+    // `running_reach`, `ConvergeTarget`, single-pass `holdings`,
     // `non_paged_keys` region eviction, and `trial_keys` commit/rollback sweeps.
     let key_u32 = |n: u32| {
         let mut bytes = [0u8; 32];
@@ -1559,16 +1562,7 @@ fn large_cache_tail_reach_shrink_host_retire_and_trial_sweep_preserve_exact_sema
     let expected_pinned_end = u64::from(PIN_INDEX + 2) * PAGE;
     assert_eq!(fixture.pool.running_reach(UNITS), expected_pinned_end);
 
-    // `tail_unheld_blocks` past `(SHRINK_BOUND_BLOCKS + 1) * PAGE` returns exactly the 500 tail
-    // blocks (`5501..=6000`), deduplicated and without scanning lower blocks.
     let bound_bytes = u64::from(SHRINK_BOUND_BLOCKS + 1) * PAGE;
-    let tail = fixture.pool.tail_unheld_blocks(UNITS, bound_bytes);
-    assert_eq!(tail.len(), (TOTAL_BLOCKS - SHRINK_BOUND_BLOCKS) as usize);
-    for &(_, k, region) in &tail {
-        assert_eq!(region, UNITS);
-        let idx = u32::from_le_bytes(k.0[..4].try_into().unwrap());
-        assert!(idx > SHRINK_BOUND_BLOCKS && idx <= TOTAL_BLOCKS);
-    }
 
     // Store 32 blocks to HOST and verify single-pass `holdings()` returns exact counts on both tiers.
     let host_keys: Vec<Key> = (1..=HOST_BLOCKS).map(key_u32).collect();
@@ -1620,7 +1614,7 @@ fn large_cache_tail_reach_shrink_host_retire_and_trial_sweep_preserve_exact_sema
     fixture.pool.take_budgeted(
         QUEUE,
         shrink_id,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(UNITS),
             bytes: bound_bytes,
         },
@@ -1655,7 +1649,7 @@ fn large_cache_tail_reach_shrink_host_retire_and_trial_sweep_preserve_exact_sema
     // Resize up by 4 pages so trial sessions have room past `bound_bytes`.
     let grow_arena = fixture.submit(
         trial2,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(UNITS),
             bytes: bound_bytes + 4 * PAGE,
         },
@@ -2003,11 +1997,11 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
     assert!(fixture.pool.check().is_ok());
 
     // Only sibling session 2's committed block remains cached, and snapshot/resume succeeds under
-    // unchanged wire format 17.
+    // format 18 (declarative `Region.target_units`).
     assert_eq!(fixture.pool.holdings()[0].1, vec![sibling_key]);
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(17, 17)
+        crate::storage::Versions::new(18, 18)
     );
     let snap = fixture
         .pool
@@ -2016,4 +2010,574 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
     let (restored, _) = BufferPool::resume(snap).expect("resume after bounded drain must succeed");
     assert!(restored.check().is_ok());
     assert_eq!(restored.holdings()[0].1, vec![sibling_key]);
+}
+
+#[test]
+fn set_target_shrink_converges_automatically_when_pinned_tail_releases() {
+    let mut fixture = Fixture::new();
+    // Grow 4 pages: owner 1 holds page 1..=3, commits page 3 and stays pinned until released.
+    fixture.attach(1, PREFILL);
+    assert_eq!(fixture.allocate(1, 0, 3), [1, 2, 3]);
+    assert_eq!(
+        fixture.commit(1, 2, 30, Vec::new()),
+        Some(Completion::Committed)
+    );
+
+    // Ask to shrink down to 2 pages while page 3 is still pinned by owner 1.
+    let shrink_id = fixture.submit(
+        QUEUE,
+        Request::SetTarget {
+            arena: u32::from(UNITS),
+            bytes: 2 * PAGE,
+        },
+    );
+    // Shrink records the declarative target (2 pages) but cannot cut below pinned page 3 yet.
+    assert_eq!(
+        fixture.response(shrink_id),
+        Some(Completion::Resized { bytes: 5 * PAGE })
+    );
+    assert_eq!(fixture.pool.running_reach(UNITS), 4 * PAGE);
+
+    // Detaching owner 1 unpins page 3 (making it unheld cached) and frees pages 1..=2.
+    // `return_due` automatically triggers bounded tail eviction for the pending `SetTarget`
+    // target, evicting `key(30)` and contracting `region_units(UNITS)` straight down to 2 without
+    // requiring a manual `Evict` or a second `SetTarget`.
+    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+    assert_eq!(fixture.pool.running_reach(UNITS), 0);
+    assert_eq!(fixture.pool.region_units(UNITS), 2);
+    assert_eq!(
+        fixture.ask(Request::Evict {
+            keys: vec![key(30)]
+        }),
+        Some(Completion::Evicted { keys: Vec::new() })
+    );
+    fixture.checked();
+}
+
+#[test]
+fn set_target_shrink_converges_when_only_cached_tail_owner_detaches() {
+    let mut fixture = Fixture::new();
+    // Owner 1 allocates 1 page (page 1) and commits it; owner 2 allocates 3 pages (2..=4) and
+    // commits page 4, then releases its own pages 2..=3 so page 4 is its SOLE remaining hold.
+    fixture.attach(1, PREFILL);
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(
+        fixture.commit(1, 0, 10, Vec::new()),
+        Some(Completion::Committed)
+    );
+    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+
+    fixture.attach(2, PREFILL);
+    assert_eq!(fixture.allocate(2, 0, 3), [2, 3, 4]);
+    assert_eq!(
+        fixture.commit(2, 2, 40, Vec::new()),
+        Some(Completion::Committed)
+    );
+    assert_eq!(fixture.release(2, 0, 2, Vec::new()), Some(Completion::Done));
+
+    // Request shrink to 2 pages while owner 2 still pins page 4 (`refs == 2`).
+    let shrink_id = fixture.submit(
+        QUEUE,
+        Request::SetTarget {
+            arena: u32::from(UNITS),
+            bytes: 2 * PAGE,
+        },
+    );
+    assert_eq!(
+        fixture.response(shrink_id),
+        Some(Completion::Resized { bytes: 5 * PAGE })
+    );
+    assert_eq!(fixture.pool.running_reach(UNITS), 5 * PAGE);
+
+    // Detaching owner 2 drops page 4's `refs` from 2 to 1 with ZERO newly-retired pages
+    // (`dirty_ledgers` is empty). `return_due` must still notice the pending `target_units = 2`,
+    // evict the newly-unheld cached tail page 4, and converge `region_units(UNITS)` down to 2.
+    assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
+    assert_eq!(fixture.pool.running_reach(UNITS), 0);
+    assert_eq!(fixture.pool.region_units(UNITS), 2);
+    // Page 1 (`key(10)`) lies at or below `target_bytes` and must survive untouched.
+    assert_eq!(fixture.pool.holdings()[0].1, vec![key(10)]);
+    fixture.checked();
+}
+
+#[test]
+fn set_target_segment_tree_skips_pinned_tail_leaves_and_evicts_unheld_below() {
+    // Build an arena spanning 10+ `Extents` leaves (`LEAF = 256`, 2,600 pages total):
+    // - Pages 1..=8 (inside leaf 0) are committed and unheld cached blocks;
+    // - Pages 9..=2,568 (spanning 10 full leaves) are pinned by active owner 2.
+    let total_units: u32 = 2_600;
+    let mut fixture = Fixture::built(PART, PART, total_units, 2);
+
+    fixture.attach(1, PREFILL);
+    let mut unheld_keys = Vec::new();
+    let pages1 = fixture.allocate(1, 0, 8);
+    assert_eq!(pages1.len(), 8);
+    for pos in 0..8u32 {
+        let mut raw = [0u8; 32];
+        raw[0] = 0xA0;
+        raw[1] = pos as u8;
+        let k = Key(raw);
+        let id = fixture.submit(
+            QUEUE,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: pos,
+                key: k,
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        assert_eq!(fixture.response(id), Some(Completion::Committed));
+        unheld_keys.push(k);
+    }
+    // Detaching owner 1 leaves pages 1..=8 unheld cached in leaf 0.
+    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+    assert_eq!(fixture.pool.running_reach(UNITS), 0);
+
+    // Owner 2 pins 2,560 tail pages (10 full leaves above leaf 0).
+    fixture.attach(2, PREFILL);
+    let pages2 = fixture.allocate(2, 0, 2_560);
+    assert_eq!(pages2.len(), 2_560);
+    let pinned_end = (u64::from(*pages2.last().unwrap()) + 1) * PAGE;
+    assert_eq!(fixture.pool.running_reach(UNITS), pinned_end);
+
+    // `SetTarget` to 4 pages: `converge_target_slice` with `skip_pinned_leaves = true` must use
+    // `unheld_seg` (`prev_unheld_leaf`) to jump across all 10 pinned tail leaves and evict the 4
+    // unheld cached blocks sitting at pages 5..=8 while leaving pages 1..=4 and all 2,560 pinned
+    // blocks intact.
+    let shrink_id = fixture.submit(
+        QUEUE,
+        Request::SetTarget {
+            arena: u32::from(UNITS),
+            bytes: 5 * PAGE,
+        },
+    );
+    assert_eq!(
+        fixture.response(shrink_id),
+        Some(Completion::Resized {
+            bytes: u64::from(total_units + 1) * PAGE
+        })
+    );
+    assert_eq!(fixture.pool.running_reach(UNITS), pinned_end);
+    // Keys at pages 5..=8 (indices 4..8) were evicted; keys at pages 1..=4 (indices 0..4) stay.
+    let mut kept = fixture.pool.holdings()[0].1.clone();
+    kept.sort();
+    let mut expected_kept = unheld_keys[0..4].to_vec();
+    expected_kept.sort();
+    assert_eq!(kept, expected_kept);
+
+    // Detaching owner 2 drops every pinned tail page; `return_due` converges the arena straight
+    // down to 5 units (`5 * PAGE`).
+    assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
+    assert_eq!(fixture.pool.running_reach(UNITS), 0);
+    assert_eq!(fixture.pool.region_units(UNITS), 5);
+    fixture.checked();
+}
+
+#[test]
+fn set_target_high_tail_detach_above_low_cursor_converges_without_stall() {
+    let make_key = |tag: u8, idx: u32| -> Key {
+        let mut raw = [0u8; 32];
+        raw[0] = tag;
+        raw[1..5].copy_from_slice(&idx.to_le_bytes());
+        Key(raw)
+    };
+
+    // Scenario A (`queue == None`): while a system-level `ConvergeTarget` is queued at a low
+    // `upper_cursor`, a higher pinned tail (`> LEAF = 256` committed pages) detaches. Coalescing
+    // must raise `upper_cursor` instead of dropping `next_upper`, so no tail range is skipped and
+    // `region_units` converges all the way down to 100.
+    {
+        let total_units: u32 = 1_200;
+        let mut fixture = Fixture::built(PART, PART, total_units, 2);
+
+        // Pages 1..=50: unheld cached below the 100-page target (must survive).
+        fixture.attach(1, PREFILL);
+        assert_eq!(fixture.allocate(1, 0, 50).len(), 50);
+        let mut kept_keys = Vec::new();
+        for pos in 0..50u32 {
+            let k = make_key(0xB1, pos);
+            let id = fixture.submit(
+                QUEUE,
+                Request::Commit {
+                    owner: OwnerId(1),
+                    class: KV,
+                    at: pos,
+                    key: k,
+                    tokens: 1,
+                    after: Vec::new(),
+                },
+            );
+            assert_eq!(fixture.response(id), Some(Completion::Committed));
+            kept_keys.push(k);
+        }
+        assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+
+        // Pages 51..=400 (350 > LEAF = 256): pinned by owner 2, all committed.
+        // Pages 51..=99 (pos 0..49) end at <= 100 * PAGE so they must survive the shrink to 100.
+        fixture.attach(2, PREFILL);
+        assert_eq!(fixture.allocate(2, 0, 350).len(), 350);
+        for pos in 0..350u32 {
+            let k = make_key(0xB2, pos);
+            let id = fixture.submit(
+                QUEUE,
+                Request::Commit {
+                    owner: OwnerId(2),
+                    class: KV,
+                    at: pos,
+                    key: k,
+                    tokens: 1,
+                    after: Vec::new(),
+                },
+            );
+            assert_eq!(fixture.response(id), Some(Completion::Committed));
+            if pos < 49 {
+                kept_keys.push(k);
+            }
+        }
+
+        // Pages 401..=750 (350 > LEAF = 256): pinned by owner 3, all committed.
+        fixture.attach(3, PREFILL);
+        assert_eq!(fixture.allocate(3, 0, 350).len(), 350);
+        for pos in 0..350u32 {
+            let id = fixture.submit(
+                QUEUE,
+                Request::Commit {
+                    owner: OwnerId(3),
+                    class: KV,
+                    at: pos,
+                    key: make_key(0xB3, pos),
+                    tokens: 1,
+                    after: Vec::new(),
+                },
+            );
+            assert_eq!(fixture.response(id), Some(Completion::Committed));
+        }
+
+        // Set declarative shrink target to 100 pages while owners 2 and 3 pin pages 51..=750.
+        let shrink_id = fixture.submit(
+            QUEUE,
+            Request::SetTarget {
+                arena: u32::from(UNITS),
+                bytes: 100 * PAGE,
+            },
+        );
+        assert_eq!(
+            fixture.response(shrink_id),
+            Some(Completion::Resized {
+                bytes: u64::from(total_units + 1) * PAGE
+            })
+        );
+
+        // Detach owner 2 first: `return_due` evicts the top 256 of pages 100..=400 and enqueues a
+        // system-level `ConvergeTarget` at a low `upper_cursor` (~145 * PAGE).
+        assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
+        assert!(fixture.pool.has_pending_maintenance());
+
+        // Before `step_maintenance` runs, detach owner 3: 350 (> LEAF) committed pages 401..=750
+        // become unheld strictly above the queued low `upper_cursor`. `return_due` evicts the top
+        // 256 (750..=495) and must lift the queued cursor to cover 401..=494 as well.
+        assert_eq!(fixture.detach(3, Vec::new()), Some(Completion::Done));
+        assert!(fixture.pool.has_pending_maintenance());
+
+        let mut steps = 0usize;
+        while fixture.pool.step_maintenance(64) {
+            steps += 1;
+            assert!(steps < 64, "ConvergeTarget maintenance failed to terminate");
+        }
+        assert!(!fixture.pool.has_pending_maintenance());
+        assert_eq!(fixture.pool.running_reach(UNITS), 0);
+        assert_eq!(fixture.pool.region_units(UNITS), 100);
+        let mut actual_kept = fixture.pool.holdings()[0].1.clone();
+        actual_kept.sort();
+        kept_keys.sort();
+        assert_eq!(actual_kept, kept_keys);
+        fixture.checked();
+    }
+
+    // Scenario B (`queue == Some(QUEUE)`): a bounded `SetTarget` request is queued at a low
+    // `upper_cursor`, then a pinned tail (`400 > LEAF` committed pages) above that cursor detaches.
+    // The request must sweep the newly-unheld upper tail and return the fully shrunk `Resized`.
+    {
+        let total_units: u32 = 1_000;
+        let mut fixture = Fixture::built(PART, PART, total_units, 2);
+
+        fixture.attach(1, PREFILL);
+        assert_eq!(fixture.allocate(1, 0, 400).len(), 400);
+        for pos in 0..400u32 {
+            let id = fixture.submit(
+                QUEUE,
+                Request::Commit {
+                    owner: OwnerId(1),
+                    class: KV,
+                    at: pos,
+                    key: make_key(0xC1, pos),
+                    tokens: 1,
+                    after: Vec::new(),
+                },
+            );
+            assert_eq!(fixture.response(id), Some(Completion::Committed));
+        }
+        assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+
+        fixture.attach(2, PREFILL);
+        assert_eq!(fixture.allocate(2, 0, 400).len(), 400);
+        for pos in 0..400u32 {
+            let id = fixture.submit(
+                QUEUE,
+                Request::Commit {
+                    owner: OwnerId(2),
+                    class: KV,
+                    at: pos,
+                    key: make_key(0xC2, pos),
+                    tokens: 1,
+                    after: Vec::new(),
+                },
+            );
+            assert_eq!(fixture.response(id), Some(Completion::Committed));
+        }
+
+        // Submit `SetTarget(100 * PAGE)` with budget 50: skips pinned 401..=800, evicts 50 pages
+        // (400..=351), and queues `ConvergeTarget { queue: Some(QUEUE), upper_cursor: ~351*PAGE }`.
+        fixture.number += 1;
+        let shrink_id = RequestId(fixture.number);
+        fixture.pool.take_budgeted(
+            QUEUE,
+            shrink_id,
+            Request::SetTarget {
+                arena: u32::from(UNITS),
+                bytes: 100 * PAGE,
+            },
+            50,
+        );
+        assert!(fixture.pool.has_pending_maintenance());
+        assert_eq!(fixture.response(shrink_id), None);
+
+        // Detach owner 2 while `shrink_id` is queued at low cursor (~351 * PAGE).
+        assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
+
+        let mut steps = 0usize;
+        while fixture.pool.step_maintenance(64) {
+            steps += 1;
+            assert!(steps < 64, "SetTarget maintenance failed to terminate");
+        }
+        assert!(!fixture.pool.has_pending_maintenance());
+        assert_eq!(
+            fixture.response(shrink_id),
+            Some(Completion::Resized { bytes: 100 * PAGE })
+        );
+        assert_eq!(fixture.pool.running_reach(UNITS), 0);
+        assert_eq!(fixture.pool.region_units(UNITS), 100);
+        fixture.checked();
+    }
+}
+
+#[test]
+fn set_target_loose_then_tight_dual_shrink_preserves_stricter_target_and_converges() {
+    let make_key = |tag: u8, idx: u32| -> Key {
+        let mut raw = [0u8; 32];
+        raw[0] = tag;
+        raw[1..5].copy_from_slice(&idx.to_le_bytes());
+        Key(raw)
+    };
+
+    // Scenario A: a queued system-level `ConvergeTarget` for a looser target (`500`) finishes
+    // AFTER a tighter `SetTarget(100)` has been declared while pages 51..=200 are still pinned.
+    // Contracting to `500` must NOT erase `target_units = Some(100)`; once the pinned pages
+    // detach, the arena must automatically converge all the way down to `100`.
+    {
+        let total_units: u32 = 1_000;
+        let mut fixture = Fixture::built(PART, PART, total_units, 2);
+
+        // Pages 1..=50: unheld cached below 100 (must survive).
+        fixture.attach(1, PREFILL);
+        assert_eq!(fixture.allocate(1, 0, 50).len(), 50);
+        let mut kept_keys = Vec::new();
+        for pos in 0..50u32 {
+            let k = make_key(0xD1, pos);
+            let id = fixture.submit(
+                QUEUE,
+                Request::Commit {
+                    owner: OwnerId(1),
+                    class: KV,
+                    at: pos,
+                    key: k,
+                    tokens: 1,
+                    after: Vec::new(),
+                },
+            );
+            assert_eq!(fixture.response(id), Some(Completion::Committed));
+            kept_keys.push(k);
+        }
+        assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+
+        // Pages 51..=200: pinned by owner 2 (commits page 200 so detaching leaves a cached tail).
+        fixture.attach(2, PREFILL);
+        assert_eq!(fixture.allocate(2, 0, 150).len(), 150);
+        let pinned_tail_key = make_key(0xD2, 149);
+        let cid = fixture.submit(
+            QUEUE,
+            Request::Commit {
+                owner: OwnerId(2),
+                class: KV,
+                at: 149,
+                key: pinned_tail_key,
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        assert_eq!(fixture.response(cid), Some(Completion::Committed));
+
+        // Pages 201..=900: pinned by owner 3 (400 > LEAF pages sit past 500 * PAGE).
+        fixture.attach(3, PREFILL);
+        assert_eq!(fixture.allocate(3, 0, 700).len(), 700);
+        for pos in 0..700u32 {
+            let id = fixture.submit(
+                QUEUE,
+                Request::Commit {
+                    owner: OwnerId(3),
+                    class: KV,
+                    at: pos,
+                    key: make_key(0xD3, pos),
+                    tokens: 1,
+                    after: Vec::new(),
+                },
+            );
+            assert_eq!(fixture.response(id), Some(Completion::Committed));
+        }
+
+        // First declare looser shrink to 500 pages.
+        let loose_id = fixture.submit(
+            QUEUE,
+            Request::SetTarget {
+                arena: u32::from(UNITS),
+                bytes: 500 * PAGE,
+            },
+        );
+        assert_eq!(
+            fixture.response(loose_id),
+            Some(Completion::Resized {
+                bytes: u64::from(total_units + 1) * PAGE
+            })
+        );
+
+        // Detach owner 3: 400 (> LEAF) committed pages above 500 become unheld; `return_due`
+        // evicts top 256 and queues `ConvergeTarget { queue: None, target_units: 500 }`.
+        assert_eq!(fixture.detach(3, Vec::new()), Some(Completion::Done));
+        assert!(fixture.pool.has_pending_maintenance());
+        assert_eq!(fixture.pool.region_units(UNITS), total_units + 1);
+
+        // Before the `500` convergence drains, declare a stricter `SetTarget(100 * PAGE)` with
+        // budget 0 so the older `500` item runs first in FIFO order.
+        fixture.number += 1;
+        let tight_id = RequestId(fixture.number);
+        fixture.pool.take_budgeted(
+            QUEUE,
+            tight_id,
+            Request::SetTarget {
+                arena: u32::from(UNITS),
+                bytes: 100 * PAGE,
+            },
+            0,
+        );
+
+        let mut steps = 0usize;
+        while fixture.pool.step_maintenance(64) {
+            steps += 1;
+            assert!(steps < 64, "dual-shrink maintenance failed to terminate");
+        }
+        assert!(!fixture.pool.has_pending_maintenance());
+        assert_eq!(
+            fixture.response(tight_id),
+            Some(Completion::Resized { bytes: 500 * PAGE })
+        );
+        assert_eq!(fixture.pool.region_units(UNITS), 500);
+
+        // Detach owner 2 (releases pages 51..=200): because finishing `500` preserved the stricter
+        // `target_units = Some(100)`, `return_due` must automatically evict `pinned_tail_key` and
+        // converge straight down to `100`.
+        assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
+        let mut drain_steps = 0usize;
+        while fixture.pool.step_maintenance(64) {
+            drain_steps += 1;
+            assert!(
+                drain_steps < 64,
+                "post-detach convergence failed to terminate"
+            );
+        }
+        assert_eq!(fixture.pool.running_reach(UNITS), 0);
+        assert_eq!(fixture.pool.region_units(UNITS), 100);
+        let mut actual_kept = fixture.pool.holdings()[0].1.clone();
+        actual_kept.sort();
+        kept_keys.sort();
+        assert_eq!(actual_kept, kept_keys);
+        fixture.checked();
+    }
+
+    // Scenario B: a bounded `SetTarget(400 * PAGE)` (`queue: Some(QUEUE)`) is still pending when a
+    // stricter synchronous `SetTarget(100 * PAGE)` completes and contracts the arena to 100.
+    // Finishing the older `400` item later must complete without regrowing the arena back to 400.
+    {
+        let total_units: u32 = 600;
+        let mut fixture = Fixture::built(PART, PART, total_units, 2);
+
+        fixture.attach(1, PREFILL);
+        assert_eq!(fixture.allocate(1, 0, 550).len(), 550);
+        for pos in 0..550u32 {
+            let id = fixture.submit(
+                QUEUE,
+                Request::Commit {
+                    owner: OwnerId(1),
+                    class: KV,
+                    at: pos,
+                    key: make_key(0xE1, pos),
+                    tokens: 1,
+                    after: Vec::new(),
+                },
+            );
+            assert_eq!(fixture.response(id), Some(Completion::Committed));
+        }
+        assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+
+        fixture.number += 1;
+        let loose_id = RequestId(fixture.number);
+        fixture.pool.take_budgeted(
+            QUEUE,
+            loose_id,
+            Request::SetTarget {
+                arena: u32::from(UNITS),
+                bytes: 400 * PAGE,
+            },
+            32,
+        );
+        assert!(fixture.pool.has_pending_maintenance());
+        assert_eq!(fixture.response(loose_id), None);
+
+        let tight_id = fixture.submit(
+            QUEUE,
+            Request::SetTarget {
+                arena: u32::from(UNITS),
+                bytes: 100 * PAGE,
+            },
+        );
+        assert_eq!(
+            fixture.response(tight_id),
+            Some(Completion::Resized { bytes: 100 * PAGE })
+        );
+        assert_eq!(fixture.pool.region_units(UNITS), 100);
+
+        let mut steps = 0usize;
+        while fixture.pool.step_maintenance(64) {
+            steps += 1;
+            assert!(steps < 64, "stale loose SetTarget failed to terminate");
+        }
+        assert!(!fixture.pool.has_pending_maintenance());
+        assert_eq!(
+            fixture.response(loose_id),
+            Some(Completion::Resized { bytes: 100 * PAGE })
+        );
+        assert_eq!(fixture.pool.region_units(UNITS), 100);
+        fixture.checked();
+    }
 }

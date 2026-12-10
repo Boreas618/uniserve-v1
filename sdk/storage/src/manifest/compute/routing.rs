@@ -149,11 +149,7 @@ impl<'c, 'r> Draft<'c, 'r> {
         let mut kept = Vec::with_capacity(cells.len());
         let mut kept_traffic = Vec::with_capacity(cells.len());
         let mut unreached = Vec::new();
-        let workers = if cells.len() >= 1024 {
-            std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8))
-        } else {
-            1
-        };
+        let workers = super::worker_count(cells.len());
         if workers <= 1 {
             for mut cell in cells {
                 let mut candidates = Candidates::with_capacity(cell.candidates.len());

@@ -78,6 +78,7 @@ impl Record {
 /// The controller and its records.
 pub struct Layout {
     bounds: Bounds,
+    period: Duration,
     /// The throughput each layout measured, by its index in `bounds.layouts` and the range.
     records: BTreeMap<(usize, usize), Record>,
     /// The layout that served at the last call and the call it was first seen serving at.
@@ -86,14 +87,20 @@ pub struct Layout {
     calls: u64,
 }
 
-/// How often the controller reads, and the span its throughput is a rate over.
-const PERIOD: Duration = secs(60);
-
 impl Layout {
-    /// The controller of `bounds`, with nothing measured.
+    /// The controller of `bounds`, sampling at `bounds.window` (at least one second), with nothing
+    /// measured.
     pub fn new(bounds: Bounds) -> Self {
+        let period = bounds.window.max(secs(1));
+        Self::with_period(bounds, period)
+    }
+
+    /// The controller of `bounds`, sampling every `period` (at least one second), with nothing
+    /// measured.
+    pub fn with_period(bounds: Bounds, period: Duration) -> Self {
         Self {
             bounds,
+            period: period.max(secs(1)),
             records: BTreeMap::new(),
             serving: None,
             calls: 0,
@@ -109,78 +116,49 @@ impl Layout {
 
 /// Magic header and version tag for [`Layout`] checkpoint snapshots.
 const CHECKPOINT_MAGIC: [u8; 4] = *b"LAYT";
-const CHECKPOINT_VERSION: u8 = 1;
+const CHECKPOINT_VERSION: u8 = 2;
+
+/// Wire payload stored by [`Layout`] through [`hlse::encode_checkpoint`].
+type LayoutCheckpoint = (u64, Option<(u64, u64)>, Vec<(u64, u64, u64, u64)>);
 
 impl hlse::Checkpointable for Layout {
     fn save(&mut self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + 1 + 8 + 1 + 16 + 4 + self.records.len() * 32);
-        out.extend_from_slice(&CHECKPOINT_MAGIC);
-        out.push(CHECKPOINT_VERSION);
-        out.extend_from_slice(&self.calls.to_le_bytes());
-        match self.serving {
-            Some((layout, since)) => {
-                out.push(1);
-                out.extend_from_slice(&(layout as u64).to_le_bytes());
-                out.extend_from_slice(&since.to_le_bytes());
-            }
-            None => out.push(0),
-        }
-        out.extend_from_slice(&(self.records.len() as u32).to_le_bytes());
-        for (&(layout, range), record) in &self.records {
-            out.extend_from_slice(&(layout as u64).to_le_bytes());
-            out.extend_from_slice(&(range as u64).to_le_bytes());
-            out.extend_from_slice(&record.mean.to_bits().to_le_bytes());
-            out.extend_from_slice(&record.samples.to_le_bytes());
-        }
-        out
+        let serving = self.serving.map(|(layout, since)| (layout as u64, since));
+        let records = self
+            .records
+            .iter()
+            .map(|(&(layout, range), record)| {
+                (
+                    layout as u64,
+                    range as u64,
+                    record.mean.to_bits(),
+                    record.samples,
+                )
+            })
+            .collect();
+        let payload: LayoutCheckpoint = (self.calls, serving, records);
+        hlse::encode_checkpoint(CHECKPOINT_MAGIC, CHECKPOINT_VERSION, &payload)
     }
 
     fn restore(&mut self, state: Vec<u8>) {
-        if state.len() < 18 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
-            return;
-        }
-        fn take<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = buf.split_at_checked(n)?;
-            *buf = rest;
-            Some(head)
-        }
-        fn take_u64(buf: &mut &[u8]) -> Option<u64> {
-            take(buf, 8)?.try_into().ok().map(u64::from_le_bytes)
-        }
-        let mut cursor = &state[5..];
-        let Some(calls) = take_u64(&mut cursor) else {
+        let Some((calls, serving, raw_records)) = hlse::decode_checkpoint::<LayoutCheckpoint>(
+            CHECKPOINT_MAGIC,
+            CHECKPOINT_VERSION,
+            &state,
+        ) else {
             return;
         };
-        let Some(&[has_serving]) = take(&mut cursor, 1) else {
-            return;
-        };
-        let serving = if has_serving == 1 {
-            let (Some(layout), Some(since)) = (take_u64(&mut cursor), take_u64(&mut cursor)) else {
-                return;
-            };
-            let Ok(layout) = usize::try_from(layout) else {
-                return;
-            };
-            Some((layout, since))
-        } else {
-            None
-        };
-        let Some(count_bytes) = take(&mut cursor, 4) else {
-            return;
-        };
-        let Ok(count) = count_bytes.try_into().map(u32::from_le_bytes) else {
-            return;
+        let serving = match serving {
+            Some((layout, since)) => {
+                let Ok(layout) = usize::try_from(layout) else {
+                    return;
+                };
+                Some((layout, since))
+            }
+            None => None,
         };
         let mut records = BTreeMap::new();
-        for _ in 0..count {
-            let (Some(layout), Some(range), Some(mean_bits), Some(samples)) = (
-                take_u64(&mut cursor),
-                take_u64(&mut cursor),
-                take_u64(&mut cursor),
-                take_u64(&mut cursor),
-            ) else {
-                return;
-            };
+        for (layout, range, mean_bits, samples) in raw_records {
             let (Ok(layout), Ok(range)) = (usize::try_from(layout), usize::try_from(range)) else {
                 return;
             };
@@ -192,9 +170,6 @@ impl hlse::Checkpointable for Layout {
                 },
             );
         }
-        if !cursor.is_empty() {
-            return;
-        }
         self.calls = calls;
         self.serving = serving;
         self.records = records;
@@ -203,7 +178,7 @@ impl hlse::Checkpointable for Layout {
 
 impl Controller for Layout {
     fn period(&self) -> Duration {
-        PERIOD
+        self.period
     }
 
     fn tune(&mut self, options: &Options) -> Option<Options> {
@@ -231,9 +206,9 @@ impl Controller for Layout {
             .partition_point(|&bound| bound <= running);
 
         // The throughput counts once the whole window of running requests was this layout's.
-        let served = Duration::from_secs(PERIOD.as_secs() * (self.calls - since));
+        let served = Duration::from_secs(self.period.as_secs().saturating_mul(self.calls - since));
         if served >= self.bounds.window {
-            let throughput = stats(TOKENS).window(PERIOD).rate();
+            let throughput = stats(TOKENS).window(self.period).rate();
             if throughput.is_finite() {
                 let weight = self.bounds.weight;
                 self.records
@@ -348,5 +323,26 @@ mod tests {
                 samples: 4,
             })
         );
+    }
+
+    #[test]
+    fn layout_checkpoint_rejects_legacy_v1_payload() {
+        use hlse::Checkpointable;
+
+        let mut layout = Layout::new(bounds());
+        layout.calls = 7;
+        layout.serving = Some((0, 3));
+
+        // Legacy v1 hand-rolled payload (version byte == 1) must be ignored cleanly on restore.
+        let mut legacy_v1 = Vec::new();
+        legacy_v1.extend_from_slice(&CHECKPOINT_MAGIC);
+        legacy_v1.push(1);
+        legacy_v1.extend_from_slice(&99_u64.to_le_bytes());
+        legacy_v1.push(0);
+        legacy_v1.extend_from_slice(&0_u32.to_le_bytes());
+
+        layout.restore(legacy_v1);
+        assert_eq!(layout.calls, 7);
+        assert_eq!(layout.serving, Some((0, 3)));
     }
 }

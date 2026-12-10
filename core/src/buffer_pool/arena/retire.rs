@@ -5,11 +5,11 @@ use vstd::prelude::*;
 use crate::storage::{GroupId, Page};
 
 use super::super::util::vec_reverse;
-#[cfg(verus_keep_ghost)]
-use super::extents;
 use super::invariants::*;
 use super::types::*;
 use super::{Arenas, BlockId, ClientId, QueueId};
+#[cfg(verus_keep_ghost)]
+use super::{extents, unheld_monotone};
 
 verus! {
 
@@ -1236,6 +1236,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::Release { block, pages, after }),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         let ghost input = Input::Release { block, pages, after };
@@ -1271,6 +1272,7 @@ impl Arenas {
                 self.pending.wf(),
                 self.pending_publishes.wf(),
                 released(pre, self.view(), block, pages@, after@, rid),
+                unheld_monotone(*old(self), *self),
                 forall|j: int| 0 <= j < retired_pages@.len() ==> holds(self.view(), #[trigger] retired_pages@[j], Hold::Retired { retirement: rid }),
             decreases pages@.len() - i,
         {
@@ -1511,6 +1513,7 @@ impl Arenas {
             forall|b: int, x: Held|
                 0 <= b < old(self).view().arenas.len() && old(self).view().arenas[b].held.contains(x) && is_due(x.hold, due@)
                     ==> #[trigger] freed@.contains(page_of(old(self).view().arenas[b].index, x)),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         let mut freed: Vec<Page> = Vec::new();
@@ -1537,6 +1540,7 @@ impl Arenas {
                     0 <= b < a && pre.arenas[b].held.contains(x) && is_due(x.hold, due@) ==> #[trigger] freed@.contains(
                         page_of(pre.arenas[b].index, x),
                     ),
+                unheld_monotone(*old(self), *self),
             decreases self.arenas@.len() - a,
         {
             let ghost cur = self.view();
@@ -1601,6 +1605,7 @@ impl Arenas {
                 0 <= m < old(self).view().retirements.len() && 0 <= n < old(self).view().retirements.len() && m != n
                     ==> old(self).view().retirements[m].id != old(self).view().retirements[n].id,
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
             final(self).all_flight_pages == old(self).all_flight_pages,
@@ -1619,6 +1624,7 @@ impl Arenas {
         vec_reverse(&mut rest);
         while rest.len() > 0
             invariant
+                self.arenas@ == old(self).arenas@,
                 records == pre.retirements,
                 pre == old(self).view(),
                 due_set.wf(due@),
@@ -2001,6 +2007,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::Advance { client, group, completed }),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         let grew = raise(&mut self.completed, client, group, completed);
@@ -2042,12 +2049,18 @@ impl Arenas {
             let mut mover_groups = self.collect_due_mover_pages(&due, &due_set);
             let ghost mg = mover_groups@;
             vec_reverse(&mut mover_groups);
+            let ghost before_compact = *self;
             let freed = self.compact_all(&due, &due_set);
             let ghost sc = self.view();
+            proof {
+                super::lemma_unheld_monotone_same_arenas(*old(self), before_compact);
+                super::lemma_unheld_monotone_trans(*old(self), before_compact, *self);
+            }
             self.drop_retirements(&due, &due_set);
             let ghost sr = self.view();
             while mover_groups.len() > 0
                 invariant
+                    unheld_monotone(*old(self), *self),
                     mover_groups@.len() <= mg.len(),
                     forall|j: int|
                         0 <= j < mover_groups@.len() ==> (#[trigger] mover_groups@[j]) == mg[mg.len() - 1 - j],
@@ -2195,6 +2208,7 @@ impl Arenas {
             final(self).view().owner == old(self).view().owner,
             final(self).view().lessee == old(self).view().lessee,
             final(self).view().arenas.len() == old(self).view().arenas.len(),
+            unheld_monotone(*old(self), *final(self)),
     {
         if self.retirements.len() == 0 {
             return;
@@ -2213,6 +2227,7 @@ impl Arenas {
         let ghost sr = self.view();
         while mover_groups.len() > 0
             invariant
+                unheld_monotone(*old(self), *self),
                 self.outputs.wf(),
                 self.pending.wf(),
                 self.pending_publishes.wf(),

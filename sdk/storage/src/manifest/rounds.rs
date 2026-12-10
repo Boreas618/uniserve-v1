@@ -2,9 +2,9 @@
 //! permutations, so that in each round every GPU sends to one GPU and receives from one.
 //!
 //! Copies that run free contend at the ends: two sources copying into one GPU share its
-//! ingress while a third GPU idles, and the slowest end finishes far past the bound every end's
-//! bytes over its rate states (on GB200, measured 1.44-1.74 times the bound for an all-to-all,
-//! against 1.04 times with the copies in permutation rounds separated by a barrier).
+//! ingress while a third GPU idles, and the slowest end finishes well past the bound every end's
+//! bytes over its rate states compared with copies scheduled in permutation rounds separated by a
+//! barrier.
 //!
 //! The time each pair of GPUs needs (`t[s][d]`, its bytes over the pair's rate: the least of its
 //! link's bandwidth, the source's egress and the destination's ingress, since in a round the

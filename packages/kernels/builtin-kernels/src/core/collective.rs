@@ -20,7 +20,7 @@ use super::element::BuiltinEmbedding;
 use super::norm::{BuiltinAddRmsNorm, BuiltinGatedResidualNorm, BuiltinRmsNorm};
 
 /// Whether the device executes the multimem instructions of a multicast all-reduce: compute
-/// capability 9.0 (Hopper) and later. Otherwise a reduction takes the communicator's path.
+/// capability 9.0 and later. Otherwise a reduction takes the communicator's path.
 pub(crate) fn multicast_capable() -> bool {
     capability_at_least(9, 0)
 }
@@ -129,23 +129,19 @@ const ALL_REDUCE_ADD_RMS_NORM_BT_BUFFER: Buffer = Buffer {
     local_bytes: 256,
 };
 
-/// `norm/all_reduce_gated_residual_norm.cu`'s buffer: two 2 MiB one-shot slots, the 24 MiB
-/// two-shot window, three 4 MiB Lamport slots and the barrier flags; one-shot, two-shot and
-/// Lamport state.
+/// `norm/all_reduce_gated_residual_norm.cu`'s buffer, shared with [`layers::nn::AR_GRN_STAGING`].
 const ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER: Buffer = Buffer {
-    name: "builtin-kernels/all_reduce_gated_residual_norm",
-    bytes: 40 * MIB + 384,
-    local_bytes: 768,
+    name: layers::nn::AR_GRN_STAGING.name,
+    bytes: layers::nn::AR_GRN_STAGING.region_bytes,
+    local_bytes: layers::nn::AR_GRN_STAGING.local_bytes,
 };
 
-/// `norm/all_reduce_gated_residual_norm.cu`'s 3-ring zero-barrier peer-unicast two-shot buffer
-/// (`Fill::Bits16(0x8000)`): three 36 MiB slots (`18 MiB` Stage-1 peer mailboxes + `18 MiB`
-/// Stage-2 multicast sums, covering full BS=64 FFN without chunking) and 256 B local sequence
-/// state.
+/// `norm/all_reduce_gated_residual_norm.cu`'s 3-ring zero-barrier peer-unicast two-shot buffer,
+/// shared with [`layers::nn::AR_GRN_BT_STAGING`].
 const ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER: Buffer = Buffer {
-    name: "builtin-kernels/all_reduce_gated_residual_norm_bt",
-    bytes: 108 * MIB,
-    local_bytes: 256,
+    name: layers::nn::AR_GRN_BT_STAGING.name,
+    bytes: layers::nn::AR_GRN_BT_STAGING.region_bytes,
+    local_bytes: layers::nn::AR_GRN_BT_STAGING.local_bytes,
 };
 
 /// `collective/all_reduce_argmax.cu`'s buffer: two 512 KiB key slots, three 512 KiB Lamport

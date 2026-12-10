@@ -232,7 +232,7 @@ pub(super) use super::seq_extends;
 use super::{BlockId, ClientId, QueueId};
 
 mod alloc;
-mod extents;
+pub(crate) mod extents;
 mod invariants;
 mod migrate;
 mod publish;
@@ -385,7 +385,7 @@ impl Arenas {
         ensures
             match res {
                 Some(m) => m.wf() && m.view().owner == owner && m.view().lessee == owner && m.view().arenas.len()
-                    == arenas@.len(),
+                    == arenas@.len() && forall|idx: u32, h: Held| !m.unheld_contains_spec(idx, h),
                 None => true,
             },
     {
@@ -398,7 +398,7 @@ impl Arenas {
         ensures
             match res {
                 Some(m) => m.wf() && m.view().owner == owner && m.view().lessee == owner && m.view().arenas.len()
-                    == arenas@.len(),
+                    == arenas@.len() && forall|idx: u32, h: Held| !m.unheld_contains_spec(idx, h),
                 None => true,
             },
     {
@@ -409,6 +409,7 @@ impl Arenas {
                 0 <= i <= arenas@.len(),
                 out@.len() == i,
                 forall|a: int| 0 <= a < out@.len() ==> (#[trigger] out@[a]).held@.len() == 0,
+                forall|a: int, h: Held| 0 <= a < out@.len() ==> !(#[trigger] out@[a].held.unheld_contains_spec(h)),
                 forall|a: int, b: int|
                     #![trigger out@[a], out@[b]]
                     0 <= a < out@.len() && 0 <= b < out@.len() && a != b ==> out@[a].index != out@[b].index,
@@ -509,6 +510,89 @@ impl Arenas {
         p.is_some()
     }
 
+    /// Whether arena `index` in this ledger currently marks range `h` as unheld-cached.
+    pub closed spec fn unheld_contains_spec(&self, index: u32, h: Held) -> bool {
+        exists|a: int| 0 <= a < self.arenas@.len()
+            && self.arenas@[a].index == index
+            && (#[trigger] self.arenas@[a].held.unheld_contains_spec(h))
+    }
+
+    /// A ledger that marks range `h` as unheld-cached in arena `index` necessarily holds `index`.
+    pub(crate) proof fn lemma_unheld_requires_holds_arena(&self, index: u32, h: Held)
+        requires
+            self.wf(),
+            self.unheld_contains_spec(index, h),
+        ensures
+            self.holds_arena_spec(index),
+    {
+        let a = choose|a: int| 0 <= a < self.arenas@.len()
+            && self.arenas@[a].index == index
+            && self.arenas@[a].held.unheld_contains_spec(h);
+        assert(at_arena(self.view(), a, index));
+    }
+
+    /// Sets or clears the per-range unheld-cached flag for the range starting at `(arena, offset)`
+    /// without changing `self.view()`.
+    pub(crate) fn set_page_unheld(&mut self, arena: u32, offset: u64, flag: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).view() == old(self).view(),
+            forall|idx: u32, h: Held| final(self).unheld_contains_spec(idx, h) ==> {
+                if idx == arena && h.offset == offset {
+                    flag && extents::is_live(h.hold)
+                } else {
+                    old(self).unheld_contains_spec(idx, h)
+                }
+            },
+            !flag ==> forall|idx: u32, h: Held| final(self).unheld_contains_spec(idx, h)
+                ==> old(self).unheld_contains_spec(idx, h) && !(idx == arena && h.offset == offset),
+    {
+        let ghost pre = self.view();
+        if let Some(p) = position(&self.arenas, arena) {
+            proof {
+                assert(self.arenas@[p as int].view() == pre.arenas[p as int]);
+                assert(arena_wf(pre.arenas[p as int].held, pre.arenas[p as int].bytes));
+            }
+            self.arenas[p].held.set_unheld(offset, flag);
+            proof {
+                let post = self.view();
+                assert(post.arenas =~= pre.arenas);
+                assert(post == pre);
+                lemma_inv_kept(pre, post);
+                assert forall|idx: u32, h: Held| self.unheld_contains_spec(idx, h) implies {
+                    if idx == arena && h.offset == offset {
+                        flag && extents::is_live(h.hold)
+                    } else {
+                        old(self).unheld_contains_spec(idx, h)
+                    }
+                } by {
+                    let a = choose|a: int| 0 <= a < self.arenas@.len()
+                        && self.arenas@[a].index == idx
+                        && self.arenas@[a].held.unheld_contains_spec(h);
+                    if a == p as int {
+                        assert(idx == arena);
+                    } else {
+                        assert(old(self).arenas@[a] == self.arenas@[a]);
+                        if idx == arena {
+                            lemma_arena_unique(pre, a, p as int, arena);
+                        }
+                    }
+                };
+            }
+        } else {
+            proof {
+                assert forall|idx: u32, h: Held| self.unheld_contains_spec(idx, h) implies idx != arena by {
+                    let a = choose|a: int| 0 <= a < self.arenas@.len()
+                        && self.arenas@[a].index == idx
+                        && self.arenas@[a].held.unheld_contains_spec(h);
+                    assert(self.arenas@[a].index != arena);
+                };
+            }
+        }
+    }
+
     /// Borrowed [`Extents`] tree of arena `index`, if this ledger holds it, allowing callers to
     /// scan leaves in place or query a tail slice without copying the full arena.
     pub(crate) fn arena_extents(&self, index: u32) -> (res: Option<&Extents>)
@@ -521,6 +605,7 @@ impl Arenas {
                     &&& ext@ == self.arena_held_spec(index)
                     &&& ordered(ext@)
                     &&& forall|i: int| 0 <= i < ext@.len() ==> held_end(#[trigger] ext@[i]) <= u64::MAX as int
+                    &&& forall|h: Held| ext.unheld_contains_spec(h) ==> self.unheld_contains_spec(index, h)
                 },
                 None => !self.holds_arena_spec(index),
             },
@@ -541,6 +626,7 @@ impl Arenas {
                     by {
                         assert(within(v.arenas[idx as int].held[i], v.arenas[idx as int].bytes));
                     };
+                    assert(self.arenas@[idx as int].index == index);
                 }
                 Some(&self.arenas[idx].held)
             },
@@ -633,11 +719,13 @@ impl Arenas {
             old(self).wf(),
         ensures
             final(self).wf(),
+            unheld_monotone(*old(self), *final(self)),
     {
         let mut outputs: Vec<Output> = Vec::new();
         while self.outputs.len() > 0
             invariant
                 self.wf(),
+                self.arenas@ == old(self).arenas@,
             decreases self.outputs.view().len(),
         {
             let ghost pre = self.view();
@@ -708,6 +796,7 @@ impl Arenas {
             old(self).outputs.wf(),
             count > 0,
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
             final(self).all_flight_pages == old(self).all_flight_pages,
@@ -767,6 +856,7 @@ impl Arenas {
                 old(self).publish_demand_counts.map_view(),
             ),
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
             final(self).all_flight_pages == old(self).all_flight_pages,
@@ -817,6 +907,7 @@ impl Arenas {
                 old(self).publish_demand_counts.map_view(),
             ),
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
             final(self).all_flight_pages == old(self).all_flight_pages,
@@ -840,6 +931,7 @@ impl Arenas {
             self.question = Question::Idle;
             while !self.pending.is_empty()
                 invariant
+                    self.arenas@ == old(self).arenas@,
                     self.outputs.wf(),
                     self.pending.wf(),
                     self.pending_publishes.wf(),
@@ -863,6 +955,7 @@ impl Arenas {
             let ghost mid = self.view();
             while !self.pending_publishes.is_empty()
                 invariant
+                    self.arenas@ == old(self).arenas@,
                     self.outputs.wf(),
                     self.pending.wf(),
                     self.pending_publishes.wf(),
@@ -907,6 +1000,7 @@ impl Arenas {
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
             final(self).all_flight_pages == old(self).all_flight_pages,
@@ -927,6 +1021,7 @@ impl Arenas {
         self.question = Question::Idle;
         while !self.pending.is_empty()
             invariant
+                self.arenas@ == old(self).arenas@,
                 self.outputs.wf(),
                 self.pending.wf(),
                 self.pending_publishes.wf(),
@@ -945,6 +1040,7 @@ impl Arenas {
         let ghost mid = self.view();
         while !self.pending_publishes.is_empty()
             invariant
+                self.arenas@ == old(self).arenas@,
                 self.outputs.wf(),
                 self.pending.wf(),
                 self.pending_publishes.wf(),
@@ -1001,6 +1097,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             ledger_state(final(self).view()) == ledger_state(old(self).view()),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         if let Some(a) = position(&self.arenas, page.arena) {
@@ -1404,6 +1501,7 @@ impl Arenas {
             s.lessee == old(self).lessee,
             forall|j: int| 0 <= j < pages@.len() ==> stated_fixity(s, #[trigger] pages@[j], fixed),
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).outputs.wf(),
             final(self).pending == old(self).pending,
             final(self).pending_publishes == old(self).pending_publishes,
@@ -1424,6 +1522,7 @@ impl Arenas {
     /// their fixity, so a move of one of them is dropped without a refusal ([`Arenas::migrated`]).
     pub(super) fn note_late(&mut self, blocks: &Vec<BlockId>)
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).view() == old(self).view(),
             final(self).outputs == old(self).outputs,
             final(self).pending == old(self).pending,
@@ -1445,6 +1544,7 @@ impl Arenas {
         while i < blocks.len()
             invariant
                 0 <= i <= blocks@.len(),
+                self.arenas@ == old(self).arenas@,
                 self.view() == old(self).view(),
                 self.outputs == old(self).outputs,
                 self.pending == old(self).pending,
@@ -1467,6 +1567,7 @@ impl Arenas {
     /// without a refusal ([`Arenas::migrated`]).
     pub(super) fn note_late_retired(&mut self, pages: &Vec<Page>)
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).view() == old(self).view(),
             final(self).outputs == old(self).outputs,
             final(self).pending == old(self).pending,
@@ -1488,6 +1589,7 @@ impl Arenas {
         while i < pages.len()
             invariant
                 0 <= i <= pages@.len(),
+                self.arenas@ == old(self).arenas@,
                 self.view() == old(self).view(),
                 self.outputs == old(self).outputs,
                 self.pending == old(self).pending,
@@ -1515,6 +1617,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::Resize { arena, bytes }),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         let ghost input = Input::Resize { arena, bytes };
@@ -1607,6 +1710,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::Lease { lessee }),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         let ghost input = Input::Lease { lessee };
@@ -1864,6 +1968,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::Pin { queue, block }),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         let ghost input = Input::Pin { queue, block };
@@ -1921,6 +2026,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::PinPages { block, pages }),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         let ghost input = Input::PinPages { block, pages };
@@ -2037,6 +2143,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::UnpinPages { block, pages }),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         let ghost input = Input::UnpinPages { block, pages };
@@ -2132,6 +2239,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::Close { client }),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         let ghost input = Input::Close { client };
@@ -2313,6 +2421,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::Instance),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         self.fresh = true;
@@ -2325,6 +2434,33 @@ impl Arenas {
     }
 }
 
+/// No `Arenas` step ever marks a range unheld-cached (`false -> true`).
+pub open spec fn unheld_monotone(pre: Arenas, post: Arenas) -> bool {
+    forall|idx: u32, h: Held|
+        post.unheld_contains_spec(idx, h) ==> pre.unheld_contains_spec(idx, h)
+}
+
+/// Transitivity of [`unheld_monotone`].
+pub(super) proof fn lemma_unheld_monotone_trans(a: Arenas, b: Arenas, c: Arenas)
+    requires
+        unheld_monotone(a, b),
+        unheld_monotone(b, c),
+    ensures
+        unheld_monotone(a, c),
+{
+    reveal(unheld_monotone);
+}
+
+/// Unchanged `arenas` trivially satisfies [`unheld_monotone`].
+pub(super) proof fn lemma_unheld_monotone_same_arenas(a: Arenas, b: Arenas)
+    requires
+        a.arenas@ == b.arenas@,
+    ensures
+        unheld_monotone(a, b),
+{
+    reveal(unheld_monotone);
+}
+
 impl Machine for Arenas {
     type Input = Input;
     type Output = Output;
@@ -2335,7 +2471,7 @@ impl Machine for Arenas {
 
     /// The step relation over the abstraction [`ArenasView`], outputs included: [`spec_take`].
     open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
-        spec_take(pre.view(), post.view(), input)
+        spec_take(pre.view(), post.view(), input) && unheld_monotone(pre, post)
     }
 
     fn take(&mut self, input: Input) {

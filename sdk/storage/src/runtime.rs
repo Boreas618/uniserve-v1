@@ -219,7 +219,7 @@ mod tests {
                 owner: OwnerId(2),
                 tables: vec![(0, 0, 3), (1, 2, 1)],
                 lender: Lender {
-                    endpoint: Some("gb200-b:29800".into()),
+                    endpoint: Some("host-b:29800".into()),
                     session: 4,
                     owner: OwnerId(7),
                 },
@@ -273,7 +273,7 @@ mod tests {
                 deadline: 123_456_789,
             },
             Request::List,
-            Request::Resize {
+            Request::SetTarget {
                 arena: 1,
                 bytes: 4096 << 20,
             },
@@ -393,6 +393,7 @@ mod tests {
             },
             Completion::Shortage {
                 owner: Some(OwnerId(3)),
+                rollback_pages: vec![page(0, 4)],
             },
             Completion::Returned { owner: OwnerId(3) },
             Completion::Owners {

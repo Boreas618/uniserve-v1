@@ -292,7 +292,7 @@ fn an_arena_shrinks_only_past_its_pages_and_grows_from_the_quota() {
     let mut fixture = Fixture::new();
     fixture.attach(1, PREFILL);
     assert_eq!(fixture.allocate(1, 0, 1), [1]);
-    let resize = |pages: u64| Request::Resize {
+    let resize = |pages: u64| Request::SetTarget {
         arena: u32::from(UNITS),
         bytes: pages * PAGE,
     };
@@ -351,7 +351,10 @@ fn a_move_s_hold_keeps_a_host_copy_until_it_is_released() {
     };
     assert_eq!(
         fixture.ask(store),
-        Some(Completion::Shortage { owner: None })
+        Some(Completion::Shortage {
+            owner: None,
+            rollback_pages: Vec::new(),
+        })
     );
     assert_eq!(fixture.pool.hold(10, &[key(7), key(8)]).len(), 2);
 
@@ -698,7 +701,7 @@ fn a_session_maps_an_arena_another_holds_and_answers_for_it_once_it_takes_the_le
     let refused = Some(Completion::Refused {
         cause: Cause::Class,
     });
-    let resize = Request::Resize {
+    let resize = Request::SetTarget {
         arena: u32::from(UNITS),
         bytes: 5 * PAGE,
     };
@@ -769,7 +772,8 @@ fn a_lease_withdraws_the_previous_lessee_s_question() {
             QUEUE,
             step,
             Completion::Shortage {
-                owner: Some(OwnerId(1))
+                owner: Some(OwnerId(1)),
+                rollback_pages: Vec::new(),
             }
         )),
         "{completions:?}"
@@ -2120,7 +2124,7 @@ fn dual_arena_context_class_opens_both_regions_in_one_ledger_and_resizes_indepen
     pool.take(
         q,
         RequestId(2),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: ro_bytes,
         },
@@ -2134,7 +2138,7 @@ fn dual_arena_context_class_opens_both_regions_in_one_ledger_and_resizes_indepen
     pool.take(
         q,
         RequestId(3),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw_num),
             bytes: rw_bytes,
         },
@@ -2210,7 +2214,7 @@ fn dual_arena_pool(
         pool.take(
             q,
             RequestId(1),
-            Request::Resize {
+            Request::SetTarget {
                 arena: u32::from(rw_num),
                 bytes: u64::from(rw_initial_units) * PAGE,
             },
@@ -2230,7 +2234,7 @@ fn dual_arena_pool(
         pool.take(
             q,
             RequestId(2),
-            Request::Resize {
+            Request::SetTarget {
                 arena: u32::from(ro_num),
                 bytes: u64::from(ro_initial_units) * PAGE,
             },
@@ -2250,7 +2254,7 @@ fn dual_arena_pool(
 }
 
 /// In dual-arena mode (`[rw, ro]`), `Commit` of a non-trial paged block publishes it asynchronously
-/// into `ro` via `Move` and frees its source page in `rw`; `Pin` hits from `ro`; `evict_past(ro)`
+/// into `ro` via `Move` and frees its source page in `rw`; `Pin` hits from `ro`; `SetTarget(ro)`
 /// reclaims published blocks living in `ro` so `ro` shrinks cleanly; and `trial: true` blocks stay
 /// isolated in `rw` until `commit_update` promotes and publishes them.
 #[test]
@@ -2385,7 +2389,7 @@ fn dual_arena_commit_publishes_to_immutable_frees_mutable_and_isolates_trial() {
     );
 
     // Detach both owners so only cache holds key(42), then shrink `ro` below offset PAGE:
-    // `evict_past(ro, PAGE)` must find and evict the published block even though `paged.arena == rw`.
+    // `SetTarget(ro, PAGE)` must find and evict the published block even though `paged.arena == rw`.
     for (rid, owner) in [(15, OwnerId(1)), (16, OwnerId(2))] {
         pool.take(
             q,
@@ -2400,7 +2404,7 @@ fn dual_arena_commit_publishes_to_immutable_frees_mutable_and_isolates_trial() {
     pool.take(
         q,
         RequestId(17),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: PAGE,
         },
@@ -2525,7 +2529,7 @@ fn dual_arena_unpublished_retries_on_resize_and_freed() {
     pool.take(
         q,
         RequestId(13),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: PAGE,
         },
@@ -2624,7 +2628,7 @@ fn dual_arena_shared_quota_enforces_cap_persists_image_and_conserves_segments() 
     pool.take(
         q,
         RequestId(10),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: 6 * PAGE,
         },
@@ -2642,7 +2646,7 @@ fn dual_arena_shared_quota_enforces_cap_persists_image_and_conserves_segments() 
     pool.take(
         q,
         RequestId(11),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: PAGE,
         },
@@ -2657,7 +2661,7 @@ fn dual_arena_shared_quota_enforces_cap_persists_image_and_conserves_segments() 
     pool.take(
         q,
         RequestId(12),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw_num),
             bytes: 6 * PAGE,
         },
@@ -2673,7 +2677,7 @@ fn dual_arena_shared_quota_enforces_cap_persists_image_and_conserves_segments() 
         pool.take(
             q,
             RequestId(rid),
-            Request::Resize {
+            Request::SetTarget {
                 arena: u32::from(arena),
                 bytes: 0,
             },
@@ -2896,7 +2900,7 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
     pool.take(
         q2,
         RequestId(2),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(units_reg),
             bytes: 8 * PAGE,
         },
@@ -2943,7 +2947,7 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
     pool.take(
         q2,
         RequestId(3),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(units_reg),
             bytes: 8 * PAGE,
         },
@@ -3056,14 +3060,14 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
     pool.check().unwrap();
 }
 
-/// Authoritative tail-reclaim queries (`running_reach`, `tail_unheld_blocks`,
-/// `plan_tail_reclaim`, `reclaimable_tail_order`) never cut below pinned active/retired/moving
-/// ranges (`NoReclaimBelowReach`) and always prioritize unpinned retained read-only cache before
+/// Authoritative tail-reclaim queries (`running_reach`, `safe_reclaim_bound`,
+/// `reclaimable_tail_order`) never cut below pinned active/retired/moving ranges
+/// (`NoReclaimBelowReach`) and always prioritize unpinned retained read-only cache before
 /// writable workspace (`NoReclaimRwBeforeRoUnpinned`).
 #[test]
 fn authoritative_tail_reclaim_respects_running_reach_and_orders_ro_before_rw() {
     use crate::buffer_pool::{
-        TailReclaimEntry, allows_switch_reclaim_bound, reclaimable_tail_order,
+        TailReclaimEntry, allows_switch_reclaim_bound, reclaimable_tail_order, safe_reclaim_bound,
     };
 
     let mut fixture = paged_fixture();
@@ -3097,19 +3101,11 @@ fn authoritative_tail_reclaim_respects_running_reach_and_orders_ro_before_rw() {
 
     assert_eq!(fixture.pool.region_reach(UNITS), 4 * PAGE);
     assert_eq!(fixture.pool.running_reach(UNITS), 3 * PAGE);
-
-    let plan = fixture.pool.plan_tail_reclaim(UNITS, true, PAGE);
-    assert_eq!(plan.reach_bytes, 4 * PAGE);
-    assert_eq!(plan.running_reach_bytes, 3 * PAGE);
     assert_eq!(
-        plan.safe_bound_bytes,
+        safe_reclaim_bound(fixture.pool.running_reach(UNITS), PAGE),
         3 * PAGE,
-        "safe_bound_bytes must never drop below running_reach (NoReclaimBelowReach)"
+        "safe_reclaim_bound must never drop below running_reach (NoReclaimBelowReach)"
     );
-
-    let tail_unheld = fixture.pool.tail_unheld_blocks(UNITS, 3 * PAGE);
-    assert_eq!(tail_unheld.len(), 1);
-    assert_eq!(tail_unheld[0].1, key(20));
 
     // Ordering: retained RO with releasable bytes (unpinned first, then pinned) strictly precedes
     // local RW workspace (`NoReclaimRwBeforeRoReleasable`).
@@ -3236,7 +3232,7 @@ fn dual_arena_resize_delivers_resized_strictly_before_retry_allocate() {
     pool.take(
         q,
         RequestId(13),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: PAGE,
         },
@@ -3333,7 +3329,7 @@ fn dual_arena_three_epoch_same_layout_handoff_isolates_private_rw_and_preserves_
     pool.take(
         q1,
         RequestId(1),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw_num),
             bytes: 3 * PAGE,
         },
@@ -3345,7 +3341,7 @@ fn dual_arena_three_epoch_same_layout_handoff_isolates_private_rw_and_preserves_
     pool.take(
         q1,
         RequestId(2),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: PAGE,
         },
@@ -3596,7 +3592,7 @@ fn dual_arena_three_epoch_same_layout_handoff_isolates_private_rw_and_preserves_
     pool.take(
         q2,
         RequestId(25),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: 2 * PAGE,
         },
@@ -3614,7 +3610,7 @@ fn dual_arena_three_epoch_same_layout_handoff_isolates_private_rw_and_preserves_
     pool.take(
         q2,
         RequestId(26),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw_num2),
             bytes: 2 * PAGE,
         },
@@ -3662,7 +3658,7 @@ fn dual_arena_three_epoch_same_layout_handoff_isolates_private_rw_and_preserves_
     pool.take(
         q3,
         RequestId(31),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: 3 * PAGE,
         },
@@ -3674,7 +3670,7 @@ fn dual_arena_three_epoch_same_layout_handoff_isolates_private_rw_and_preserves_
     pool.take(
         q3,
         RequestId(32),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw_num3),
             bytes: 2 * PAGE,
         },
@@ -3777,7 +3773,7 @@ fn dual_arena_defect_g_epoch_private_rw_isolates_reach_resize_take_and_snapshot(
     pool.take(
         q1,
         RequestId(1),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw1),
             bytes: 96 * PAGE,
         },
@@ -3789,7 +3785,7 @@ fn dual_arena_defect_g_epoch_private_rw_isolates_reach_resize_take_and_snapshot(
     pool.take(
         q1,
         RequestId(2),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro),
             bytes: 4 * PAGE,
         },
@@ -3899,7 +3895,7 @@ fn dual_arena_defect_g_epoch_private_rw_isolates_reach_resize_take_and_snapshot(
     pool.take(
         q2,
         RequestId(21),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw2),
             bytes: 12 * PAGE,
         },
@@ -4126,7 +4122,7 @@ fn dual_arena_immutable_cache_survives_sole_session_end_and_relaunch_pin() {
     pool.take(
         q1,
         RequestId(1),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw_num),
             bytes: 3 * PAGE,
         },
@@ -4138,7 +4134,7 @@ fn dual_arena_immutable_cache_survives_sole_session_end_and_relaunch_pin() {
     pool.take(
         q1,
         RequestId(2),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: PAGE,
         },
@@ -4311,7 +4307,7 @@ fn dual_arena_immutable_cache_survives_sole_session_end_and_relaunch_pin() {
     pool.take(
         q2,
         RequestId(23),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: 2 * PAGE,
         },
@@ -4329,7 +4325,7 @@ fn dual_arena_immutable_cache_survives_sole_session_end_and_relaunch_pin() {
     pool.take(
         q2,
         RequestId(24),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw2_num),
             bytes: 2 * PAGE,
         },
@@ -4444,7 +4440,7 @@ fn dual_arena_unnamed_immutable_shrinks_and_closes_when_reclaim_withdraws_segmen
     pool.take(
         q1,
         RequestId(1),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw_num),
             bytes: 2 * PAGE,
         },
@@ -4453,7 +4449,7 @@ fn dual_arena_unnamed_immutable_shrinks_and_closes_when_reclaim_withdraws_segmen
     pool.take(
         q1,
         RequestId(2),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: 2 * PAGE,
         },
@@ -4607,7 +4603,7 @@ fn dual_arena_host_load_publishes_to_immutable_arena_and_keeps_trial_isolated() 
     pool.take(
         q1,
         RequestId(1),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw_num),
             bytes: 4 * PAGE,
         },
@@ -4619,7 +4615,7 @@ fn dual_arena_host_load_publishes_to_immutable_arena_and_keeps_trial_isolated() 
     pool.take(
         q1,
         RequestId(2),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: 2 * PAGE,
         },
@@ -4915,7 +4911,7 @@ fn dual_arena_host_load_publishes_to_immutable_arena_and_keeps_trial_isolated() 
     pool.take(
         q2,
         RequestId(20),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(opened2[0].0),
             bytes: 2 * PAGE,
         },
@@ -5025,7 +5021,7 @@ fn dual_arena_cross_ledger_compaction_and_retry_unpublished_never_orphans_ro_pag
     pool.take(
         q1,
         RequestId(1),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw_num),
             bytes: 2 * PAGE,
         },
@@ -5037,7 +5033,7 @@ fn dual_arena_cross_ledger_compaction_and_retry_unpublished_never_orphans_ro_pag
     pool.take(
         q1,
         RequestId(2),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: PAGE,
         },
@@ -5243,7 +5239,7 @@ fn dual_arena_cross_ledger_compaction_and_retry_unpublished_never_orphans_ro_pag
     pool.take(
         q1,
         RequestId(9),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: 0,
         },
@@ -5304,7 +5300,7 @@ fn dual_arena_retry_unpublished_defers_while_rw_compaction_in_flight() {
     pool.take(
         q1,
         RequestId(1),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw_num),
             bytes: 3 * PAGE,
         },
@@ -5313,7 +5309,7 @@ fn dual_arena_retry_unpublished_defers_while_rw_compaction_in_flight() {
     pool.take(
         q1,
         RequestId(2),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: PAGE,
         },
@@ -5528,7 +5524,7 @@ fn dual_arena_retry_unpublished_defers_while_rw_compaction_in_flight() {
     pool.take(
         q1,
         RequestId(9),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: 0,
         },
@@ -5610,7 +5606,7 @@ fn dual_arena_large_unpublished_compaction_and_retry_is_linear_and_lossless() {
     pool.take(
         q1,
         rid,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw_num),
             bytes: rw_bytes,
         },
@@ -5623,7 +5619,7 @@ fn dual_arena_large_unpublished_compaction_and_retry_is_linear_and_lossless() {
     pool.take(
         q1,
         rid,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: PAGE,
         },
@@ -5790,7 +5786,7 @@ fn dual_arena_large_unpublished_compaction_and_retry_is_linear_and_lossless() {
     pool.take(
         q1,
         rid,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: ro_grown_bytes,
         },
@@ -5862,7 +5858,7 @@ fn dual_arena_large_unpublished_compaction_and_retry_is_linear_and_lossless() {
     pool.take(
         q1,
         rid,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: 0,
         },
@@ -5945,7 +5941,7 @@ fn dual_arena_same_layout_owners_partitions_published_ro_from_private_rw() {
     pool.take(
         q1,
         r,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw1),
             bytes: 16 * PAGE,
         },
@@ -5958,7 +5954,7 @@ fn dual_arena_same_layout_owners_partitions_published_ro_from_private_rw() {
     pool.take(
         q1,
         r,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro),
             bytes: 2 * PAGE,
         },
@@ -6116,7 +6112,7 @@ fn dual_arena_same_layout_owners_partitions_published_ro_from_private_rw() {
     pool.take(
         q2,
         r,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw2),
             bytes: 8 * PAGE,
         },
@@ -6320,7 +6316,7 @@ fn snapshot_persists_unpublished_retries_and_canonical_order() {
     resumed.take(
         q,
         RequestId(13),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: PAGE,
         },
@@ -6365,8 +6361,8 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     const STATE: u8 = 2;
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(17, 17),
-        "snapshot format must remain v17 (single-source pin reconstruction)"
+        crate::storage::Versions::new(18, 18),
+        "snapshot format must be v18 (declarative Region.target_units + single-source pin reconstruction)"
     );
 
     let mut layout = paged_layout(vec![stated(
@@ -6420,7 +6416,7 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     pool.take(
         q,
         RequestId(1),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw_num),
             bytes: 8 * PAGE,
         },
@@ -6429,7 +6425,7 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     pool.take(
         q,
         RequestId(2),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: 4 * PAGE,
         },
@@ -6803,7 +6799,7 @@ fn dual_arena_freed_retry_unpublished_is_bounded_and_defers_to_pending_migrate()
     pool.take(
         q,
         rid,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: 8 * PAGE,
         },
@@ -6979,7 +6975,7 @@ fn bounded_end_dual_arena_preserves_published_ro_hides_unpublished_rw_and_drains
     pool.take(
         q2,
         next_req2(),
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(rw2_num),
             bytes: 200 * PAGE,
         },

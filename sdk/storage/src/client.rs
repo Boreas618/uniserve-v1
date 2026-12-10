@@ -96,7 +96,7 @@ impl Client {
         for candidate in address.to_socket_addrs()? {
             match std::net::TcpStream::connect_timeout(&candidate, RESPONSE) {
                 Ok(stream) => {
-                    enable_keepalive(&stream);
+                    let _ = service::keep_alive(&stream, service::Liveness::DEAD_PEER);
                     return Self::open(Connection::new(stream)?, role, Some(secret));
                 }
                 Err(error) => refused = Some(error),
@@ -1017,28 +1017,6 @@ impl Client {
         }
     }
 
-    /// See [`Request::Tail`]: reads the authoritative reach, running reach, and unheld cached keys
-    /// strictly past `bound_bytes` for device region `region` from the buffer pool.
-    pub fn tail(&mut self, region: String, bound_bytes: u64) -> Result<(u64, u64, Vec<Key>)> {
-        match self
-            .request(
-                &Request::Tail {
-                    region,
-                    bound_bytes,
-                },
-                &[],
-            )?
-            .0
-        {
-            Response::Tail {
-                reach_bytes,
-                running_reach_bytes,
-                unheld_keys,
-            } => Ok((reach_bytes, running_reach_bytes, unheld_keys)),
-            other => Err(unexpected("tail", &other)),
-        }
-    }
-
     /// See [`Request::HostPart`]: part `part` (the rank's index in its
     /// worker group) of the host region `region`, `bytes` of every unit.
     /// Returns the part's units and its memfd.
@@ -1553,17 +1531,6 @@ pub enum Wait<T> {
     Interrupted,
     /// The deadline passed first.
     TimedOut,
-}
-
-/// Enables TCP keepalive on a remote Storage Server connection so a dead or rebooted peer
-/// closes the socket within ~30 s instead of hanging an active transfer wait indefinitely.
-fn enable_keepalive(stream: &std::net::TcpStream) {
-    use rustix::net::sockopt;
-
-    let _ = sockopt::set_socket_keepalive(stream, true);
-    let _ = sockopt::set_tcp_keepidle(stream, Duration::from_secs(15));
-    let _ = sockopt::set_tcp_keepintvl(stream, Duration::from_secs(5));
-    let _ = sockopt::set_tcp_keepcnt(stream, 3);
 }
 
 /// The next message from the server, waiting until `deadline` (unbounded for `None`).

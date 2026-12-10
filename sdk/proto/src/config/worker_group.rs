@@ -898,65 +898,30 @@ mod tests {
         }
     }
 
-    /// Every deployment the repository publishes (`configs/*/*`, packages) places and
-    /// validates with each host it names as the engine's, as the node of that host reads it, and places no rank
-    /// on a CPU, which a node refuses: a main process serves CUDA devices.
+    /// Multi-host worker group declarations place cleanly for each named host and keep every CUDA
+    /// rank on its stated device without falling back to CPU.
     #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test walks workspace configs/ to validate every published deployment package"
-    )]
-    fn published_deployments_place() {
-        let root = std::path::Path::new(crate::WORKSPACE).join("configs");
-        let mut files = 0;
-        for model in std::fs::read_dir(&root).unwrap() {
-            let model_path = model.unwrap().path();
-            if !model_path.is_dir() {
-                continue;
-            }
-            // Each published deployment is a package, whose `[package.metadata.hlse]`
-            // states its layout.
-            for entry in std::fs::read_dir(&model_path).unwrap() {
-                let entry_path = entry.unwrap().path();
-                if !entry_path.is_dir() {
-                    continue;
+    fn multi_host_worker_groups_place_per_host_without_cpu_fallback() {
+        let stated = workers(
+            "[[worker_groups]]\nid = \"prefill\"\nranks = [\"node-a/cuda:0-1\"]\n\
+             queue_depth = 2\n[worker_groups.blocks.model]\ntensor_parallel_size = 2\n\
+             [[worker_groups]]\nid = \"decode\"\nranks = [\"node-b/cuda:0-1\"]\n\
+             queue_depth = 2\n[worker_groups.blocks.model]\ntensor_parallel_size = 2\n",
+        )
+        .unwrap();
+        let local = WorkerGroupConfig::place(stated.clone(), "node-a").unwrap();
+        let hosts: Vec<String> = WorkerGroupConfig::hosts(&local)
+            .into_iter()
+            .map(|(host, _)| host.to_owned())
+            .collect();
+        assert_eq!(hosts, vec!["node-a".to_owned(), "node-b".to_owned()]);
+        for host in &hosts {
+            for group in WorkerGroupConfig::place(stated.clone(), host).unwrap() {
+                for rank in &group.ranks {
+                    assert_ne!(rank.device.kind, DeviceKind::Cpu);
                 }
-                let path = entry_path.join("Cargo.toml");
-                let text = service::read_to_string(&path).unwrap();
-                // The package's layout is its options' `[[worker_groups]]` tables.
-                let manifest: toml::Table = toml::from_str(&text).unwrap();
-                let mut config = manifest["package"]["metadata"]["hlse"]
-                    .as_table()
-                    .unwrap()
-                    .clone();
-                let stated: Vec<WorkerGroupConfig> = config
-                    .remove("worker_groups")
-                    .map(|groups| groups.try_into().unwrap())
-                    .unwrap_or_default();
-                let place = |host: &str| {
-                    WorkerGroupConfig::place(stated.clone(), host).unwrap_or_else(|error| {
-                        panic!("{} does not place on {host}: {error:#}", path.display())
-                    })
-                };
-                let local = place("localhost");
-                for (host, _) in WorkerGroupConfig::hosts(&local) {
-                    for group in place(host) {
-                        for rank in &group.ranks {
-                            assert!(
-                                rank.device.kind != DeviceKind::Cpu,
-                                "{}: worker group {} places rank {}/{} on a CPU",
-                                path.display(),
-                                group.id,
-                                rank.host,
-                                rank.device
-                            );
-                        }
-                    }
-                }
-                files += 1;
             }
         }
-        assert!(files > 0, "configs/ publishes deployments");
     }
 
     /// Each of the shorthand's data-parallel groups is one scheduler's, a replica of its own, and

@@ -170,9 +170,16 @@ fn function_flags(function: &str) -> u8 {
 // ---------------------------------------------------------------------------
 
 /// Default decode/verification row sizes when `cuda_graph_config.decode_batch_sizes` is omitted:
-/// dense small batches kept exact, then strides of eight up to 128.
+/// a compact power-of-two ladder `[1, 2, 4, 8, 16, 32, 64, 128]` avoiding dense graph explosion.
 pub fn default_decode_rows() -> Vec<u32> {
-    (1..=32).chain((40..=128).step_by(8)).collect()
+    (0..=7).map(|exp| 1u32 << exp).collect()
+}
+
+/// Default prefill token sizes when `cuda_graph_config.prefill_token_sizes` is omitted: compact
+/// power-of-two hot ladder `[16, 32, 64, 128, 256, 512]`. Larger compute-bound prefills execute
+/// eagerly rather than multiplying graph memory.
+pub fn default_prefill_tokens() -> Vec<u32> {
+    (4..=9).map(|exp| 1u32 << exp).collect()
 }
 
 /// The microbatches of each shape of an expert union: two for a shape whose rows continue from
@@ -187,37 +194,14 @@ fn microbatches(bucket: &Bucket, split_rows: u32) -> u32 {
     }
 }
 
-/// Default prefill token sizes when `cuda_graph_config.prefill_token_sizes` is omitted:
-/// geometric progression from 4 up to 16384.
-pub fn default_prefill_tokens() -> Vec<u32> {
-    vec![
-        4, 8, 16, 32, 64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288,
-        16384,
-    ]
-}
-
-/// Row buckets for prefill graphs up to `rows` rows: powers of two from 8, then `rows`.
-pub fn prefill_row_buckets(rows: u32) -> Vec<u32> {
-    let mut buckets = Vec::new();
-    let mut size = 8;
-    while 2 * size <= rows {
-        buckets.push(size);
-        size *= 2;
-    }
-    if rows > 0 {
-        buckets.push(rows);
-    }
-    buckets
-}
-
 /// Plans buckets for `functions` within `limits` using `opts`, an expert union's decode and
 /// verification shapes of at least `split_rows` rows cut into two microbatches (`u32::MAX` cuts
 /// none).
 ///
-/// This is the bucket ladder every runner of the SDK plans ([`GraphRunner`], [`EagerRunner`] and
-/// the built-in package's runner): the base executes an eager step at the smallest planned shape
-/// that holds it, so a runner that executes a step launches the kernels at the shape a graph
-/// runner replays, and both compute the same values.
+/// Decode/verify buckets use the compact geometric row ladder; prefill buckets use one
+/// row-bounded bucket per token tier (`requests = max_decode_rows.min(tokens)`) instead of a
+/// row×token Cartesian product, keeping hot graph capture sets small while large prefills execute
+/// eagerly on demand.
 ///
 /// When `functions` is empty, defaults to the standard causal-LM functions (`["verify", "prefill"]`
 /// when speculating with `opts.drafts > 0`, otherwise `["decode", "prefill"]`).
@@ -249,7 +233,12 @@ pub fn plan_buckets(
     decode_rows.retain(|&size| size > 0 && size <= limits.requests);
     prefill_tokens.retain(|&size| size > 0 && size <= limits.tokens);
 
-    let max_decode_rows = decode_rows.iter().copied().max().unwrap_or(0);
+    let max_decode_rows = decode_rows
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(limits.requests)
+        .min(limits.requests);
     let mut base = Vec::new();
 
     for &function in functions {
@@ -282,8 +271,9 @@ pub fn plan_buckets(
                 }
             }
             "prefill" => {
-                for rows in prefill_row_buckets(max_decode_rows) {
+                if max_decode_rows > 0 {
                     for &tokens in &prefill_tokens {
+                        let rows = max_decode_rows.min(tokens).max(1);
                         base.push(Bucket {
                             function: "prefill".into(),
                             tokens: tokens.max(rows),
@@ -508,14 +498,14 @@ mod tests {
             .filter(|b| b.function.as_ref() == "decode")
             .map(|b| b.requests)
             .collect();
-        assert_eq!(decode_rows, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(decode_rows, vec![1, 2, 4, 8]);
 
-        let prefill_tokens: BTreeSet<u32> = planned
+        let prefill_buckets: Vec<(u32, u32)> = planned
             .iter()
             .filter(|b| b.function.as_ref() == "prefill")
-            .map(|b| b.tokens)
+            .map(|b| (b.requests, b.tokens))
             .collect();
-        assert_eq!(prefill_tokens, BTreeSet::from([8, 16, 32, 64]));
+        assert_eq!(prefill_buckets, vec![(8, 16), (8, 32), (8, 64)]);
     }
 
     #[test]
