@@ -48,11 +48,7 @@ TypeOKLc ==
     /\ phase \in {"steady", "preparing", "trial"}
     /\ nextGen \in 0..MaxGen
     /\ keptGen \in 0..MaxGen
-    /\ examined \in SUBSET Buckets
-    /\ pending \in SUBSET Buckets
-    /\ switched \in SUBSET Buckets
-    /\ held \in SUBSET Buckets
-    /\ unexamined \in SUBSET Buckets
+    /\ role \in [Buckets -> BucketRoles]
     /\ active \in SUBSET (Buckets \X (1..MaxGen))
     /\ evictedUnexamined \in SUBSET (Buckets \X (1..MaxGen))
 
@@ -113,19 +109,12 @@ LcIndInv ==
     /\ TypeOKLc
     /\ (phase = "steady" =>
           /\ nextGen = 0 /\ keptGen = 0
-          /\ examined = {} /\ pending = {} /\ switched = {} /\ held = {} /\ unexamined = {})
+          /\ \A b \in Buckets : role[b] = "none")
     /\ (phase = "preparing" =>
-          /\ nextGen \in 1..MaxGen /\ nextGen > serving /\ keptGen = 0
-          /\ held = {}
-          /\ pending \subseteq examined
-          /\ switched \subseteq examined
-          /\ switched \cap pending = {}
-          /\ unexamined \cap examined = {})
+          /\ nextGen \in 1..MaxGen /\ nextGen > serving /\ keptGen = 0)
     /\ (phase = "trial" =>
           /\ nextGen = 0 /\ keptGen \in 1..MaxGen /\ keptGen < serving
-          /\ examined = {} /\ switched = {}
-          /\ pending \subseteq held
-          /\ unexamined \cap held = {})
+          /\ \A b \in Buckets : role[b] # "switched")
     /\ \A x \in active :
           \/ (phase = "steady" /\ x[2] <= serving)
           \/ (phase = "preparing" /\ (x[2] <= serving \/ x[2] = nextGen))
@@ -207,7 +196,7 @@ LEMMA InitImpliesIndInv == Init => IndInv
     <2> QED
       BY <2>1, Assumptions DEF Init, LeaseIndInv, TypeOKLease, Sizes, Items
   <1>2. LcIndInv
-    BY Assumptions DEF Init, LcIndInv, TypeOKLc, Sizes
+    BY Assumptions DEF Init, LcIndInv, TypeOKLc, Sizes, BucketRoles
   <1>3. CapIndInv
     <2>1. IF CaptureGens = {} THEN TRUE
           ELSE (CHOOSE g \in CaptureGens : \A g2 \in CaptureGens : g <= g2) \in CaptureGens
@@ -259,7 +248,7 @@ LEMMA IndInvImpliesSafety == IndInv => Safety
   <1>2. NoUnmappedUse /\ RetargetLeaseInherited
     BY DEF IndInv, LeaseIndInv, NoUnmappedUse, RetargetLeaseInherited, Addressable
   <1>3. UnexaminedNeverServedAsTrial
-    BY Assumptions DEF IndInv, LcIndInv, TypeOKLc, UnexaminedNeverServedAsTrial, LcChosen, Design
+    BY Assumptions DEF IndInv, LcIndInv, TypeOKLc, UnexaminedNeverServedAsTrial, LcChosen, LcComputesAt, Design, BucketRoles
   <1>4. UnexaminedEvictedOnCommit /\ PendingEmptyBeforeCommit
     BY DEF IndInv, LcIndInv, UnexaminedEvictedOnCommit, PendingEmptyBeforeCommit
   <1>5. NoStaleInstallAfterCancel /\ NoUnmapWhileCaptureHoldsLease /\ RenewPreemptsColdCapture
@@ -493,7 +482,7 @@ LEMMA LcPreparePreserves ==
   ASSUME IndInv, NEW n \in 1..MaxGen, NEW E \in SUBSET Buckets, LcPrepare(n, E)
   PROVE  IndInv'
   <1>1. LcIndInv'
-    BY DEF IndInv, LcIndInv, TypeOKLc, LcPrepare
+    BY DEF IndInv, LcIndInv, TypeOKLc, BucketRoles, LcPrepare
   <1>2. LeaseIndInv' /\ CapIndInv' /\ GateIndInv'
     BY FrameLease, FrameCap, FrameGate DEF IndInv, LcPrepare
   <1> QED
@@ -503,7 +492,7 @@ LEMMA LcInstallBgPreserves ==
   ASSUME IndInv, NEW b \in Buckets, NEW g \in 1..MaxGen, LcInstallBg(b, g)
   PROVE  IndInv'
   <1>1. LcIndInv'
-    BY DEF IndInv, LcIndInv, TypeOKLc, LcInstallBg
+    BY DEF IndInv, LcIndInv, TypeOKLc, BucketRoles, LcInstallBg
   <1>2. LeaseIndInv' /\ CapIndInv' /\ GateIndInv'
     BY FrameLease, FrameCap, FrameGate DEF IndInv, LcInstallBg
   <1> QED
@@ -513,7 +502,7 @@ LEMMA LcInstallOnDemandPreserves ==
   ASSUME IndInv, NEW b \in Buckets, NEW g \in 1..MaxGen, LcInstallOnDemand(b, g)
   PROVE  IndInv'
   <1>1. LcIndInv'
-    BY DEF IndInv, LcIndInv, TypeOKLc, LcInstallOnDemand
+    BY DEF IndInv, LcIndInv, TypeOKLc, BucketRoles, LcInstallOnDemand
   <1>2. LeaseIndInv' /\ CapIndInv' /\ GateIndInv'
     BY FrameLease, FrameCap, FrameGate DEF IndInv, LcInstallOnDemand
   <1> QED
@@ -523,7 +512,7 @@ LEMMA LcSwitchBucketPreserves ==
   ASSUME IndInv, NEW b \in Buckets, LcSwitchBucket(b)
   PROVE  IndInv'
   <1>1. LcIndInv'
-    BY DEF IndInv, LcIndInv, TypeOKLc, LcSwitchBucket
+    BY DEF IndInv, LcIndInv, TypeOKLc, BucketRoles, LcSwitchBucket
   <1>2. LeaseIndInv' /\ CapIndInv' /\ GateIndInv'
     BY FrameLease, FrameCap, FrameGate DEF IndInv, LcSwitchBucket
   <1> QED
@@ -533,7 +522,7 @@ LEMMA LcSwitchPreserves ==
   ASSUME IndInv, LcSwitch
   PROVE  IndInv'
   <1>1. LcIndInv'
-    BY DEF IndInv, LcIndInv, TypeOKLc, LcSwitch
+    BY DEF IndInv, LcIndInv, TypeOKLc, BucketRoles, LcSwitch
   <1>2. LeaseIndInv' /\ CapIndInv' /\ GateIndInv'
     BY FrameLease, FrameCap, FrameGate DEF IndInv, LcSwitch
   <1> QED
@@ -543,7 +532,7 @@ LEMMA LcCommitPreserves ==
   ASSUME IndInv, LcCommit
   PROVE  IndInv'
   <1>1. LcIndInv'
-    BY Assumptions DEF IndInv, LcIndInv, TypeOKLc, LcCommit, Design
+    BY Assumptions DEF IndInv, LcIndInv, TypeOKLc, BucketRoles, LcCommit, Design
   <1>2. LeaseIndInv' /\ CapIndInv' /\ GateIndInv'
     BY FrameLease, FrameCap, FrameGate DEF IndInv, LcCommit
   <1> QED
@@ -553,7 +542,7 @@ LEMMA LcRollbackPreserves ==
   ASSUME IndInv, LcRollback
   PROVE  IndInv'
   <1>1. LcIndInv'
-    BY Assumptions DEF IndInv, LcIndInv, TypeOKLc, LcRollback, Sizes
+    BY Assumptions DEF IndInv, LcIndInv, TypeOKLc, BucketRoles, LcRollback, Sizes
   <1>2. LeaseIndInv' /\ CapIndInv' /\ GateIndInv'
     BY FrameLease, FrameCap, FrameGate DEF IndInv, LcRollback
   <1> QED
