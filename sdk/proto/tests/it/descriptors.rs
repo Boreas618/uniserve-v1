@@ -68,7 +68,7 @@ fn host_control_spawn_epoch_carries_sealed_launch_memfd_and_acks() {
     let hello: process::FromHost = daemon.recv(Duration::from_secs(5)).unwrap().unwrap();
     match hello.kind {
         Some(from_host::Kind::Hello(hello)) => {
-            assert_eq!(hello.newest, proto::EPOCH_SLOTS);
+            assert_eq!(hello.newest, proto::ENGINE_INTERFACE.newest());
             assert_eq!(hello.initial_engine, 1);
             assert_eq!(hello.build, proto::ENGINE_BUILD);
         }

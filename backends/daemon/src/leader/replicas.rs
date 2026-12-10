@@ -14,10 +14,10 @@ use tracing::{info, warn};
 
 use super::replay_buffer::ReplayBuffer;
 use super::replica::{Adapter, AdapterSelection, Replica, Slot};
-use super::wal::{Router, Target, Wal};
+use super::wal::{ActiveGenerationRequest, Router, Target, Wal};
 use crate::config::Config;
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, EngineState, SubmitError};
-use crate::engine::hold::HoldChanges;
+use crate::engine::hold::{HoldChanges, RequestHold};
 use crate::epoch::Epochs;
 use crate::observation::record::Recorder;
 use crate::updates::UpdateError;
@@ -150,6 +150,12 @@ pub(crate) struct Replicas {
     /// The next waiter number ([`Self::route`]): each request the deployment's schedule is asked
     /// to route takes one, under which the router counts its wait for a route.
     waiters: AtomicU64,
+    /// Monotonic counter incremented before each committed program swap re-evaluation so in-flight
+    /// submissions detect racing swaps with a single lock-free atomic read and stale swaps abort.
+    program_epoch: AtomicU64,
+    /// Serializes post-swap `Wal` transfer updates and `EngineOp::SetTransfer` dispatches so
+    /// back-to-back program swaps can never reorder `SetTransfer` across engines.
+    reevaluate_fence: tokio::sync::Mutex<()>,
     /// The part share of the epoch update in flight, while its targets serve beside the replicas
     /// they replace ([`Split`]).
     split: std::sync::Mutex<Option<Split>>,
@@ -239,6 +245,8 @@ impl Replicas {
                 epochs,
                 held: AtomicUsize::new(0),
                 waiters: AtomicU64::new(1),
+                program_epoch: AtomicU64::new(0),
+                reevaluate_fence: tokio::sync::Mutex::new(()),
                 split: std::sync::Mutex::new(None),
                 wal,
                 replay_buffer,
@@ -506,21 +514,6 @@ impl Replicas {
         mut prefill_slot: Option<(u32, u32)>,
         mut decode_slot: Option<(u32, u32)>,
     ) -> Result<(Arc<Replica>, Target), SubmitError> {
-        let candidates_of = |replicas: Vec<Arc<Replica>>| -> Vec<Candidate> {
-            replicas
-                .iter()
-                .flat_map(|replica| {
-                    replica
-                        .scheduler_slots()
-                        .into_iter()
-                        .map(|(scheduler, slot)| Candidate {
-                            replica: Arc::clone(replica),
-                            scheduler,
-                            slot,
-                        })
-                })
-                .collect()
-        };
         // While an epoch update's targets take a part of the new requests, this request goes to
         // one side ([`Replicas::excluded`]): a route the schedule chose on the other side is
         // decided again by the schedule over this side's schedulers.
@@ -546,7 +539,7 @@ impl Replicas {
                 .filter_map(|replica| replica.client())
                 .map(|client| client.completions())
                 .collect();
-            let candidates = candidates_of(serving);
+            let candidates = candidates_of(&serving);
             let find = |pair: (u32, u32)| {
                 candidates
                     .iter()
@@ -572,6 +565,230 @@ impl Replicas {
         }
     }
 
+    /// Current monotonic program-swap epoch (lock-free hot-path read for `Leader::submit_routed`).
+    pub(super) fn program_epoch(&self) -> u64 {
+        self.program_epoch.load(Ordering::Acquire)
+    }
+
+    /// Advances the monotonic program-swap epoch on commit before snapshotting active WAL entries.
+    pub(super) fn advance_program_epoch(&self) -> u64 {
+        self.program_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Re-evaluates every active generation request against the newly installed `Schedule::pick`
+    /// (`EngineOp::Route` with `held = Some(current_slot)`) and dispatches one batched
+    /// [`EngineOp::SetTransfer`] per affected replica so requests whose decode destination moved
+    /// off their current slot transfer via `Input::Lend` while requests staying on their current
+    /// slot clear `transfer = false` and stay resident.
+    ///
+    /// Guards against rolling-upgrade version skew (`proto::LIVE_TRANSFER`), aborts stale rounds
+    /// if a newer `program_epoch` committed while `Route` was in flight, serializes `SetTransfer`
+    /// delivery under `reevaluate_fence`, and syncs `WalEntry.request.transfer` for `Drain`/`exec`.
+    pub(super) async fn reevaluate_transfers(
+        &self,
+        epoch: u64,
+        wal: &Wal,
+        active: Vec<ActiveGenerationRequest>,
+    ) {
+        if active.is_empty() || self.program_epoch() != epoch {
+            return;
+        }
+        let serving = self.serving_now();
+        let candidates = candidates_of(&serving);
+        if candidates.is_empty() {
+            return;
+        }
+        let replica_holds: Vec<Arc<RequestHold>> = candidates
+            .iter()
+            .map(|candidate| candidate.replica.next_target(0).hold)
+            .collect();
+        let slots = Arc::new(wire_slots_of(&candidates));
+
+        let mut routes = tokio::task::JoinSet::new();
+        for item in active {
+            let Some(current_slot) = resolve_candidate(
+                &candidates,
+                &replica_holds,
+                &item.placement.hold,
+                item.placement.scheduler,
+            ) else {
+                continue;
+            };
+            let Ok(held) = u32::try_from(current_slot) else {
+                continue;
+            };
+            // Skip requests on older engines that do not speak `proto::LIVE_TRANSFER`: neither
+            // `Route(held)` nor `SetTransfer` may be sent to them, and their WAL transfer flag
+            // must stay consistent with what the legacy scheduler actually holds.
+            let Some(client) = candidates[current_slot]
+                .replica
+                .client()
+                .filter(|client| client.supports_live_transfer())
+            else {
+                continue;
+            };
+            let slots = Arc::clone(&slots);
+            let current_coords = (
+                candidates[current_slot].slot.replica,
+                candidates[current_slot].slot.scheduler,
+            );
+            let replica = Arc::clone(&candidates[current_slot].replica);
+            let wal_id = item.wal_id;
+            let hold = item.placement.hold;
+            let engine_request = item.placement.engine_request;
+            let request_bytes = item.request.encode_wire();
+            routes.spawn(async move {
+                let reply = client
+                    .operate(EngineOp::Route {
+                        request: request_bytes,
+                        slots: (*slots).clone(),
+                        waiter: 0,
+                        held: Some(held),
+                    })
+                    .await;
+                (replica, wal_id, hold, current_coords, engine_request, reply)
+            });
+        }
+
+        struct DecidedTransfer {
+            replica: Arc<Replica>,
+            wal_id: proto::request::RequestId,
+            hold: Arc<RequestHold>,
+            engine_request: proto::request::RequestId,
+            handoff: bool,
+        }
+        let mut decided = Vec::new();
+        while let Some(joined) = routes.join_next().await {
+            let Ok((replica, wal_id, hold, current_coords, engine_request, reply)) = joined else {
+                continue;
+            };
+            let decode_slot = match reply {
+                Ok(EngineReply::Routed { decode, .. }) => decode,
+                Ok(other) => {
+                    warn!(
+                        request = engine_request.0,
+                        ?other,
+                        "live re-evaluation route returned an unexpected reply"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    warn!(
+                        request = engine_request.0,
+                        %error,
+                        "live re-evaluation route failed after program swap"
+                    );
+                    continue;
+                }
+            };
+            let Some(dest) = decode_slot
+                .and_then(|slot| usize::try_from(slot).ok())
+                .and_then(|index| candidates.get(index))
+                .map(|candidate| (candidate.slot.replica, candidate.slot.scheduler))
+            else {
+                continue;
+            };
+            decided.push(DecidedTransfer {
+                replica,
+                wal_id,
+                hold,
+                engine_request,
+                handoff: dest != current_coords,
+            });
+        }
+
+        if decided.is_empty() {
+            return;
+        }
+
+        // Hold the serialization fence across WAL transfer sync + `SetTransfer` dispatch, and
+        // re-check `program_epoch` under the fence so a slower earlier swap can never overwrite a
+        // newer committed swap's policy on any engine or in `Wal`.
+        let _fence = self.reevaluate_fence.lock().await;
+        if self.program_epoch() != epoch {
+            return;
+        }
+
+        struct TransferBatch {
+            client: Arc<EngineClient>,
+            handoff: Vec<u64>,
+            keep: Vec<u64>,
+        }
+        let mut by_replica: BTreeMap<usize, TransferBatch> = BTreeMap::new();
+        for item in decided {
+            let Some(client) = item
+                .replica
+                .client()
+                .filter(|client| client.supports_live_transfer())
+            else {
+                continue;
+            };
+            // Sync `WalEntry.request.transfer` only if the request is still admitted at the same
+            // `(hold, engine_request)` so subsequent `Drain`/`Transfer`/`exec` continuations carry
+            // the post-swap policy and migrated entries are never overwritten.
+            if !wal.set_transfer_if_placed(
+                item.wal_id,
+                &item.hold,
+                item.engine_request,
+                item.handoff,
+                epoch,
+            ) {
+                continue;
+            }
+            let entry = by_replica
+                .entry(item.replica.ordinal())
+                .or_insert_with(|| TransferBatch {
+                    client,
+                    handoff: Vec::new(),
+                    keep: Vec::new(),
+                });
+            if item.handoff {
+                entry.handoff.push(item.engine_request.0);
+            } else {
+                entry.keep.push(item.engine_request.0);
+            }
+        }
+
+        let mut updates = tokio::task::JoinSet::new();
+        for (
+            ordinal,
+            TransferBatch {
+                client,
+                handoff,
+                keep,
+            },
+        ) in by_replica
+        {
+            if handoff.is_empty() && keep.is_empty() {
+                continue;
+            }
+            updates.spawn(async move {
+                let handoff_count = handoff.len();
+                let keep_count = keep.len();
+                if let Err(error) = client
+                    .operate(EngineOp::SetTransfer { handoff, keep })
+                    .await
+                {
+                    warn!(
+                        replica = ordinal,
+                        handoff = handoff_count,
+                        keep = keep_count,
+                        %error,
+                        "applying post-swap transfer flags on replica failed"
+                    );
+                } else {
+                    info!(
+                        replica = ordinal,
+                        handoff = handoff_count,
+                        keep = keep_count,
+                        "applied post-swap transfer re-evaluation to live requests"
+                    );
+                }
+            });
+        }
+        while updates.join_next().await.is_some() {}
+    }
+
     /// The route the deployment's schedule chooses for `request` over the serving `candidates`,
     /// as `(replica, scheduler)` coordinates; `None` where it placed the request nowhere. `waiter`
     /// is the request's waiter number, under which the router counts its wait.
@@ -581,20 +798,13 @@ impl Replicas {
         candidates: &[Candidate],
         waiter: u64,
     ) -> Result<(Option<(u32, u32)>, Option<(u32, u32)>), SubmitError> {
-        let slots: Vec<proto::request::wire::ReplicaSlot> = candidates
-            .iter()
-            .map(|candidate| proto::request::wire::ReplicaSlot {
-                replica: candidate.slot.replica,
-                scheduler: candidate.slot.scheduler,
-                running: u32::try_from(candidate.slot.running).unwrap_or(u32::MAX),
-                free: candidate.slot.free,
-            })
-            .collect();
+        let slots = wire_slots_of(candidates);
         let client = self.wait_client().await?;
         let operation = EngineOp::Route {
             request: request.encode_wire(),
             slots,
             waiter,
+            held: None,
         };
         let (prefill, decode) = match client.operate(operation).await {
             Ok(EngineReply::Routed { prefill, decode }) => (prefill, decode),
@@ -747,4 +957,68 @@ impl Router for Replicas {
             Ok(target)
         })
     }
+
+    fn program_epoch(&self) -> u64 {
+        Replicas::program_epoch(self)
+    }
+
+    fn reevaluate_entry<'a>(
+        &'a self,
+        epoch: u64,
+        wal: &'a Wal,
+        active: ActiveGenerationRequest,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.reevaluate_transfers(epoch, wal, vec![active]).await;
+        })
+    }
+}
+
+fn candidates_of(replicas: &[Arc<Replica>]) -> Vec<Candidate> {
+    replicas
+        .iter()
+        .flat_map(|replica| {
+            replica
+                .scheduler_slots()
+                .into_iter()
+                .map(|(scheduler, slot)| Candidate {
+                    replica: Arc::clone(replica),
+                    scheduler,
+                    slot,
+                })
+        })
+        .collect()
+}
+
+fn wire_slots_of(candidates: &[Candidate]) -> Vec<proto::request::wire::ReplicaSlot> {
+    candidates
+        .iter()
+        .map(|candidate| proto::request::wire::ReplicaSlot {
+            replica: candidate.slot.replica,
+            scheduler: candidate.slot.scheduler,
+            running: u32::try_from(candidate.slot.running).unwrap_or(u32::MAX),
+            free: candidate.slot.free,
+        })
+        .collect()
+}
+
+fn resolve_candidate(
+    candidates: &[Candidate],
+    replica_holds: &[Arc<RequestHold>],
+    hold: &Arc<RequestHold>,
+    scheduler: Option<u32>,
+) -> Option<usize> {
+    if let Some(scheduler) = scheduler {
+        return candidates
+            .iter()
+            .zip(replica_holds)
+            .position(|(candidate, candidate_hold)| {
+                Arc::ptr_eq(candidate_hold, hold) && candidate.scheduler == scheduler
+            });
+    }
+    let mut matches = candidates.iter().zip(replica_holds).enumerate().filter_map(
+        |(index, (_, candidate_hold))| Arc::ptr_eq(candidate_hold, hold).then_some(index),
+    );
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }

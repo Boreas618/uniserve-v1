@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(LEADER_EXEC, EPOCH_SLOTS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(LEADER_EXEC, LIVE_TRANSFER);
 
 /// The version of the engine interface in which the handler of an admin request reads the
 /// observation store's tables through cursors, a message of rows at a time (`Fetch`,
@@ -280,6 +280,13 @@ pub const SANITIZER_HOLDS: u32 = 43;
 /// upgrades and earlier engine builds that do not speak this version continue to start in
 /// separate OS processes.
 pub const EPOCH_SLOTS: u32 = 44;
+
+/// The version of the engine interface in which the leader daemon re-evaluates active generation
+/// requests after a committed `Effect::Program` swap through `request::wire::Route::held` and
+/// updates their `transfer` handoff policy on the serving engines through
+/// `request::wire::SetTransfer` (`EngineCommand::set_transfer`). An engine whose request link
+/// agreed on an earlier version is sent neither `Route::held` nor `SetTransfer`.
+pub const LIVE_TRANSFER: u32 = 45;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

@@ -138,12 +138,21 @@ pub enum EngineOp {
     Series(Vec<wire::SeriesMetric>),
     /// Routes `request` (prost-encoded `wire::Request` bytes) over the serving `slots` by the
     /// deployment's `Schedule::pick`, as `HandleBytes` routes a request it lowers; `waiter` is
-    /// the leader's number for the request while it asks again (`wire::Route::waiter`).
+    /// the leader's number for the request while it asks again (`wire::Route::waiter`). When
+    /// `held` is `Some(slot)`, evaluates the decode-phase destination of a live request already
+    /// held on `slots[slot]` without waiter starvation or prefix-table mutation; an engine of a
+    /// version before `proto::LIVE_TRANSFER` is not asked with `held` and answers `(None, None)`.
     Route {
         request: Vec<u8>,
         slots: Vec<wire::ReplicaSlot>,
         waiter: u64,
+        held: Option<u32>,
     },
+    /// Updates `transfer` on active engine requests after a committed program swap: requests in
+    /// `handoff` transfer via `Input::Lend` once past their prompt; requests in `keep` stay
+    /// resident. An engine of a version before `proto::LIVE_TRANSFER` is not asked and answers
+    /// at once.
+    SetTransfer { handoff: Vec<u64>, keep: Vec<u64> },
 }
 
 /// A generation's packages as a program replaces them

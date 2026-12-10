@@ -7,6 +7,21 @@ use super::client::{EngineClient, unexpected};
 use super::protocol::{EngineOp, EngineReply, Program};
 
 impl EngineClient {
+    /// Whether this engine connection's agreed interface version supports `Route::held` and
+    /// `EngineCommand::SetTransfer` ([`proto::LIVE_TRANSFER`]). A client constructed without a
+    /// hello (`interface() == None`) speaks this build's newest version.
+    pub(crate) fn supports_live_transfer(&self) -> bool {
+        self.interface()
+            .is_none_or(|version| version >= proto::LIVE_TRANSFER)
+    }
+
+    /// Sets the agreed interface version on a test client so unit tests can exercise older
+    /// negotiated engine versions during rolling upgrades.
+    #[cfg(test)]
+    pub(crate) fn with_interface_for_test(self, version: u32) -> Self {
+        self.speaking(version)
+    }
+
     /// Executes a command-response operation (`op`) on the engine and returns its reply.
     ///
     /// # Errors
@@ -78,7 +93,9 @@ impl EngineClient {
                 request,
                 slots,
                 waiter,
-            } => self.route(request, slots, waiter).await,
+                held,
+            } => self.route(request, slots, waiter, held).await,
+            EngineOp::SetTransfer { handoff, keep } => self.set_transfer(handoff, keep).await,
             EngineOp::Notify {
                 session,
                 events_json,
@@ -107,7 +124,17 @@ impl EngineClient {
         request: Vec<u8>,
         slots: Vec<wire::ReplicaSlot>,
         waiter: u64,
+        held: Option<u32>,
     ) -> Result<EngineReply, String> {
+        // Older engines ignore unknown field `Route::held` and would fall through into admission
+        // routing, mutating their prefix table and returning a prefill slot instead of a held
+        // decode decision.
+        if held.is_some() && !self.supports_live_transfer() {
+            return Ok(EngineReply::Routed {
+                prefill: None,
+                decode: None,
+            });
+        }
         match self
             .ask(move |id| {
                 wire::engine_command::Kind::Route(wire::Route {
@@ -115,6 +142,7 @@ impl EngineClient {
                     request,
                     slots,
                     waiter,
+                    held,
                 })
             })
             .await?
@@ -124,6 +152,23 @@ impl EngineClient {
                 decode: routed.decode_slot,
             }),
             other => Err(unexpected("route", other)),
+        }
+    }
+
+    async fn set_transfer(&self, handoff: Vec<u64>, keep: Vec<u64>) -> Result<EngineReply, String> {
+        // Older engines decode unknown oneof tag `SetTransfer` as `None` and never send an
+        // `Operated` reply, which would hang `ask` indefinitely.
+        if !self.supports_live_transfer() {
+            return Ok(EngineReply::Empty);
+        }
+        match self
+            .ask(move |id| {
+                wire::engine_command::Kind::SetTransfer(wire::SetTransfer { id, handoff, keep })
+            })
+            .await?
+        {
+            None => Ok(EngineReply::Empty),
+            other => Err(unexpected("set_transfer", other)),
         }
     }
 

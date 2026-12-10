@@ -728,6 +728,7 @@ impl Leader {
     ) -> Result<(RequestEvents, (u32, Option<u32>)), SubmitError> {
         use service::span::{Stage, enter};
 
+        let epoch_before = self.replicas.program_epoch();
         let trace = request.trace();
         let route = (trace != 0).then(|| enter(Stage::Route, trace));
         let (replica, target) = self
@@ -740,6 +741,16 @@ impl Leader {
             .submit(request, Some(target.first.scheduler), target.decode)
             .await?;
         drop(submit);
+        // If a program swap committed between routing and WAL registration, clear any stale
+        // pre-swap decode target and re-evaluate this request under the committed schedule.
+        let epoch_after = self.replicas.program_epoch();
+        if epoch_after != epoch_before
+            && let Some(active) = self.wal.clear_decode_and_snapshot_entry(events.wal_id())
+        {
+            self.replicas
+                .reevaluate_transfers(epoch_after, &self.wal, vec![active])
+                .await;
+        }
         let served = u32::try_from(replica.ordinal()).unwrap_or(u32::MAX);
         Ok((events, (served, scheduler)))
     }

@@ -1440,18 +1440,30 @@ impl EpochLoop {
             let decoded = proto::request::Request::decode_wire(&req.request)
                 .map_err(|err| anyhow::anyhow!("the routed request: {err}"))?;
             let slots: Vec<router::Slot> = req.slots.iter().map(router::Slot::from).collect();
+            let held = req.held.and_then(|slot| usize::try_from(slot).ok());
             // The routing program places a token request by its prompt's cached prefix; a
             // media request reads no cached block, so it goes to the scheduler of the
             // fewest running requests, the first of them on a tie.
-            let routed = match &decoded {
-                proto::request::Request::Generation(request) => router_core.route(
+            let routed = match (&decoded, held) {
+                (proto::request::Request::Generation(request), Some(current)) => router_core
+                    .route_held(
+                        &engine_config,
+                        (&builtins, package.as_ref()),
+                        request,
+                        &slots,
+                        current,
+                    ),
+                (proto::request::Request::Generation(request), None) => router_core.route(
                     &engine_config,
                     (&builtins, package.as_ref()),
                     request,
                     &slots,
                     Some(req.waiter),
                 ),
-                proto::request::Request::Media(_) => slots
+                (proto::request::Request::Media(_), Some(current)) => {
+                    (current < slots.len()).then_some((current, current))
+                }
+                (proto::request::Request::Media(_), None) => slots
                     .iter()
                     .enumerate()
                     .min_by_key(|(_, slot)| slot.running)

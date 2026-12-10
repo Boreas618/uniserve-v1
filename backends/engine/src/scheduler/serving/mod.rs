@@ -788,6 +788,63 @@ impl Scheduler {
         true
     }
 
+    /// Updates `entry.input.transfer` on active requests after a committed program swap:
+    /// - `keep`: clears `transfer = false` and releases any answer held for a prior transfer so
+    ///   the request continues decoding locally without spurious migration;
+    /// - `handoff`: sets `transfer = true` and, when the request is already past its prompt and
+    ///   idle in `Serving` (no step in flight, no reservation, no move/admission block), lends
+    ///   immediately via [`Self::hands_off`]; in-flight decodes and prefills hand off on their
+    ///   next step boundary or first token automatically.
+    pub(super) fn set_transfer(
+        &mut self,
+        handoff: Vec<RequestId>,
+        keep: Vec<RequestId>,
+        reply: crossbeam_channel::Sender<()>,
+    ) {
+        for id in keep {
+            let held = if let Some(entry) = self.requests.get_mut(&id) {
+                entry.input.transfer = false;
+                entry.delivery.held.is_some()
+            } else {
+                false
+            };
+            if held {
+                self.release_held(id);
+            }
+        }
+        if !handoff.is_empty() {
+            let idle = self.serving.preemptible();
+            let mut seen = HashSet::with_capacity(handoff.len());
+            let mut lent_any = false;
+            for id in handoff {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let blocked = match self.requests.get_mut(&id) {
+                    Some(entry) => {
+                        entry.input.transfer = true;
+                        entry.handoff.moving
+                            || entry.binding.admission.is_blocking()
+                            || self.exec.yielding.contains(&id)
+                    }
+                    None => continue,
+                };
+                if !blocked
+                    && idle.contains(&id.0)
+                    && !self.serving.unanswered(id.0)
+                    && let Some(view) = self.serving.view(id.0)
+                    && self.hands_off(id, view)
+                {
+                    lent_any = true;
+                }
+            }
+            if lent_any {
+                self.perform();
+            }
+        }
+        let _ = reply.send(());
+    }
+
     /// The step's `Grow`s, stamped per group with the sequence of the last batch of the step on
     /// the group, which writes the pages (the group's batches submitted, and one per function its
     /// requests' rows of the step run). The items of one group leave together
