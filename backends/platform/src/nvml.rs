@@ -270,12 +270,16 @@ impl std::fmt::Display for GpuRecoveryAction {
 
 /// One physical NVIDIA GPU listed by the host kernel driver (`/proc/driver/nvidia/gpus`),
 /// read without opening any device file or attaching any CUDA context.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostDevice {
     /// NVIDIA device minor number (the physical node ordinal).
     pub ordinal: u32,
-    /// Physical GPU UUID reported by the driver.
-    pub uuid: DeviceUuid,
+    /// PCI bus location directory name under `/proc/driver/nvidia/gpus` (e.g. `0008:01:00.0`),
+    /// stable even when a fallen GPU (such as Xid 79) no longer reports a valid UUID.
+    pub pci_bus_id: String,
+    /// Physical GPU UUID reported by the driver, or `None` when the device reports a placeholder
+    /// such as `GPU-????????-...` after falling off the bus.
+    pub uuid: Option<DeviceUuid>,
 }
 
 /// Lists every physical GPU reported in [`DRIVER_GPUS`], sorted by device minor ordinal.
@@ -519,6 +523,29 @@ impl Nvml {
             }
             Err(error) => return Err(error),
         };
+        self.query_recovery_action(handle)
+    }
+
+    /// Live hardware recovery action reported by NVML for `pci_bus_id`
+    /// (`NVML_FI_DEV_GET_GPU_RECOVERY_ACTION`).
+    ///
+    /// Attaches only the addressed GPU directly via `nvmlDeviceGetHandleByPciBusId_v2`, so even a
+    /// fallen GPU (for example Xid 79, whose procfs `GPU UUID:` becomes `GPU-????????-...`)
+    /// resolves directly into `NVML_ERROR_GPU_IS_LOST` -> [`GpuRecoveryAction::NodeReboot`].
+    pub fn recovery_action_by_pci(&self, pci_bus_id: &str) -> Result<GpuRecoveryAction> {
+        let location = CString::new(pci_bus_id)
+            .map_err(|_| Error::invalid("a PCI location contains no NUL byte"))?;
+        let mut handle: NvmlDevice = std::ptr::null_mut();
+        // SAFETY: `location` is a NUL-terminated PCI bus ID and `handle` is an out-pointer.
+        let status = unsafe { (self.api.device_by_pci_bus_id)(location.as_ptr(), &mut handle) };
+        if let Some(action) = recovery_from_status(status) {
+            return Ok(action);
+        }
+        self.api.check(status, "nvmlDeviceGetHandleByPciBusId_v2")?;
+        self.query_recovery_action(handle)
+    }
+
+    fn query_recovery_action(&self, handle: NvmlDevice) -> Result<GpuRecoveryAction> {
         let mut field = sys::nvmlFieldValue_t {
             fieldId: sys::NVML_FI_DEV_GET_GPU_RECOVERY_ACTION,
             scopeId: 0,
@@ -669,19 +696,27 @@ impl Nvml {
 /// Each GPU the driver lists in [`DRIVER_GPUS`], by the UUID its `information`
 /// states, with the PCI location its directory is named by.
 fn driver_locations() -> Result<Vec<(DeviceUuid, CString)>> {
+    driver_locations_from(std::path::Path::new(DRIVER_GPUS))
+}
+
+/// Scans `dir` (layout of [`DRIVER_GPUS`]) for every GPU with a valid UUID, skipping entries whose
+/// UUID became an unparseable placeholder (such as `GPU-????????-...` after Xid 79) so one fallen
+/// GPU never breaks UUID resolution for healthy sibling GPUs on the same host.
+fn driver_locations_from(dir: &std::path::Path) -> Result<Vec<(DeviceUuid, CString)>> {
     let unreadable =
-        |error: std::io::Error| Error::invalid(format!("reading {DRIVER_GPUS}: {error}"));
+        |error: std::io::Error| Error::invalid(format!("reading {}: {error}", dir.display()));
     let mut locations = Vec::new();
-    for entry in std::fs::read_dir(DRIVER_GPUS).map_err(unreadable)? {
+    for entry in std::fs::read_dir(dir).map_err(unreadable)? {
         let entry = entry.map_err(unreadable)?;
-        let information =
-            std::fs::read_to_string(entry.path().join("information")).map_err(unreadable)?;
-        let uuid = stated_uuid(&information).ok_or_else(|| {
-            Error::invalid(format!(
-                "{} states no GPU UUID",
-                entry.path().join("information").display()
-            ))
-        })??;
+        let info_path = entry.path().join("information");
+        let information = match std::fs::read_to_string(&info_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(unreadable(error)),
+        };
+        let Some(Ok(uuid)) = stated_uuid(&information) else {
+            continue;
+        };
         let location = CString::new(entry.file_name().as_encoded_bytes())
             .map_err(|_| Error::invalid("a PCI location contains no NUL byte"))?;
         locations.push((uuid, location));
@@ -690,7 +725,10 @@ fn driver_locations() -> Result<Vec<(DeviceUuid, CString)>> {
 }
 
 /// Parses every GPU entry under `dir` (the layout of [`DRIVER_GPUS`]) into sorted
-/// [`HostDevice`] records. Missing `dir` yields an empty vector.
+/// [`HostDevice`] records. Missing `dir` yields an empty vector. Entries whose UUID became a
+/// placeholder (for example `GPU-????????-...` after Xid 79) are retained with `uuid: None` and
+/// their PCI bus ID so callers can still query NVML recovery actions directly by PCI bus ID
+/// without hiding healthy sibling GPUs.
 fn host_devices_from(dir: &std::path::Path) -> Result<Vec<HostDevice>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -718,15 +756,18 @@ fn host_devices_from(dir: &std::path::Path) -> Result<Vec<HostDevice>> {
                 )));
             }
         };
-        let Some(uuid) = stated_uuid(&information) else {
-            continue;
-        };
         let Some(ordinal) = stated_minor(&information) else {
             continue;
         };
+        let pci_bus_id = entry.file_name().to_string_lossy().into_owned();
+        if pci_bus_id.is_empty() {
+            continue;
+        }
+        let uuid = stated_uuid(&information).and_then(std::result::Result::ok);
         devices.push(HostDevice {
             ordinal,
-            uuid: uuid?,
+            pci_bus_id,
+            uuid,
         });
     }
     devices.sort_by_key(|device| device.ordinal);
@@ -853,18 +894,69 @@ mod tests {
         let listed = host_devices_from(&root).unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].ordinal, 0);
+        assert_eq!(listed[0].pci_bus_id, "0008:01:00.0");
         assert_eq!(
-            listed[0].uuid.to_string(),
+            listed[0].uuid.unwrap().to_string(),
             "GPU-00000000-0000-0000-0000-000000000000"
         );
         assert_eq!(listed[1].ordinal, 1);
+        assert_eq!(listed[1].pci_bus_id, "0008:02:00.0");
         assert_eq!(
-            listed[1].uuid.to_string(),
+            listed[1].uuid.unwrap().to_string(),
             "GPU-11111111-1111-1111-1111-111111111111"
         );
 
         let missing = root.join("does-not-exist");
         assert!(host_devices_from(&missing).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_devices_and_driver_locations_tolerate_fallen_xid79_placeholder_uuid() {
+        let root = std::env::temp_dir().join(format!(
+            "hlse-nvml-host-devices-xid79-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let healthy = root.join("0008:01:00.0");
+        let fallen = root.join("0008:02:00.0");
+        std::fs::create_dir_all(&healthy).unwrap();
+        std::fs::create_dir_all(&fallen).unwrap();
+        std::fs::write(
+            healthy.join("information"),
+            "Model: NVIDIA GB200\nGPU UUID: GPU-00000000-0000-0000-0000-000000000000\nDevice Minor: 0\n",
+        )
+        .unwrap();
+        // Linux NVIDIA driver replaces a fallen GPU's UUID with question marks on Xid 79 while
+        // keeping its PCI directory and `Device Minor`.
+        std::fs::write(
+            fallen.join("information"),
+            "Model: NVIDIA GB200\nGPU UUID: GPU-????????-????-????-????-????????????\nDevice Minor: 1\n",
+        )
+        .unwrap();
+
+        let listed = host_devices_from(&root).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].ordinal, 0);
+        assert_eq!(listed[0].pci_bus_id, "0008:01:00.0");
+        assert_eq!(
+            listed[0].uuid.unwrap().to_string(),
+            "GPU-00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(listed[1].ordinal, 1);
+        assert_eq!(listed[1].pci_bus_id, "0008:02:00.0");
+        assert_eq!(listed[1].uuid, None);
+
+        // `driver_locations_from` must skip the fallen placeholder rather than failing healthy
+        // sibling UUID lookups.
+        let locations = driver_locations_from(&root).unwrap();
+        assert_eq!(locations.len(), 1);
+        assert_eq!(
+            locations[0].0.to_string(),
+            "GPU-00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(locations[0].1.to_str().unwrap(), "0008:01:00.0");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

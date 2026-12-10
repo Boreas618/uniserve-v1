@@ -442,14 +442,15 @@ pub fn gpu_recovery_action(ordinal: u32) -> Result<GpuRecoveryAction, String> {
             ));
         }
     };
-    nvml.recovery_action(device.uuid)
+    nvml.recovery_action_by_pci(&device.pci_bus_id)
         .map_err(|error| format!("NVML could not read recovery action for GPU {ordinal}: {error}"))
 }
 
 /// Live NVML recovery actions for a batch of physical GPU ordinals using a single NVML session.
 ///
 /// Each entry returns `(physical_ordinal, uuid_if_known, recovery_action_result)` in the same
-/// order as `ordinals`, attaching only the requested physical GPUs.
+/// order as `ordinals`, attaching only the requested physical GPUs directly by PCI bus ID so a
+/// fallen GPU whose procfs UUID became `GPU-????????-...` still resolves through NVML.
 pub fn host_gpu_recovery_actions(
     ordinals: &[u32],
 ) -> Vec<(u32, Option<String>, Result<GpuRecoveryAction, String>)> {
@@ -462,9 +463,9 @@ pub fn host_gpu_recovery_actions(
             .map(|&ordinal| (ordinal, None, Ok(GpuRecoveryAction::None)))
             .collect();
     }
-    let devices: std::collections::BTreeMap<u32, platform::DeviceUuid> = host_gpus()
+    let devices: std::collections::BTreeMap<u32, HostDevice> = host_gpus()
         .into_iter()
-        .map(|device| (device.ordinal, device.uuid))
+        .map(|device| (device.ordinal, device))
         .collect();
     let nvml = match platform::Nvml::init() {
         Ok(nvml) => Some(nvml),
@@ -474,7 +475,9 @@ pub fn host_gpu_recovery_actions(
             return ordinals
                 .iter()
                 .map(|&ordinal| {
-                    let uuid = devices.get(&ordinal).map(ToString::to_string);
+                    let uuid = devices
+                        .get(&ordinal)
+                        .and_then(|device| device.uuid.map(|u| u.to_string()));
                     (ordinal, uuid, Err(reason.clone()))
                 })
                 .collect();
@@ -483,16 +486,18 @@ pub fn host_gpu_recovery_actions(
     ordinals
         .iter()
         .map(|&ordinal| {
-            let Some(&uuid) = devices.get(&ordinal) else {
+            let Some(device) = devices.get(&ordinal) else {
                 return (ordinal, None, Ok(GpuRecoveryAction::None));
             };
             let action = match &nvml {
-                Some(nvml) => nvml.recovery_action(uuid).map_err(|error| {
-                    format!("NVML could not read recovery action for GPU {ordinal}: {error}")
-                }),
+                Some(nvml) => nvml
+                    .recovery_action_by_pci(&device.pci_bus_id)
+                    .map_err(|error| {
+                        format!("NVML could not read recovery action for GPU {ordinal}: {error}")
+                    }),
                 None => Ok(GpuRecoveryAction::None),
             };
-            (ordinal, Some(uuid.to_string()), action)
+            (ordinal, device.uuid.map(|u| u.to_string()), action)
         })
         .collect()
 }
