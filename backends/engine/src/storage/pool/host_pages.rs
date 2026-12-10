@@ -196,4 +196,10 @@ impl HostParts {
     pub(crate) fn remove(&self, region: &str, part: u32) {
         service::lock(&self.parts).remove(&(region.to_owned(), part));
     }
+
+    /// Drops every cached mapping slot belonging to temporary host `region` (across all parts on
+    /// this process), including slots mapped before a partial-failure rollback completed install.
+    pub(crate) fn remove_region(&self, region: &str) {
+        service::lock(&self.parts).retain(|(name, _), _| name != region);
+    }
 }

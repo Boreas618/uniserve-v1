@@ -531,8 +531,10 @@ impl LoadedRank {
         };
 
         let (_, fraction) = self.model_runner.fractions()?;
+        let host = super::open::rank_host(self)?;
         Ok(Some(crate::process::topology::binding::Rank {
             rank: self.model_runner.rank(),
+            host,
             worker: Arc::downgrade(worker),
             device,
             fraction,

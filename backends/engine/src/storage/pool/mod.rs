@@ -866,18 +866,21 @@ impl KvStorage {
         Ok(())
     }
 
-    /// Detaches all temporary switch-time host regions from this rank's [`HostCache`] and clears
-    /// their region numbers from [`CacheRegions::host`], returning [`DetachedHostParts`] so the
-    /// caller updates `PageTable` and releases pinned host memory (`cuMemHostUnregister`) strictly
-    /// outside `Mutex<KvStorage>`.
-    pub(crate) fn detach_temporary_host(&mut self) -> DetachedHostParts {
+    /// Detaches only the temporary switch-time host regions named in `names` from this rank's
+    /// [`HostCache`] and clears their region numbers from [`CacheRegions::host`], returning
+    /// [`DetachedHostParts`] so the caller updates `PageTable` and releases pinned host memory
+    /// (`cuMemHostUnregister`) strictly outside `Mutex<KvStorage>`.
+    pub(crate) fn detach_temporary_host(&mut self, names: &[String]) -> DetachedHostParts {
+        if names.is_empty() {
+            return DetachedHostParts::default();
+        }
         let Some(part) = self.placements().first().map(|(_, p)| p.part) else {
             return DetachedHostParts::default();
         };
         let Some(host) = self.host.as_mut() else {
             return DetachedHostParts::default();
         };
-        let detached = host.detach_temporary();
+        let detached = host.detach_temporary(names);
         if let Some(regions) = self.regions.as_mut() {
             for &(class, _) in &detached.class_names {
                 if let Some(slot) = regions.host.get_mut(usize::from(class)) {

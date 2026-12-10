@@ -223,6 +223,7 @@ impl Bench {
         );
         let rank = Rank {
             rank: 0,
+            host: "localhost".to_owned(),
             worker: Weak::new(),
             device,
             fraction: 0.5,

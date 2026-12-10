@@ -1119,7 +1119,7 @@ fn set_regions(
 /// # Errors
 ///
 /// A rank the deployment's worker groups do not place.
-fn rank_host(rank: &LoadedRank) -> Result<String> {
+pub(super) fn rank_host(rank: &LoadedRank) -> Result<String> {
     let groups = &rank.model_runner.engine_config().parallel.worker_groups;
     let number = rank.model_runner.rank() as usize;
     let (index, position) = WorkerGroupConfig::member_rank(groups, number)

@@ -93,8 +93,8 @@ fn group_host_parts(config: &EngineConfig, open: &Open, class: u8) -> (u64, Vec<
             && !wg.ranks.is_empty()
         {
             (0u32..)
-                .zip(wg.ranks.iter())
-                .map(|(part, rank)| (rank.host.clone(), part))
+                .zip(crate::process::topology::ranks::member_order(wg))
+                .map(|(part, member)| (wg.ranks[member].host.clone(), part))
                 .collect()
         } else {
             let parsed: Vec<(String, u32)> = group
@@ -281,14 +281,20 @@ pub(super) fn ensure_switch_host_attached(
             let part_bytes = plan.attachment.region.part_bytes;
             let unit_bytes = plan.attachment.region.unit_bytes;
             let req_limit = plan.attachment.region.limit;
-            let spec = plan.attachment.clone();
+            let mut spec = plan.attachment.clone();
             let (region_number, actual_units, actual_limit) =
                 ctx.head.attach_host_with_limit(plan.attachment)?;
             if plan.is_new {
                 newly_server_attached.push(name.clone());
                 new_classes.push(class);
             }
-            let effective_limit = actual_limit.max(actual_units).max(req_limit);
+            let effective_limit = if actual_limit > 0 {
+                actual_limit.max(actual_units)
+            } else {
+                actual_units.max(req_limit)
+            };
+            spec.region.units = actual_units;
+            spec.region.limit = effective_limit;
             attached_specs.push(spec);
             mapped_entries.push((class, name.clone(), part_bytes, region_number));
             committed_records.push(AttachedSwitchHost {
@@ -312,7 +318,7 @@ pub(super) fn ensure_switch_host_attached(
         }
 
         ctx.binding
-            .attach_temporary_host_parts(&attached_specs, &mapped_entries)
+            .attach_temporary_host_parts(ctx.head, &attached_specs, &mapped_entries)
             .map_err(anyhow::Error::from)?;
 
         if !new_classes.is_empty() {
