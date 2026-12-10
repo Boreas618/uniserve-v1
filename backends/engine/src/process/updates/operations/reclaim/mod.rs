@@ -282,15 +282,12 @@ pub(super) fn inspect_candidate_tail(
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
     kept: u32,
-) -> Result<Option<(crate::scheduler::TailState, Vec<storage::Key>)>> {
-    let Some(tail) = ask(std::slice::from_ref(inbox), |reply| {
-        Message::InspectTail(candidate.number, kept, Vec::new(), reply)
+) -> Result<Option<crate::scheduler::TailState>> {
+    Ok(ask(std::slice::from_ref(inbox), |reply| {
+        Message::InspectTail(candidate.number, kept, reply)
     })?
     .into_iter()
-    .next() else {
-        return Ok(None);
-    };
-    Ok(Some((tail, Vec::new())))
+    .next())
 }
 
 /// Candidate KV region on `gpu` inspected before reclaiming so empty and unpinned tails are
@@ -674,7 +671,7 @@ fn reclaim_claimed_regions(
         let inbox = schedulers
             .get(candidate.scheduler)
             .ok_or_else(|| stopped(candidate.scheduler))?;
-        if let Some((tail, _)) = inspect_candidate_tail(inbox, candidate, kept)? {
+        if let Some(tail) = inspect_candidate_tail(inbox, candidate, kept)? {
             let part = candidate.part_bytes.max(1);
             candidate.target_bytes = u64::from(kept).saturating_mul(part);
             candidate.reach_bytes = u64::from(tail.reach).saturating_mul(part);
@@ -848,7 +845,7 @@ fn reclaim_claimed_regions(
 
         // Harvest any already-empty tail strictly above `safe_reclaim_bound`.
         let mut released_empty_tail = false;
-        if let Some((ref state, _)) = tail
+        if let Some(ref state) = tail
             && (state.reach > kept
                 || (!candidate.retained && state.running_reach > 0 && state.running_reach == kept))
         {
@@ -951,8 +948,8 @@ fn reclaim_claimed_regions(
             tail = inspect_candidate_tail(inbox, &candidate, kept)?;
         }
 
-        let past_running = tail.as_ref().map_or(0, |(state, _)| state.past_running);
-        let running_reach_bytes = tail.as_ref().map_or(0, |(state, _)| {
+        let past_running = tail.as_ref().map_or(0, |state| state.past_running);
+        let running_reach_bytes = tail.as_ref().map_or(0, |state| {
             u64::from(state.running_reach).saturating_mul(candidate.part_bytes.max(1))
         });
         let kept_bytes = u64::from(kept).saturating_mul(candidate.part_bytes.max(1));
@@ -962,7 +959,7 @@ fn reclaim_claimed_regions(
         // concurrent Stage 2 waiting.
         if past_running > 0 {
             if candidate.retained
-                && let Some((ref state, _)) = tail
+                && let Some(ref state) = tail
             {
                 let part = candidate.part_bytes.max(1);
                 let safe_bytes = hlse_core::buffer_pool::safe_reclaim_bound(
@@ -985,7 +982,7 @@ fn reclaim_claimed_regions(
                     });
                 if let Some(pos) = unpinned_pos {
                     let unpinned_kept = candidate.table[pos].1.saturating_sub(candidate.reserved);
-                    if let Some((unpinned_state, unheld_keys)) =
+                    if let Some(unpinned_state) =
                         inspect_candidate_tail(inbox, &candidate, unpinned_kept)?
                         && !offload_tail_unheld(
                             &release_ctx,
@@ -993,7 +990,6 @@ fn reclaim_claimed_regions(
                             candidate.number,
                             unpinned_kept,
                             &unpinned_state,
-                            &unheld_keys,
                         )?
                     {
                         return Ok(None);
@@ -1108,15 +1104,8 @@ fn reclaim_claimed_regions(
             continue;
         }
 
-        if let Some((ref state, ref unheld_keys)) = tail
-            && !offload_tail_unheld(
-                &release_ctx,
-                inbox,
-                candidate.number,
-                kept,
-                state,
-                unheld_keys,
-            )?
+        if let Some(ref state) = tail
+            && !offload_tail_unheld(&release_ctx, inbox, candidate.number, kept, state)?
         {
             return Ok(None);
         }
@@ -1292,7 +1281,7 @@ fn reclaim_claimed_regions(
                 continue;
             };
             let tail = inspect_candidate_tail(inbox, &candidate, kept)?;
-            let running_reach_bytes = tail.as_ref().map_or(0, |(state, _)| {
+            let running_reach_bytes = tail.as_ref().map_or(0, |state| {
                 u64::from(state.running_reach).saturating_mul(candidate.part_bytes.max(1))
             });
             let kept_bytes = u64::from(kept).saturating_mul(candidate.part_bytes.max(1));
@@ -1307,15 +1296,8 @@ fn reclaim_claimed_regions(
                 }
                 continue;
             }
-            if let Some((ref state, ref unheld_keys)) = tail
-                && !offload_tail_unheld(
-                    &release_ctx,
-                    inbox,
-                    candidate.number,
-                    kept,
-                    state,
-                    unheld_keys,
-                )?
+            if let Some(ref state) = tail
+                && !offload_tail_unheld(&release_ctx, inbox, candidate.number, kept, state)?
             {
                 return Ok(None);
             }

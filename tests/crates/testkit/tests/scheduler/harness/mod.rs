@@ -696,10 +696,4 @@ impl Harness {
         let (retired, _) = self.pool.detach_host(self.epoch, name);
         retired
     }
-
-    /// Authoritative unheld cached keys of `region` with pages reaching at or past `units`.
-    pub(crate) fn tail_unheld_keys(&self, region: u8, units: u32) -> Vec<storage::Key> {
-        self.pool
-            .tail_unheld_keys(region, u64::from(units).saturating_mul(KV_UNIT))
-    }
 }

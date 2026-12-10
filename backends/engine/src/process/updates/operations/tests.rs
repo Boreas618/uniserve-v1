@@ -506,7 +506,7 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
         let mut record = Vec::new();
         while let Ok(msg) = rx.recv() {
             match msg {
-                Message::InspectTail(region, _, _, reply) => {
+                Message::InspectTail(region, _, reply) => {
                     let state = if region == ro0_num {
                         tail_state(KV_UNITS - 1, 2)
                     } else {
@@ -627,7 +627,7 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
     let handler2 = std::thread::spawn(move || {
         while let Ok(msg) = rx2.recv() {
             match msg {
-                Message::InspectTail(_, _, _, reply) => {
+                Message::InspectTail(_, _, reply) => {
                     let _ = reply.send(tail_state(KV_UNITS - 1, 2));
                 }
                 Message::Bound(region, _, deadline, _, reply) => {
@@ -717,7 +717,7 @@ fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw
         let mut record = Vec::new();
         while let Ok(msg) = rx.recv() {
             match msg {
-                Message::InspectTail(region, kept, _, reply) => {
+                Message::InspectTail(region, kept, reply) => {
                     let state = if region == ro_num {
                         crate::scheduler::TailState {
                             reach: KV_UNITS - 1,
@@ -742,6 +742,9 @@ fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw
                         }
                     };
                     let _ = reply.send(state);
+                }
+                Message::DemoteUnheld(_, _, reply) => {
+                    let _ = reply.send(crate::scheduler::DemotedUnheld::default());
                 }
                 Message::Bound(region, kept, _, _, reply) => {
                     if region == rw_num {
@@ -1357,7 +1360,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
         let mut rw_units = 4 * SEGMENT_UNITS - 1;
         while let Ok(msg) = rx.recv() {
             match msg {
-                Message::InspectTail(region, _, _, reply) => {
+                Message::InspectTail(region, _, reply) => {
                     let units = if region == ro_num { ro_units } else { rw_units };
                     let _ = reply.send(crate::scheduler::TailState {
                         reach: units.saturating_sub(SEGMENT_UNITS),
@@ -1369,6 +1372,9 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                         resident_by_class: Vec::new(),
                         pending_demand: 0,
                     });
+                }
+                Message::DemoteUnheld(_, _, reply) => {
+                    let _ = reply.send(crate::scheduler::DemotedUnheld::default());
                 }
                 Message::Bound(region, kept, _, _, reply) => {
                     bound_log_bg.lock().unwrap().push((region, kept));
@@ -2028,7 +2034,7 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
     let handler = std::thread::spawn(move || {
         while let Ok(msg) = rx.recv() {
             match msg {
-                Message::InspectTail(region, _, _, reply) => {
+                Message::InspectTail(region, _, reply) => {
                     let (reach, running_reach, past_running) = if region == rw_num {
                         let r = 3 * SEGMENT_UNITS - 1;
                         (r, r, 1)
@@ -2045,6 +2051,9 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
                         resident_by_class: Vec::new(),
                         pending_demand: 0,
                     });
+                }
+                Message::DemoteUnheld(_, _, reply) => {
+                    let _ = reply.send(crate::scheduler::DemotedUnheld::default());
                 }
                 Message::Bound(region, kept, _, _, reply) => {
                     bound_log_bg.lock().unwrap().push((region, kept));
@@ -2461,7 +2470,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
         };
         while let Ok(msg) = rx.recv() {
             match msg {
-                Message::InspectTail(region, _, _, reply) => {
+                Message::InspectTail(region, _, reply) => {
                     // `kv_rw` has live `running_reach` strictly below `peer_borrowed_floor = 2`
                     // (`15 < 31` units), so parking down to slot 2 preserves writable headroom.
                     let (reach, running_reach) = if region == rw_num {
@@ -2479,6 +2488,9 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
                         resident_by_class: Vec::new(),
                         pending_demand: 0,
                     });
+                }
+                Message::DemoteUnheld(_, _, reply) => {
+                    let _ = reply.send(crate::scheduler::DemotedUnheld::default());
                 }
                 Message::Bound(region, kept, _, _, reply) => {
                     bound_log_bg.lock().unwrap().push((region, kept));
@@ -2914,7 +2926,7 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
         };
         while let Ok(msg) = rx.recv() {
             match msg {
-                Message::InspectTail(region, _, _, reply) => {
+                Message::InspectTail(region, _, reply) => {
                     // Active decode holds `running_reach = 3 * SEGMENT_UNITS - 1` on `kv_rw`,
                     // covering the borrowed RO handle at slot 2 (`NoStarveWriteArena` forbids
                     // bounding `kv_rw`). `kv_ro` holds unpinned cache (`running_reach = 0`).
@@ -2934,6 +2946,9 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
                         resident_by_class: Vec::new(),
                         pending_demand: 0,
                     });
+                }
+                Message::DemoteUnheld(_, _, reply) => {
+                    let _ = reply.send(crate::scheduler::DemotedUnheld::default());
                 }
                 Message::Bound(region, kept, _, _, reply) => {
                     bound_log_bg.lock().unwrap().push((region, kept));

@@ -585,7 +585,14 @@ impl Scheduler {
                 continue;
             }
             let rw = self.arena(regs[0]);
-            let rw_bytes = self.allocator.bytes(rw);
+            let ro = self.arena(regs[1]);
+            // Include unmapped shared free-pool capacity that `DualExpandPolicy` can map into
+            // `kv_rw` on demand so `fit_mutable_arena` does not artificially over-chunk prompts
+            // when `kv_rw` is temporarily shrunk while `free_pool` holds available capacity.
+            let rw_bytes = self
+                .allocator
+                .bytes(rw)
+                .saturating_add(self.free_pool_bytes(rw, ro));
             let Some(places) = self.class_places(home, class) else {
                 continue;
             };
@@ -1878,15 +1885,20 @@ impl Scheduler {
                 // `Serving` forgot every reclaimed key; any key the pool kept while a batch is
                 // still in flight waits behind a stamped `Release`/`Detach` and is evicted once
                 // that batch completes or pages are freed.
-                let evicted: HashSet<storage::Key> = keys.iter().copied().collect();
+                let evicted: HashSet<storage::Key, crate::scheduler::catalogue::FastBuildHasher> =
+                    keys.iter().copied().collect();
                 self.count_evicted(keys.len());
                 if !keys.is_empty() {
                     self.wake_short_imports();
                     self.retry_drain_shrink();
                 }
                 if self.groups.iter().any(|group| group.in_flight > 0) {
+                    let mut kept_seen: HashSet<
+                        storage::Key,
+                        crate::scheduler::catalogue::FastBuildHasher,
+                    > = self.blocks.evicts.kept.iter().copied().collect();
                     for key in asked {
-                        if !evicted.contains(key) && !self.blocks.evicts.kept.contains(key) {
+                        if !evicted.contains(key) && kept_seen.insert(*key) {
                             self.blocks.evicts.kept.push(*key);
                         }
                     }

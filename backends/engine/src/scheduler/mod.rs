@@ -205,12 +205,13 @@ pub enum Message {
     /// Copy the committed blocks of the predecessor's running requests into holder owners of this
     /// scheduler in bounded rounds (`serving::precopy`), replying once the rounds end.
     Precopy(Sender<()>),
-    /// Inspects occupancy past `units` on device region `region` (by number) using authoritative
-    /// unheld tail keys from `BufferPool::tail_unheld_blocks`.
-    InspectTail(u8, u32, Vec<storage::Key>, Sender<TailState>),
-    /// Stores to the host tier the unheld published cached blocks (`holder_count == 0`) named
-    /// by `BufferPool::tail_unheld_blocks` on device region `region`.
-    DemoteUnheld(u8, Vec<storage::Key>, Sender<DemotedUnheld>),
+    /// Inspects occupancy past `units` on device region `region` (by number) using the
+    /// scheduler's own allocator and published block catalogue.
+    InspectTail(u8, u32, Sender<TailState>),
+    /// Reclaims superseded checkpoints and sub-block tails, and stores unheld published cached
+    /// blocks (`holder_count == 0`) covering unowned occupancy past `units` on device region
+    /// `region` to the host tier (or all unheld blocks on `region` when `units == 0`).
+    DemoteUnheld(u8, u32, Sender<DemotedUnheld>),
     /// Enables switch-time temporary host offload/load for the given context classes.
     AttachHost(Vec<u8>, Option<u64>, Sender<()>),
     /// Disables switch-time temporary host offload/load for the given context classes once a
@@ -1003,11 +1004,11 @@ impl Scheduler {
             Message::SeedSharedPrefixes(prefixes, reply) => {
                 self.start_seed_shared_prefixes(prefixes, reply);
             }
-            Message::InspectTail(region, units, unheld_keys, reply) => {
-                self.inspect_tail(region, units, &unheld_keys, reply);
+            Message::InspectTail(region, units, reply) => {
+                self.inspect_tail(region, units, reply);
             }
-            Message::DemoteUnheld(region, unheld_keys, reply) => {
-                self.demote_unheld(region, &unheld_keys, reply);
+            Message::DemoteUnheld(region, units, reply) => {
+                self.demote_unheld(region, units, reply);
             }
             Message::AttachHost(classes, bps, reply) => {
                 self.tier.attach_switch_host(classes, bps);

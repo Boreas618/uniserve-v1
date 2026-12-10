@@ -824,10 +824,10 @@ fn cancel_expand_with_donor_pinned_marks_donor_pinned_without_lease() {
     );
 }
 
-/// Regression for `#716`: when `Request::Resize` (e.g., during `Promote` -> `ask_resizes`)
+/// Regression for `#716`: when `Request::SetTarget` (e.g., during `Promote` -> `ask_resizes`)
 /// is refused with `Completion::Refused { cause: Cause::Class }` due to transient lease
 /// contention on a shared region, the scheduler must re-acquire the lease (`Request::Lease` +
-/// `Request::Resize`) and deliver `Owed::Reply` once the retry succeeds.
+/// `Request::SetTarget`) and deliver the resize reply once the retry succeeds.
 #[test]
 fn resize_refused_with_cause_class_reacquires_lease_and_delivers_reply() {
     let (mut sched, mut pool, _, _) = make_scheduler();
@@ -894,7 +894,7 @@ fn resize_refused_with_cause_class_reacquires_lease_and_delivers_reply() {
     assert_eq!(
         reply_rx.try_recv(),
         Ok(3),
-        "retried Resize must deliver the reached units to Owed::Reply"
+        "retried SetTarget must deliver the reached units to the pending resize reply"
     );
     assert!(!sched.resizing(0));
     assert_eq!(sched.allocator.bytes(0), 3 * PAGE);
@@ -1735,10 +1735,10 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
 }
 
 /// Regression for stale eviction retry cleanup (`#1015`/`#1016`): re-learning a previously
-/// kept/set-aside key via `Message::Relist` (`catalogued`) or re-committing it via
-/// `Completion::Committed` / `Completion::Duplicate` must clear it from `pending_evicts`,
-/// `kept`, `aside`, and `asked_idle`, preventing subsequent `Completion::Freed` from spamming
-/// `Request::Evict` for an actively cached block.
+/// kept key via `Message::Relist` (`catalogued`) or re-committing it via
+/// `Completion::Committed` / `Completion::Duplicate` must clear it from `pending_evicts`
+/// and `kept`, preventing subsequent `Completion::Freed` from spamming `Request::Evict`
+/// for an actively cached block.
 #[test]
 fn relearning_or_committing_clears_stale_eviction_retries() {
     let (mut sched, mut pool, _, _) = make_scheduler();
@@ -2892,8 +2892,8 @@ fn cross_layout_unshared_region_skips_in_place_take_while_shared_keeps_take() {
 /// dual-arena same-layout lending drain (`shrink = false, lend = true`), `Scheduler::lend`
 /// must briefly defer `Request::Lend` while in-flight `kv_rw -> kv_ro` promotions finish so
 /// committed checkpoints land in shared `kv_ro` before Epoch 2 runs `Request::Take`, flush
-/// all deferred lends as soon as promotions settle, and still respect
-/// `DRAIN_PROMOTION_FLUSH_CAP` so cutover never stalls.
+/// all deferred lends as soon as promotions settle, and still respect the promotion flush
+/// deadline so cutover never stalls.
 #[test]
 fn same_layout_lending_drain_flushes_pending_dual_promotions_before_lend() {
     // (a) Defer until active promotion carrier finishes, then immediately submit `Request::Lend`.

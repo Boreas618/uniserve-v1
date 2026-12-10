@@ -768,8 +768,7 @@ fn returning_a_tail_lend_re_evicts_published_blocks_and_shrinks_while_another_le
     let lend_hi = lend_of(&harness, wave2[1])
         .unwrap_or_else(|| panic!("expected Wave 2 drain lend for {:?}", wave2[1]));
 
-    // Let the initial tail-shrink settle once `LENT_GIVE_BACK_GRACE` elapses while both Wave 2
-    // lends stand.
+    // Let the initial tail-shrink settle while both Wave 2 lends stand.
     let kv = harness.region("kv-0");
     let min_kv_shrink = |harness: &Harness| {
         shrunk(harness)

@@ -744,7 +744,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         let sched_thread = std::thread::spawn(move || {
             while let Ok(msg) = rx.recv() {
                 match msg {
-                    Message::InspectTail(region, kept, _, reply) => {
+                    Message::InspectTail(region, kept, reply) => {
                         let reach = if region == rw_num {
                             rw_running_reach
                         } else {
@@ -1094,7 +1094,7 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
         let mut saw_lift = false;
         while let Ok(msg) = rx0.recv() {
             match msg {
-                Message::InspectTail(_, kept, _, reply) => {
+                Message::InspectTail(_, kept, reply) => {
                     let reach = 2 * SEG_UNITS - 1;
                     let _ = reply.send(crate::scheduler::TailState {
                         reach,
@@ -1127,7 +1127,7 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
     let s1 = std::thread::spawn(move || {
         while let Ok(msg) = rx1.recv() {
             match msg {
-                Message::InspectTail(_, kept, _, reply) => {
+                Message::InspectTail(_, kept, reply) => {
                     let reach = 2 * SEG_UNITS - 1;
                     let _ = reply.send(crate::scheduler::TailState {
                         reach,

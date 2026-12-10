@@ -46,10 +46,7 @@ pub(super) fn sync_dual_rw_demand(
             continue;
         };
         let (tx, rx) = crossbeam_channel::bounded(1);
-        if inbox
-            .send(Message::InspectTail(rw_num, 0, Vec::new(), tx))
-            .is_err()
-        {
+        if inbox.send(Message::InspectTail(rw_num, 0, tx)).is_err() {
             continue;
         }
         let Ok(tail) = rx.recv() else {

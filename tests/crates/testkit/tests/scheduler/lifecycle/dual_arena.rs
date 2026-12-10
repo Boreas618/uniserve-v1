@@ -288,10 +288,9 @@ fn a_bound_after_demote_unheld_reaches_bound_without_kept_retries_or_refused_mov
     let units = u32::try_from(first_tail_offset / KV_UNIT).unwrap();
     let region = harness.region("kv-0");
 
-    // Offload unheld tail blocks reported authoritatively by `BufferPool::tail_unheld_blocks`.
-    let tail_keys = harness.tail_unheld_keys(region, units);
+    // Offload unheld tail blocks authoritatively selected on the scheduler past `units`.
     let (demote_tx, demote_rx) = bounded(1);
-    harness.apply(Message::DemoteUnheld(region, tail_keys, demote_tx));
+    harness.apply(Message::DemoteUnheld(region, units, demote_tx));
     harness.run_until(80, |_| !demote_rx.is_empty());
     let _demoted = demote_rx.try_recv().expect("DemoteUnheld replied");
     assert!(
@@ -364,12 +363,19 @@ fn detach_host_clears_tier_state_without_vanished_livelock_and_allows_second_swi
     let units = u32::try_from(first_tail_offset / KV_UNIT).unwrap();
     let region = harness.region("kv-0");
 
-    // Switch 1: attach temporary host region, offload unheld tail blocks, shrink arena, lift bound,
-    // and detach the temporary host region.
+    // Switch 1: attach temporary host region, inspect & offload unheld tail blocks, shrink arena,
+    // lift bound, and detach the temporary host region.
     let _host1 = harness.attach_switch_host("switch-host-1", 64);
-    let tail_keys1 = harness.tail_unheld_keys(region, units);
+    let (inspect_tx, inspect_rx) = bounded(1);
+    harness.apply(Message::InspectTail(region, units, inspect_tx));
+    harness.run_until(40, |_| !inspect_rx.is_empty());
+    let tail1 = inspect_rx.try_recv().expect("switch 1 InspectTail replied");
+    assert!(
+        tail1.past_unowned > 0 && tail1.tail_by_class.first().copied().unwrap_or(0) > 0,
+        "switch 1 InspectTail must report non-empty tail_by_class: {tail1:?}"
+    );
     let (demote_tx, demote_rx) = bounded(1);
-    harness.apply(Message::DemoteUnheld(region, tail_keys1, demote_tx));
+    harness.apply(Message::DemoteUnheld(region, units, demote_tx));
     harness.run_until(80, |_| !demote_rx.is_empty());
     let demoted1 = demote_rx.try_recv().expect("switch 1 DemoteUnheld replied");
     assert!(
@@ -423,9 +429,8 @@ fn detach_host_clears_tier_state_without_vanished_livelock_and_allows_second_swi
     let units2 = u32::try_from(repeat_offset / KV_UNIT).unwrap();
     let taken_before_switch2 = harness.taken().len();
     let _host2 = harness.attach_switch_host("switch-host-2", 64);
-    let tail_keys2 = harness.tail_unheld_keys(region, units2);
     let (demote2_tx, demote2_rx) = bounded(1);
-    harness.apply(Message::DemoteUnheld(region, tail_keys2, demote2_tx));
+    harness.apply(Message::DemoteUnheld(region, units2, demote2_tx));
     harness.run_until(80, |_| !demote2_rx.is_empty());
     let demoted2 = demote2_rx
         .try_recv()
@@ -730,19 +735,23 @@ fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw
         "active decode request must still be running when kv_ro bound begins"
     );
 
-    // Attach temporary switch host tier (steady-state `host_tier = false`), then offload and
-    // immediately demote unheld tail blocks via `DemoteUnheld`.
+    // Attach temporary switch host tier (steady-state `host_tier = false`), inspect authoritative
+    // unheld tail occupancy on the scheduler, then offload and demote unheld tail blocks via
+    // `DemoteUnheld`.
     let _switch_host = harness.attach_switch_host("switch-host-ro", 256);
     let kept_units = 16u32;
-    let tail_keys = harness.tail_unheld_keys(ro, kept_units);
+    let (inspect_tx, inspect_rx) = bounded(1);
+    harness.apply(Message::InspectTail(ro, kept_units, inspect_tx));
+    harness.run_until(40, |_| !inspect_rx.is_empty());
+    let tail = inspect_rx.try_recv().expect("InspectTail replied");
     assert!(
-        !tail_keys.is_empty(),
-        "expected unheld cached blocks in kv_ro tail past {kept_units} units"
+        tail.past_unowned > 0 && tail.tail_by_class.first().copied().unwrap_or(0) > 0,
+        "expected unheld cached blocks in kv_ro tail past {kept_units} units: {tail:?}"
     );
 
     let taken_before_demote = harness.taken().len();
     let (demote_tx, demote_rx) = bounded(1);
-    harness.apply(Message::DemoteUnheld(ro, tail_keys, demote_tx));
+    harness.apply(Message::DemoteUnheld(ro, kept_units, demote_tx));
     harness.run_until(80, |_| !demote_rx.is_empty());
     let demoted = demote_rx.try_recv().expect("DemoteUnheld replied");
     assert!(

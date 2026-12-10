@@ -97,8 +97,9 @@ pub(in crate::scheduler) struct TierState {
     pub(in crate::scheduler) pending_detaches: Vec<(Vec<u8>, Sender<()>)>,
     /// Active `Message::Demote` reply and pending store keys.
     pub(in crate::scheduler) demoting: Option<(Sender<u32>, HashSet<Key>, u32)>,
-    /// Active `Message::DemoteUnheld` offload state.
-    pub(in crate::scheduler) demoting_unheld: Option<DemoteUnheld>,
+    /// Active `Message::DemoteUnheld` offload state, keyed by device region number so concurrent
+    /// per-region demotions on multi-group schedulers never clobber one another.
+    pub(in crate::scheduler) demoting_unheld: HashMap<u8, DemoteUnheld>,
 }
 
 impl TierState {
@@ -124,7 +125,7 @@ impl TierState {
             load_copies: HashMap::new(),
             pending_detaches: Vec::new(),
             demoting: None,
-            demoting_unheld: None,
+            demoting_unheld: HashMap::new(),
         }
     }
 
