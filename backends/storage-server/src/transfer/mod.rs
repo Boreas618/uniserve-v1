@@ -615,8 +615,9 @@ impl Allocators {
                         if stopping.load(Ordering::Acquire) {
                             break;
                         }
-                        // Each allocation runs in the GPU's session; dropping `hold` at the end
-                        // of each iteration releases the hold as soon as the job finishes.
+                        // Each allocation runs in the GPU's session; once retained, the session
+                        // stays resident across subsequent Fabric and non-Fabric allocations until
+                        // the Storage Server requests release (`Event::Reclaim`) or shutdown.
                         let done = match job {
                             AllocJob::Single {
                                 request,
@@ -779,9 +780,13 @@ impl Drop for TransferServer {
         self.threads.shutdown();
         self.allocators.shutdown();
         self.helpers.join_all();
-        // Release GPU holds before `self.contexts` drops.
+        // Release GPU holds and resource pins before `self.contexts` drops.
         self.exposures.clear();
+        self.stagings.clear();
         self.sessions.clear();
+        self.allocations.clear();
+        self.created.clear();
+        self.releasing.clear();
     }
 }
 
@@ -1030,6 +1035,18 @@ impl TransferServer {
                 self.stagings.retain(|(of, ..), _| *of != peer);
             }
             Event::Peers { deployment, secret } => self.network.admit(deployment, secret),
+            Event::Reclaim { gpu, bytes } => {
+                if bytes > 0
+                    && let Some(found) = self.gpus.by_uuid(gpu)
+                {
+                    tracing::info!(
+                        gpu = %platform::DeviceUuid(gpu),
+                        bytes,
+                        "received explicit memory-pressure reclaim; releasing GPU context when idle"
+                    );
+                    self.contexts.request_release(found.device);
+                }
+            }
             Event::TaskProgress { .. }
             | Event::TaskEnded { .. }
             | Event::Pool { .. }
@@ -1037,7 +1054,6 @@ impl TransferServer {
             | Event::Upload { .. }
             | Event::Download { .. }
             | Event::PagesMoved { .. }
-            | Event::Reclaim { .. }
             | Event::LiftReclaim { .. }
             | Event::LocalCopy { .. } => {}
         }
