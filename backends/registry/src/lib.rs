@@ -10,7 +10,6 @@ mod build;
 pub mod clock;
 mod egress;
 mod instance;
-pub mod mount_table;
 pub mod objects;
 mod probes;
 mod registry;
@@ -26,7 +25,6 @@ pub use egress::{Egress, Unreachable};
 pub use hlse::abi::{Argument, Level};
 pub use hlse_core::{Access, Binding, Extent, Fault, Handle, HandleInfo, Handles, Term};
 pub use instance::{Budget, Entry, Module, Origin, Span, replenish_budget, take_crossings};
-pub use mount_table::{Lease, MountTable};
 pub use objects::{
     HostObject, Koid, ObjectEntry, Objects, Tracer, check_operator_arguments, decode_borrowed,
     koid, module_extra_borrows, ok_reply, reply, sanitizer, tensor_extra_borrows,

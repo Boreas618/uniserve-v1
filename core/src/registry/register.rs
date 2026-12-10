@@ -19,10 +19,14 @@ impl<I> Registry<I> {
     )
         requires
             pre.wf(),
+            !pre.sealed,
+            pre.next_point < u64::MAX,
             0 <= ii <= pre.table@.len(),
             forall|k: int| 0 <= k < ii ==> bytes_lt_spec((#[trigger] pre.table@[k]).iface_bytes(), iface_b),
             ii < pre.table@.len() ==> bytes_lt_spec(iface_b, pre.table@[ii].iface_bytes()),
             post.sealed == pre.sealed,
+            post.next_point == pre.next_point + 1,
+            post.next_gen == pre.next_gen,
             post.table@.len() == pre.table@.len() + 1,
             forall|k: int| 0 <= k < ii ==> post.table@[k] == pre.table@[k],
             forall|k: int| ii < k < post.table@.len() ==> post.table@[k] == pre.table@[k - 1],
@@ -30,37 +34,124 @@ impl<I> Registry<I> {
             post.table@[ii].paths@.len() == 1,
             post.table@[ii].paths@[0].path_bytes() =~= key_b,
             post.table@[ii].paths@[0].stack@ =~= Seq::empty().push(imp),
+            post.table@[ii].paths@[0].active == 0,
+            !post.table@[ii].paths@[0].faulty,
+            post.table@[ii].paths@[0].point@ == pre.next_point,
+            post.table@[ii].paths@[0].impl_ids@.len() == 1,
+            post.table@[ii].paths@[0].call_gens@ == Seq::<Generation>::empty(),
         ensures
             post.wf(),
     {
-        assert(Self::paths_wf(post.table@[ii].paths@));
-        assert forall|a: int, b: int| 0 <= a < b < post.table@.len() implies
-            bytes_lt_spec((#[trigger] post.table@[a]).iface_bytes(), (#[trigger] post.table@[b]).iface_bytes())
-        by {
-            if a == ii {
-                if b == ii + 1 {
-                    assert(post.table@[b] == pre.table@[ii]);
+        hide(Registry::wf);
+        hide(Registry::order_wf);
+        hide(Registry::mount_wf);
+        assert(post.order_wf()) by {
+            reveal(Registry::wf);
+            reveal(Registry::order_wf);
+            assert(Self::paths_wf(post.table@[ii].paths@));
+            assert forall|a: int, b: int| 0 <= a < b < post.table@.len() implies
+                bytes_lt_spec((#[trigger] post.table@[a]).iface_bytes(), (#[trigger] post.table@[b]).iface_bytes())
+            by {
+                if a == ii {
+                    if b == ii + 1 {
+                        assert(post.table@[b] == pre.table@[ii]);
+                    } else {
+                        lemma_bytes_cmp_total_order(
+                            iface_b,
+                            pre.table@[ii].iface_bytes(),
+                            pre.table@[b - 1].iface_bytes(),
+                        );
+                    }
+                } else if b == ii {
+                    assert(a < ii);
+                } else if b < ii {
+                    assert(post.table@[a] == pre.table@[a]);
+                    assert(post.table@[b] == pre.table@[b]);
+                } else if a > ii {
+                    assert(post.table@[a] == pre.table@[a - 1]);
+                    assert(post.table@[b] == pre.table@[b - 1]);
                 } else {
-                    lemma_bytes_cmp_total_order(
-                        iface_b,
-                        pre.table@[ii].iface_bytes(),
-                        pre.table@[b - 1].iface_bytes(),
-                    );
+                    assert(post.table@[a] == pre.table@[a]);
+                    assert(post.table@[b] == pre.table@[b - 1]);
                 }
-            } else if b == ii {
-                assert(a < ii);
-            } else if b < ii {
-                assert(post.table@[a] == pre.table@[a]);
-                assert(post.table@[b] == pre.table@[b]);
-            } else if a > ii {
-                assert(post.table@[a] == pre.table@[a - 1]);
-                assert(post.table@[b] == pre.table@[b - 1]);
-            } else {
-                assert(post.table@[a] == pre.table@[a]);
-                assert(post.table@[b] == pre.table@[b - 1]);
-            }
+            };
         };
-        assert(post.wf());
+
+        assert(post.mount_wf()) by {
+            reveal(Registry::wf);
+            reveal(Registry::mount_wf);
+            assert forall|i: int, j: int|
+                0 <= i < post.table@.len() && 0 <= j < post.table@[i].paths@.len()
+                implies Self::entry_mount_wf(
+                    #[trigger] post.table@[i].paths@[j],
+                    post.sealed,
+                    post.next_point,
+                    post.next_gen,
+                )
+            by {
+                if i != ii {
+                    let oi = if i < ii { i } else { i - 1 };
+                    assert(post.table@[i] == pre.table@[oi]);
+                    assert(Self::entry_mount_wf(
+                        pre.table@[oi].paths@[j],
+                        pre.sealed,
+                        pre.next_point,
+                        pre.next_gen,
+                    ));
+                }
+            };
+            assert forall|i1: int, j1: int, i2: int, j2: int|
+                0 <= i1 < post.table@.len() && 0 <= j1 < post.table@[i1].paths@.len()
+                && 0 <= i2 < post.table@.len() && 0 <= j2 < post.table@[i2].paths@.len()
+                && (i1 != i2 || j1 != j2)
+                implies (#[trigger] post.table@[i1].paths@[j1]).point@
+                    != (#[trigger] post.table@[i2].paths@[j2]).point@
+            by {
+                if i1 == ii {
+                    assert(i2 != ii);
+                    let oi2 = if i2 < ii { i2 } else { i2 - 1 };
+                    assert(post.table@[i2] == pre.table@[oi2]);
+                    assert(Self::entry_mount_wf(
+                        pre.table@[oi2].paths@[j2],
+                        pre.sealed,
+                        pre.next_point,
+                        pre.next_gen,
+                    ));
+                } else if i2 == ii {
+                    let oi1 = if i1 < ii { i1 } else { i1 - 1 };
+                    assert(post.table@[i1] == pre.table@[oi1]);
+                    assert(Self::entry_mount_wf(
+                        pre.table@[oi1].paths@[j1],
+                        pre.sealed,
+                        pre.next_point,
+                        pre.next_gen,
+                    ));
+                } else {
+                    let oi1 = if i1 < ii { i1 } else { i1 - 1 };
+                    let oi2 = if i2 < ii { i2 } else { i2 - 1 };
+                    assert(post.table@[i1] == pre.table@[oi1]);
+                    assert(post.table@[i2] == pre.table@[oi2]);
+                }
+            };
+            assert forall|i1: int, j1: int, i2: int, j2: int, k1: int, k2: int|
+                0 <= i1 < post.table@.len() && 0 <= j1 < post.table@[i1].paths@.len()
+                && 0 <= i2 < post.table@.len() && 0 <= j2 < post.table@[i2].paths@.len()
+                && (i1 != i2 || j1 != j2)
+                && 0 <= k1 < post.table@[i1].paths@[j1].call_gens@.len()
+                && 0 <= k2 < post.table@[i2].paths@[j2].call_gens@.len()
+                implies (#[trigger] post.table@[i1].paths@[j1].call_gens@[k1])
+                    != (#[trigger] post.table@[i2].paths@[j2].call_gens@[k2])
+            by {
+                assert(i1 != ii && i2 != ii);
+                let oi1 = if i1 < ii { i1 } else { i1 - 1 };
+                let oi2 = if i2 < ii { i2 } else { i2 - 1 };
+                assert(post.table@[i1] == pre.table@[oi1]);
+                assert(post.table@[i2] == pre.table@[oi2]);
+            };
+        };
+        assert(post.wf()) by {
+            reveal(Registry::wf);
+        };
     }
 
     /// Inserting the new interface `iface_b` with its one path at sorted index `ii` gives it the
@@ -99,6 +190,8 @@ impl<I> Registry<I> {
                 post.view_interface(other) =~= pre.view_interface(other),
     {
         hide(Registry::wf);
+        hide(Registry::order_wf);
+        hide(Registry::mount_wf);
         post.lemma_view_interface_at(ii);
         assert forall|k: int| 0 <= k < pre.table@.len() implies
             !(pre.table@[k].iface_bytes() =~= iface_b)
@@ -111,6 +204,7 @@ impl<I> Registry<I> {
             } else {
                 assert(bytes_lt_spec(pre.table@[ii].iface_bytes(), pre.table@[k].iface_bytes())) by {
                     reveal(Registry::wf);
+                    reveal(Registry::order_wf);
                 };
                 lemma_bytes_cmp_total_order(
                     iface_b,
@@ -151,12 +245,17 @@ impl<I> Registry<I> {
         ii: int,
         pi: int,
         imp: I,
+        imp_id: u64,
     )
         requires
             pre.wf(),
+            !pre.sealed,
             0 <= ii < pre.table@.len(),
             0 <= pi < pre.table@[ii].paths@.len(),
+            pre.table@[ii].paths@[pi].stack@.len() < u64::MAX,
             post.sealed == pre.sealed,
+            post.next_point == pre.next_point,
+            post.next_gen == pre.next_gen,
             post.table@.len() == pre.table@.len(),
             forall|k: int| 0 <= k < pre.table@.len() && k != ii ==> post.table@[k] == pre.table@[k],
             post.table@[ii].interface == pre.table@[ii].interface,
@@ -165,6 +264,11 @@ impl<I> Registry<I> {
                 post.table@[ii].paths@[k] == pre.table@[ii].paths@[k],
             post.table@[ii].paths@[pi].path == pre.table@[ii].paths@[pi].path,
             post.table@[ii].paths@[pi].stack@ == pre.table@[ii].paths@[pi].stack@.push(imp),
+            post.table@[ii].paths@[pi].active == pre.table@[ii].paths@[pi].active,
+            post.table@[ii].paths@[pi].faulty == pre.table@[ii].paths@[pi].faulty,
+            post.table@[ii].paths@[pi].point == pre.table@[ii].paths@[pi].point,
+            post.table@[ii].paths@[pi].impl_ids@ == pre.table@[ii].paths@[pi].impl_ids@.push(imp_id),
+            post.table@[ii].paths@[pi].call_gens == pre.table@[ii].paths@[pi].call_gens,
         ensures
             post.wf(),
             ({
@@ -177,23 +281,85 @@ impl<I> Registry<I> {
                     post.view_interface(other) =~= pre.view_interface(other)
             }),
     {
-        assert forall|a: int, b: int| 0 <= a < b < post.table@[ii].paths@.len() implies
-            bytes_lt_spec(
-                (#[trigger] post.table@[ii].paths@[a]).path_bytes(),
-                (#[trigger] post.table@[ii].paths@[b]).path_bytes(),
-            )
-        by {
-            assert(post.table@[ii].paths@[a].path_bytes() == pre.table@[ii].paths@[a].path_bytes());
-            assert(post.table@[ii].paths@[b].path_bytes() == pre.table@[ii].paths@[b].path_bytes());
+        hide(Registry::wf);
+        hide(Registry::order_wf);
+        hide(Registry::mount_wf);
+        assert(post.order_wf()) by {
+            reveal(Registry::wf);
+            reveal(Registry::order_wf);
+            assert forall|a: int, b: int| 0 <= a < b < post.table@[ii].paths@.len() implies
+                bytes_lt_spec(
+                    (#[trigger] post.table@[ii].paths@[a]).path_bytes(),
+                    (#[trigger] post.table@[ii].paths@[b]).path_bytes(),
+                )
+            by {
+                assert(post.table@[ii].paths@[a].path_bytes() == pre.table@[ii].paths@[a].path_bytes());
+                assert(post.table@[ii].paths@[b].path_bytes() == pre.table@[ii].paths@[b].path_bytes());
+            };
+            assert(Self::paths_wf(post.table@[ii].paths@));
+            assert forall|a: int, b: int| 0 <= a < b < post.table@.len() implies
+                bytes_lt_spec((#[trigger] post.table@[a]).iface_bytes(), (#[trigger] post.table@[b]).iface_bytes())
+            by {
+                assert(post.table@[a].iface_bytes() == pre.table@[a].iface_bytes());
+                assert(post.table@[b].iface_bytes() == pre.table@[b].iface_bytes());
+            };
         };
-        assert(Self::paths_wf(post.table@[ii].paths@));
-        assert forall|a: int, b: int| 0 <= a < b < post.table@.len() implies
-            bytes_lt_spec((#[trigger] post.table@[a]).iface_bytes(), (#[trigger] post.table@[b]).iface_bytes())
-        by {
-            assert(post.table@[a].iface_bytes() == pre.table@[a].iface_bytes());
-            assert(post.table@[b].iface_bytes() == pre.table@[b].iface_bytes());
+
+        assert(post.mount_wf()) by {
+            reveal(Registry::wf);
+            reveal(Registry::mount_wf);
+            assert(Self::entry_mount_wf(
+                pre.table@[ii].paths@[pi],
+                pre.sealed,
+                pre.next_point,
+                pre.next_gen,
+            ));
+            assert(Self::entry_mount_wf(
+                post.table@[ii].paths@[pi],
+                post.sealed,
+                post.next_point,
+                post.next_gen,
+            ));
+            assert forall|i: int, j: int|
+                0 <= i < post.table@.len() && 0 <= j < post.table@[i].paths@.len()
+                implies Self::entry_mount_wf(
+                    #[trigger] post.table@[i].paths@[j],
+                    post.sealed,
+                    post.next_point,
+                    post.next_gen,
+                )
+            by {
+                if i != ii || j != pi {
+                    assert(post.table@[i].paths@[j] == pre.table@[i].paths@[j]);
+                }
+            };
+            assert forall|i1: int, j1: int, i2: int, j2: int|
+                0 <= i1 < post.table@.len() && 0 <= j1 < post.table@[i1].paths@.len()
+                && 0 <= i2 < post.table@.len() && 0 <= j2 < post.table@[i2].paths@.len()
+                && (i1 != i2 || j1 != j2)
+                implies (#[trigger] post.table@[i1].paths@[j1]).point@
+                    != (#[trigger] post.table@[i2].paths@[j2]).point@
+            by {
+                assert(post.table@[i1].paths@[j1].point@ == pre.table@[i1].paths@[j1].point@);
+                assert(post.table@[i2].paths@[j2].point@ == pre.table@[i2].paths@[j2].point@);
+            };
+            assert forall|i1: int, j1: int, i2: int, j2: int, k1: int, k2: int|
+                0 <= i1 < post.table@.len() && 0 <= j1 < post.table@[i1].paths@.len()
+                && 0 <= i2 < post.table@.len() && 0 <= j2 < post.table@[i2].paths@.len()
+                && (i1 != i2 || j1 != j2)
+                && 0 <= k1 < post.table@[i1].paths@[j1].call_gens@.len()
+                && 0 <= k2 < post.table@[i2].paths@[j2].call_gens@.len()
+                implies (#[trigger] post.table@[i1].paths@[j1].call_gens@[k1])
+                    != (#[trigger] post.table@[i2].paths@[j2].call_gens@[k2])
+            by {
+                assert(post.table@[i1].paths@[j1].call_gens@ == pre.table@[i1].paths@[j1].call_gens@);
+                assert(post.table@[i2].paths@[j2].call_gens@ == pre.table@[i2].paths@[j2].call_gens@);
+            };
         };
-        assert(post.wf());
+
+        assert(post.wf()) by {
+            reveal(Registry::wf);
+        };
         pre.lemma_view_interface_at(ii);
         post.lemma_view_interface_at(ii);
         let iface_b = pre.table@[ii].iface_bytes();
@@ -253,6 +419,8 @@ impl<I> Registry<I> {
     )
         requires
             pre.wf(),
+            !pre.sealed,
+            pre.next_point < u64::MAX,
             0 <= ii < pre.table@.len(),
             0 <= pi <= pre.table@[ii].paths@.len(),
             forall|k: int| 0 <= k < pi ==>
@@ -260,6 +428,8 @@ impl<I> Registry<I> {
             pi < pre.table@[ii].paths@.len() ==>
                 bytes_lt_spec(key_b, pre.table@[ii].paths@[pi].path_bytes()),
             post.sealed == pre.sealed,
+            post.next_point == pre.next_point + 1,
+            post.next_gen == pre.next_gen,
             post.table@.len() == pre.table@.len(),
             forall|k: int| 0 <= k < pre.table@.len() && k != ii ==> post.table@[k] == pre.table@[k],
             post.table@[ii].interface == pre.table@[ii].interface,
@@ -269,48 +439,168 @@ impl<I> Registry<I> {
                 post.table@[ii].paths@[k] == pre.table@[ii].paths@[k - 1],
             post.table@[ii].paths@[pi].path_bytes() =~= key_b,
             post.table@[ii].paths@[pi].stack@ =~= Seq::empty().push(imp),
+            post.table@[ii].paths@[pi].active == 0,
+            !post.table@[ii].paths@[pi].faulty,
+            post.table@[ii].paths@[pi].point@ == pre.next_point,
+            post.table@[ii].paths@[pi].impl_ids@.len() == 1,
+            post.table@[ii].paths@[pi].call_gens@ == Seq::<Generation>::empty(),
         ensures
             post.wf(),
             forall|k: int| 0 <= k < pre.table@[ii].paths@.len() ==>
                 !(pre.table@[ii].paths@[k].path_bytes() =~= key_b),
     {
+        hide(Registry::wf);
+        hide(Registry::order_wf);
+        hide(Registry::mount_wf);
         let old_ps = pre.table@[ii].paths@;
         let new_ps = post.table@[ii].paths@;
-        assert forall|a: int, b: int| 0 <= a < b < new_ps.len() implies
-            bytes_lt_spec((#[trigger] new_ps[a]).path_bytes(), (#[trigger] new_ps[b]).path_bytes())
-        by {
-            if a == pi {
-                if b == pi + 1 {
-                    assert(new_ps[b] == old_ps[pi]);
+        assert(post.order_wf()) by {
+            reveal(Registry::wf);
+            reveal(Registry::order_wf);
+            assert forall|a: int, b: int| 0 <= a < b < new_ps.len() implies
+                bytes_lt_spec((#[trigger] new_ps[a]).path_bytes(), (#[trigger] new_ps[b]).path_bytes())
+            by {
+                if a == pi {
+                    if b == pi + 1 {
+                        assert(new_ps[b] == old_ps[pi]);
+                    } else {
+                        lemma_bytes_cmp_total_order(
+                            key_b,
+                            old_ps[pi].path_bytes(),
+                            old_ps[b - 1].path_bytes(),
+                        );
+                    }
+                } else if b == pi {
+                    assert(a < pi);
+                } else if b < pi {
+                    assert(new_ps[a] == old_ps[a]);
+                    assert(new_ps[b] == old_ps[b]);
+                } else if a > pi {
+                    assert(new_ps[a] == old_ps[a - 1]);
+                    assert(new_ps[b] == old_ps[b - 1]);
                 } else {
-                    lemma_bytes_cmp_total_order(
-                        key_b,
-                        old_ps[pi].path_bytes(),
-                        old_ps[b - 1].path_bytes(),
-                    );
+                    assert(new_ps[a] == old_ps[a]);
+                    assert(new_ps[b] == old_ps[b - 1]);
                 }
-            } else if b == pi {
-                assert(a < pi);
-            } else if b < pi {
-                assert(new_ps[a] == old_ps[a]);
-                assert(new_ps[b] == old_ps[b]);
-            } else if a > pi {
-                assert(new_ps[a] == old_ps[a - 1]);
-                assert(new_ps[b] == old_ps[b - 1]);
-            } else {
-                assert(new_ps[a] == old_ps[a]);
-                assert(new_ps[b] == old_ps[b - 1]);
-            }
+            };
+            assert(Self::paths_wf(new_ps));
+            assert forall|a: int, b: int| 0 <= a < b < post.table@.len() implies
+                bytes_lt_spec((#[trigger] post.table@[a]).iface_bytes(), (#[trigger] post.table@[b]).iface_bytes())
+            by {
+                assert(post.table@[a].iface_bytes() == pre.table@[a].iface_bytes());
+                assert(post.table@[b].iface_bytes() == pre.table@[b].iface_bytes());
+            };
         };
-        assert(Self::paths_wf(new_ps));
-        assert forall|a: int, b: int| 0 <= a < b < post.table@.len() implies
-            bytes_lt_spec((#[trigger] post.table@[a]).iface_bytes(), (#[trigger] post.table@[b]).iface_bytes())
-        by {
-            assert(post.table@[a].iface_bytes() == pre.table@[a].iface_bytes());
-            assert(post.table@[b].iface_bytes() == pre.table@[b].iface_bytes());
+
+        assert(post.mount_wf()) by {
+            reveal(Registry::wf);
+            reveal(Registry::mount_wf);
+            assert forall|i: int, j: int|
+                0 <= i < post.table@.len() && 0 <= j < post.table@[i].paths@.len()
+                implies Self::entry_mount_wf(
+                    #[trigger] post.table@[i].paths@[j],
+                    post.sealed,
+                    post.next_point,
+                    post.next_gen,
+                )
+            by {
+                if i == ii {
+                    if j != pi {
+                        let oj = if j < pi { j } else { j - 1 };
+                        assert(post.table@[ii].paths@[j] == pre.table@[ii].paths@[oj]);
+                        assert(Self::entry_mount_wf(
+                            pre.table@[ii].paths@[oj],
+                            pre.sealed,
+                            pre.next_point,
+                            pre.next_gen,
+                        ));
+                    }
+                } else {
+                    assert(post.table@[i] == pre.table@[i]);
+                    assert(Self::entry_mount_wf(
+                        pre.table@[i].paths@[j],
+                        pre.sealed,
+                        pre.next_point,
+                        pre.next_gen,
+                    ));
+                }
+            };
+            assert forall|i1: int, j1: int, i2: int, j2: int|
+                0 <= i1 < post.table@.len() && 0 <= j1 < post.table@[i1].paths@.len()
+                && 0 <= i2 < post.table@.len() && 0 <= j2 < post.table@[i2].paths@.len()
+                && (i1 != i2 || j1 != j2)
+                implies (#[trigger] post.table@[i1].paths@[j1]).point@
+                    != (#[trigger] post.table@[i2].paths@[j2]).point@
+            by {
+                if i1 == ii && j1 == pi {
+                    if i2 == ii {
+                        let oj2 = if j2 < pi { j2 } else { j2 - 1 };
+                        assert(post.table@[ii].paths@[j2] == pre.table@[ii].paths@[oj2]);
+                        assert(Self::entry_mount_wf(
+                            pre.table@[ii].paths@[oj2],
+                            pre.sealed,
+                            pre.next_point,
+                            pre.next_gen,
+                        ));
+                    } else {
+                        assert(post.table@[i2] == pre.table@[i2]);
+                        assert(Self::entry_mount_wf(
+                            pre.table@[i2].paths@[j2],
+                            pre.sealed,
+                            pre.next_point,
+                            pre.next_gen,
+                        ));
+                    }
+                } else if i2 == ii && j2 == pi {
+                    if i1 == ii {
+                        let oj1 = if j1 < pi { j1 } else { j1 - 1 };
+                        assert(post.table@[ii].paths@[j1] == pre.table@[ii].paths@[oj1]);
+                        assert(Self::entry_mount_wf(
+                            pre.table@[ii].paths@[oj1],
+                            pre.sealed,
+                            pre.next_point,
+                            pre.next_gen,
+                        ));
+                    } else {
+                        assert(post.table@[i1] == pre.table@[i1]);
+                        assert(Self::entry_mount_wf(
+                            pre.table@[i1].paths@[j1],
+                            pre.sealed,
+                            pre.next_point,
+                            pre.next_gen,
+                        ));
+                    }
+                } else {
+                    let oj1 = if i1 == ii && j1 > pi { j1 - 1 } else { j1 };
+                    let oj2 = if i2 == ii && j2 > pi { j2 - 1 } else { j2 };
+                    assert(post.table@[i1].paths@[j1] == pre.table@[i1].paths@[oj1]);
+                    assert(post.table@[i2].paths@[j2] == pre.table@[i2].paths@[oj2]);
+                }
+            };
+            assert forall|i1: int, j1: int, i2: int, j2: int, k1: int, k2: int|
+                0 <= i1 < post.table@.len() && 0 <= j1 < post.table@[i1].paths@.len()
+                && 0 <= i2 < post.table@.len() && 0 <= j2 < post.table@[i2].paths@.len()
+                && (i1 != i2 || j1 != j2)
+                && 0 <= k1 < post.table@[i1].paths@[j1].call_gens@.len()
+                && 0 <= k2 < post.table@[i2].paths@[j2].call_gens@.len()
+                implies (#[trigger] post.table@[i1].paths@[j1].call_gens@[k1])
+                    != (#[trigger] post.table@[i2].paths@[j2].call_gens@[k2])
+            by {
+                assert(!(i1 == ii && j1 == pi));
+                assert(!(i2 == ii && j2 == pi));
+                let oj1 = if i1 == ii && j1 > pi { j1 - 1 } else { j1 };
+                let oj2 = if i2 == ii && j2 > pi { j2 - 1 } else { j2 };
+                assert(post.table@[i1].paths@[j1] == pre.table@[i1].paths@[oj1]);
+                assert(post.table@[i2].paths@[j2] == pre.table@[i2].paths@[oj2]);
+            };
         };
-        assert(post.wf());
+
+        assert(post.wf()) by {
+            reveal(Registry::wf);
+        };
         assert forall|k: int| 0 <= k < old_ps.len() implies !(old_ps[k].path_bytes() =~= key_b) by {
+            reveal(Registry::wf);
+            reveal(Registry::order_wf);
             if k < pi {
                 assert(bytes_lt_spec(old_ps[k].path_bytes(), key_b));
                 lemma_bytes_cmp_total_order(old_ps[k].path_bytes(), key_b, key_b);
@@ -464,7 +754,8 @@ impl<I> Registry<I> {
     ///
     /// # Errors
     ///
-    /// [`Fault::Sealed`] if the registry has been sealed after `main` returned.
+    /// [`Fault::Sealed`] if the registry has been sealed after `main` returned, or [`Fault::Full`]
+    /// if the mount-point or stack counter is exhausted.
     pub fn register(
         &mut self,
         interface: &str,
@@ -476,6 +767,7 @@ impl<I> Registry<I> {
         ensures
             final(self).wf(),
             final(self).sealed_spec() == old(self).sealed_spec(),
+            reachable(old(self).abstraction(), final(self).abstraction()),
             match res {
                 Ok(()) => {
                     let iface_b = interface.spec_bytes();
@@ -499,10 +791,18 @@ impl<I> Registry<I> {
                     &&& forall|any_i: SpecPath|
                         final(self).view_interface(any_i) =~= old(self).view_interface(any_i)
                 }
+                Err(Fault::Full) => {
+                    &&& !old(self).sealed_spec()
+                    &&& forall|any_i: SpecPath|
+                        final(self).view_interface(any_i) =~= old(self).view_interface(any_i)
+                }
                 Err(_) => false,
             },
     {
         if self.sealed {
+            proof {
+                crate::ledger::model::lemma_reachable_refl(old(self).abstraction());
+            }
             return Err(Fault::Sealed {
                 interface: interface.to_owned(),
                 key: key.to_owned(),
@@ -513,12 +813,28 @@ impl<I> Registry<I> {
         let (ii, found_iface) = self.find_interface_pos(iface_bytes);
 
         if !found_iface {
+            if self.next_point == u64::MAX {
+                proof {
+                    crate::ledger::model::lemma_reachable_refl(old(self).abstraction());
+                }
+                return Err(Fault::Full);
+            }
+            let point = self.next_point;
+            self.next_point = point + 1;
+            let ghost imp_id = self.next_impl@;
+            self.next_impl = Ghost(if imp_id < u64::MAX { (imp_id + 1) as u64 } else { 0 });
+
             let mut stack = Vec::new();
             stack.push(implementation);
             let mut paths = Vec::new();
             paths.push(PathEntry {
                 path: key.to_owned(),
                 stack,
+                active: 0,
+                faulty: false,
+                point: Ghost(point),
+                impl_ids: Ghost(Seq::empty().push(imp_id)),
+                call_gens: Ghost(Seq::empty()),
             });
             self.table.insert(
                 ii,
@@ -544,6 +860,7 @@ impl<I> Registry<I> {
                     key_bytes@,
                     implementation,
                 );
+                Self::lemma_register_new_iface_refines(old(self), self, ii as int);
             }
             return Ok(());
         }
@@ -551,11 +868,46 @@ impl<I> Registry<I> {
         let (pi, found_path) = Self::find_path_pos(self.table[ii].paths.as_slice(), key_bytes);
 
         if found_path {
+            if self.table[ii].paths[pi].stack.len() as u64 == u64::MAX {
+                proof {
+                    crate::ledger::model::lemma_reachable_refl(old(self).abstraction());
+                }
+                return Err(Fault::Full);
+            }
+            let ghost imp_id = self.next_impl@;
+            self.next_impl = Ghost(if imp_id < u64::MAX { (imp_id + 1) as u64 } else { 0 });
             self.table[ii].paths[pi].stack.push(implementation);
+            self.table[ii].paths[pi].impl_ids =
+                Ghost(self.table@[ii as int].paths@[pi as int].impl_ids@.push(imp_id));
             proof {
-                Self::lemma_register_existing_path(old(self), self, ii as int, pi as int, implementation);
+                assert(Self::entry_mount_wf(
+                    old(self).table@[ii as int].paths@[pi as int],
+                    old(self).sealed,
+                    old(self).next_point,
+                    old(self).next_gen,
+                ));
+                Self::lemma_register_existing_path(
+                    old(self),
+                    self,
+                    ii as int,
+                    pi as int,
+                    implementation,
+                    imp_id,
+                );
+                Self::lemma_register_existing_refines(old(self), self, ii as int, pi as int, imp_id);
             }
         } else {
+            if self.next_point == u64::MAX {
+                proof {
+                    crate::ledger::model::lemma_reachable_refl(old(self).abstraction());
+                }
+                return Err(Fault::Full);
+            }
+            let point = self.next_point;
+            self.next_point = point + 1;
+            let ghost imp_id = self.next_impl@;
+            self.next_impl = Ghost(if imp_id < u64::MAX { (imp_id + 1) as u64 } else { 0 });
+
             let mut stack = Vec::new();
             stack.push(implementation);
             self.table[ii].paths.insert(
@@ -563,6 +915,11 @@ impl<I> Registry<I> {
                 PathEntry {
                     path: key.to_owned(),
                     stack,
+                    active: 0,
+                    faulty: false,
+                    point: Ghost(point),
+                    impl_ids: Ghost(Seq::empty().push(imp_id)),
+                    call_gens: Ghost(Seq::empty()),
                 },
             );
             proof {
@@ -582,6 +939,7 @@ impl<I> Registry<I> {
                     key_bytes@,
                     implementation,
                 );
+                Self::lemma_register_new_path_refines(old(self), self, ii as int, pi as int);
             }
         }
         Ok(())

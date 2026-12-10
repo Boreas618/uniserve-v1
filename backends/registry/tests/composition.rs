@@ -147,30 +147,43 @@ fn a_step_is_divided_by_role_between_the_schedules_at_the_child_paths() {
     // and the handoff joins its batch with one token.
     assert_eq!(answer, [(0, vec![(1, 3)]), (1, vec![(101, 3), (102, 1)])]);
 
-    // Every lease returned: each mount point is whole, so each implementation could be replaced.
-    let table = registry.mount_table();
-    for path in ["schedule", "schedule/prefill", "schedule/decode"] {
-        let mounted = table.mounted(INTERFACE, path).expect("mounted");
-        assert_eq!(table.outstanding(mounted), 0, "{path}");
+    // Every call returned: each mount point is whole and replaceable via the public API.
+    for path in ["schedule/decode", "schedule/prefill", "schedule"] {
+        assert_eq!(registry.covering(INTERFACE, path).as_deref(), Some(path));
+        assert_eq!(registry.table().active_calls(INTERFACE, path), 0, "{path}");
     }
+    assert!(registry.unregister(INTERFACE, "schedule/decode"));
+    assert!(registry.unregister(INTERFACE, "schedule/prefill"));
+    assert!(!registry.unregister(INTERFACE, "schedule"));
 }
 
 #[test]
 fn a_child_that_ends_without_an_answer_falls_back_and_its_parent_with_it() {
     let mut registry = registry();
-    let mounted = |registry: &Registry, path| registry.mount_table().mounted(INTERFACE, path);
-    let prefill = mounted(&registry, "schedule/prefill");
+    assert_eq!(
+        registry.covering(INTERFACE, "schedule/prefill").as_deref(),
+        Some("schedule/prefill")
+    );
 
     // The decode child traps: its call and its parent's end without an answer.
     let failed = pick(&mut registry, "schedule", &[(999, Some(1)), (1, None)], 2);
     assert!(matches!(failed, Err(Error::Call(_))), "{failed:?}");
 
-    // Both mount points fell back to what they covered, which is nothing; the prefill child's
-    // call returned, and it stays mounted.
-    assert_eq!(mounted(&registry, "schedule/decode"), None);
-    assert_eq!(mounted(&registry, "schedule"), None);
+    // Both mount points fell back to what they covered (nothing), inner before outer;
+    // the prefill child returned before the trap and stays mounted.
+    assert!(!registry.resolves(INTERFACE, "schedule/decode"));
     assert!(!registry.resolves(INTERFACE, "schedule"));
-    assert_eq!(mounted(&registry, "schedule/prefill"), prefill);
+    assert_eq!(
+        registry.covering(INTERFACE, "schedule/prefill").as_deref(),
+        Some("schedule/prefill")
+    );
+    assert_eq!(
+        registry.taken_down(),
+        [
+            (INTERFACE.to_owned(), "schedule/decode".to_owned()),
+            (INTERFACE.to_owned(), "schedule".to_owned()),
+        ]
+    );
 }
 
 #[test]
@@ -185,11 +198,172 @@ fn a_child_path_nothing_is_mounted_at_answers_nothing_and_the_others_go_on() {
 
     assert!(first.iter().all(|(_, work)| work.is_empty()), "{first:?}");
     assert_eq!(second, [(0, vec![(1, 3)])]);
-    // A refused call is no fault: the schedule stays mounted.
-    assert!(
-        registry
-            .mount_table()
-            .mounted(INTERFACE, "tenants")
-            .is_some()
+    // A refused call is no fault: the schedule stays mounted and whole.
+    assert_eq!(
+        registry.covering(INTERFACE, "tenants").as_deref(),
+        Some("tenants")
     );
+    assert_eq!(registry.table().active_calls(INTERFACE, "tenants"), 0);
+    assert!(registry.taken_down().is_empty());
+}
+
+#[test]
+fn a_covered_outer_implementation_falls_back_only_after_outer_returns_when_inner_faults() {
+    let mut registry = registry();
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let sink = std::sync::Arc::clone(&observed);
+    registry.observe(move |span| {
+        sink.lock()
+            .unwrap()
+            .push((span.interface.clone(), span.key.clone()));
+    });
+
+    // Normal call with 2 groups exercises `covered` -> (`covered/seven`, `covered/others`).
+    let answer = pick(&mut registry, "covered", &[(201, None), (1, None)], 2).unwrap();
+    assert_eq!(answer, [(0, vec![(201, 3)]), (1, vec![(1, 3)])]);
+    assert!(registry.taken_down().is_empty());
+    assert_eq!(
+        *observed.lock().unwrap(),
+        vec![(INTERFACE.to_owned(), "covered".to_owned())]
+    );
+    observed.lock().unwrap().clear();
+
+    // Inner `covered/others` traps on request 999 while outer `covered` is running.
+    // `covered/others` falls back immediately when its inner call unwinds; `covered` remains
+    // active through its own unwinding and falls back to its covered `Arrival` only after the
+    // outer call returns.
+    let failed = pick(&mut registry, "covered", &[(201, None), (999, None)], 2);
+    assert!(matches!(failed, Err(Error::Call(_))), "{failed:?}");
+    assert_eq!(
+        registry.taken_down(),
+        [
+            (INTERFACE.to_owned(), "covered/others".to_owned()),
+            (INTERFACE.to_owned(), "covered".to_owned()),
+        ]
+    );
+    assert_eq!(
+        registry.covering(INTERFACE, "covered").as_deref(),
+        Some("covered")
+    );
+    assert_eq!(
+        registry.covering(INTERFACE, "covered/others").as_deref(),
+        Some("covered")
+    );
+    assert_eq!(
+        registry.covering(INTERFACE, "covered/seven").as_deref(),
+        Some("covered/seven")
+    );
+    assert_eq!(registry.table().active_calls(INTERFACE, "covered"), 0);
+
+    // After reinstantiating the trapped deployment module under the fallen-back table, `covered`
+    // serves the covered `Arrival` directly and completes request 999 without trapping.
+    registry.reinstantiate_deployment().unwrap();
+    let recovered = pick(&mut registry, "covered", &[(201, None), (999, None)], 1).unwrap();
+    assert_eq!(recovered, [(0, vec![(201, 3), (999, 3)])]);
+}
+
+#[test]
+fn inner_fault_in_deployment_falls_back_to_builtin_while_outer_keeps_running() {
+    // WAT modules exercising a built-in outer implementation calling a deployment child whose
+    // malformed reply expires the child's mount point without trapping the outer call, and
+    // verifying the outer implementation sees the covered built-in child on its next call in the
+    // same outer frame while the outer mount point itself is not replaced.
+    const DATA: &str = r#"
+        (data (i32.const 0) "Plugin")
+        (data (i32.const 8) "outer")
+        (data (i32.const 16) "outer/inner")
+        ;; `Ok(1u8)` (builtin fallback reply): tag 0, payload 1.
+        (data (i32.const 48) "\00\01")
+        ;; Malformed reply (tag 2) that ends the inner call with `Error::Ended` without trapping.
+        (data (i32.const 56) "\02")
+    "#;
+    let pack = |ptr: u32, len: u32| format!("i64.const {}", hlse::abi::pack(ptr, len));
+    let build = |main: &str, invoke: &str| {
+        let text = format!(
+            r#"(module
+                (@custom "hlse_abi" "{identity}")
+                (import "hlse" "register"
+                    (func $register (param i32 i32 i32 i32 i32 i32) (result i32)))
+                (import "hlse" "invoke_mounted"
+                    (func $invoke_mounted (param i32 i32 i32 i32 i32 i32 i32) (result i64)))
+                (memory (export "memory") 1)
+                {DATA}
+                (func (export "hlse_alloc") (param i32) (result i32) i32.const 1024)
+                (func (export "hlse_free") (param i32 i32))
+                (func (export "hlse_invoke")
+                    (param $dispatch i32) (param $entry i32) (param $method i32)
+                    (param $input i32) (param $len i32) (result i64)
+                    {invoke})
+                (func (export "main") (param i32 i32) (result i32)
+                    {main}
+                    i32.const 0))"#,
+            identity = hlse::abi::IDENTITY,
+        );
+        Module::new(&wat::parse_str(text).expect("wat parses")).expect("wat compiles")
+    };
+
+    // Builtin registers `outer` (entry 1) and fallback `outer/inner` (entry 2).
+    // Calling `outer` invokes `outer/inner` twice: first call hits the faulting deployment child
+    // (returns FAILED = -1 and falls back to builtin `outer/inner`), second call invokes builtin
+    // `outer/inner` and returns `Ok(1u8)`.
+    let builtins = build(
+        "(drop (call $register (i32.const 0) (i32.const 6) (i32.const 8) (i32.const 5) \
+            (i32.const 1) (i32.const 0)))
+         (drop (call $register (i32.const 0) (i32.const 6) (i32.const 16) (i32.const 11) \
+            (i32.const 2) (i32.const 0)))",
+        &format!(
+            "(if (i32.eq (local.get $entry) (i32.const 1))
+                (then
+                    ;; First call to outer/inner: deployment returns malformed reply -> FAILED (-1).
+                    (if (i64.ne (call $invoke_mounted
+                            (i32.const 0) (i32.const 6)
+                            (i32.const 16) (i32.const 11)
+                            (i32.const 0) (i32.const 0) (i32.const 0))
+                        (i64.const -1))
+                        (then (unreachable)))
+                    ;; Second call to outer/inner inside the same outer frame: now hits builtin fallback.
+                    (if (i64.eq (call $invoke_mounted
+                            (i32.const 0) (i32.const 6)
+                            (i32.const 16) (i32.const 11)
+                            (i32.const 0) (i32.const 0) (i32.const 0))
+                        (i64.const -1))
+                        (then (unreachable)))
+                    (return ({ok}))))
+             {ok}",
+            ok = pack(48, 2),
+        ),
+    );
+    // Deployment covers `outer/inner` with entry 1 that returns a malformed reply.
+    let deployment = build(
+        "(drop (call $register (i32.const 0) (i32.const 6) (i32.const 16) (i32.const 11) \
+            (i32.const 1) (i32.const 0)))",
+        &pack(56, 1),
+    );
+
+    let mut reg = Registry::new(
+        Some(&builtins),
+        Some(&deployment),
+        Objects::new(
+            std::sync::Arc::new(registry::Unread),
+            std::sync::Arc::new(registry::Discard),
+            std::sync::Arc::new(registry::Unreachable),
+        ),
+        BUDGET,
+    )
+    .expect("both modules load");
+    assert!(reg.resolves_in_deployment("Plugin", "outer/inner"));
+
+    let out = reg
+        .lease("Plugin", "outer", 0, &[])
+        .expect("outer completes after inner falls back");
+    assert_eq!(out, vec![1]);
+    assert!(!reg.resolves_in_deployment("Plugin", "outer/inner"));
+    assert!(reg.resolves("Plugin", "outer/inner"));
+    assert!(reg.resolves("Plugin", "outer"));
+    assert_eq!(
+        reg.taken_down(),
+        [("Plugin".to_owned(), "outer/inner".to_owned())]
+    );
+    assert_eq!(reg.table().active_calls("Plugin", "outer"), 0);
+    assert_eq!(reg.table().active_calls("Plugin", "outer/inner"), 0);
 }

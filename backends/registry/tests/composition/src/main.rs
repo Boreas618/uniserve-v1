@@ -63,4 +63,18 @@ fn main() {
         }),
     );
     hierarchical::register_child("tenants/others", Arrival::default());
+
+    // A covered parent schedule: `Arrival` sits underneath a `Hierarchical` schedule whose
+    // `others` child traps on `MARKED`, so when the child faults the parent falls back to
+    // `Arrival` once the outer call returns.
+    register::policy::schedule_at("covered", Arrival::default());
+    register::policy::schedule_at(
+        "covered",
+        Hierarchical::new(Division::Tenant {
+            tenants: vec![("7".to_owned(), "covered/seven".to_owned())],
+            others: "covered/others".to_owned(),
+        }),
+    );
+    hierarchical::register_child("covered/seven", Arrival::default());
+    hierarchical::register_child("covered/others", Trapping::default());
 }
