@@ -305,7 +305,7 @@ impl Drop for RegisteredSession {
 
 #[derive(Default)]
 struct SlotClaims {
-    attached_session: Option<u64>,
+    attached_sessions: Vec<u64>,
     sessions: Vec<Arc<HostSession>>,
 }
 
@@ -392,7 +392,9 @@ impl TurnstileHub {
         for slot in overlapping_slots {
             let mut claims = lock(&slot.claims);
             slot.has_claims.store(true, Ordering::SeqCst);
-            if slot.gpu_busy.load(Ordering::SeqCst) && claims.attached_session != Some(session.id) {
+            if slot.gpu_busy.load(Ordering::SeqCst)
+                && !claims.attached_sessions.contains(&session.id)
+            {
                 if session.enter_engine() {
                     claims.sessions.push(Arc::clone(&session));
                 }
@@ -428,14 +430,14 @@ impl TurnstileHub {
         self.sessions_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn overlapping_session(&self, uuid: &[u8; 16]) -> Option<Arc<HostSession>> {
+    fn overlapping_sessions(&self, uuid: &[u8; 16]) -> Vec<Arc<HostSession>> {
         let state = lock(&self.state);
         state
             .sessions
             .iter()
-            .rev()
-            .find(|session| session.overlaps(uuid))
+            .filter(|session| session.overlaps(uuid))
             .cloned()
+            .collect()
     }
 }
 
@@ -451,8 +453,9 @@ pub(crate) struct WorkerTurnstile {
     slot: Arc<WorkerSlot>,
     device_uuid: [u8; 16],
     seen_epoch: u64,
-    session: Option<Arc<HostSession>>,
-    holding_active: bool,
+    /// All active overlapping `HostSession`s attached to this worker, paired with whether this
+    /// worker currently holds an `active_workers` slot on that session.
+    sessions: Vec<(Arc<HostSession>, bool)>,
     marked_busy: bool,
     open_gpu_steps: usize,
 }
@@ -467,8 +470,7 @@ impl WorkerTurnstile {
             slot,
             device_uuid,
             seen_epoch: 0,
-            session: None,
-            holding_active: false,
+            sessions: Vec::new(),
             marked_busy: false,
             open_gpu_steps: 0,
         }
@@ -497,18 +499,27 @@ impl WorkerTurnstile {
         }
     }
 
+    fn release_held_sessions(&mut self) {
+        for (session, holding) in &mut self.sessions {
+            if *holding {
+                session.leave_engine();
+                *holding = false;
+            }
+        }
+    }
+
     /// Transitions this worker's Dekker slot `gpu_busy: false -> true` while guaranteeing that
-    /// every session registered before `gpu_busy` became `true` has observed this worker's active
-    /// count. Strictly lock-free / non-blocking with respect to `Sanitizer`.
+    /// every overlapping session registered before `gpu_busy` became `true` has observed this
+    /// worker's active count. Strictly lock-free / non-blocking with respect to `Sanitizer`.
     fn mark_gpu_busy(&mut self) {
         if self.marked_busy {
             return;
         }
         loop {
-            if let Some(session) = self.session.as_ref()
-                && !self.holding_active
-            {
-                self.holding_active = session.enter_engine();
+            for (session, holding) in &mut self.sessions {
+                if !*holding {
+                    *holding = session.enter_engine();
+                }
             }
             self.slot.gpu_busy.store(true, Ordering::SeqCst);
             self.marked_busy = true;
@@ -523,7 +534,7 @@ impl WorkerTurnstile {
         }
     }
 
-    /// Synchronizes `self.session` if the hub's session list changed since `self.seen_epoch`.
+    /// Synchronizes `self.sessions` if the hub's session list changed since `self.seen_epoch`.
     /// Fast path when steady: 1 `Ordering::Relaxed` load.
     #[inline]
     fn refresh(&mut self) {
@@ -537,49 +548,65 @@ impl WorkerTurnstile {
     #[cold]
     fn refresh_slow(&mut self, epoch: u64) {
         let next = if self.hub.active_sessions.load(Ordering::Acquire) == 0 {
-            None
+            Vec::new()
         } else {
-            self.hub.overlapping_session(&self.device_uuid)
+            self.hub.overlapping_sessions(&self.device_uuid)
         };
-        let changed = match (&self.session, &next) {
-            (Some(old), Some(new)) => old.id != new.id,
-            (None, None) => false,
-            _ => true,
-        };
-        if changed {
+        let unchanged = self.sessions.len() == next.len()
+            && self
+                .sessions
+                .iter()
+                .zip(next.iter())
+                .all(|((cur, _), candidate)| cur.id == candidate.id);
+        if !unchanged {
             let drained = {
                 let mut claims = lock(&self.slot.claims);
-                claims.attached_session = next.as_ref().map(|s| s.id);
+                claims.attached_sessions.clear();
+                claims.attached_sessions.extend(next.iter().map(|s| s.id));
                 let drained = std::mem::take(&mut claims.sessions);
                 self.slot.has_claims.store(false, Ordering::Release);
                 drained
             };
 
-            // Transfer any pre-existing Dekker claim for `next` 1:1 into `next_holding` BEFORE
-            // releasing `old`, and acquire a slot directly on `next` if GPU steps are already open
-            // (zero `quiesce()`, zero blocking, zero transient `active_workers == 0` drop).
-            let mut next_holding = false;
-            for claimed in drained {
-                if next.as_ref().is_some_and(|n| n.id == claimed.id) && !next_holding {
-                    next_holding = true;
-                } else {
-                    claimed.leave_engine();
+            // Preserve active slots for every still-overlapping session with ZERO transient
+            // `leave_engine()`, transfer Dekker claims 1:1 for newly registered sessions, acquire
+            // directly if GPU steps are already open, and release ONLY unregistered sessions.
+            let mut prev_held: HashMap<u64, Arc<HostSession>> = HashMap::new();
+            for (old, holding) in self.sessions.drain(..) {
+                if holding {
+                    prev_held.insert(old.id, old);
                 }
             }
-            if !next_holding
-                && self.open_gpu_steps > 0
-                && let Some(new_session) = &next
-            {
-                next_holding = new_session.enter_engine();
+            let mut claimed_ids: HashMap<u64, Arc<HostSession>> = HashMap::new();
+            for claimed in drained {
+                if prev_held.contains_key(&claimed.id) || claimed_ids.contains_key(&claimed.id) {
+                    claimed.leave_engine();
+                } else {
+                    claimed_ids.insert(claimed.id, claimed);
+                }
             }
 
-            if self.holding_active
-                && let Some(old) = self.session.take()
-            {
-                old.leave_engine();
+            let mut updated = Vec::with_capacity(next.len());
+            for session in next {
+                let holding = if prev_held.remove(&session.id).is_some()
+                    || claimed_ids.remove(&session.id).is_some()
+                {
+                    true
+                } else if self.open_gpu_steps > 0 {
+                    session.enter_engine()
+                } else {
+                    false
+                };
+                updated.push((session, holding));
             }
-            self.session = next;
-            self.holding_active = next_holding;
+            self.sessions = updated;
+
+            for (_, stale) in prev_held {
+                stale.leave_engine();
+            }
+            for (_, stale) in claimed_ids {
+                stale.leave_engine();
+            }
         }
         self.seen_epoch = epoch;
     }
@@ -596,22 +623,17 @@ impl WorkerTurnstile {
     }
 
     /// Called right after `Job::Control { quiesce: true }` synchronizes the device (`self.quiesce()`):
-    /// releases `active_workers` and clears `gpu_busy` without altering `open_gpu_steps` so any
-    /// parked `Job::Resume` (whose CUDA event already completed during `quiesce()`) still decrements
-    /// `open_gpu_steps` cleanly without underflow.
+    /// releases `active_workers` across all overlapping sessions and clears `gpu_busy` without
+    /// altering `open_gpu_steps` so any parked `Job::Resume` (whose CUDA event already completed
+    /// during `quiesce()`) still decrements `open_gpu_steps` cleanly without underflow.
     pub(crate) fn on_quiesce(&mut self) {
         self.clear_gpu_busy();
-        if self.holding_active {
-            if let Some(session) = &self.session {
-                session.leave_engine();
-            }
-            self.holding_active = false;
-        }
+        self.release_held_sessions();
     }
 
     /// Called when a GPU batch completes (`Turn::Complete` / `Err`). When zero GPU batches remain
-    /// open on this worker, releases its `active_workers` slot and clears `gpu_busy` so any
-    /// passively waiting `Sanitizer` wakes immediately via `FUTEX_WAKE`.
+    /// open on this worker, releases its `active_workers` slot across all overlapping sessions and
+    /// clears `gpu_busy` so any passively waiting `Sanitizer` wakes immediately via `FUTEX_WAKE`.
     pub(crate) fn after_step_completed(&mut self) {
         if self.open_gpu_steps == 0 {
             return;
@@ -619,25 +641,15 @@ impl WorkerTurnstile {
         self.open_gpu_steps -= 1;
         if self.open_gpu_steps == 0 {
             self.clear_gpu_busy();
-            if self.holding_active {
-                if let Some(session) = &self.session {
-                    session.leave_engine();
-                }
-                self.holding_active = false;
-            }
+            self.release_held_sessions();
         }
     }
 
-    /// Explicitly releases any held `active_workers` slot and Dekker claim (used on worker sticky
+    /// Explicitly releases any held `active_workers` slots and Dekker claims (used on worker sticky
     /// fault, retirement, or drop).
     pub(crate) fn release(&mut self) {
         self.clear_gpu_busy();
-        if self.holding_active {
-            if let Some(session) = &self.session {
-                session.leave_engine();
-            }
-            self.holding_active = false;
-        }
+        self.release_held_sessions();
         self.open_gpu_steps = 0;
     }
 }
@@ -674,6 +686,21 @@ impl TurnstileClient {
 
     fn word(&self) -> &AtomicU32 {
         self.shm.word()
+    }
+
+    /// Lock-free snapshot of this host's passive GPU idle gate:
+    /// - `Ok(true)`: all required local GPUs are currently idle (`active_workers == 0`) and not
+    ///   revoked;
+    /// - `Ok(false)`: at least one overlapping live `Engine` worker is currently busy;
+    /// - `Err(_)`: the parent engine revoked this session.
+    pub(crate) fn check_idle(&self) -> Result<bool> {
+        let word = self.word().load(Ordering::Acquire);
+        if (word & REVOKED_BIT) != 0 {
+            return Err(anyhow!(
+                "sanitizer GPU idle gate was revoked by parent engine"
+            ));
+        }
+        Ok((word & ACTIVE_MASK) == 0)
     }
 
     /// Passively waits (event-driven via cross-process `FUTEX_WAIT`) until zero overlapping live
@@ -815,6 +842,14 @@ impl<'a> RankGang<'a> {
             return Err(anyhow!("sanitizer gang aborted: {reason}"));
         }
         Ok(())
+    }
+
+    /// Passively waits for this host's required GPUs to be idle without a cross-rank collective
+    /// barrier (used for non-collective per-rank GPU ops such as arena poisoning, future-table
+    /// copies, and poison readback).
+    pub(crate) fn wait_local_idle(&self) -> Result<()> {
+        self.client
+            .map_or(Ok(()), |client| client.wait_idle(self.timeout))
     }
 
     /// Passively waits for idle GPUs locally (and coordinates readiness across hosts via `Peers`
@@ -1244,5 +1279,84 @@ mod tests {
                 assert!(h.join().unwrap().is_err());
             }
         });
+    }
+
+    /// Regression test for overlapping multi-session coexistence (e.g., an on-demand `GoldenRef`
+    /// publish sanitizer and a candidate verification sanitizer sharing the same GPUs):
+    /// 1. When `Session 2` registers while a live worker is already busy on `Session 1`, attaching
+    ///    `Session 2` NEVER prematurely calls `leave_engine()` on `Session 1` (both keep
+    ///    `active_workers == 1` with zero transient drop to 0).
+    /// 2. When a live worker starts a new burst while BOTH `Session 1` and `Session 2` are
+    ///    registered, BOTH sessions observe `active_workers == 1` (neither loses protection).
+    /// 3. Draining to idle wakes BOTH passively waiting sanitizers cleanly; unregistering one
+    ///    session leaves the surviving session's active count untouched while work is in flight.
+    #[test]
+    fn multiple_overlapping_sanitizer_sessions_all_track_busy_workers_without_transient_drop() {
+        let hub = Arc::new(TurnstileHub::default());
+        let dev = uuid(30);
+        let mut worker = WorkerTurnstile::new(Arc::clone(&hub), dev);
+
+        // Phase 1: worker is busy under `Session 1` when `Session 2` registers on the same GPU.
+        let reg1 = hub
+            .register_session(BTreeSet::from([dev]))
+            .expect("register 1");
+        let cli1 = TurnstileClient::from_dup_fd(reg1.raw_fd()).expect("dup 1");
+        worker.before_execute();
+        assert_eq!(reg1.active_workers(), 1);
+
+        let reg2 = hub
+            .register_session(BTreeSet::from([dev]))
+            .expect("register 2");
+        let cli2 = TurnstileClient::from_dup_fd(reg2.raw_fd()).expect("dup 2");
+        assert_eq!(reg1.active_workers(), 1);
+        assert_eq!(reg2.active_workers(), 1);
+
+        // Pipelined step 2 refreshes `self.sessions` to `[reg1, reg2]`: `reg1` MUST NOT drop to 0!
+        worker.before_execute();
+        assert_eq!(reg1.active_workers(), 1);
+        assert_eq!(reg2.active_workers(), 1);
+        assert!(!cli1.check_idle().expect("cli1 unrevoked"));
+        assert!(!cli2.check_idle().expect("cli2 unrevoked"));
+
+        // Finish both open steps while BOTH sanitizers are parked in `wait_idle`: BOTH wake!
+        worker.after_step_completed();
+        assert_eq!(reg1.active_workers(), 1);
+        assert_eq!(reg2.active_workers(), 1);
+
+        let ready = Arc::new(Barrier::new(3));
+        std::thread::scope(|scope| {
+            let r1 = Arc::clone(&ready);
+            let s1 = scope.spawn(move || {
+                r1.wait();
+                cli1.wait_idle(Duration::from_secs(5))
+            });
+            let r2 = Arc::clone(&ready);
+            let s2 = scope.spawn(move || {
+                r2.wait();
+                cli2.wait_idle(Duration::from_secs(5))
+            });
+            ready.wait();
+            worker.after_step_completed();
+            s1.join().unwrap().expect("sanitizer 1 wakes on idle");
+            s2.join().unwrap().expect("sanitizer 2 wakes on idle");
+        });
+        assert_eq!(reg1.active_workers(), 0);
+        assert_eq!(reg2.active_workers(), 0);
+
+        // Phase 2: idle worker launches a new step while BOTH `reg1` and `reg2` coexist -> BOTH
+        // must immediately observe `active_workers == 1`!
+        worker.before_execute();
+        assert_eq!(reg1.active_workers(), 1);
+        assert_eq!(reg2.active_workers(), 1);
+
+        // Phase 3: `reg1` unregisters while worker is pipelined -> `reg2` stays `active_workers == 1`
+        // across follow-up steps and drops to `0` once all open steps complete.
+        drop(reg1);
+        worker.before_execute();
+        assert_eq!(reg2.active_workers(), 1);
+        worker.after_step_completed();
+        assert_eq!(reg2.active_workers(), 1);
+        worker.after_step_completed();
+        assert_eq!(reg2.active_workers(), 0);
     }
 }

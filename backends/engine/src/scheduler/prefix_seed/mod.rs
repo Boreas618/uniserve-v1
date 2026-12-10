@@ -72,10 +72,10 @@ pub struct PinnedSharedPrefix {
     pub blocks: usize,
     /// Exact `(class, at, count)` table runs held by `pred_owner` and ready to import.
     pub tables: Vec<(u8, u32, u32)>,
-    /// Predecessor active request owners (`Entry::owner`) whose prompts share this prefix node,
-    /// allowing target `PrecopyDemand` and `Precopy` to deduct and zero-copy `Request::Pin` every
-    /// seeded prefix block instead of re-importing duplicates across all requests.
-    pub covered_owners: Vec<OwnerId>,
+    /// Predecessor active request `(pred_session, Entry::owner)` pairs whose prompts share this
+    /// prefix node, allowing target `PrecopyDemand` and `Precopy` to deduct and zero-copy
+    /// `Request::Pin` every seeded prefix block across all merged multi-DP predecessor schedulers.
+    pub covered_owners: Vec<(u32, OwnerId)>,
 }
 
 /// Summary reported back to `epoch::ready_promotion` once cross-layout prefix seeding completes.
@@ -356,14 +356,46 @@ pub(crate) fn pin_from_predecessors<'a>(
             }
         }
 
-        let mut pinned = Vec::new();
+        let mut pinned: Vec<PinnedSharedPrefix> = Vec::new();
         let mut per_scheduler: Vec<Vec<OwnerId>> = vec![Vec::new(); pred_schedulers.len()];
+        let mut redundant: Vec<Vec<OwnerId>> = vec![Vec::new(); pred_schedulers.len()];
+        type DedupKey = (Option<u64>, u32, usize, Vec<u32>, Vec<(u8, u32, u32)>);
+        let mut seen: HashMap<DedupKey, usize> = HashMap::new();
         for (index, rx) in pin_replies {
-            if let Ok(mut items) = rx.recv() {
-                for item in &items {
-                    per_scheduler[index].push(item.pred_owner);
+            if let Ok(items) = rx.recv() {
+                for item in items {
+                    let key = (
+                        item.isolation_key,
+                        item.adapter,
+                        item.blocks,
+                        item.prompt_prefix.clone(),
+                        item.tables.clone(),
+                    );
+                    if let Some(&kept_idx) = seen.get(&key) {
+                        // Cross-scheduler duplicate (e.g., multi-DP predecessors sharing the same
+                        // hot prompt): merge all covered `(pred_session, OwnerId)` pairs into the
+                        // kept prefix and immediately release this redundant predecessor helper.
+                        let kept = &mut pinned[kept_idx];
+                        for owner in item.covered_owners {
+                            if !kept.covered_owners.contains(&owner) {
+                                kept.covered_owners.push(owner);
+                            }
+                        }
+                        redundant[index].push(item.pred_owner);
+                    } else {
+                        let kept_idx = pinned.len();
+                        seen.insert(key, kept_idx);
+                        per_scheduler[index].push(item.pred_owner);
+                        pinned.push(item);
+                    }
                 }
-                pinned.append(&mut items);
+            }
+        }
+        // Detach deduplicated redundant predecessor helper owners immediately so their pins do not
+        // linger across target arena growth and seeding.
+        for (inbox, owners) in pred_schedulers.iter().zip(redundant) {
+            if !owners.is_empty() {
+                let _ = inbox.send(super::Message::UnpinSharedPrefixes(owners));
             }
         }
 

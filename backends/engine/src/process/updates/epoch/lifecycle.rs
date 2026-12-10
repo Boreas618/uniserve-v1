@@ -694,16 +694,18 @@ fn target_bytes_for_precopy(
     totals
 }
 
-/// Grows one region from `initial_owned` toward `target_owned`: attempts `target_owned` directly
-/// in one call and only bisects `(cur_owned, failed_to - 1)` on capacity refusal, rolling back any
-/// asymmetric partial rank allocation cleanly before each retry (zero hardcoded batch constants).
-/// Exits early before issuing another allocation if `should_stop()` becomes true (e.g. epoch
-/// shutdown/abort).
+/// Grows one region from `initial_owned` toward `target_owned`: sets demand to `target_owned`,
+/// attempts `target_owned` directly in one call, and only bisects `(cur_owned, failed_to - 1)` on
+/// capacity refusal while rolling back any asymmetric partial rank allocation cleanly before each
+/// retry (zero hardcoded batch constants). Always resets demand back to the actual achieved
+/// `cur_owned` if the full `target_owned` was not reached (capacity ceiling, `should_stop()` early
+/// exit, or rollback failure).
 fn grow_region_to_target(
     initial_owned: u32,
     initial_mapped: u32,
     target_owned: u32,
     should_stop: impl Fn() -> bool,
+    mut set_demand: impl FnMut(u32) -> Result<()>,
     mut try_create: impl FnMut(u32) -> Result<Option<(u32, u32)>>,
     mut rollback: impl FnMut(u32, u32) -> Result<()>,
 ) -> Result<u32> {
@@ -713,39 +715,57 @@ fn grow_region_to_target(
         return Ok(cur_owned);
     }
 
-    match try_create(target_owned) {
-        Ok(updated) => {
-            if let Some((owned, _)) = updated {
-                return Ok(owned.max(cur_owned));
-            }
-            return Ok(target_owned);
-        }
-        Err(_) => {
-            rollback(cur_owned, cur_mapped)?;
-        }
-    }
-
-    let mut lo = cur_owned;
-    let mut hi = target_owned.saturating_sub(1);
-    while lo < hi && !should_stop() {
-        let mid = lo + (hi - lo).div_ceil(2);
-        match try_create(mid) {
+    set_demand(target_owned)?;
+    let outcome: Result<u32> = (|| {
+        match try_create(target_owned) {
             Ok(updated) => {
-                let (next_owned, next_mapped) = updated.unwrap_or((mid, cur_mapped));
-                if next_owned <= cur_owned {
-                    break;
+                if let Some((owned, _)) = updated {
+                    cur_owned = owned.max(cur_owned);
+                    return Ok(cur_owned);
                 }
-                cur_owned = next_owned;
-                cur_mapped = next_mapped;
-                lo = cur_owned;
+                cur_owned = target_owned;
+                return Ok(cur_owned);
             }
             Err(_) => {
                 rollback(cur_owned, cur_mapped)?;
-                hi = mid.saturating_sub(1);
             }
         }
+
+        let mut lo = cur_owned;
+        let mut hi = target_owned.saturating_sub(1);
+        while lo < hi && !should_stop() {
+            let mid = lo + (hi - lo).div_ceil(2);
+            match try_create(mid) {
+                Ok(updated) => {
+                    let (next_owned, next_mapped) = updated.unwrap_or((mid, cur_mapped));
+                    if next_owned <= cur_owned {
+                        break;
+                    }
+                    cur_owned = next_owned;
+                    cur_mapped = next_mapped;
+                    lo = cur_owned;
+                }
+                Err(_) => {
+                    rollback(cur_owned, cur_mapped)?;
+                    hi = mid.saturating_sub(1);
+                }
+            }
+        }
+        Ok(cur_owned)
+    })();
+
+    match outcome {
+        Ok(final_owned) => {
+            if final_owned < target_owned {
+                set_demand(final_owned)?;
+            }
+            Ok(final_owned)
+        }
+        Err(error) => {
+            let _ = set_demand(cur_owned);
+            Err(error)
+        }
     }
-    Ok(cur_owned)
 }
 
 /// Concurrently grows every unshared `kv_rw` region in `unshared_dual_rw` whose current owned
@@ -790,7 +810,6 @@ fn grow_dual_rw_regions(
         if target_owned <= info.owned {
             continue;
         }
-        binding.set_dual_rw_demand(&region.groups, region.rw_num, target_owned)?;
         tracing::info!(
             purpose,
             region = region.rw_num,
@@ -828,6 +847,11 @@ fn grow_dual_rw_regions(
                         plan.initial_mapped,
                         plan.target_owned,
                         crate::process::control::host::epoch_shutting_down,
+                        |demand| {
+                            binding
+                                .set_dual_rw_demand(groups, rw_num, demand)
+                                .map_err(anyhow::Error::from)
+                        },
                         |next_to| {
                             binding.create_segments(groups, rw_num, Some(next_to))?;
                             Ok(binding
@@ -1092,14 +1116,19 @@ mod tests {
 
     #[test]
     fn grow_region_to_target_uses_single_shot_when_fitting_and_bisects_cleanly_on_refusal() {
-        // Case 1: full target fits in a single `create_segments` call (0 rollbacks).
+        // Case 1: full target fits in a single `create_segments` call (0 rollbacks, demand stays at 20).
         let mut attempts = Vec::new();
+        let mut demands = Vec::new();
         let mut rollbacks = 0usize;
         let final_owned = grow_region_to_target(
             6,
             6,
             20,
             || false,
+            |d| {
+                demands.push(d);
+                Ok(())
+            },
             |to| {
                 attempts.push(to);
                 Ok(Some((to, to)))
@@ -1112,11 +1141,14 @@ mod tests {
         .expect("single-shot grow");
         assert_eq!(final_owned, 20);
         assert_eq!(attempts, vec![20]);
+        assert_eq!(demands, vec![20]);
         assert_eq!(rollbacks, 0);
 
         // Case 2: hard capacity ceiling at 13 segments (initial=6, target=30):
-        // tries 30 (refused -> rollback), then bisects to exact ceiling 13 with O(log N) calls.
+        // tries 30 (refused -> rollback), then bisects to exact ceiling 13 with O(log N) calls
+        // and resets `rw_demand_segments` back from 30 to actual achieved 13.
         let mut bisect_attempts = Vec::new();
+        let mut bisect_demands = Vec::new();
         let mut rollback_targets = Vec::new();
         let ceiling = 13_u32;
         let final_owned = grow_region_to_target(
@@ -1124,6 +1156,10 @@ mod tests {
             6,
             30,
             || false,
+            |d| {
+                bisect_demands.push(d);
+                Ok(())
+            },
             |to| {
                 bisect_attempts.push(to);
                 if to <= ceiling {
@@ -1139,6 +1175,11 @@ mod tests {
         )
         .expect("bisect grow");
         assert_eq!(final_owned, ceiling);
+        assert_eq!(
+            bisect_demands,
+            vec![30, ceiling],
+            "unmet target demand must reset to achieved owned ceiling"
+        );
         assert!(
             bisect_attempts.len() <= 7,
             "bisection must converge in O(log N) attempts, got {bisect_attempts:?}"
@@ -1150,14 +1191,20 @@ mod tests {
             "every refusal must roll back symmetrically to last committed owned/mapped"
         );
 
-        // Case 3: `should_stop()` exits cleanly without issuing further growth retries.
+        // Case 3: `should_stop()` exits cleanly without issuing further growth retries AND resets
+        // `rw_demand_segments` back to `initial_owned = 6`.
         let mut stop_calls = 0usize;
+        let mut stop_demands = Vec::new();
         let stopped = std::cell::Cell::new(false);
         let final_owned = grow_region_to_target(
             6,
             6,
             30,
             || stopped.get(),
+            |d| {
+                stop_demands.push(d);
+                Ok(())
+            },
             |_| {
                 stop_calls += 1;
                 stopped.set(true);
@@ -1168,5 +1215,10 @@ mod tests {
         .expect("stopped cleanly");
         assert_eq!(final_owned, 6);
         assert_eq!(stop_calls, 1, "must not bisect once should_stop() is true");
+        assert_eq!(
+            stop_demands,
+            vec![30, 6],
+            "early shutdown abort must reset rw_demand_segments to actual owned"
+        );
     }
 }

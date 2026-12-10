@@ -2424,8 +2424,8 @@ fn prefix_seed_deducts_precopy_demand_zero_copy_pins_and_falls_back_on_short_pin
     assert_eq!(pinned.len(), 1);
     assert_eq!(
         pinned[0].covered_owners,
-        vec![pred_owner],
-        "pinned prefix must record covered active predecessor owner"
+        vec![(10u32, pred_owner)],
+        "pinned prefix must record covered active predecessor (session, owner)"
     );
 
     // Phase 2: Seed shared prefix onto target (before precopy).
@@ -2706,4 +2706,100 @@ fn precopy_seed_only_round_zero_does_not_falsely_stagnate_on_concurrent_growth()
             .lacking(0, 0, 8)
             .is_empty()
     );
+}
+
+/// Multi-DP predecessor deduplication: when 2 sibling predecessor schedulers pin the identical
+/// shared prefix, `pin_from_predecessors` deduplicates them to 1 `PinnedSharedPrefix`, merges all
+/// `(pred_session, OwnerId)` `covered_owners` from both schedulers, immediately unpins the
+/// redundant helper owner before returning, and unpins the kept helper owner when the RAII
+/// `PredecessorPinGuard` drops.
+#[test]
+fn pin_from_predecessors_deduplicates_across_sibling_dp_schedulers_and_unpins_redundant() {
+    let make = |session: u32, helper: u64, covered: Vec<(u32, OwnerId)>| PinnedSharedPrefix {
+        pred_session: session,
+        pred_owner: OwnerId(helper),
+        pred_lend_root: [0x11; 32],
+        pred_numerics: Numerics(Key([0xAA; 32])),
+        block_size: 4,
+        contexts: vec![0],
+        overwritten: Vec::new(),
+        decls: Vec::new(),
+        prompt_prefix: vec![1, 2, 3, 4],
+        isolation_key: None,
+        adapter: 0,
+        blocks: 1,
+        tables: vec![(0, 0, 1)],
+        covered_owners: covered,
+    };
+
+    let (pred0_tx, pred0_rx) = unbounded::<Message>();
+    let (pred1_tx, pred1_rx) = unbounded::<Message>();
+    let p0 = make(10, 8001, vec![(10, OwnerId(101))]);
+    let p1 = make(11, 8002, vec![(11, OwnerId(202)), (10, OwnerId(101))]);
+
+    let immediate_unpin_1 = Arc::new(Mutex::new(Vec::<OwnerId>::new()));
+    let immediate_unpin_1_bg = Arc::clone(&immediate_unpin_1);
+    let final_unpin_0 = Arc::new(Mutex::new(Vec::<OwnerId>::new()));
+    let final_unpin_0_bg = Arc::clone(&final_unpin_0);
+    let (redundant_done_tx, redundant_done_rx) = crossbeam_channel::bounded::<()>(1);
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            while let Ok(msg) = pred0_rx.recv() {
+                match msg {
+                    Message::PinSharedPrefixes(reply) => {
+                        let _ = reply.send(vec![p0.clone()]);
+                    }
+                    Message::UnpinSharedPrefixes(owners) => {
+                        lock(&final_unpin_0_bg).extend(owners);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        scope.spawn(move || {
+            while let Ok(msg) = pred1_rx.recv() {
+                match msg {
+                    Message::PinSharedPrefixes(reply) => {
+                        let _ = reply.send(vec![p1.clone()]);
+                    }
+                    Message::UnpinSharedPrefixes(owners) => {
+                        lock(&immediate_unpin_1_bg).extend(owners);
+                        let _ = redundant_done_tx.send(());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let predecessors = [(4, vec![pred0_tx, pred1_tx])];
+        let (epoch, pinned, guard) =
+            pin_from_predecessors(&predecessors).expect("deduplicated pin result");
+        assert_eq!(epoch, 4);
+        assert_eq!(
+            pinned.len(),
+            1,
+            "identical prefixes across sibling DP schedulers must deduplicate to 1"
+        );
+        assert_eq!(pinned[0].pred_owner, OwnerId(8001));
+        assert_eq!(
+            pinned[0].covered_owners,
+            vec![(10, OwnerId(101)), (11, OwnerId(202))],
+            "covered_owners from all merged sibling schedulers must be preserved without duplicates"
+        );
+        // Redundant helper on pred1 must ALREADY be unpinned BEFORE `guard` drops!
+        redundant_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("redundant helper unpinned immediately");
+        assert_eq!(*lock(&immediate_unpin_1), vec![OwnerId(8002)]);
+        assert!(
+            lock(&final_unpin_0).is_empty(),
+            "kept helper must remain pinned until PredecessorPinGuard drops"
+        );
+        drop(guard);
+    });
+
+    assert_eq!(*lock(&final_unpin_0), vec![OwnerId(8001)]);
 }

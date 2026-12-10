@@ -278,6 +278,9 @@ struct StagedReadback {
 impl ReplaySide for RankSide<'_> {
     fn start(&mut self, plan: &ReplayPlan) -> Result<()> {
         self.watch.phase(self.phase);
+        if let Some(gang) = self.gang {
+            gang.wait_local_idle()?;
+        }
         let active_runs: Vec<(u64, u64)> = self
             .poison_layout
             .active_ranges
@@ -361,15 +364,24 @@ impl ReplaySide for RankSide<'_> {
     }
 
     fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+        if let Some(gang) = self.gang {
+            gang.wait_local_idle()?;
+        }
         Ok(self.runner.set_probe_futures(slot, futures)?)
     }
 
     fn force_batch(&mut self, updates: &[(u32, &[u32])]) -> Result<()> {
+        if let Some(gang) = self.gang {
+            gang.wait_local_idle()?;
+        }
         Ok(self.runner.set_probe_futures_batch(updates)?)
     }
 
     fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
         self.watch.phase("verifying PoisonPool bystander integrity");
+        if let Some(gang) = self.gang {
+            gang.wait_local_idle()?;
+        }
         let cache = service::lock(self.cache);
         let held = cache.arena_held_bytes();
         let verified = self.poison_layout.verified_ranges(held);
