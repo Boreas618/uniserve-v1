@@ -20,7 +20,12 @@ use vstd::string::StringSliceAdditionalSpecFns;
 use vstd::utf8::encode_utf8;
 
 use crate::fault::Fault;
+#[cfg(verus_keep_ghost)]
+use crate::ledger::model::reachable;
+use crate::ledger::{Generation, ObjectId};
 
+mod calls;
+pub mod refinement;
 mod register;
 mod spec;
 mod unregister;
@@ -304,11 +309,21 @@ fn covers_bytes(prefix: &[u8], key: &[u8]) -> (res: bool)
     true
 }
 
-/// One registered path and its non-empty LIFO stack of implementations.
-#[derive(Clone, Debug)]
+/// One registered path, its non-empty LIFO stack of implementations, and its active call count.
 struct PathEntry<I> {
     path: String,
     stack: Vec<I>,
+    /// Active calls currently running against this mount point.
+    active: u64,
+    /// A call at this mount point ended without an answer while other calls remained active;
+    /// new calls are refused and the top implementation falls back as soon as `active == 0`.
+    faulty: bool,
+    /// Ghost ledger identity of this mount point (erased outside Verus).
+    point: Ghost<ObjectId>,
+    /// Ghost ledger implementation identifiers parallel to `stack` (bottom to top).
+    impl_ids: Ghost<Seq<u64>>,
+    /// Ghost ledger loan generations of the active calls at this mount point.
+    call_gens: Ghost<Seq<Generation>>,
 }
 
 impl<I> PathEntry<I> {
@@ -318,7 +333,6 @@ impl<I> PathEntry<I> {
 }
 
 /// One interface and its sorted, distinct, non-empty list of path entries.
-#[derive(Clone, Debug)]
 struct InterfaceEntry<I> {
     interface: String,
     paths: Vec<PathEntry<I>>,
@@ -331,13 +345,18 @@ impl<I> InterfaceEntry<I> {
 }
 
 /// The implementations registered across every interface, by `(interface, key)`.
-#[derive(Clone, Debug)]
 pub struct Registry<I> {
     /// Per interface (sorted lexicographically), per path (sorted lexicographically), its
     /// registrations in the order they were made: the last is in effect.
     table: Vec<InterfaceEntry<I>>,
     /// Sealed after `main` returns: further `register` calls are refused.
     sealed: bool,
+    /// Next monotonic ledger mount-point identity (`ObjectId`).
+    next_point: ObjectId,
+    /// Next monotonic ledger loan generation given to each entered call.
+    next_gen: Generation,
+    /// Ghost counter for distinct implementation identifiers across registrations.
+    next_impl: Ghost<u64>,
 }
 
 /// Iterator over every currently active `(path, &I)` registration of one interface.
@@ -532,11 +551,11 @@ impl<I> Registry<I> {
                 )
     }
 
-    /// Inductive structural invariant of `Registry<I>`:
+    /// Structural order invariant of `Registry<I>`:
     /// - interfaces are strictly sorted by byte key (hence pairwise distinct),
     /// - every interface has at least one path entry,
     /// - every interface's paths are strictly sorted by byte key with non-empty stacks.
-    pub closed spec fn wf(&self) -> bool {
+    closed spec fn order_wf(&self) -> bool {
         &&& forall|i: int| 0 <= i < self.table@.len() ==> {
             let entry = #[trigger] self.table@[i];
             &&& entry.paths@.len() > 0
@@ -550,9 +569,131 @@ impl<I> Registry<I> {
                 )
     }
 
+    /// Per-entry mount-point invariant connecting active call counts and ghost ledger state.
+    closed spec fn entry_mount_wf(
+        e: PathEntry<I>,
+        sealed: bool,
+        next_point: ObjectId,
+        next_gen: Generation,
+    ) -> bool {
+        &&& e.point@ < next_point
+        &&& e.impl_ids@.len() == e.stack@.len()
+        &&& e.stack@.len() <= u64::MAX
+        &&& e.call_gens@.len() == e.active as nat
+        &&& e.call_gens@.no_duplicates()
+        &&& (e.faulty ==> e.active > 0)
+        &&& (!sealed ==> e.active == 0 && !e.faulty)
+        &&& forall|k: int| 0 <= k < e.call_gens@.len() ==> (#[trigger] e.call_gens@[k]) < next_gen
+    }
+
+    /// Global mount-point and ghost-ledger invariant across all entries in `self.table`.
+    closed spec fn mount_wf(&self) -> bool {
+        &&& forall|i: int, j: int|
+            0 <= i < self.table@.len() && 0 <= j < self.table@[i].paths@.len() ==>
+                Self::entry_mount_wf(
+                    #[trigger] self.table@[i].paths@[j],
+                    self.sealed,
+                    self.next_point,
+                    self.next_gen,
+                )
+        &&& forall|i1: int, j1: int, i2: int, j2: int|
+            0 <= i1 < self.table@.len() && 0 <= j1 < self.table@[i1].paths@.len()
+            && 0 <= i2 < self.table@.len() && 0 <= j2 < self.table@[i2].paths@.len()
+            && (i1 != i2 || j1 != j2)
+            ==> (#[trigger] self.table@[i1].paths@[j1]).point@
+                != (#[trigger] self.table@[i2].paths@[j2]).point@
+        &&& forall|i1: int, j1: int, i2: int, j2: int, k1: int, k2: int|
+            0 <= i1 < self.table@.len() && 0 <= j1 < self.table@[i1].paths@.len()
+            && 0 <= i2 < self.table@.len() && 0 <= j2 < self.table@[i2].paths@.len()
+            && (i1 != i2 || j1 != j2)
+            && 0 <= k1 < self.table@[i1].paths@[j1].call_gens@.len()
+            && 0 <= k2 < self.table@[i2].paths@[j2].call_gens@.len()
+            ==> (#[trigger] self.table@[i1].paths@[j1].call_gens@[k1])
+                != (#[trigger] self.table@[i2].paths@[j2].call_gens@[k2])
+    }
+
+    /// Inductive structural and permission-refinement invariant of `Registry<I>`.
+    pub closed spec fn wf(&self) -> bool {
+        self.order_wf() && self.mount_wf()
+    }
+
     /// Whether the registry is sealed.
     pub closed spec fn sealed_spec(&self) -> bool {
         self.sealed
+    }
+
+    /// Active call count on the exact `(interface, path)` mount point (0 if absent).
+    pub closed spec fn spec_active(&self, interface: SpecPath, path: SpecPath) -> u64 {
+        if exists|i: int| 0 <= i < self.table@.len() && self.table@[i].iface_bytes() =~= interface {
+            let ii = choose|i: int|
+                0 <= i < self.table@.len() && self.table@[i].iface_bytes() =~= interface;
+            let ps = self.table@[ii].paths@;
+            if exists|j: int| 0 <= j < ps.len() && ps[j].path_bytes() =~= path {
+                let pi = choose|j: int| 0 <= j < ps.len() && ps[j].path_bytes() =~= path;
+                ps[pi].active
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    }
+
+    /// Whether the exact `(interface, path)` mount point has a pending fault fallback.
+    pub closed spec fn spec_faulty(&self, interface: SpecPath, path: SpecPath) -> bool {
+        if exists|i: int| 0 <= i < self.table@.len() && self.table@[i].iface_bytes() =~= interface {
+            let ii = choose|i: int|
+                0 <= i < self.table@.len() && self.table@[i].iface_bytes() =~= interface;
+            let ps = self.table@[ii].paths@;
+            if exists|j: int| 0 <= j < ps.len() && ps[j].path_bytes() =~= path {
+                let pi = choose|j: int| 0 <= j < ps.len() && ps[j].path_bytes() =~= path;
+                ps[pi].faulty
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Next monotonic ledger loan generation of this registry.
+    pub closed spec fn spec_next_gen(&self) -> Generation {
+        self.next_gen
+    }
+
+    /// Ghost ledger mount-point identity of `(interface, path)`.
+    pub closed spec fn spec_point(&self, interface: SpecPath, path: SpecPath) -> ObjectId {
+        let ii = choose|i: int|
+            0 <= i < self.table@.len() && self.table@[i].iface_bytes() =~= interface;
+        let ps = self.table@[ii].paths@;
+        let pi = choose|j: int| 0 <= j < ps.len() && ps[j].path_bytes() =~= path;
+        ps[pi].point@
+    }
+
+    proof fn lemma_entry_spec_at(&self, ii: int, pi: int)
+        requires
+            self.wf(),
+            0 <= ii < self.table@.len(),
+            0 <= pi < self.table@[ii].paths@.len(),
+        ensures
+            ({
+                let iface = self.table@[ii].iface_bytes();
+                let p = self.table@[ii].paths@[pi].path_bytes();
+                &&& self.spec_active(iface, p) == self.table@[ii].paths@[pi].active
+                &&& self.spec_faulty(iface, p) == self.table@[ii].paths@[pi].faulty
+                &&& self.spec_point(iface, p) == self.table@[ii].paths@[pi].point@
+            }),
+    {
+        self.lemma_ifaces_distinct();
+        Self::lemma_paths_distinct(self.table@[ii].paths@);
+        let iface = self.table@[ii].iface_bytes();
+        let p = self.table@[ii].paths@[pi].path_bytes();
+        let ci = choose|i: int|
+            0 <= i < self.table@.len() && self.table@[i].iface_bytes() =~= iface;
+        assert(ci == ii);
+        let cp = choose|j: int|
+            0 <= j < self.table@[ii].paths@.len() && self.table@[ii].paths@[j].path_bytes() =~= p;
+        assert(cp == pi);
     }
 
     /// Abstract path-stack table for `interface` (`SpecPath -> Seq<I>`).
@@ -682,11 +823,15 @@ impl<I> Registry<I> {
         ensures
             res.wf(),
             !res.sealed_spec(),
+            res.spec_next_gen() == 0,
             forall|iface: SpecPath| res.view_interface(iface) =~= Map::empty(),
     {
         Self {
             table: Vec::new(),
             sealed: false,
+            next_point: 0,
+            next_gen: 0,
+            next_impl: Ghost(0u64),
         }
     }
 
@@ -948,10 +1093,15 @@ impl<I> Registry<I> {
         ensures
             final(self).wf(),
             final(self).sealed_spec(),
+            final(self).spec_next_gen() == old(self).spec_next_gen(),
             forall|iface: SpecPath|
                 final(self).view_interface(iface) =~= old(self).view_interface(iface),
+            reachable(old(self).abstraction(), final(self).abstraction()),
     {
         self.sealed = true;
+        proof {
+            Self::lemma_same_slots_reachable(old(self), self);
+        }
     }
 
     /// Whether the table is sealed against further registrations.
@@ -960,6 +1110,142 @@ impl<I> Registry<I> {
             res == self.sealed_spec(),
     {
         self.sealed
+    }
+
+    /// Number of active calls currently running against the covering mount point for
+    /// `(interface, key)`, or `0` if nothing resolves.
+    pub fn active_calls(&self, interface: &str, key: &str) -> (res: u64)
+        requires
+            self.wf(),
+        ensures
+            ({
+                let iface = interface.spec_bytes();
+                let t = self.view_interface(iface);
+                let k = key.spec_bytes();
+                if spec_resolves(t, k) {
+                    res == self.spec_active(iface, spec_best_path(t, k))
+                } else {
+                    res == 0
+                }
+            }),
+    {
+        let ii = match self.find_interface(interface.as_bytes()) {
+            Some(idx) => idx,
+            None => return 0,
+        };
+        proof {
+            self.lemma_view_interface_at(ii as int);
+        }
+        let paths = self.table[ii].paths.as_slice();
+        let pi = match Self::find_best_path_in(paths, key.as_bytes()) {
+            Some(idx) => idx,
+            None => return 0,
+        };
+        proof {
+            let iface = interface.spec_bytes();
+            let t = self.view_interface(iface);
+            let k = key.spec_bytes();
+            let p = paths@[pi as int].path_bytes();
+            assert(spec_resolves(t, k));
+            assert(spec_is_most_specific(t, k, p));
+            lemma_best_path_prop_unique(t, k, p);
+            assert(p =~= spec_best_path(t, k));
+            self.lemma_entry_spec_at(ii as int, pi as int);
+        }
+        paths[pi].active
+    }
+
+    /// Whether another registration lies beneath the implementation currently covering
+    /// `(interface, key)` — either an earlier registration at the same path or a shorter prefix
+    /// path covering it.
+    pub fn has_covered(&self, interface: &str, key: &str) -> (res: bool)
+        requires
+            self.wf(),
+        ensures
+            ({
+                let t = self.view_interface(interface.spec_bytes());
+                let k = key.spec_bytes();
+                res == (spec_resolves(t, k) && spec_has_covered(t, spec_best_path(t, k)))
+            }),
+    {
+        let ii = match self.find_interface(interface.as_bytes()) {
+            Some(idx) => idx,
+            None => return false,
+        };
+        proof {
+            self.lemma_view_interface_at(ii as int);
+        }
+        let paths = self.table[ii].paths.as_slice();
+        let pi = match Self::find_best_path_in(paths, key.as_bytes()) {
+            Some(idx) => idx,
+            None => return false,
+        };
+        let ghost t = self.view_interface(interface.spec_bytes());
+        let ghost k = key.spec_bytes();
+        let ghost best = paths@[pi as int].path_bytes();
+        proof {
+            assert(spec_resolves(t, k));
+            assert(spec_is_most_specific(t, k, best));
+            lemma_best_path_prop_unique(t, k, best);
+            assert(best =~= spec_best_path(t, k));
+        }
+        if paths[pi].stack.len() > 1 {
+            return true;
+        }
+        let target = str_bytes(paths[pi].path.as_str());
+        let n = paths.len();
+        let mut j: usize = 0;
+        while j < n
+            invariant
+                self.wf(),
+                (ii as int) < self.table@.len(),
+                paths@ == self.table@[ii as int].paths@,
+                t == self.view_interface(interface.spec_bytes()),
+                k == key.spec_bytes(),
+                spec_resolves(t, k),
+                best =~= spec_best_path(t, k),
+                self.table@[ii as int].iface_bytes() =~= interface.spec_bytes(),
+                Self::paths_wf(paths@),
+                0 <= j <= n,
+                n == paths@.len(),
+                (pi as int) < n,
+                target@ == best,
+                best == paths@[pi as int].path_bytes(),
+                forall|m: int|
+                    0 <= m < j && m != pi ==> !spec_covers((#[trigger] paths@[m]).path_bytes(), best),
+            decreases n - j,
+        {
+            if j != pi && covers_bytes(str_bytes(paths[j].path.as_str()), target) {
+                proof {
+                    self.lemma_view_interface_at(ii as int);
+                    Self::lemma_paths_distinct(paths@);
+                    let q = paths@[j as int].path_bytes();
+                    assert(t.dom().contains(q));
+                    assert(spec_covers(q, best));
+                    assert(!(q =~= best));
+                    assert(t[q].len() > 0);
+                    assert(spec_has_covered(t, best));
+                }
+                return true;
+            }
+            j += 1;
+        }
+        proof {
+            assert(!spec_has_covered(t, best)) by {
+                if spec_has_covered(t, best) {
+                    if !(t.dom().contains(best) && t[best].len() > 1) {
+                        let q = choose|q: SpecPath|
+                            t.dom().contains(q) && spec_covers(q, best) && !(q =~= best)
+                                && t[q].len() > 0;
+                        let m = choose|m: int|
+                            0 <= m < paths@.len() && paths@[m].path_bytes() =~= q;
+                        assert(m != pi);
+                        assert(spec_covers(paths@[m].path_bytes(), best));
+                    }
+                }
+            };
+        }
+        false
     }
 
     /// The implementation in effect for `(interface, key)` together with the path it was
@@ -1041,6 +1327,8 @@ impl<I> Registry<I> {
             0 <= pi < pre.table@[ii].paths@.len(),
             post.table@.len() == pre.table@.len(),
             post.sealed == pre.sealed,
+            post.next_point == pre.next_point,
+            post.next_gen == pre.next_gen,
             forall|a: int| 0 <= a < pre.table@.len() && a != ii ==> post.table@[a] == pre.table@[a],
             post.table@[ii].interface == pre.table@[ii].interface,
             post.table@[ii].paths@.len() == pre.table@[ii].paths@.len(),
@@ -1048,6 +1336,11 @@ impl<I> Registry<I> {
                 post.table@[ii].paths@[b] == pre.table@[ii].paths@[b],
             post.table@[ii].paths@[pi].path == pre.table@[ii].paths@[pi].path,
             post.table@[ii].paths@[pi].stack@.len() == pre.table@[ii].paths@[pi].stack@.len(),
+            post.table@[ii].paths@[pi].active == pre.table@[ii].paths@[pi].active,
+            post.table@[ii].paths@[pi].faulty == pre.table@[ii].paths@[pi].faulty,
+            post.table@[ii].paths@[pi].point == pre.table@[ii].paths@[pi].point,
+            post.table@[ii].paths@[pi].impl_ids == pre.table@[ii].paths@[pi].impl_ids,
+            post.table@[ii].paths@[pi].call_gens == pre.table@[ii].paths@[pi].call_gens,
             forall|c: int| 0 <= c < pre.table@[ii].paths@[pi].stack@.len() - 1 ==>
                 post.table@[ii].paths@[pi].stack@[c] == pre.table@[ii].paths@[pi].stack@[c],
         ensures
@@ -1065,23 +1358,73 @@ impl<I> Registry<I> {
                     post.view_interface(other) =~= pre.view_interface(other)
             }),
     {
-        assert forall|a: int, b: int| 0 <= a < b < post.table@[ii].paths@.len() implies
-            bytes_lt_spec(
-                (#[trigger] post.table@[ii].paths@[a]).path_bytes(),
-                (#[trigger] post.table@[ii].paths@[b]).path_bytes(),
-            )
-        by {
-            assert(post.table@[ii].paths@[a].path_bytes() == pre.table@[ii].paths@[a].path_bytes());
-            assert(post.table@[ii].paths@[b].path_bytes() == pre.table@[ii].paths@[b].path_bytes());
+        hide(Registry::wf);
+        hide(Registry::order_wf);
+        hide(Registry::mount_wf);
+        assert(post.order_wf()) by {
+            reveal(Registry::wf);
+            reveal(Registry::order_wf);
+            assert forall|a: int, b: int| 0 <= a < b < post.table@[ii].paths@.len() implies
+                bytes_lt_spec(
+                    (#[trigger] post.table@[ii].paths@[a]).path_bytes(),
+                    (#[trigger] post.table@[ii].paths@[b]).path_bytes(),
+                )
+            by {
+                assert(post.table@[ii].paths@[a].path_bytes() == pre.table@[ii].paths@[a].path_bytes());
+                assert(post.table@[ii].paths@[b].path_bytes() == pre.table@[ii].paths@[b].path_bytes());
+            };
+            assert(Self::paths_wf(post.table@[ii].paths@));
+            assert forall|a: int, b: int| 0 <= a < b < post.table@.len() implies
+                bytes_lt_spec((#[trigger] post.table@[a]).iface_bytes(), (#[trigger] post.table@[b]).iface_bytes())
+            by {
+                assert(post.table@[a].iface_bytes() == pre.table@[a].iface_bytes());
+                assert(post.table@[b].iface_bytes() == pre.table@[b].iface_bytes());
+            };
         };
-        assert(Self::paths_wf(post.table@[ii].paths@));
-        assert forall|a: int, b: int| 0 <= a < b < post.table@.len() implies
-            bytes_lt_spec((#[trigger] post.table@[a]).iface_bytes(), (#[trigger] post.table@[b]).iface_bytes())
-        by {
-            assert(post.table@[a].iface_bytes() == pre.table@[a].iface_bytes());
-            assert(post.table@[b].iface_bytes() == pre.table@[b].iface_bytes());
+        assert(post.mount_wf()) by {
+            reveal(Registry::wf);
+            reveal(Registry::mount_wf);
+            assert forall|i: int, j: int|
+                0 <= i < post.table@.len() && 0 <= j < post.table@[i].paths@.len()
+            implies Self::entry_mount_wf(
+                #[trigger] post.table@[i].paths@[j],
+                post.sealed,
+                post.next_point,
+                post.next_gen,
+            ) by {
+                assert(Self::entry_mount_wf(
+                    pre.table@[i].paths@[j],
+                    pre.sealed,
+                    pre.next_point,
+                    pre.next_gen,
+                ));
+            };
+            assert forall|i1: int, j1: int, i2: int, j2: int|
+                0 <= i1 < post.table@.len() && 0 <= j1 < post.table@[i1].paths@.len()
+                && 0 <= i2 < post.table@.len() && 0 <= j2 < post.table@[i2].paths@.len()
+                && (i1 != i2 || j1 != j2)
+                implies (#[trigger] post.table@[i1].paths@[j1]).point@
+                    != (#[trigger] post.table@[i2].paths@[j2]).point@
+            by {
+                assert(post.table@[i1].paths@[j1].point@ == pre.table@[i1].paths@[j1].point@);
+                assert(post.table@[i2].paths@[j2].point@ == pre.table@[i2].paths@[j2].point@);
+            };
+            assert forall|i1: int, j1: int, i2: int, j2: int, k1: int, k2: int|
+                0 <= i1 < post.table@.len() && 0 <= j1 < post.table@[i1].paths@.len()
+                && 0 <= i2 < post.table@.len() && 0 <= j2 < post.table@[i2].paths@.len()
+                && (i1 != i2 || j1 != j2)
+                && 0 <= k1 < post.table@[i1].paths@[j1].call_gens@.len()
+                && 0 <= k2 < post.table@[i2].paths@[j2].call_gens@.len()
+                implies (#[trigger] post.table@[i1].paths@[j1].call_gens@[k1])
+                    != (#[trigger] post.table@[i2].paths@[j2].call_gens@[k2])
+            by {
+                assert(post.table@[i1].paths@[j1].call_gens@ == pre.table@[i1].paths@[j1].call_gens@);
+                assert(post.table@[i2].paths@[j2].call_gens@ == pre.table@[i2].paths@[j2].call_gens@);
+            };
         };
-        assert(post.wf());
+        assert(post.wf()) by {
+            reveal(Registry::wf);
+        };
         pre.lemma_view_interface_at(ii);
         post.lemma_view_interface_at(ii);
         let iface = pre.table@[ii].iface_bytes();
@@ -1105,6 +1448,8 @@ impl<I> Registry<I> {
             forall|post: Registry<I>|
                 #[trigger] post.table@.len() == self.table@.len()
                 && post.sealed == self.sealed
+                && post.next_point == self.next_point
+                && post.next_gen == self.next_gen
                 && (forall|a: int| 0 <= a < self.table@.len() && a != ii ==>
                     post.table@[a] == self.table@[a])
                 && post.table@[ii].interface == self.table@[ii].interface
@@ -1113,6 +1458,11 @@ impl<I> Registry<I> {
                     post.table@[ii].paths@[b] == self.table@[ii].paths@[b])
                 && post.table@[ii].paths@[pi].path == self.table@[ii].paths@[pi].path
                 && post.table@[ii].paths@[pi].stack@.len() == self.table@[ii].paths@[pi].stack@.len()
+                && post.table@[ii].paths@[pi].active == self.table@[ii].paths@[pi].active
+                && post.table@[ii].paths@[pi].faulty == self.table@[ii].paths@[pi].faulty
+                && post.table@[ii].paths@[pi].point == self.table@[ii].paths@[pi].point
+                && post.table@[ii].paths@[pi].impl_ids == self.table@[ii].paths@[pi].impl_ids
+                && post.table@[ii].paths@[pi].call_gens == self.table@[ii].paths@[pi].call_gens
                 && (forall|c: int| 0 <= c < self.table@[ii].paths@[pi].stack@.len() - 1 ==>
                     post.table@[ii].paths@[pi].stack@[c] == self.table@[ii].paths@[pi].stack@[c])
             ==> {
@@ -1132,6 +1482,8 @@ impl<I> Registry<I> {
         assert forall|post: Registry<I>|
             #[trigger] post.table@.len() == self.table@.len()
             && post.sealed == self.sealed
+            && post.next_point == self.next_point
+            && post.next_gen == self.next_gen
             && (forall|a: int| 0 <= a < self.table@.len() && a != ii ==>
                 post.table@[a] == self.table@[a])
             && post.table@[ii].interface == self.table@[ii].interface
@@ -1140,6 +1492,11 @@ impl<I> Registry<I> {
                 post.table@[ii].paths@[b] == self.table@[ii].paths@[b])
             && post.table@[ii].paths@[pi].path == self.table@[ii].paths@[pi].path
             && post.table@[ii].paths@[pi].stack@.len() == self.table@[ii].paths@[pi].stack@.len()
+            && post.table@[ii].paths@[pi].active == self.table@[ii].paths@[pi].active
+            && post.table@[ii].paths@[pi].faulty == self.table@[ii].paths@[pi].faulty
+            && post.table@[ii].paths@[pi].point == self.table@[ii].paths@[pi].point
+            && post.table@[ii].paths@[pi].impl_ids == self.table@[ii].paths@[pi].impl_ids
+            && post.table@[ii].paths@[pi].call_gens == self.table@[ii].paths@[pi].call_gens
             && (forall|c: int| 0 <= c < self.table@[ii].paths@[pi].stack@.len() - 1 ==>
                 post.table@[ii].paths@[pi].stack@[c] == self.table@[ii].paths@[pi].stack@[c])
         implies {
@@ -1159,7 +1516,8 @@ impl<I> Registry<I> {
         };
     }
 
-    /// Mutable access to the implementation in effect for `(interface, key)`.
+    /// Mutable access to the implementation in effect for `(interface, key)` while no call is
+    /// active on its mount point.
     pub fn resolve_mut(&mut self, interface: &str, key: &str) -> (res: Option<&mut I>)
         requires
             old(self).wf(),
@@ -1174,6 +1532,7 @@ impl<I> Registry<I> {
                     Some(imp) => {
                         let best = spec_best_path(t, k);
                         &&& spec_resolves(t, k)
+                        &&& old(self).spec_active(iface, best) == 0
                         &&& *imp == t[best].last()
                         &&& final(self).view_interface(iface) =~=
                             t.insert(best, t[best].drop_last().push(*final(imp)))
@@ -1181,7 +1540,8 @@ impl<I> Registry<I> {
                             final(self).view_interface(other) =~= old(self).view_interface(other)
                     }
                     None => {
-                        &&& !spec_resolves(t, k)
+                        &&& (!spec_resolves(t, k)
+                            || old(self).spec_active(iface, spec_best_path(t, k)) > 0)
                         &&& forall|any_i: SpecPath|
                             final(self).view_interface(any_i) =~= old(self).view_interface(any_i)
                     }
@@ -1199,14 +1559,21 @@ impl<I> Registry<I> {
             Some(idx) => idx,
             None => return None,
         };
-        let last_idx = self.table[ii].paths[pi].stack.len() - 1;
         proof {
-            let t = self.view_interface(interface.spec_bytes());
+            let iface = interface.spec_bytes();
+            let t = self.view_interface(iface);
             let k = key.spec_bytes();
             let p = self.table@[ii as int].paths@[pi as int].path_bytes();
             assert(spec_resolves(t, k));
             assert(spec_is_most_specific(t, k, p));
             lemma_best_path_prop_unique(t, k, p);
+            self.lemma_entry_spec_at(ii as int, pi as int);
+        }
+        if self.table[ii].paths[pi].active > 0 {
+            return None;
+        }
+        let last_idx = self.table[ii].paths[pi].stack.len() - 1;
+        proof {
             self.lemma_update_top_forall(ii as int, pi as int);
         }
         Some(&mut self.table[ii].paths[pi].stack[last_idx])
@@ -1538,6 +1905,70 @@ impl<T> Binding<T> {
 }
 
 } // verus!
+
+impl<I: Clone> Clone for PathEntry<I> {
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            stack: self.stack.clone(),
+            active: self.active,
+            faulty: self.faulty,
+            point: self.point,
+            impl_ids: self.impl_ids,
+            call_gens: self.call_gens,
+        }
+    }
+}
+
+impl<I: core::fmt::Debug> core::fmt::Debug for PathEntry<I> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PathEntry")
+            .field("path", &self.path)
+            .field("stack", &self.stack)
+            .field("active", &self.active)
+            .field("faulty", &self.faulty)
+            .finish()
+    }
+}
+
+impl<I: Clone> Clone for InterfaceEntry<I> {
+    fn clone(&self) -> Self {
+        Self {
+            interface: self.interface.clone(),
+            paths: self.paths.clone(),
+        }
+    }
+}
+
+impl<I: core::fmt::Debug> core::fmt::Debug for InterfaceEntry<I> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InterfaceEntry")
+            .field("interface", &self.interface)
+            .field("paths", &self.paths)
+            .finish()
+    }
+}
+
+impl<I: Clone> Clone for Registry<I> {
+    fn clone(&self) -> Self {
+        Self {
+            table: self.table.clone(),
+            sealed: self.sealed,
+            next_point: self.next_point,
+            next_gen: self.next_gen,
+            next_impl: self.next_impl,
+        }
+    }
+}
+
+impl<I: core::fmt::Debug> core::fmt::Debug for Registry<I> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Registry")
+            .field("table", &self.table)
+            .field("sealed", &self.sealed)
+            .finish()
+    }
+}
 
 impl<'a, I> Iterator for ActiveEntries<'a, I> {
     type Item = (&'a str, &'a I);

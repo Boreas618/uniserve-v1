@@ -1012,20 +1012,19 @@ fn invoke_mounted(
             "the module of the implementation is not loaded".into(),
         );
     };
-    // The call is a decision lent on: it holds a share of its mount point until it
-    // returns.
-    let lease = match caller.data_mut().mount_table.lease(&interface, &path) {
-        Ok(lease) => lease,
-        Err(refusal) => {
-            return failure(
-                &mut caller,
-                format!(
-                    "the mount point of the {interface} at `{path}` lends no share: \
-                     {refusal:?}"
-                ),
-            );
-        }
-    };
+    // The call is a decision lent on: it holds an active call on its mount point in the core
+    // registry until it returns.
+    if caller
+        .data_mut()
+        .table
+        .enter_call(&interface, &path)
+        .is_none()
+    {
+        return failure(
+            &mut caller,
+            format!("the mount point of the {interface} at `{path}` lends no share"),
+        );
+    }
 
     let previous = caller.data().active_origin;
     caller.data_mut().calls.push(entry);
@@ -1035,24 +1034,21 @@ fn invoke_mounted(
     state.activate(previous);
     state.calls.pop();
 
-    // A call that trapped ended without an answer: its mount point falls back, its takedown is
-    // recorded, and a deployment trap marks the deployment instance ended before unwinding.
-    let revealed = match &reply {
-        Ok(_) => state.mount_table.returned(lease),
-        Err(err) => {
-            if entry.origin == Origin::Deployment {
-                if state.deployment_ended.is_none() {
-                    state.deployment_ended = Some(peek_trap(state, err));
-                }
-                if interface == KERNEL && state.unwound.is_none() {
-                    state.unwound = Some(path.clone());
-                }
-            }
-            state.mount_table.expired(lease)
+    // A call that ended without an answer (a trap, boundary fault, or malformed reply) expires
+    // its mount point so it falls back once no active call remains, and a deployment trap marks
+    // the deployment instance ended before unwinding.
+    let expired = matches!(&reply, Ok(Err(Error::Fault(_) | Error::Ended(_))) | Err(_));
+    if let Err(err) = &reply
+        && entry.origin == Origin::Deployment
+    {
+        if state.deployment_ended.is_none() {
+            state.deployment_ended = Some(peek_trap(state, err));
         }
-    };
-    for (interface, path, _) in revealed {
-        state.table.unregister(&interface, &path);
+        if interface == KERNEL && state.unwound.is_none() {
+            state.unwound = Some(path.clone());
+        }
+    }
+    if state.table.end_call(&interface, &path, expired).is_some() {
         state.taken_down.push((interface, path));
     }
     match reply? {

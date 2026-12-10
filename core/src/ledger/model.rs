@@ -1695,4 +1695,874 @@ pub proof fn lemma_lend(
     assert(items.take(items.len() as int) =~= items);
 }
 
+// ---------------------------------------------------------------------------
+// Predicates and step relation over the model (TLA+'s `Next`)
+// ---------------------------------------------------------------------------
+
+/// The implementation a mount point's record names, if one is mounted.
+pub open spec fn implementation_of(rec: Auth) -> Option<u64> {
+    if rec.content is Frac && value_of(rec.content) is Named {
+        Some(value_of(rec.content)->Named_0)
+    } else {
+        None
+    }
+}
+
+/// Ending loan `g` makes its mount point fall back.
+pub open spec fn falls_back(
+    m: View,
+    g: Generation,
+    fault: bool,
+    picks: Map<ObjectId, ObjectId>,
+    expire: bool,
+) -> bool {
+    let mid = close(end_all(m, g, fault, picks), g);
+    match m.loans[g].mount {
+        None => false,
+        Some(p) => (mid.resources[p].faulty || expire) && mid.resources[p].lent
+            == Carrier::<Value>::Unit,
+    }
+}
+
+/// The holder may act with `access` on `resource` through loan `g`.
+pub open spec fn allowed(
+    m: View,
+    holder: Holder,
+    g: Generation,
+    resource: ObjectId,
+    access: Access,
+) -> bool {
+    &&& m.fragments.contains_key((g, resource))
+    &&& m.fragments[(g, resource)].holder == holder
+    &&& permits(m.fragments[(g, resource)].access, access)
+}
+
+/// Evidence fits the term it ends: an exit status ends a loan to a local backend process; a
+/// completed revocation ends a loan to a backend or to a remote host.
+pub open spec fn evidence_fits(status: Option<i32>, term: Term) -> bool {
+    match status {
+        Some(_) => term == Term::Completion,
+        None => term == Term::Completion || term == Term::CrossHost,
+    }
+}
+
+/// A specification-level transition label of the permission ledger.
+pub ghost enum Step {
+    Draw { quota: QuotaId, resource: ObjectId, kind: ObjectType, amount: u64 },
+    Free { resource: ObjectId },
+    Lend { holder: Holder, term: Term, share: u64, items: Seq<(ObjectId, Access)> },
+    Commit { resource: ObjectId, name: u64 },
+    Publish { resource: ObjectId },
+    Reclaim { resource: ObjectId },
+    Mount { point: ObjectId, implementation: u64 },
+    Unmount { point: ObjectId },
+    Act { holder: Holder, generation: Generation, resource: ObjectId, access: Access },
+    Return { generation: Generation },
+    Rearrange { generation: Generation, picks: Seq<(ObjectId, ObjectId)> },
+    End { generation: Generation, status: Option<i32> },
+    Expire { generation: Generation },
+    TimedOut { generation: Generation },
+}
+
+/// Whether the ledger accepts `s` in state `m`.
+pub open spec fn accepted(m: View, s: Step) -> bool {
+    match s {
+        Step::Draw { quota, resource, amount, .. } => can_draw(m, quota, resource, amount),
+        Step::Free { resource } => can_free(m, resource),
+        Step::Lend { share, items, .. } => can_lend(m, share, items),
+        Step::Commit { resource, .. } => can_commit(m, resource),
+        Step::Publish { resource } => can_publish(m, resource),
+        Step::Reclaim { resource } => can_reclaim(m, resource),
+        Step::Mount { point, .. } => can_mount(m, point),
+        Step::Unmount { point } => can_unmount(m, point),
+        Step::Act { holder, generation, resource, access } => {
+            allowed(m, holder, generation, resource, access)
+        },
+        Step::Return { generation } => m.loans.contains_key(generation),
+        Step::Rearrange { generation, picks } => {
+            m.loans.contains_key(generation) && m.loans[generation].term == Term::Call
+                && valid_picks(m, generation, picks)
+        },
+        Step::End { generation, status } => {
+            m.loans.contains_key(generation) && evidence_fits(status, m.loans[generation].term)
+        },
+        Step::Expire { generation } => {
+            m.loans.contains_key(generation) && m.loans[generation].term == Term::Call
+        },
+        Step::TimedOut { generation } => {
+            m.loans.contains_key(generation) && (m.loans[generation].term == Term::Completion
+                || m.loans[generation].term == Term::CrossHost)
+        },
+    }
+}
+
+/// The labelled step relation on the model: an accepted step performs its transition; a refused
+/// step leaves the state unchanged.
+pub open spec fn step(m: View, n: View, s: Step) -> bool {
+    if !accepted(m, s) {
+        n == m
+    } else {
+        match s {
+            Step::Draw { quota, resource, kind, amount } => {
+                n == draw(m, quota, resource, kind, amount)
+            },
+            Step::Free { resource } => n == free(m, resource),
+            Step::Lend { holder, term, share, items } => {
+                n == lend(m, holder, term, share, items)
+            },
+            Step::Commit { resource, name } => {
+                n == set_content(m, resource, Carrier::Excl(Value::Named(name)))
+            },
+            Step::Publish { resource } => {
+                n == set_content(
+                    m,
+                    resource,
+                    Carrier::Frac(WHOLE, value_of(m.resources[resource].content)),
+                )
+            },
+            Step::Reclaim { resource } => {
+                n == set_content(
+                    m,
+                    resource,
+                    Carrier::Excl(value_of(m.resources[resource].content)),
+                )
+            },
+            Step::Mount { point, implementation } => n == mount(m, point, implementation),
+            Step::Unmount { point } => n == unmount(m, point),
+            Step::Act { .. } => n == m,
+            Step::Return { generation } => {
+                n == ended(m, generation, false, Map::empty(), false)
+            },
+            Step::Rearrange { generation, picks } => {
+                n == ended(m, generation, false, pick_map(picks), false)
+            },
+            Step::End { generation, .. } => {
+                n == ended(m, generation, true, Map::empty(), false)
+            },
+            Step::Expire { generation } => {
+                n == ended(m, generation, true, Map::empty(), true)
+            },
+            Step::TimedOut { .. } => n == m,
+        }
+    }
+}
+
+/// The ledger's next-state relation on its model (TLA+'s `Next`): the transition of an accepted
+/// step (draw, free, lend, commit, publish, reclaim, mount, unmount, return, rearrange, end,
+/// expire), or a stuttering step (an action, a timeout, or a refusal).
+pub open spec fn next(m: View, n: View) -> bool {
+    ||| n == m
+    ||| exists|q: QuotaId, r: ObjectId, k: ObjectType, a: u64|
+        can_draw(m, q, r, a) && n == draw(m, q, r, k, a)
+    ||| exists|r: ObjectId| can_free(m, r) && n == free(m, r)
+    ||| exists|h: Holder, t: Term, s: u64, items: Seq<(ObjectId, Access)>|
+        can_lend(m, s, items) && n == lend(m, h, t, s, items)
+    ||| exists|r: ObjectId, name: u64|
+        can_commit(m, r) && n == set_content(m, r, Carrier::Excl(Value::Named(name)))
+    ||| exists|r: ObjectId|
+        can_publish(m, r) && n == set_content(
+            m,
+            r,
+            Carrier::Frac(WHOLE, value_of(m.resources[r].content)),
+        )
+    ||| exists|r: ObjectId|
+        can_reclaim(m, r) && n == set_content(
+            m,
+            r,
+            Carrier::Excl(value_of(m.resources[r].content)),
+        )
+    ||| exists|p: ObjectId, i: u64| can_mount(m, p) && n == mount(m, p, i)
+    ||| exists|p: ObjectId| can_unmount(m, p) && n == unmount(m, p)
+    ||| exists|g: Generation|
+        m.loans.contains_key(g) && n == ended(m, g, false, Map::empty(), false)
+    ||| exists|g: Generation, picks: Seq<(ObjectId, ObjectId)>|
+        m.loans.contains_key(g) && m.loans[g].term == Term::Call && valid_picks(m, g, picks) && n
+            == ended(m, g, false, pick_map(picks), false)
+    ||| exists|g: Generation, status: Option<i32>|
+        m.loans.contains_key(g) && evidence_fits(status, m.loans[g].term) && n == ended(
+            m,
+            g,
+            true,
+            Map::empty(),
+            false,
+        )
+    ||| exists|g: Generation|
+        m.loans.contains_key(g) && m.loans[g].term == Term::Call && n == ended(
+            m,
+            g,
+            true,
+            Map::empty(),
+            true,
+        )
+}
+
+/// `n` is reachable from `m` by a finite sequence of the ledger's steps ([`next`]).
+pub open spec fn reachable(m: View, n: View) -> bool {
+    exists|run: Seq<View>|
+        {
+            &&& run.len() > 0
+            &&& run[0] == m
+            &&& run.last() == n
+            &&& forall|i: int| 0 <= i < run.len() - 1 ==> #[trigger] next(run[i], run[i + 1])
+        }
+}
+
+/// No share or whole of `r` is lent out in `m` except shares of the loan `ending` (the core holds
+/// the whole of `r`'s content once that loan's fragments have returned).
+pub open spec fn is_final(m: View, r: ObjectId, ending: Option<Generation>) -> bool {
+    forall|k: (Generation, ObjectId)| #[trigger]
+        m.fragments.contains_key(k) && k.1 == r && m.fragments[k].access != Access::Rearrange
+            ==> ending == Some(k.0) && m.fragments[k].access == Access::Share
+}
+
+/// Nothing of `r`'s content is lent out when its record lends nothing.
+pub proof fn lemma_no_content_lent(m: View, r: ObjectId)
+    requires
+        inv(m),
+        m.resources.contains_key(r),
+        m.resources[r].lent == Carrier::<Value>::Unit,
+    ensures
+        forall|k: (Generation, ObjectId)| #[trigger]
+            m.fragments.contains_key(k) && k.1 == r ==> m.fragments[k].access == Access::Rearrange,
+{
+    assert(record_valid(m, r));
+    let parts = content_parts(m.fragments, r);
+    assert forall|k: (Generation, ObjectId)| parts.contains_key(k) implies parts[k]
+        != Carrier::<Value>::Unit by {
+        assert(fragment_valid(m, k));
+    }
+    lemma_combine_nothing(parts);
+    assert forall|k: (Generation, ObjectId)| #[trigger]
+        m.fragments.contains_key(k) && k.1 == r implies m.fragments[k].access
+        == Access::Rearrange by {
+        assert(fragment_valid(m, k));
+        if m.fragments[k].access != Access::Rearrange {
+            assert(parts.contains_key(k));
+        }
+    }
+}
+
+/// A mount point is lent only as shares, so one whose record lends nothing has no fragment out.
+pub proof fn lemma_mount_point_whole(m: View, p: ObjectId)
+    requires
+        inv(m),
+        m.resources.contains_key(p),
+        m.resources[p].kind == ObjectType::MountPoint,
+        m.resources[p].lent == Carrier::<Value>::Unit,
+    ensures
+        forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) ==> k.1 != p,
+{
+    lemma_no_content_lent(m, p);
+    assert forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) implies k.1
+        != p by {
+        assert(fragment_valid(m, k));
+        if k.1 == p {
+            assert(m.fragments[k].access == Access::Rearrange);
+        }
+    }
+}
+
+/// Ending loan `g` removes exactly its fragments and forgets it; a resource's content changes only
+/// if `g` held its whole, or if it is the mount point `g` held a share of and falls back once the
+/// core holds it whole; an assignment changes only if `g` held the right to rearrange it and the
+/// answer picked it.
+pub proof fn lemma_ended_effect(
+    m: View,
+    g: Generation,
+    fault: bool,
+    picks: Map<ObjectId, ObjectId>,
+    expire: bool,
+)
+    requires
+        inv(m),
+        m.loans.contains_key(g),
+    ensures
+        ({
+            let n = ended(m, g, fault, picks, expire);
+            &&& n.resources.dom() == m.resources.dom()
+            &&& forall|k: (Generation, ObjectId)| #[trigger]
+                n.fragments.contains_key(k) <==> (m.fragments.contains_key(k) && k.0 != g)
+            &&& n.loans.dom() == m.loans.dom().remove(g)
+            &&& n.next == m.next
+            &&& forall|r: ObjectId| #[trigger]
+                m.resources.contains_key(r) && n.resources[r].content != m.resources[r].content
+                    ==> (m.fragments.contains_key((g, r)) && m.fragments[(g, r)].access
+                    == Access::Whole) || (m.resources[r].kind == ObjectType::MountPoint && is_final(
+                    m,
+                    r,
+                    Some(g),
+                ) && forall|k: (Generation, ObjectId)| #[trigger]
+                    n.fragments.contains_key(k) ==> k.1 != r)
+            &&& forall|r: ObjectId| #[trigger]
+                m.resources.contains_key(r) && n.resources[r].assignment
+                    != m.resources[r].assignment ==> m.fragments.contains_key((g, r))
+                    && m.fragments[(g, r)].access == Access::Rearrange && picks.contains_key(r)
+            &&& forall|r: ObjectId| #[trigger]
+                m.resources.contains_key(r) ==> n.resources[r].kind == m.resources[r].kind
+        }),
+{
+    let n = ended(m, g, fault, picks, expire);
+    let e = end_all(m, g, fault, picks);
+    let mid = close(e, g);
+    let mount = m.loans[g].mount;
+    assert(loan_valid(m, g));
+    lemma_end_all_effect(m, g, fault, picks);
+    lemma_end_all(m, g, fault, picks);
+    lemma_close(e, g);
+    assert(mid.loans.dom() =~= m.loans.dom().remove(g));
+    assert forall|r: ObjectId| #[trigger]
+        m.resources.contains_key(r) && mid.resources[r].content != m.resources[r].content implies m.fragments.contains_key((g, r)) && m.fragments[(g, r)].access == Access::Whole by {
+        if m.fragments.contains_key((g, r)) {
+            assert(fragment_valid(m, (g, r)));
+        }
+    }
+    match mount {
+        None => {},
+        Some(p) => {
+            let rec = mid.resources[p];
+            if (rec.faulty || expire) && rec.lent == Carrier::<Value>::Unit {
+                lemma_mount_point_whole(mid, p);
+                assert forall|k: (Generation, ObjectId)| #[trigger]
+                    m.fragments.contains_key(k) && k.1 == p && m.fragments[k].access
+                        != Access::Rearrange implies Some(g) == Some(k.0) && m.fragments[k].access
+                    == Access::Share by {
+                    assert(fragment_valid(m, k));
+                    if k.0 != g {
+                        assert(mid.fragments.contains_key(k));
+                    }
+                }
+                assert(n.resources.dom() =~= m.resources.dom());
+                if rec.depth > 0 {
+                    assert(n.loans.dom() =~= m.loans.dom().remove(g));
+                }
+            } else {
+                assert(n.resources.dom() =~= m.resources.dom());
+            }
+        },
+    }
+}
+
+/// Every labelled step is a step of [`next`].
+pub proof fn lemma_step_next(m: View, n: View, s: Step)
+    requires
+        step(m, n, s),
+    ensures
+        next(m, n),
+{
+    if accepted(m, s) {
+        match s {
+            Step::Draw { quota, resource, kind, amount } => {
+                assert(can_draw(m, quota, resource, amount) && n == draw(m, quota, resource, kind, amount));
+            },
+            Step::Free { resource } => {
+                assert(can_free(m, resource) && n == free(m, resource));
+            },
+            Step::Lend { holder, term, share, items } => {
+                assert(can_lend(m, share, items) && n == lend(m, holder, term, share, items));
+            },
+            Step::Commit { resource, name } => {
+                assert(can_commit(m, resource) && n == set_content(
+                    m,
+                    resource,
+                    Carrier::Excl(Value::Named(name)),
+                ));
+            },
+            Step::Publish { resource } => {},
+            Step::Reclaim { resource } => {},
+            Step::Mount { point, implementation } => {
+                assert(can_mount(m, point) && n == mount(m, point, implementation));
+            },
+            Step::Unmount { point } => {},
+            Step::Act { .. } => {},
+            Step::Return { generation } => {
+                assert(m.loans.contains_key(generation) && n == ended(
+                    m,
+                    generation,
+                    false,
+                    Map::empty(),
+                    false,
+                ));
+            },
+            Step::Rearrange { generation, picks } => {
+                assert(m.loans.contains_key(generation) && m.loans[generation].term == Term::Call
+                    && valid_picks(m, generation, picks) && n == ended(
+                    m,
+                    generation,
+                    false,
+                    pick_map(picks),
+                    false,
+                ));
+            },
+            Step::End { generation, status } => {
+                assert(m.loans.contains_key(generation) && evidence_fits(
+                    status,
+                    m.loans[generation].term,
+                ) && n == ended(m, generation, true, Map::empty(), false));
+            },
+            Step::Expire { generation } => {
+                assert(m.loans.contains_key(generation) && m.loans[generation].term == Term::Call
+                    && n == ended(m, generation, true, Map::empty(), true));
+            },
+            Step::TimedOut { .. } => {},
+        }
+    }
+}
+
+/// Every step of [`next`] corresponds to a labelled [`Step`].
+pub proof fn lemma_next_has_step(m: View, n: View)
+    requires
+        next(m, n),
+    ensures
+        exists|s: Step| #[trigger] step(m, n, s),
+{
+    if n == m {
+        let s = Step::Act {
+            holder: Holder::Core,
+            generation: 0,
+            resource: 0,
+            access: Access::Share,
+        };
+        assert(step(m, n, s));
+    } else if exists|q: QuotaId, r: ObjectId, k: ObjectType, a: u64|
+        can_draw(m, q, r, a) && n == draw(m, q, r, k, a) {
+        let (q, r, k, a) = choose|q: QuotaId, r: ObjectId, k: ObjectType, a: u64|
+            can_draw(m, q, r, a) && n == draw(m, q, r, k, a);
+        let s = Step::Draw { quota: q, resource: r, kind: k, amount: a };
+        assert(step(m, n, s));
+    } else if exists|r: ObjectId| can_free(m, r) && n == free(m, r) {
+        let r = choose|r: ObjectId| can_free(m, r) && n == free(m, r);
+        let s = Step::Free { resource: r };
+        assert(step(m, n, s));
+    } else if exists|h: Holder, t: Term, sh: u64, items: Seq<(ObjectId, Access)>|
+        can_lend(m, sh, items) && n == lend(m, h, t, sh, items) {
+        let (h, t, sh, items) = choose|
+            h: Holder,
+            t: Term,
+            sh: u64,
+            items: Seq<(ObjectId, Access)>,
+        | can_lend(m, sh, items) && n == lend(m, h, t, sh, items);
+        let s = Step::Lend { holder: h, term: t, share: sh, items };
+        assert(step(m, n, s));
+    } else if exists|r: ObjectId, name: u64|
+        can_commit(m, r) && n == set_content(m, r, Carrier::Excl(Value::Named(name))) {
+        let (r, name) = choose|r: ObjectId, name: u64|
+            can_commit(m, r) && n == set_content(m, r, Carrier::Excl(Value::Named(name)));
+        let s = Step::Commit { resource: r, name };
+        assert(step(m, n, s));
+    } else if exists|r: ObjectId|
+        can_publish(m, r) && n == set_content(
+            m,
+            r,
+            Carrier::Frac(WHOLE, value_of(m.resources[r].content)),
+        ) {
+        let r = choose|r: ObjectId|
+            can_publish(m, r) && n == set_content(
+                m,
+                r,
+                Carrier::Frac(WHOLE, value_of(m.resources[r].content)),
+            );
+        let s = Step::Publish { resource: r };
+        assert(step(m, n, s));
+    } else if exists|r: ObjectId|
+        can_reclaim(m, r) && n == set_content(
+            m,
+            r,
+            Carrier::Excl(value_of(m.resources[r].content)),
+        ) {
+        let r = choose|r: ObjectId|
+            can_reclaim(m, r) && n == set_content(
+                m,
+                r,
+                Carrier::Excl(value_of(m.resources[r].content)),
+            );
+        let s = Step::Reclaim { resource: r };
+        assert(step(m, n, s));
+    } else if exists|p: ObjectId, i: u64| can_mount(m, p) && n == mount(m, p, i) {
+        let (p, i) = choose|p: ObjectId, i: u64| can_mount(m, p) && n == mount(m, p, i);
+        let s = Step::Mount { point: p, implementation: i };
+        assert(step(m, n, s));
+    } else if exists|p: ObjectId| can_unmount(m, p) && n == unmount(m, p) {
+        let p = choose|p: ObjectId| can_unmount(m, p) && n == unmount(m, p);
+        let s = Step::Unmount { point: p };
+        assert(step(m, n, s));
+    } else if exists|g: Generation|
+        m.loans.contains_key(g) && n == ended(m, g, false, Map::empty(), false) {
+        let g = choose|g: Generation|
+            m.loans.contains_key(g) && n == ended(m, g, false, Map::empty(), false);
+        let s = Step::Return { generation: g };
+        assert(step(m, n, s));
+    } else if exists|g: Generation, picks: Seq<(ObjectId, ObjectId)>|
+        m.loans.contains_key(g) && m.loans[g].term == Term::Call && valid_picks(m, g, picks) && n
+            == ended(m, g, false, pick_map(picks), false) {
+        let (g, picks) = choose|g: Generation, picks: Seq<(ObjectId, ObjectId)>|
+            m.loans.contains_key(g) && m.loans[g].term == Term::Call && valid_picks(m, g, picks)
+                && n == ended(m, g, false, pick_map(picks), false);
+        let s = Step::Rearrange { generation: g, picks };
+        assert(step(m, n, s));
+    } else if exists|g: Generation, status: Option<i32>|
+        m.loans.contains_key(g) && evidence_fits(status, m.loans[g].term) && n == ended(
+            m,
+            g,
+            true,
+            Map::empty(),
+            false,
+        ) {
+        let (g, status) = choose|g: Generation, status: Option<i32>|
+            m.loans.contains_key(g) && evidence_fits(status, m.loans[g].term) && n == ended(
+                m,
+                g,
+                true,
+                Map::empty(),
+                false,
+            );
+        let s = Step::End { generation: g, status };
+        assert(step(m, n, s));
+    } else {
+        let g = choose|g: Generation|
+            m.loans.contains_key(g) && m.loans[g].term == Term::Call && n == ended(
+                m,
+                g,
+                true,
+                Map::empty(),
+                true,
+            );
+        let s = Step::Expire { generation: g };
+        assert(step(m, n, s));
+    }
+}
+
+/// A step the ledger accepts keeps its invariant, creates no loan but the next one, and never
+/// gives a generation back.
+pub proof fn lemma_next(m: View, n: View)
+    requires
+        inv(m),
+        next(m, n),
+    ensures
+        inv(n),
+        n.next >= m.next,
+        forall|g: Generation| #[trigger] n.loans.contains_key(g) ==> m.loans.contains_key(g) || m.next
+            <= g,
+{
+    if n == m {
+    } else if exists|q: QuotaId, r: ObjectId, k: ObjectType, a: u64|
+        can_draw(m, q, r, a) && n == draw(m, q, r, k, a) {
+        let (q, r, k, a) = choose|q: QuotaId, r: ObjectId, k: ObjectType, a: u64|
+            can_draw(m, q, r, a) && n == draw(m, q, r, k, a);
+        lemma_draw(m, q, r, k, a);
+    } else if exists|r: ObjectId| can_free(m, r) && n == free(m, r) {
+        let r = choose|r: ObjectId| can_free(m, r) && n == free(m, r);
+        lemma_free(m, r);
+    } else if exists|h: Holder, t: Term, s: u64, items: Seq<(ObjectId, Access)>|
+        can_lend(m, s, items) && n == lend(m, h, t, s, items) {
+        let (h, t, s, items) = choose|
+            h: Holder,
+            t: Term,
+            s: u64,
+            items: Seq<(ObjectId, Access)>,
+        | can_lend(m, s, items) && n == lend(m, h, t, s, items);
+        lemma_lend(m, h, t, s, items);
+        let m1 = open(m, h, t);
+        assert forall|i: int| 0 <= i < items.len() implies m1.resources.contains_key(
+            (#[trigger] items[i]).0,
+        ) by {
+            assert(lendable(m, items[i].0, items[i].1, s));
+        }
+        lemma_lend_items_frame(m1, m.next, s, items);
+    } else if exists|r: ObjectId, name: u64|
+        can_commit(m, r) && n == set_content(m, r, Carrier::Excl(Value::Named(name))) {
+        let (r, name) = choose|r: ObjectId, name: u64|
+            can_commit(m, r) && n == set_content(m, r, Carrier::Excl(Value::Named(name)));
+        lemma_set_content(m, r, Carrier::Excl(Value::Named(name)));
+    } else if exists|r: ObjectId|
+        can_publish(m, r) && n == set_content(
+            m,
+            r,
+            Carrier::Frac(WHOLE, value_of(m.resources[r].content)),
+        ) {
+        let r = choose|r: ObjectId|
+            can_publish(m, r) && n == set_content(
+                m,
+                r,
+                Carrier::Frac(WHOLE, value_of(m.resources[r].content)),
+            );
+        lemma_set_content(m, r, Carrier::Frac(WHOLE, value_of(m.resources[r].content)));
+    } else if exists|r: ObjectId|
+        can_reclaim(m, r) && n == set_content(
+            m,
+            r,
+            Carrier::Excl(value_of(m.resources[r].content)),
+        ) {
+        let r = choose|r: ObjectId|
+            can_reclaim(m, r) && n == set_content(
+                m,
+                r,
+                Carrier::Excl(value_of(m.resources[r].content)),
+            );
+        assert(record_valid(m, r));
+        lemma_set_content(m, r, Carrier::Excl(value_of(m.resources[r].content)));
+    } else if exists|p: ObjectId, i: u64| can_mount(m, p) && n == mount(m, p, i) {
+        let (p, i) = choose|p: ObjectId, i: u64| can_mount(m, p) && n == mount(m, p, i);
+        lemma_mount(m, p, i);
+    } else if exists|p: ObjectId| can_unmount(m, p) && n == unmount(m, p) {
+        let p = choose|p: ObjectId| can_unmount(m, p) && n == unmount(m, p);
+        lemma_unmount(m, p);
+        assert(n.loans =~= m.loans);
+    } else if exists|g: Generation|
+        m.loans.contains_key(g) && n == ended(m, g, false, Map::empty(), false) {
+        let g = choose|g: Generation|
+            m.loans.contains_key(g) && n == ended(m, g, false, Map::empty(), false);
+        lemma_ended(m, g, false, Map::empty(), false);
+        lemma_ended_effect(m, g, false, Map::empty(), false);
+    } else if exists|g: Generation, picks: Seq<(ObjectId, ObjectId)>|
+        m.loans.contains_key(g) && m.loans[g].term == Term::Call && valid_picks(m, g, picks) && n
+            == ended(m, g, false, pick_map(picks), false) {
+        let (g, picks) = choose|g: Generation, picks: Seq<(ObjectId, ObjectId)>|
+            m.loans.contains_key(g) && m.loans[g].term == Term::Call && valid_picks(m, g, picks)
+                && n == ended(m, g, false, pick_map(picks), false);
+        lemma_ended(m, g, false, pick_map(picks), false);
+        lemma_ended_effect(m, g, false, pick_map(picks), false);
+    } else if exists|g: Generation, status: Option<i32>|
+        m.loans.contains_key(g) && evidence_fits(status, m.loans[g].term) && n == ended(
+            m,
+            g,
+            true,
+            Map::empty(),
+            false,
+        ) {
+        let (g, status) = choose|g: Generation, status: Option<i32>|
+            m.loans.contains_key(g) && evidence_fits(status, m.loans[g].term) && n == ended(
+                m,
+                g,
+                true,
+                Map::empty(),
+                false,
+            );
+        lemma_ended(m, g, true, Map::empty(), false);
+        lemma_ended_effect(m, g, true, Map::empty(), false);
+    } else {
+        let g = choose|g: Generation|
+            m.loans.contains_key(g) && m.loans[g].term == Term::Call && n == ended(
+                m,
+                g,
+                true,
+                Map::empty(),
+                true,
+            );
+        lemma_ended(m, g, true, Map::empty(), true);
+        lemma_ended_effect(m, g, true, Map::empty(), true);
+    }
+}
+
+/// An accepted Draw is a step.
+pub proof fn lemma_next_draw(m: View, q: QuotaId, r: ObjectId, k: ObjectType, a: u64)
+    requires
+        can_draw(m, q, r, a),
+    ensures
+        next(m, draw(m, q, r, k, a)),
+{
+}
+
+/// An accepted Free is a step.
+pub proof fn lemma_next_free(m: View, r: ObjectId)
+    requires
+        can_free(m, r),
+    ensures
+        next(m, free(m, r)),
+{
+}
+
+/// An accepted Lend is a step.
+pub proof fn lemma_next_lend(
+    m: View,
+    h: Holder,
+    t: Term,
+    s: u64,
+    items: Seq<(ObjectId, Access)>,
+)
+    requires
+        can_lend(m, s, items),
+    ensures
+        next(m, lend(m, h, t, s, items)),
+{
+}
+
+/// An accepted Commit is a step.
+pub proof fn lemma_next_commit(m: View, r: ObjectId, name: u64)
+    requires
+        can_commit(m, r),
+    ensures
+        next(m, set_content(m, r, Carrier::Excl(Value::Named(name)))),
+{
+}
+
+/// An accepted Publish is a step.
+pub proof fn lemma_next_publish(m: View, r: ObjectId)
+    requires
+        can_publish(m, r),
+    ensures
+        next(m, set_content(m, r, Carrier::Frac(WHOLE, value_of(m.resources[r].content)))),
+{
+}
+
+/// An accepted Reclaim is a step.
+pub proof fn lemma_next_reclaim(m: View, r: ObjectId)
+    requires
+        can_reclaim(m, r),
+    ensures
+        next(m, set_content(m, r, Carrier::Excl(value_of(m.resources[r].content)))),
+{
+}
+
+/// An accepted Mount is a step.
+pub proof fn lemma_next_mount(m: View, p: ObjectId, i: u64)
+    requires
+        can_mount(m, p),
+    ensures
+        next(m, mount(m, p, i)),
+{
+}
+
+/// An accepted Unmount is a step.
+pub proof fn lemma_next_unmount(m: View, p: ObjectId)
+    requires
+        can_unmount(m, p),
+    ensures
+        next(m, unmount(m, p)),
+{
+}
+
+/// A Return is a step.
+pub proof fn lemma_next_return(m: View, g: Generation)
+    requires
+        m.loans.contains_key(g),
+    ensures
+        next(m, ended(m, g, false, Map::empty(), false)),
+{
+}
+
+/// An Expire of a call loan is a step.
+pub proof fn lemma_next_expire(m: View, g: Generation)
+    requires
+        m.loans.contains_key(g),
+        m.loans[g].term == Term::Call,
+    ensures
+        next(m, ended(m, g, true, Map::empty(), true)),
+{
+}
+
+/// A model follows itself.
+pub proof fn lemma_reachable_refl(m: View)
+    ensures
+        reachable(m, m),
+{
+    let run = seq![m];
+    assert(run.last() == m);
+}
+
+/// One accepted step is a sequence of steps.
+pub proof fn lemma_reachable_next(m: View, n: View)
+    requires
+        next(m, n),
+    ensures
+        reachable(m, n),
+{
+    let run = seq![m, n];
+    assert forall|i: int| 0 <= i < run.len() - 1 implies #[trigger] next(run[i], run[i + 1]) by {
+        assert(i == 0);
+    }
+    assert(run.last() == n);
+}
+
+/// Sequences of steps compose.
+pub proof fn lemma_reachable_trans(a: View, b: View, c: View)
+    requires
+        reachable(a, b),
+        reachable(b, c),
+    ensures
+        reachable(a, c),
+{
+    let r1 = choose|run: Seq<View>|
+        {
+            &&& run.len() > 0
+            &&& run[0] == a
+            &&& run.last() == b
+            &&& forall|i: int| 0 <= i < run.len() - 1 ==> #[trigger] next(run[i], run[i + 1])
+        };
+    let r2 = choose|run: Seq<View>|
+        {
+            &&& run.len() > 0
+            &&& run[0] == b
+            &&& run.last() == c
+            &&& forall|i: int| 0 <= i < run.len() - 1 ==> #[trigger] next(run[i], run[i + 1])
+        };
+    let run = r1 + r2.subrange(1, r2.len() as int);
+    assert(run.len() > 0);
+    assert(run[0] == a);
+    assert(run.last() == c) by {
+        if r2.len() == 1 {
+            assert(run =~= r1);
+        } else {
+            assert(run.last() == r2.last());
+        }
+    }
+    assert forall|i: int| 0 <= i < run.len() - 1 implies #[trigger] next(run[i], run[i + 1]) by {
+        if i < r1.len() - 1 {
+            assert(run[i] == r1[i]);
+            assert(run[i + 1] == r1[i + 1]);
+        } else if i == r1.len() - 1 {
+            assert(run[i] == b);
+            assert(run[i + 1] == r2[1]);
+            assert(next(r2[0], r2[1]));
+        } else {
+            let j = i - r1.len() + 1;
+            assert(run[i] == r2[j]);
+            assert(run[i + 1] == r2[j + 1]);
+        }
+    }
+}
+
+proof fn lemma_reachable_along(run: Seq<View>, i: int)
+    requires
+        run.len() > 0,
+        inv(run[0]),
+        forall|j: int| 0 <= j < run.len() - 1 ==> #[trigger] next(run[j], run[j + 1]),
+        0 <= i < run.len(),
+    ensures
+        inv(run[i]),
+        run[i].next >= run[0].next,
+        forall|g: Generation| #[trigger] run[i].loans.contains_key(g) ==> run[0].loans.contains_key(g)
+            || run[0].next <= g,
+    decreases i,
+{
+    if i > 0 {
+        lemma_reachable_along(run, i - 1);
+        let j = i - 1;
+        assert(next(run[j], run[j + 1]));
+        assert(j + 1 == i);
+        lemma_next(run[j], run[i]);
+    }
+}
+
+/// A sequence of steps keeps the ledger's invariant, and every loan it ends stays ended: a loan
+/// live at the end was live at the start or was lent along the run, of a newer generation.
+pub proof fn lemma_reachable(m: View, n: View)
+    requires
+        inv(m),
+        reachable(m, n),
+    ensures
+        inv(n),
+        n.next >= m.next,
+        forall|g: Generation| #[trigger] n.loans.contains_key(g) ==> m.loans.contains_key(g) || m.next
+            <= g,
+{
+    let run = choose|run: Seq<View>|
+        {
+            &&& run.len() > 0
+            &&& run[0] == m
+            &&& run.last() == n
+            &&& forall|i: int| 0 <= i < run.len() - 1 ==> #[trigger] next(run[i], run[i + 1])
+        };
+    lemma_reachable_along(run, run.len() - 1);
+}
+
 } // verus!
