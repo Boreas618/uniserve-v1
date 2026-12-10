@@ -163,7 +163,7 @@ impl ModelRunner {
         self.active.graphs.set_align_step(agreed.round);
 
         let prepared = (|| -> Result<Bucket> {
-            let bucket = at_capacity(&self.active.graphs, &base, agreed)?;
+            let bucket = at_capacity(&self.active.buckets, &base, agreed)?;
             if let Some(stream) = &self.stream {
                 member.write(agreed.capacity, stream)?;
             }
@@ -209,9 +209,10 @@ impl ModelRunner {
         let outputs = self
             .active
             .graphs
-            .bracket_step(|| match self.eager.get() {
-                true => self.active.graphs.eager(self, &bucket),
-                false => self.active.graphs.replay(&bucket),
+            .bracket_step(|| {
+                self.active
+                    .graphs
+                    .launch_step(self.writer(&bucket), &bucket, self.eager.get())
             })
             .inspect_err(|_| {
                 if union_agreed {
@@ -795,11 +796,27 @@ impl Runner for ModelRunner {
         {
             return Vec::new();
         }
-        if !batch.media.is_empty()
-            || batch.shape.is_media()
-            || batch.shape.is_expert_join()
-            || (batch.requests.is_empty() && batch.columns.calls() == 0)
-        {
+        if !batch.media.is_empty() || batch.shape.is_media() {
+            return Vec::new();
+        }
+        if batch.shape.is_expert_join() {
+            // An expert-join batch carries zero calls/requests; if any join capacity variant was
+            // evicted (e.g. by `evict_unused` or `max_resident_graphs` LRU), report it so the
+            // union recaptures it asynchronously instead of remaining permanently eager.
+            return self
+                .active
+                .buckets
+                .iter()
+                .filter(|bucket| bucket.is_expert_join())
+                .filter_map(|bucket| {
+                    self.active
+                        .graphs
+                        .needs_capture(bucket)
+                        .map(|generation| (bucket.clone(), generation))
+                })
+                .collect();
+        }
+        if batch.requests.is_empty() && batch.columns.calls() == 0 {
             return Vec::new();
         }
 
@@ -1298,15 +1315,21 @@ pub(super) fn stated(config: &StepConfig) -> Result<(Buckets, Layout)> {
 
 /// The captured graph of `bucket`'s shape that serves the expert step `agreed`: the smallest
 /// capacity class that holds its rows a member, cut into its parts.
-pub(super) fn at_capacity(graphs: &Graphs, bucket: &Bucket, agreed: Agreed) -> Result<Bucket> {
+pub(super) fn at_capacity(buckets: &Buckets, bucket: &Bucket, agreed: Agreed) -> Result<Bucket> {
     let stated = bucket.at_capacity(0).in_parts(agreed.parts);
 
-    graphs
-        .select(|held| held.at_capacity(0) == stated && held.capacity >= agreed.capacity)
+    // Select deterministically from the static prepared bucket set so all union members pick the
+    // exact same capacity bucket regardless of asynchronous per-rank cold-graph installation;
+    // `Graphs::launch_step` resolves Graph vs Eager via the shared union `LaunchBarrier`.
+    buckets
+        .iter()
+        .filter(|held| held.at_capacity(0) == stated && held.capacity >= agreed.capacity)
+        .min()
+        .cloned()
         .ok_or_else(|| {
             Error::Invariant(format!(
-                "no captured graph of bucket {bucket} holds an expert step of {} rows a member \
-                 in {} parts",
+                "no prepared bucket of {bucket} holds an expert step of {} rows a member in {} \
+                 parts",
                 agreed.capacity, agreed.parts
             ))
         })
@@ -1850,5 +1873,62 @@ mod tests {
         };
         record_slot_rotations(&mut rotated, 4, &[fresh], &[], 0);
         assert_eq!(rotated, vec![false, true, false, false]);
+    }
+
+    #[test]
+    fn at_capacity_selects_deterministically_from_prepared_buckets_when_cold() {
+        let base = Bucket::step("prefill", StepMode::PREFILL_GREEDY, 8, 64);
+        let buckets = Buckets::new(vec![
+            base.at_capacity(16).in_parts(1),
+            base.at_capacity(64).in_parts(1),
+            base.at_capacity(64).in_parts(2),
+        ]);
+
+        let small = at_capacity(
+            &buckets,
+            &base,
+            Agreed {
+                capacity: 12,
+                parts: 1,
+                round: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(small, base.at_capacity(16).in_parts(1));
+
+        let medium = at_capacity(
+            &buckets,
+            &base,
+            Agreed {
+                capacity: 32,
+                parts: 1,
+                round: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(medium, base.at_capacity(64).in_parts(1));
+
+        let split = at_capacity(
+            &buckets,
+            &base,
+            Agreed {
+                capacity: 32,
+                parts: 2,
+                round: 3,
+            },
+        )
+        .unwrap();
+        assert_eq!(split, base.at_capacity(64).in_parts(2));
+
+        let too_large = at_capacity(
+            &buckets,
+            &base,
+            Agreed {
+                capacity: 128,
+                parts: 1,
+                round: 4,
+            },
+        );
+        assert!(too_large.is_err());
     }
 }

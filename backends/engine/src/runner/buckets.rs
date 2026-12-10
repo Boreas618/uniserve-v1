@@ -417,7 +417,9 @@ impl WarmupProfile {
 ///     when no greedy tier exists), capped to the smallest tier holding `active_rows` under
 ///     [`WarmupProfile::Replace`] when `active_rows > 0`, plus sampled decode/verify tiers up to
 ///     that same row bound when `warm_sampled` is true. Prefill and scored buckets are left out
-///     of startup capture (large prefills run eager; small prefills capture lazily on first hit).
+///     of synchronous foreground startup capture so startup and co-resident replacement cutover
+///     stay fast and VRAM-bounded; on first hit they execute immediately via non-blocking eager
+///     while asynchronously capturing and instantiating their CUDA graphs off the serving thread.
 ///   - If a family has only prefill buckets (e.g. a prefill-only or encoder runner): the widest
 ///     greedy prefill bucket (or widest prefill bucket).
 ///

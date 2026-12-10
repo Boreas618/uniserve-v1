@@ -53,7 +53,7 @@
 //! released its storage and reset its devices' contexts before the scheduler node's process can
 //! end.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::os::fd::AsRawFd as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -67,10 +67,11 @@ use super::messages::{
     DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, PeerAccepted,
     PeerReclaim, PeerRegistration, ToPeer,
 };
-use storage::runtime::{Open, Opened};
+use storage::runtime::{GroupId, Open, Opened};
 
 use crate::process::control::host::CancelSignal;
 use crate::worker::Watermark;
+use crate::worker::capture::{ColdNotify, Key};
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState, Waker};
 use crate::worker::{Error, Result};
 use service::lock;
@@ -495,6 +496,44 @@ fn deliver_reclaim(reclaim: &Mutex<ReclaimSink>, signal: PeerReclaim) {
     }
 }
 
+/// Per-group delivery state for unsolicited [`MainProcessResponse::ColdAdmitted`] notifications
+/// arriving from a peer host: buffers early signals per `GroupId` until `Route::new` attaches
+/// that group's coordinator handler, so multiple groups sharing one peer link never overwrite
+/// each other.
+#[derive(Default)]
+struct ColdDispatch {
+    handlers: BTreeMap<GroupId, ColdNotify>,
+    pending: BTreeMap<GroupId, Vec<(u64, Key)>>,
+}
+
+/// Shared synchronization sinks owned by a [`Remote`] link thread.
+struct LinkSinks<'a> {
+    in_flight: &'a Mutex<InFlight>,
+    reclaim: &'a Mutex<ReclaimSink>,
+    cold: &'a Mutex<ColdDispatch>,
+}
+
+/// Delivers `(generation, key)` to `group`'s attached cold-admission callback outside the lock,
+/// or buffers it while `Route::new` has not attached `group`'s callback yet.
+fn deliver_cold(cold: &Mutex<ColdDispatch>, group: GroupId, generation: u64, key: Key) {
+    let delivery = {
+        let mut dispatch = lock(cold);
+        if let Some(handler) = dispatch.handlers.get(&group) {
+            Some((Arc::clone(handler), key))
+        } else {
+            dispatch
+                .pending
+                .entry(group)
+                .or_default()
+                .push((generation, key));
+            None
+        }
+    };
+    if let Some((callback, key)) = delivery {
+        callback(generation, key);
+    }
+}
+
 /// The scheduler node's link to one peer engine process: where a group's jobs for the peer's
 /// ranks go, and how what they return comes back.
 pub struct Remote {
@@ -504,6 +543,7 @@ pub struct Remote {
     wake: service::Wake,
     in_flight: Arc<Mutex<InFlight>>,
     reclaim: Arc<Mutex<ReclaimSink>>,
+    cold: Arc<Mutex<ColdDispatch>>,
     /// The number of the next frame.
     next: AtomicU64,
     liveness: Arc<Liveness>,
@@ -525,6 +565,7 @@ impl Remote {
         let (outbox, queued) = crossbeam_channel::unbounded();
         let in_flight: Arc<Mutex<InFlight>> = Arc::default();
         let reclaim = Arc::new(Mutex::new(ReclaimSink::Pending(Vec::new())));
+        let cold: Arc<Mutex<ColdDispatch>> = Arc::default();
         let closing = Arc::new(AtomicBool::new(false));
         let ending = Arc::new(Mutex::new(Instant::now()));
         let wake = channel.wake();
@@ -532,6 +573,7 @@ impl Remote {
         let thread = {
             let in_flight = Arc::clone(&in_flight);
             let reclaim = Arc::clone(&reclaim);
+            let cold = Arc::clone(&cold);
             let liveness = Arc::clone(&liveness);
             let closing = Arc::clone(&closing);
             let ending = Arc::clone(&ending);
@@ -539,11 +581,16 @@ impl Remote {
             std::thread::Builder::new()
                 .name(format!("peer-{rank}"))
                 .spawn(move || {
+                    let sinks = LinkSinks {
+                        in_flight: &in_flight,
+                        reclaim: &reclaim,
+                        cold: &cold,
+                    };
                     remote_link(
                         rank,
                         channel,
                         &queued,
-                        (&in_flight, &reclaim),
+                        sinks,
                         &liveness,
                         (&closing, &ending),
                     );
@@ -557,12 +604,35 @@ impl Remote {
             wake,
             in_flight,
             reclaim,
+            cold,
             next: AtomicU64::new(1),
             liveness,
             closing,
             ending,
             thread: Mutex::new(Some(thread)),
         }))
+    }
+
+    /// Attaches the scheduler node's cold-capture admission handler for `group` on this peer link,
+    /// immediately delivering outside the lock any `ColdAdmitted` frames for `group` that arrived
+    /// before attachment without disturbing other groups sharing this link.
+    pub(super) fn on_cold_admitted(&self, group: GroupId, callback: ColdNotify) {
+        let buffered = {
+            let mut dispatch = lock(&self.cold);
+            dispatch.handlers.insert(group, Arc::clone(&callback));
+            dispatch.pending.remove(&group).unwrap_or_default()
+        };
+        for (generation, key) in buffered {
+            callback(generation, key);
+        }
+    }
+
+    /// Detaches any cold-capture admission handler and clears buffered events for `group` when the
+    /// owning [`super::route::Route`] drops.
+    pub(super) fn clear_cold_admitted(&self, group: GroupId) {
+        let mut dispatch = lock(&self.cold);
+        dispatch.handlers.remove(&group);
+        dispatch.pending.remove(&group);
     }
 
     /// Attaches the scheduler node's reclaim handler for unsolicited `Event::Reclaim` and
@@ -716,9 +786,14 @@ impl Remote {
         {
             tracing::warn!(rank = self.rank, "a peer link's thread panicked");
         }
-        // Drop any attached reclaim callback once the link thread has exited so captures held by
-        // the callback are released deterministically on close.
+        // Drop any attached reclaim and cold-admission callbacks once the link thread has exited
+        // so captures held by callbacks are released deterministically on close.
         *lock(&self.reclaim) = ReclaimSink::Pending(Vec::new());
+        {
+            let mut dispatch = lock(&self.cold);
+            dispatch.handlers.clear();
+            dispatch.pending.clear();
+        }
     }
 }
 
@@ -757,7 +832,7 @@ fn remote_link(
     rank: u32,
     mut channel: Connection,
     queued: &Receiver<ToPeer>,
-    (in_flight, reclaim): (&Mutex<InFlight>, &Mutex<ReclaimSink>),
+    sinks: LinkSinks<'_>,
     liveness: &Liveness,
     (closing, ending): (&AtomicBool, &Mutex<Instant>),
 ) {
@@ -776,7 +851,7 @@ fn remote_link(
                 // closed it at the end of its own close or the bound passed.
                 let _ = channel.flush();
                 fail_open(
-                    in_flight,
+                    sinks.in_flight,
                     "the epoch's scheduler node closed its peer links",
                 );
                 let deadline = *lock(ending);
@@ -807,7 +882,7 @@ fn remote_link(
                     ));
                     break;
                 }
-                Ok(Some(frame)) => settle(rank, in_flight, reclaim, frame),
+                Ok(Some(frame)) => settle(rank, &sinks, frame),
                 Ok(None) => break,
                 Err(error) => {
                     failed = Some(format!("rank {rank}'s engine process: {error}"));
@@ -826,7 +901,7 @@ fn remote_link(
         }
     };
 
-    fail_open(in_flight, &failure);
+    fail_open(sinks.in_flight, &failure);
 
     // A close this side asked for is not a loss of the peer.
     if !closing.load(Ordering::Acquire) {
@@ -861,27 +936,30 @@ fn peer_closed(channel: &mut Connection, deadline: Instant) -> bool {
 }
 
 /// Settles the submission or the request the frame `id` responds with `response`, or forwards an
-/// unsolicited peer Storage Server reclaim notification to `reclaim`.
-fn settle(
-    rank: u32,
-    in_flight: &Mutex<InFlight>,
-    reclaim: &Mutex<ReclaimSink>,
-    FromPeer { id, response }: FromPeer,
-) {
+/// unsolicited peer notification (`Reclaim`, `LiftReclaim`, `ColdAdmitted`) to its sink.
+fn settle(rank: u32, sinks: &LinkSinks<'_>, FromPeer { id, response }: FromPeer) {
     match response {
         MainProcessResponse::Reclaim { gpu, bytes } => {
-            deliver_reclaim(reclaim, PeerReclaim::Reclaim { gpu, bytes });
+            deliver_reclaim(sinks.reclaim, PeerReclaim::Reclaim { gpu, bytes });
             return;
         }
         MainProcessResponse::LiftReclaim { gpu } => {
-            deliver_reclaim(reclaim, PeerReclaim::LiftReclaim { gpu });
+            deliver_reclaim(sinks.reclaim, PeerReclaim::LiftReclaim { gpu });
+            return;
+        }
+        MainProcessResponse::ColdAdmitted {
+            group,
+            generation,
+            key,
+        } => {
+            deliver_cold(sinks.cold, group, generation, key);
             return;
         }
         _ => {}
     }
 
     // A response to a request that is no job of a group, or its refusal, settles that request.
-    let question = lock(in_flight).asked.remove(&id);
+    let question = lock(sinks.in_flight).asked.remove(&id);
     if let Some(question) = question {
         let _ = question.send(match response {
             MainProcessResponse::Error { error, .. } => Err(error.message),
@@ -933,7 +1011,7 @@ fn settle(
         }
     };
 
-    let entry = lock(in_flight).pending.remove(&id);
+    let entry = lock(sinks.in_flight).pending.remove(&id);
     match entry {
         Some((state, reporting)) => {
             // The group's word covers what the peer's ranks ended before anyone reads the job's
@@ -1146,6 +1224,109 @@ mod tests {
             in_flight.wait(),
             crate::worker::completion::Status::Failed(_)
         ));
+        remote.close();
+    }
+
+    #[test]
+    fn remote_cold_admitted_routes_per_group_and_buffers_before_attach() {
+        let (a, b) = UnixStream::pair().expect("unix stream pair");
+        let head = Connection::new(a).expect("head connection");
+        let mut peer = Connection::new(b).expect("peer connection");
+        let liveness = Liveness::new(Arc::new(|| {}));
+        let remote = Remote::spawn(4, head, liveness).expect("spawn remote");
+
+        let g1 = storage::runtime::GroupId(1);
+        let g2 = storage::runtime::GroupId(2);
+        let k1 = (0_usize, crate::runner::buckets::Bucket::decode(4, true));
+        let k2 = (0_usize, crate::runner::buckets::Bucket::decode(8, true));
+
+        // Send an unsolicited `ColdAdmitted` for `g1` BEFORE any handler is attached; it must be
+        // buffered and delivered when `on_cold_admitted(g1, ...)` attaches.
+        peer.send(&FromPeer {
+            id: 0,
+            response: MainProcessResponse::ColdAdmitted {
+                group: g1,
+                generation: 1,
+                key: k1.clone(),
+            },
+        })
+        .expect("send buffered ColdAdmitted");
+        peer.flush().expect("flush");
+
+        let (tx1, rx1) = crossbeam_channel::unbounded();
+        let (tx2, rx2) = crossbeam_channel::unbounded();
+        remote.on_cold_admitted(
+            g1,
+            Arc::new(move |generation, key| {
+                let _ = tx1.send((generation, key));
+            }),
+        );
+        // Attaching `g2` must NOT overwrite `g1`'s handler on the shared peer link.
+        remote.on_cold_admitted(
+            g2,
+            Arc::new(move |generation, key| {
+                let _ = tx2.send((generation, key));
+            }),
+        );
+
+        assert_eq!(
+            rx1.recv_timeout(Duration::from_secs(5))
+                .expect("buffered g1 ColdAdmitted"),
+            (1, k1.clone())
+        );
+        assert!(rx2.try_recv().is_err());
+
+        // Live frames route strictly to their matching group without cross-talk.
+        peer.send(&FromPeer {
+            id: 0,
+            response: MainProcessResponse::ColdAdmitted {
+                group: g2,
+                generation: 2,
+                key: k2.clone(),
+            },
+        })
+        .expect("send g2 ColdAdmitted");
+        peer.send(&FromPeer {
+            id: 0,
+            response: MainProcessResponse::ColdAdmitted {
+                group: g1,
+                generation: 3,
+                key: k2.clone(),
+            },
+        })
+        .expect("send g1 ColdAdmitted");
+        peer.flush().expect("flush live frames");
+
+        assert_eq!(
+            rx2.recv_timeout(Duration::from_secs(5))
+                .expect("live g2 ColdAdmitted"),
+            (2, k2.clone())
+        );
+        assert_eq!(
+            rx1.recv_timeout(Duration::from_secs(5))
+                .expect("live g1 ColdAdmitted"),
+            (3, k2.clone())
+        );
+
+        // Detaching `g1` leaves `g2` intact.
+        remote.clear_cold_admitted(g1);
+        peer.send(&FromPeer {
+            id: 0,
+            response: MainProcessResponse::ColdAdmitted {
+                group: g2,
+                generation: 4,
+                key: k1.clone(),
+            },
+        })
+        .expect("send post-clear g2 ColdAdmitted");
+        peer.flush().expect("flush");
+        assert_eq!(
+            rx2.recv_timeout(Duration::from_secs(5))
+                .expect("g2 still receives after g1 cleared"),
+            (4, k1)
+        );
+        assert!(rx1.try_recv().is_err());
+
         remote.close();
     }
 }

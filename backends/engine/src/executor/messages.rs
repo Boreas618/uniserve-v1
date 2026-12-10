@@ -122,6 +122,29 @@ pub(crate) enum MainProcessRequest {
     /// Rolls generation `generation` back on every rank of the process, between the jobs of
     /// every group passed before and after it. Responds as [`Self::Switch`] is.
     Rollback { generation: u64 },
+    /// Enables staged cold-bucket installation for `group` on a peer participating in a
+    /// multi-node group so completed cold captures wait for leader-ordered [`Self::InstallCold`],
+    /// and relays cold-capture admissions back to the scheduler node via unsolicited
+    /// [`MainProcessResponse::ColdAdmitted`] frames (`FromPeer::id == 0`).
+    StageColdInstall { group: GroupId },
+    /// Responds with an empty [`MainProcessResponse::Result`] once every serving rank of `group`
+    /// in this process has captured, instantiated, and stashed cold bucket `key` for `generation`,
+    /// or with `Error` if capture failed or was cancelled. Runs on a dedicated non-blocking
+    /// cold-readiness responder decoupled from both queued batches and generation [`Self::Ready`].
+    ColdReady {
+        group: GroupId,
+        generation: u64,
+        key: Key,
+    },
+    /// Atomically installs (when `install == true`) or discards (when `install == false`) stashed
+    /// cold bucket `key` for `generation` on every serving rank of `group` in this process,
+    /// ordered with batches under the group's lock.
+    InstallCold {
+        group: GroupId,
+        generation: u64,
+        key: Key,
+        install: bool,
+    },
     /// Runs one operation of the data plane on the process's ranks. Responds with
     /// [`MainProcessResponse::Operated`], or with [`MainProcessResponse::Error`] when the
     /// operation failed.
@@ -535,6 +558,8 @@ pub(crate) enum ResponseKind {
     Reclaim,
     /// Unsolicited Storage Server `Event::LiftReclaim` relayed from a peer host.
     LiftReclaim,
+    /// Unsolicited cold-capture admission notification relayed from a peer host.
+    ColdAdmitted,
     /// Unsolicited orderly-close notification sent by a peer before dropping its link.
     Closing,
     /// Structured worker failure.
@@ -608,6 +633,15 @@ pub(crate) enum MainProcessResponse {
     /// Unsolicited Storage Server `Event::LiftReclaim { gpu }` relayed from a peer host's local
     /// head connection (`FromPeer::id == 0`).
     LiftReclaim { gpu: [u8; 16] },
+    /// Unsolicited cold-capture admission notification relayed from a peer host participating in a
+    /// multi-node group (`FromPeer::id == 0`) so the scheduler node coordinates
+    /// [`MainProcessRequest::ColdReady`] and ordered [`MainProcessRequest::InstallCold`] by exact
+    /// `(runner, bucket)` key.
+    ColdAdmitted {
+        group: GroupId,
+        generation: u64,
+        key: Key,
+    },
     /// Unsolicited orderly-close notification sent by [`crate::executor::upstream::Upstream::close`]
     /// immediately before closing its peer socket during orderly retirement (`StopEpoch` /
     /// `SIGTERM`), distinguishing planned peer teardown from an abrupt `SIGKILL` crash
@@ -636,6 +670,7 @@ impl MainProcessResponse {
             Self::Operated { .. } => ResponseKind::Operated,
             Self::Reclaim { .. } => ResponseKind::Reclaim,
             Self::LiftReclaim { .. } => ResponseKind::LiftReclaim,
+            Self::ColdAdmitted { .. } => ResponseKind::ColdAdmitted,
             Self::Closing => ResponseKind::Closing,
             Self::Error { .. } => ResponseKind::Error,
         }
@@ -1091,6 +1126,18 @@ mod link_tests {
             MainProcessRequest::Switch { generation: 2 },
             MainProcessRequest::Commit { generation: 2 },
             MainProcessRequest::Rollback { generation: 2 },
+            MainProcessRequest::StageColdInstall { group: GroupId(2) },
+            MainProcessRequest::ColdReady {
+                group: GroupId(2),
+                generation: 2,
+                key: (0, crate::runner::buckets::Bucket::decode(8, true)),
+            },
+            MainProcessRequest::InstallCold {
+                group: GroupId(2),
+                generation: 2,
+                key: (0, crate::runner::buckets::Bucket::decode(8, true)),
+                install: true,
+            },
             MainProcessRequest::close(),
         ];
         fixtures.extend(operations().into_iter().map(MainProcessRequest::data));
@@ -1176,6 +1223,11 @@ mod link_tests {
                 bytes: 1 << 30,
             },
             MainProcessResponse::LiftReclaim { gpu: [7; 16] },
+            MainProcessResponse::ColdAdmitted {
+                group: storage::runtime::GroupId(2),
+                generation: 2,
+                key: (0, crate::runner::buckets::Bucket::decode(8, true)),
+            },
             MainProcessResponse::Closing,
             MainProcessResponse::Error {
                 error: MainProcessResponseError {
@@ -1222,6 +1274,7 @@ mod link_tests {
             ResponseKind::Operated,
             ResponseKind::Reclaim,
             ResponseKind::LiftReclaim,
+            ResponseKind::ColdAdmitted,
             ResponseKind::Closing,
             ResponseKind::Error,
         ] {
