@@ -24,7 +24,7 @@
 use std::cmp::Reverse;
 use std::num::NonZeroU32;
 
-use hlse::decision::Candidates;
+use hlse::decision::{Candidates, Pick};
 use hlse::register;
 use hlse::request::Request;
 use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
@@ -43,6 +43,9 @@ pub struct DemandSplit {
     decode: f64,
     /// When the averages last took a queue in; `None` before the first.
     at: Option<Instant>,
+    /// Alternation bit for groups holding both running decodes and running prompts: `false` serves
+    /// decodes first, `true` serves one `chunk`-bounded prompt turn next.
+    prompts_next: bool,
 }
 
 impl DemandSplit {
@@ -69,6 +72,7 @@ impl DemandSplit {
             prefill: 0.0,
             decode: 0.0,
             at: None,
+            prompts_next: false,
         }
     }
 
@@ -120,7 +124,7 @@ const CHECKPOINT_VERSION: u8 = 1;
 
 impl hlse::Checkpointable for DemandSplit {
     fn save(&mut self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + 1 + 8 + 8 + 1 + 8);
+        let mut out = Vec::with_capacity(4 + 1 + 8 + 8 + 1 + 8 + 1);
         out.extend_from_slice(&CHECKPOINT_MAGIC);
         out.push(CHECKPOINT_VERSION);
         out.extend_from_slice(&self.prefill.to_bits().to_le_bytes());
@@ -132,11 +136,12 @@ impl hlse::Checkpointable for DemandSplit {
             }
             None => out.push(0),
         }
+        out.push(u8::from(self.prompts_next));
         out
     }
 
     fn restore(&mut self, state: Vec<u8>) {
-        if state.len() < 22 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
+        if state.len() < 23 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
             return;
         }
         let (Ok(prefill_bits), Ok(decode_bits)) = (
@@ -145,14 +150,22 @@ impl hlse::Checkpointable for DemandSplit {
         ) else {
             return;
         };
-        let at = match state[21] {
-            0 if state.len() == 22 => None,
-            1 if state.len() == 30 => {
-                let Ok(nanos) = state[22..30].try_into().map(u64::from_le_bytes) else {
+        let (at, cursor) = match state[21] {
+            0 => (None, &state[22..]),
+            1 => {
+                let Some(bytes) = state.get(22..30) else {
                     return;
                 };
-                Some(Instant::from_nanos(nanos))
+                let Ok(nanos) = bytes.try_into().map(u64::from_le_bytes) else {
+                    return;
+                };
+                (Some(Instant::from_nanos(nanos)), &state[30..])
             }
+            _ => return,
+        };
+        let prompts_next = match cursor {
+            [0] => false,
+            [1] => true,
             _ => return,
         };
         let prefill = f64::from_bits(prefill_bits);
@@ -163,7 +176,19 @@ impl hlse::Checkpointable for DemandSplit {
         self.prefill = prefill;
         self.decode = decode;
         self.at = at;
+        self.prompts_next = prompts_next;
     }
+}
+
+/// A runnable running request snapshot cached once per step.
+struct Running<'s> {
+    pick: Pick<'s, Request>,
+    held: usize,
+    pending: u32,
+    decodes: bool,
+    emitted_at: Instant,
+    arrived_at: Instant,
+    id: u64,
 }
 
 impl Schedule for DemandSplit {
@@ -188,37 +213,107 @@ impl Schedule for DemandSplit {
         };
 
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let (decodes, prompts) = running.partition(|request| request.generated() > 0);
+        let running: Vec<Running<'s>> = running
+            .split()
+            .into_iter()
+            .filter_map(|(pick, request)| {
+                let held = step.holding(&request)?;
+                let pending = request.pending();
+                if pending == 0 {
+                    return None;
+                }
+                Some(Running {
+                    pick,
+                    held,
+                    pending,
+                    decodes: request.generated() > 0,
+                    emitted_at: request.emitted_at(),
+                    arrived_at: request.arrived_at(),
+                    id: request.id().0,
+                })
+            })
+            .collect();
+
+        let mut group_has_prompts = vec![false; count];
+        let mut group_has_decodes = vec![false; count];
+        let mut decodes: Vec<Running<'s>> = Vec::new();
+        let mut prompts: Vec<Running<'s>> = Vec::new();
+        for item in running {
+            if item.decodes {
+                if decoders.contains(&item.held) {
+                    group_has_decodes[item.held] = true;
+                }
+                decodes.push(item);
+            } else {
+                group_has_prompts[item.held] = true;
+                prompts.push(item);
+            }
+        }
+
+        let any_mixed = (0..count).any(|g| group_has_prompts[g] && group_has_decodes[g]);
+        let run_prompts_on_mixed = if any_mixed && step.room().is_some() {
+            let take_prompts = self.prompts_next;
+            self.prompts_next = !self.prompts_next;
+            take_prompts
+        } else {
+            false
+        };
 
         // Decodes first: on a decode group they stay; on a prefill group they migrate to the
-        // decode group computing the fewest requests.
-        for (pick, request) in decodes.split() {
-            let Some(held) = step.holding(&request) else {
-                continue;
-            };
-            if step.room().is_none() || request.pending() == 0 {
-                continue;
+        // decode group computing the fewest requests. Groups holding both running decodes and
+        // running prompts alternate homogeneous decode and single-chunk prompt turns.
+        decodes.sort_by_key(|item| (item.emitted_at, item.arrived_at, item.id));
+        let mut placed_decode = vec![false; count];
+        for item in decodes {
+            if step.room().is_none() {
+                break;
             }
 
-            let index = if decoders.contains(&held) {
-                held
+            let index = if decoders.contains(&item.held) {
+                if group_has_prompts[item.held] && run_prompts_on_mixed {
+                    continue;
+                }
+                item.held
             } else {
                 let Some(index) = decoders
                     .clone()
-                    .min_by_key(|&index| (step.load(index), Reverse(step.free(index)), index))
+                    .filter(|&g| !(group_has_prompts[g] && run_prompts_on_mixed))
+                    .min_by_key(|&g| (step.load(g), Reverse(step.free(g)), g))
                 else {
                     continue;
                 };
-                step.transfer(held, index);
+                step.transfer(item.held, index);
                 index
             };
 
-            step.place(index, pick, request.pending());
+            if step.place(index, item.pick, item.pending).is_some() && item.held == index {
+                placed_decode[index] = true;
+            }
         }
 
-        // Prompts in progress continue where they began.
-        for (pick, request) in prompts.split() {
-            step.run(pick, &request, chunk.get());
+        // Prompts in progress continue where they began, in arrival order.
+        prompts.sort_by_key(|item| (item.arrived_at, item.id));
+        let mut mixed_prompt_cap = vec![chunk.get(); count];
+        for item in prompts {
+            if placed_decode[item.held] {
+                continue;
+            }
+            let is_mixed = group_has_decodes[item.held];
+            if is_mixed && !run_prompts_on_mixed {
+                continue;
+            }
+            let group_limit = if is_mixed {
+                mixed_prompt_cap[item.held]
+            } else {
+                u32::MAX
+            };
+            let wanted = item.pending.min(chunk.get()).min(group_limit);
+            if let Some(placed) = step.place(item.held, item.pick, wanted)
+                && is_mixed
+            {
+                mixed_prompt_cap[item.held] =
+                    mixed_prompt_cap[item.held].saturating_sub(placed.get());
+            }
         }
 
         // New prompts go to the prefill group with the most room and waiting continuations
@@ -425,6 +520,96 @@ mod tests {
     }
 
     #[test]
+    fn mixed_single_group_alternates_homogeneous_decode_and_chunk_prefill_turns() {
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 512;
+        base.record(
+            1,
+            Record {
+                arrived_at: 1,
+                emitted_at: 500,
+                pending: 4,
+                generated: 10,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        base.record(
+            2,
+            Record {
+                arrived_at: 100,
+                emitted_at: 100,
+                pending: 4096,
+                generated: 0,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        let mut schedule = split();
+        assert_eq!(
+            base.pick(&mut schedule, &[1 << 20], budget(512, 64)),
+            [(0, 1, 4)]
+        );
+        assert_eq!(
+            base.pick(&mut schedule, &[1 << 20], budget(512, 64)),
+            [(0, 2, 512)]
+        );
+    }
+
+    #[test]
+    fn cross_group_decode_transfer_does_not_block_target_groups_running_prompt() {
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 512;
+
+        // Equal prefill (512) and decode (512) demand splits 4 groups into 2P2D (`0..2` / `2..4`).
+        // Decode 1 on prefill group 0 transfers to least-loaded decode group 2 while group 2
+        // still holds leftover running prompt 2.
+        base.record(
+            1,
+            Record {
+                arrived_at: 1,
+                pending: 256,
+                generated: 1,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        base.record(
+            2,
+            Record {
+                arrived_at: 2,
+                pending: 512,
+                generated: 0,
+                group: Some(2),
+                ..Record::default()
+            },
+        );
+        base.record(
+            3,
+            Record {
+                arrived_at: 3,
+                pending: 128,
+                generated: 5,
+                group: Some(3),
+                ..Record::default()
+            },
+        );
+        base.record(
+            4,
+            Record {
+                arrived_at: 4,
+                pending: 128,
+                generated: 5,
+                group: Some(3),
+                ..Record::default()
+            },
+        );
+
+        let work = base.pick(&mut split(), &[1 << 20; 4], budget(8192, 128));
+        assert_eq!(work, [(2, 1, 256), (2, 2, 512), (3, 3, 128), (3, 4, 128)]);
+    }
+
+    #[test]
     fn demand_split_checkpoint_roundtrip_preserves_ewma_state() {
         use hlse::Checkpointable;
 
@@ -434,15 +619,18 @@ mod tests {
             prefill: 120.5,
             decode: 34.25,
             at: Some(Instant::from_nanos(5_000_000)),
+            prompts_next: true,
         };
         let snap = sched.save();
         sched.prefill = 0.0;
         sched.decode = 0.0;
         sched.at = None;
+        sched.prompts_next = false;
         sched.restore(snap);
         assert_eq!(sched.prefill, 120.5);
         assert_eq!(sched.decode, 34.25);
         assert_eq!(sched.at, Some(Instant::from_nanos(5_000_000)));
+        assert!(sched.prompts_next);
     }
 
     #[test]
@@ -479,6 +667,7 @@ mod tests {
             bad.push(CHECKPOINT_VERSION);
             bad.extend_from_slice(&bad_p.to_bits().to_le_bytes());
             bad.extend_from_slice(&bad_d.to_bits().to_le_bytes());
+            bad.push(0);
             bad.push(0);
             sched.restore(bad);
             assert_eq!(sched.prefill, 10.0);
