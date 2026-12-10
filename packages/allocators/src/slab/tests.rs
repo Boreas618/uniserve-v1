@@ -1579,4 +1579,182 @@ fn slabs_honors_dynamic_arena_granularity_and_zero_fallback() {
     let unspec_placed =
         unspec.run(|| unspec_slabs.allocate(&[demand(1, 0, 256 * KIB, 64), demand(1, 1, MIB, 64)]));
     assert_eq!(unspec_placed, vec![Some(0), Some(MIB)]);
+
+    // `granularity == 0` with no declared pages works for both zero-sized and non-zero arenas.
+    let mut empty_unspec = Base::default();
+    empty_unspec.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 0,
+        pages: Vec::new(),
+        granularity: 0,
+    });
+    let mut empty_slabs = Slabs::new(64);
+    assert_eq!(
+        empty_unspec.run(|| empty_slabs.allocate(&[demand(1, 0, 256 * KIB, 64)])),
+        vec![None]
+    );
+
+    let mut nodata = Base::default();
+    nodata.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 4 * MIB,
+        pages: Vec::new(),
+        granularity: 0,
+    });
+    let mut nodata_slabs = Slabs::new(64);
+    assert_eq!(
+        nodata.run(|| nodata_slabs.allocate(&[demand(1, 0, 256 * KIB, 64)])),
+        vec![Some(0)]
+    );
+}
+
+/// `cell_of` and `span_of` stay overflow-free and `O(1)` across extreme granularities: huge
+/// (`1 << 60`, `u64::MAX`), non-power-of-two (`3 MiB`, `100_000`), and tiny (`1`, `64`) bytes.
+#[test]
+fn cell_of_and_span_of_handle_extreme_and_non_power_of_two_granularities() {
+    use super::index::{cell_of, span_of};
+
+    // Huge granularities must never overflow `u64` or wrap `cell_of` to `0`.
+    let huge = 1u64 << 60;
+    let cell_huge = cell_of(&[(3 * MIB, 256)], huge, huge);
+    assert!(cell_huge >= huge);
+    assert_eq!(span_of(3 * MIB, huge), 1);
+
+    let cell_max = cell_of(&[(3 * MIB, 256)], u64::MAX, u64::MAX);
+    assert_eq!(cell_max, u64::MAX);
+    assert_eq!(span_of(3 * MIB, u64::MAX), 1);
+    assert_eq!(span_of(u64::MAX, u64::MAX), 1);
+
+    // End-to-end allocation with huge granularity (`1 << 60`) must not divide by zero.
+    let mut huge_base = Base::default();
+    huge_base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: huge,
+        pages: vec![(3 * MIB, 256)],
+        granularity: huge,
+    });
+    let mut huge_slabs = Slabs::new(64);
+    assert_eq!(
+        huge_base.run(|| huge_slabs.allocate(&[demand(1, 0, 3 * MIB, 64)])),
+        vec![Some(0)]
+    );
+
+    // Non-power-of-two granularities (`3 MiB` and `100_000` bytes).
+    let gran_3m = 3 * MIB;
+    assert_eq!(
+        cell_of(&[(MIB, 256), (gran_3m, 256)], gran_3m, 6 * MIB),
+        gran_3m
+    );
+    let cell_100k = cell_of(&[(50_000, 1), (100_000, 1)], 100_000, 1_000_000);
+    assert_eq!(cell_100k, 100_000);
+
+    let mut non_pow2 = Base::default();
+    non_pow2.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 4 * 100_000,
+        pages: vec![(50_000, 1), (100_000, 1)],
+        granularity: 100_000,
+    });
+    let mut non_pow2_slabs = Slabs::new(64);
+    let non_pow2_placed = non_pow2.run(|| {
+        non_pow2_slabs.allocate(&[
+            Demand {
+                align: 1,
+                ..demand(1, 0, 50_000, 64)
+            },
+            Demand {
+                align: 1,
+                ..demand(1, 1, 100_000, 64)
+            },
+        ])
+    });
+    assert_eq!(non_pow2_placed, vec![Some(0), Some(100_000)]);
+
+    // Tiny granularities (`1` and `64` bytes) with multi-MiB pages must finish in O(1) without
+    // overflowing 32-bit `usize` on `wasm32` or scanning millions of candidates.
+    assert_eq!(
+        cell_of(&[(2 * MIB, 256), (3 * MIB, 256)], 64, 64 * MIB),
+        6 * MIB
+    );
+    assert_eq!(
+        cell_of(&[(2 * MIB, 256), (3 * MIB, 256)], 1, 64 * MIB),
+        6 * MIB
+    );
+    assert_eq!(cell_of(&[(128 * MIB, 256)], 1, 256 * MIB), 128 * MIB);
+    assert_eq!(
+        span_of(5 * (1 << 30), 1) as u64,
+        usize::try_from(5u64 * (1 << 30)).unwrap_or(usize::MAX) as u64
+    );
+}
+
+/// An arena initialized empty with zero capacity and unspecified granularity (`0`) must adopt the
+/// real `(pages, granularity)` when the host later grows it, while an explicit `granularity == 1`
+/// must never be confused with the unspecified placeholder.
+#[test]
+fn empty_arena_adopts_late_granularity_and_preserves_explicit_one_byte_granularity() {
+    // Case 1: start empty with `granularity == 0`, then grow with `granularity == 2 MiB`.
+    let mut base = Base::default();
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 0,
+        pages: Vec::new(),
+        granularity: 0,
+    });
+    let mut slabs = Slabs::new(64);
+    assert_eq!(
+        base.run(|| slabs.allocate(&[demand(1, 0, 256 * KIB, 64)])),
+        vec![None]
+    );
+
+    // Grow to 8 MiB with real 2 MiB granularity: unit must settle to 2 MiB (4 cells), NOT collapse
+    // into one giant 8 MiB cell, so two distinct page sizes land at `0` and `2 MiB`.
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 8 * MIB,
+        pages: vec![(256 * KIB, 256), (512 * KIB, 256)],
+        granularity: 2 * MIB,
+    });
+    let placed =
+        base.run(|| slabs.allocate(&[demand(1, 0, 256 * KIB, 64), demand(1, 1, 512 * KIB, 64)]));
+    assert_eq!(placed, vec![Some(0), Some(2 * MIB)]);
+
+    // Case 2: start empty with explicit `granularity == 1`, then grow to 64 bytes.
+    // `unit_settled` must keep `unit == 1` instead of rewriting it to 64 bytes.
+    let mut byte_base = Base::default();
+    byte_base.arena(Arena {
+        index: 0,
+        medium: Medium::Host,
+        bytes: 0,
+        pages: Vec::new(),
+        granularity: 1,
+    });
+    let mut byte_slabs = Slabs::new(64);
+    let one_byte = |context| Demand {
+        align: 1,
+        ..demand(1, context, 1, 64)
+    };
+    let two_byte = |context| Demand {
+        align: 1,
+        ..demand(1, context, 2, 64)
+    };
+    assert_eq!(
+        byte_base.run(|| byte_slabs.allocate(&[one_byte(0)])),
+        vec![None]
+    );
+
+    byte_base.arena(Arena {
+        index: 0,
+        medium: Medium::Host,
+        bytes: 64,
+        pages: Vec::new(),
+        granularity: 1,
+    });
+    let byte_placed = byte_base.run(|| byte_slabs.allocate(&[one_byte(0), two_byte(1)]));
+    assert_eq!(byte_placed, vec![Some(0), Some(1)]);
 }
