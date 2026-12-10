@@ -79,10 +79,6 @@ const KEY: &str = "schedule";
 /// to `pick` (1,550,000 for 96 running and 100 waiting).
 const FETCH_SIZE: u64 = 256;
 
-/// The memory a schedule's instance may grow to: a step's queue of a few thousand requests and
-/// the package's own soft state.
-const MEMORY: usize = 256 << 20;
-
 pub use super::types::Fault;
 
 /// A value the stub refuses of a schedule's answer (a position of no candidate or named twice, a
@@ -933,8 +929,7 @@ fn served(
 ) -> Result<Served, Fault> {
     let budget = registry::Budget {
         fuel,
-        memory: MEMORY,
-        deadline_ms: registry::Budget::SCHEDULE.deadline_ms,
+        ..registry::Budget::SCHEDULE
     };
     let objects = objects(records, store, Arc::clone(egress));
     let registry = Registry::with_builtins(&builtins, module.as_ref(), objects, budget)

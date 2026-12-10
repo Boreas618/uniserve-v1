@@ -11,8 +11,8 @@
 //! holds no lend): the copy manifest converts them, and the pool holds the blocks it reads until
 //! the copy ends, so the predecessor runs, evicts and detaches meanwhile. Each round lists again
 //! and imports what the predecessor committed since; the rounds end once nothing is left, once
-//! the residue no longer shrinks (the predecessor commits as fast as the copies run), or after
-//! [`ROUNDS`]: what is left moves at the switch.
+//! the residue no longer shrinks (the predecessor commits as fast as the copies run), once no
+//! further imports fit, or on pool refusal/cancellation: what is left moves at the switch.
 //!
 //! At the switch the predecessor's drain lends each request, and its continuation arrives with
 //! the lend. The holder of the lent owner becomes the request's owner ([`Scheduler::adopt`]):
@@ -24,24 +24,13 @@
 //! scheduler issues every listed import at once and adds no pacing of its own.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::super::Scheduler;
 use super::super::handoff::BlockRanges;
-
-/// The most listing rounds a pre-copy takes. A round copies what the predecessor committed
-/// during the previous one, so the residue shrinks geometrically while the copies outpace the
-/// commits; past this many rounds what is left moves at the switch.
-const ROUNDS: usize = 8;
-
-/// The longest a round waits for the pool's answers. The pool answers a listing from its tables
-/// at once; an import's copy is paced by the Transfer Server's link budget, and a round that
-/// outlasts this ends the pre-copy: the imports still under way end on their own, and their
-/// holders are given up.
-const ROUND_WAIT: Duration = Duration::from_secs(120);
 
 /// A holder owner: the target's owner into which one of the predecessor's running owners'
 /// committed blocks are copied, until the request's continuation takes it at the switch.
@@ -79,8 +68,8 @@ enum PrecopyReply {
 /// `Message::PrecopyDemand`).
 ///
 /// The pre-copy alternates between listing the predecessor's running owners (`Listing`) and
-/// waiting for the round's holder imports to land (`Importing`), replying once converged, after
-/// [`ROUNDS`], on pool refusal, or when a round passes [`ROUND_WAIT`].
+/// waiting for the round's holder imports to land (`Importing`), replying once converged, when no
+/// runnable imports fit, on pool refusal, or on cancellation.
 pub(in crate::scheduler) struct Precopy {
     reply: PrecopyReply,
     began: Instant,
@@ -90,40 +79,18 @@ pub(in crate::scheduler) struct Precopy {
     phase: Phase,
 }
 
-impl Precopy {
-    fn deadline(&self) -> Instant {
-        match self.phase {
-            Phase::Listing { deadline } | Phase::Importing { deadline, .. } => deadline,
-        }
-    }
-}
-
 enum Phase {
     /// Waiting for `Completion::Owners` to list the predecessor's running owners.
-    Listing { deadline: Instant },
+    Listing,
     /// Waiting for every holder's `Request::Import` in the current round to be answered.
-    Importing {
-        deadline: Instant,
-        stated: Round,
-        before: u64,
-    },
+    Importing { stated: Round, before: u64 },
 }
 
 impl Scheduler {
     /// Starts either a full pre-copy (`PrecopyReply::Run`) or a demand-only probe
     /// (`PrecopyReply::Demand`), cancelling any superseded pre-copy first.
     fn begin_precopy(&mut self, reply: PrecopyReply) {
-        if let Some(earlier) = self.handoff.precopy.take() {
-            self.release_importing_holders();
-            match earlier.reply {
-                PrecopyReply::Run(tx) => {
-                    let _ = tx.send(());
-                }
-                PrecopyReply::Demand(tx) => {
-                    let _ = tx.send(Vec::new());
-                }
-            }
-        }
+        self.abort_precopy();
         let now = self.clock.now();
         self.pair.submit(runtime::Request::Owners);
         self.handoff.precopy = Some(Precopy {
@@ -132,9 +99,7 @@ impl Scheduler {
             round: 0,
             previous: None,
             total: 0,
-            phase: Phase::Listing {
-                deadline: now + ROUND_WAIT,
-            },
+            phase: Phase::Listing,
         });
     }
 
@@ -147,21 +112,16 @@ impl Scheduler {
     }
 
     /// Starts copying the committed blocks of every request the predecessor runs into holder
-    /// owners of this scheduler, in bounded rounds ([`ROUNDS`]), replying on `reply` once the
-    /// pre-copy ends. Driven by the scheduler's loop (`Message::Precopy`) after the target's
-    /// shadow sandbox passes and immediately before the engine reports `Parked`, so the holders
-    /// reflect the requests still running at the switch.
+    /// owners of this scheduler until convergence, replying on `reply` once the pre-copy ends.
+    /// Driven by the scheduler's loop (`Message::Precopy`) after the target's shadow sandbox
+    /// passes and immediately before the engine reports `Parked`, so the holders reflect the
+    /// requests still running at the switch.
     pub(in crate::scheduler) fn start_precopy(&mut self, reply: Sender<()>) {
         self.begin_precopy(PrecopyReply::Run(reply));
     }
 
-    /// When the active pre-copy round times out, for the scheduler loop's wake-up.
-    pub(in crate::scheduler) fn precopy_due(&self) -> Option<Instant> {
-        self.handoff.precopy.as_ref().map(Precopy::deadline)
-    }
-
-    /// Detaches any pre-copy holder whose round import is still in flight so an aborted or timed
-    /// out pre-copy leaks neither temporary owners nor `groups[home].held` slots.
+    /// Detaches any pre-copy holder whose round import is still in flight so an aborted pre-copy
+    /// leaks neither temporary owners nor `groups[home].held` slots.
     fn release_importing_holders(&mut self) {
         let in_flight: Vec<(u32, u64)> = self
             .handoff
@@ -175,52 +135,18 @@ impl Scheduler {
         }
     }
 
-    /// Ends an active pre-copy whose current listing or import round outlasted [`ROUND_WAIT`],
-    /// detaching any holders whose imports did not finish in time.
-    pub(in crate::scheduler) fn expire_precopy(&mut self) {
-        let now = self.clock.now();
-        let expired = self
-            .handoff
-            .precopy
-            .as_ref()
-            .is_some_and(|precopy| now >= precopy.deadline());
-        if !expired {
-            return;
-        }
-        let Some(precopy) = self.handoff.precopy.take() else {
-            return;
-        };
-        let elapsed_ms = now.saturating_duration_since(precopy.began).as_millis() as u64;
-        match precopy.phase {
-            Phase::Listing { .. } => {
-                tracing::warn!("the buffer pool listed no running owners: the pre-copy ends");
-            }
-            Phase::Importing {
-                mut stated, before, ..
-            } => {
-                stated.copied_bytes = self.held_bytes().saturating_sub(before);
-                tracing::info!(
-                    round = precopy.round,
-                    residue_blocks = stated.residue_blocks,
-                    residue_bytes = stated.residue_bytes,
-                    copied_bytes = stated.copied_bytes,
-                    elapsed_ms,
-                    "a pre-copy round"
-                );
-                tracing::warn!(
-                    round = precopy.round,
-                    wait_ms = ROUND_WAIT.as_millis() as u64,
-                    "a pre-copy round outlasted its wait: the pre-copy ends"
-                );
-            }
-        }
-        self.release_importing_holders();
-        match precopy.reply {
-            PrecopyReply::Run(tx) => {
-                let _ = tx.send(());
-            }
-            PrecopyReply::Demand(tx) => {
-                let _ = tx.send(Vec::new());
+    /// Aborts any active pre-copy on cancellation, drain, fault, or shutdown, detaching holders
+    /// whose imports are still in flight.
+    pub(in crate::scheduler) fn abort_precopy(&mut self) {
+        if let Some(precopy) = self.handoff.precopy.take() {
+            self.release_importing_holders();
+            match precopy.reply {
+                PrecopyReply::Run(tx) => {
+                    let _ = tx.send(());
+                }
+                PrecopyReply::Demand(tx) => {
+                    let _ = tx.send(Vec::new());
+                }
             }
         }
     }
@@ -518,11 +444,7 @@ impl Scheduler {
             }
             return;
         }
-        precopy.phase = Phase::Importing {
-            deadline: now + ROUND_WAIT,
-            stated,
-            before,
-        };
+        precopy.phase = Phase::Importing { stated, before };
         self.handoff.precopy = Some(precopy);
     }
 
@@ -536,7 +458,7 @@ impl Scheduler {
 
     /// The pool's answer to a holder's import: `Imported` adds the imported positions to what the
     /// holder holds; any other answer leaves them to the switch. Once every import of the active
-    /// pre-copy round is answered, starts the next round or ends the pre-copy at [`ROUNDS`].
+    /// pre-copy round is answered, starts the next listing round to check convergence.
     pub(super) fn holder_imported(&mut self, owner: OwnerId, completion: &Completion) {
         let Some(holder) = self
             .handoff
@@ -573,10 +495,7 @@ impl Scheduler {
         let Some(mut precopy) = self.handoff.precopy.take() else {
             return;
         };
-        let Phase::Importing {
-            mut stated, before, ..
-        } = precopy.phase
-        else {
+        let Phase::Importing { mut stated, before } = precopy.phase else {
             return;
         };
         let now = self.clock.now();
@@ -592,22 +511,8 @@ impl Scheduler {
             "a pre-copy round"
         );
         precopy.round += 1;
-        if precopy.round >= ROUNDS {
-            tracing::info!(
-                rounds = ROUNDS,
-                copied_bytes = precopy.total,
-                elapsed_ms,
-                "the pre-copy took its most rounds: what is left moves at the switch"
-            );
-            if let PrecopyReply::Run(tx) = precopy.reply {
-                let _ = tx.send(());
-            }
-            return;
-        }
         self.pair.submit(runtime::Request::Owners);
-        precopy.phase = Phase::Listing {
-            deadline: now + ROUND_WAIT,
-        };
+        precopy.phase = Phase::Listing;
         self.handoff.precopy = Some(precopy);
     }
 

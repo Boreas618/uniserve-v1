@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc;
-use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use hlse_core::contexts::{Chained, ContextDecl};
@@ -10,9 +9,8 @@ use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::{
-    CandidatePrefix, MAX_SEED_PREFIXES, PIN_CHUNK_BLOCKS, PinnedSharedPrefix, PinningOwner,
-    PrefixPin, PrefixPinPhase, SEED_TIMEOUT, appended_block_range, common_prefix_len,
-    hash_prefix_trie,
+    CandidatePrefix, PinnedSharedPrefix, PinningOwner, PrefixPin, PrefixPinPhase,
+    appended_block_range, common_prefix_len, hash_prefix_trie,
 };
 use crate::scheduler::Scheduler;
 
@@ -58,7 +56,6 @@ impl Scheduler {
         let ver = self.serving.contexts().version();
         let decls = self.serving.contexts().decls().to_vec();
         let block_size = self.arenas.block_size;
-        let deadline = self.clock.now() + SEED_TIMEOUT;
 
         let hash_items: Vec<(Vec<u8>, Vec<u32>)> = candidates
             .iter()
@@ -86,11 +83,10 @@ impl Scheduler {
         if let Some(inline_work) = self.chains.spawn_task(work) {
             inline_work();
             let chains = rx.try_recv().unwrap_or_default();
-            self.submit_prefix_pins(reply, deadline, ver, decls, candidates, chains);
+            self.submit_prefix_pins(reply, ver, decls, candidates, chains);
         } else {
             self.handoff.prefix_pin = Some(PrefixPin {
                 reply,
-                deadline,
                 phase: PrefixPinPhase::Hashing {
                     rx,
                     ver,
@@ -120,7 +116,6 @@ impl Scheduler {
         };
         let PrefixPin {
             reply,
-            deadline,
             phase:
                 PrefixPinPhase::Hashing {
                     ver,
@@ -134,7 +129,7 @@ impl Scheduler {
         };
         match result {
             Ok(chains) => {
-                self.submit_prefix_pins(reply, deadline, ver, decls, candidates, chains);
+                self.submit_prefix_pins(reply, ver, decls, candidates, chains);
             }
             Err(()) => {
                 let _ = reply.send(Vec::new());
@@ -147,7 +142,6 @@ impl Scheduler {
     fn submit_prefix_pins(
         &mut self,
         reply: Sender<Vec<PinnedSharedPrefix>>,
-        deadline: Instant,
         ver: usize,
         decls: Vec<ContextDecl>,
         candidates: Vec<CandidatePrefix>,
@@ -246,8 +240,9 @@ impl Scheduler {
 
             let mut pending_ops = 0usize;
             for (class, at, keys) in pin_ops {
-                for (chunk_idx, chunk) in keys.chunks(PIN_CHUNK_BLOCKS).enumerate() {
-                    let chunk_at = at.saturating_add((chunk_idx * PIN_CHUNK_BLOCKS) as u32);
+                let pin_chunk = self.pair.max_pin_keys(class);
+                for (chunk_idx, chunk) in keys.chunks(pin_chunk).enumerate() {
+                    let chunk_at = at.saturating_add((chunk_idx * pin_chunk) as u32);
                     self.pair.submit(runtime::Request::Pin {
                         owner,
                         class,
@@ -292,7 +287,6 @@ impl Scheduler {
 
         let pin = PrefixPin {
             reply,
-            deadline,
             phase: PrefixPinPhase::Pinning {
                 owners,
                 load_copies: HashMap::new(),
@@ -549,8 +543,9 @@ impl Scheduler {
         let _ = pin.reply.send(Vec::new());
     }
 
-    /// Extracts up to [`MAX_SEED_PREFIXES`] deduplicated prefix-trie nodes from active running
-    /// requests on this predecessor scheduler, ranked by `(holders >= 2, holders * blocks, blocks)`.
+    /// Extracts deduplicated prefix-trie nodes from active running requests on this predecessor
+    /// scheduler, ranked by `(holders >= 2, holders * blocks, blocks)`. Actual helper-owner
+    /// attachment is bounded per group by free device owner slots (`capacity.slots - held`).
     ///
     /// Within each `(home, isolation_key, adapter)` partition, prompts are sorted lexicographically
     /// so every maximal multi-request internal branch in the trie appears as an adjacent pair's LCP
@@ -698,7 +693,6 @@ impl Scheduler {
                 .then_with(|| b.score.cmp(&a.score))
                 .then_with(|| b.blocks.cmp(&a.blocks))
         });
-        candidates.truncate(MAX_SEED_PREFIXES);
         candidates
     }
 

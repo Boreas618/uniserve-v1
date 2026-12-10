@@ -29,12 +29,13 @@ use hlse::request::Request;
 use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 use hlse::time::Instant;
 
-/// The time constant of the demand's moving average, in seconds.
-const SMOOTHING: f64 = 1.0;
-
 /// Prompts on the first groups, decodes on the others, split in proportion to queued token demand.
-#[derive(Default)]
 pub struct DemandSplit {
+    /// Time constant of the demand moving average, in seconds (`<= 0` applies each reading
+    /// immediately without smoothing).
+    smoothing_seconds: f64,
+    /// Prefill group share used when total observed demand is zero, clamped to `[0.0, 1.0]`.
+    idle_prefill_share: f64,
     /// The smoothed tokens waiting in prefill and in decode. Soft state: a replaced package
     /// starts again from the next queue it reads.
     prefill: f64,
@@ -44,6 +45,18 @@ pub struct DemandSplit {
 }
 
 impl DemandSplit {
+    /// Creates a demand-driven split with explicit EWMA smoothing time constant (seconds) and
+    /// idle prefill share (`[0.0, 1.0]`).
+    pub fn new(smoothing_seconds: f64, idle_prefill_share: f64) -> Self {
+        Self {
+            smoothing_seconds,
+            idle_prefill_share: idle_prefill_share.clamp(0.0, 1.0),
+            prefill: 0.0,
+            decode: 0.0,
+            at: None,
+        }
+    }
+
     /// Takes the demand the step's `requests` show into the averages, at the step's instant.
     fn observe(&mut self, requests: &Candidates<'_, Request>) {
         let (mut prefill, mut decode) = (0.0, 0.0);
@@ -60,7 +73,8 @@ impl DemandSplit {
         let now = Instant::now();
         let weight = match self.at {
             None => 1.0,
-            Some(at) => 1.0 - (-(now - at).as_secs_f64() / SMOOTHING).exp(),
+            Some(_) if self.smoothing_seconds <= 0.0 => 1.0,
+            Some(at) => 1.0 - (-(now - at).as_secs_f64() / self.smoothing_seconds).exp(),
         };
         self.prefill += weight * (prefill - self.prefill);
         self.decode += weight * (decode - self.decode);
@@ -78,7 +92,7 @@ impl DemandSplit {
         let share = if total > 0.0 {
             self.prefill / total
         } else {
-            0.5
+            self.idle_prefill_share
         };
 
         ((groups as f64 * share).round() as usize).clamp(1, groups - 1)
@@ -207,9 +221,10 @@ impl Schedule for DemandSplit {
     }
 }
 
-/// Registers the schedule.
-pub fn register() {
-    register::policy::schedule(DemandSplit::default());
+/// Registers the schedule with explicit EWMA smoothing time constant (seconds) and idle prefill
+/// group share (`[0.0, 1.0]`).
+pub fn register(smoothing_seconds: f64, idle_prefill_share: f64) {
+    register::policy::schedule(DemandSplit::new(smoothing_seconds, idle_prefill_share));
 }
 
 #[cfg(test)]
@@ -237,17 +252,17 @@ mod tests {
         }
     }
 
+    fn split() -> DemandSplit {
+        DemandSplit::new(1.0, 0.5)
+    }
+
     #[test]
     fn prompts_go_to_the_prefill_group_and_decodes_to_the_decode_group() {
         let mut base = Base::default();
         base.record(1, decoding(1, 0));
         base.record(2, decoding(2, 1));
         base.record(3, waiting(3, 200));
-        let work = base.pick(
-            &mut DemandSplit::default(),
-            &[4096, 4096],
-            budget(8192, 256),
-        );
+        let work = base.pick(&mut split(), &[4096, 4096], budget(8192, 256));
 
         // Request 1 produced its first token on group 0 and moves to group 1.
         assert_eq!(work, [(0, 3, 200), (1, 1, 1), (1, 2, 1)]);
@@ -256,7 +271,7 @@ mod tests {
     #[test]
     fn a_new_request_is_routed_to_a_prefill_replica_then_transferred_to_a_decode_replica() {
         let mut base = Base::default();
-        let mut schedule = DemandSplit::default();
+        let mut schedule = split();
         base.record(1, waiting(1, 64));
 
         let first = base.pick(&mut schedule, &[4096, 4096], budget(8192, 256));
@@ -273,7 +288,7 @@ mod tests {
         let mut base = Base::default();
         base.record(1, decoding(1, 0));
         base.record(2, waiting(2, 300));
-        let work = base.pick(&mut DemandSplit::default(), &[4096], budget(8192, 256));
+        let work = base.pick(&mut split(), &[4096], budget(8192, 256));
 
         assert_eq!(work, [(0, 1, 1), (0, 2, 300)]);
     }
@@ -286,11 +301,7 @@ mod tests {
         for id in 2..=4 {
             base.record(id, waiting(id, 1));
         }
-        let work = base.pick(
-            &mut DemandSplit::default(),
-            &[100, 201, 200, 100],
-            budget(8192, 256),
-        );
+        let work = base.pick(&mut split(), &[100, 201, 200, 100], budget(8192, 256));
         // Each prompt goes to the prefill group with the most room (the lower index among
         // equals): 1, then 1 again, then 2; the decode stays on group 3.
         assert_eq!(work, [(1, 2, 1), (1, 3, 1), (2, 4, 1), (3, 1, 1)]);
@@ -301,7 +312,7 @@ mod tests {
             base.record(id, decoding(id, 0));
         }
         base.record(7, waiting(7, 2));
-        let work = base.pick(&mut DemandSplit::default(), &[4096; 4], budget(8192, 256));
+        let work = base.pick(&mut split(), &[4096; 4], budget(8192, 256));
         let groups: Vec<usize> = work.iter().map(|(group, ..)| *group).collect();
         assert_eq!(groups, [0, 1, 1, 2, 2, 3, 3]);
     }
@@ -309,7 +320,7 @@ mod tests {
     #[test]
     fn one_step_s_burst_does_not_move_the_ratio_but_a_lasting_change_does() {
         let mut base = Base::default();
-        let mut schedule = DemandSplit::default();
+        let mut schedule = split();
         for id in 1..=6 {
             base.record(id, decoding(id, 3));
         }
@@ -338,7 +349,7 @@ mod tests {
             Block::new(BlockId(2), 0, Instant::from_nanos(3), 16),
         ];
 
-        let given = base.preempt(&mut DemandSplit::default(), Shortage::new(1, 16), blocks);
+        let given = base.preempt(&mut split(), Shortage::new(1, 16), blocks);
 
         assert_eq!(given, ["block 2", "block 1", "request 2", "request 1"]);
     }
@@ -348,6 +359,8 @@ mod tests {
         use hlse::Checkpointable;
 
         let mut sched = DemandSplit {
+            smoothing_seconds: 1.0,
+            idle_prefill_share: 0.5,
             prefill: 120.5,
             decode: 34.25,
             at: Some(Instant::from_nanos(5_000_000)),

@@ -11,7 +11,7 @@
 //! optional page (no recurrent state checkpoint, no host copy) and moves nothing while every
 //! page has room.
 //!
-//! The first time it names an arena, [`ArenaTable`] supplies its [`ArenaView`] and the pages the
+//! The first time it names an arena, [`ArenaTable`] supplies its descriptor fields and the pages the
 //! base already holds there (`hlse::allocator::held`) and takes the largest free range between
 //! them as the gap: the pages below it are the lower band, those above it the upper one, and the
 //! free ranges on either side their holes. It records each page and free range as the base
@@ -22,10 +22,7 @@ use std::collections::BTreeMap;
 
 use hlse::allocator::{Allocator, Demand, Location, Move, Page};
 
-use crate::arena::{ArenaState, ArenaTable, ArenaView, demand_size};
-
-/// The context whose pages fill the arena from its end.
-const HIGH: usize = 0;
+use crate::arena::{ArenaState, ArenaTable, demand_size};
 
 #[derive(Debug, Default)]
 struct Band {
@@ -72,8 +69,13 @@ struct Layout {
 }
 
 impl ArenaState for Layout {
-    fn init(view: ArenaView<'_>, held: impl IntoIterator<Item = Page>) -> Self {
-        Self::new(view.index, view.bytes, held)
+    fn init(
+        arena: u32,
+        bytes: u64,
+        _pages: &[(u64, u64)],
+        held: impl IntoIterator<Item = Page>,
+    ) -> Self {
+        Self::new(arena, bytes, held)
     }
 }
 
@@ -129,8 +131,8 @@ impl Layout {
         }
     }
 
-    fn place(&mut self, context: usize, bytes: u64) -> Option<u64> {
-        if context == HIGH {
+    fn place(&mut self, context: usize, high_context: usize, bytes: u64) -> Option<u64> {
+        if context == high_context {
             let hole = self
                 .upper
                 .holes
@@ -256,18 +258,18 @@ impl Layout {
     }
 
     /// The moves that open the gap for the required pages of `unplaced`, all in this arena.
-    fn open(&mut self, unplaced: &[&Demand]) -> Vec<Move> {
-        let wanted = |context: fn(usize) -> bool| -> u64 {
+    fn open(&mut self, unplaced: &[&Demand], high_context: usize) -> Vec<Move> {
+        let wanted = |predicate: &dyn Fn(usize) -> bool| -> u64 {
             unplaced
                 .iter()
-                .filter(|demand| !demand.optional && context(demand.context))
+                .filter(|demand| !demand.optional && predicate(demand.context))
                 .map(|demand| demand_size(demand))
                 .sum()
         };
 
         let mut moves = Vec::new();
-        let upper = wanted(|context| context == HIGH);
-        let lower = wanted(|context| context != HIGH);
+        let upper = wanted(&|context| context == high_context);
+        let lower = wanted(&|context| context != high_context);
         // The gap must hold both bands' missing bytes; the band that is not short gives way.
         if lower > 0 {
             self.shrink_upper(lower + upper, &mut moves);
@@ -281,14 +283,24 @@ impl Layout {
 }
 
 /// Dual-frontier storage band layout across every arena of the host.
-#[derive(Debug, Default)]
+///
+/// Pages of `high_context` (the appended KV context declared by the model's `ContextPolicy`) grow
+/// downwards from the top of each arena, while pages of every other context grow upwards from the
+/// bottom.
+#[derive(Debug)]
 pub struct Bands {
+    high_context: usize,
     arenas: ArenaTable<Layout>,
 }
 
 impl Bands {
-    pub fn new() -> Self {
-        Self::default()
+    /// Creates a band allocator whose upper band serves `high_context` (declared by the model's
+    /// `ContextPolicy::Append` index).
+    pub fn new(high_context: usize) -> Self {
+        Self {
+            high_context,
+            arenas: ArenaTable::new(),
+        }
     }
 }
 
@@ -297,15 +309,18 @@ impl hlse::Checkpointable for Bands {}
 impl Allocator for Bands {
     fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
         self.arenas.begin(demands.iter().map(|demand| demand.arena));
+        let high_context = self.high_context;
         demands
             .iter()
             .map(|demand| {
                 if demand.optional {
                     return None;
                 }
-                self.arenas
-                    .get_mut(demand.arena)
-                    .place(demand.context, demand_size(demand))
+                self.arenas.get_mut(demand.arena).place(
+                    demand.context,
+                    high_context,
+                    demand_size(demand),
+                )
             })
             .collect()
     }
@@ -320,6 +335,7 @@ impl Allocator for Bands {
     fn migrate(&mut self, unplaced: &[Demand]) -> Vec<Move> {
         self.arenas
             .begin(unplaced.iter().map(|demand| demand.arena));
+        let high_context = self.high_context;
         let mut arenas: BTreeMap<u32, Vec<&Demand>> = BTreeMap::new();
         for demand in unplaced {
             arenas.entry(demand.arena).or_default().push(demand);
@@ -327,16 +343,16 @@ impl Allocator for Bands {
 
         let mut moves = Vec::new();
         for (arena, demands) in arenas {
-            moves.extend(self.arenas.get_mut(arena).open(&demands));
+            moves.extend(self.arenas.get_mut(arena).open(&demands, high_context));
         }
 
         moves
     }
 }
 
-/// Registers the allocator.
-pub fn register() {
-    hlse::register::policy::allocator(Bands::new());
+/// Registers the allocator with the model's declared upper-band context index.
+pub fn register(high_context: usize) {
+    hlse::register::policy::allocator(Bands::new(high_context));
 }
 
 #[cfg(test)]

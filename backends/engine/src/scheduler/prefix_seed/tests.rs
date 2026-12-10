@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::unbounded;
 use hlse_core::contexts::{Chained, KeyForm};
 use proto::config::{DeviceKind, SchedulerConfig, WorkerGroupConfig};
 use proto::request::{GenerationLimits, GenerationRequest, Request, RequestId};
+use service::lock;
 use storage::runtime::{
     Class, Completion, Context, Group, GroupId, Medium, Open, Opened, OwnerId, Region, Registers,
     Request as PoolRequest, RequestId as PoolRequestId, Segments, TransportCode, VERSIONS,

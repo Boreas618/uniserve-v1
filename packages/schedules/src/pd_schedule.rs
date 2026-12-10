@@ -10,15 +10,16 @@
 //! requests than one step computes serves them in turn.
 //!
 //! How many groups prefill is the schedule's soft state, with no update of the deployment: every
-//! [`PERIOD`] it reads the p99 time to first token and the p99 time per output token over the
-//! last [`WINDOW`] (`time_to_first_token_seconds`, `inter_token_latency_seconds`, which the
-//! base's request probes write) and takes one group from decode to prefill while the first
+//! `targets.period` it reads the p99 time to first token and the p99 time per output token over
+//! the last `targets.window` (`time_to_first_token_seconds`, `inter_token_latency_seconds`, which
+//! the base's request probes write) and takes one group from decode to prefill while the first
 //! misses its target and the second meets its own, one back in the opposite case, and keeps the
 //! count otherwise (both met, both missed, or nothing observed: the p99 of no observation is not
 //! a number, which misses no target). The count stays within one and the groups less one. It
-//! starts at half the groups, and again whenever the package is replaced. A deployment that pins
-//! the count (`register(targets, Some(k))`, a static split) keeps `k` prefill groups whatever it
-//! measures. The count is published as the gauge [`PREFILL_GROUPS`] at every reading.
+//! starts at `targets.initial_prefill_share` of the groups, and again whenever the package is
+//! replaced. A deployment that pins the count (`register(targets, Some(k))`, a static split) keeps
+//! `k` prefill groups whatever it measures. The count is published as the gauge [`PREFILL_GROUPS`]
+//! at every reading.
 //!
 //! A new prompt goes to the prefill group that holds most of what it reads (`group.hit`), the one
 //! computing the fewest requests among equals, unless the prefill groups' loads are out of
@@ -46,7 +47,7 @@ use hlse::register;
 use hlse::request::Request;
 use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 use hlse::stats::stats;
-use hlse::time::{Duration, Instant, secs};
+use hlse::time::{Duration, Instant};
 
 /// The series of each request's time to first token, in seconds.
 pub const TTFT: &str = "time_to_first_token_seconds";
@@ -58,26 +59,8 @@ pub const TPOT: &str = "inter_token_latency_seconds";
 /// The gauge of how many groups prefill, set at every reading of the latencies.
 pub const PREFILL_GROUPS: &str = "prefill_groups";
 
-/// How often the count of prefill groups is reconsidered.
-pub const PERIOD: Duration = secs(5);
-
-/// The span of the latencies each reading takes the p99 over.
-pub const WINDOW: Duration = secs(10);
-
-/// The loads of the prefill groups are out of balance when the most loaded computes more than
-/// this many requests beyond the least loaded and more than [`BALANCE_FACTOR`] times as many
-/// (SGLang's cache-aware router: `balance_abs_threshold`, `balance_rel_threshold`).
-const BALANCE_REQUESTS: usize = 32;
-const BALANCE_FACTOR: f64 = 1.5;
-
-/// Maximum already-decoding requests (`generated() > 1`) migrated in a single step off a group
-/// that flipped from decode to prefill. Newly prefilled requests (`generated() == 1`) always hand
-/// off immediately to a decode group, while existing decode cohorts drain smoothly across steps
-/// instead of triggering a single-step migration storm.
-const MAX_DRAIN_TRANSFERS_PER_STEP: usize = 2;
-
-/// What the deployment asks of the schedule: the two latency targets, and the least survival
-/// probability of a draft worth verifying.
+/// Explicit configuration for [`LatencySplit`]: latency targets, speculative survival bound,
+/// tuning cadence, cache-aware imbalance thresholds, and initial prefill group share.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Targets {
     /// The p99 time to first token target.
@@ -86,6 +69,19 @@ pub struct Targets {
     pub tpot: Duration,
     /// The least survival probability of a verified draft.
     pub keep: f32,
+    /// How often the count of prefill groups is reconsidered.
+    pub period: Duration,
+    /// The span of the latencies each reading takes the p99 over.
+    pub window: Duration,
+    /// Absolute request-count spread between busiest and quietest prefill group required to
+    /// override prefix affinity with least-loaded routing.
+    pub balance_requests: usize,
+    /// Relative load ratio (`most > balance_factor * least`) required alongside
+    /// `balance_requests` to override prefix affinity with least-loaded routing.
+    pub balance_factor: f64,
+    /// Initial fraction of groups assigned to prefill before the first tuning reading, clamped to
+    /// `[1, groups - 1]` when `groups >= 2`.
+    pub initial_prefill_share: f64,
 }
 
 /// Prompts on the first groups, decodes on the others, tuned by TTFT/TPOT latencies.
@@ -118,26 +114,32 @@ impl LatencySplit {
         if groups < 2 {
             return groups;
         }
-        let count = self.pinned.or(self.prefill).unwrap_or(groups / 2);
+        let initial =
+            (groups as f64 * self.targets.initial_prefill_share.clamp(0.0, 1.0)).round() as usize;
+        let count = self.pinned.or(self.prefill).unwrap_or(initial);
         count.clamp(1, groups - 1)
     }
 
-    /// Reads the latencies once a period, at the step's instant, and moves one of the step's
-    /// `groups` between the roles when one of them misses its target and the other does not.
+    /// Reads the latencies once per `targets.period`, at the step's instant, and moves one of the
+    /// step's `groups` between the roles when one of them misses its target and the other does
+    /// not.
     fn tune(&mut self, groups: usize) {
         if groups < 2 {
             return;
         }
         let now = Instant::now();
-        if self.tuned.is_some_and(|tuned| now - tuned < PERIOD) {
+        if self
+            .tuned
+            .is_some_and(|tuned| now - tuned < self.targets.period)
+        {
             return;
         }
         self.tuned = Some(now);
 
         let mut count = self.prefill_groups(groups);
         if self.pinned.is_none() && self.prefill.is_some() {
-            let ttft = stats(TTFT).window(WINDOW).p99();
-            let tpot = stats(TPOT).window(WINDOW).p99();
+            let ttft = stats(TTFT).window(self.targets.window).p99();
+            let tpot = stats(TPOT).window(self.targets.window).p99();
 
             // A comparison with not a number is false: a latency nobody observed misses nothing.
             let ttft_missed = ttft > self.targets.ttft.as_secs_f64();
@@ -172,48 +174,34 @@ impl LatencySplit {
     }
 }
 
-/// The group of `range`, by index among the groups of `step`, a new prompt goes to: prefers
-/// prefill groups that are not currently draining lingering decodes after a D→P role flip; among
-/// the eligible groups, picks the least loaded while the loads are out of balance, otherwise the
-/// one holding most of what `request` reads, the least loaded among equals; `None` for an empty
-/// range.
+/// The group of `range`, by index among the groups of `step`, a new prompt goes to: the least
+/// loaded while the loads exceed `targets.balance_requests` and `targets.balance_factor`,
+/// otherwise the one holding most of what `request` reads, the least loaded among equals; `None`
+/// for an empty range.
 fn prefill_group(
     step: &Packing<'_>,
     range: Range<usize>,
-    draining: &[bool],
+    targets: &Targets,
     request: &Request,
 ) -> Option<usize> {
-    let clean: Vec<usize> = range
+    let least = range
         .clone()
-        .filter(|&group| !draining.get(group).copied().unwrap_or(false))
-        .collect();
-    let eligible: Vec<usize> = if clean.is_empty() {
-        range.collect()
-    } else {
-        clean
-    };
-    let least = eligible
-        .iter()
-        .copied()
         .min_by_key(|&group| (step.load(group), group))?;
-    let most = eligible
-        .iter()
-        .copied()
+    let most = range
+        .clone()
         .map(|group| step.load(group))
         .max()
         .unwrap_or(0);
     let least_load = step.load(least);
 
-    let imbalanced =
-        most - least_load > BALANCE_REQUESTS && most as f64 > BALANCE_FACTOR * least_load as f64;
+    let imbalanced = most - least_load > targets.balance_requests
+        && most as f64 > targets.balance_factor * least_load as f64;
     if imbalanced {
         return Some(least);
     }
 
     let groups = step.groups();
-    eligible
-        .into_iter()
-        .min_by_key(|&group| (Reverse(groups[group].hit(request)), step.load(group), group))
+    range.min_by_key(|&group| (Reverse(groups[group].hit(request)), step.load(group), group))
 }
 
 /// Magic header and version tag for [`LatencySplit`] checkpoint snapshots.
@@ -289,7 +277,7 @@ impl hlse::Checkpointable for LatencySplit {
         self.prefill = prefill;
         // When a static split (`pinned`) replaces another split, reset `tuned` so the very next
         // step publishes the updated `PREFILL_GROUPS` gauge immediately instead of waiting up to
-        // `PERIOD`.
+        // `targets.period`.
         self.tuned = if self.pinned.is_some() && self.pinned != prefill {
             None
         } else {
@@ -330,8 +318,6 @@ impl Schedule for LatencySplit {
         running.sort_by_key(|(_, request)| {
             (request.emitted_at(), request.arrived_at(), request.id().0)
         });
-        let mut drain_transfers = 0usize;
-        let mut draining = vec![false; count];
         for (pick, request) in running {
             let Some(held) = step.holding(&request) else {
                 continue;
@@ -348,12 +334,6 @@ impl Schedule for LatencySplit {
 
             let index = if decoders.contains(&held) {
                 held
-            } else if request.generated() > 1 && drain_transfers >= MAX_DRAIN_TRANSFERS_PER_STEP {
-                // Smooth D→P role flip: pace migration of an already-decoding cohort across steps
-                // instead of transferring every active decode in a single step, and mark `held`
-                // as draining so clean prefill groups absorb new prompts while it empties.
-                draining[held] = true;
-                held
             } else {
                 let Some(index) = decoders
                     .clone()
@@ -361,9 +341,6 @@ impl Schedule for LatencySplit {
                 else {
                     continue;
                 };
-                if request.generated() > 1 {
-                    drain_transfers += 1;
-                }
                 step.transfer(held, index);
                 index
             };
@@ -381,7 +358,8 @@ impl Schedule for LatencySplit {
             if step.room().is_none() {
                 break;
             }
-            let Some(index) = prefill_group(&step, prefills.clone(), &draining, &request) else {
+            let Some(index) = prefill_group(&step, prefills.clone(), &self.targets, &request)
+            else {
                 break;
             };
 
@@ -426,6 +404,7 @@ pub fn register(targets: Targets, pinned: Option<usize>) {
 #[cfg(test)]
 mod tests {
     use hlse::schedule::BlockId;
+    use hlse::time::secs;
     use hlse_testing::{Base, Record, budget};
 
     use super::*;
@@ -434,6 +413,11 @@ mod tests {
         ttft: secs(2),
         tpot: Duration::from_millis(50),
         keep: 0.6,
+        period: secs(5),
+        window: secs(10),
+        balance_requests: 32,
+        balance_factor: 1.5,
+        initial_prefill_share: 0.5,
     };
 
     fn waiting(arrived_at: u64, pending: u32) -> Record {
@@ -702,10 +686,10 @@ mod tests {
     }
 
     #[test]
-    fn decode_to_prefill_flip_paces_existing_decodes_and_routes_new_prompts_to_clean_prefill() {
+    fn decode_to_prefill_flip_transfers_all_existing_decodes_and_routes_by_prefix_hit() {
         let mut base = Base::default();
         // 4 groups switched from 1P3D to 2P2D: group 1 flipped from decode to prefill while
-        // holding 4 already-decoding requests (`generated > 1`). Group 0 is a clean prefill group.
+        // holding 4 already-decoding requests (`generated > 1`).
         for id in 1..=4 {
             base.record(
                 id,
@@ -719,32 +703,25 @@ mod tests {
                 },
             );
         }
-        // New prompt with a prefix hit on the draining group 1 should still go to clean group 0.
+        // New prompt with a prefix hit on group 1 goes to group 1 now that decodes transfer out.
         base.record(5, waiting(5, 4096));
-        base.hit(5, 1, 2048);
+        base.hit(1, 5, 2048);
 
         let mut schedule = LatencySplit::new(TARGETS, Some(2));
         let work = base.pick(&mut schedule, &[1 << 20; 4], budget(16384, 256));
 
-        // Only `MAX_DRAIN_TRANSFERS_PER_STEP` (2) of the 4 existing decodes migrate out of group 1
-        // in this step (to decode groups 2 and 3); the other 2 continue decoding smoothly on
-        // group 1, and new prompt 5 is placed on clean prefill group 0 rather than colliding with
-        // the draining decodes on group 1.
+        // All 4 existing decodes migrate off flipped prefill group 1 across decode groups 2 and 3
+        // without an artificial per-step transfer cap, and new prompt 5 exploits its prefix hit on
+        // group 1.
         let migrated: Vec<u64> = work
             .iter()
             .filter(|&&(group, id, _)| id <= 4 && (group == 2 || group == 3))
             .map(|&(_, id, _)| id)
             .collect();
-        let stayed_on_group1: Vec<u64> = work
-            .iter()
-            .filter(|&&(group, id, _)| id <= 4 && group == 1)
-            .map(|&(_, id, _)| id)
-            .collect();
-        assert_eq!(migrated.len(), MAX_DRAIN_TRANSFERS_PER_STEP);
-        assert_eq!(stayed_on_group1.len(), 4 - MAX_DRAIN_TRANSFERS_PER_STEP);
+        assert_eq!(migrated.len(), 4);
         assert!(
-            work.contains(&(0, 5, 4096)),
-            "new prompt should avoid draining prefill group 1 when clean group 0 is available: {work:?}"
+            work.contains(&(1, 5, 4096)),
+            "new prompt should follow its prefix hit on prefill group 1: {work:?}"
         );
     }
 }
