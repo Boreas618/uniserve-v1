@@ -33,12 +33,11 @@ use crate::updates::{Updater, spawn_advancer};
 
 pub(crate) use super::switchover::{
     FORMATS, SwitchoverPayload, SwitchoverReplica, adopt_switchover_replicas, build_adopted_leader,
-    decode_and_validate_switchover, encode_switchover, restore_switchover_jobs,
-    serialize_switchover_jobs,
+    decode_and_validate_switchover, encode_switchover,
 };
 use super::switchover::{ReplicaSnapshot, adopt_replicas, read_config, replica_options};
 #[cfg(test)]
-use super::switchover::{SwitchoverJob, adopted_epoch, resolved_adopted_processes};
+use super::switchover::{adopted_epoch, resolved_adopted_processes};
 pub use succession::OPTION;
 use succession::{Predecessor, Refusal, Sent, Successor};
 
@@ -462,34 +461,50 @@ impl PendingUpdate {
     }
 }
 
-/// One job record as a boundary checkpoints it ([`crate::leader::jobs::SavedJob`]): the record,
-/// the media it holds by its [`FdTable`] descriptor slot, and where a running job's stream
-/// stopped.
+/// One polled background job record carried across either an in-place daemon succession or a
+/// cross-host leader switchover ([`crate::leader::jobs::SavedJob`]): the record, its optional
+/// artifact medium (by [`FdTable`] descriptor slot on the same host or inline bytes across hosts),
+/// and where a running job's stream stopped.
 #[derive(Debug, Serialize, Deserialize)]
-struct JobSnapshot {
+pub(crate) struct JobSnapshot {
     /// The record, as the request interface's `JobRecord` message.
     #[serde(with = "serde_bytes")]
-    record: Vec<u8>,
+    pub(crate) record: Vec<u8>,
     #[serde(default)]
-    media: Option<MediaSnapshot>,
+    pub(crate) media: Option<MediaSnapshot>,
     #[serde(default)]
-    started_ns: Option<u64>,
+    pub(crate) started_ns: Option<u64>,
     #[serde(default)]
-    stream: Option<crate::leader::jobs::ResumeToken>,
+    pub(crate) stream: Option<crate::leader::jobs::ResumeToken>,
 }
 
-/// A medium checkpointed by descriptor: its media type, its [`FdTable`] slot, and its length.
+/// A job's artifact medium serialized either by shared-memory [`FdTable`] descriptor slot
+/// (in-place daemon succession) or by inline bytes (cross-host leader switchover).
 #[derive(Debug, Serialize, Deserialize)]
-struct MediaSnapshot {
-    content_type: String,
-    fd: usize,
-    length: u64,
+pub(crate) enum MediaSnapshot {
+    /// Descriptor slot inside the boundary's [`FdTable`] and byte length.
+    Descriptor {
+        content_type: String,
+        fd: usize,
+        length: u64,
+    },
+    /// Inline artifact bytes carried directly across hosts.
+    Bytes {
+        content_type: String,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
 }
 
-/// Checkpoints `kept` job records, pushing each medium's shared-memory descriptor into `fds`.
-fn checkpoint_jobs(
+/// Serializes `kept` job records into [`JobSnapshot`] entries.
+///
+/// When `fds` is `Some`, each medium's shared-memory descriptor is pushed into `fds`
+/// ([`MediaSnapshot::Descriptor`]) for zero-copy in-place daemon succession; when `fds` is `None`,
+/// the medium's bytes are embedded inline ([`MediaSnapshot::Bytes`]) for cross-host leader
+/// switchover.
+pub(crate) fn save_jobs(
     kept: Vec<crate::leader::jobs::SavedJob>,
-    fds: &mut FdTable,
+    mut fds: Option<&mut FdTable>,
 ) -> anyhow::Result<Vec<JobSnapshot>> {
     use proto::request::ArtifactMedia as _;
 
@@ -498,21 +513,28 @@ fn checkpoint_jobs(
             let media = match job.media {
                 Some(media) => {
                     let bytes = media.bytes.bytes();
-                    let descriptor = match media.bytes.descriptor() {
-                        Some(descriptor) => descriptor.try_clone_to_owned(),
-                        None => proto::media::MappedMedia::copy(bytes).and_then(|copy| {
-                            copy.descriptor()
-                                .context("a copied medium has no descriptor")
-                                .map_err(std::io::Error::other)?
-                                .try_clone_to_owned()
-                        }),
+                    if let Some(fds) = fds.as_deref_mut() {
+                        let descriptor = match media.bytes.descriptor() {
+                            Some(descriptor) => descriptor.try_clone_to_owned(),
+                            None => proto::media::MappedMedia::copy(bytes).and_then(|copy| {
+                                copy.descriptor()
+                                    .context("a copied medium has no descriptor")
+                                    .map_err(std::io::Error::other)?
+                                    .try_clone_to_owned()
+                            }),
+                        }
+                        .context("passing a job's media to the successor")?;
+                        Some(MediaSnapshot::Descriptor {
+                            content_type: media.content_type,
+                            fd: fds.push(descriptor),
+                            length: bytes.len() as u64,
+                        })
+                    } else {
+                        Some(MediaSnapshot::Bytes {
+                            content_type: media.content_type,
+                            bytes: bytes.to_vec(),
+                        })
                     }
-                    .context("passing a job's media to the successor")?;
-                    Some(MediaSnapshot {
-                        content_type: media.content_type,
-                        fd: fds.push(descriptor),
-                        length: bytes.len() as u64,
-                    })
                 }
                 None => None,
             };
@@ -526,23 +548,42 @@ fn checkpoint_jobs(
         .collect()
 }
 
-/// Restores checkpointed job records from `jobs`, mapping each medium from its descriptor in `fds`.
-fn restore_jobs(
+/// Restores [`crate::leader::jobs::SavedJob`] records from [`JobSnapshot`] entries, mapping
+/// descriptor-backed media from `fds` and copying inline-byte media into shared memory.
+pub(crate) fn restore_jobs(
     jobs: Vec<JobSnapshot>,
-    fds: &mut FdTable,
+    mut fds: Option<&mut FdTable>,
 ) -> anyhow::Result<Vec<crate::leader::jobs::SavedJob>> {
     jobs.into_iter()
         .map(|job| {
             let record: proto::request::wire::JobRecord =
                 prost::Message::decode(&job.record[..])
-                    .context("reading a checkpointed job record")?;
+                    .context("reading a serialized job record")?;
             let media = match job.media {
-                Some(media) => {
-                    let descriptor = fds.take(media.fd)?;
-                    let mapped = proto::media::MappedMedia::map(descriptor, media.length)
+                Some(MediaSnapshot::Descriptor {
+                    content_type,
+                    fd,
+                    length,
+                }) => {
+                    let table = fds
+                        .as_deref_mut()
+                        .context("job media references a descriptor without a descriptor table")?;
+                    let descriptor = table.take(fd)?;
+                    let mapped = proto::media::MappedMedia::map(descriptor, length)
                         .with_context(|| format!("mapping the media of job `{}`", record.id))?;
                     Some(crate::leader::jobs::Media {
-                        content_type: media.content_type,
+                        content_type,
+                        bytes: Arc::new(mapped),
+                    })
+                }
+                Some(MediaSnapshot::Bytes {
+                    content_type,
+                    bytes,
+                }) => {
+                    let mapped = proto::media::MappedMedia::copy(&bytes)
+                        .with_context(|| format!("copying media of job `{}`", record.id))?;
+                    Some(crate::leader::jobs::Media {
+                        content_type,
                         bytes: Arc::new(mapped),
                     })
                 }
@@ -733,7 +774,7 @@ pub(crate) async fn exec(
                 return Err(abandon(successor, &daemon, &node, error));
             }
         };
-        let jobs = match checkpoint_jobs(jobs, &mut fds) {
+        let jobs = match save_jobs(jobs, Some(&mut fds)) {
             Ok(jobs) => jobs,
             Err(error) => return Err(abandon(successor, &daemon, &node, error)),
         };
@@ -1742,7 +1783,7 @@ fn restore_ingress_handles(
         streams,
         jobs,
     } = ingress;
-    let jobs = restore_jobs(jobs, fds)?;
+    let jobs = restore_jobs(jobs, Some(fds))?;
     let listener = restore_client_listener(listener, moved, fds)?;
     let admin = Listener::restore(admin, fds, &()).context("restoring the admin socket")?;
     let command = crate::connections::command::Listener::restore(command, fds, deployment)

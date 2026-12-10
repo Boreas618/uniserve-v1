@@ -9,8 +9,36 @@
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+/// Answer sent by a successor process to its predecessor during an in-place process handover,
+/// shared by the daemon and the Storage Server.
+///
+/// `P` carries an optional process-specific pre-copy checkpoint acknowledgement (for example,
+/// the Storage Server's prepared ledger version); processes without a pre-copy round use the
+/// default `P = ()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HandoverReply<P = ()> {
+    /// The successor speaks every stated version/format and proceeds with the handover.
+    Accepted,
+    /// The successor prepared pre-copied state `P` and is ready for the boundary.
+    Prepared(P),
+    /// The successor refuses the handover for `reason` and serves nothing.
+    Refused { reason: String },
+    /// The successor serves from the boundary on, under process id `pid`.
+    Serving { pid: u32 },
+}
+
+impl<P: Serialize + DeserializeOwned> crate::Message for HandoverReply<P> {
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        crate::msgpack::encode(self)
+    }
+
+    fn decode(payload: &[u8]) -> io::Result<Self> {
+        crate::msgpack::decode_lenient(payload)
+    }
+}
 
 /// Unified CRIU-style checkpoint and restore contract for stateful subsystems crossing an
 /// in-place process upgrade.
@@ -246,6 +274,56 @@ mod tests {
         assert_eq!(
             table.take(99).unwrap_err().kind(),
             io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn handover_reply_round_trips_over_connection_for_unit_and_typed_progress() {
+        let (mut left, mut right) = crate::Connection::pair().expect("pair");
+        let unit_replies = [
+            HandoverReply::<()>::Accepted,
+            HandoverReply::Refused {
+                reason: "version mismatch".to_owned(),
+            },
+            HandoverReply::Serving { pid: 4242 },
+        ];
+        for reply in &unit_replies {
+            left.deliver(reply).expect("deliver unit reply");
+            assert_eq!(right.recv_next::<HandoverReply>().expect("recv"), *reply);
+        }
+
+        let typed = HandoverReply::Prepared((7_u64, 3_usize, 11_u64, 19_u64));
+        left.deliver(&typed).expect("deliver typed reply");
+        assert_eq!(
+            right
+                .recv_next::<HandoverReply<(u64, usize, u64, u64)>>()
+                .expect("recv typed"),
+            typed
+        );
+
+        // Lenient decoding skips unknown fields written by another build.
+        #[derive(Serialize)]
+        enum FutureReply {
+            Refused { reason: String, detail: u32 },
+        }
+        impl crate::Message for FutureReply {
+            fn encode(&self) -> io::Result<Vec<u8>> {
+                crate::msgpack::encode(self)
+            }
+            fn decode(_: &[u8]) -> io::Result<Self> {
+                unreachable!()
+            }
+        }
+        left.deliver(&FutureReply::Refused {
+            reason: "extra field".to_owned(),
+            detail: 99,
+        })
+        .expect("deliver future reply");
+        assert_eq!(
+            right.recv_next::<HandoverReply>().expect("decode lenient"),
+            HandoverReply::Refused {
+                reason: "extra field".to_owned(),
+            }
         );
     }
 
