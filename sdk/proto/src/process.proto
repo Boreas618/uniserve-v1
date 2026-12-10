@@ -193,6 +193,7 @@ message Request {
     CopySource copy_source = 17;
     Describe describe = 18;
     ExpirePending expire_pending = 19;
+    GpusQuery gpus = 20;
   }
 }
 
@@ -218,6 +219,7 @@ message Reply {
     SourceCopied source_copied = 18;
     Described described = 20;
     PendingExpired pending_expired = 21;
+    GpusReport gpus = 22;
   }
   // The node the request went to was lost before it replied: whether it acted
   // on the request is unknown, and `error` says why.
@@ -927,7 +929,7 @@ message Report {
     Stalled stalled = 10;
     // A failure the engine itself observed, such as a device error that makes
     // a rank unusable.
-    Fault fault = 11;
+    hlse.common.Fault fault = 11;
     // The engine computed non-finite logits for `request`.
     NonFiniteLogits non_finite_logits = 12;
     // A scheduler's schedule faulted and the engine serves the previous one
@@ -1091,47 +1093,49 @@ message Stalled {
   uint64 elapsed_ms = 4;
 }
 
-// What part of an engine a fatal condition broke, which decides what the
-// daemon does about it: a fault of the device or of a process makes the
-// process's failure domain unusable, the others fail the operation or the
-// engine they were observed in.
-enum FaultKind {
-  reserved 3;
-  reserved "FAULT_KIND_POLICY";
-  FAULT_KIND_UNSPECIFIED = 0;
-  // A device's context holds a sticky error: nothing more runs on it.
-  FAULT_KIND_DEVICE = 1;
-  // A change of the ranks' weights failed part of the way.
-  FAULT_KIND_WEIGHTS = 2;
-  // A process of the engine exited.
-  FAULT_KIND_PROCESS_EXIT = 4;
-  // A scheduler thread failed or ended.
-  FAULT_KIND_SCHEDULER = 5;
-  // The thread of the data plane's operations failed.
-  FAULT_KIND_OPERATIONS = 6;
-  // The work the engine's ranks run failed.
-  FAULT_KIND_WORK = 7;
-  // The engine's start failed.
-  FAULT_KIND_START = 8;
-  // A promotion, commit, rollback, drain or release of an epoch failed.
-  FAULT_KIND_PROMOTE = 9;
-  FAULT_KIND_COMMIT = 10;
-  FAULT_KIND_ROLLBACK = 11;
-  FAULT_KIND_DRAIN = 12;
-  FAULT_KIND_RELEASE = 13;
-}
-
-// A fatal condition the engine observed: its `kind`, the ordinal of the
-// device it happened on when it names one, and the account given with it
-// (the driver's message for a device fault).
-message Fault {
-  FaultKind kind = 1;
-  string reason = 2;
-  optional uint32 device = 3;
-}
-
 message NonFiniteLogits {
   string request = 1;
+}
+
+// Live GPU hardware recovery action reported by NVML (`NVML_FI_DEV_GET_GPU_RECOVERY_ACTION`).
+enum GpuRecoveryAction {
+  GPU_RECOVERY_ACTION_NONE = 0;
+  GPU_RECOVERY_ACTION_GPU_RESET = 1;
+  GPU_RECOVERY_ACTION_NODE_REBOOT = 2;
+  GPU_RECOVERY_ACTION_DRAIN_P2P = 3;
+  GPU_RECOVERY_ACTION_DRAIN_AND_RESET = 4;
+  GPU_RECOVERY_ACTION_UNKNOWN = 5;
+}
+
+// Query a node's visible GPUs, their live registration holders, and their live NVML hardware
+// recovery actions.
+message GpusQuery {
+  string host = 1;
+}
+
+// One GPU visible to the queried node daemon.
+message NodeGpu {
+  // CUDA ordinal addressed by deployment configurations on this node (index within
+  // `CUDA_VISIBLE_DEVICES` when set, or physical device minor when unset).
+  uint32 ordinal = 1;
+  // Physical NVIDIA device minor ordinal on the host.
+  uint32 physical = 2;
+  // Physical GPU UUID reported by the host driver, if known.
+  string uuid = 3;
+  // Registration holder description from the node's GPU lock file; empty when free.
+  string holder = 4;
+  // Live hardware recovery action reported by NVML.
+  GpuRecoveryAction recovery_action = 5;
+  // Raw NVML recovery code when `recovery_action` is `GPU_RECOVERY_ACTION_UNKNOWN`.
+  uint64 recovery_code = 6;
+  // Non-empty when live NVML health could not be queried for this GPU.
+  string health_error = 7;
+}
+
+// Answer to a `GpusQuery`.
+message GpusReport {
+  string host = 1;
+  repeated NodeGpu gpus = 2;
 }
 
 message Shrunk {

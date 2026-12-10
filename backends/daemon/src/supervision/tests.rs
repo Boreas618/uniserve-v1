@@ -1544,3 +1544,60 @@ fn a_members_lease_outlasts_a_slow_storage_start_on_the_leaders_node() {
     drop(member);
     leader.stop().unwrap();
 }
+
+/// `ProcessSocket::query_gpus` answers for both the leader node locally and every joined member
+/// node across the inter-node link.
+#[test]
+fn gpus_query_answers_for_leader_and_joined_member_over_process_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = sleeper_image(dir.path());
+    let (join, join_ep) = Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let mk_opts = |rank: u32, host: &str, ip: [u8; 4]| {
+        let runtime_dir = dir.path().join(host);
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        DaemonOptions {
+            deployment: "model".to_owned(),
+            runtime: ::service::RuntimeDirectory::within(&runtime_dir).unwrap(),
+            gpus: dir.path().join(format!("{host}.gpus")),
+            nnodes: 2,
+            node_rank: rank,
+            host: host.to_owned(),
+            address: Some(ip.into()),
+            dist_init_addr: Some(join_ep.clone()),
+            socket: dir.path().join(format!("{host}.sock")),
+            join_timeout: JOIN_TIMEOUT,
+            join_wait: JOIN_WAIT,
+            node_lease: lease::DEFAULT_NODE_LEASE,
+            storage: storage::Settings::default(),
+            image: image.clone(),
+        }
+    };
+
+    let leader_thread = std::thread::spawn({
+        let opts = mk_opts(0, "leader-host", [127, 0, 0, 1]);
+        move || start(opts, Some(join)).unwrap()
+    });
+    let member = start(mk_opts(1, "member-host", [127, 0, 0, 2]), None).unwrap();
+    let mut leader = leader_thread.join().unwrap();
+
+    let socket = crate::engine::ProcessSocket::new(
+        leader.address().unwrap().parse().unwrap(),
+        "model".to_owned(),
+    );
+    let reports = socket.query_gpus(None).unwrap();
+    let hosts: Vec<String> = reports.iter().map(|r| r.host.clone()).collect();
+    assert_eq!(
+        hosts,
+        vec!["leader-host".to_owned(), "member-host".to_owned()]
+    );
+
+    // Targeted single-host query returns only the requested node.
+    let single = socket
+        .query_gpus(Some(&["member-host".to_owned()]))
+        .unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].host, "member-host");
+
+    drop(member);
+    leader.stop().unwrap();
+}

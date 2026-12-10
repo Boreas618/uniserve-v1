@@ -652,15 +652,10 @@ impl Standbys {
         };
     }
 
-    /// The node cannot run again after a device fault (a GPU that needs a
-    /// reset): its standby died with the serving engine, and only migration to
-    /// another node or replica helps. The rest of its domain is relaunched.
-    ///
-    /// The returned [`Action::Migrate`] names the node whose requests the
-    /// caller moves; where its rank layout goes — another node or another
-    /// replica — is the caller's decision, and it must not leave the
-    /// epoch short a node: a deployment that lost a node places it again, rather
-    /// than serving with a domain's member missing.
+    /// The node cannot run again because its GPU requires hardware recovery: its standby and
+    /// every other live member of its failure domain are stopped without relaunching on the old
+    /// layout, and [`Action::Migrate`] instructs the caller to place the replica on healthy free
+    /// GPUs via a new configuration revision.
     pub fn unusable(&mut self, host: &str) -> Vec<Action> {
         let Some(domain) = self.domain_of(host) else {
             return Vec::new();
@@ -677,18 +672,20 @@ impl Standbys {
             });
         }
         let live = self.live(domain);
-        if live.is_empty() {
-            self.phases[domain] = Phase::Absent;
-            actions.push(Action::Migrate {
-                host: host.to_owned(),
+        for index in live {
+            if let Some(standby) = self.nodes[index].standby.take() {
+                actions.push(Action::Terminate {
+                    host: self.nodes[index].process.host.clone(),
+                    generation: standby.generation,
+                });
+            }
+            actions.push(Action::Stop {
+                host: self.nodes[index].process.host.clone(),
+                group: self.nodes[index].process.group.clone(),
+                generation: self.nodes[index].process.generation,
             });
-            return actions;
         }
-        // The members that remain shared an epoch with the dead node: their
-        // serving engines are replaced, and the requests migrate off the
-        // node that cannot run. The epoch's rank layout loses the node, which
-        // the caller decides.
-        actions.extend(self.replace_domain(host, domain));
+        self.phases[domain] = Phase::Absent;
         actions.push(Action::Migrate {
             host: host.to_owned(),
         });

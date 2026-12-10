@@ -256,6 +256,9 @@ message State {
   EngineInfo info = 2;
   // Why the engine failed, when it did.
   string error = 3;
+  // Field 5 is left unused here for concurrent startup-stage announcements.
+  // Structured fault reported when `state == ENGINE_STATE_FAILED`.
+  hlse.common.Fault fault = 6;
 }
 
 // Where an engine is in its life, as it announces it on every request link.

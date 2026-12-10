@@ -7,6 +7,7 @@
 //! observation recording.
 
 pub mod experts;
+pub(crate) mod failover;
 pub(crate) mod jobs;
 pub(crate) mod prepare;
 pub mod replay_buffer;
@@ -90,6 +91,14 @@ impl Leader {
     /// All replicas currently in the deployment.
     pub(crate) fn replicas(&self) -> Vec<Arc<Replica>> {
         self.replicas.list()
+    }
+
+    /// Enables automatic GPU failover notifications across all current and future replicas and
+    /// returns the receiver consumed by [`crate::node::serve::Node`].
+    pub(crate) fn enable_failover(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<failover::FailoverRequest> {
+        self.replicas.enable_failover()
     }
 
     /// States `revision`, the revision the deployment converged to, to every replica's running

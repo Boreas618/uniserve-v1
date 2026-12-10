@@ -367,6 +367,7 @@ fn cold_start_update_start_and_adopt_preserve_initial_live_atomic_pages() {
                 stats_period_ms: 1000,
             }),
             error: String::new(),
+            fault: None,
         })),
     };
 
