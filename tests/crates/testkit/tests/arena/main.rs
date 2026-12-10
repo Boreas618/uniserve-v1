@@ -73,6 +73,7 @@ fn replayed(seed: u32, allocator: &mut dyn Allocator) -> Measures {
         medium: Medium::Device,
         bytes: ARENA,
         pages: Vec::new(),
+        granularity: 2 << 20,
     });
 
     base.run(|| replay(&trace::shifting(seed), &Model::qwen36(), ARENA, allocator))
@@ -121,7 +122,7 @@ fn slab_serves_every_workload_as_published() {
 /// `bands` serves every workload with the published measures, the core refusing no offset.
 #[test]
 fn bands_serves_every_workload_as_published() {
-    let replays = every_seed(|seed| replayed(seed, &mut allocators::bands::Bands::new()));
+    let replays = every_seed(|seed| replayed(seed, &mut allocators::bands::Bands::new(0)));
 
     assert_eq!(replays, BANDS.map(measures));
 }

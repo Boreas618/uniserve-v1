@@ -178,7 +178,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     let pair = &mut pairs[0];
     let number = opened.regions[kv].0;
     let bytes = u64::from(units) * open.regions[kv].part_bytes;
-    let resize = Request::Resize {
+    let resize = Request::SetTarget {
         arena: u32::from(number),
         bytes,
     };

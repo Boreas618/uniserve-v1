@@ -276,57 +276,35 @@ impl PinTable {
     }
 }
 
-/// Eviction batching, kept/aside retry queues, and vanished-block tracking.
+/// Eviction batching, in-flight kept-key retries, and vanished-block tracking.
 #[derive(Default)]
 pub(super) struct EvictionQueue {
     /// The keys of granted reclaims waiting to be submitted together as ring-sized `Evict`
     /// batches.
     pub(super) pending_evicts: Vec<Key>,
-    /// The keys of granted reclaims the buffer pool kept while a release retired behind batches.
+    /// Keys the buffer pool kept while an in-flight batch held their releasing stamp; re-submitted
+    /// once a batch completes or pages are freed.
     pub(super) kept: Vec<Key>,
-    /// Kept keys asked again while no batch was in flight since the last completed batch or freed
-    /// places.
-    pub(super) asked_idle: HashSet<Key>,
-    /// Keys the pool kept after an idle eviction retry, waiting for a completed batch or freed
-    /// places before asking again.
-    pub(super) aside: Vec<Key>,
     /// Machine identities of blocks whose device copies the pool no longer holds (another session
     /// evicted them): their reclaim forgets them without an `Evict`.
     pub(super) vanished: HashSet<usize, FastBuildHasher>,
 }
 
 impl EvictionQueue {
-    /// Drops any pending or retry eviction entries for `keys` (for example after a catalogue
+    /// Drops any pending or kept eviction entries for `keys` (for example after a catalogue
     /// listing or shrink confirms the pool already dropped or freshly holds them).
     pub(super) fn clear_retries<S: std::hash::BuildHasher>(&mut self, keys: &HashSet<Key, S>) {
-        if keys.is_empty()
-            || (self.pending_evicts.is_empty()
-                && self.kept.is_empty()
-                && self.aside.is_empty()
-                && self.asked_idle.is_empty())
-        {
+        if keys.is_empty() {
             return;
         }
         self.pending_evicts.retain(|key| !keys.contains(key));
         self.kept.retain(|key| !keys.contains(key));
-        self.aside.retain(|key| !keys.contains(key));
-        self.asked_idle.retain(|key| !keys.contains(key));
     }
 
     /// Single-key variant of [`Self::clear_retries`] for `Completion::Committed` and `Duplicate`.
     pub(super) fn clear_retry_key(&mut self, key: &Key) {
-        if !self.pending_evicts.is_empty() {
-            self.pending_evicts.retain(|k| k != key);
-        }
-        if !self.kept.is_empty() {
-            self.kept.retain(|k| k != key);
-        }
-        if !self.aside.is_empty() {
-            self.aside.retain(|k| k != key);
-        }
-        if !self.asked_idle.is_empty() {
-            self.asked_idle.remove(key);
-        }
+        self.pending_evicts.retain(|k| k != key);
+        self.kept.retain(|k| k != key);
     }
 }
 
@@ -447,27 +425,17 @@ mod tests {
     }
 
     #[test]
-    fn eviction_queue_clear_retries_removes_matching_keys_across_all_queues() {
+    fn eviction_queue_clear_retries_removes_matching_keys() {
         let mut queue = EvictionQueue::default();
         let k1 = Key([1; 32]);
         let k2 = Key([2; 32]);
         queue.pending_evicts.extend([k1, k2]);
-        queue.kept.extend([k1, k2]);
-        queue.aside.extend([k1, k2]);
-        queue.asked_idle.extend([k1, k2]);
 
         queue.clear_retry_key(&k1);
         assert_eq!(queue.pending_evicts, vec![k2]);
-        assert_eq!(queue.kept, vec![k2]);
-        assert_eq!(queue.aside, vec![k2]);
-        assert!(!queue.asked_idle.contains(&k1));
-        assert!(queue.asked_idle.contains(&k2));
 
         let set: HashSet<Key> = [k2].into_iter().collect();
         queue.clear_retries(&set);
         assert!(queue.pending_evicts.is_empty());
-        assert!(queue.kept.is_empty());
-        assert!(queue.aside.is_empty());
-        assert!(queue.asked_idle.is_empty());
     }
 }

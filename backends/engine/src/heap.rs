@@ -93,16 +93,6 @@ fn background_thread_limit(workers: std::num::NonZeroUsize, available_cpus: usiz
     workers.get().min(available_cpus.max(1))
 }
 
-/// Hands the decay of the automatic arenas to jemalloc's background threads, so that no thread
-/// of the process purges pages as it allocates or frees. Starts with a single background decay
-/// thread (sufficient to offload all automatic-arena decay off serving threads without scaling
-/// linearly with host CPU count); callers with explicit rank concurrency may call
-/// [`start_for_workers`]. Call it once, at the start of the engine or shadow process, after the
-/// steps that must run before any thread exists (it starts threads).
-pub(crate) fn start() {
-    start_for_workers(std::num::NonZeroUsize::MIN);
-}
-
 /// Hands automatic-arena decay to at most `workers` jemalloc background threads, clamped to the
 /// process's available CPU parallelism.
 pub(crate) fn start_for_workers(workers: std::num::NonZeroUsize) {

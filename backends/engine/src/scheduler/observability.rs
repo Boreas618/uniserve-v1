@@ -35,9 +35,6 @@ pub(super) struct Observability {
     /// Per-request rate-limiting state `(last_warned, suppressed)` for `record_shortage` warnings
     /// so prolonged capacity stalls do not flood logs while keeping first-occurrence visibility.
     pub(super) shortage_warned: HashMap<RequestId, (Instant, u64)>,
-    /// Rate-limiting state `(last_warned, last_kept_count, suppressed)` for kept-block `aside`
-    /// warnings in `Completion::Evicted`.
-    pub(super) aside_warned: Option<(Instant, usize, u64)>,
     /// Slot-owned metrics store drained into periodic statistics reports.
     pub(super) store: Arc<crate::stats::Store>,
     /// Slot-owned probe runtime observing `Schedule::pick`, `Runner::run`, and `kv.block_event`.
@@ -66,7 +63,6 @@ impl Observability {
             stats_dirty: false,
             idle: true,
             shortage_warned: HashMap::new(),
-            aside_warned: None,
             store,
             probing,
             live_page: None,

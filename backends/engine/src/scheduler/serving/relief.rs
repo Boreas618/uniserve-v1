@@ -1478,6 +1478,8 @@ impl Scheduler {
             .any(|group| group.in_flight > 0 || !group.queued.is_empty())
             || self.pair.owes()
             || self.pair.evicting()
+            || self.pair.has_moves()
+            || !self.exec.pending_carriers.is_empty()
             || !self.blocks.evicts.pending_evicts.is_empty()
             || !self.blocks.evicts.kept.is_empty()
             || !self.tier.eviction_demotes.is_empty()
@@ -1685,7 +1687,10 @@ impl Scheduler {
                 blocked_groups.insert(home);
                 continue;
             }
-            if self.spare_positions(home) < self.waiting_record(id) {
+            let waiting_record = self.waiting_record(id);
+            if self.spare_positions(home) < waiting_record
+                || !self.mutable_room_for_resume(home, waiting_record)
+            {
                 blocked_groups.insert(home);
                 continue;
             }
@@ -1693,6 +1698,84 @@ impl Scheduler {
             self.take(Input::Resume { request: id.0 });
             self.perform();
         }
+    }
+
+    /// On a dual-arena group (`[rw, ro]`), ensures a preempted request does not resume alongside
+    /// already-active requests when `rw` (+ unmapped `free_pool`) lacks spare mutable blocks for
+    /// its first recomputation chunk beyond what active requests already promise in `rw`.
+    ///
+    /// With no active request on `home`, always returns `true` so the first waiting request can
+    /// resume as soon as `spare_positions` allows, preventing starvation while eliminating multi-way
+    /// `rw` preemption thrashing when `ro` is pinned.
+    fn mutable_room_for_resume(&self, index: usize, record_positions: usize) -> bool {
+        let Some(group) = self.groups.get(index) else {
+            return true;
+        };
+        let preempted = self.serving.preempted();
+        let active: Vec<RequestId> = self
+            .requests
+            .homes
+            .iter()
+            .filter(|&(&req, &home)| home == index && !preempted.contains(&req.0))
+            .map(|(&req, _)| req)
+            .collect();
+        if active.is_empty() {
+            return true;
+        }
+        let block_size = self.arenas.block_size.max(1);
+        for &class in &self.arenas.contexts {
+            if self.arenas.overwritten.contains(&class) {
+                continue;
+            }
+            let regs = group.regions(class);
+            if regs.len() != 2 {
+                continue;
+            }
+            let rw = self.arena(regs[0]);
+            let ro = self.arena(regs[1]);
+            let Some(places) = self.class_places(index, class) else {
+                continue;
+            };
+            let block_bytes = places.bytes().get(&rw).copied().unwrap_or(0);
+            if block_bytes == 0 {
+                continue;
+            }
+            let (rw_held, rw_size) = self.allocator.usage(rw);
+            let rw_blocks_total = usize::try_from(rw_size / block_bytes).unwrap_or(usize::MAX);
+            if rw_blocks_total == 0 {
+                return false;
+            }
+            let expandable = rw_size.saturating_add(self.free_pool_bytes(rw, ro));
+            let rw_free_blocks = usize::try_from(expandable.saturating_sub(rw_held) / block_bytes)
+                .unwrap_or(usize::MAX);
+
+            let mut promised_rw_blocks: usize = 0;
+            for &req in &active {
+                if let Some(view) = self.serving.view(req.0) {
+                    let reserved = view.computed.saturating_add(view.in_flight);
+                    let remaining = self.record_len(req.0).saturating_sub(reserved);
+                    if remaining > 0 {
+                        promised_rw_blocks = promised_rw_blocks
+                            .saturating_add(remaining.div_ceil(block_size).min(rw_blocks_total));
+                    }
+                }
+            }
+            for grow in self.exec.growing.values() {
+                if grow.group() as usize == index {
+                    let (base, top) = grow.positions();
+                    let blocks = top.div_ceil(block_size).saturating_sub(base / block_size);
+                    promised_rw_blocks = promised_rw_blocks.saturating_add(blocks);
+                }
+            }
+            let need_blocks = record_positions
+                .div_ceil(block_size)
+                .min(rw_blocks_total)
+                .max(1);
+            if rw_free_blocks.saturating_sub(promised_rw_blocks) < need_blocks {
+                return false;
+            }
+        }
+        true
     }
 
     /// The positions of request `request`'s record: its prompt and the tokens it generated.

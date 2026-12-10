@@ -378,21 +378,6 @@ fn install_missing<I, T>(
 }
 
 impl Markers {
-    /// Creates an isolated [`Markers`] instance owning per-device buffers for `kernels` and
-    /// delivering completed spans to `sink`. Retains each device's initial startup calibration
-    /// without periodic recalibration unless a positive interval is supplied via
-    /// [`Self::with_calibration_interval`].
-    ///
-    /// # Errors
-    ///
-    /// Fails when a device cannot allocate its marker buffers.
-    pub(crate) fn new(
-        kernels: Vec<(DeviceId, Kernels)>,
-        sink: Arc<dyn Fn(Closed) + Send + Sync>,
-    ) -> Result<Arc<Self>> {
-        Self::with_calibration_interval(kernels, sink, None)
-    }
-
     /// Creates an isolated [`Markers`] instance with an optional periodic `calibration_interval`.
     /// Passing `None` or `Some(Duration::ZERO)` disables periodic recalibration while retaining
     /// each device's initial startup calibration.

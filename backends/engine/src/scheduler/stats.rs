@@ -440,15 +440,19 @@ impl Scheduler {
             .fold(0, u64::saturating_add)
     }
 
-    /// When the next report is due: the loop need not wake for statistics before it.
-    pub(super) fn stats_due(&self) -> Instant {
-        self.obs.published + self.policy.config.report_period
+    /// When the next report is due: the loop need not wake for statistics before it (`None` when
+    /// periodic stats reporting is disabled).
+    pub(super) fn stats_due(&self) -> Option<Instant> {
+        self.policy
+            .config
+            .report_period
+            .map(|period| self.obs.published + period)
     }
 
     /// Sends the interval's report as [`Output::Stats`] once a report period has passed since the
     /// last, and starts the next interval. Before that, it does nothing.
     pub(super) fn publish_stats(&mut self, now: Instant) {
-        if now < self.stats_due() {
+        if !self.stats_due().is_some_and(|due| now >= due) {
             return;
         }
         self.publish_stats_now(now);

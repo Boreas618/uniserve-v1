@@ -156,26 +156,11 @@ impl StorageServer {
         let server = Self::serve(Some(children), settings, listen_tcp);
 
         // The Transfer Server connects and states the context its calibration measured on each
-        // GPU in its first report, which the listing shows.
-        let mut operator =
-            storage::Client::connect(&server.socket, storage::Role::Operator).unwrap();
-        let deadline = std::time::Instant::now() + LONG;
-        loop {
-            let listing = operator.list().unwrap();
-            if listing
-                .transfer
-                .as_ref()
-                .is_some_and(|transfer| !transfer.contexts.is_empty())
-            {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no Transfer Server listed a GPU's context within {LONG:?}: {:?}",
-                listing.children
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // GPU in its first report, waking `wait_transfer_ready` without polling.
+        assert!(
+            server.control.wait_transfer_ready(LONG),
+            "no Transfer Server listed a GPU's context within {LONG:?}"
+        );
         server
     }
 

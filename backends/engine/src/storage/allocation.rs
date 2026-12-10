@@ -841,7 +841,6 @@ impl Storage {
     /// Creates process-local (non-exported) physical storage for segment `index` inside a dual
     /// mapping (e.g., ephemeral `MutableArena` segments that are never retained at StorageServer).
     pub(crate) fn create_segment_local(&self, index: usize) -> Result<()> {
-        let _ = crate::storage::client::take_last_quota_refusal();
         match &self.kind {
             Kind::DualSegmented { mapping, .. } => lock(mapping)
                 .1
@@ -892,7 +891,6 @@ impl Storage {
                 // re-enters `StorageClient`. `CudaSlabAllocator` uses `PhysicalAllocation::create`
                 // (counted in `platform::created_bytes`), so `NvmlPresence::Excluded` prevents
                 // double-counting against NVML diffs.
-                let _ = crate::storage::client::take_last_quota_refusal();
                 let reservation =
                     private::reserve(*device, bytes as u64, private::NvmlPresence::Excluded)
                         .map_err(map_private_reserve_error)?;
@@ -913,7 +911,6 @@ impl Storage {
     /// retained parts, which its owner maps only while it needs them. Released by
     /// [`Storage::release_segments`], as a retained segment is.
     pub(crate) fn create_within(&self, index: usize, bytes: usize) -> Result<()> {
-        let _ = crate::storage::client::take_last_quota_refusal();
         match &self.kind {
             Kind::Segmented { mapping, .. } => lock(mapping)
                 .mapping
@@ -1490,16 +1487,15 @@ impl Storage {
 }
 
 fn map_private_reserve_error(error: platform::Error) -> Error {
-    if let Some(message) = crate::storage::client::take_last_quota_refusal() {
-        Error::transport_source(
+    match error {
+        platform::Error::Quota(message) => Error::transport_source(
             "quota refused local segment storage",
             storage::Error::Server {
                 kind: storage::protocol::ErrorKind::Quota,
                 message,
             },
-        )
-    } else {
-        Error::from(error)
+        ),
+        other => Error::from(other),
     }
 }
 

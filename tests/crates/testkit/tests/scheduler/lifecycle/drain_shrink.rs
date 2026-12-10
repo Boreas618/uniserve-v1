@@ -105,7 +105,7 @@ fn a_shrinking_drain_gives_the_device_memory_back_as_requests_end() {
         .responses()
         .into_iter()
         .filter_map(|response| match response {
-            (Request::Resize { arena, .. }, Completion::Resized { bytes })
+            (Request::SetTarget { arena, .. }, Completion::Resized { bytes })
                 if arena == u32::from(kv) =>
             {
                 Some(bytes)
@@ -137,7 +137,7 @@ fn a_shrinking_drain_gives_the_device_memory_back_as_requests_end() {
         .map(|(_, number, _)| number.0)
         .collect();
     let after = numbered.iter().any(|(_, number, request)| {
-        matches!(request, Request::Resize { .. })
+        matches!(request, Request::SetTarget { .. })
             && number.0 > last_detach
             && responded.contains(&number.0)
     });
@@ -272,7 +272,7 @@ fn an_import_the_pool_answers_late_lands_as_an_import() {
             .iter()
             .any(|request| matches!(request, Request::Import { .. }))
     });
-    harness.advance(proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE * 10);
+    harness.advance(Duration::from_secs(5));
     harness.run(20);
     assert!(harness.pool.withheld() > 0, "the import is unanswered");
     assert_eq!(
@@ -344,7 +344,7 @@ fn an_import_waiting_for_room_lands_once_the_arena_grew() {
     continuation.generated_token_ids = generated;
     harness.submit(continuation);
     harness.run(20);
-    harness.advance(proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE * 4);
+    harness.advance(Duration::from_secs(2));
     harness.run(20);
     let migrated = |harness: &mut Harness| {
         harness
@@ -672,14 +672,12 @@ fn a_shrinking_lending_drain_gives_back_unheld_tail_without_evicting_while_lends
             .any(|req| matches!(req, Request::Evict { .. })),
         "a shrinking lending drain must not submit Request::Evict while lends stand: {while_lent:?}"
     );
-    // While lent owners are still within `LENT_GIVE_BACK_GRACE`, `give_back` defers tail shrink
-    // so active cutover imports do not stall on `BufferPool::evict_past`; once the grace elapses
-    // on the driven clock without `Completion::Returned` progress, the stall-breaker shrinks
-    // unheld tail to lent reach.
+    // Declarative `SetTarget` shrinks unheld tail to lent reach immediately without waiting on
+    // any ad-hoc grace timer.
     for _ in 0..50 {
         if harness.taken()[before_drain..]
             .iter()
-            .any(|req| matches!(req, Request::Resize { bytes, .. } if *bytes > 0))
+            .any(|req| matches!(req, Request::SetTarget { bytes, .. } if *bytes > 0))
         {
             break;
         }
@@ -693,9 +691,9 @@ fn a_shrinking_lending_drain_gives_back_unheld_tail_without_evicting_while_lends
     assert!(
         harness.taken()[before_drain..]
             .iter()
-            .any(|req| matches!(req, Request::Resize { bytes, .. } if *bytes > 0)),
-        "a shrinking lending drain must shrink unheld tail to lent reach after cutover grace \
-         so the successor can grow and import: {:?}",
+            .any(|req| matches!(req, Request::SetTarget { bytes, .. } if *bytes > 0)),
+        "a shrinking lending drain must shrink unheld tail to lent reach so the successor can \
+         grow and import: {:?}",
         &harness.taken()[before_drain..]
     );
     assert!(
@@ -711,7 +709,7 @@ fn a_shrinking_lending_drain_gives_back_unheld_tail_without_evicting_while_lends
     assert!(
         harness.taken()[before_drain..]
             .iter()
-            .any(|req| matches!(req, Request::Resize { bytes: 0, .. })),
+            .any(|req| matches!(req, Request::SetTarget { bytes: 0, .. })),
         "returning the lend did not trigger the final shrink to zero"
     );
 }
@@ -914,7 +912,7 @@ fn a_single_wave_lending_drain_hands_off_all_requests_and_shrinks_on_return() {
     let drain_resizes: Vec<(u32, u64)> = harness.responses()[before_responses..]
         .iter()
         .filter_map(|(req, comp)| match (req, comp) {
-            (Request::Resize { arena, .. }, Completion::Resized { bytes }) => {
+            (Request::SetTarget { arena, .. }, Completion::Resized { bytes }) => {
                 Some((*arena, *bytes))
             }
             _ => None,

@@ -181,7 +181,7 @@ fn ended(mut run: Run) {
         .filter(|(_, id, _)| id.0 != 0)
         .map(|(_, id, completion)| match completion {
             Completion::Place { owner, .. } => (id.0, Some(*owner)),
-            Completion::Shortage { owner } => (id.0, *owner),
+            Completion::Shortage { owner, .. } => (id.0, *owner),
             _ => (id.0, None),
         })
         .collect();

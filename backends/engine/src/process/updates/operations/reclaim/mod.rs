@@ -189,7 +189,7 @@ impl ReleaseContext<'_> {
         scheduler: usize,
         region: u8,
         kept: u32,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Option<Bounded>> {
         ask_bound_event_driven(
             inbox,
@@ -205,7 +205,7 @@ impl ReleaseContext<'_> {
 #[cfg(test)]
 pub(super) fn ask_bound_with_state(
     inbox: &Sender<Message>,
-    (scheduler, region, kept, deadline): (usize, u8, u32, Instant),
+    (scheduler, region, kept, deadline): (usize, u8, u32, Option<Instant>),
     switch_host: &Mutex<SwitchHostState>,
     (gpu, start_lift_epoch): ([u8; 16], u64),
 ) -> Result<Option<Bounded>> {
@@ -219,7 +219,7 @@ pub(super) fn ask_bound_with_state(
 
 fn ask_bound_event_driven(
     inbox: &Sender<Message>,
-    (scheduler, region, kept, deadline): (usize, u8, u32, Instant),
+    (scheduler, region, kept, deadline): (usize, u8, u32, Option<Instant>),
     switch_host: &Mutex<SwitchHostState>,
     (gpu, start_lift_epoch, active_group): ([u8; 16], u64, Option<u64>),
 ) -> Result<Option<Bounded>> {
@@ -277,37 +277,20 @@ pub(crate) fn report_reclaimed(
     head.reclaimed(gpu, exhausted)
 }
 
-/// Queries authoritative tail occupancy from `BufferPool` (`Request::Tail`) and classifies
-/// unheld tail blocks on the owning scheduler (`Message::InspectTail`).
+/// Queries authoritative tail occupancy on the owning scheduler (`Message::InspectTail`).
 pub(super) fn inspect_candidate_tail(
-    head: &StorageClient,
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
     kept: u32,
 ) -> Result<Option<(crate::scheduler::TailState, Vec<storage::Key>)>> {
-    let part = candidate.part_bytes.max(1);
-    let bound_bytes = u64::from(kept).saturating_mul(part);
-    let (pool_reach_bytes, pool_running_reach_bytes, unheld_keys) =
-        head.region_tail(&candidate.name, bound_bytes)?;
-    let Some(mut tail) = ask(std::slice::from_ref(inbox), |reply| {
-        Message::InspectTail(candidate.number, kept, unheld_keys.clone(), reply)
+    let Some(tail) = ask(std::slice::from_ref(inbox), |reply| {
+        Message::InspectTail(candidate.number, kept, Vec::new(), reply)
     })?
     .into_iter()
     .next() else {
         return Ok(None);
     };
-    let pool_reach = u32::try_from(pool_reach_bytes.div_ceil(part)).unwrap_or(u32::MAX);
-    let pool_running_reach =
-        u32::try_from(pool_running_reach_bytes.div_ceil(part)).unwrap_or(u32::MAX);
-    tail.reach = tail.reach.max(pool_reach);
-    tail.running_reach = tail.running_reach.max(pool_running_reach);
-    if pool_running_reach > kept && tail.past_running == 0 {
-        tail.past_running = 1;
-    }
-    if !unheld_keys.is_empty() && tail.past_unowned == 0 {
-        tail.past_unowned = unheld_keys.len();
-    }
-    Ok(Some((tail, unheld_keys)))
+    Ok(Some((tail, Vec::new())))
 }
 
 /// Candidate KV region on `gpu` inspected before reclaiming so empty and unpinned tails are
@@ -406,7 +389,7 @@ pub(super) fn reclaim_gpu_with_deadline(
     switch_host: &Mutex<SwitchHostState>,
     gpu: [u8; 16],
     bytes: u64,
-    wait: Duration,
+    wait: Option<Duration>,
 ) -> Result<()> {
     let start_lift_epoch = lock(switch_host).enter_direct_reclaim(gpu);
     reclaim_gpu_inner(
@@ -425,7 +408,7 @@ fn reclaim_gpu_inner(
     binding: &WeightBinding,
     switch_host: &Mutex<SwitchHostState>,
     (gpu, mut bytes, start_lift_epoch): ([u8; 16], u64, u64),
-    (wait, coalesce_shared_regions): (Duration, bool),
+    (wait, coalesce_shared_regions): (Option<Duration>, bool),
 ) -> Result<()> {
     if lock(switch_host).is_reclaim_cancelled(gpu, start_lift_epoch) {
         return Ok(());
@@ -576,7 +559,7 @@ fn reclaim_claimed_regions(
     binding: &WeightBinding,
     switch_host: &Mutex<SwitchHostState>,
     (gpu, bytes, start_lift_epoch, active_group): ([u8; 16], u64, u64, Option<u64>),
-    wait: Duration,
+    wait: Option<Duration>,
     matching_regions: Vec<MatchingRegion>,
 ) -> Result<Option<ReclaimOutcome>> {
     let is_cancelled = || {
@@ -691,7 +674,7 @@ fn reclaim_claimed_regions(
         let inbox = schedulers
             .get(candidate.scheduler)
             .ok_or_else(|| stopped(candidate.scheduler))?;
-        if let Some((tail, _)) = inspect_candidate_tail(head, inbox, candidate, kept)? {
+        if let Some((tail, _)) = inspect_candidate_tail(inbox, candidate, kept)? {
             let part = candidate.part_bytes.max(1);
             candidate.target_bytes = u64::from(kept).saturating_mul(part);
             candidate.reach_bytes = u64::from(tail.reach).saturating_mul(part);
@@ -756,7 +739,7 @@ fn reclaim_claimed_regions(
         empty_shared: &empty_shared,
     };
 
-    let deadline = Instant::now() + wait;
+    let deadline = wait.map(|duration| Instant::now() + duration);
     let mut freed_bytes: u64 = 0;
     let mut held_by_running = false;
     let mut any_unshared = false;
@@ -861,7 +844,7 @@ fn reclaim_claimed_regions(
             continue;
         };
 
-        let mut tail = inspect_candidate_tail(head, inbox, &candidate, kept)?;
+        let mut tail = inspect_candidate_tail(inbox, &candidate, kept)?;
 
         // Harvest any already-empty tail strictly above `safe_reclaim_bound`.
         let mut released_empty_tail = false;
@@ -965,7 +948,7 @@ fn reclaim_claimed_regions(
             continue;
         };
         if released_empty_tail {
-            tail = inspect_candidate_tail(head, inbox, &candidate, kept)?;
+            tail = inspect_candidate_tail(inbox, &candidate, kept)?;
         }
 
         let past_running = tail.as_ref().map_or(0, |(state, _)| state.past_running);
@@ -1003,7 +986,7 @@ fn reclaim_claimed_regions(
                 if let Some(pos) = unpinned_pos {
                     let unpinned_kept = candidate.table[pos].1.saturating_sub(candidate.reserved);
                     if let Some((unpinned_state, unheld_keys)) =
-                        inspect_candidate_tail(head, inbox, &candidate, unpinned_kept)?
+                        inspect_candidate_tail(inbox, &candidate, unpinned_kept)?
                         && !offload_tail_unheld(
                             &release_ctx,
                             inbox,
@@ -1308,7 +1291,7 @@ fn reclaim_claimed_regions(
             ) else {
                 continue;
             };
-            let tail = inspect_candidate_tail(head, inbox, &candidate, kept)?;
+            let tail = inspect_candidate_tail(inbox, &candidate, kept)?;
             let running_reach_bytes = tail.as_ref().map_or(0, |(state, _)| {
                 u64::from(state.running_reach).saturating_mul(candidate.part_bytes.max(1))
             });

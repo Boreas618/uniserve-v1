@@ -36,6 +36,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 
+use storage::queue::Lane;
 use storage::runtime::{self, Cause, Completion, GroupId, Open, Opened, Registers, Request};
 use storage::{Key, QueuePair, ServerSettings};
 use storage_server::buffer_pool::{
@@ -68,6 +69,16 @@ struct Delayed {
     withheld: bool,
 }
 
+/// Priority lane on which the in-process pool writes `completion`, mirroring `storage-server`.
+const fn completion_lane(completion: &Completion) -> Lane {
+    match completion {
+        Completion::Listing { .. } | Completion::Evicted { .. } | Completion::Resized { .. } => {
+            Lane::Cold
+        }
+        _ => Lane::Hot,
+    }
+}
+
 /// The buffer pool's end of one scheduler's queue pair.
 struct Served {
     queue: QueueId,
@@ -76,8 +87,10 @@ struct Served {
     /// Per group of the scheduler, its id, the register of its `completed` word and the value
     /// the pool was last given.
     completed: Vec<(GroupId, usize, u64)>,
-    /// Completion records that found no room, in order.
-    pending: VecDeque<Vec<u8>>,
+    /// Completion records that found no room on [`Lane::Hot`], in order.
+    pending_hot: VecDeque<Vec<u8>>,
+    /// Completion records that found no room on [`Lane::Cold`], in order.
+    pending_cold: VecDeque<Vec<u8>>,
 }
 
 /// A deployment's buffer pool, served on the test's thread.
@@ -220,7 +233,8 @@ impl InProcessPool {
                     .zip(0..)
                     .map(|(group, at)| (*group, at, 0))
                     .collect(),
-                pending: VecDeque::new(),
+                pending_hot: VecDeque::new(),
+                pending_cold: VecDeque::new(),
             });
             registers.push(Registers { completed });
         }
@@ -327,7 +341,14 @@ impl InProcessPool {
             && self.short.as_ref().is_some_and(|short| short(&request))
         {
             let owner = Some(*owner);
-            return self.produced(queue, id, Completion::Shortage { owner });
+            return self.produced(
+                queue,
+                id,
+                Completion::Shortage {
+                    owner,
+                    rollback_pages: Vec::new(),
+                },
+            );
         }
         self.pool.take(queue, id, request);
     }
@@ -458,20 +479,30 @@ impl InProcessPool {
             };
             // The fake learns the response before the scheduler can read it.
             served.executor.responded(delayed.id, &delayed.completion);
+            let lane = completion_lane(&delayed.completion);
             let mut record = Vec::new();
             delayed.completion.encode(delayed.id, &mut record);
-            served.pending.push_back(record);
+            match lane {
+                Lane::Hot => served.pending_hot.push_back(record),
+                Lane::Cold => served.pending_cold.push_back(record),
+            }
             self.written
                 .push((delayed.queue, delayed.id, delayed.completion));
         }
 
         for served in &mut self.queues {
-            while let Some(record) = served.pending.front() {
-                match served.pair.complete(record) {
-                    Ok(true) => {
-                        served.pending.pop_front();
+            for lane in [Lane::Hot, Lane::Cold] {
+                let pending = match lane {
+                    Lane::Hot => &mut served.pending_hot,
+                    Lane::Cold => &mut served.pending_cold,
+                };
+                while let Some(record) = pending.front() {
+                    match served.pair.complete_on(lane, record) {
+                        Ok(true) => {
+                            pending.pop_front();
+                        }
+                        Ok(false) | Err(_) => break,
                     }
-                    Ok(false) | Err(_) => break,
                 }
             }
         }
@@ -598,13 +629,24 @@ impl InProcessPool {
         self.pool.detach_host(client, number)
     }
 
-    /// Authoritative unheld cached keys of `region` with pages reaching at or past `min_bytes`.
+    /// Cached device keys currently held by the pool when `region`'s reach extends past
+    /// `min_bytes` (`Message::DemoteUnheld` skips held keys authoritatively on the scheduler).
     pub fn tail_unheld_keys(&self, region: u8, min_bytes: u64) -> Vec<storage::Key> {
-        self.pool
-            .tail_unheld_blocks(region, min_bytes)
-            .into_iter()
-            .map(|(_, k, _)| storage::Key(k.0))
-            .collect()
+        if self.pool.region_reach(region) <= min_bytes {
+            return Vec::new();
+        }
+        let mut keys = Vec::new();
+        for (medium, group_keys, _) in self.pool.holdings() {
+            if medium == storage::runtime::Medium::Device {
+                for key in group_keys {
+                    let key = storage::Key(key.0);
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+        keys
     }
 
     /// The blocks of the context classes held privately for requests: [`Self::held_blocks`]
@@ -899,7 +941,7 @@ mod tests {
             kernels: 0,
             schedule: 0,
             revision: 0,
-            copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+            copy_budget: 0,
             shape: Shape::step("prefill", StepMode::PREFILL_OUTPUT, 1, tokens as u32),
             requests: vec![proto::request::RequestId(1)],
             columns: Columns {

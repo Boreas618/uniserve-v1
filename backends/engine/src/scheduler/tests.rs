@@ -13,8 +13,7 @@ use storage::runtime::{
 };
 use storage::{Key, QueuePair};
 
-use super::arenas::MAX_RESIZE_LEASE_RETRIES;
-use super::lifecycle::{Drain, LENT_GIVE_BACK_GRACE};
+use super::lifecycle::Drain;
 use super::*;
 use crate::batch::capacity::CapturedShapes;
 use crate::batch::{BatchExtent, BatchOutput, Generations, Shape, StepMode, TimingCounters};
@@ -218,20 +217,19 @@ fn finish_initial_listing(
     }
 }
 
-/// Regression for W-1 Part (b): when a shrinking drain's `Resize(0)` returns `bytes > 0`
-/// while `self.aside` holds keys:
-///   1. The shrinking `Owed::Drain` resize emits `Request::List` (`relist_shrunk`);
-///   2. Even while `self.aside` remains non-empty, `retry_drain_shrink` neither re-submits
-///      `self.aside` in a tight `Request::Evict` spin loop nor spins `Resize(0)` in the same
-///      step;
-///   3. Once `DRAIN_TICK` elapses, `self.aside` does not starve the retried `Resize(0)`;
-///   4. When the catalogue confirms the key was evicted by `evict_past`, `forget_shrunk`
-///      purges stale `self.aside` keys and `Resize(0) -> 0` completes the drain cleanly.
+/// Regression for event-driven shrinking drain: when a shrinking drain's final `SetTarget(0)`
+/// returns `bytes > 0`:
+///   1. The short shrink emits `Request::List` (`relist_shrunk`) without spinning `Request::Evict`
+///      or re-emitting `SetTarget(0)` in the same step;
+///   2. Tight steps with no progress emit neither `Request::Evict` nor `SetTarget(0)` (strictly
+///      event-driven, no periodic tick timer);
+///   3. Once a progress event (`Completion::Freed`) arrives, `retry_drain_shrink` immediately
+///      re-submits `SetTarget(0)`, and `Resized(0)` completes the drain cleanly.
 #[test]
 fn draining_shrink_syncs_catalogue_and_never_spins_aside_or_starves_resize_zero() {
     let (mut sched, mut pool, _, _) = make_scheduler();
     let clock = Clock::driven();
-    sched.set_clock(clock.clone());
+    sched.set_clock(clock);
     let cached_key = Key([0x42; 32]);
 
     // Seed the scheduler with one cached block via the initial catalogue listing.
@@ -247,10 +245,8 @@ fn draining_shrink_syncs_catalogue_and_never_spins_aside_or_starves_resize_zero(
         reply_tx,
     ));
 
-    // Answer every `Evict` with `keys: []` (pool keeps `cached_key` while idle -> moves into
-    // `self.aside`) and answer any `give_back` resize with `PAGE` (shrinks `2*PAGE -> PAGE`,
-    // keeping `given == PAGE` so we cleanly reach the final `drain.shrinking` `Resize(0)`
-    // pass with zero backlogged `Request::List`s).
+    // Answer every `Evict` with `keys: []` and answer any pre-final `give_back` target with `PAGE`
+    // (`2*PAGE -> PAGE`) so the final `drain.shrinking` pass asks `SetTarget(0)`.
     let mut final_resize_id = None;
     for _ in 0..12 {
         sched.step();
@@ -268,7 +264,7 @@ fn draining_shrink_syncs_catalogue_and_never_spins_aside_or_starves_resize_zero(
                         },
                     );
                 }
-                Request::Resize { arena: 0, bytes: 0 } => {
+                Request::SetTarget { arena: 0, bytes: 0 } => {
                     if sched
                         .lifecycle
                         .draining
@@ -277,9 +273,6 @@ fn draining_shrink_syncs_catalogue_and_never_spins_aside_or_starves_resize_zero(
                     {
                         final_resize_id = Some(id);
                     } else {
-                        // First `give_back` resize (`2*PAGE -> PAGE`) leaves 1 unit so the
-                        // final `drain.shrinking` pass still asks `Resize(0)` with
-                        // `asked (0) < given (PAGE)`.
                         push_completion(&mut pool, id, Completion::Resized { bytes: PAGE });
                     }
                 }
@@ -290,16 +283,11 @@ fn draining_shrink_syncs_catalogue_and_never_spins_aside_or_starves_resize_zero(
             break;
         }
     }
-    let final_resize_id =
-        final_resize_id.expect("drain enters final Resize(0) even when key is in aside");
-    assert!(
-        !sched.blocks.evicts.aside.is_empty(),
-        "cached_key must be parked in self.aside before short final Resize(0)"
-    );
+    let final_resize_id = final_resize_id.expect("drain enters final SetTarget(0)");
 
-    // Answer the first final `Resize(0)` short (`bytes = PAGE`, with `asked = 0 < given = PAGE`):
-    // (1) Shrinking `Owed::Drain` must submit `Request::List` (`relist_shrunk`), and must
-    // neither spin `Request::Evict` nor immediately spin `Resize(0)` in the same step.
+    // Answer the first final `SetTarget(0)` short (`bytes = PAGE`):
+    // (1) Must submit `Request::List` (`relist_shrunk`), and must neither spin `Request::Evict`
+    //     nor immediately re-submit `SetTarget(0)` in the same step.
     push_completion(
         &mut pool,
         final_resize_id,
@@ -310,22 +298,21 @@ fn draining_shrink_syncs_catalogue_and_never_spins_aside_or_starves_resize_zero(
     let shrunk_list_id = after_short
         .iter()
         .find_map(|(id, req)| matches!(req, Request::List).then_some(*id))
-        .expect("shrinking Owed::Drain must trigger relist_shrunk()");
+        .expect("short final SetTarget must trigger relist_shrunk()");
     assert!(
         after_short
             .iter()
             .all(|(_, req)| !matches!(req, Request::Evict { .. })),
-        "short final Resize must not spin Evict for aside keys: {after_short:?}"
+        "short final SetTarget must not spin Evict: {after_short:?}"
     );
     assert!(
         after_short
             .iter()
-            .all(|(_, req)| !matches!(req, Request::Resize { .. })),
-        "short final Resize must respect DRAIN_TICK backoff instead of spinning same-step: {after_short:?}"
+            .all(|(_, req)| !matches!(req, Request::SetTarget { .. })),
+        "short final SetTarget must wait for an event-driven progress signal: {after_short:?}"
     );
 
-    // Answer `Request::List` STILL holding `cached_key` so `self.aside` stays non-empty and
-    // ring capacity opens up for subsequent requests; also drain any trailing `List`.
+    // Answer `Request::List` still holding `cached_key`.
     push_completion(
         &mut pool,
         shrunk_list_id,
@@ -333,10 +320,9 @@ fn draining_shrink_syncs_catalogue_and_never_spins_aside_or_starves_resize_zero(
             keys: vec![(cached_key, 0, 16, 0, 1, 0)],
         },
     );
-    assert!(!sched.blocks.evicts.aside.is_empty());
 
-    // (2) Pump 3 tight steps before `DRAIN_TICK`: zero `Request::Evict` spam AND zero
-    // premature `Request::Resize(0)` spin!
+    // (2) Pump 3 tight steps with no progress: zero `Request::Evict` spam AND zero premature
+    //     `SetTarget(0)` spin!
     for _ in 0..3 {
         sched.step();
         let burst = drain_requests(&mut pool);
@@ -344,86 +330,45 @@ fn draining_shrink_syncs_catalogue_and_never_spins_aside_or_starves_resize_zero(
             burst
                 .iter()
                 .all(|(_, req)| !matches!(req, Request::Evict { .. })),
-            "aside keys must never spin Request::Evict during retry_drain_shrink: {burst:?}"
+            "must never spin Request::Evict during retry_drain_shrink: {burst:?}"
         );
         assert!(
             burst
                 .iter()
-                .all(|(_, req)| !matches!(req, Request::Resize { .. })),
-            "retry_drain_shrink must respect DRAIN_TICK backoff before elapsing: {burst:?}"
+                .all(|(_, req)| !matches!(req, Request::SetTarget { .. })),
+            "retry_drain_shrink must not spin without a progress event: {burst:?}"
         );
-        for (id, req) in burst {
-            if matches!(req, Request::List) {
-                push_completion(
-                    &mut pool,
-                    id,
-                    Completion::Listing {
-                        keys: vec![(cached_key, 0, 16, 0, 1, 0)],
-                    },
-                );
-            }
-        }
     }
 
-    // (3) Advance past `DRAIN_TICK` while `self.aside` is STILL non-empty: `retry_drain_shrink`
-    // MUST emit `Resize(0)` without being starved by `self.aside` and without `Evict` spam.
-    clock.advance(DRAIN_TICK + Duration::from_millis(5));
-    sched.step();
-    let after_tick = drain_requests(&mut pool);
-    assert!(
-        after_tick
-            .iter()
-            .all(|(_, req)| !matches!(req, Request::Evict { .. })),
-        "DRAIN_TICK retry must not re-submit aside keys: {after_tick:?}"
+    // (3) A real progress event (`Completion::Freed`) immediately retries `SetTarget(0)`!
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Freed {
+            pages: vec![Page {
+                arena: 0,
+                offset: 0,
+                bytes: PAGE,
+            }],
+        },
     );
-    let retry_resize_id = after_tick
+    sched.step();
+    let after_freed = drain_requests(&mut pool);
+    let retry_resize_id = after_freed
         .iter()
         .find_map(|(id, req)| match req {
-            Request::Resize { arena: 0, bytes: 0 } => Some(*id),
+            Request::SetTarget { arena: 0, bytes: 0 } => Some(*id),
             _ => None,
         })
-        .expect("self.aside must not starve retried Resize(0) after DRAIN_TICK");
+        .expect("Completion::Freed must trigger event-driven SetTarget(0) retry");
 
-    // (4) Answer the retried `Resize(0)` short once more (`bytes = PAGE`) -> triggers
-    // `relist_shrunk()`; answer THAT `Listing` empty (`evict_past` evicted `cached_key`) ->
-    // `forget_shrunk` purges `self.aside` to empty!
-    push_completion(
-        &mut pool,
-        retry_resize_id,
-        Completion::Resized { bytes: PAGE },
-    );
-    sched.step();
-    let second_list_id = drain_requests(&mut pool)
-        .into_iter()
-        .find_map(|(id, req)| matches!(req, Request::List).then_some(id))
-        .expect("second shrinking Owed::Drain emits relist_shrunk()");
-    push_completion(
-        &mut pool,
-        second_list_id,
-        Completion::Listing { keys: Vec::new() },
-    );
-    sched.step();
-    assert!(
-        sched.blocks.evicts.aside.is_empty(),
-        "forget_shrunk must purge stale evicted keys from self.aside"
-    );
-
-    // (5) Advance past `DRAIN_TICK`, answer final `Resize(0)` with `bytes == 0`, drain finishes.
-    clock.advance(DRAIN_TICK + Duration::from_millis(5));
-    sched.step();
-    let final_zero_id = drain_requests(&mut pool)
-        .into_iter()
-        .find_map(|(id, req)| match req {
-            Request::Resize { arena: 0, bytes: 0 } => Some(id),
-            _ => None,
-        })
-        .expect("final retried Resize(0)");
-    push_completion(&mut pool, final_zero_id, Completion::Resized { bytes: 0 });
+    // (4) Answer final `SetTarget(0)` with `bytes == 0`: drain finishes cleanly.
+    push_completion(&mut pool, retry_resize_id, Completion::Resized { bytes: 0 });
     sched.step();
     assert_eq!(
         reply_rx.try_recv(),
         Ok(()),
-        "drain must complete cleanly once Resize(0) returns 0"
+        "drain must complete cleanly once SetTarget(0) returns 0"
     );
 }
 
@@ -511,7 +456,7 @@ fn drain_final_shrink_waits_for_queued_move_and_pending_carrier() {
     );
     // Answer any `give_back` resize if emitted (none expected while `reach == PAGE`, or handle).
     for (id, req) in while_busy {
-        if let Request::Resize { arena: 0, .. } = req {
+        if let Request::SetTarget { arena: 0, .. } = req {
             push_completion(&mut pool, id, Completion::Resized { bytes: 2 * PAGE });
         }
     }
@@ -529,7 +474,7 @@ fn drain_final_shrink_waits_for_queued_move_and_pending_carrier() {
     sched.step();
     let between_carriers = drain_requests(&mut pool);
     for (id, req) in between_carriers {
-        if let Request::Resize { arena: 0, .. } = req {
+        if let Request::SetTarget { arena: 0, .. } = req {
             push_completion(&mut pool, id, Completion::Resized { bytes: 2 * PAGE });
         }
     }
@@ -548,7 +493,7 @@ fn drain_final_shrink_waits_for_queued_move_and_pending_carrier() {
         .expect("second move carrier submitted once first finished");
 
     // Complete carrier #2: zero batches/moves remain, so `respond_to_drain` enters final
-    // `shrinking` and immediately submits `Request::Resize { arena: 0, bytes: 0 }`.
+    // `shrinking` and immediately submits `Request::SetTarget { arena: 0, bytes: 0 }`.
     sched.apply(Message::Output(
         carrier2,
         Ok(BatchOutput {
@@ -562,7 +507,7 @@ fn drain_final_shrink_waits_for_queued_move_and_pending_carrier() {
     let resize_id = after_carrier2
         .iter()
         .find_map(|(id, req)| match req {
-            Request::Resize { arena: 0, bytes: 0 } => Some(*id),
+            Request::SetTarget { arena: 0, bytes: 0 } => Some(*id),
             _ => None,
         })
         .expect("completing final move carrier immediately triggers final Resize(0)");
@@ -813,7 +758,7 @@ fn cancel_expand_clears_phantom_free_units_and_stops_shared_session_spin_without
     assert!(
         emitted_reqs
             .iter()
-            .all(|(_, req)| !matches!(req, Request::Lease { .. } | Request::Resize { .. })),
+            .all(|(_, req)| !matches!(req, Request::Lease { .. } | Request::SetTarget { .. })),
         "deferred expand settlement must never submit Request::Lease or Request::Resize: \
          {emitted_reqs:?}"
     );
@@ -862,7 +807,7 @@ fn cancel_expand_with_donor_pinned_marks_donor_pinned_without_lease() {
     assert!(
         emitted_reqs
             .iter()
-            .all(|(_, req)| !matches!(req, Request::Lease { .. } | Request::Resize { .. })),
+            .all(|(_, req)| !matches!(req, Request::Lease { .. } | Request::SetTarget { .. })),
         "pinned-donor local settlement must not submit Request::Lease or Request::Resize: \
          {emitted_reqs:?}"
     );
@@ -900,7 +845,8 @@ fn resize_refused_with_cause_class_reacquires_lease_and_delivers_reply() {
     let resize_id = first_batch
         .iter()
         .find_map(|(id, req)| {
-            matches!(req, Request::Resize { arena: 0, bytes } if *bytes == 3 * PAGE).then_some(*id)
+            matches!(req, Request::SetTarget { arena: 0, bytes } if *bytes == 3 * PAGE)
+                .then_some(*id)
         })
         .expect("initial Message::Resize submits Request::Resize");
 
@@ -932,7 +878,8 @@ fn resize_refused_with_cause_class_reacquires_lease_and_delivers_reply() {
     let retry_resize = retry_batch
         .iter()
         .find_map(|(id, req)| {
-            matches!(req, Request::Resize { arena: 0, bytes } if *bytes == 3 * PAGE).then_some(*id)
+            matches!(req, Request::SetTarget { arena: 0, bytes } if *bytes == 3 * PAGE)
+                .then_some(*id)
         })
         .expect("Cause::Class refusal must re-submit Request::Resize");
 
@@ -953,19 +900,20 @@ fn resize_refused_with_cause_class_reacquires_lease_and_delivers_reply() {
     assert_eq!(sched.allocator.bytes(0), 3 * PAGE);
 }
 
-/// Regression for `#716`: if `Request::Resize` is refused past `MAX_RESIZE_LEASE_RETRIES` or
-/// with a non-`Class` cause (such as `Cause::Size`), the scheduler must pop `self.resizing`
-/// and reply with current arena units so `OpenAdmissionJob` can never hang on `replied.recv()`.
+/// Regression for `#716`: if `Request::SetTarget` is refused on `Cause::Class`, the scheduler
+/// re-acquires the class lease once (`lease_retried`), and if refused again or with a non-`Class`
+/// cause (such as `Cause::Size`), pops `self.resizing` and replies with current arena units so
+/// callers can never hang on `replied.recv()`.
 #[test]
 fn resize_refused_settles_reply_and_clears_resizing_when_retries_exhausted_or_non_class() {
     let (mut sched, mut pool, _, _) = make_scheduler();
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
 
-    // (a) Exhaust all `MAX_RESIZE_LEASE_RETRIES` retries on persistent `Cause::Class`.
+    // (a) Single automatic lease re-acquire on persistent `Cause::Class`, then settle cleanly.
     let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
     sched.apply(Message::Resize(0, 3, reply_tx));
     sched.step();
-    for attempt in 0..=MAX_RESIZE_LEASE_RETRIES {
+    for attempt in 0..=1u8 {
         let batch = drain_requests(&mut pool);
         let lease_id = batch
             .iter()
@@ -974,10 +922,10 @@ fn resize_refused_settles_reply_and_clears_resizing_when_retries_exhausted_or_no
         let resize_id = batch
             .iter()
             .find_map(|(id, req)| {
-                matches!(req, Request::Resize { arena: 0, bytes } if *bytes == 3 * PAGE)
+                matches!(req, Request::SetTarget { arena: 0, bytes } if *bytes == 3 * PAGE)
                     .then_some(*id)
             })
-            .expect("attempt submits Request::Resize");
+            .expect("attempt submits Request::SetTarget");
         push_completion(&mut pool, lease_id, Completion::Done);
         push_completion(
             &mut pool,
@@ -987,20 +935,20 @@ fn resize_refused_settles_reply_and_clears_resizing_when_retries_exhausted_or_no
             },
         );
         sched.step();
-        if attempt < MAX_RESIZE_LEASE_RETRIES {
+        if attempt == 0 {
             assert!(reply_rx.try_recv().is_err());
             assert!(sched.resizing(0));
         }
     }
     assert!(
         drain_requests(&mut pool).is_empty(),
-        "no further retry submitted once MAX_RESIZE_LEASE_RETRIES is exhausted"
+        "no further retry submitted once single lease retry is exhausted"
     );
     assert!(!sched.resizing(0));
     assert_eq!(
         reply_rx.try_recv(),
         Ok(2),
-        "exhausted retries must settle Owed::Reply with current arena units"
+        "exhausted retry must settle reply with current arena units"
     );
 
     // (b) Non-`Class` refusal (`Cause::Size`) settles immediately without retrying.
@@ -1014,8 +962,8 @@ fn resize_refused_settles_reply_and_clears_resizing_when_retries_exhausted_or_no
         .expect("Resize submits Request::Lease");
     let resize_id = batch
         .iter()
-        .find_map(|(id, req)| matches!(req, Request::Resize { arena: 0, .. }).then_some(*id))
-        .expect("Resize submits Request::Resize");
+        .find_map(|(id, req)| matches!(req, Request::SetTarget { arena: 0, .. }).then_some(*id))
+        .expect("Resize submits Request::SetTarget");
     push_completion(&mut pool, lease_id, Completion::Done);
     push_completion(
         &mut pool,
@@ -1027,13 +975,13 @@ fn resize_refused_settles_reply_and_clears_resizing_when_retries_exhausted_or_no
     sched.step();
     assert!(
         drain_requests(&mut pool).is_empty(),
-        "non-Class refusal must not retry Lease+Resize"
+        "non-Class refusal must not retry Lease+SetTarget"
     );
     assert!(!sched.resizing(0));
     assert_eq!(
         reply_rx2.try_recv(),
         Ok(2),
-        "non-Class refusal must settle Owed::Reply immediately"
+        "non-Class refusal must settle reply immediately"
     );
 }
 
@@ -1217,7 +1165,7 @@ fn partial_mapped_shared_kv_holds_shrink_and_skips_take_until_shrunk() {
         .expect("Resize submits Lease");
     let resize_id = batch
         .iter()
-        .find_map(|(id, req)| matches!(req, Request::Resize { arena: 1, .. }).then_some(*id))
+        .find_map(|(id, req)| matches!(req, Request::SetTarget { arena: 1, .. }).then_some(*id))
         .expect("Resize submits Resize");
     push_completion(&mut pool, lease_id, Completion::Done);
     push_completion(
@@ -1282,7 +1230,7 @@ fn partial_mapped_shared_kv_holds_shrink_and_skips_take_until_shrunk() {
         .find_map(|(id, req)| {
             matches!(
                 req,
-                Request::Resize {
+                Request::SetTarget {
                     arena: 1,
                     bytes
                 } if *bytes == 2 * PAGE
@@ -1729,7 +1677,7 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
     sched.apply(Message::Resize(1, 1, rx_tx));
     sched.step();
     for (id, r) in drain_requests(&mut pool) {
-        if matches!(r, Request::Resize { arena: 1, .. }) {
+        if matches!(r, Request::SetTarget { arena: 1, .. }) {
             push_completion(&mut pool, id, Completion::Resized { bytes: SEG });
         }
     }
@@ -1798,17 +1746,13 @@ fn relearning_or_committing_clears_stale_eviction_retries() {
     let key_commit = Key([0x52; 32]);
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
 
-    // Populate every eviction retry container with both keys, simulating keys previously
-    // reclaimed by `Serving` while `BufferPool` kept them due to live holders.
+    // Populate pending evictions with both keys.
     for key in [key_relist, key_commit] {
         sched.blocks.evicts.pending_evicts.push(key);
-        sched.blocks.evicts.kept.push(key);
-        sched.blocks.evicts.aside.push(key);
-        sched.blocks.evicts.asked_idle.insert(key);
     }
 
     // (1) `Message::Relist` -> `catalogued()` learns `key_relist`: must purge `key_relist`
-    //     from all 4 eviction retry structures while leaving `key_commit` untouched.
+    //     from `pending_evicts`.
     sched.apply(Message::Relist);
     sched.step();
     let list_id = drain_requests(&mut pool)
@@ -1825,13 +1769,10 @@ fn relearning_or_committing_clears_stale_eviction_retries() {
     sched.step();
     let _ = drain_requests(&mut pool);
     assert!(!sched.blocks.evicts.pending_evicts.contains(&key_relist));
-    assert!(!sched.blocks.evicts.kept.contains(&key_relist));
-    assert!(!sched.blocks.evicts.aside.contains(&key_relist));
-    assert!(!sched.blocks.evicts.asked_idle.contains(&key_relist));
-    assert!(sched.blocks.evicts.aside.contains(&key_commit));
 
     // (2) `Completion::Duplicate` for `Request::Commit { key: key_commit }`: must purge
-    //     `key_commit` from all 4 eviction retry structures as well.
+    //     `key_commit` from `pending_evicts` as well.
+    sched.blocks.evicts.pending_evicts.push(key_commit);
     sched.pair.submit_unstamped_commit(Request::Commit {
         owner: OwnerId(9),
         class: 0,
@@ -1850,9 +1791,6 @@ fn relearning_or_committing_clears_stale_eviction_retries() {
     sched.step();
     let _ = drain_requests(&mut pool);
     assert!(!sched.blocks.evicts.pending_evicts.contains(&key_commit));
-    assert!(!sched.blocks.evicts.kept.contains(&key_commit));
-    assert!(!sched.blocks.evicts.aside.contains(&key_commit));
-    assert!(!sched.blocks.evicts.asked_idle.contains(&key_commit));
 
     // (3) Subsequent `Completion::Freed` must submit ZERO `Request::Evict` for either key.
     push_completion(
@@ -2640,7 +2578,7 @@ fn shrinking_bound_caps_tail_evacuation_refill_to_sliding_window() {
 
     // Tune `copy_budget = 4 * PAGE` -> `bound_tail_evac_window(PAGE, horizon=2)` = `4` pages.
     let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
-    custom_tuning.copy_budget = 4 * PAGE;
+    custom_tuning.copy_budget = Some(4 * PAGE);
     sched.policy.tuning.store(Arc::new(custom_tuning));
     sched.policy.budget.copy_budget = 4 * PAGE;
 
@@ -2733,7 +2671,7 @@ fn shrinking_bound_caps_tail_evacuation_refill_to_sliding_window() {
     sched.apply(Message::Bound(
         1,
         512,
-        Instant::now() + Duration::from_secs(30),
+        Some(Instant::now() + Duration::from_secs(30)),
         false,
         bound_tx,
     ));
@@ -2786,21 +2724,17 @@ fn shrinking_bound_caps_tail_evacuation_refill_to_sliding_window() {
     );
 }
 
-/// Regression for cross-layout cutover freeze (`P0-2`): during a shrinking lending drain,
-/// `give_back()` must NOT eagerly issue `Resize(0)` (`BufferPool::evict_past`) while lent
-/// owners are actively returning; once `drain.lent` stalls past `LENT_GIVE_BACK_GRACE`, it
-/// breaks a tight-memory catch-22 cleanly, and once the last `Completion::Returned` arrives it
-/// enters the final shrink immediately.
+/// Regression for declarative shrinking lending drain: once running requests are lent,
+/// `give_back()` declaratively submits `SetTarget { arena: 0, bytes: 0 }` immediately (the cold
+/// lane decouples it from hot-lane lending/import traffic, so no grace timer is needed), and the
+/// drain completes once every lent owner returns and the final `SetTarget(0)` returns `0`.
 #[test]
-fn lending_drain_defers_give_back_during_active_cutover_and_breaks_stall() {
+fn lending_drain_declaratively_gives_back_tail_and_finishes_on_return() {
     let (mut sched, mut pool, _submitted, _mapped) = make_scheduler();
     let cached_key = Key([0x99; 32]);
     finish_initial_listing(&mut sched, &mut pool, vec![(cached_key, 0, 16, 0, 1, 0)]);
 
-    let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
-    // Enter the drained serving state (`self.serving.drained() == true`), then simulate an
-    // active shrinking lending drain right after all running requests were lent
-    // (`!drain.lent.is_empty()`).
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
     sched.take(Input::Drain {
         deadline: Some(0),
         lend: true,
@@ -2812,86 +2746,58 @@ fn lending_drain_defers_give_back_during_active_cutover_and_breaks_stall() {
 
     let lent_a = OwnerId(42);
     let lent_b = OwnerId(43);
-    let mut lent = HashMap::new();
-    lent.insert(lent_a, 777);
-    lent.insert(lent_b, 778);
-    sched.lifecycle.draining = Some(Drain {
-        reply: reply_tx,
-        cause: MigrationCause::Drain,
-        lent,
-        shrink: true,
-        lend: true,
-        flushing: false,
-        flushed_published: false,
-        flushed_aside: false,
-        shrinking: None,
-        retry_shrink: Vec::new(),
-        retry_shrink_at: None,
-        giving: Vec::new(),
-        lent_evicted: HashSet::new(),
-        lent_shrunk: false,
-        lent_progress_at: None,
-        deferred_lends: Vec::new(),
-        deferred_lends_since: None,
-    });
+    let mut drain = Drain::new(MigrationCause::Drain, None, None, true, true, reply_tx);
+    drain.lent.insert(lent_a, 777);
+    drain.lent.insert(lent_b, 778);
+    sched.lifecycle.draining = Some(drain);
 
-    // Immediately after lending completes, `step()` -> `give_back()` MUST defer `Resize(0)` so
-    // the old engine never freezes the BufferPool loop during the successor's cutover wave.
+    // Declarative `give_back` immediately emits `SetTarget { arena: 0, bytes: 0 }` on the cold
+    // lane without waiting on any magic grace timer.
     sched.step();
     let immediate = drain_requests(&mut pool);
-    assert!(
-        immediate
-            .iter()
-            .all(|(_, req)| !matches!(req, Request::Resize { .. })),
-        "active cutover must not emit eager Resize(0) while lent owners are returning: {immediate:?}"
-    );
-    let armed = sched
-        .lifecycle
-        .draining
-        .as_ref()
-        .and_then(|d| d.lent_progress_at)
-        .expect("give_back arms lent_progress_at on first entry");
+    let target_id = immediate
+        .iter()
+        .find_map(|(id, req)| match req {
+            Request::SetTarget { arena: 0, bytes: 0 } => Some(*id),
+            _ => None,
+        })
+        .expect("shrinking lending drain must declaratively submit SetTarget(0)");
+    push_completion(&mut pool, target_id, Completion::Resized { bytes: PAGE });
+    sched.step();
+    assert!(reply_rx.try_recv().is_err(), "drain waits for lent owners");
 
-    // Age `lent_progress_at` near the deadline, then simulate `Completion::Returned` for
-    // `lent_a`: progress refreshes `lent_progress_at` and keeps `Resize(0)` deferred while
-    // `lent_b` is still returning.
-    let near_stale = armed - LENT_GIVE_BACK_GRACE + Duration::from_millis(5);
-    sched.lifecycle.draining.as_mut().unwrap().lent_progress_at = Some(near_stale);
+    // Return both lent owners -> final `SetTarget(0)` completes the drain.
     push_completion(
         &mut pool,
         RequestId(0),
         Completion::Returned { owner: lent_a },
     );
-    sched.step();
-    let after_progress = drain_requests(&mut pool);
-    assert!(
-        after_progress
-            .iter()
-            .all(|(_, req)| !matches!(req, Request::Resize { .. })),
-        "active Completion::Returned progress must keep give_back deferred: {after_progress:?}"
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Returned { owner: lent_b },
     );
-    assert!(
-        sched
-            .lifecycle
-            .draining
-            .as_ref()
-            .and_then(|d| d.lent_progress_at)
-            .is_some_and(|t| t > near_stale),
-        "Completion::Returned must refresh lent_progress_at"
-    );
-
-    // If `Completion::Returned` stalls past `LENT_GIVE_BACK_GRACE` (tight-memory catch-22),
-    // `step()` -> `give_back()` breaks the stall automatically by issuing `Resize(0)`.
-    sched.lifecycle.draining.as_mut().unwrap().lent_progress_at =
-        Some(Instant::now() - LENT_GIVE_BACK_GRACE - Duration::from_millis(5));
-    sched.step();
-    let stalled = drain_requests(&mut pool);
-    assert!(
-        stalled
-            .iter()
-            .any(|(_, req)| matches!(req, Request::Resize { arena: 0, bytes: 0 })),
-        "stalled tight-memory catch-22 must emit Resize(0) after LENT_GIVE_BACK_GRACE: {stalled:?}"
-    );
+    for _ in 0..4 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::SetTarget { arena: 0, bytes: 0 } => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 0 });
+                }
+                Request::Evict { keys } => {
+                    push_completion(&mut pool, id, Completion::Evicted { keys });
+                }
+                Request::List => {
+                    push_completion(&mut pool, id, Completion::Listing { keys: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+        if reply_rx.try_recv().is_ok() {
+            return;
+        }
+    }
+    panic!("shrinking lending drain did not complete after lent owners returned");
 }
 
 /// Regression for P0-3 (`adopt_in_place` cross-layout `Request::Take` skip): when the Storage
@@ -3108,53 +3014,6 @@ fn same_layout_lending_drain_flushes_pending_dual_promotions_before_lend() {
             .any(|req| matches!(req, Request::Lend { owner: o, .. } if *o == owner)),
         "flushed Request::Lend must target the drained owner"
     );
-
-    // (b) Bounded wait (`DRAIN_PROMOTION_FLUSH_CAP`): if a promotion stays pending past the
-    //     cap, `step()` flushes `Request::Lend` anyway so cutover never stalls.
-    let (mut sched2, mut pool2, _outputs2, stamped2) = make_dual_scheduler_stamped(8, 8);
-    sched2
-        .handoff
-        .transports
-        .push(storage::runtime::TransportCode(1));
-    sched2.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
-    sched2.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
-    finish_initial_listing(&mut sched2, &mut pool2, Vec::new());
-    let owner2 = land_in_place_continuation(&mut sched2, &mut pool2, 202, &[2; 3 * 16], 40, 2);
-    stamped2.lock().unwrap().clear();
-    sched2.groups[0].in_flight = 1;
-    let (reply_tx2, _reply_rx2) = crossbeam_channel::bounded(1);
-    sched2.apply(Message::Drain(
-        MigrationCause::Drain,
-        Some(Instant::now()),
-        false,
-        true,
-        reply_tx2,
-    ));
-    sched2.step();
-    assert_eq!(
-        sched2
-            .lifecycle
-            .draining
-            .as_ref()
-            .map(|d| d.deferred_lends.len()),
-        Some(1)
-    );
-    sched2
-        .lifecycle
-        .draining
-        .as_mut()
-        .unwrap()
-        .deferred_lends_since =
-        Some(Instant::now() - DRAIN_PROMOTION_FLUSH_CAP - Duration::from_millis(5));
-    sched2.step();
-    assert!(
-        stamped2
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|req| matches!(req, Request::Lend { owner: o, .. } if *o == owner2)),
-        "deferred lend must flush once DRAIN_PROMOTION_FLUSH_CAP elapses"
-    );
 }
 
 #[test]
@@ -3166,7 +3025,7 @@ fn handoff_admit_and_lend_flush_stats_without_waiting_for_report_period() {
         .push(storage::runtime::TransportCode(1));
     sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
     sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
-    sched.policy.config.report_period = Duration::from_secs(60);
+    sched.policy.config.report_period = Some(Duration::from_secs(60));
     sched.obs.published = Instant::now();
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
 
@@ -3372,7 +3231,7 @@ fn generation_trial_defers_immutable_publish_upcalls_and_moves_until_commit_or_r
     assert!(
         !reqs
             .iter()
-            .any(|(_, r)| matches!(r, Request::Evict { .. } | Request::Resize { .. })),
+            .any(|(_, r)| matches!(r, Request::Evict { .. } | Request::SetTarget { .. })),
         "intentional trial deferral must not trigger immutable publish eviction/resize: {reqs:?}"
     );
 
@@ -3544,7 +3403,7 @@ fn live_atomic_page_mirrors_steps_gauges_and_counters_across_stats_rollovers() {
     use service::AtomicPage;
 
     let (mut sched, mut pool, out_rx, _stamped) = make_dual_scheduler_stamped(64, 64);
-    sched.policy.config.report_period = Duration::from_secs(60);
+    sched.policy.config.report_period = Some(Duration::from_secs(60));
     sched.obs.published = Instant::now();
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
 
@@ -3718,7 +3577,7 @@ fn adopted_handoff_continuation_counts_only_unpreserved_tail_as_recomputed() {
             .push(storage::runtime::TransportCode(1));
         sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
         sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
-        sched.policy.config.report_period = Duration::from_secs(60);
+        sched.policy.config.report_period = Some(Duration::from_secs(60));
         sched.obs.published = Instant::now();
         finish_initial_listing(&mut sched, &mut pool, Vec::new());
 
@@ -3855,7 +3714,7 @@ fn shrinking_drain_flushes_published_blocks_and_forgets_shrunk_blocks_cleanly() 
                         evicted_keys.extend(keys.iter().copied());
                         push_completion(&mut pool, id, Completion::Evicted { keys });
                     }
-                    Request::Resize { arena: 0, bytes: 0 } => {
+                    Request::SetTarget { arena: 0, bytes: 0 } => {
                         push_completion(&mut pool, id, Completion::Resized { bytes: 0 });
                     }
                     Request::List => {
@@ -3935,7 +3794,7 @@ fn shrinking_drain_flushes_published_blocks_and_forgets_shrunk_blocks_cleanly() 
                     Request::List => {
                         push_completion(&mut pool, id, Completion::Listing { keys: Vec::new() });
                     }
-                    Request::Resize { arena: 0, bytes: 0 } => {
+                    Request::SetTarget { arena: 0, bytes: 0 } => {
                         let is_final = sched
                             .lifecycle
                             .draining
@@ -3988,7 +3847,7 @@ fn bulk_completion_freed_applies_natively_in_one_step_and_completes_drain() {
     sched.step();
     let resize_id = drain_requests(&mut pool)
         .into_iter()
-        .find_map(|(id, r)| matches!(r, Request::Resize { arena: 0, bytes: 0 }).then_some(id))
+        .find_map(|(id, r)| matches!(r, Request::SetTarget { arena: 0, bytes: 0 }).then_some(id))
         .expect("shrinking drain submits final Resize(0)");
 
     const TOTAL_FREED: usize = 6_000;
@@ -4012,4 +3871,84 @@ fn bulk_completion_freed_applies_natively_in_one_step_and_completes_drain() {
         "6,000 freed pages + Resized(0) should apply directly in one native step and complete drain"
     );
     assert!(sched.lifecycle.draining.is_none());
+}
+
+/// Regression for atomic `Completion::Shortage { rollback_pages }`: when the buffer pool reports a
+/// shortage carrying rolled-back pages, `Scheduler::step` must both deallocate those pages in the
+/// scheduler's allocator and forward `Completion::Freed` to the executor in the same completion.
+#[test]
+fn shortage_rollback_pages_deallocates_and_forwards_freed_to_executor() {
+    let (mut sched, mut pool, _, mapped) = make_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Simulate an upcall allocation placing one page in arena 0 so the allocator tracks it.
+    let page = Page {
+        arena: 0,
+        offset: 0,
+        bytes: PAGE,
+    };
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(vec![page]),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    mapped.lock().unwrap().clear();
+
+    assert_eq!(
+        sched
+            .allocator
+            .tail_pages_past_bound(0, 0)
+            .get(&PAGE)
+            .copied(),
+        Some(1),
+        "held page must be tracked before Shortage rollback"
+    );
+
+    // Submit a real `Attach` + `Grow` so the pool's `Completion::Shortage` answers a solicited
+    // `RequestId` (`!= 0`), exercising both `Pair::map` (`Completion::Freed` to executor) and
+    // `Scheduler::dispatch_completion` (`handle_freed` to scheduler allocator).
+    let owner = OwnerId(1);
+    sched.pair.submit(Request::Attach {
+        owner,
+        group: GroupId(0),
+    });
+    sched
+        .pair
+        .submit_grows(GroupId(0), 1, vec![(owner, vec![(0, 16)])]);
+    sched.pair.post().unwrap();
+    let grow_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::Grow { .. }).then_some(id))
+        .expect("Grow submitted");
+
+    // Deliver `Completion::Shortage` carrying `rollback_pages: vec![page]`.
+    push_completion(
+        &mut pool,
+        grow_id,
+        Completion::Shortage {
+            owner: Some(owner),
+            rollback_pages: vec![page],
+        },
+    );
+    sched.step();
+
+    let forwarded = mapped.lock().unwrap().clone();
+    assert!(
+        forwarded
+            .iter()
+            .any(|c| matches!(c, Completion::Freed { pages } if pages == &vec![page])),
+        "atomic Shortage rollback_pages must forward Completion::Freed to executor: {forwarded:?}"
+    );
+    assert!(
+        sched.allocator.tail_pages_past_bound(0, 0).is_empty(),
+        "atomic Shortage rollback_pages must deallocate pages in scheduler allocator"
+    );
 }

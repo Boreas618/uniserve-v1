@@ -375,7 +375,7 @@ pub(crate) mod experts {
                     kernels: step.kernels,
                     schedule: step.schedule,
                     revision: step.revision,
-                    copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+                    copy_budget: step.copy_budget,
                     shape: BatchShape::expert_join_as(step.function.clone()),
                     requests: Vec::new(),
                     columns: Columns::default(),
@@ -816,7 +816,7 @@ pub(crate) mod experts {
                         kernels: 1,
                         schedule: 1,
                         revision: 1,
-                        copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+                        copy_budget: 0,
                         shape: BatchShape::step(
                             "prefill_greedy",
                             crate::batch::StepMode::PREFILL_GREEDY,
@@ -864,7 +864,7 @@ pub(crate) mod experts {
                 kernels: 1,
                 schedule: 1,
                 revision: 1,
-                copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+                copy_budget: 0,
                 shape: BatchShape::step(
                     "decode_greedy",
                     crate::batch::StepMode::DECODE_GREEDY,

@@ -521,7 +521,9 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
                     if region == ro0_num {
                         pinned_calls_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let now = Instant::now();
-                        if deadline > now {
+                        if let Some(deadline) = deadline
+                            && deadline > now
+                        {
                             std::thread::sleep(deadline - now);
                         }
                         let _ = reply.send(crate::scheduler::Bounded::Held {
@@ -532,7 +534,7 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
                     } else {
                         assert_eq!(region, ro1_num);
                         record.clear();
-                        runtime::Request::Resize {
+                        runtime::Request::SetTarget {
                             arena: u32::from(region),
                             bytes: u64::from(kept) * UNIT_BYTES,
                         }
@@ -576,7 +578,7 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
         &switch_host,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_secs(30),
+        Some(Duration::from_secs(30)),
     )
     .unwrap();
     let elapsed = started.elapsed();
@@ -635,7 +637,9 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
                         ro_bound_count_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     let now = Instant::now();
-                    if deadline > now {
+                    if let Some(deadline) = deadline
+                        && deadline > now
+                    {
                         std::thread::sleep(deadline - now);
                     }
                     let _ = reply.send(crate::scheduler::Bounded::Held {
@@ -657,7 +661,7 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
         &switch_host,
         gpu,
         u64::from(SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_millis(300),
+        Some(Duration::from_millis(300)),
     )
     .unwrap();
     let elapsed2 = started2.elapsed();
@@ -744,7 +748,7 @@ fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw
                         rw_bounds_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     record.clear();
-                    runtime::Request::Resize {
+                    runtime::Request::SetTarget {
                         arena: u32::from(region),
                         bytes: u64::from(kept) * UNIT_BYTES,
                     }
@@ -787,7 +791,7 @@ fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw
         &switch_host,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_secs(30),
+        Some(Duration::from_secs(30)),
     )
     .unwrap();
     let elapsed = started.elapsed();
@@ -1317,7 +1321,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
     // during `RoToRw` so Storage Server's BufferPool matches the post-migration mapped extent.
     {
         let mut setup_rec = Vec::new();
-        runtime::Request::Resize {
+        runtime::Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: u64::from(2 * SEGMENT_UNITS - 1) * UNIT_BYTES,
         }
@@ -1375,7 +1379,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                     };
                     let target = (*cur).min(kept);
                     record.clear();
-                    runtime::Request::Resize {
+                    runtime::Request::SetTarget {
                         arena: u32::from(region),
                         bytes: u64::from(target) * UNIT_BYTES,
                     }
@@ -1422,7 +1426,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
         &switch_host,
         gpu,
         u64::from(SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_secs(5),
+        Some(Duration::from_secs(5)),
     )
     .unwrap();
     {
@@ -1464,7 +1468,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
         &switch_host,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_secs(5),
+        Some(Duration::from_secs(5)),
     )
     .unwrap();
     {
@@ -1730,7 +1734,7 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
         &switch_host,
         gpu_foreign,
         200,
-        Duration::from_secs(1),
+        Some(Duration::from_secs(1)),
     )
     .unwrap();
     assert!(
@@ -1770,7 +1774,7 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
         &switch_host,
         gpu_owned,
         200,
-        Duration::from_secs(1),
+        Some(Duration::from_secs(1)),
     )
     .unwrap();
 
@@ -2064,7 +2068,7 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
         &switch_host,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_secs(10),
+        Some(Duration::from_secs(10)),
     )
     .unwrap();
     let elapsed = started.elapsed();
@@ -2384,7 +2388,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
     // Sync Storage Server BufferPool for `kv_ro` down to its post-migration mapped extent (2 segs).
     {
         let mut setup_rec = Vec::new();
-        runtime::Request::Resize {
+        runtime::Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: u64::from(2 * SEGMENT_UNITS - 1) * UNIT_BYTES,
         }
@@ -2428,7 +2432,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
                              target: u32|
          -> u32 {
             record.clear();
-            runtime::Request::Resize {
+            runtime::Request::SetTarget {
                 arena: u32::from(region),
                 bytes: u64::from(target) * UNIT_BYTES,
             }
@@ -2515,7 +2519,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
         &switch_host,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_secs(5),
+        Some(Duration::from_secs(5)),
     )
     .unwrap();
 
@@ -2838,7 +2842,7 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
     // extent in Storage Server's BufferPool (matching 3 mapped RO segments + 1 borrowed by `kv_rw`).
     {
         let mut record = Vec::new();
-        runtime::Request::Resize {
+        runtime::Request::SetTarget {
             arena: u32::from(rw_num),
             bytes: u64::from(3 * SEGMENT_UNITS - 1) * UNIT_BYTES,
         }
@@ -2881,7 +2885,7 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
                              target: u32|
          -> u32 {
             record.clear();
-            runtime::Request::Resize {
+            runtime::Request::SetTarget {
                 arena: u32::from(region),
                 bytes: u64::from(target) * UNIT_BYTES,
             }
@@ -2969,7 +2973,7 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
         &switch_host,
         gpu,
         u64::from(SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_secs(5),
+        Some(Duration::from_secs(5)),
     )
     .unwrap();
 

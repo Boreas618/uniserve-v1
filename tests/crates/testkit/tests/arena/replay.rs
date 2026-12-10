@@ -353,7 +353,7 @@ impl Backend<'_> {
                     .sum::<u64>();
                 Grown::Placed
             }
-            [Completion::Shortage { owner: short }] => {
+            [Completion::Shortage { owner: short, .. }] => {
                 assert_eq!(*short, Some(owner));
                 Grown::Short
             }
@@ -544,7 +544,7 @@ pub(crate) fn replay(
     };
 
     // The slot rows enter their region, and the arena takes its bytes.
-    let rows = base.submit(Request::Resize {
+    let rows = base.submit(Request::SetTarget {
         arena: u32::from(SLOTS),
         bytes: u64::from(ROWS),
     });
@@ -554,7 +554,7 @@ pub(crate) fn replay(
             bytes: u64::from(ROWS)
         }]
     );
-    let sized = base.submit(Request::Resize {
+    let sized = base.submit(Request::SetTarget {
         arena: u32::from(ARENA),
         bytes: arena,
     });

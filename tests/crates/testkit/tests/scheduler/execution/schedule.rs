@@ -264,7 +264,7 @@ fn an_illegal_value_is_refused_and_the_serving_schedule_is_asked_again() {
 #[test]
 fn a_request_every_answer_passes_over_is_served_by_the_covered_schedule_past_the_bound() {
     let mut harness = Deployment::tokens().schedule(ranked()).build();
-    harness.tune(|tuning| tuning.starvation_timeout = Duration::from_millis(50));
+    harness.tune(|tuning| tuning.starvation_timeout = Some(Duration::from_millis(50)));
     let mut excess = token(1, 6, 3);
     excess.priority = EXCESS;
     let id = harness.submit(excess);

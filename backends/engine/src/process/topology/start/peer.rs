@@ -379,9 +379,10 @@ pub(super) fn instrument(
                 .context("reading the range markers' kernel sources")?,
         )? {
         let sink_probing = Arc::clone(&probing);
-        let markers = crate::profiling::markers::Markers::new(
+        let markers = crate::profiling::markers::Markers::with_calibration_interval(
             kernels,
             Arc::new(move |closed| sink_probing.close(closed)),
+            launch.engine_config.worker.report_period,
         )
         .context("installing the range markers")?;
         markers.place(0, probing.device(builtins, package));

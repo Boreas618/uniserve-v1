@@ -264,7 +264,7 @@ pub(crate) fn shrink_for_limits(
                 Message::Bound(
                     info.peer_region,
                     target_peer_units,
-                    peer_deadline,
+                    Some(peer_deadline),
                     demote,
                     reply,
                 )
@@ -316,7 +316,7 @@ pub(crate) fn shrink_for_limits(
             }
             let deadline = Instant::now() + wait;
             let bounded = ask(std::slice::from_ref(inbox), |reply| {
-                Message::Bound(number, kept, deadline, demote, reply)
+                Message::Bound(number, kept, Some(deadline), demote, reply)
             })?;
             match bounded.first() {
                 Some(Bounded::Reached(reached_units)) => {

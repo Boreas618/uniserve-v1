@@ -24,18 +24,18 @@ pub(super) fn sync_dual_rw_demand(
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<()> {
-    let pairs: Vec<(usize, u8, u32, Vec<GroupId>)> = {
+    let pairs: Vec<(usize, u8, Vec<GroupId>)> = {
         let (open, opened) = session(head)?;
         dual_pairs(&open, &opened)
             .into_iter()
             .filter_map(|(sched, rw_num, _ro_num, groups)| {
                 let rw_idx = index_of(&opened, rw_num).ok()?;
-                let stated = open.regions.get(rw_idx)?;
-                Some((sched, rw_num, stated.limit, groups))
+                open.regions.get(rw_idx)?;
+                Some((sched, rw_num, groups))
             })
             .collect()
     };
-    for (sched, rw_num, limit_units, groups) in pairs {
+    for (sched, rw_num, groups) in pairs {
         let Some((_, _, _, seg_units)) = binding.dual_pool_units(&groups, rw_num)? else {
             continue;
         };
@@ -55,13 +55,14 @@ pub(super) fn sync_dual_rw_demand(
         let Ok(tail) = rx.recv() else {
             continue;
         };
-        let total_segs = limit_units / seg_units;
         let used_units = tail.running_reach.max(tail.reach);
         let base_units = used_units.saturating_add(tail.pending_demand);
         let base_segs = base_units.div_ceil(seg_units);
         let demand_segs = if tail.pending_demand > 0 {
-            base_segs.saturating_add(hlse_core::dual_pool::expand::low_watermark_units(
-                total_segs,
+            let step_demand_segs = tail.pending_demand.div_ceil(seg_units);
+            base_segs.saturating_add(hlse_core::dual_pool::expand::lookahead_watermark_units(
+                step_demand_segs,
+                1,
             ))
         } else {
             base_segs
@@ -658,7 +659,7 @@ pub(crate) fn expand_arena(
         .send(Message::Bound(
             donor,
             bound_units,
-            Instant::now() + Duration::from_millis(150),
+            Some(Instant::now() + Duration::from_millis(150)),
             false,
             bound_tx,
         ))

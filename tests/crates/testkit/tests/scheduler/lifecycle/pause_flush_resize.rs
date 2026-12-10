@@ -139,7 +139,7 @@ fn a_resize_is_replied_at_resized_and_bounds_the_pages_placed() {
     let resized = harness.responses().into_iter().any(|response| {
         response
             == (
-                Request::Resize {
+                Request::SetTarget {
                     arena: u32::from(kv),
                     bytes,
                 },
@@ -389,7 +389,10 @@ fn a_change_of_numerics_withdraws_the_answer_a_pause_split_the_placements_of() {
         matches!(request, Request::Grow { .. })
             && matches!(
                 completion,
-                Completion::Place { owner: of, .. } | Completion::Shortage { owner: Some(of) }
+                Completion::Place { owner: of, .. }
+                | Completion::Shortage {
+                    owner: Some(of), ..
+                }
                     if Some(*of) == owner
             )
     });
@@ -545,7 +548,7 @@ fn bound_yielding(
 ) -> Receiver<Bounded> {
     let kv = harness.region("kv-0");
     let (reply, replied) = bounded(1);
-    harness.apply(Message::Bound(kv, units, deadline, yields, reply));
+    harness.apply(Message::Bound(kv, units, Some(deadline), yields, reply));
     replied
 }
 
@@ -993,7 +996,7 @@ fn a_rollback_shrink_reaches_the_epoch_s_units_past_the_target_s_cached_blocks()
         let responses = harness.responses().into_iter().skip(before);
         responses
             .filter_map(|response| match response {
-                (Request::Resize { arena, bytes }, Completion::Resized { bytes: took })
+                (Request::SetTarget { arena, bytes }, Completion::Resized { bytes: took })
                     if arena == kv && bytes == own =>
                 {
                     Some(took)

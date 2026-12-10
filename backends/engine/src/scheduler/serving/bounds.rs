@@ -79,9 +79,9 @@ use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, OwnerId};
 
+use super::super::Scheduler;
 use super::super::catalogue::FastBuildHasher;
 use super::super::types::{Bounded, TailState};
-use super::super::{Owed, Scheduler};
 
 /// A bound the scheduler waits for its region to reach.
 pub(in crate::scheduler) struct Bound {
@@ -279,7 +279,7 @@ impl Scheduler {
         &mut self,
         region: u8,
         units: u32,
-        deadline: Instant,
+        deadline: Option<Instant>,
         yields: bool,
         reply: Sender<Bounded>,
     ) {
@@ -342,7 +342,7 @@ impl Scheduler {
         &mut self,
         arena: u32,
         bytes: u64,
-        deadline: Instant,
+        deadline: Option<Instant>,
         yields: bool,
         reply: Sender<Bounded>,
     ) {
@@ -357,7 +357,7 @@ impl Scheduler {
         self.arenas.bounds.push(Bound {
             arena,
             bytes,
-            deadline: Some(deadline),
+            deadline,
             reply: Some(reply),
             freed: true,
             last_resize_reach_units: u64::MAX,
@@ -670,7 +670,7 @@ impl Scheduler {
                 bound.freed = false;
                 bound.last_resize_reach_units = reach_units;
             }
-            self.submit_resize(arena, bytes, Owed::Bound { evicts: cached });
+            self.submit_target(arena, bytes, None);
             index += 1;
         }
     }
@@ -1409,7 +1409,7 @@ mod tests {
         sched.apply(Message::Bound(
             0,
             1,
-            Instant::now() + Duration::from_secs(30),
+            Some(Instant::now() + Duration::from_secs(30)),
             false,
             reply_tx,
         ));
@@ -1450,7 +1450,7 @@ mod tests {
         sched.apply(Message::Bound(
             0,
             1,
-            Instant::now() + Duration::from_secs(30),
+            Some(Instant::now() + Duration::from_secs(30)),
             true,
             reply_tx2,
         ));
@@ -1498,7 +1498,7 @@ mod tests {
         sched.apply(Message::Bound(
             0,
             1,
-            Instant::now() + Duration::from_secs(30),
+            Some(Instant::now() + Duration::from_secs(30)),
             false,
             bound_tx,
         ));
@@ -1514,7 +1514,7 @@ mod tests {
             for (id, req) in batch {
                 match req {
                     PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
-                    PoolRequest::Resize { arena: 0, .. } => {
+                    PoolRequest::SetTarget { arena: 0, .. } => {
                         push_completion(&mut pool, id, Completion::Resized { bytes: 2 * PAGE });
                     }
                     PoolRequest::List => {
@@ -1573,19 +1573,26 @@ mod tests {
         assert!(
             !after_unhold
                 .iter()
-                .any(|(_, req)| matches!(req, PoolRequest::Resize { .. })),
+                .any(|(_, req)| matches!(req, PoolRequest::SetTarget { .. })),
             "Request::Resize must wait until pre-resize host Store completes: {after_unhold:?}"
         );
 
         // Simulate host-tier `Shortage` on `Store`: bound MUST still proceed to `Request::Resize`
         // and settle `Bounded::Reached(1)` without deadlocking.
-        push_completion(&mut pool, store_id, Completion::Shortage { owner: None });
+        push_completion(
+            &mut pool,
+            store_id,
+            Completion::Shortage {
+                owner: None,
+                rollback_pages: Vec::new(),
+            },
+        );
         sched.step();
         let after_shortage = drain_requests(&mut pool);
         let resize_id = after_shortage
             .iter()
             .find_map(|(id, req)| match req {
-                PoolRequest::Resize {
+                PoolRequest::SetTarget {
                     arena: 0,
                     bytes: PAGE,
                 } => Some(*id),
@@ -1754,7 +1761,7 @@ mod tests {
         sched.apply(Message::Bound(
             0,
             1,
-            Instant::now() + Duration::from_secs(30),
+            Some(Instant::now() + Duration::from_secs(30)),
             false,
             bound_tx,
         ));
@@ -1767,7 +1774,7 @@ mod tests {
             for (id, req) in batch {
                 match req {
                     PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
-                    PoolRequest::Resize { arena: 0, .. } => {
+                    PoolRequest::SetTarget { arena: 0, .. } => {
                         push_completion(&mut pool, id, Completion::Resized { bytes: 4 * part });
                     }
                     PoolRequest::List => {
@@ -1792,7 +1799,7 @@ mod tests {
         assert!(
             !intra_reqs
                 .iter()
-                .any(|(_, req)| matches!(req, PoolRequest::Resize { .. } | PoolRequest::List)),
+                .any(|(_, req)| matches!(req, PoolRequest::SetTarget { .. } | PoolRequest::List)),
             "intra-segment Freed must not spam Resize/List while reach_units is unchanged: {intra_reqs:?}"
         );
 
@@ -1812,7 +1819,7 @@ mod tests {
             .find_map(|(id, req)| {
                 matches!(
                     req,
-                    PoolRequest::Resize {
+                    PoolRequest::SetTarget {
                         arena: 0,
                         bytes
                     } if *bytes == part
@@ -1974,7 +1981,7 @@ mod tests {
         sched.apply(Message::Bound(
             0,
             1,
-            Instant::now() + Duration::from_secs(30),
+            Some(Instant::now() + Duration::from_secs(30)),
             false,
             bound_tx,
         ));
@@ -1987,7 +1994,7 @@ mod tests {
             for (id, req) in batch {
                 match req {
                     PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
-                    PoolRequest::Resize { arena: 0, .. } => {
+                    PoolRequest::SetTarget { arena: 0, .. } => {
                         push_completion(&mut pool, id, Completion::Resized { bytes: 4 * part });
                     }
                     PoolRequest::List => {
@@ -2011,7 +2018,7 @@ mod tests {
         let resizes: Vec<(PoolRequestId, u64)> = drain_requests(&mut pool)
             .into_iter()
             .filter_map(|(id, req)| match req {
-                PoolRequest::Resize { arena: 0, bytes } => Some((id, bytes)),
+                PoolRequest::SetTarget { arena: 0, bytes } => Some((id, bytes)),
                 _ => None,
             })
             .collect();

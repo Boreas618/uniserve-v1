@@ -121,7 +121,8 @@ fn next_cell_reuses_released_slots_before_falling_back_to_shared_cell() {
 /// when no active generation attaches to device functions.
 #[test]
 fn retiring_superseded_generations_disables_recording_when_active_has_no_points() {
-    let markers = Markers::new(Vec::new(), Arc::new(collect)).expect("empty owned markers");
+    let markers = Markers::with_calibration_interval(Vec::new(), Arc::new(collect), None)
+        .expect("empty owned markers");
 
     markers.place(
         1,
@@ -145,8 +146,8 @@ fn retiring_superseded_generations_disables_recording_when_active_has_no_points(
 /// with sibling slots.
 #[test]
 fn owned_markers_isolate_points_and_unregister_stream_clears_abandoned_state() {
-    let a = Markers::new(Vec::new(), Arc::new(|_| {})).unwrap();
-    let b = Markers::new(Vec::new(), Arc::new(|_| {})).unwrap();
+    let a = Markers::with_calibration_interval(Vec::new(), Arc::new(|_| {}), None).unwrap();
+    let b = Markers::with_calibration_interval(Vec::new(), Arc::new(|_| {}), None).unwrap();
     a.place(1, Arc::new(BTreeSet::from(["op::a".to_owned()])));
     assert!(a.recording.load(Ordering::Acquire));
     assert!(!b.recording.load(Ordering::Acquire));
@@ -199,8 +200,10 @@ fn owned_markers_isolate_points_and_unregister_stream_clears_abandoned_state() {
 /// distinct owned [`Markers::new`] instances remain completely independent.
 #[test]
 fn owned_markers_unregister_stream_is_isolated_and_safe_without_device() {
-    let first = Markers::new(Vec::new(), Arc::new(collect)).expect("first markers succeeds");
-    let second = Markers::new(Vec::new(), Arc::new(collect)).expect("second markers succeeds");
+    let first = Markers::with_calibration_interval(Vec::new(), Arc::new(collect), None)
+        .expect("first markers succeeds");
+    let second = Markers::with_calibration_interval(Vec::new(), Arc::new(collect), None)
+        .expect("second markers succeeds");
     assert!(!Arc::ptr_eq(&first, &second));
     first.unregister_stream(DeviceId(0), 0x100);
 }
@@ -481,7 +484,12 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
     const ROWS: usize = 4;
     const HIDDEN: usize = 64;
     let device = DeviceId(0);
-    let markers = Markers::new(vec![(device, kernels(device))], Arc::new(collect)).unwrap();
+    let markers = Markers::with_calibration_interval(
+        vec![(device, kernels(device))],
+        Arc::new(collect),
+        None,
+    )
+    .unwrap();
     let points: BTreeSet<String> = [
         "kernel::elementwise_binary".to_owned(),
         "toy::Layer::forward".to_owned(),
