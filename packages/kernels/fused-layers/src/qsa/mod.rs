@@ -135,6 +135,10 @@ const fn expert_segments(shape: SparseShape) -> usize {
 /// `hc_down` output-row tile count (`ceil((SPARSE_GATE_RANK + SPARSE_STREAMS) / 64) = 6`).
 const HC_DOWN_N_TILES: usize = (SPARSE_GATE_RANK + SPARSE_STREAMS).div_ceil(64);
 
+/// Resident blocks per multiprocessor of `sparse_attention_tcgen05_kernel`
+/// (`kernels/qsa/attention.cuh`: `__launch_bounds__(128, 4)`).
+const ATTENTION_BLOCKS_PER_SM: usize = 4;
+
 /// Radix histogram bin count (`select.cuh::kBins`) and valid cluster block count range
 /// (`select.cuh::launch_select_range`: `NV in {1, 2, 4}`, `parts in {2, 4, 8, 16}`).
 const RADIX_BINS: usize = 4096;
@@ -153,7 +157,7 @@ const fn hc_k_splits(rows: usize, multiprocessors: usize) -> usize {
         16
     } else {
         let m_tiles = rows.div_ceil(64);
-        if m_tiles > 1 && HC_DOWN_N_TILES * 20 * m_tiles <= 2 * multiprocessors {
+        if HC_DOWN_N_TILES * 20 * m_tiles <= 2 * multiprocessors {
             20
         } else {
             16
@@ -209,12 +213,13 @@ fn rows_of(tokens: usize) -> usize {
 
 /// The splits of a token's selection the attention runs in parallel (sole planner; CUDA validates
 /// and dispatches on `Field::AttentionSplits`): one 64-position tile per split (`ceil(2052 / 64)
-/// = 33`) for four rows, `8` splits while `rows * 8` fits within 4 waves of `multiprocessors`,
-/// and `4` splits beyond.
+/// = 33`) for four rows, `8` splits while `rows * 8` fits within one full co-resident wave of
+/// `sparse_attention_tcgen05_kernel` (`ATTENTION_BLOCKS_PER_SM * multiprocessors`), and `4` splits
+/// beyond.
 const fn splits_of(rows: usize, multiprocessors: usize) -> usize {
     if rows <= FOUR {
         SELECTION.div_ceil(64)
-    } else if rows * 8 <= 4 * multiprocessors {
+    } else if rows * 8 <= ATTENTION_BLOCKS_PER_SM * multiprocessors {
         8
     } else {
         4
@@ -603,11 +608,21 @@ mod tests {
 
     #[test]
     fn planners_return_supported_bounds() {
-        // Equivalence at 148 SMs plus dynamic scaling on smaller and larger SM counts.
+        // Verify `ATTENTION_BLOCKS_PER_SM` matches `attention.cuh`'s `__launch_bounds__`.
+        let attention = include_str!("../../kernels/qsa/attention.cuh");
+        assert!(
+            attention.contains(&format!(
+                "__launch_bounds__(128, {ATTENTION_BLOCKS_PER_SM}) void sparse_attention_tcgen05_kernel"
+            )),
+            "ATTENTION_BLOCKS_PER_SM must match sparse_attention_tcgen05_kernel launch bounds"
+        );
+
+        // Pure occupancy scaling for `hc_k_splits` (no m_tiles special case).
         assert_eq!(hc_k_splits(8, 148), 10);
         assert_eq!(hc_k_splits(16, 148), 10);
         assert_eq!(hc_k_splits(32, 148), 16);
-        assert_eq!(hc_k_splits(64, 148), 16);
+        assert_eq!(hc_k_splits(64, 148), 20);
+        assert_eq!(hc_k_splits(64, 56), 16);
         assert_eq!(hc_k_splits(96, 148), 20);
         assert_eq!(hc_k_splits(128, 148), 20);
         assert_eq!(hc_k_splits(256, 148), 16);

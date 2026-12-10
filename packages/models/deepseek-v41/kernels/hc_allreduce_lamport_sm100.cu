@@ -3987,12 +3987,12 @@ cudaError_t dispatch_hc_mode(
   // 2a) Single-kernel 1-wave fused 256-bit Peer-Unicast BT 2-Shot (`NRanks <= 4`, `rows <= 2 * sms`,
   //     co-resident at 2 CTAs/SM <= 96 regs):
   //       - Plain BF16/F32 (`!HasRoutes`): runs across all rows up to `min(kBtMaxRows, 2 * sms)`.
-  //       - MoE routed (`HasRoutes`): enabled once rows fill past 4/3 of one SM wave
-  //         (`rows * 3 > 4 * sms`) so the 2-CTA/SM fused launch has low wave tail; below that, the
-  //         pipelined 2-kernel BT / 1-shot LL stays in a single wave.
+  //       - MoE routed (`HasRoutes`): runs once `rows > sms`, entering the 2-CTAs/SM co-resident
+  //         regime so fused CTAs saturate every SM instead of leaving `1 - 1/NRanks` of SMs idle
+  //         behind the routed gather; at `rows <= sms`, 1-shot LL (`<= min(kLlMaxRows, sms)`) or
+  //         width-split Stage-1 (`dsv41_bt_pub_reduce`) wins in a single SM wave.
   if constexpr (NRanks <= 4 && DoNorm) {
-    const bool use_bt_fused =
-        HasRoutes ? (call->rows_or_count * 3LL > static_cast<int64_t>(sms) * 4LL) : true;
+    const bool use_bt_fused = HasRoutes ? (call->rows_or_count > static_cast<int64_t>(sms)) : true;
     if (use_bt_fused && call->peers != nullptr && call->rows_or_count <= kBtMaxRows &&
         call->rows_or_count <= static_cast<int64_t>(2 * sms)) {
       constexpr auto fn = &dsv41_bt_fused_320<NRanks, WriteHOut, DoQuant, HasRoutes>;
@@ -4024,9 +4024,9 @@ cudaError_t dispatch_hc_mode(
         call->rows_or_count, call->eps, flags);
   }
 
-  // 3) Large decode (`rows = 103..408`: `HasRoutes` rows=128/192, `rows=297..408`, `NRanks==8`,
-  //    or `!DoNorm`): 2-kernel PDL-overlapped zero-barrier NVLink Peer-Unicast BT 2-Shot with
-  //    `MaxShared` carveout parity on both launches.
+  // 3) Large decode (`rows > kLlMaxRows` with `HasRoutes && rows <= sms`, `rows > 2 * sms`,
+  //    `NRanks == 8`, or `!DoNorm`): 2-kernel PDL-overlapped zero-barrier NVLink Peer-Unicast
+  //    BT 2-Shot with `MaxShared` carveout parity on both launches.
   const int64_t owned_rows_i64 = (call->rows_or_count + NRanks - 1LL) / NRanks;
   if (call->peers != nullptr && call->rows_or_count <= kBtMaxRows &&
       owned_rows_i64 <= static_cast<int64_t>(sms)) {

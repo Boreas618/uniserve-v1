@@ -80,7 +80,7 @@ from hlse_testing.assets import CHECKPOINTS
 from hlse_testing.deployments import HOST_CACHE_GIB, Deployments, two_hosts
 from hlse_testing.packages import Config, merged
 from hlse_testing.remote import RemoteHost
-from hlse_testing.servers import Server, log_tail
+from hlse_testing.servers import Server
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 
@@ -376,7 +376,6 @@ def _until_trial(
     prepares.
     """  # noqa: D205
     phases = ("trial", "abandoned", "rolled_back")
-    deadline = time.monotonic() + server.scaled(900)
 
     def entered() -> admin.Event | None:
         return next(
@@ -388,14 +387,18 @@ def _until_trial(
             None,
         )
 
-    while True:
+    found: list[admin.Event] = []
+
+    def ready() -> bool:
         if (event := entered()) is not None:
-            return event
+            found.append(event)
+            return True
         if response.done():
             # The command prints its outcome after the update logged its
             # phases, so a trial that came first is in the log by now.
             if (event := entered()) is not None:
-                return event
+                found.append(event)
+                return True
             ended = response.result()
             pytest.fail(
                 f"the change ended before its trial (exit {ended.code}, "
@@ -404,12 +407,15 @@ def _until_trial(
         if streams is not None and streams[-1].done.done():
             streams[-1].join()
             streams.append(Streaming(server))
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"no update log of phase in {phases} within "
-                f"{server.scaled(900):.0f} s{log_tail(server.log_path)}"
-            )
-        time.sleep(admin.POLL_S)
+        return False
+
+    server.wait_until(
+        ready,
+        900.0,
+        f"no update log of phase in {phases}",
+        interval_s=admin.POLL_S,
+    )
+    return found[0]
 
 
 @contextmanager

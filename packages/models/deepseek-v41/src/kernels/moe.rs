@@ -6,7 +6,8 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
 
 use super::{
-    Param, ROUTED_MAX_TOKENS, ROUTER_RECORD_TOKENS, SHARED_OVERLAP_TCGEN05_BM,
+    Param, ROUTED_EXPERT_ALIGN, ROUTED_HIDDEN, ROUTED_MAX_EXPERTS, ROUTED_MAX_TOKENS,
+    ROUTED_MAX_TOP, ROUTED_SLICE, ROUTER_RECORD_TOKENS, SHARED_OVERLAP_TCGEN05_BM,
     SHARED_OVERLAP_TCGEN05_CTA_BUDGET, device_sms, is_sm10x, launch, warps,
 };
 
@@ -420,7 +421,6 @@ fn launch_sm100_expert_up(a: ExpertUpArgs<'_>, grouping: Grouping, top: usize) -
         3 * sms
     };
     let base_ctas = grouping.tiles * decode_tiles;
-    let k_slabs = depth / 128;
     let limit_bits = i64::from(limit.to_bits());
     let module = compute::module(
         MOE_SM100,
@@ -434,24 +434,7 @@ fn launch_sm100_expert_up(a: ExpertUpArgs<'_>, grouping: Grouping, top: usize) -
     // The depth split, the same for the fused 64-column and the 128-column kernels: it decides how
     // the partial sums over the depth associate, so keeping the 128-column kernels' choice (made
     // on their tile count) keeps every output bit; the fused kernel's grid covers its own tiles.
-    let base_ctas_128 = grouping.tiles * width.div_ceil(128);
-    let split_k = if grouping.tile == SMALL_TILE && tokens <= 32 && k_slabs >= 2 {
-        // At 3 CTAs/SM (`max_ctas = 3 * sms`), small batches have fewer than two full waves of
-        // `N`-tiles, creating wave-tail idle time without K-splitting while live `part` writes
-        // stay L2-resident (empty padding slots are skipped). `split_k = 8` fills one wave when
-        // `base_ctas_128 * 8 <= max_ctas`, falling back to `4` or `2`.
-        if base_ctas_128 * 8 <= max_ctas && k_slabs.is_multiple_of(8) {
-            8usize
-        } else if k_slabs.is_multiple_of(4) {
-            4usize
-        } else if k_slabs.is_multiple_of(2) {
-            2usize
-        } else {
-            1usize
-        }
-    } else {
-        1usize
-    };
+    let split_k = select_expert_up_split_k(grouping, width, depth, max_ctas, sms);
 
     let has_work_ctr = packed && work_ctr.dtype() == DType::U32 && work_ctr.len() >= 64;
 
@@ -546,6 +529,49 @@ fn launch_sm100_expert_up(a: ExpertUpArgs<'_>, grouping: Grouping, top: usize) -
     compute::launch(&module, Grid::linear(1), &mut args)
 }
 
+/// Split-K factor for native `sm_100a` `ExpertUp`: when `SMALL_TILE` expert M-tiles fit within
+/// 2 CTAs/SM (`grouping.tiles <= 2 * sms`), K-splitting eliminates wave-tail idle time while live
+/// partial writes stay L2-resident (empty padding slots are skipped), picking `8` while
+/// `base_ctas_128 * 8 <= max_ctas`, else `4` or `2` when `depth / 128` divides evenly.
+pub(crate) const fn select_expert_up_split_k(
+    grouping: Grouping,
+    width: usize,
+    depth: usize,
+    max_ctas: usize,
+    sms: usize,
+) -> usize {
+    let k_slabs = depth / 128;
+    let base_ctas_128 = grouping.tiles * width.div_ceil(128);
+    if grouping.tile == SMALL_TILE && grouping.tiles <= 2 * sms && k_slabs >= 2 {
+        if base_ctas_128 * 8 <= max_ctas && k_slabs.is_multiple_of(8) {
+            8
+        } else if k_slabs.is_multiple_of(4) {
+            4
+        } else if k_slabs.is_multiple_of(2) {
+            2
+        } else {
+            1
+        }
+    } else {
+        1
+    }
+}
+
+/// Co-resident CTA capacity of `launch_sm100_expert_down` on `sms` multiprocessors
+/// (`1 CTA/SM` for `tile == 32`, `2 CTAs/SM` for `tile == 16`).
+pub(crate) const fn expert_down_max_ctas(grouping: Grouping, sms: usize) -> usize {
+    if grouping.tile == 32 { sms } else { 2 * sms }
+}
+
+/// Whether the auxiliary `ffn_spread` should join before `ExpertDown` rather than overlapping it:
+/// true while `grouping.tiles` fits inside `ExpertDown`'s co-resident CTA capacity
+/// (`expert_down_max_ctas`), keeping `ExpertDown -> SharedOverlapCombine` back-to-back on the
+/// trailing PDL chain; above that, `ExpertDown` sweeps multiple M-tiles per CTA and hides the
+/// spread.
+pub(crate) const fn expert_down_joins_before(grouping: Grouping, sms: usize) -> bool {
+    grouping.tiles <= expert_down_max_ctas(grouping, sms)
+}
+
 /// Launches the Blackwell `sm_100a` native `tcgen05` `ExpertDown` library (`N=256`, raw `ws_raw`
 /// scales, host-encoded `__grid_constant__ CUtensorMap`, zero `tmap_ws` workspace).
 fn launch_sm100_expert_down(
@@ -560,7 +586,7 @@ fn launch_sm100_expert_down(
     let (width, depth) = (out.width(), h_codes.width());
     let held = down.len();
     let sms = device_sms()?;
-    let max_ctas = if grouping.tile == 32 { sms } else { 2 * sms };
+    let max_ctas = expert_down_max_ctas(grouping, sms);
     let grid_blocks = (grouping.tiles * (width / 256)).clamp(1, max_ctas);
     let module = compute::module(MOE_SM100, &[("kernel", Value::Text("expert_dn_native"))])?;
     let mut args = [
@@ -642,12 +668,12 @@ pub fn supports_routed_experts(
 ) -> bool {
     is_sm10x().unwrap_or(false)
         && (1..=ROUTED_MAX_TOKENS).contains(&tokens)
-        && (1..=8).contains(&top)
-        && hidden == 5120
-        && intermediate == 576
+        && (1..=ROUTED_MAX_TOP).contains(&top)
+        && hidden == ROUTED_HIDDEN
+        && intermediate == ROUTED_SLICE
         && packed_scales
-        && held.is_multiple_of(32)
-        && (32..=384).contains(&held)
+        && held.is_multiple_of(ROUTED_EXPERT_ALIGN)
+        && (ROUTED_EXPERT_ALIGN..=ROUTED_MAX_EXPERTS).contains(&held)
 }
 
 struct RoutedExpertsKernel;

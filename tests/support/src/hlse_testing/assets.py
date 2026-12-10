@@ -160,28 +160,36 @@ CHECKPOINTS: dict[str, Checkpoint] = {
 #: (``lora``, ``docs/configuration.md``).
 ADAPTER_WEIGHTS = "adapter_model.safetensors"
 
-#: JSON keys that distinguish a student inference contract from generic
-#: checkpoint manifests (such as ``config.json`` or ``model_index.json``).
-_INFERENCE_CONTRACT_KEYS = frozenset(
-    {"dmd_denoising_steps", "num_inference_steps", "flow_shift"}
-)
+#: JSON schedule keys required by MiniMax-H3's ``StudentContract``
+#: (``packages/models/minimax-h3/src/config.rs``: ``dmd_denoising_steps`` or
+#: ``pdd_step_indices``). Generic scheduler/model configs lack both.
+_STUDENT_CONTRACT_KEYS = frozenset({"dmd_denoising_steps", "pdd_step_indices"})
 
 
 def _student_contract_files(student: Checkpoint) -> list[Path]:
-    """Top-level inference contract JSON files published by `student`,
-    resolved from the Hugging Face cache (honouring ``HF_HUB_OFFLINE``).
+    """Top-level student inference contract JSON files published by `student`,
+    resolved from the Hugging Face cache (honouring ``HF_HUB_OFFLINE``) or its
+    local directory environment variable when unpublished.
     """  # noqa: D205
+    folder = student.folder.strip("/")
     if student.repository is None:
-        pytest.skip(student.unpublished)
-    snapshot = Path(
-        huggingface_hub.snapshot_download(
-            student.repository,
-            revision=student.revision,
-            repo_type=student.kind,
-            allow_patterns=["*.json"],
+        local = os.environ.get(student.directory) if student.directory else None
+        if not local:
+            pytest.skip(student.unpublished)
+        root = Path(local) / folder if folder else Path(local)
+        origin = f"{student.directory}={local}"
+    else:
+        pattern = f"{folder}/*.json" if folder else "*.json"
+        snapshot = Path(
+            huggingface_hub.snapshot_download(
+                student.repository,
+                revision=student.revision,
+                repo_type=student.kind,
+                allow_patterns=[pattern],
+            )
         )
-    )
-    root = snapshot / student.folder if student.folder else snapshot
+        root = snapshot / folder if folder else snapshot
+        origin = f"{student.repository}@{student.revision}"
     contracts: list[Path] = []
     for candidate in sorted(root.glob("*.json")):
         if not candidate.is_file():
@@ -191,13 +199,12 @@ def _student_contract_files(student: Checkpoint) -> list[Path]:
         except (OSError, json.JSONDecodeError):
             continue
         if isinstance(payload, dict) and (
-            _INFERENCE_CONTRACT_KEYS & payload.keys()
+            _STUDENT_CONTRACT_KEYS & payload.keys()
         ):
             contracts.append(candidate)
     if not contracts:
         raise FileNotFoundError(
-            f"{student.repository}@{student.revision} contains no student "
-            f"inference contract JSON under {root}"
+            f"{origin} contains no student inference contract JSON under {root}"
         )
     return contracts
 

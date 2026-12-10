@@ -23,15 +23,16 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
 use layers::ops::{
     DeltaShape, GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs,
-    MATRICES, SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS, WINDOW,
+    MATRICES, WINDOW,
 };
 
 use crate::{expect_contiguous, require_sm10x};
 
-/// The residual streams and their width, and the stream gate's rank (matching `gdn/weights.cuh`).
-const STREAMS: usize = SPARSE_STREAMS;
-const HIDDEN: usize = SPARSE_HIDDEN;
-const RANK: usize = SPARSE_GATE_RANK;
+/// Compiled residual-stream shape of `kernels/gdn/weights.cuh` (`HC`, `HIDDEN`, `HC_RANK`,
+/// `DOWN_ROWS`); verified directly against `weights.cuh` in `tests`.
+const STREAMS: usize = 4;
+const HIDDEN: usize = 2560;
+const RANK: usize = 320;
 const DOWN_ROWS: usize = RANK + STREAMS;
 /// A head's width and the convolution's width.
 const HEAD: usize = 128;
@@ -646,6 +647,26 @@ mod tests {
 
     #[test]
     fn layout_formulas_match_cuda_static_assertions() {
+        // Verify Rust-side compiled kernel shape constants against `kernels/gdn/weights.cuh`.
+        let weights_cuh = include_str!("../kernels/gdn/weights.cuh");
+        for expected in [
+            format!("HIDDEN = {HIDDEN}"),
+            format!("HC = {STREAMS}"),
+            format!("HC_RANK = {RANK}"),
+            format!("DOWN_ROWS = {DOWN_ROWS}"),
+            format!("HD = {HEAD}"),
+            format!("CONV_WIDTH = {WIDTH}"),
+            format!("NE = {EXPERTS}"),
+            format!("TOPK = {TOPK}"),
+            format!("T_MAX = {TOKENS}"),
+            format!("SPAN_MAX = {SPAN}"),
+        ] {
+            assert!(
+                weights_cuh.contains(&expected),
+                "kernels/gdn/weights.cuh missing `{expected}`"
+            );
+        }
+
         // Matches `weights.cuh` (`kW.total`) and `common.cuh` (`kL.total`, `kS.total`).
         let tp4 = DeltaShape::of_ranks(4).expect("TP4 supported");
         assert_eq!(weight_bytes(tp4), 454_136_064);

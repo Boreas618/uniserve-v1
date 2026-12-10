@@ -239,13 +239,17 @@ fn select_sm100_c4_bm(rows: usize, columns: usize, depth: usize, sms: usize) -> 
     }
 }
 
-/// Selects `(bm, splits_req)` for general `BLOCK_LINEAR_SM100` `tcgen05` (`op=0/4`).
-fn select_sm100_tcgen05_schedule(
+/// Selects `(bm, splits_req)` for general `BLOCK_LINEAR_SM100` `tcgen05` (`op=0/4/8/9`).
+///
+/// `max_bm` caps the tile height to the kernel's compiled instantiations (`128` for `BlockLinear`,
+/// `64` for `BlockLinearPublish` `op=8`).
+pub(super) fn select_sm100_tcgen05_schedule(
     groups: usize,
     rows: usize,
     columns: usize,
     depth: usize,
     a_scale_swizzled: bool,
+    max_bm: usize,
     sms: usize,
 ) -> (usize, usize) {
     if rows <= 16 && !a_scale_swizzled {
@@ -269,28 +273,29 @@ fn select_sm100_tcgen05_schedule(
         return (bm, sp);
     }
 
-    // High-BS physical tile & single-wave exact-divisor split-K chooser:
-    // prefers BM=128 (halving W L2 traffic and eliminating 2-CTA wave imbalance) and
-    // single-pass (`splits=1`, 0 partials) on shallow-K projections (`depth <= 2048`).
+    // Physical SM-wave tile & split-K chooser: start from the natural tile height covering `rows`
+    // up to `max_bm`, step down on shallow-K projections (`depth <= 2048`) when a wave is less
+    // than half full and the halved tile still fits inside one SM wave, then fill `sms` with the
+    // largest exact divisor of `k_slabs` keeping at least 4 K-slabs (one pipeline ring) per split.
     let mut bm = if rows <= 32 {
         32usize
-    } else if rows <= 80 {
+    } else if rows <= 64 {
         64usize
     } else {
-        128usize
+        max_bm
     };
     let n_tiles = groups * (columns / 128);
     if depth <= 2048 {
         if bm == 128
             && rows > 64
-            && (n_tiles * rows.div_ceil(128) < 64 || rows <= 192)
+            && n_tiles * rows.div_ceil(128) * 2 < sms
             && n_tiles * rows.div_ceil(64) <= sms
         {
             bm = 64;
         }
         if bm == 64
             && rows > 32
-            && n_tiles * rows.div_ceil(64) <= 64
+            && n_tiles * rows.div_ceil(64) * 2 < sms
             && n_tiles * rows.div_ceil(32) <= sms
         {
             bm = 32;
@@ -298,21 +303,14 @@ fn select_sm100_tcgen05_schedule(
     }
     let base_tiles = n_tiles * rows.div_ceil(bm);
     let k_slabs = depth / 128;
-    // No split from 64 tiles (or 40 at shallow depth and 48 rows): bounds fitted on
-    // the 128K Pareto points; no general rule is derived. Below them the split fills
-    // the SMs: at most `sms / tiles`, keeping 4 k-slabs a split, up to 10.
-    let sp = if base_tiles >= 64 || (depth <= 2048 && base_tiles >= 40 && rows >= 48) {
+    let max_sp = (sms / base_tiles.max(1)).min(k_slabs / 4);
+    let sp = if max_sp <= 1 {
         1usize
     } else {
-        let max_sp = (sms / base_tiles.max(1)).min(k_slabs / 4).min(10);
-        if max_sp <= 1 {
-            1usize
-        } else {
-            (2..=max_sp)
-                .rev()
-                .find(|&s| k_slabs.is_multiple_of(s))
-                .unwrap_or(max_sp)
-        }
+        (2..=max_sp)
+            .rev()
+            .find(|&s| k_slabs.is_multiple_of(s))
+            .unwrap_or(max_sp)
     };
     (bm, sp)
 }
@@ -417,7 +415,7 @@ fn dispatch_sm100_block_linear(
     }
 
     let (bm, splits_req) =
-        select_sm100_tcgen05_schedule(a.groups, rows, columns, depth, a_scale_swizzled, sms);
+        select_sm100_tcgen05_schedule(a.groups, rows, columns, depth, a_scale_swizzled, 128, sms);
     let base_tiles = a.groups * (columns / 128) * rows.div_ceil(bm);
     let chunk_k = match splits_req {
         1 => depth,
@@ -450,68 +448,51 @@ fn dispatch_sm100_block_linear(
     )
 }
 
-/// Measured GB200 `sm_100a` Triton MXFP8 `(tile, block_n, block_k, warps, stages, splits)`.
-fn select_triton_block_linear_tile(
+/// Parametric Triton MXFP8 `(tile, block_n, block_k, warps, stages, splits)` schedule derived from
+/// problem geometry and device multiprocessor count `sms`.
+pub(super) fn select_triton_block_linear_schedule(
     groups: usize,
     rows: usize,
     columns: usize,
     depth: usize,
+    sms: usize,
 ) -> (usize, usize, usize, i64, i64, usize) {
-    if groups > 1 {
-        match rows {
-            0..=16 => (16, LINEAR_COLUMNS, 256, 4, 3, 0),
-            17..=32 => (32, LINEAR_COLUMNS, 256, 4, 3, 0),
-            _ => (64, LINEAR_COLUMNS, 256, 4, 3, 4),
-        }
-    } else if depth <= 640 && columns >= 2048 {
-        let (tile, block_n, warp_count) = match rows {
-            0..=16 => (16, LINEAR_COLUMNS, 4),
-            17..=192 => (64, LINEAR_COLUMNS, 4),
-            193..=512 => (128, LINEAR_COLUMNS, 4),
-            _ => (128, 2 * LINEAR_COLUMNS, 8),
-        };
-        (tile, block_n, 128, warp_count, 3, 1)
-    } else if depth <= 1280 && columns >= 2048 {
-        let (tile, block_k, warp_count, stages) = match rows {
-            0..=16 => (16, 256, 4, 3),
-            17..=128 => (64, 256, 4, 4),
-            129..=256 => (128, 256, 8, 4),
-            _ => (128, 128, 4, 3),
-        };
-        (tile, LINEAR_COLUMNS, block_k, warp_count, stages, 1)
-    } else if depth >= 2560 && columns <= 2048 {
-        match rows {
-            0..=16 => (16, LINEAR_COLUMNS, 256, 4, 3, 0),
-            17..=32 => (32, LINEAR_COLUMNS, 256, 4, 3, 0),
-            33..=256 => (64, LINEAR_COLUMNS, 256, 8, 3, 4),
-            257..=512 => (
-                128,
-                LINEAR_COLUMNS,
-                256,
-                8,
-                3,
-                if columns >= 1536 { 2 } else { 4 },
-            ),
-            _ => (
-                128,
-                LINEAR_COLUMNS,
-                256,
-                8,
-                3,
-                if columns >= 1536 { 1 } else { 2 },
-            ),
-        }
+    let tile = match rows {
+        0..=16 => 16,
+        17..=32 => 32,
+        33..=64 => 64,
+        _ if groups > 1 => 64,
+        _ => 128,
+    };
+    let block_n = if groups == 1 && rows > 256 && columns >= 16 * LINEAR_COLUMNS {
+        2 * LINEAR_COLUMNS
     } else {
-        let (tile, block_n, block_k, warp_count, stages) = match rows {
-            0..=16 => (16, LINEAR_COLUMNS, 256, 4, 3),
-            17..=32 => (32, LINEAR_COLUMNS, 256, 4, 3),
-            33..=64 => (64, LINEAR_COLUMNS, 256, 4, 4),
-            65..=255 => (128, LINEAR_COLUMNS, 256, 8, 4),
-            _ if columns >= 16384 => (128, 2 * LINEAR_COLUMNS, 256, 8, 3),
-            _ => (128, LINEAR_COLUMNS, 128, 4, 4),
-        };
-        (tile, block_n, block_k, warp_count, stages, 0)
-    }
+        LINEAR_COLUMNS
+    };
+    let block_k = if depth <= 512 || (tile == 128 && block_n == LINEAR_COLUMNS && rows > 256) {
+        128
+    } else {
+        256
+    };
+    let warp_count = if tile == 128 && (block_n > LINEAR_COLUMNS || block_k == 256) {
+        8
+    } else {
+        4
+    };
+    let stages = if tile >= 64 && block_n == LINEAR_COLUMNS && depth > 1024 {
+        4
+    } else {
+        3
+    };
+    let programs = groups * columns.div_ceil(block_n) * rows.div_ceil(tile);
+    let splits = if depth <= 1280 || programs >= sms {
+        1
+    } else {
+        (2 * sms)
+            .div_ceil(programs.max(1))
+            .clamp(1, (depth / LINEAR_CHUNK).max(1))
+    };
+    (tile, block_n, block_k, warp_count, stages, splits)
 }
 
 fn launch_triton_block_linear(
@@ -522,16 +503,7 @@ fn launch_triton_block_linear(
     sms: usize,
 ) -> Result<()> {
     let (tile, block_n, block_k, warp_count, stages, splits) =
-        select_triton_block_linear_tile(a.groups, rows, columns, depth);
-    let splits = match splits {
-        0 => {
-            let programs = columns.div_ceil(block_n) * rows.div_ceil(tile) * a.groups;
-            (2 * sms)
-                .div_ceil(programs)
-                .clamp(1, (depth / LINEAR_CHUNK).max(1))
-        }
-        explicit => explicit.clamp(1, (depth / LINEAR_CHUNK).max(1)),
-    };
+        select_triton_block_linear_schedule(a.groups, rows, columns, depth, sms);
     let chunk = match splits {
         1 => depth,
         _ => depth.div_ceil(splits).div_ceil(block_k) * block_k,
@@ -844,50 +816,55 @@ operator! {
 
 struct Bf16LinearKernel;
 
+/// Parametric Triton BF16->FP32 `(tile, block_n, block_k, warps, stages, splits)` schedule
+/// derived from matrix aspect ratio and device multiprocessor count `sms`.
+pub(super) fn select_bf16_linear_schedule(
+    rows: usize,
+    columns: usize,
+    depth: usize,
+    sms: usize,
+) -> (usize, usize, usize, i64, i64, usize) {
+    let tile = match rows {
+        0..=16 => 16,
+        17..=32 => 32,
+        33..=64 => 64,
+        _ => 128,
+    };
+    let block_n = if columns >= 8192 && tile >= 128 {
+        256
+    } else if columns >= 4096 {
+        128
+    } else if tile <= 16 && columns <= 1024 {
+        32
+    } else {
+        64
+    };
+    let block_k = if depth <= 512 || block_n >= 256 {
+        64
+    } else {
+        128
+    };
+    let warp_count = if tile * block_n >= 128 * 128 { 8 } else { 4 };
+    let stages = 3;
+    let programs = columns.div_ceil(block_n) * rows.div_ceil(tile);
+    let splits = if depth <= 512 || programs >= sms {
+        1
+    } else {
+        (2 * sms)
+            .div_ceil(programs.max(1))
+            .clamp(1, (depth / LINEAR_CHUNK).max(1))
+    };
+    (tile, block_n, block_k, warp_count, stages, splits)
+}
+
 impl Kernel<Bf16Linear> for Bf16LinearKernel {
     fn launch(&self, a: Bf16LinearArgs<'_>) -> Result<()> {
         let (rows, columns, depth) = (a.x.len(), a.weight.len(), a.x.width());
         if rows == 0 {
             return Ok(());
         }
-        // Measured GB200 sm_100a BF16->FP32 configurations for `wo_b` (shallow), `gate`/
-        // `compressor` (narrow deep), and `head` (wide vocab, single-pass).
-        let (tile, block_n, block_k, warp_count, stages, splits) = if depth <= 512 {
-            match rows {
-                0..=16 => (16, 32, 64, 4, 4, 1),
-                17..=64 => (64, 64, 64, 8, 4, 1),
-                65..=256 => (64, 64, 64, 4, 3, 1),
-                _ => (128, 128, 64, 4, 3, 1),
-            }
-        } else if columns >= 8192 {
-            match rows {
-                0..=16 => (16, 128, 128, 4, 3, 1),
-                17..=64 => (64, 128, 64, 4, 4, 1),
-                65..=512 => (128, 256, 64, 8, 4, 1),
-                _ => (128, 128, 64, 4, 3, 1),
-            }
-        } else if columns <= 1024 && depth >= 2048 {
-            match rows {
-                0..=16 => (16, 32, 128, 4, 3, 4),
-                17..=256 => (64, 64, 128, 8, 3, 4),
-                _ => (64, 128, 128, 4, 3, 4),
-            }
-        } else {
-            let block_n = 64;
-            let (tile, block_k, warp_count, stages) = match rows {
-                0..=16 => (16, 128, 4, 3),
-                17..=64 => (32, 128, 4, 3),
-                65..=255 => (64, 128, 4, 3),
-                _ => (128, 128, 8, 3),
-            };
-            let sms = device_sms()?;
-            let programs = columns.div_ceil(block_n) * rows.div_ceil(tile);
-            let auto_splits = (2 * sms)
-                .div_ceil(programs)
-                .clamp(1, (depth / LINEAR_CHUNK).max(1));
-            (tile, block_n, block_k, warp_count, stages, auto_splits)
-        };
-        let splits = splits.clamp(1, (depth / LINEAR_CHUNK).max(1));
+        let (tile, block_n, block_k, warp_count, stages, splits) =
+            select_bf16_linear_schedule(rows, columns, depth, device_sms()?);
         let chunk = match splits {
             1 => depth,
             _ => depth.div_ceil(splits).div_ceil(block_k) * block_k,
@@ -1038,41 +1015,6 @@ operator! {
 
 struct BlockLinearPublishKernel;
 
-fn select_publish_schedule(
-    rows: usize,
-    columns: usize,
-    depth: usize,
-    sms: usize,
-) -> (usize, usize, usize, usize) {
-    let n_tiles = columns / 128;
-    let mut bm = if rows <= 32 { 32usize } else { 64usize };
-    if bm == 64 && n_tiles * rows.div_ceil(64) < 64 && n_tiles * rows.div_ceil(32) <= sms {
-        bm = 32;
-    }
-    let base_tiles = n_tiles * rows.div_ceil(bm);
-    let k_slabs = depth / 128;
-    let splits_req = if base_tiles >= 64 || (base_tiles >= 40 && rows >= 32) {
-        1usize
-    } else {
-        let max_sp = (sms / base_tiles.max(1)).min(k_slabs / 4).min(10);
-        if max_sp <= 1 {
-            1usize
-        } else {
-            (2..=max_sp)
-                .rev()
-                .find(|&s| k_slabs.is_multiple_of(s))
-                .unwrap_or(max_sp)
-        }
-    };
-    let chunk_k = match splits_req {
-        1 => depth,
-        _ => depth.div_ceil(splits_req).div_ceil(128) * 128,
-    };
-    let splits = depth.div_ceil(chunk_k);
-    let grid_blocks = (base_tiles * splits).clamp(1, (if bm >= 64 { 2 } else { 3 }) * sms);
-    (bm, splits, chunk_k, grid_blocks)
-}
-
 fn launch_publish_collective(
     axis: Axis,
     a: &mut BlockLinearPublishArgs<'_>,
@@ -1135,9 +1077,11 @@ impl Kernel<BlockLinearPublish> for BlockLinearPublishKernel {
             );
         }
 
-        // `17 <= rows <= 76` (BS=8/16): 1D 128x4 pre-swizzled `a_scale`. Match `BlockLinear`'s
-        // exact `(bm, splits, chunk_k)` for 0-ULP bit identity, fusing NVSwitch `multimem.st`
-        // publish directly into `op=8` (single-pass `tcgen05`) or `op=9+10` (split-K + publish).
+        // `rows > 16` within the Lamport per-rank lane capacity (`lamport_publish_rows_fit`):
+        // 1D 128x4 pre-swizzled `a_scale`. Shares `select_sm100_tcgen05_schedule` (capped at
+        // `max_bm = 64` for `op=8`'s compiled `{32, 64}` kernels) so `BlockLinearPublish` matches
+        // `BlockLinear`'s `(bm, splits, chunk_k)` for 0-ULP bit identity, fusing NVSwitch
+        // `multimem.st` publish directly into `op=8` (single-pass) or `op=9+10` (split-K).
         let k_sf = a_pitch / 32;
         let expected = rows.next_multiple_of(128) * k_sf.next_multiple_of(4);
         if a.a_scale.shape() != [expected] {
@@ -1147,8 +1091,16 @@ impl Kernel<BlockLinearPublish> for BlockLinearPublishKernel {
             )));
         }
         let s_pitch = k_sf / 4;
-        let (bm, splits, chunk_k, grid_blocks) =
-            select_publish_schedule(rows, columns, depth, device_sms()?);
+        let sms = device_sms()?;
+        let (bm, splits_req) =
+            select_sm100_tcgen05_schedule(1, rows, columns, depth, true, 64, sms);
+        let base_tiles = (columns / 128) * rows.div_ceil(bm);
+        let chunk_k = match splits_req {
+            1 => depth,
+            _ => depth.div_ceil(splits_req).div_ceil(128) * 128,
+        };
+        let splits = depth.div_ceil(chunk_k);
+        let grid_blocks = (base_tiles * splits).clamp(1, (if bm >= 64 { 2 } else { 3 }) * sms);
         let (rank, ranks) = (window.rank as usize, window.ranks as usize);
 
         if splits == 1 {
