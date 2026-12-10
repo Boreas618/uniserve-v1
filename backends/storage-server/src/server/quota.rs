@@ -711,14 +711,25 @@ impl Server {
         location: LocationId,
         what: &str,
     ) -> (ErrorKind, String) {
+        self.quota_refusal_with_limit(deployment, location, None, what)
+    }
+
+    /// Like [`Self::quota_refusal`], naming `effective_limit` when the request itself proposed a
+    /// tighter deployment quota limit than currently recorded in the ledger.
+    pub(super) fn quota_refusal_with_limit(
+        &self,
+        deployment: &str,
+        location: LocationId,
+        effective_limit: Option<u64>,
+        what: &str,
+    ) -> (ErrorKind, String) {
         let Some(gpu) = self.store.names.gpu(location) else {
             return refused(Refusal::QuotaExceeded, what);
         };
         let quotas = self.quotas_of(&[gpu], Some(deployment));
         let described: Vec<String> = quotas.iter().map(Quota::describe).collect();
-        let limit = quotas
-            .iter()
-            .find_map(|quota| quota.limit)
+        let limit = effective_limit
+            .or_else(|| quotas.iter().find_map(|quota| quota.limit))
             .map_or_else(String::new, |limit| format!(" of {limit} bytes"));
         (
             ErrorKind::Quota,
