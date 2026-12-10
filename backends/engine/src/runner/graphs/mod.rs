@@ -101,12 +101,12 @@ mod update;
 
 pub(crate) use self::barrier::LaunchBarrier;
 pub(crate) use self::update::input_bound;
+pub(crate) use self::update::{BucketIds, PlanningRegion, RetargetPlan, Retargeted};
 use self::update::{
     Cuda, Prepared, State, addresses, backend, bracket, check_prepared_copies, first_uses,
     needs_generation_capture, same_launches, shadowed, split_region,
 };
 pub use self::update::{Graph, Launches};
-pub(crate) use self::update::{PlanningRegion, RetargetPlan, Retargeted};
 
 use std::borrow::Cow;
 use std::cell::RefCell;

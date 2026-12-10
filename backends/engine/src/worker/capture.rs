@@ -56,9 +56,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
-use hlse_core::graph_lease::{
-    BucketId, CaptureCoordinator, InstallDecision, StashOutcome, WorkerKey,
-};
+use hlse_core::graph_lease::{CaptureCoordinator, InstallDecision, StashOutcome, WorkerKey};
 use ops::Generation;
 use platform::DeviceId;
 use service::lock;
@@ -66,7 +64,7 @@ use service::lock;
 use crate::batch::BatchOutput;
 use crate::runner::Forward;
 use crate::runner::buckets::{Bucket, PlanLogitsTier, PlanModeClass, PlanTokenTier};
-use crate::runner::graphs::{FirstUses, Graph, Launches, Profiles, RetargetPlan};
+use crate::runner::graphs::{BucketIds, FirstUses, Graph, Launches, Profiles, RetargetPlan};
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState};
 use crate::worker::queue::Queue;
 use crate::worker::{Error, Job, Result};
@@ -1528,8 +1526,7 @@ pub(crate) type ColdNotify = Arc<dyn Fn(u64, Key) + Send + Sync>;
 #[derive(Default)]
 struct CoordinatorInner {
     coord: CaptureCoordinator,
-    bucket_to_id: BTreeMap<Bucket, BucketId>,
-    id_to_bucket: Vec<Bucket>,
+    buckets: BucketIds,
     handles: BTreeMap<(u64, WorkerKey), Result<Option<Graph>>>,
     cancel_flags: BTreeMap<u64, Vec<Arc<AtomicBool>>>,
     trial_instance_keys: BTreeSet<(u64, usize)>,
@@ -1563,12 +1560,6 @@ struct CoordinatorInner {
     cold_evicted: BTreeSet<(u64, WorkerKey)>,
     /// Multi-rank readiness waiters awaiting a stashed cold graph for `(generation, key)`.
     cold_waiters: BTreeMap<(u64, WorkerKey), Vec<Arc<SubmissionState>>>,
-    /// Reversible cold-capture pause watermark set by `Prepare(next)` for `g < next` and cleared
-    /// by `Rollback(next)` / `Prepare(next)` failure / `Commit(next)`, preventing monotonic
-    /// `CaptureCoordinator::is_bg_cancelled` from permanently bricking cold capture after rollback.
-    cold_paused_below: Option<u64>,
-    /// Permanent minimum generation for cold captures, advanced only on `Commit(number)`.
-    cold_min_gen: u64,
     /// Monotonic epoch bumped on `Prepare`, `Rollback`, `cancel_and_drain`, and `shutdown` to
     /// invalidate in-flight cold jobs from earlier epochs.
     cold_epoch: u64,
@@ -1585,10 +1576,7 @@ struct CoordinatorInner {
 
 impl CoordinatorInner {
     fn is_cold_blocked(&self, generation: u64) -> bool {
-        self.shut_down
-            || generation < self.cold_min_gen
-            || self.coord.is_retired(generation)
-            || self.cold_paused_below.is_some_and(|next| generation < next)
+        self.shut_down || self.coord.is_cold_blocked(generation)
     }
 
     fn is_cold_job_cancelled(&self, generation: u64, epoch: u64) -> bool {
@@ -1620,26 +1608,14 @@ impl CoordinatorInner {
         }
     }
 
-    fn intern_bucket(&mut self, bucket: &Bucket) -> BucketId {
-        if let Some(&id) = self.bucket_to_id.get(bucket) {
-            return id;
-        }
-        let id = self.id_to_bucket.len() as BucketId;
-        self.id_to_bucket.push(bucket.clone());
-        self.bucket_to_id.insert(bucket.clone(), id);
-        id
-    }
-
     fn intern_key(&mut self, key: &Key) -> WorkerKey {
-        (key.0, self.intern_bucket(&key.1))
+        (key.0, self.buckets.intern(&key.1))
     }
 
     fn resolve_keys(&self, keys: &[WorkerKey]) -> Vec<Key> {
         keys.iter()
             .filter_map(|&(runner, bid)| {
-                self.id_to_bucket
-                    .get(bid as usize)
-                    .map(|bucket| (runner, bucket.clone()))
+                self.buckets.get(bid).map(|bucket| (runner, bucket.clone()))
             })
             .collect()
     }
@@ -1794,13 +1770,13 @@ impl Readiness {
         }
     }
 
-    /// Cancels background work and stashed captures for all generations strictly older than `next`.
+    /// Cancels background work and stashed captures for all generations strictly older than `next`,
+    /// and reversibly pauses asynchronous cold captures below `next`.
     pub(crate) fn cancel_background_older_than(&self, next: u64) {
         let (dropped_handles, dropped_cold, cancelled_cold_waiters) = {
             let mut inner = lock(&self.inner);
             inner.coord.cancel_background_older_than(next);
-            inner.cold_paused_below =
-                Some(inner.cold_paused_below.map_or(next, |cur| cur.max(next)));
+            inner.coord.pause_cold(next);
             inner.cold_epoch = inner.cold_epoch.wrapping_add(1);
             let old_gens: Vec<u64> = inner
                 .cancel_flags
@@ -1967,15 +1943,15 @@ impl Readiness {
     pub(crate) fn is_completed(&self, generation: u64, key: &Key) -> bool {
         let inner = lock(&self.inner);
         inner
-            .bucket_to_id
-            .get(&key.1)
-            .is_some_and(|&bid| inner.coord.is_completed(generation, (key.0, bid)))
+            .buckets
+            .lookup(&key.1)
+            .is_some_and(|bid| inner.coord.is_completed(generation, (key.0, bid)))
     }
 
     /// Whether `key` has already been installed and marked ready for `generation`.
     pub(crate) fn is_ready(&self, generation: u64, key: &Key) -> bool {
         let inner = lock(&self.inner);
-        inner.bucket_to_id.get(&key.1).is_some_and(|&bid| {
+        inner.buckets.lookup(&key.1).is_some_and(|bid| {
             inner
                 .coord
                 .readiness_ready
@@ -1995,10 +1971,7 @@ impl Readiness {
     pub(crate) fn commit_generation(&self, generation: u64) {
         let (dropped_cold, cancelled_waiters) = {
             let mut inner = lock(&self.inner);
-            inner.cold_min_gen = inner.cold_min_gen.max(generation);
-            if inner.cold_paused_below.is_some_and(|p| p <= generation) {
-                inner.cold_paused_below = None;
-            }
+            let _ = inner.coord.resume_cold(generation, true);
             let old_cold_keys: Vec<(u64, WorkerKey)> = inner
                 .cold_handles
                 .keys()
@@ -2034,8 +2007,7 @@ impl Readiness {
     /// asynchronous background cold captures for the resumed serving generation.
     pub(crate) fn resume_cold_after_rollback(&self, rolled_back: u64) {
         let mut inner = lock(&self.inner);
-        if inner.cold_paused_below == Some(rolled_back) {
-            inner.cold_paused_below = None;
+        if inner.coord.resume_cold(rolled_back, false) {
             inner.cold_epoch = inner.cold_epoch.wrapping_add(1);
         }
     }
@@ -3655,5 +3627,42 @@ mod tests {
         assert!(!planned.has_trial(2, 0));
         assert!(!planned.covers_default(0, &b16));
         assert!(planned.covers_default(0, &b8));
+    }
+
+    #[test]
+    fn readiness_delegates_cold_pause_resume_and_commit_to_capture_coordinator() {
+        let readiness = Readiness::default();
+        let key = (0usize, Bucket::decode(8, true));
+
+        // Gen 1 cold capture is initially eligible.
+        let (ep1, _) = readiness.try_start_cold_capture(1, &key);
+        let ep1 = ep1.expect("gen 1 cold capture admitted initially");
+        assert!(!readiness.is_cold_cancelled(1, ep1));
+
+        // Prepare(2): cancels background work < 2 and pauses cold capture < 2 via CaptureCoordinator.
+        readiness.cancel_background_older_than(2);
+        assert!(readiness.is_cold_cancelled(1, ep1));
+        assert!(readiness.try_start_cold_capture(1, &key).0.is_none());
+
+        // Mismatched rollback does not resume gen 1.
+        readiness.resume_cold_after_rollback(3);
+        assert!(readiness.try_start_cold_capture(1, &key).0.is_none());
+
+        // Matching Rollback(2) restores gen 1 cold capture even though `is_bg_cancelled(1)` stays true.
+        readiness.resume_cold_after_rollback(2);
+        assert!(readiness.is_bg_cancelled(1));
+        let (ep2, _) = readiness.try_start_cold_capture(1, &key);
+        let ep2 = ep2.expect("gen 1 cold capture resumes cleanly after Rollback(2)");
+        assert_ne!(ep1, ep2);
+        readiness.finish_cold_cancelled(1, ep2, &key);
+
+        // Commit(2) permanently blocks gen 1 cold capture even across a later Prepare(3) -> Rollback(3).
+        readiness.commit_generation(2);
+        assert!(readiness.try_start_cold_capture(1, &key).0.is_none());
+        readiness.cancel_background_older_than(3);
+        assert!(readiness.try_start_cold_capture(2, &key).0.is_none());
+        readiness.resume_cold_after_rollback(3);
+        assert!(readiness.try_start_cold_capture(1, &key).0.is_none());
+        assert!(readiness.try_start_cold_capture(2, &key).0.is_some());
     }
 }

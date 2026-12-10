@@ -62,6 +62,8 @@ TypeOKCap ==
     /\ pendingDrains \in SUBSET CaptureGens
     /\ drained \in SUBSET CaptureGens
     /\ renewPending \in SUBSET (Runners \X CaptureGens)
+    /\ coldPausedBelow \in CaptureGens \cup {0}
+    /\ coldCommittedGen \in CaptureGens \cup {0}
     /\ staleInstallViolation \in BOOLEAN
     /\ renewBlockedViolation \in BOOLEAN
 
@@ -652,6 +654,26 @@ LEMMA CapTakeForInstallPreserves ==
   <1> QED
     BY <1>1, <1>2 DEF IndInv
 
+LEMMA CapPauseColdPreserves ==
+  ASSUME IndInv, NEW g \in CaptureGens, CapPauseCold(g)
+  PROVE  IndInv'
+  <1>1. CapIndInv'
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapPauseCold, CapGenLeaseHeld
+  <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
+    BY FrameLease, FrameLc, FrameGate DEF IndInv, CapPauseCold
+  <1> QED
+    BY <1>1, <1>2 DEF IndInv
+
+LEMMA CapResumeColdPreserves ==
+  ASSUME IndInv, NEW g \in CaptureGens, NEW commit \in BOOLEAN, CapResumeCold(g, commit)
+  PROVE  IndInv'
+  <1>1. CapIndInv'
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapResumeCold, CapGenLeaseHeld
+  <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
+    BY FrameLease, FrameLc, FrameGate DEF IndInv, CapResumeCold
+  <1> QED
+    BY <1>1, <1>2 DEF IndInv
+
 (***************************************************************************)
 (* Step Preservation: Part 4 (Production Gates, GroupHold & Five-Rank Wait)*)
 (***************************************************************************)
@@ -899,9 +921,11 @@ LEMMA NextPreservesIndInv == IndInv /\ [Next]_vars => IndInv'
     <2>9. CASE LcSwitch \/ LcCommit \/ LcRollback
       BY <2>9, LcSwitchPreserves, LcCommitPreserves, LcRollbackPreserves
     <2>10. CASE \E g \in CaptureGens : CapSubmitWork(g) \/ CapCancelBgOlder(g) \/ CapCancelAndDrain(g)
-                                        \/ CapCompleteDrain(g) \/ CapStartBgWork(g)
+                                        \/ CapCompleteDrain(g) \/ CapStartBgWork(g) \/ CapPauseCold(g)
       BY <2>10, CapSubmitWorkPreserves, CapCancelBgOlderPreserves, CapCancelAndDrainPreserves,
-                CapCompleteDrainPreserves, CapStartBgWorkPreserves
+                CapCompleteDrainPreserves, CapStartBgWorkPreserves, CapPauseColdPreserves
+    <2>10b. CASE \E g \in CaptureGens, commit \in BOOLEAN : CapResumeCold(g, commit)
+      BY <2>10b, CapResumeColdPreserves
     <2>11. CASE \E r \in Runners, g \in CaptureGens : CapEnqueueRenew(r, g) \/ CapRunRenew(r, g)
       BY <2>11, CapEnqueueRenewPreserves, CapRunRenewPreserves
     <2>12. CASE \E k \in WorkerKeys : CapFinishBgBucket(k)
@@ -930,7 +954,7 @@ LEMMA NextPreservesIndInv == IndInv /\ [Next]_vars => IndInv'
       BY <2>16, GateReleaseGroupPreserves
     <2> QED
       BY <1>2, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9,
-         <2>10, <2>11, <2>12, <2>13, <2>14, <2>15, <2>16 DEF Next
+         <2>10, <2>10b, <2>11, <2>12, <2>13, <2>14, <2>15, <2>16 DEF Next
   <1> QED
     BY <1>1, <1>2
 

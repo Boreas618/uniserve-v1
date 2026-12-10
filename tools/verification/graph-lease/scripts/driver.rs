@@ -236,10 +236,17 @@ fn assert_capture_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
     let exp_bg_c = as_u64_set(tla.get("bgCancelled"));
     let exp_ret = as_u64_set(tla.get("retired"));
     let exp_dr = as_u64_set(tla.get("drained"));
+    let exp_paused = tla.get("coldPausedBelow").as_u64();
+    let exp_committed = tla.get("coldCommittedGen").as_u64();
+    assert_eq!(cc.paused_below.unwrap_or(0), exp_paused, "{ctx}: coldPausedBelow");
+    assert_eq!(cc.committed_gen, exp_committed, "{ctx}: coldCommittedGen");
     for &g in &ids.capture_gens {
         assert_eq!(cc.is_bg_cancelled(g), exp_bg_c.contains(&g), "{ctx}: bgCancelled[{g}]");
         assert_eq!(cc.is_retired(g), exp_ret.contains(&g), "{ctx}: retired[{g}]");
         assert_eq!(cc.is_drained(g), exp_dr.contains(&g), "{ctx}: drained[{g}]");
+        let exp_cold_blocked =
+            g < exp_committed || exp_ret.contains(&g) || (exp_paused != 0 && g < exp_paused);
+        assert_eq!(cc.is_cold_blocked(g), exp_cold_blocked, "{ctx}: coldBlocked[{g}]");
     }
     let got_pd: BTreeSet<GenId> = cc.pending_drains.iter().copied().collect();
     assert_eq!(got_pd, as_u64_set(tla.get("pendingDrains")), "{ctx}: pendingDrains");
@@ -508,6 +515,15 @@ impl TraceReplay for GraphLeaseReplay {
                 let key_arr = args[1].as_arr();
                 let key = (ids.runners[key_arr[0].as_str()], ids.worker_buckets[key_arr[1].as_str()]);
                 let _ = st.cc.take_for_install(g, key);
+            }
+            "CapPauseCold" => {
+                let below = args[0].as_u64();
+                st.cc.pause_cold(below);
+            }
+            "CapResumeCold" => {
+                let g = args[0].as_u64();
+                let commit = args[1].as_bool();
+                let _ = st.cc.resume_cold(g, commit);
             }
 
             // Part 4: Production BipartiteGate + ThreadLockState + GroupHold actions
