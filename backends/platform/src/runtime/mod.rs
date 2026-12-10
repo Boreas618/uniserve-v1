@@ -492,7 +492,8 @@ impl CopyEngine {
 pub struct RuntimeConfig {
     /// Physical devices managed by this resident runtime.
     pub devices: Vec<DeviceId>,
-    /// Optional fixed coarse slab size override; `None` uses the device's VMM granularity.
+    /// Optional fixed coarse slab size override; `None` derives the smallest power-of-two
+    /// multiple of VMM granularity keeping total slabs per device `<= libc::FD_SETSIZE`.
     pub slab_bytes: Option<usize>,
     /// Optional per-device cold-start preallocation byte targets.
     pub preallocate_bytes: Vec<(DeviceId, usize)>,
@@ -596,7 +597,7 @@ impl MockRuntime {
         granularity: usize,
         record_ops: bool,
     ) -> Result<Self> {
-        let slabs = SlabPool::simulated(granularity, config.slab_bytes);
+        let slabs = SlabPool::simulated(granularity, total_memory, config.slab_bytes);
         for &(device, target_bytes) in &config.preallocate_bytes {
             slabs.preallocate(device, target_bytes)?;
         }
@@ -678,25 +679,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn align_slab_bytes_uses_granularity_or_validates_explicit_multiple() {
+    fn align_slab_bytes_satisfies_os_fd_bound_and_validates_explicit_override() {
         let mib = 1usize << 20;
+        let gib = 1u64 << 30;
+        let fd_bound = libc::FD_SETSIZE as u64;
 
-        // Default unconfigured slab size matches the device's VMM granularity directly.
-        assert_eq!(align_slab_bytes(2 * mib, None).ok(), Some(2 * mib));
-        assert_eq!(align_slab_bytes(64 * mib, None).ok(), Some(64 * mib));
-        // Explicit positive multiples of granularity are accepted verbatim.
+        // Unconfigured sizes derive the minimal power-of-two multiple of `granularity` satisfying
+        // `total_device_bytes.div_ceil(slab) <= libc::FD_SETSIZE` across all device capacities.
+        let cases: &[(usize, u64, usize)] = &[
+            (2 * mib, 192 * gib, 256 * mib),
+            (2 * mib, 180 * gib, 256 * mib),
+            (2 * mib, 80 * gib, 128 * mib),
+            (2 * mib, 24 * gib, 32 * mib),
+            (2 * mib, 2 * gib, 2 * mib),
+            (2 * mib, 2 * gib + 1, 4 * mib),
+            (2 * mib, gib, 2 * mib),
+            (2 * mib, 0, 2 * mib),
+            (64 * mib, 160 * gib, 256 * mib),
+            (3 * mib, 128 * gib, 192 * mib),
+        ];
+        for &(granularity, total, expected) in cases {
+            let slab = align_slab_bytes(granularity, total, None).expect("derived slab");
+            assert_eq!(slab, expected, "granularity={granularity} total={total}");
+            assert!(slab >= granularity && slab.is_multiple_of(granularity));
+            assert!((slab / granularity).is_power_of_two());
+            assert!(
+                total.div_ceil(slab as u64) <= fd_bound,
+                "handles exceed FD_SETSIZE for granularity={granularity} total={total}: slab={slab}"
+            );
+            if slab > granularity {
+                assert!(
+                    total.div_ceil((slab / 2) as u64) > fd_bound,
+                    "derived slab={slab} is not minimal for granularity={granularity} total={total}"
+                );
+            }
+        }
+
+        // Extreme capacity (`u64::MAX`) uses checked u128 math without overflow or panic.
+        let extreme = align_slab_bytes(2 * mib, u64::MAX, None).expect("u64::MAX capacity");
+        assert!(extreme.is_multiple_of(2 * mib));
+        assert!((extreme / (2 * mib)).is_power_of_two());
+        assert!(u64::MAX.div_ceil(extreme as u64) <= fd_bound);
+
+        // Explicit positive multiples of granularity are accepted verbatim regardless of capacity.
         assert_eq!(
-            align_slab_bytes(2 * mib, Some(16 * mib)).ok(),
+            align_slab_bytes(2 * mib, 192 * gib, Some(16 * mib)).ok(),
             Some(16 * mib)
         );
         assert_eq!(
-            align_slab_bytes(2 * mib, Some(64 * mib)).ok(),
+            align_slab_bytes(2 * mib, 192 * gib, Some(64 * mib)).ok(),
             Some(64 * mib)
         );
         // Misaligned, zero, or zero-granularity inputs are refused.
-        assert!(align_slab_bytes(2 * mib, Some(3 * mib)).is_err());
-        assert!(align_slab_bytes(2 * mib, Some(0)).is_err());
-        assert!(align_slab_bytes(0, None).is_err());
+        assert!(align_slab_bytes(2 * mib, 192 * gib, Some(3 * mib)).is_err());
+        assert!(align_slab_bytes(2 * mib, 192 * gib, Some(0)).is_err());
+        assert!(align_slab_bytes(0, 192 * gib, None).is_err());
+
+        // `MockRuntime` passes its registered capacity into `SlabPool::slab_bytes(device)`.
+        for &(total, expected) in &[
+            (192 * gib, 256 * mib),
+            (80 * gib, 128 * mib),
+            (24 * gib, 32 * mib),
+            (gib, 2 * mib),
+        ] {
+            let config = RuntimeConfig {
+                devices: vec![DeviceId(0)],
+                slab_bytes: None,
+                preallocate_bytes: Vec::new(),
+            };
+            let rt = MockRuntime::open_with_capacity(DeviceKind::Cpu, &config, total, 2 * mib)
+                .expect("open mock runtime");
+            assert_eq!(rt.slab_pool().slab_bytes(DeviceId(0)).ok(), Some(expected));
+        }
     }
 
     #[test]

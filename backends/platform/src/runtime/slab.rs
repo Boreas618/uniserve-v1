@@ -1,8 +1,9 @@
 //! Resident coarse-grained physical slab pool and per-epoch byte accounting.
 //!
 //! A resident engine process allocates physical VMM slabs once (sized from explicit configuration
-//! or the device's VMM allocation granularity via [`align_slab_bytes`], plus exact-size segment
-//! buckets) and recycles them across epochs via [`SlabPool`]:
+//! or derived from the device's VMM allocation granularity and capacity against the POSIX
+//! `FD_SETSIZE` handle bound via [`align_slab_bytes`], plus exact-size segment buckets) and
+//! recycles them across epochs via [`SlabPool`]:
 //!
 //! - Cross-layout epochs acquire physical slabs from the free list and remap them into their own
 //!   virtual ranges at `offset = 0` without calling `cuMemCreate` or `cuMemRelease`.
@@ -19,26 +20,56 @@ use crate::{DeviceId, Error, Result, lock};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EpochId(pub u64);
 
-/// Resolves the physical slab size from the device's VMM `granularity` and an optional explicit
-/// `configured` size: defaults directly to `granularity` when unconfigured, or validates that
-/// `configured` is a positive multiple of `granularity`.
+/// Resolves the physical slab size from the device's VMM `granularity`, total physical capacity
+/// `total_device_bytes`, and an optional explicit `configured` override:
+/// - When `configured` is `Some(bytes)`, validates that `bytes` is a positive multiple of
+///   `granularity` and returns it verbatim.
+/// - When `configured` is `None`, derives the smallest power-of-two multiple of `granularity`
+///   (at least `granularity`) such that covering `total_device_bytes` stays within the POSIX
+///   standard per-process descriptor bound [`libc::FD_SETSIZE`] (`1024`), because each exported
+///   VMM physical segment (`cuMemExportToShareableHandle` / `SCM_RIGHTS`) holds one POSIX FD.
+///
+/// Uses checked `u128` arithmetic throughout so extreme capacities or granularities never
+/// overflow or wrap silently.
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidArgument`] when `granularity == 0` or `configured` is zero or not a
-/// multiple of `granularity`.
-pub fn align_slab_bytes(granularity: usize, configured: Option<usize>) -> Result<usize> {
+/// Returns [`Error::InvalidArgument`] when `granularity == 0`, when `configured` is zero or not a
+/// multiple of `granularity`, or when the derived slab size overflows `usize`.
+pub fn align_slab_bytes(
+    granularity: usize,
+    total_device_bytes: u64,
+    configured: Option<usize>,
+) -> Result<usize> {
     if granularity == 0 {
         return Err(Error::invalid("slab VMM granularity must be positive"));
     }
-    match configured {
-        None => Ok(granularity),
-        Some(bytes) if bytes > 0 && bytes.is_multiple_of(granularity) => Ok(bytes),
-        Some(bytes) => Err(Error::invalid(format!(
+    if let Some(bytes) = configured {
+        if bytes > 0 && bytes.is_multiple_of(granularity) {
+            return Ok(bytes);
+        }
+        return Err(Error::invalid(format!(
             "configured slab size {bytes} is not a positive multiple of the {granularity}-byte \
              VMM granularity"
-        ))),
+        )));
     }
+    let fd_bound = u128::try_from(libc::FD_SETSIZE)
+        .ok()
+        .filter(|&bound| bound > 0)
+        .ok_or_else(|| Error::invalid("invalid POSIX FD_SETSIZE bound"))?;
+    let gran = granularity as u128;
+    let gran_capacity = gran
+        .checked_mul(fd_bound)
+        .ok_or_else(|| Error::invalid("slab granularity overflows FD capacity"))?;
+    let min_multiple = u128::from(total_device_bytes)
+        .div_ceil(gran_capacity)
+        .max(1);
+    let multiple = min_multiple
+        .checked_next_power_of_two()
+        .ok_or_else(|| Error::invalid("derived slab multiplier overflows"))?;
+    gran.checked_mul(multiple)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| Error::invalid("derived slab size overflows usize"))
 }
 
 /// One physical memory slab owned by the resident runtime and recycled across epochs without
@@ -91,7 +122,10 @@ enum SlabBackend {
     /// descriptors.
     Cuda,
     /// Pure-CPU in-memory backend backing `DeviceKind::Cpu`, `DeviceKind::Meta`, and unit tests.
-    Simulated { granularity: usize },
+    Simulated {
+        granularity: usize,
+        total_memory: u64,
+    },
 }
 
 impl SlabBackend {
@@ -107,7 +141,14 @@ impl SlabBackend {
     fn granularity(&self, device: DeviceId) -> Result<usize> {
         match self {
             Self::Cuda => PhysicalAllocation::granularity(device),
-            Self::Simulated { granularity } => Ok(*granularity),
+            Self::Simulated { granularity, .. } => Ok(*granularity),
+        }
+    }
+
+    fn total_memory(&self, device: DeviceId) -> Result<u64> {
+        match self {
+            Self::Cuda => device.total_memory(),
+            Self::Simulated { total_memory, .. } => Ok(*total_memory),
         }
     }
 }
@@ -356,10 +397,20 @@ impl SlabPool {
         Self::new(SlabBackend::Cuda, slab_bytes_override)
     }
 
-    /// Creates an empty simulated CPU slab pool with fixed `granularity`, optionally overriding
-    /// the default granularity-sized slab with `slab_bytes_override`.
-    pub(crate) fn simulated(granularity: usize, slab_bytes_override: Option<usize>) -> Self {
-        Self::new(SlabBackend::Simulated { granularity }, slab_bytes_override)
+    /// Creates an empty simulated CPU slab pool with fixed `granularity` and `total_memory`,
+    /// optionally overriding the default OS-FD-derived slab size with `slab_bytes_override`.
+    pub(crate) fn simulated(
+        granularity: usize,
+        total_memory: u64,
+        slab_bytes_override: Option<usize>,
+    ) -> Self {
+        Self::new(
+            SlabBackend::Simulated {
+                granularity,
+                total_memory,
+            },
+            slab_bytes_override,
+        )
     }
 
     fn new(backend: SlabBackend, slab_bytes_override: Option<usize>) -> Self {
@@ -380,7 +431,9 @@ impl SlabPool {
                 "{device} reported zero VMM granularity"
             )));
         }
-        let default_slab_bytes = align_slab_bytes(granularity, self.slab_bytes_override)?;
+        let total_memory = self.backend.total_memory(device)?;
+        let default_slab_bytes =
+            align_slab_bytes(granularity, total_memory, self.slab_bytes_override)?;
         let mut state = lock(&self.pool);
         Ok(*state
             .device_params
