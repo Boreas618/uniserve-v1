@@ -2029,3 +2029,63 @@ fn lease_takeover_clears_previous_lessee_open_question_so_later_set_target_never
     assert_eq!(hosted.refused, 0);
     assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
 }
+
+/// Waiting `Request::List` and shortage `Request::Evict` submitted on `Lane::Hot` must execute
+/// synchronously via `Machine::take` and overtake an already in-progress `Lane::Cold` maintenance
+/// operation without waiting in `BufferPool`'s maintenance queue (`HANDOFF.md:494-505`).
+#[test]
+fn hot_lane_list_and_evict_execute_synchronously_ahead_of_cold_maintenance() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let mut engine = open(&mut hosted);
+
+    // Start a multi-key `Lane::Cold` background `Evict` (id 1). With `maintenance_slice = ZERO`,
+    // one turn enqueues it via `take_budgeted(..., 0)` and steps only 1 key, leaving id 1 active
+    // in `BufferPool`'s maintenance queue.
+    let cold_keys: Vec<Key> = (1u8..=6).map(|b| Key([b; 32])).collect();
+    engine.submit_on(Lane::Cold, 1, Request::Evict { keys: cold_keys });
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy);
+
+    // Submit waiting `Lane::Hot` `List` (id 2) and shortage `Lane::Hot` `Evict` (id 3) while id 1
+    // is still pending in maintenance. Each must complete synchronously on `Lane::Hot` in its turn
+    // ahead of id 1 (on the old code, both would queue behind id 1 in `pending_maintenance`).
+    engine.submit_on(Lane::Hot, 2, Request::List);
+    engine.submit_on(
+        Lane::Hot,
+        3,
+        Request::Evict {
+            keys: vec![Key([9u8; 32])],
+        },
+    );
+
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(2), Completion::Listing { keys: Vec::new() })
+        )
+    );
+
+    let (busy, _) = hosted.turn(DEPLOYMENT, 30);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(3), Completion::Evicted { keys: Vec::new() })
+        )
+    );
+
+    // Now let the remaining slices of `Lane::Cold` id 1 finish and confirm it returns on
+    // `Lane::Cold`.
+    settle(&mut hosted, 40);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(1), Completion::Evicted { keys: Vec::new() })
+        )
+    );
+}

@@ -54,23 +54,6 @@ use storage::queue::Lane;
 use storage::runtime::{self, Completion, GroupId, OwnerId, Page};
 use storage::{Interest, QueuePair, Signals};
 
-/// Priority lane on which `request` travels in the v4 dual-lane [`QueuePair`].
-///
-/// Bulk maintenance requests (`List`, `Evict`) travel on [`Lane::Cold`] so megabyte-scale cache
-/// listings and bulk evictions never head-of-line block latency-critical online step requests on
-/// [`Lane::Hot`].
-///
-/// `Request::SetTarget` stays on [`Lane::Hot`] in strict FIFO order with `Request::Lease`,
-/// `Request::Reply`, and `Completion::Upcall` so shrink/grow `Completion::Resized` updates never
-/// reorder behind hot-lane upcalls (preserving `BufferPool`'s `ResizeBeforeUpcall` invariant and
-/// preventing stale-capacity `Output::Refused` storms).
-const fn lane_of(request: &runtime::Request) -> Lane {
-    match request {
-        runtime::Request::List | runtime::Request::Evict { .. } => Lane::Cold,
-        _ => Lane::Hot,
-    }
-}
-
 const fn lane_index(lane: Lane) -> usize {
     match lane {
         Lane::Hot => 0,
@@ -187,6 +170,10 @@ pub(super) struct Pair {
     /// optional timeouts a copy's bound is set from: `prefetch_timeout_base`, and
     /// `prefetch_timeout_per_ki_token` for every 1024 tokens it moves ([`Pair::set_bounds`]).
     bounds: (Instant, Option<Duration>, Option<Duration>),
+    /// The submission lane that produced the most recent non-unsolicited completion returned by
+    /// [`Pair::next_completion`], used by callers whose queue spans both lanes (e.g. hot waiting
+    /// `Request::List` vs. cold background `relist_shrunk`) to correlate out-of-order completions.
+    last_completion_lane: Option<Lane>,
 }
 
 /// A written request that takes entries of `owner` away: the positions `[from, to)` of class
@@ -267,12 +254,18 @@ impl Pair {
             given_up: Vec::new(),
             copies: HashMap::new(),
             bounds: (Instant::now(), None, None),
+            last_completion_lane: None,
         }
     }
 
+    /// The lane on which the most recent completion returned by [`Pair::next_completion`] was
+    /// originally submitted (`None` for unsolicited pool messages).
+    pub(super) fn last_completion_lane(&self) -> Option<Lane> {
+        self.last_completion_lane
+    }
+
     fn push_held(&mut self, request: runtime::Request) {
-        let lane = lane_index(lane_of(&request));
-        self.held[lane].push(request);
+        self.held[lane_index(Lane::Hot)].push(request);
     }
 
     fn held_iter(&self) -> impl Iterator<Item = &runtime::Request> {
@@ -481,11 +474,11 @@ impl Pair {
                 .any(|(_, request, _, _)| evict(request))
     }
 
-    /// Whether any unsent `Request::Evict` is still held locally (in the cold queue or waiting
-    /// behind pending stamps).
+    /// Whether any unsent `Request::Evict` is still held locally (in either lane's held queue or
+    /// waiting behind pending stamps).
     pub(super) fn has_held_evicts(&self) -> bool {
         let evict = |request: &runtime::Request| matches!(request, runtime::Request::Evict { .. });
-        self.held[1].iter().any(evict)
+        self.held_iter().any(evict)
             || self
                 .behind_stamps
                 .iter()
@@ -493,19 +486,22 @@ impl Pair {
     }
 
     /// Removes keys matching `cancel` from unsent `Request::Evict` records still held locally in
-    /// the cold queue or behind pending stamps, dropping records whose key list becomes empty.
+    /// either lane's held queue or behind pending stamps, dropping records whose key list becomes
+    /// empty.
     ///
     /// Called when a catalogue listing or commit re-learns live keys so a stale unsent `Evict`
     /// queued before the listing cannot destroy a block `Serving` now considers live.
     pub(super) fn cancel_held_evicts(&mut self, mut cancel: impl FnMut(&storage::Key) -> bool) {
-        self.held[1].retain_mut(|request| {
-            if let runtime::Request::Evict { keys } = request {
-                keys.retain(|key| !cancel(key));
-                !keys.is_empty()
-            } else {
-                true
-            }
-        });
+        for lane_held in &mut self.held {
+            lane_held.retain_mut(|request| {
+                if let runtime::Request::Evict { keys } = request {
+                    keys.retain(|key| !cancel(key));
+                    !keys.is_empty()
+                } else {
+                    true
+                }
+            });
+        }
         self.behind_stamps.retain_mut(|(_, _, request)| {
             if let runtime::Request::Evict { keys } = request {
                 keys.retain(|key| !cancel(key));
@@ -567,8 +563,12 @@ impl Pair {
     /// requests.
     pub(super) fn holds_on(&self, lane: Lane) -> bool {
         match lane {
-            Lane::Hot => !self.held[0].is_empty() || !self.behind_grows.is_empty(),
-            Lane::Cold => !self.held[1].is_empty() || !self.behind_stamps.is_empty(),
+            Lane::Hot => {
+                !self.held[0].is_empty()
+                    || !self.behind_grows.is_empty()
+                    || !self.behind_stamps.is_empty()
+            }
+            Lane::Cold => !self.held[1].is_empty(),
         }
     }
 
@@ -645,14 +645,30 @@ impl Pair {
         self.enqueue(request, owner.zip(group), false);
     }
 
-    /// Submits `keys` for eviction in as few `Request::Evict` batches as the cold ring allows
-    /// (each response at most a quarter of the cold ring, matching [`Pair::submit_grows`]).
-    /// Keeps each chunk behind any pending stamps/grows via [`Pair::submit`].
+    /// Submits a background maintenance request that no online request is waiting on (for example,
+    /// post-shrink catalogue reconciliation `relist_shrunk`) onto [`Lane::Cold`].
+    ///
+    /// Online requests and every request on a waiting causal chain (`Lease`, `SetTarget`,
+    /// continuation/prefix-seed `List`, shortage/reclaim `Evict`) use [`Self::submit`] on
+    /// [`Lane::Hot`], so causal ordering holds naturally within one lane without cross-lane
+    /// backpressure coupling (`HANDOFF.md:494-505`).
+    pub(super) fn submit_cold(&mut self, request: runtime::Request) {
+        debug_assert!(matches!(
+            request,
+            runtime::Request::List | runtime::Request::Evict { .. }
+        ));
+        self.held[lane_index(Lane::Cold)].push(request);
+    }
+
+    /// Submits `keys` for eviction in as few `Request::Evict` batches as the hot ring allows
+    /// (each response at most a quarter of the hot ring, matching [`Pair::submit_grows`]).
+    /// Keeps each chunk behind any pending stamps/grows via [`Pair::submit`] on [`Lane::Hot`] so
+    /// shortage/reclaim evictions are never starved behind background maintenance.
     pub(super) fn submit_evicts(&mut self, keys: Vec<storage::Key>) {
         if keys.is_empty() {
             return;
         }
-        let bound = self.ring_on(Lane::Cold) / 4;
+        let bound = self.ring_on(Lane::Hot) / 4;
         let max_keys = (bound.saturating_sub(64) / KEY).max(1);
         if keys.len() <= max_keys {
             self.submit(runtime::Request::Evict { keys });
@@ -1080,45 +1096,21 @@ impl Pair {
             self.push_held(request);
         }
 
-        // Always flush `Lane::Hot` before `Lane::Cold` so a saturated cold maintenance ring never
-        // head-of-line blocks latency-critical online step traffic. When `Lane::Hot` hits ring or
-        // completion-budget backpressure, `Lane::Cold` holds `Evict` behind `held[Hot]` so
-        // maintenance operations never overtake unposted hot causal predecessors.
-        let hot_backpressured = self.post_lane(Lane::Hot, false)?;
-        self.post_lane(Lane::Cold, hot_backpressured)?;
+        // Always flush `Lane::Hot` before `Lane::Cold` so saturated background maintenance never
+        // head-of-line blocks latency-critical online traffic. Because every request on a waiting
+        // causal chain (`Lease`, `SetTarget`, waiting `List`, shortage/reclaim `Evict`, `Pin`,
+        // `Load`, `Grow`) travels on `Lane::Hot` and background `Lane::Cold` requests pair strictly
+        // by request ID without causal dependencies on `Lane::Hot`, the two lanes flush
+        // independently with zero cross-lane backpressure coupling.
+        self.post_lane(Lane::Hot)?;
+        self.post_lane(Lane::Cold)?;
         Ok(())
     }
 
-    /// Whether `request` on `Lane::Hot` reads a cache key named by an unanswered or queued
-    /// `Request::Evict` on `Lane::Cold` (`self.outstanding` or `self.held[Cold]`, never
-    /// `behind_stamps` which holds evicts submitted *after* earlier stamped hot requests). Because
-    /// the buffer pool serves `Lane::Hot` ahead of `Lane::Cold`, writing such a request onto
-    /// `HotSub` before that `Evict` settles would allow `Load`/`Pin`/`Clone` to overtake the
-    /// eviction on the wire.
-    fn conflicts_with_pending_evict(&self, request: &runtime::Request) -> bool {
-        let has_key = |target: &storage::Key| -> bool {
-            let in_evict = |req: &runtime::Request| match req {
-                runtime::Request::Evict { keys } => keys.contains(target),
-                _ => false,
-            };
-            self.outstanding
-                .values()
-                .any(|(_, req, _, _)| in_evict(req))
-                || self.held[1].iter().any(in_evict)
-        };
-        match request {
-            runtime::Request::Load { keys, .. } | runtime::Request::Pin { keys, .. } => {
-                keys.iter().any(has_key)
-            }
-            runtime::Request::Clone { key, .. } => has_key(key),
-            _ => false,
-        }
-    }
-
-    fn post_lane(&mut self, lane: Lane, hot_backpressured: bool) -> Result<bool, Error> {
+    fn post_lane(&mut self, lane: Lane) -> Result<(), Error> {
         let li = lane_index(lane);
         if self.held[li].is_empty() {
-            return Ok(false);
+            return Ok(());
         }
         let ring = self.ring_on(lane);
         let mut owed: usize = self
@@ -1128,15 +1120,6 @@ impl Pair {
             .map(|&(_, _, bytes, _)| bytes)
             .fold(0, usize::saturating_add);
 
-        let has_pending_evicts = lane == Lane::Hot
-            && (self
-                .outstanding
-                .values()
-                .any(|(_, req, _, _)| matches!(req, runtime::Request::Evict { .. }))
-                || self.held[1]
-                    .iter()
-                    .any(|req| matches!(req, runtime::Request::Evict { .. })));
-
         let mut requests = std::mem::take(&mut self.held[li]).into_iter();
         let mut record = Vec::new();
         let mut posted = Ok(());
@@ -1144,44 +1127,17 @@ impl Pair {
         // reply: a `Reply` or a `Moved` owes nothing of the completion queue, and the pool may
         // wait for it before it responds to the requests outstanding, so it never waits behind
         // one.
-        //
-        // When `Lane::Hot` hit ring or completion-budget backpressure (`hot_backpressured`),
-        // `Evict` on `Lane::Cold` waits behind `held[Hot]` so maintenance operations never
-        // overtake unposted causal hot-lane predecessors (`Lease`, stamped `Release`/`Detach`).
-        // Conversely, a hot `Load`/`Pin`/`Clone` targeting a key in an already-posted unanswered
-        // `Cold` `Evict` waits per-owner without setting `backpressured`, keeping the cross-lane
-        // ordering graph strictly acyclic.
         let mut waiting = false;
-        let mut backpressured = false;
-        let mut evict_blocked_owners: Vec<OwnerId> = Vec::new();
         for request in requests.by_ref() {
             let reply = matches!(
                 request,
                 runtime::Request::Reply { .. } | runtime::Request::Moved { .. }
             );
             let owner = super::types::owner_of(&request);
-            if has_pending_evicts && !reply {
-                let owner_blocked = owner.is_some_and(|o| evict_blocked_owners.contains(&o));
-                if owner_blocked || self.conflicts_with_pending_evict(&request) {
-                    if let Some(o) = owner
-                        && !evict_blocked_owners.contains(&o)
-                    {
-                        evict_blocked_owners.push(o);
-                    }
-                    self.held[li].push(request);
-                    continue;
-                }
-            }
-            let bytes = self.response_bytes(&request);
-            let blocked_by_hot = hot_backpressured
-                && lane == Lane::Cold
-                && matches!(request, runtime::Request::Evict { .. });
-            if blocked_by_hot || (!reply && (waiting || owed.saturating_add(bytes) > ring)) {
+            let bytes = self.response_bytes(lane, &request);
+            if !reply && (waiting || owed.saturating_add(bytes) > ring) {
                 self.held[li].push(request);
                 waiting = true;
-                if !blocked_by_hot {
-                    backpressured = true;
-                }
                 continue;
             }
             record.clear();
@@ -1191,7 +1147,6 @@ impl Pair {
                 Ok(true) => {}
                 Ok(false) => {
                     self.held[li].push(request);
-                    backpressured = true;
                     break;
                 }
                 Err(error) => {
@@ -1226,7 +1181,7 @@ impl Pair {
                 .insert(number, (owner, request, bytes, lane));
         }
         self.held[li].extend(requests);
-        posted.map(|()| backpressured)
+        posted
     }
 
     /// Reads the next completion the scheduler applies, and passes it to the executor first when it
@@ -1255,10 +1210,12 @@ impl Pair {
             let (id, completion) =
                 Completion::decode(&record).map_err(|error| Error::Storage(error.to_string()))?;
             if id.0 == 0 {
+                self.last_completion_lane = None;
                 self.unsolicited(executor, &completion);
                 return Ok(Some((id, None, completion)));
             }
-            let (owner, request) = self.responded(id, &completion)?;
+            let (owner, request, lane) = self.responded(id, &completion)?;
+            self.last_completion_lane = Some(lane);
 
             let forgotten = owner.is_some_and(|owner| !self.owners.contains_key(&owner));
             // A commit's completion, whatever it is, outlives its owner's `Detach`: the machine's
@@ -1311,7 +1268,7 @@ impl Pair {
         &mut self,
         id: runtime::RequestId,
         completion: &Completion,
-    ) -> Result<(Option<OwnerId>, runtime::Request), Error> {
+    ) -> Result<(Option<OwnerId>, runtime::Request, Lane), Error> {
         let item_owner = match completion {
             Completion::Place { owner, .. } => Some(*owner),
             Completion::Shortage { owner, .. } => *owner,
@@ -1323,25 +1280,25 @@ impl Pair {
             let item = self
                 .outstanding
                 .get(&id.0)
-                .and_then(|(_, request, _, _)| item_of(request, owner));
-            if let Some(item) = item {
+                .and_then(|(_, request, _, lane)| item_of(request, owner).map(|req| (req, *lane)));
+            if let Some((item, lane)) = item {
                 left.retain(|of| *of != owner);
                 if left.is_empty() {
                     self.unanswered_items.remove(&id.0);
                     self.outstanding.remove(&id.0);
                 }
-                return Ok((Some(owner), item));
+                return Ok((Some(owner), item, lane));
             }
         }
 
         self.unanswered_items.remove(&id.0);
-        let (owner, request, _, _) = self.outstanding.remove(&id.0).ok_or_else(|| {
+        let (owner, request, _, lane) = self.outstanding.remove(&id.0).ok_or_else(|| {
             Error::Storage(format!(
                 "a completion responds to request {}, which is not outstanding",
                 id.0
             ))
         })?;
-        Ok((owner, request))
+        Ok((owner, request, lane))
     }
 
     /// Passes a completion that gives entries to the executor (or keeps it for its owner's slot).
@@ -1725,8 +1682,8 @@ impl Pair {
 
     /// The most bytes the completion of `request` takes in the completion queue, with its number,
     /// variant and length word, padded, at most a whole ring.
-    fn response_bytes(&self, request: &runtime::Request) -> usize {
-        let ring = self.ring_on(lane_of(request));
+    fn response_bytes(&self, lane: Lane, request: &runtime::Request) -> usize {
+        let ring = self.ring_on(lane);
 
         let fields = match request {
             runtime::Request::Detach { .. }
@@ -2260,9 +2217,9 @@ mod tests {
         let group = GroupId(0);
         let owner = OwnerId(7);
 
-        // Saturate the cold lane until its held queue retains unanswered cold work.
+        // Saturate the cold lane until its held queue retains unanswered background work.
         for _ in 0..8 {
-            pair.submit(runtime::Request::List);
+            pair.submit_cold(runtime::Request::List);
         }
         pair.post().unwrap();
         assert!(
@@ -2604,9 +2561,12 @@ mod tests {
     }
 
     #[test]
-    fn hot_set_target_and_cold_evict_wait_behind_held_hot_requests_under_backpressure() {
+    fn waiting_list_evict_and_set_target_travel_on_hot_lane_in_fifo_while_background_list_uses_cold_lane()
+     {
         // Use a small ring (128 bytes) so hot submissions saturate `HotSub` while leaving `ColdSub`
-        // completely empty, testing cross-lane causal ordering under hot backpressure.
+        // completely empty, verifying that causal requests (`Lease`, `SetTarget`, shortage `Evict`,
+        // waiting `List`) stay in strict FIFO on `Lane::Hot`, while background maintenance
+        // `submit_cold(List)` travels independently on `Lane::Cold`.
         let mut pool = QueuePair::create(128, 1).unwrap();
         let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
         let classes = vec![Some(ClassShape {
@@ -2617,9 +2577,7 @@ mod tests {
         let mut scratch = Vec::new();
         while pool.next_request(&mut scratch).unwrap() {}
 
-        // Fill `HotSub` with `Attach` requests until `held[Hot]` retains a causal predecessor
-        // (`Request::Lease`), while keeping `stamping` / `behind_stamps` empty so the barrier
-        // under test is strictly `post_lane(Lane::Cold)`'s hot-backpressure hold.
+        // Fill `HotSub` with `Attach` requests until `held[Hot]` retains `Request::Lease`.
         for owner in 1..=8 {
             pair.submit(runtime::Request::Attach {
                 owner: OwnerId(owner),
@@ -2633,8 +2591,9 @@ mod tests {
             "HotSub backpressure must leave Lease held on Lane::Hot"
         );
 
-        // Submit `SetTarget` (now on `Lane::Hot` in strict FIFO behind `Lease`) and `Evict` (on
-        // `Lane::Cold`): neither may overtake unposted `held[Hot]` causal predecessors.
+        // Submit waiting `SetTarget`, shortage `Evict`, and continuation `List` via `submit`
+        // (`Lane::Hot` strict FIFO behind `Lease`), plus one background `submit_cold(List)` on
+        // `Lane::Cold`.
         pair.submit(runtime::Request::SetTarget {
             arena: 0,
             bytes: 4096,
@@ -2642,14 +2601,21 @@ mod tests {
         pair.submit(runtime::Request::Evict {
             keys: vec![storage::Key([7u8; 32])],
         });
+        pair.submit(runtime::Request::List);
+        pair.submit_cold(runtime::Request::List);
         pair.post().unwrap();
 
+        // Background `submit_cold(List)` posts immediately on `Lane::Cold` with zero cross-lane
+        // backpressure coupling while `SetTarget`, `Evict`, and waiting `List` stay queued
+        // behind `Lease` on `Lane::Hot`.
         let mut cold_rec = Vec::new();
         assert!(
-            !pool.next_request_on(Lane::Cold, &mut cold_rec).unwrap(),
-            "Cold Evict must not overtake unposted held[Hot] predecessors"
+            pool.next_request_on(Lane::Cold, &mut cold_rec).unwrap(),
+            "background submit_cold(List) must post independently on Lane::Cold"
         );
-        assert!(pair.holds_on(Lane::Cold));
+        let (_, cold_req) = runtime::Request::decode(&cold_rec).unwrap();
+        assert!(matches!(cold_req, runtime::Request::List));
+        assert!(!pool.next_request_on(Lane::Cold, &mut cold_rec).unwrap());
 
         struct NoopExecutor;
         impl Executor for NoopExecutor {
@@ -2666,10 +2632,9 @@ mod tests {
             fn stamp(&self, _: GroupId, _: Vec<runtime::Request>) {}
         }
 
-        // Drain `HotSub` and complete the outstanding hot requests so `held[Hot]` flushes `Lease`
-        // then `SetTarget` in FIFO order on `HotSub`, and `Evict` releases onto `ColdSub`.
+        // Drain `HotSub` and verify `Lease -> SetTarget -> Evict -> List` arrive in exact FIFO
+        // order on `Lane::Hot`.
         let mut hot_seen = Vec::new();
-        let mut cold_seen = Vec::new();
         let executor = NoopExecutor;
         for _ in 0..8 {
             let mut rec = Vec::new();
@@ -2682,25 +2647,21 @@ mod tests {
             }
             while pair.next_completion(&executor).unwrap().is_some() {}
             pair.post().unwrap();
-            while pool.next_request_on(Lane::Hot, &mut rec).unwrap() {
-                let (id, req) = runtime::Request::decode(&rec).unwrap();
-                hot_seen.push(req);
-                let mut comp = Vec::new();
-                runtime::Completion::Done.encode(id, &mut comp);
-                assert!(pool.complete_on(Lane::Hot, &comp).unwrap());
-            }
-            while pool.next_request_on(Lane::Cold, &mut rec).unwrap() {
-                let (_, req) = runtime::Request::decode(&rec).unwrap();
-                cold_seen.push(req);
-            }
-            if !pair.holds_on(Lane::Hot) && !pair.holds_on(Lane::Cold) {
+            if !pair.holds_on(Lane::Hot) {
+                while pool.next_request_on(Lane::Hot, &mut rec).unwrap() {
+                    let (id, req) = runtime::Request::decode(&rec).unwrap();
+                    hot_seen.push(req);
+                    let mut comp = Vec::new();
+                    runtime::Completion::Done.encode(id, &mut comp);
+                    assert!(pool.complete_on(Lane::Hot, &comp).unwrap());
+                }
                 break;
             }
         }
 
         assert!(
             !pair.holds_on(Lane::Hot) && !pair.holds_on(Lane::Cold),
-            "both hot and cold lanes must drain once hot backpressure clears"
+            "both lanes must drain cleanly once hot backpressure clears"
         );
         let lease_pos = hot_seen
             .iter()
@@ -2708,15 +2669,15 @@ mod tests {
         let target_pos = hot_seen
             .iter()
             .position(|req| matches!(req, runtime::Request::SetTarget { .. }));
+        let evict_pos = hot_seen
+            .iter()
+            .position(|req| matches!(req, runtime::Request::Evict { .. }));
+        let list_pos = hot_seen
+            .iter()
+            .position(|req| matches!(req, runtime::Request::List));
         assert!(
-            matches!((lease_pos, target_pos), (Some(l), Some(t)) if l < t),
-            "Lease must strictly precede SetTarget on Lane::Hot: {hot_seen:?}"
+            matches!((lease_pos, target_pos, evict_pos, list_pos), (Some(l), Some(t), Some(e), Some(li)) if l < t && t < e && e < li),
+            "Lease -> SetTarget -> Evict -> waiting List must travel in strict FIFO on Lane::Hot: {hot_seen:?}"
         );
-        assert_eq!(
-            cold_seen.len(),
-            1,
-            "cold Evict must flush after hot drains: {cold_seen:?}"
-        );
-        assert!(matches!(cold_seen[0], runtime::Request::Evict { .. }));
     }
 }

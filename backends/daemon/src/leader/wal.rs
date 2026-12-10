@@ -11,8 +11,9 @@
 //! - soft-fault generation/epoch rollbacks (cleanly terminating streams whose trial tokens
 //!   crossed `emitted_cursor`, and computing checkpoint + sub-block tail recovery for clean
 //!   streams without ever cloning token vectors on the hot path), and
-//! - sticky hard GPU faults (`CUDA_ERROR_ILLEGAL_ADDRESS`), terminating active streams cleanly
-//!   while the respawned worker zero-copy re-imports `ImmutableArena` from `StorageServer`.
+//! - hard GPU faults, which follow the same ordinary engine-loss continuation path so in-flight
+//!   requests resume cleanly on healthy or replacement replicas without terminating unrelated
+//!   replicas.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -234,18 +235,6 @@ impl SoftFaultRecovery {
             .filter(|a| matches!(a, RecoveryAction::RestoreAndRecomputeTail { .. }))
             .count()
     }
-}
-
-/// Complete honest hard-GPU-fault recovery plan produced when an illegal address or sticky CUDA
-/// error poisons the worker's CUDA context.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HardFaultRecovery {
-    pub reason: String,
-    /// In-flight streams cleanly terminated so clients retry cleanly.
-    pub terminated_requests: Vec<RequestId>,
-    /// Whether the respawned `kept` worker binary should zero-copy re-import `WeightStore` and
-    /// `ImmutableArena` from `StorageServer` via `ShareableHandle`.
-    pub reimport_immutable_from_storage_server: bool,
 }
 
 /// Where an active generation request is currently executing on a replica engine.
@@ -826,34 +815,7 @@ impl Wal {
         }
     }
 
-    /// Computes an honest hard-GPU-fault recovery plan (sticky CUDA illegal address / hardware
-    /// fault poisoning the worker context): marks every active in-flight stream for clean error
-    /// termination so clients retry cleanly while the respawned `kept` worker binary zero-copy
-    /// re-imports `WeightStore` + `ImmutableArena` from `StorageServer` via `ShareableHandle`.
-    pub fn plan_hard_fault_recovery(&self, reason: impl Into<String>) -> HardFaultRecovery {
-        let reason = reason.into();
-        let mut state = self.lock();
-        state.active_trial = None;
-        let msg = format!(
-            "stream terminated due to worker hard GPU fault ({reason}); \
-             worker restarting with zero-copy ImmutableArena re-import — retry request"
-        );
-        let mut terminated_requests = Vec::with_capacity(state.entries.len());
-        for (&id, entry) in &state.entries {
-            let mut guard = lock_entry(entry);
-            guard.cursor.terminated_reason = Some(msg.clone());
-            guard.terminated.notify_waiters();
-            terminated_requests.push(id);
-        }
-        HardFaultRecovery {
-            reason,
-            terminated_requests,
-            reimport_immutable_from_storage_server: true,
-        }
-    }
-
-    /// Returns the termination error if `request_id` was terminated by soft-fault or hard-fault
-    /// recovery.
+    /// Returns the termination error if `request_id` was terminated by soft-fault recovery.
     pub fn termination_reason(&self, request_id: RequestId) -> Option<String> {
         let entry = self.lock().entries.get(&request_id).cloned()?;
         lock_entry(&entry).cursor.terminated_reason.clone()
@@ -900,23 +862,6 @@ pub fn requires_soft_fault_recovery(failure: Option<&proto::admin::Failure>) -> 
                 | FailureKind::RolledBack
         )
     )
-}
-
-/// Returns `true` when an engine failure message indicates a sticky hard GPU fault (such as
-/// `CUDA_ERROR_ILLEGAL_ADDRESS` triggered by hardware write-protection or a hardware ECC fault)
-/// that poisons the worker CUDA context and requires worker respawn + zero-copy re-import.
-pub fn is_hard_gpu_fault(reason: &str) -> bool {
-    let lower = reason.to_ascii_lowercase();
-    lower.contains("illegal_address")
-        || lower.contains("illegal memory access")
-        || lower.contains("cuda_error_illegal")
-        || lower.contains("uncorrectable ecc")
-        || lower.contains("hardware stack error")
-        || lower.contains("context is destroyed")
-        || lower.contains("device-side assert")
-        || lower.contains("misaligned address")
-        || lower.contains("sticky gpu fault")
-        || lower.contains("sticky cuda fault")
 }
 
 /// Routes a migrated request's continuation to the next serving replica target.
@@ -966,8 +911,9 @@ pub struct Target {
 /// transparently across engine boundaries.
 pub struct Migrator {
     hold: Arc<RequestHold>,
-    /// The deployment's replicas, through whose routing a request a loss or a handoff moves
-    /// continues ([`Router::route`]); a migrator outlives no deployment it serves.
+    /// The deployment's replicas, through whose routing every migrated request's continuation
+    /// selects its target replica (`Drain`, `Transfer`, `Loss`, and `Handoff`, [`Router::route`]);
+    /// a migrator outlives no deployment it serves.
     routes: Option<Weak<dyn Router>>,
     /// Migrations caused by losses or failed transfers a request survives, updated in place when
     /// `migration_config.max_migrations` changes (`Effect::Step`).
@@ -984,8 +930,8 @@ pub struct Migrator {
 
 impl Migrator {
     /// A migrator that submits through `hold`, under which a request survives
-    /// `max_migrations` migrations caused by losses or failed transfers, and that routes the
-    /// continuations of losses and handoffs over the deployment's replicas `routes`.
+    /// `max_migrations` migrations caused by losses or failed transfers, and that routes every
+    /// migration continuation over the deployment's replicas `routes`.
     pub(crate) fn new(
         hold: Arc<RequestHold>,
         max_migrations: u32,
@@ -1799,16 +1745,67 @@ impl RequestEvents {
                 self.counted + 1
             )));
         }
-        let epoch_before = self
-            .routes
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .map_or(0, |routes| routes.program_epoch());
-        let (client, continuation, scheduler, routed) =
-            match cause {
+        let previous_epoch = (cause == MigrationCause::Drain).then_some(migration.epoch);
+        let (epoch_before, client, continuation, scheduler, routed) = match &self.routes {
+            // Unified continuation path for every deployment-backed request (`Drain`, `Transfer`,
+            // `Loss`, and `Handoff`): always select the target replica via `Router::route` so
+            // scale-up epoch switches (e.g. 1 -> 4 replicas) and failed transfers spread across
+            // every target replica's real free capacity instead of piling onto the old hold.
+            Some(routes_weak) => {
+                let routes = routes_weak.upgrade().ok_or_else(|| {
+                    failed(
+                        "the request could not migrate: the deployment serves no more".to_owned(),
+                    )
+                })?;
+                let epoch_before = routes.program_epoch();
+                let kept_on_old = previous_epoch.and_then(|epoch| hold.kept(epoch));
+                let named = match cause {
+                    MigrationCause::Handoff => lock_entry(&self.entry).decode,
+                    MigrationCause::Drain | MigrationCause::Transfer | MigrationCause::Loss => None,
+                };
+                let mut continuation = continuation(
+                    &mut record,
+                    &migration,
+                    kept_on_old.clone(),
+                    migration.provenance,
+                    num_computed_tokens,
+                );
+                let target = routes
+                    .route(&continuation, named)
+                    .await
+                    .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
+                drop(routes);
+                let transfer = target.decode.is_some();
+                if let Request::Generation(record) = &mut record {
+                    record.transfer = transfer;
+                }
+                if let Request::Generation(submitted) = &mut continuation {
+                    submitted.transfer = transfer;
+                }
+                let (client, target_kept) = target
+                    .first
+                    .hold
+                    .ready(previous_epoch)
+                    .await
+                    .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
+                if kept_on_old.is_none()
+                    && let Some(seeds) = target_kept.and_then(|kept| kept.prefix_seeds)
+                {
+                    if let Request::Generation(record) = &mut record {
+                        record.cache.state_seeds = seeds.clone();
+                        record.cache.write = false;
+                    }
+                    if let Request::Generation(submitted) = &mut continuation {
+                        submitted.cache.state_seeds = seeds;
+                        submitted.cache.write = false;
+                    }
+                }
+                let scheduler = Some(target.first.scheduler);
+                (epoch_before, client, continuation, scheduler, Some(target))
+            }
+            // Standalone single-hold `Migrator` without a deployment `Router` (unit tests only).
+            None => match cause {
                 MigrationCause::Drain | MigrationCause::Transfer => {
-                    let previous_epoch =
-                        (cause == MigrationCause::Drain).then_some(migration.epoch);
                     let (client, kept) = hold.ready(previous_epoch).await.map_err(|error| {
                         failed(format!("the request could not migrate: {error}"))
                     })?;
@@ -1819,48 +1816,15 @@ impl RequestEvents {
                         migration.provenance,
                         num_computed_tokens,
                     );
-                    (client, continuation, None, None)
+                    (0, client, continuation, None, None)
                 }
                 MigrationCause::Loss | MigrationCause::Handoff => {
-                    let named = match cause {
-                        MigrationCause::Handoff => lock_entry(&self.entry).decode,
-                        _ => None,
-                    };
-                    let mut continuation = continuation(
-                        &mut record,
-                        &migration,
-                        None,
-                        migration.provenance,
-                        num_computed_tokens,
-                    );
-                    let routes = self
-                        .routes
-                        .as_ref()
-                        .and_then(Weak::upgrade)
-                        .ok_or_else(|| {
-                            failed(
-                                "the request could not migrate: the deployment serves no more"
-                                    .to_owned(),
-                            )
-                        })?;
-                    let target = routes.route(&continuation, named).await.map_err(|error| {
-                        failed(format!("the request could not migrate: {error}"))
-                    })?;
-                    drop(routes);
-                    let transfer = target.decode.is_some();
-                    if let Request::Generation(record) = &mut record {
-                        record.transfer = transfer;
-                    }
-                    if let Request::Generation(submitted) = &mut continuation {
-                        submitted.transfer = transfer;
-                    }
-                    let (client, _) = target.first.hold.ready(None).await.map_err(|error| {
-                        failed(format!("the request could not migrate: {error}"))
-                    })?;
-                    let scheduler = Some(target.first.scheduler);
-                    (client, continuation, scheduler, Some(target))
+                    return Err(failed(
+                        "the request could not migrate: the deployment serves no more".to_owned(),
+                    ));
                 }
-            };
+            },
+        };
         let (stream, accepted_scheduler) = client
             .submit(continuation, scheduler)
             .await

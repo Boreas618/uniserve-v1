@@ -314,27 +314,6 @@ fn trial_commit_promotes_accumulated_full_blocks_to_committed() {
     assert!(!cursor.trial_tainted);
 }
 
-#[test]
-fn hard_gpu_fault_terminates_all_streams_and_requests_zero_copy_reimport() {
-    let wal = Wal::new();
-    wal.open_request(RequestId(1), vec![1, 2, 3], Vec::new(), 64, 64);
-    wal.open_request(RequestId(2), vec![4, 5, 6], Vec::new(), 64, 64);
-
-    assert!(is_hard_gpu_fault(
-        "the engine failed: CUDA_ERROR_ILLEGAL_ADDRESS on device 0"
-    ));
-    assert!(is_hard_gpu_fault(
-        "an illegal memory access was encountered"
-    ));
-    assert!(!is_hard_gpu_fault("request cancelled by client"));
-
-    let plan = wal.plan_hard_fault_recovery("CUDA_ERROR_ILLEGAL_ADDRESS");
-    assert!(plan.reimport_immutable_from_storage_server);
-    assert_eq!(plan.terminated_requests, vec![RequestId(1), RequestId(2)]);
-    assert!(wal.termination_reason(RequestId(1)).is_some());
-    assert!(wal.termination_reason(RequestId(2)).is_some());
-}
-
 #[tokio::test]
 async fn a_drained_engines_request_continues_on_the_next_engine() {
     let hold = Arc::new(RequestHold::new());
@@ -1561,4 +1540,490 @@ async fn soft_fault_recovery_actively_wakes_blocked_stream_without_engine_frame(
     let _ = done_tx.send(());
     client.detach();
     let _ = engine_thread.join();
+}
+
+/// Reproducing test for `Drain` and `Transfer` replica re-selection (`HANDOFF.md:192-200`):
+/// When a single draining replica (`DEP4`) scales up to multiple target replicas (`DP4`), `Drain`
+/// and `Transfer` continuations must route through `Router::route` according to each target
+/// replica's real free capacity (preserving `in_flight = keep` `StateSeeds` on `Drain`) instead
+/// of piling every migrating request onto the old replica's `hold` (`Target 0`).
+#[tokio::test]
+async fn drain_and_transfer_reselect_replica_via_router_instead_of_piling_onto_old_hold() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PickingRouter {
+        target_hold: Arc<RequestHold>,
+        routed_calls: AtomicUsize,
+    }
+
+    impl Router for PickingRouter {
+        fn route<'a>(
+            &'a self,
+            _request: &'a Request,
+            named: Option<(u32, u32)>,
+        ) -> Pin<Box<dyn Future<Output = Result<Target, SubmitError>> + Send + 'a>> {
+            assert_eq!(
+                named, None,
+                "Drain and Transfer migrations must re-route freshly without stale named slot"
+            );
+            self.routed_calls.fetch_add(1, Ordering::SeqCst);
+            let hold = Arc::clone(&self.target_hold);
+            Box::pin(async move {
+                Ok(Target {
+                    first: Next {
+                        replica: 1,
+                        scheduler: 0,
+                        hold,
+                    },
+                    decode: None,
+                })
+            })
+        }
+    }
+
+    for cause in [MigrationCause::Drain, MigrationCause::Transfer] {
+        let hold_0 = Arc::new(RequestHold::new());
+        let hold_1 = Arc::new(RequestHold::new());
+
+        let (source, _) = scripted_client(1, move |_| {
+            let mut out = vec![scheduling()];
+            for i in 0..3u32 {
+                out.push(Event::TextToken {
+                    id: u32::from(b'a') + i,
+                    logprob: None,
+                });
+            }
+            out.push(migratable(cause, 1, &[]));
+            out
+        });
+        let source = Arc::new(source);
+        hold_0.set_target(HoldTarget::Engine(Arc::clone(&source)));
+
+        // Target 0 sits behind `hold_0` (simulating `make_whole` redirecting old replica 0's hold
+        // to target 0, which has no spare capacity); Target 1 sits behind `hold_1` (chosen by
+        // `Router::route` based on real free capacity).
+        let (target_0, target_0_rx) = scripted_client(2, |_| Vec::new());
+        let target_0 = Arc::new(target_0);
+        let (target_1, target_1_rx) = scripted_client(2, |arrival| {
+            let Arrival::Submitted(Request::Generation(gen_req)) = arrival else {
+                panic!("expected submitted generation continuation");
+            };
+            let emitted = gen_req.generated_token_ids.len() as u32;
+            let mut out = Vec::new();
+            for i in emitted..8u32 {
+                out.push(Event::TextToken {
+                    id: u32::from(b'a') + i,
+                    logprob: None,
+                });
+            }
+            out.push(Event::Finished {
+                reason: proto::request::FinishReason::Stop,
+                stop_reason: None,
+                prompt_tokens: 4,
+                completion_tokens: 8,
+            });
+            out
+        });
+        let target_1 = Arc::new(target_1);
+
+        let router = Arc::new(PickingRouter {
+            target_hold: Arc::clone(&hold_1),
+            routed_calls: AtomicUsize::new(0),
+        });
+        let router_weak = Arc::downgrade(&router) as std::sync::Weak<dyn Router>;
+        let migrator = Migrator::new(Arc::clone(&hold_0), 2, Some(router_weak));
+        let (mut events, _) = migrator
+            .submit(Request::Generation(Box::new(request(8))), None, None)
+            .await
+            .unwrap();
+
+        let mut received = Vec::new();
+        while received.len() < 3 {
+            match events.recv().await {
+                Some(Event::TextToken { id, .. }) => received.push(id),
+                Some(Event::Scheduled { .. }) => {}
+                other => panic!("unexpected event before {cause:?}: {other:?}"),
+            }
+        }
+
+        if cause == MigrationCause::Drain {
+            hold_0.keep(StateSeeds {
+                epoch: 1,
+                prefix_seeds: Some(vec![[7u8; 32], [11u8; 32]]),
+            });
+        }
+        hold_0.set_target(HoldTarget::Engine(Arc::clone(&target_0)));
+        hold_1.set_target(HoldTarget::Engine(Arc::clone(&target_1)));
+
+        let finished = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Some(Event::TextToken { id, .. }) => received.push(id),
+                    Some(event @ Event::Finished { .. }) => break event,
+                    Some(Event::Scheduled { .. }) => {}
+                    other => panic!("unexpected event after {cause:?}: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("continuation timed out (piled onto full Target 0 instead of re-routing)");
+
+        assert_eq!(
+            router.routed_calls.load(Ordering::SeqCst),
+            1,
+            "{cause:?} must re-select replica via Router::route instead of using old hold"
+        );
+        assert!(
+            target_0_rx.submitted.try_recv().is_err(),
+            "old hold's Target 0 must receive 0 requests when Router picks Target 1 ({cause:?})"
+        );
+        let gen_req = target_1_rx
+            .submitted
+            .try_recv()
+            .expect("Router-selected Target 1 must receive continuation");
+        if cause == MigrationCause::Drain {
+            assert_eq!(gen_req.cache().state_seeds, vec![[7u8; 32], [11u8; 32]]);
+            assert!(!gen_req.cache().write);
+        }
+        assert_eq!(
+            received,
+            (0..8u32).map(|i| u32::from(b'a') + i).collect::<Vec<_>>()
+        );
+        assert!(matches!(
+            finished,
+            Event::Finished {
+                completion_tokens: 8,
+                ..
+            }
+        ));
+    }
+}
+
+/// Reproducing test for GPU hard fault continuation (`HANDOFF.md:355-372`):
+/// Two replicas each serve a request. Replica 0 fails with `CUDA_ERROR_ILLEGAL_ADDRESS` (a hard
+/// GPU fault). Neither replica's request may be terminated: Replica 1's request finishes cleanly
+/// unaffected, and Replica 0's request migrates via ordinary `Loss` continuation onto Replica 1
+/// and finishes with complete, non-duplicated tokens.
+#[tokio::test(flavor = "multi_thread")]
+async fn hard_gpu_fault_on_one_replica_continues_in_flight_requests_without_affecting_other_replica()
+ {
+    use std::os::unix::net::UnixStream;
+
+    use proto::request::wire::{self, from_engine, to_engine};
+    use service::Connection;
+
+    // Serve a live test process socket so `EngineClient` proves engine 1's process stopped on
+    // fault before continuing in-flight requests via ordinary `Loss` migration.
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+
+    // Replica 0: accepts one request, emits Scheduled + 3 tokens, then suffers a hard GPU fault
+    // (`EngineState::Failed("CUDA_ERROR_ILLEGAL_ADDRESS")` + socket close).
+    let (daemon_sock0, engine_sock0) = UnixStream::pair().unwrap();
+    let mut engine0 = Connection::new(engine_sock0).unwrap();
+    let client0 = Arc::new(
+        crate::engine::client::EngineClient::new(
+            Connection::new(daemon_sock0.try_clone().unwrap()).unwrap(),
+            Connection::new(daemon_sock0).unwrap(),
+            1,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::engine::client::EngineProcess {
+                engine: 1,
+                processes: crate::engine::ProcessSocket::new(
+                    supervision.endpoint.clone(),
+                    "test".to_owned(),
+                ),
+                control: None,
+            },
+        )
+        .unwrap(),
+    );
+
+    let (fault_trigger_tx, fault_trigger_rx) = std::sync::mpsc::channel::<()>();
+    let engine0_thread = std::thread::spawn(move || {
+        let msg: wire::ToEngine = engine0.recv_next().unwrap();
+        let submit = match msg.kind {
+            Some(to_engine::Kind::Submit(submit)) => submit,
+            other => panic!("unexpected frame on replica 0: {other:?}"),
+        };
+        let req_id = submit.requests[0].id;
+        engine0
+            .deliver(&wire::FromEngine {
+                kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                    request: req_id,
+                    scheduler: 0,
+                    engine_request: 101,
+                })),
+            })
+            .unwrap();
+        let send_ev = |conn: &mut Connection, event: Event| {
+            let (wire_ev, _) = event.to_wire(RequestId(req_id));
+            conn.deliver(&wire::FromEngine {
+                kind: Some(from_engine::Kind::Events(wire::Events {
+                    events: vec![wire_ev],
+                })),
+            })
+            .unwrap();
+        };
+        send_ev(&mut engine0, scheduling());
+        for i in 0..3u32 {
+            send_ev(
+                &mut engine0,
+                Event::TextToken {
+                    id: u32::from(b'a') + i,
+                    logprob: None,
+                },
+            );
+        }
+        // Wait until both streams are active and have emitted initial tokens, then emit a hard
+        // GPU fault state frame and drop the connection (triggering `watch_engine` + `Loss`).
+        let _ = fault_trigger_rx.recv();
+        let _ = engine0.deliver(&wire::FromEngine {
+            kind: Some(from_engine::Kind::State(wire::State {
+                state: wire::EngineState::Failed as i32,
+                error: "CUDA_ERROR_ILLEGAL_ADDRESS: an illegal memory access was encountered"
+                    .to_owned(),
+                ..Default::default()
+            })),
+        });
+        drop(engine0);
+    });
+
+    // Replica 1: healthy replica that serves Request B (5 tokens) AND accepts Request A's `Loss`
+    // continuation (completing tokens 3..8) plus answers `Route` queries.
+    let (daemon_sock1, engine_sock1) = UnixStream::pair().unwrap();
+    let mut engine1 = Connection::new(engine_sock1).unwrap();
+    let client1 = Arc::new(
+        crate::engine::client::EngineClient::new(
+            Connection::new(daemon_sock1.try_clone().unwrap()).unwrap(),
+            Connection::new(daemon_sock1).unwrap(),
+            1,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::engine::client::EngineProcess {
+                engine: 2,
+                processes: crate::engine::ProcessSocket::new(
+                    supervision.endpoint.clone(),
+                    "test".to_owned(),
+                ),
+                control: None,
+            },
+        )
+        .unwrap(),
+    );
+
+    let (finish_b_tx, finish_b_rx) = std::sync::mpsc::channel::<()>();
+    let engine1_thread = std::thread::spawn(move || {
+        let mut next_id = 200u64;
+        let mut req_b_id = None;
+        while let Ok(msg) = engine1.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Route(route)),
+                })) => {
+                    let _ = engine1.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Operated(wire::Operated {
+                            id: route.id,
+                            error: String::new(),
+                            reports: Some(wire::operated::Reports::Routed(wire::Routed {
+                                prefill_slot: Some(0),
+                                decode_slot: Some(0),
+                            })),
+                        })),
+                    });
+                }
+                Some(to_engine::Kind::Submit(submit)) => {
+                    let item = &submit.requests[0];
+                    let req_id = item.id;
+                    let engine_req = next_id;
+                    next_id += 1;
+                    let _ = engine1.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                            request: req_id,
+                            scheduler: 0,
+                            engine_request: engine_req,
+                        })),
+                    });
+                    let decoded = Request::from_wire(item.clone()).unwrap();
+                    let Request::Generation(gen_req) = decoded else {
+                        panic!("expected generation request on replica 1");
+                    };
+                    let emitted = gen_req.generated_token_ids.len() as u32;
+                    let send_ev = |conn: &mut Connection, to: u64, ev: Event| {
+                        let (wire_ev, _) = ev.to_wire(RequestId(to));
+                        let _ = conn.deliver(&wire::FromEngine {
+                            kind: Some(from_engine::Kind::Events(wire::Events {
+                                events: vec![wire_ev],
+                            })),
+                        });
+                    };
+                    if emitted == 0 {
+                        // Request B (healthy replica): emit Scheduled + 2 tokens, wait for
+                        // Replica 0's hard fault to fire, then finish tokens 2..5.
+                        req_b_id = Some(req_id);
+                        send_ev(&mut engine1, req_id, scheduling());
+                        for i in 0..2u32 {
+                            send_ev(
+                                &mut engine1,
+                                req_id,
+                                Event::TextToken {
+                                    id: u32::from(b'k') + i,
+                                    logprob: None,
+                                },
+                            );
+                        }
+                    } else {
+                        // Request A's `Loss` continuation: finish remaining tokens 3..8 and also
+                        // release Request B's remaining tokens 2..5!
+                        for i in emitted..8u32 {
+                            send_ev(
+                                &mut engine1,
+                                req_id,
+                                Event::TextToken {
+                                    id: u32::from(b'a') + i,
+                                    logprob: None,
+                                },
+                            );
+                        }
+                        send_ev(
+                            &mut engine1,
+                            req_id,
+                            Event::Finished {
+                                reason: proto::request::FinishReason::Stop,
+                                stop_reason: None,
+                                prompt_tokens: 4,
+                                completion_tokens: 8,
+                            },
+                        );
+                        if let Some(b_id) = req_b_id.take() {
+                            let _ = finish_b_rx.recv_timeout(Duration::from_secs(2));
+                            for i in 2..5u32 {
+                                send_ev(
+                                    &mut engine1,
+                                    b_id,
+                                    Event::TextToken {
+                                        id: u32::from(b'k') + i,
+                                        logprob: None,
+                                    },
+                                );
+                            }
+                            send_ev(
+                                &mut engine1,
+                                b_id,
+                                Event::Finished {
+                                    reason: proto::request::FinishReason::Stop,
+                                    stop_reason: None,
+                                    prompt_tokens: 4,
+                                    completion_tokens: 5,
+                                },
+                            );
+                        }
+                    }
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Shutdown(_)),
+                })) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let leader = crate::test_support::leader_over(
+        "hard-fault-model".into(),
+        vec![Arc::clone(&client0), Arc::clone(&client1)],
+    );
+
+    let (mut stream_a, _) = leader.replicas()[0]
+        .submit(Request::Generation(Box::new(request(8))), None, None)
+        .await
+        .unwrap();
+    let (mut stream_b, _) = leader.replicas()[1]
+        .submit(Request::Generation(Box::new(request(5))), None, None)
+        .await
+        .unwrap();
+
+    // Receive initial tokens on both replicas before Replica 0 faults.
+    let mut tokens_a = Vec::new();
+    while tokens_a.len() < 3 {
+        match stream_a.recv().await {
+            Some(Event::TextToken { id, .. }) => tokens_a.push(id),
+            Some(Event::Scheduled { .. }) => {}
+            other => panic!("unexpected initial event on stream A: {other:?}"),
+        }
+    }
+    let mut tokens_b = Vec::new();
+    while tokens_b.len() < 2 {
+        match stream_b.recv().await {
+            Some(Event::TextToken { id, .. }) => tokens_b.push(id),
+            Some(Event::Scheduled { .. }) => {}
+            other => panic!("unexpected initial event on stream B: {other:?}"),
+        }
+    }
+
+    // Trigger hard GPU fault on Replica 0; watch_engine observes EngineState::Failed with
+    // CUDA_ERROR_ILLEGAL_ADDRESS.
+    fault_trigger_tx.send(()).unwrap();
+    let _ = finish_b_tx.send(());
+
+    // Stream A must migrate onto Replica 1 and complete all 8 tokens cleanly (no Error!).
+    let fin_a = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match stream_a.recv().await {
+                Some(Event::TextToken { id, .. }) => tokens_a.push(id),
+                Some(event @ Event::Finished { .. }) => break event,
+                Some(Event::Scheduled { .. }) => {}
+                other => panic!("stream A must continue across hard GPU fault, got: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("stream A timed out waiting to continue after hard GPU fault");
+
+    // Stream B on healthy Replica 1 must complete all 5 tokens completely unaffected!
+    let fin_b = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match stream_b.recv().await {
+                Some(Event::TextToken { id, .. }) => tokens_b.push(id),
+                Some(event @ Event::Finished { .. }) => break event,
+                Some(Event::Scheduled { .. }) => {}
+                other => panic!(
+                    "healthy stream B must stay unaffected by Replica 0 fault, got: {other:?}"
+                ),
+            }
+        }
+    })
+    .await
+    .expect("stream B timed out");
+
+    assert_eq!(
+        tokens_a,
+        (0..8u32).map(|i| u32::from(b'a') + i).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        tokens_b,
+        (0..5u32).map(|i| u32::from(b'k') + i).collect::<Vec<_>>()
+    );
+    assert!(matches!(
+        fin_a,
+        Event::Finished {
+            completion_tokens: 8,
+            ..
+        }
+    ));
+    assert!(matches!(
+        fin_b,
+        Event::Finished {
+            completion_tokens: 5,
+            ..
+        }
+    ));
+
+    client0.detach();
+    client1.detach();
+    let _ = engine0_thread.join();
+    let _ = engine1_thread.join();
 }
