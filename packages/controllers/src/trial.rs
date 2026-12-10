@@ -412,6 +412,7 @@ mod tests {
             window: Some(Duration::from_secs(30)),
             metrics: [("departed_tokens_total".to_owned(), 0.0)].into(),
             target_lost: TargetLost::Relaunch,
+            period: Duration::from_secs(5),
         };
         assert_eq!(stated.check(), Ok(()));
 

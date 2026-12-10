@@ -238,7 +238,7 @@ use schedules::hierarchical::{
 
 fn main() {
     qwen3::register();
-    register(Division::role());
+    register(Division::role(0.5));
     register_child(PREFILL, Arrival::default());
     register_child(DECODE, Arrival::default());
 }
@@ -256,7 +256,7 @@ use schedules::shortest_first::ShortestFirst;
 
 fn main() {
     qwen3::register();
-    register(Division::role());
+    register(Division::role(0.5));
     register_child(PREFILL, ShortestFirst);
     register_child(DECODE, Arrival::default());
 }
@@ -273,7 +273,7 @@ use schedules::hierarchical::{
 fn main() {
     qwen3::register();
     chunked_rms_norm::register(1024);
-    register(Division::role());
+    register(Division::role(0.5));
     register_child(PREFILL, Arrival::default());
     register_child(DECODE, Arrival::default());
 }

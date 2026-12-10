@@ -2,7 +2,7 @@
 //!
 //! - [`arena`]: shared [`ArenaState`] trait, [`ArenaTable`] lazy per-arena initialization and
 //!   capacity sync, and aligned slot sizing.
-//! - [`slab`]: built-in 2 MiB cell slab allocator (`Slabs`).
+//! - [`slab`]: built-in dynamic-granularity cell slab allocator (`Slabs`).
 //! - [`bands`]: dual-frontier two-band storage allocator (`Bands`).
 
 pub mod arena;
@@ -11,4 +11,4 @@ pub mod slab;
 
 pub use arena::{ArenaState, ArenaTable, aligned_size, demand_size};
 pub use bands::Bands;
-pub use slab::{SLAB, Slabs};
+pub use slab::Slabs;

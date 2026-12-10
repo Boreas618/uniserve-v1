@@ -1,5 +1,5 @@
-//! Slabs: an allocator that cuts each arena into cells of whole 2 MiB slabs and gives each run of
-//! cells pages of one size (Bonwick's slab allocator, 1994).
+//! Slabs: an allocator that cuts each arena into cells of whole [`Arena::granularity`] slabs and
+//! gives each run of cells pages of one size (Bonwick's slab allocator, 1994).
 //!
 //! An arena's cell is the fewest slabs side by side, from those its largest page's slot needs,
 //! whose bytes every page slot of the arena ([`Arena::pages`]) divides to within 1/64. A run of
@@ -52,7 +52,7 @@
 //! run there takes none in its vacant slots; each is given up once its last page left.
 //!
 //! The first time it names an arena, the allocator reads the pages the base already holds there
-//! ([`allocator::held`]): a page that lies where a run of its size would hold it joins that run,
+//! ([`hlse::allocator::held`]): a page that lies where a run of its size would hold it joins that run,
 //! and any other page keeps every cell it overlaps out of use until it leaves. It records each
 //! page as the base delivers it, so learning an arena another epoch filled costs each batch of
 //! pages the base delivers its own share of the call's budget, never the whole arena's at once.
@@ -83,7 +83,7 @@
 //! cells (a size's tree of maxima doubles); a migration ranks the windows of the arena's cells,
 //! and `room` counts the cells a compaction can empty by one pass over the runs: work that grows
 //! with the arena, which the base gives a call fuel for by the arena's granules
-//! ([`allocator::GRANULARITY`], one per slab, so at least one per cell). The base gives that fuel
+//! ([`Arena::granularity`], one per slab, so at least one per cell). The base gives that fuel
 //! to the first call that names an arena at its bytes, so each call brings the index of every
 //! arena it names up to date before anything else, whether or not it then places there. Through
 //! the built-in packages' module a call that rebuilds them over 16,385 cells of three page sizes
@@ -93,7 +93,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use hlse::allocator::{self, Allocator, Arena, Demand, Fit, Move, Page, Room, Vacancy};
+use hlse::allocator::{Allocator, Arena, Demand, Fit, Move, Page, Room, Vacancy};
 use hlse::request::RequestId;
 
 mod index;
@@ -104,15 +104,6 @@ use index::{
 };
 
 use crate::arena::{ArenaState, ArenaTable, aligned_size};
-
-/// Bytes of a slab: the driver's allocation granularity on Hopper and Blackwell, so a slab is
-/// also the quantum the arena grows and shrinks by when the device's quota changes, and the
-/// granule a call is given fuel for the arena's indexes by. A cell is a whole number of slabs.
-pub const SLAB: u64 = allocator::GRANULARITY;
-
-/// Recurrent-state checkpoint interval used by the `builtins` WASM package entry point until
-/// `packages/builtins` adopts explicit configuration.
-pub const DEFAULT_CHECKPOINT_INTERVAL: u32 = 256;
 
 /// One arena as the allocator records it.
 #[derive(Debug)]
@@ -147,15 +138,19 @@ struct Mirror {
     fixed_pinned: BTreeSet<u64>,
     /// Total live page bytes currently held in this arena (runs + `pinned`), maintained in O(1).
     held_bytes: u64,
-    /// The bytes of a cell ([`cell_of`]), fixed when the arena is first named.
+    /// The bytes of a cell ([`cell_of`]), fixed once the arena has a descriptor or non-zero size.
     unit: u64,
+    /// Whether `unit` has been settled from a host descriptor (`granularity > 0` or declared
+    /// `pages`) or non-zero capacity/held pages, distinguishing an explicit `granularity == 1`
+    /// from an empty zero-capacity placeholder awaiting its first real descriptor.
+    unit_settled: bool,
     /// The cells of the closed runs ([`Run::closing`]), free once their moves ended.
     closing: usize,
 }
 
 impl Mirror {
     /// An arena of `bytes` bytes in which the base holds `held`, which come by offset
-    /// ([`allocator::held`]) and are recorded as they come.
+    /// ([`hlse::allocator::held`]) and are recorded as they come.
     /// Its cells are `unit` bytes ([`cell_of`]), and `pages` lists the `(bytes, align)` pairs the
     /// base declared for the arena ([`Arena::pages`]) so held pages rebuild runs at their exact
     /// aligned slot sizes.
@@ -163,10 +158,11 @@ impl Mirror {
         arena: u32,
         bytes: u64,
         unit: u64,
+        unit_settled: bool,
         pages: &[(u64, u64)],
         held: impl IntoIterator<Item = Page>,
     ) -> Self {
-        let count = (bytes / unit) as usize;
+        let count = usize::try_from(bytes / unit).unwrap_or(usize::MAX);
         let mut free = vec![0; count.div_ceil(64)];
         for (word, bits) in free.iter_mut().enumerate() {
             *bits = bits_in(word, &(0..count));
@@ -185,10 +181,14 @@ impl Mirror {
             fixed_pinned: BTreeSet::new(),
             held_bytes: 0,
             unit,
+            unit_settled,
             closing: 0,
         };
         for page in held {
             mirror.adopt(page, pages);
+        }
+        if !mirror.pinned.is_empty() || !mirror.classes.is_empty() {
+            mirror.unit_settled = true;
         }
 
         mirror
@@ -199,7 +199,7 @@ impl Mirror {
     /// (a bound) keeps the runs and held pages past the end, which take no new page and are given
     /// up as their last page leaves ([`Self::trim`]).
     fn resize(&mut self, bytes: u64) {
-        let count = (bytes / self.unit) as usize;
+        let count = usize::try_from(bytes / self.unit).unwrap_or(usize::MAX);
         let before = self.end;
         self.end = count;
         self.limit_bytes = bytes;
@@ -1163,14 +1163,23 @@ impl ArenaState for Mirror {
         arena: u32,
         bytes: u64,
         pages: &[(u64, u64)],
+        granularity: u64,
         held: impl IntoIterator<Item = Page>,
     ) -> Self {
-        let unit = cell_of(pages);
-        Self::new(arena, bytes, unit, pages, held)
+        let has_descriptor = granularity > 0 || pages.iter().any(|&(b, _)| b > 0);
+        let unit = cell_of(pages, granularity, bytes);
+        let unit_settled = has_descriptor || bytes > 0;
+        Self::new(arena, bytes, unit, unit_settled, pages, held)
     }
 
-    fn sync(&mut self, bytes: u64) {
-        if self.limit_bytes != bytes || self.end != (bytes / self.unit) as usize {
+    fn sync(&mut self, bytes: u64, pages: &[(u64, u64)], granularity: u64) {
+        let has_descriptor = granularity > 0 || pages.iter().any(|&(b, _)| b > 0);
+        if !self.unit_settled && (has_descriptor || bytes > 0) {
+            self.unit = cell_of(pages, granularity, bytes);
+            self.unit_settled = true;
+        }
+        let target_end = usize::try_from(bytes / self.unit).unwrap_or(usize::MAX);
+        if self.limit_bytes != bytes || self.end != target_end {
             self.resize(bytes);
         }
     }

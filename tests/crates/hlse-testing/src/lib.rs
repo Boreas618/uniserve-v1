@@ -598,7 +598,7 @@ impl Scheduler for Base {
     }
 
     fn held(&self, arena: u32, from: u64) -> Vec<Page> {
-        // The pages are stated in any order and served by offset, a batch at a time.
+        // The pages are stated in any order and served sorted by offset.
         let mut pages: Vec<Page> = self
             .held
             .iter()
@@ -606,7 +606,6 @@ impl Scheduler for Base {
             .copied()
             .collect();
         pages.sort_unstable();
-        pages.truncate(hlse::allocator::FETCH_MAX_PAGES);
 
         pages
     }
