@@ -1,34 +1,14 @@
 //! Positioned reads of a checkpoint's shards into host memory.
 //!
 //! A load copies each weight's bytes out of the shards: a tensor whole, the rows of a tensor a
-//! rank holds a slice of, or a slice of each of hundreds of experts stacked into one weight. The
-//! copy costs what the storage costs, so a weight's byte ranges are read the way a parallel
-//! filesystem delivers its bandwidth: as few large positioned reads (`pread(2)`) as the ranges
-//! allow, several in flight at once.
-//!
-//! - **Coalesced.** Consecutive ranges of one shard whose gap is at most [`GAP`] bytes are read
-//!   as one range, the gap included, and their bytes are then copied out of it: a column slice of
-//!   every row of a matrix is one read of the matrix rather than a read per row. A read of the
-//!   gap costs less than the fixed cost of another request when the gap is at most what the
-//!   storage transfers in that fixed cost (about 1 MiB at the 6 GB/s a single stream of the
-//!   deployment's Lustre delivers).
-//! - **Chunked.** A read longer than [`CHUNK`] bytes is cut into reads of [`CHUNK`] bytes, so a
-//!   large tensor is read by every reader at once.
-//! - **Parallel.** The reads of one gather run on up to [`READERS`] threads, each writing the
-//!   bytes it read into its own part of the destination. One stream of the deployment's Lustre
-//!   reads a cold shard at about 6 GB/s, four at about 9 GB/s, and the host reads about 14 GB/s
-//!   over several shards at once: a rank's load keeps several reads in flight, and the ranks of a
-//!   process load at once.
-//!
-//! A shard is read through the page cache like any file read, so the ranks of one host that read
-//! the same bytes (each its slice of one matrix) share the storage's transfer. Reading, rather
-//! than faulting the pages of a mapping in, is what keeps the requests large: a fault reads the
-//! window the filesystem's read-ahead allows around one page, and the ranks' interleaved slices
-//! of the same shards defeat the read-ahead's detection of a stream, so a load through a mapping
-//! read DeepSeek-V4.1 at a twentieth of what the storage delivers.
+//! rank holds a slice of, or a slice of each of hundreds of experts stacked into one weight.
+//! Byte ranges are coalesced across small gaps (bounded by the filesystem's optimal I/O block
+//! size) and split across host reader threads so storage bandwidth scales across local SSDs and
+//! parallel cluster filesystems without filesystem- or model-specific constants.
 
 use std::io;
 use std::ops::Range;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,16 +17,50 @@ use service::ReadFile;
 
 use crate::error::{Error, Result};
 
-/// The longest hole between two ranges of one shard that is read through rather than skipped.
-const GAP: u64 = 1 << 20;
+/// Minimum coalescing window (64 KiB) so small row-strided slices still coalesce on filesystems
+/// reporting a 4 KiB block size.
+const MIN_COALESCE_BYTES: u64 = 64 << 10;
 
-/// The longest single read: a longer range, or a coalesced run of ranges, is cut into reads of
-/// this length, the unit the readers share a gather's work in. At 6 GB/s a stream transfers it in
-/// under 3 ms, against a request's fixed cost of a fraction of a millisecond.
-const CHUNK: u64 = 16 << 20;
+/// Read planning parameters derived dynamically from shard filesystem metadata and host
+/// parallelism.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadPolicy {
+    /// Maximum hole between two ranges of one shard read through rather than skipped.
+    gap: u64,
+    /// Target direct-read chunk size for splitting large contiguous tensors across readers.
+    direct_chunk: u64,
+    /// Maximum span of a hole-spanning read (which stages into a temporary host buffer).
+    coalesced_span: u64,
+    /// Maximum concurrent reader workers for one gather.
+    readers: usize,
+}
 
-/// The threads one gather reads with at most.
-const READERS: usize = 8;
+impl ReadPolicy {
+    /// Derives a read policy from `shards`' filesystem `st_blksize`, host CPU parallelism, and
+    /// the gather's `total_bytes`.
+    fn for_gather(shards: &[Shard<'_>], total_bytes: usize) -> Self {
+        let blksize = shards
+            .iter()
+            .filter_map(|shard| std::fs::metadata(shard.path).ok())
+            .map(|meta| meta.blksize())
+            .max()
+            .unwrap_or(MIN_COALESCE_BYTES)
+            .max(MIN_COALESCE_BYTES);
+        let readers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .max(1);
+        let coalesced_span = blksize.saturating_mul(16).max(blksize);
+        let even_share = (total_bytes as u64).div_ceil(readers as u64);
+        let direct_chunk = even_share.max(coalesced_span);
+        Self {
+            gap: blksize,
+            direct_chunk,
+            coalesced_span,
+            readers,
+        }
+    }
+}
 
 /// A shard a gather reads: the open file, and its path for the errors that name it.
 pub(crate) struct Shard<'f> {
@@ -86,6 +100,17 @@ struct Read {
 /// The first read that fails, naming its shard; a shard shorter than a piece states is a shard
 /// changed after it was opened.
 pub(crate) fn read(shards: &[Shard<'_>], pieces: &[Piece], into: &mut [u8]) -> Result<()> {
+    let total_bytes: usize = pieces.iter().map(|piece| piece.length).sum();
+    let policy = ReadPolicy::for_gather(shards, total_bytes);
+    read_with_policy(shards, pieces, into, policy)
+}
+
+fn read_with_policy(
+    shards: &[Shard<'_>],
+    pieces: &[Piece],
+    into: &mut [u8],
+    policy: ReadPolicy,
+) -> Result<()> {
     // Validate piece bounds, shard indices, and monotonic non-overlapping destinations before
     // planning or splitting `into`, so callers receive a structured error instead of a panic.
     let mut prev_end = 0_usize;
@@ -126,7 +151,7 @@ pub(crate) fn read(shards: &[Shard<'_>], pieces: &[Piece], into: &mut [u8]) -> R
         prev_end = end;
     }
 
-    let reads = plan(pieces);
+    let reads = plan(pieces, policy);
 
     // Each read's own part of the destination: the reads follow the pieces' order, so their
     // parts are consecutive and disjoint.
@@ -153,21 +178,20 @@ pub(crate) fn read(shards: &[Shard<'_>], pieces: &[Piece], into: &mut [u8]) -> R
         parts.push((read, part, from));
     }
 
-    let readers = READERS.min(parts.len());
+    let readers = policy.readers.min(parts.len()).max(1);
     if readers <= 1 {
         return parts
             .into_iter()
             .try_for_each(|(read, part, at)| perform(shards, pieces, read, part, at));
     }
 
-    // The readers take the reads in order from one queue through `service::fork_join` (nice 19):
-    // a gather's reads are of similar lengths, so taking the next free one keeps up to `READERS`
-    // Lustre streams busy without spawning threads directly in `weights`.
+    // Readers pull planned reads from one queue through `service::fork_join` without spawning
+    // ad-hoc threads directly in `weights`.
     let queue = Mutex::new(parts.into_iter());
     let failed = AtomicBool::new(false);
     let first_error = Mutex::new(None);
-    const SLOTS: [(); READERS] = [(); READERS];
-    service::fork_join(&SLOTS[..readers], |()| {
+    let slots = vec![(); readers];
+    service::fork_join(&slots, |()| {
         while !failed.load(Ordering::Relaxed) {
             let next = queue.lock().map(|mut queue| queue.next()).ok().flatten();
             let Some((read, part, at)) = next else {
@@ -191,21 +215,23 @@ pub(crate) fn read(shards: &[Shard<'_>], pieces: &[Piece], into: &mut [u8]) -> R
     }
 }
 
-/// The reads that copy `pieces`: consecutive pieces of one shard coalesced across holes of at
-/// most [`GAP`] bytes into reads of at most [`CHUNK`] bytes, and a longer piece cut into reads of
-/// [`CHUNK`] bytes.
-fn plan(pieces: &[Piece]) -> Vec<Read> {
+/// Plans positioned reads under `policy`: coalesces consecutive pieces of one shard across holes
+/// up to `policy.gap` within `policy.coalesced_span` (or `policy.direct_chunk` when contiguous),
+/// and cuts oversized single pieces into `policy.direct_chunk`-byte reads.
+fn plan(pieces: &[Piece], policy: ReadPolicy) -> Vec<Read> {
+    let direct_chunk = policy.direct_chunk.max(1);
+    let coalesced_span = policy.coalesced_span.max(1);
     let mut reads = Vec::new();
     let mut at = 0;
 
     while at < pieces.len() {
         let first = pieces[at];
 
-        // A piece of more than a chunk is read alone, in chunks.
-        if first.length as u64 > CHUNK {
+        // A piece larger than one direct chunk is split across readers in `direct_chunk` slices.
+        if first.length as u64 > direct_chunk {
             let mut done = 0;
             while done < first.length {
-                let length = (first.length - done).min(CHUNK as usize);
+                let length = (first.length - done).min(direct_chunk as usize);
                 reads.push(Read {
                     shard: first.shard,
                     offset: first.offset + done as u64,
@@ -219,24 +245,29 @@ fn plan(pieces: &[Piece]) -> Vec<Read> {
             continue;
         }
 
-        // The run of pieces one read covers: of the same shard, each after the last within a
-        // hole of `GAP`, written right after the last in the destination, and the whole within a
-        // chunk.
+        // Coalesce subsequent pieces of the same shard whose gaps fit within `policy.gap` and
+        // whose destination bytes are immediately adjacent.
         let mut end = first.offset + first.length as u64;
         let mut written = first.into + first.length;
         let mut direct = true;
         let mut next = at + 1;
         while let Some(piece) = pieces.get(next) {
+            let next_direct = direct && piece.offset == end;
+            let span_limit = if next_direct {
+                direct_chunk
+            } else {
+                coalesced_span
+            };
             let joins = piece.shard == first.shard
                 && piece.offset >= end
-                && piece.offset - end <= GAP
+                && piece.offset - end <= policy.gap
                 && piece.into == written
-                && piece.offset + piece.length as u64 - first.offset <= CHUNK;
+                && piece.offset + piece.length as u64 - first.offset <= span_limit;
             if !joins {
                 break;
             }
 
-            direct &= piece.offset == end;
+            direct = next_direct;
             end = piece.offset + piece.length as u64;
             written += piece.length;
             next += 1;
@@ -347,7 +378,7 @@ mod tests {
     }
 
     /// Reads `ranges` of a shard of `bytes` bytes and compares them with the shard's bytes.
-    fn reads_as_the_file_holds(bytes: usize, ranges: &[Range<usize>]) {
+    fn reads_as_the_file_holds(bytes: usize, ranges: &[Range<usize>], policy: Option<ReadPolicy>) {
         let (file, content) = shard(bytes);
         let opened = ReadFile::open(file.path()).unwrap();
         let shards = [Shard {
@@ -358,7 +389,10 @@ mod tests {
         let pieces = pieces(ranges);
         let total = ranges.iter().map(ExactSizeIterator::len).sum();
         let mut into = vec![0_u8; total];
-        read(&shards, &pieces, &mut into).unwrap();
+        match policy {
+            Some(policy) => read_with_policy(&shards, &pieces, &mut into, policy).unwrap(),
+            None => read(&shards, &pieces, &mut into).unwrap(),
+        }
 
         let expected = ranges
             .iter()
@@ -369,8 +403,14 @@ mod tests {
 
     #[test]
     fn a_whole_range_longer_than_a_chunk_reads_as_the_file_holds_it() {
-        let bytes = 2 * CHUNK as usize + 12_345;
-        reads_as_the_file_holds(bytes, std::slice::from_ref(&(7..bytes - 3)));
+        let policy = ReadPolicy {
+            gap: 4096,
+            direct_chunk: 16_384,
+            coalesced_span: 65_536,
+            readers: 4,
+        };
+        let bytes = 3 * policy.direct_chunk as usize + 1_234;
+        reads_as_the_file_holds(bytes, std::slice::from_ref(&(7..bytes - 3)), Some(policy));
     }
 
     #[test]
@@ -380,19 +420,26 @@ mod tests {
         let ranges = (0..rows)
             .map(|row| row * width + 576..row * width + 864)
             .collect::<Vec<_>>();
-        reads_as_the_file_holds(rows * width, &ranges);
+        reads_as_the_file_holds(rows * width, &ranges, None);
     }
 
     #[test]
     fn ranges_apart_by_more_than_the_gap_and_out_of_order_read_as_the_file_holds_them() {
-        let bytes = 6 * GAP as usize;
+        let policy = ReadPolicy {
+            gap: 4096,
+            direct_chunk: 65_536,
+            coalesced_span: 65_536,
+            readers: 2,
+        };
+        let gap = policy.gap as usize;
+        let bytes = 6 * gap;
         let ranges = [
-            4 * GAP as usize..4 * GAP as usize + 100,
+            4 * gap..4 * gap + 100,
             10..20,
-            GAP as usize * 3..GAP as usize * 3 + 1,
+            gap * 3..gap * 3 + 1,
             0..bytes,
         ];
-        reads_as_the_file_holds(bytes, &ranges);
+        reads_as_the_file_holds(bytes, &ranges, Some(policy));
     }
 
     #[test]

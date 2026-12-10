@@ -63,64 +63,6 @@ const WAIT: Duration = Duration::from_millis(200);
 /// fails with its log.
 const MISS_ROUNDS: usize = 8;
 
-/// Intra-process wakeup gate for compile job slots: releasing a slot increments `generation` and
-/// wakes every waiting worker thread immediately, while bounded timeouts still re-probe cross-
-/// process `flock` files and OS `MemAvailable` changes.
-struct SlotGate {
-    generation: Mutex<u64>,
-    ready: Condvar,
-}
-
-impl SlotGate {
-    fn new() -> Self {
-        Self {
-            generation: Mutex::new(0),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn generation(&self) -> u64 {
-        *self
-            .generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn notify(&self) {
-        let mut generation = self
-            .generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *generation = generation.wrapping_add(1);
-        self.ready.notify_all();
-    }
-
-    fn wait_since(&self, seen: u64, timeout: Duration) {
-        let guard = self
-            .generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = self
-            .ready
-            .wait_timeout_while(guard, timeout, |current| *current == seen);
-    }
-}
-
-/// Held host job slot: unlocks its `flock` file on drop and notifies intra-process waiters.
-struct SlotGuard<'a> {
-    file: Option<File>,
-    gate: &'a SlotGate,
-}
-
-impl Drop for SlotGuard<'_> {
-    fn drop(&mut self) {
-        // Release the OS file lock before notifying waiters so the next thread acquires it
-        // immediately without an extra round-trip.
-        drop(self.file.take());
-        self.gate.notify();
-    }
-}
-
 /// The reservation of one compile job of toolchain `kind` under `peak_memory`.
 const fn peak(peak_memory: &PeakMemory, kind: Kind) -> u64 {
     match kind {
@@ -355,8 +297,9 @@ pub struct Jobs {
     /// The host's directory of job slots, on a file system of this host alone: every process of
     /// the host that compiles shares the slots it holds.
     slots: PathBuf,
-    /// Wakeup gate signaled whenever a compile job in this process releases a host slot.
-    gate: SlotGate,
+    /// Intra-process wakeup pair `(generation, condvar)` incremented and notified whenever a
+    /// compile job in this process releases a host slot.
+    slot_wake: (Mutex<u64>, Condvar),
     /// The cache of pinned third-party sources: read by every job, written by the base alone
     /// ([`Self::provision`]).
     pins: PathBuf,
@@ -416,7 +359,7 @@ impl Jobs {
             peak_memory: config.peak_memory,
             timeout: config.timeout,
             slots,
-            gate: SlotGate::new(),
+            slot_wake: (Mutex::new(0), Condvar::new()),
             pins,
             target,
             build,
@@ -593,59 +536,60 @@ impl Jobs {
             return Ok(found);
         }
 
-        let _slot = self.slot(request.source.kind(), slot_budget)?;
-        let mut provisioned = BTreeSet::new();
-        let mut round = 0;
-        let staged = loop {
-            round += 1;
-            let staged = self.cache.stage(&request.key)?;
-            let workspace = staged.with_extension("work");
-            let misses = staged.with_extension("misses");
-            let compiled = self.run(
-                (environment, toolchain),
-                request,
-                per_job_jobs,
-                &workspace,
-                &staged,
-                &misses,
-            );
-            remove_tree(&workspace);
-            let missed = read_misses(&misses);
-            let _ = std::fs::remove_file(&misses);
-            let Err(error) = compiled else {
-                break staged;
+        self.with_slot(request.source.kind(), slot_budget, || {
+            let mut provisioned = BTreeSet::new();
+            let mut round = 0;
+            let staged = loop {
+                round += 1;
+                let staged = self.cache.stage(&request.key)?;
+                let workspace = staged.with_extension("work");
+                let misses = staged.with_extension("misses");
+                let compiled = self.run(
+                    (environment, toolchain),
+                    request,
+                    per_job_jobs,
+                    &workspace,
+                    &staged,
+                    &misses,
+                );
+                remove_tree(&workspace);
+                let missed = read_misses(&misses);
+                let _ = std::fs::remove_file(&misses);
+                let Err(error) = compiled else {
+                    break staged;
+                };
+                remove_tree(&staged);
+
+                // A job that failed for pinned files the cache lacked runs again once they are
+                // provisioned; one that missed nothing new failed for its own reasons.
+                let new: Vec<Miss> = missed
+                    .into_iter()
+                    .filter(|miss| !provisioned.contains(miss))
+                    .collect();
+                if new.is_empty() || round == MISS_ROUNDS {
+                    return Err(error);
+                }
+                for miss in &new {
+                    self.provision(environment, request, miss)?;
+                }
+                provisioned.extend(new);
             };
-            remove_tree(&staged);
 
-            // A job that failed for pinned files the cache lacked runs again once they are
-            // provisioned; one that missed nothing new failed for its own reasons.
-            let new: Vec<Miss> = missed
-                .into_iter()
-                .filter(|miss| !provisioned.contains(miss))
-                .collect();
-            if new.is_empty() || round == MISS_ROUNDS {
-                return Err(error);
+            // Every process of the job ended with it, so the output is the job's last word: the
+            // cache seals exactly what is there now.
+            let record = Record {
+                source: format!("{} {}", request.source.kind(), request.source.name()),
+                constants: constants(&request.constants),
+                target: self.build.target.clone(),
+                device: self.build.device.clone(),
+                toolchain: self.build.toolchain_for(request.source.kind()).to_owned(),
+            };
+            let published = self.cache.publish(&request.key, &staged, &record);
+            if published.is_err() {
+                remove_tree(&staged);
             }
-            for miss in &new {
-                self.provision(environment, request, miss)?;
-            }
-            provisioned.extend(new);
-        };
-
-        // Every process of the job ended with it, so the output is the job's last word: the
-        // cache seals exactly what is there now.
-        let record = Record {
-            source: format!("{} {}", request.source.kind(), request.source.name()),
-            constants: constants(&request.constants),
-            target: self.build.target.clone(),
-            device: self.build.device.clone(),
-            toolchain: self.build.toolchain_for(request.source.kind()).to_owned(),
-        };
-        let published = self.cache.publish(&request.key, &staged, &record);
-        if published.is_err() {
-            remove_tree(&staged);
-        }
-        published
+            published
+        })
     }
 
     /// Runs one compile job: the source's files written strictly inside `workspace`, the driver run
@@ -798,21 +742,26 @@ impl Jobs {
         })
     }
 
-    /// One of the host's job slots, held until the returned guard drops, taken once the host's
-    /// memory holds one job of `kind` beside its reserve. When `/proc/meminfo` cannot be read,
-    /// fails closed by serializing compilations to slot 0 (single-job mode) rather than assuming
-    /// unbounded memory.
-    fn slot(&self, kind: Kind, slot_budget: usize) -> Result<SlotGuard<'_>> {
+    /// Runs `body` while holding one of the host's job slots, taken once the host's memory holds
+    /// one job of `kind` beside its reserve. When `/proc/meminfo` cannot be read, fails closed by
+    /// serializing compilations to slot 0 (single-job mode) rather than assuming unbounded memory.
+    fn with_slot<T>(
+        &self,
+        kind: Kind,
+        slot_budget: usize,
+        body: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let needed = self
             .host_reserve
             .saturating_add(peak(&self.peak_memory, kind));
-        acquire_slot(
+        with_slot(
             &self.slots,
             slot_budget.max(1),
             needed,
-            &self.gate,
+            &self.slot_wake,
             WAIT,
             crate::child::available_memory,
+            body,
         )
     }
 }
@@ -881,18 +830,23 @@ fn log_tail(log_path: &Path) -> String {
         .join("\n")
 }
 
-/// Acquires a bounded host compile slot from `slots`, gating concurrency on `read_memory` and
-/// waking via `gate` whenever an in-process job releases its slot.
-fn acquire_slot<'a>(
+/// Acquires a bounded host compile slot from `slots`, runs `body` while holding the `flock` file
+/// lock, and unlocks + notifies intra-process waiters via `wake` before returning (including on
+/// unwind).
+fn with_slot<T>(
     slots: &Path,
     max_jobs: usize,
     needed: u64,
-    gate: &'a SlotGate,
+    wake: &(Mutex<u64>, Condvar),
     wait: Duration,
     mut read_memory: impl FnMut() -> Option<u64>,
-) -> Result<SlotGuard<'a>> {
-    loop {
-        let seen = gate.generation();
+    body: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let file = loop {
+        let seen = *wake
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let available = read_memory();
         // Fail closed when host memory cannot be measured: serialize all compilations through
         // slot 0 rather than admitting parallel jobs with an unknown memory floor.
@@ -901,6 +855,7 @@ fn acquire_slot<'a>(
             None => 1,
         };
 
+        let mut acquired = None;
         for index in 0..limit {
             let path = slots.join(format!("{index}.lock"));
             let file = File::create(&path).map_err(|error| Error::io(&path, error))?;
@@ -912,15 +867,39 @@ fn acquire_slot<'a>(
                 None => index == 0,
             };
             if permitted {
-                return Ok(SlotGuard {
-                    file: Some(file),
-                    gate,
-                });
+                acquired = Some(file);
+                break;
             }
             drop(file);
             break;
         }
-        gate.wait_since(seen, wait);
+        if let Some(file) = acquired {
+            break file;
+        }
+        let guard = wake
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = wake
+            .1
+            .wait_timeout_while(guard, wait, |current| *current == seen);
+    };
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    // Release the OS file lock before notifying waiters so the next thread acquires it
+    // immediately without an extra round-trip.
+    drop(file);
+    {
+        let mut generation = wake
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *generation = generation.wrapping_add(1);
+        wake.1.notify_all();
+    }
+    match outcome {
+        Ok(result) => result,
+        Err(payload) => std::panic::resume_unwind(payload),
     }
 }
 
@@ -938,8 +917,8 @@ fn constants(constants: &[OwnedConstant]) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     use crate::Error;
@@ -947,31 +926,40 @@ mod tests {
     use crate::source::{File as SourceFile, Source};
 
     use super::{
-        Request, SlotGate, acquire_slot, concurrency_budget, lpt_order, validate_workspace_path,
+        Request, concurrency_budget, lpt_order, validate_workspace_path, with_slot,
         write_workspace_files,
     };
 
     #[test]
     fn unreadable_meminfo_serializes_to_single_job() {
         let dir = tempfile::tempdir().unwrap();
-        let gate = Arc::new(SlotGate::new());
+        let wake = Arc::new((Mutex::new(0_u64), Condvar::new()));
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
 
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 let path = dir.path().to_path_buf();
-                let gate = Arc::clone(&gate);
+                let wake = Arc::clone(&wake);
                 let active = Arc::clone(&active);
                 let peak = Arc::clone(&peak);
                 scope.spawn(move || {
-                    let _guard =
-                        acquire_slot(&path, 4, 1 << 30, &gate, Duration::from_secs(5), || None)
-                            .unwrap();
-                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(current, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(15));
-                    active.fetch_sub(1, Ordering::SeqCst);
+                    with_slot(
+                        &path,
+                        4,
+                        1 << 30,
+                        &wake,
+                        Duration::from_secs(5),
+                        || None,
+                        || {
+                            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(current, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(15));
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
                 });
             }
         });
@@ -982,35 +970,56 @@ mod tests {
     #[test]
     fn slot_release_wakes_waiter_via_condvar() {
         let dir = tempfile::tempdir().unwrap();
-        let gate = Arc::new(SlotGate::new());
-        let held = acquire_slot(dir.path(), 1, 1024, &gate, Duration::from_secs(5), || {
-            Some(1024 * 1024)
-        })
-        .unwrap();
+        let wake = Arc::new((Mutex::new(0_u64), Condvar::new()));
+        let (held_tx, held_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (waiter_ready_tx, waiter_ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
-        let started = Arc::new(AtomicU64::new(0));
-        let path = dir.path().to_path_buf();
-        let waiter_gate = Arc::clone(&gate);
-        let waiter_started = Arc::clone(&started);
-        let handle = std::thread::spawn(move || {
-            waiter_started.store(1, Ordering::Release);
-            let began = Instant::now();
-            let _guard = acquire_slot(&path, 1, 1024, &waiter_gate, Duration::from_secs(5), || {
-                Some(1024 * 1024)
-            })
+        let holder_path = dir.path().to_path_buf();
+        let holder_wake = Arc::clone(&wake);
+        let holder = std::thread::spawn(move || {
+            with_slot(
+                &holder_path,
+                1,
+                1024,
+                &holder_wake,
+                Duration::from_secs(5),
+                || Some(1024 * 1024),
+                || {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                },
+            )
             .unwrap();
-            began.elapsed()
+        });
+        held_rx.recv().unwrap();
+
+        let waiter_path = dir.path().to_path_buf();
+        let waiter_wake = Arc::clone(&wake);
+        let waiter = std::thread::spawn(move || {
+            waiter_ready_tx.send(()).unwrap();
+            let began = Instant::now();
+            with_slot(
+                &waiter_path,
+                1,
+                1024,
+                &waiter_wake,
+                Duration::from_secs(5),
+                || Some(1024 * 1024),
+                || Ok(began.elapsed()),
+            )
+            .unwrap()
         });
 
-        while started.load(Ordering::Acquire) == 0 {
-            std::thread::yield_now();
-        }
+        waiter_ready_rx.recv().unwrap();
         std::thread::sleep(Duration::from_millis(20));
-        let dropped_at = Instant::now();
-        drop(held);
+        let released_at = Instant::now();
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
 
-        let total = handle.join().unwrap();
-        let wake_delay = dropped_at.elapsed();
+        let total = waiter.join().unwrap();
+        let wake_delay = released_at.elapsed();
         assert!(
             total < Duration::from_secs(1) && wake_delay < Duration::from_secs(1),
             "expected immediate condvar wake, waited {total:?} (wake delay {wake_delay:?})"
@@ -1020,23 +1029,32 @@ mod tests {
     #[test]
     fn low_memory_waits_until_memory_recovers() {
         let dir = tempfile::tempdir().unwrap();
-        let gate = Arc::new(SlotGate::new());
+        let wake = Arc::new((Mutex::new(0_u64), Condvar::new()));
         let available = Arc::new(AtomicU64::new(512));
 
         let path = dir.path().to_path_buf();
-        let waiter_gate = Arc::clone(&gate);
+        let waiter_wake = Arc::clone(&wake);
         let waiter_mem = Arc::clone(&available);
         let handle = std::thread::spawn(move || {
-            let _guard = acquire_slot(&path, 2, 1024, &waiter_gate, Duration::from_secs(5), || {
-                Some(waiter_mem.load(Ordering::Acquire))
-            })
-            .unwrap();
-            waiter_mem.load(Ordering::Acquire)
+            with_slot(
+                &path,
+                2,
+                1024,
+                &waiter_wake,
+                Duration::from_secs(5),
+                || Some(waiter_mem.load(Ordering::Acquire)),
+                || Ok(waiter_mem.load(Ordering::Acquire)),
+            )
+            .unwrap()
         });
 
         std::thread::sleep(Duration::from_millis(20));
         available.store(2048, Ordering::Release);
-        gate.notify();
+        {
+            let mut generation = wake.0.lock().unwrap();
+            *generation = generation.wrapping_add(1);
+            wake.1.notify_all();
+        }
 
         let observed = handle.join().unwrap();
         assert_eq!(observed, 2048);

@@ -109,21 +109,13 @@ type Chosen = HashMap<(String, Vec<u8>), Vec<u8>>;
 /// never serialize behind filesystem reads or `sync_all`.
 static CHOSEN: Mutex<Option<Chosen>> = Mutex::new(None);
 
-/// Heap-pinned key and [`Table`] owned for the process's life by [`TABLES`] without `Box::leak`.
-struct OwnedTable {
-    _key: Box<CStr>,
-    table: Box<Table>,
-}
-
-// SAFETY: entries inserted into `TABLES` are never removed or mutated, so both the pinned key
-// string and the `Table` remain valid and immutable for the lifetime of the process.
-unsafe impl Send for OwnedTable {}
-// SAFETY: as above.
-unsafe impl Sync for OwnedTable {}
+/// Process-lifetime module selection tables keyed by module name alongside their heap-pinned
+/// C-string key (so `Table::handle` stays valid without `Box::leak`).
+type ModuleTables = HashMap<String, (Box<CStr>, Box<Table>)>;
 
 /// The table handed to the modules of each key: made once per key and kept for the process's
 /// life, so a module may hold the pointer across every load of its library.
-static TABLES: Mutex<Option<HashMap<String, OwnedTable>>> = Mutex::new(None);
+static TABLES: Mutex<Option<ModuleTables>> = Mutex::new(None);
 
 /// Sets the roots choices are read from and recorded in, `builder::Cache::selection_roots`: the
 /// engine's start sets them before it loads a module. A process sets them once; a later call
@@ -240,8 +232,8 @@ pub(crate) fn bind(image: &Image, directory: &Path) -> Result<()> {
 fn table(module: &str) -> Result<&'static Table> {
     let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
     let tables = tables.get_or_insert_with(HashMap::new);
-    if let Some(entry) = tables.get(module) {
-        let ptr = std::ptr::from_ref(entry.table.as_ref());
+    if let Some((_, table)) = tables.get(module) {
+        let ptr = std::ptr::from_ref(table.as_ref());
         // SAFETY: `TABLES` entries are heap-pinned in `Box<Table>` and never removed or mutated
         // for the lifetime of the process.
         return Ok(unsafe { &*ptr });
@@ -255,7 +247,7 @@ fn table(module: &str) -> Result<&'static Table> {
         agree: ffi::agree_entry,
     });
     let ptr = std::ptr::from_ref(table.as_ref());
-    tables.insert(module.to_owned(), OwnedTable { _key: key, table });
+    tables.insert(module.to_owned(), (key, table));
     // SAFETY: as above; `table` is now owned by `TABLES` for the lifetime of the process.
     Ok(unsafe { &*ptr })
 }

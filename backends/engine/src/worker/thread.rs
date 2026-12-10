@@ -29,14 +29,6 @@ use crate::storage::pool::{BlockCopy, PageTable};
 /// The retarget plans of a generation's modules, each by the key of the module it replaces.
 type Retargets = Vec<(Key, crate::runner::graphs::RetargetPlan)>;
 
-/// What a hand-off captures beside its buckets: the capture instances, the further capturers of
-/// each runner by its index, and whether the buckets are captured again.
-type CaptureExtras = (
-    capture::Instances,
-    BTreeMap<usize, Vec<Box<dyn crate::runner::Forward>>>,
-    bool,
-);
-
 /// Result of preparing one runner for a generation: buckets to capture, retarget plans, optional
 /// capture/planning instances, and `(hot_captures, hot_retargets)` foreground counts.
 type PreparedRunner = (
@@ -45,47 +37,6 @@ type PreparedRunner = (
     Option<capture::Pair>,
     (usize, usize),
 );
-
-/// Minimum token count for a prefill forward to count as a heavy GPU step across which background
-/// implicit-sync CUDA driver calls (`cuMemHostRegister_v2`, `cuMemHostUnregister`,
-/// `cuMemHostAlloc`, `cuMemFreeHost`, `cuLibraryLoadData`, `cuLibraryUnload`, background
-/// `cuGraphInstantiateWithFlags`, `cuGraphExecDestroy`, `cuGraphDestroy`, multicast VMM ops) defer
-/// outside `driver_gate`.
-///
-/// Small tail prefill chunks (`< 512` tokens) execute in roughly the same ~5 ms window as decode
-/// steps, whereas larger prefills (`>= 512` tokens, e.g. 4K–8K chunks taking 38–155 ms) and device
-/// media forwards occupy the GPU long enough to turn an implicit driver sync into a multi-tens-of-
-/// milliseconds foreground serving stall across the process.
-const HEAVY_STEP_MIN_TOKENS: u32 = 512;
-
-/// Whether `batch` runs a heavy device forward (large prefill or device media step) that should
-/// hold a [`platform::driver_gate::HeavyStepGuard`] while executing on the GPU.
-fn is_heavy_gpu_step(batch: &ScheduleOutput) -> bool {
-    if !forwards(batch) {
-        return false;
-    }
-    if !batch.media.is_empty() {
-        return true;
-    }
-    matches!(
-        batch.shape.mode,
-        crate::batch::StepMode::PrefillWrite
-            | crate::batch::StepMode::PrefillGreedy
-            | crate::batch::StepMode::PrefillOutput
-            | crate::batch::StepMode::PrefillScored
-    ) && batch.shape.tokens >= HEAVY_STEP_MIN_TOKENS
-}
-
-/// RAII release wrapper around [`platform::driver_gate::HeavyStepHandle`] so dropping an async
-/// completion [`Waker`] without invoking it (or returning from a synchronous `execute()` on error
-/// or unwind) still releases the heavy-step guard deterministically before `reclaim::flush()`.
-struct HeavyStepRelease(platform::driver_gate::HeavyStepHandle);
-
-impl Drop for HeavyStepRelease {
-    fn drop(&mut self) {
-        self.0.release();
-    }
-}
 
 /// Off-worker completion task for a [`Job::Stamp`] whose state-ring settle event is still in
 /// flight on the device stream.
@@ -157,10 +108,6 @@ pub(super) struct Thread {
     stamp_lander: Option<crate::runner::Lander<StampLanding>>,
     /// Monotonic key assigned to parked [`Job::FinishStamp`] jobs.
     next_stamp: u64,
-    /// Last observed process-wide graph renewal generation (`profiling::graph_renewals`), used so
-    /// synchronous non-overlapped steps (e.g. `TEP` expert unions) skip arming `HeavyStepGuard`
-    /// on the single post-renewal step that may enter `refresh_for_replay` / `lock_device_window`.
-    last_renewals: u64,
 }
 
 /// The moves carried out with one batch: their `Moved`, and the pending work over their copies'
@@ -254,7 +201,6 @@ impl Thread {
             nvtx_ranges,
             stamp_lander: None,
             next_stamp: 0,
-            last_renewals: profiling::graph_renewals(),
         }
     }
 
@@ -732,16 +678,6 @@ impl Thread {
                 self.capture(profile)?;
                 Ok(done)
             }
-            Job::CaptureCold => {
-                self.capture_cold().inspect_err(|error| {
-                    tracing::warn!(
-                        device = ?self.device,
-                        %error,
-                        "background cold bucket capture failed to start"
-                    );
-                })?;
-                Ok(done)
-            }
             Job::Prepare(next, change) => {
                 self.prepare(&next, change)?;
                 Ok(done)
@@ -885,10 +821,6 @@ impl Thread {
         queued: Duration,
         guard: Option<PassGuard>,
     ) -> Result<ControlFlow<Ended, Job>> {
-        // Foreground serving turns must never wait in `wait_heavy_step_idle` (for example if a
-        // cold bucket hits `refresh_for_replay` while a co-resident epoch runs a prefill on the
-        // same device).
-        let _foreground = platform::driver_gate::enter_foreground_serving();
         let index = self.runner_of(&batch.function)?;
         let step = batch.id.0;
         let queued = (queued, Instant::now());
@@ -901,17 +833,6 @@ impl Thread {
             for gate in self.pending_passes.drain(..) {
                 gate.wait();
             }
-        }
-
-        let heavy_device = self.device.filter(|_| is_heavy_gpu_step(&batch));
-        if heavy_device.is_some() {
-            // Pause a *new* heavy GPU step outside `LaunchBarrier`, `align_union_bucket`,
-            // `driver_gate`, and copy/table staging when a background implicit-sync driver op has
-            // escalated past its passive wait into the heavy-step drain barrier. Already in-flight
-            // prefills finish on their lander threads (`active == 0`), letting the background op
-            // execute in ~1–5 ms instead of breaking through into active 60–110 ms prefills;
-            // decode steps never enter here.
-            platform::driver_gate::wait_heavy_step_drain();
         }
 
         let preparing = service::span::now();
@@ -951,17 +872,15 @@ impl Thread {
         // stamped it with.
         self.runners[index].graphs().stamp(batch.kernels);
 
-        // If a batch hits a cold bucket whose background capture has not yet finished, capture it
-        // on demand on this rank's capture thread before entering `start()` / `execute()` so all
-        // TP ranks enter `Graphs::replay` and `LaunchBarrier` in lockstep without eager fallback.
-        let captured_any = if forwards(&batch) && !empty(&batch) {
-            match self.ensure_captured(index, &batch) {
-                Ok(captured) => captured,
-                Err(error) => return Err(self.failed(error, sequence, copies.copies)),
-            }
-        } else {
-            false
-        };
+        // If a batch hits an uncaptured bucket, capture it on demand on this rank's capture thread
+        // before entering `start()` / `execute()` so all TP ranks enter `Graphs::replay` and
+        // `LaunchBarrier` in lockstep.
+        if forwards(&batch)
+            && !empty(&batch)
+            && let Err(error) = self.ensure_captured(index, &batch)
+        {
+            return Err(self.failed(error, sequence, copies.copies));
+        }
 
         // A numbered batch whose work runs on beyond its runner's call (host work on a thread
         // pool, or a step the device computes while the worker issues the next) leaves the worker
@@ -970,34 +889,13 @@ impl Thread {
             && !empty(&batch)
         {
             let queue = Arc::clone(&self.queue);
-            let heavy_handle = heavy_device.map(platform::driver_gate::HeavyStepHandle::new);
-            let resume_release = heavy_handle.clone().map(HeavyStepRelease);
             let resume: Waker = Arc::new(move || {
-                if let Some(release) = &resume_release {
-                    release.0.release();
-                }
                 queue.resume(ParkKey::Batch(sequence));
             });
 
-            // Arm `heavy_handle` automatically on the `GraphExec::launch` boundary inside
-            // `Runner::start` — strictly AFTER any lazy `refresh_for_replay` / `MeasuredWindow` /
-            // `reclaim::flush()` and strictly BEFORE `cuGraphLaunch` + `exit_collective_submit()`.
-            let started = {
-                let _arm_on_launch = heavy_handle
-                    .as_ref()
-                    .map(platform::driver_gate::HeavyStepHandle::arm_on_launch);
-                self.runners[index].start(&batch, &self.tables, &mut copies.copied, resume)
-            };
-            match started {
+            match self.runners[index].start(&batch, &self.tables, &mut copies.copied, resume) {
                 Ok(false) => {}
                 Ok(true) => {
-                    // Fallback arm for any overlapped eager heavy step that bypassed
-                    // `GraphExec::launch`. Idempotent if `GraphExec::launch` already armed it or
-                    // if the lander thread already released it.
-                    if let Some(handle) = heavy_handle {
-                        handle.arm();
-                    }
-                    self.last_renewals = profiling::graph_renewals();
                     return Ok(ControlFlow::Continue(Job::Resume {
                         batch,
                         sequence,
@@ -1010,27 +908,7 @@ impl Thread {
             }
         }
 
-        // Synchronous non-overlapped path (e.g. `DEP` expert unions and device media). Arming via
-        // `arm_on_launch` defers arming until `GraphExec::launch` so even post-capture /
-        // post-renewal `DEP` prefills protect the GPU without ever holding `HeavyStepGuard` across
-        // `refresh_for_replay` / `MeasuredWindow` / `reclaim::flush()`.
-        let renewals = profiling::graph_renewals();
-        let sync_heavy = heavy_device.map(platform::driver_gate::HeavyStepHandle::new);
-        let _sync_release = sync_heavy.clone().map(HeavyStepRelease);
-        let _sync_arm_on_launch = sync_heavy
-            .as_ref()
-            .map(platform::driver_gate::HeavyStepHandle::arm_on_launch);
-        if !batch.media.is_empty()
-            && !captured_any
-            && renewals == self.last_renewals
-            && let Some(handle) = &sync_heavy
-        {
-            handle.arm();
-        }
         let output = self.runners[index].execute(&batch, &self.tables);
-        drop(_sync_arm_on_launch);
-        drop(_sync_release);
-        self.last_renewals = profiling::graph_renewals();
         let result = self.ended(
             &batch,
             sequence.unwrap_or(self.numbered.launched()),
@@ -1532,10 +1410,8 @@ impl Thread {
         Ok(true)
     }
 
-    /// Warms up: hands the minimal foreground hot startup buckets of each runner to the capture
-    /// thread under the serving generation. Remaining cold buckets are queued asynchronously by
-    /// [`Thread::capture_cold`] once warm instantiation and quota reservation complete (or, for a
-    /// co-resident replacement, once the predecessor's device storage retires).
+    /// Warms up: hands the active startup buckets of each runner to the capture thread under the
+    /// serving generation. Any uncaptured bucket is captured lazily on first demand.
     fn capture(&mut self, profile: crate::runner::buckets::WarmupProfile) -> Result<()> {
         let kernels = self.serving()?;
         let number = kernels.number();
@@ -1559,95 +1435,23 @@ impl Thread {
             );
         }
 
-        // Only cold starts with exclusive GPU ownership fan out across extra parallel capture
-        // threads; co-resident replacements stay single-stream per GPU so they do not multiply
-        // CUDA driver lock contention against the live predecessor.
-        const WARMUP_EXTRA_CAPTURERS: usize = 3;
-        let mut extra_capturers = BTreeMap::new();
-        if matches!(profile, crate::runner::buckets::WarmupProfile::Cold)
-            && self.device.is_some()
-            && buckets.len() >= 8
-        {
-            for (index, runner) in self.runners.iter().enumerate() {
-                if !runner.groups().is_empty() {
-                    continue;
-                }
-                let extras = runner.parallel_capturers(WARMUP_EXTRA_CAPTURERS)?;
-                if !extras.is_empty() {
-                    extra_capturers.insert(index, extras);
-                }
-            }
-        }
-
         let hot_len = buckets.len();
         self.queue.note(format!(
-            "warming up: {hot_len} hot buckets passed to the capture thread"
+            "warming up: {hot_len} active buckets passed to the capture thread"
         ));
         let buckets = buckets
             .into_iter()
             .map(|(key, held)| (key, held, true))
             .collect();
-        let co_resident = !matches!(profile, crate::runner::buckets::WarmupProfile::Cold);
         self.hand_with_retargets(
             kernels,
             None,
             buckets,
             Vec::new(),
-            (capture::Instances::new(), extra_capturers, false),
-            (hot_len, false, co_resident),
+            (capture::Instances::new(), false),
+            (hot_len, false),
         )
         .inspect_err(|error| self.readiness.fail(number, error.to_string()))
-    }
-
-    /// Queues all remaining uncaptured cold buckets of the serving generation asynchronously onto
-    /// the capture thread (without pre-instantiating them and without touching readiness waiters).
-    /// Cold buckets are ordered in rank-sharded stripes so peer ranks share GEMM selection tuning.
-    fn capture_cold(&mut self) -> Result<()> {
-        let kernels = self.serving()?;
-        let number = kernels.number();
-        let ranks = self.watermark.ranks();
-
-        let mut buckets = Vec::new();
-        for (index, runner) in self.runners.iter().enumerate() {
-            let captured = runner.graphs().buckets();
-            let remaining: Vec<Bucket> = runner
-                .buckets()
-                .into_iter()
-                .filter(|bucket| !captured.contains(bucket))
-                .collect();
-            let ordered = crate::runner::buckets::rank_sharded_order(&remaining, self.rank, ranks);
-            buckets.extend(
-                ordered
-                    .into_iter()
-                    .map(|bucket| ((index, bucket), None, true)),
-            );
-        }
-        if buckets.is_empty() {
-            return Ok(());
-        }
-
-        tracing::info!(
-            device = ?self.device,
-            generation = number,
-            cold_buckets = buckets.len(),
-            "queuing remaining cold buckets for non-blocking background capture"
-        );
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.capturer()?.submit(Work {
-            kernels,
-            serving: None,
-            buckets,
-            retargets: Vec::new(),
-            instances: capture::Instances::new(),
-            promoted_runners: BTreeSet::new(),
-            extra_capturers: BTreeMap::new(),
-            recapture: false,
-            force_replan: false,
-            resident: BTreeMap::new(),
-            cancelled,
-            idle_only: true,
-            co_resident: true,
-        })
     }
 
     /// Begins the preparation of `next` on every runner and hands its buckets to the capture
@@ -1747,8 +1551,8 @@ impl Thread {
             Some(serving),
             buckets,
             retargets,
-            (instances, BTreeMap::new(), recapture),
-            (foreground, force_replan, true),
+            (instances, recapture),
+            (foreground, force_replan),
         ) {
             self.readiness.forget(number);
             self.rollback_prepared_runners(self.runners.len(), number);
@@ -1885,9 +1689,7 @@ impl Thread {
                         .iter()
                         .filter(|b| uses.get(*b).copied().unwrap_or(0) > 0)
                         .count();
-                foreground += active
-                    .clamp(1, crate::runner::buckets::HOT_UPDATE_CAP)
-                    .min(runner_total);
+                foreground += active.max(1).min(runner_total);
             }
             copies.push(runner_retargets.len());
             retargets.extend(runner_retargets);
@@ -1910,8 +1712,8 @@ impl Thread {
             Some(serving),
             buckets,
             retargets,
-            (capture::Instances::new(), BTreeMap::new(), false),
-            (foreground, false, true),
+            (capture::Instances::new(), false),
+            (foreground, false),
         ) {
             self.readiness.forget(number);
             for runner in &self.runners {
@@ -2023,9 +1825,7 @@ impl Thread {
             let hot_sent = if sent.is_empty() {
                 0
             } else {
-                unserved_sent
-                    .max(active_sent.clamp(1, crate::runner::buckets::HOT_UPDATE_CAP))
-                    .min(sent.len())
+                unserved_sent.max(active_sent.max(1)).min(sent.len())
             };
             let active_retargets = retargets
                 .iter()
@@ -2034,9 +1834,7 @@ impl Thread {
             let hot_retargets = if retargets.is_empty() {
                 0
             } else {
-                active_retargets
-                    .clamp(1, crate::runner::buckets::HOT_UPDATE_CAP)
-                    .min(retargets.len())
+                active_retargets.max(1).min(retargets.len())
             };
             return Ok((
                 sent,
@@ -2080,9 +1878,7 @@ impl Thread {
             let hot_sent = if order.is_empty() {
                 0
             } else {
-                active
-                    .clamp(1, crate::runner::buckets::HOT_UPDATE_CAP)
-                    .min(order.len())
+                active.max(1).min(order.len())
             };
             let sent = order
                 .into_iter()
@@ -2129,8 +1925,8 @@ impl Thread {
         serving: Option<Arc<Generation>>,
         buckets: Vec<capture::Handed>,
         retargets: Vec<(Key, crate::runner::graphs::RetargetPlan)>,
-        (instances, extra_capturers, recapture): CaptureExtras,
-        (foreground, force_replan, co_resident): (usize, bool, bool),
+        (instances, recapture): (capture::Instances, bool),
+        (foreground, force_replan): (usize, bool),
     ) -> Result<()> {
         let number = kernels.number();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2173,13 +1969,10 @@ impl Thread {
             retargets,
             instances,
             promoted_runners: BTreeSet::new(),
-            extra_capturers,
             recapture,
             force_replan,
             resident,
             cancelled,
-            idle_only: false,
-            co_resident,
         })
     }
 
@@ -2669,165 +2462,5 @@ impl Drop for Thread {
         // Dynamically closes every current runner's collective launch barriers on panic/unwind so
         // peer ranks waiting on barriers added after startup (e.g. reshape/remodel) wake promptly.
         self.close_launch_barriers();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::borrow::Cow;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
-
-    use platform::DeviceId;
-    use proto::request::RequestId;
-    use storage::runtime::GroupId;
-
-    use super::{HEAVY_STEP_MIN_TOKENS, HeavyStepRelease, is_heavy_gpu_step};
-    use crate::batch::{BatchId, Columns, ScheduleOutput, Shape, StepMode};
-
-    fn batch_with(mode: StepMode, tokens: u32, with_request: bool) -> ScheduleOutput {
-        ScheduleOutput {
-            id: BatchId(1),
-            group: GroupId(0),
-            function: Cow::Borrowed("step"),
-            kernels: 0,
-            schedule: 0,
-            revision: 0,
-            copy_budget: 0,
-            shape: Shape::step("step", mode, 1, tokens),
-            requests: if with_request {
-                vec![RequestId(1)]
-            } else {
-                Vec::new()
-            },
-            columns: Columns::default(),
-            media: Vec::new(),
-            new_slots: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn heavy_gpu_step_classifies_prefill_decode_and_host_batches() {
-        assert!(!is_heavy_gpu_step(&batch_with(
-            StepMode::PrefillGreedy,
-            8192,
-            false
-        )));
-        assert!(!is_heavy_gpu_step(&batch_with(StepMode::Host, 8192, true)));
-        assert!(!is_heavy_gpu_step(&batch_with(
-            StepMode::HostDealt,
-            8192,
-            true
-        )));
-        assert!(!is_heavy_gpu_step(&batch_with(
-            StepMode::DecodeGreedy,
-            64,
-            true
-        )));
-        assert!(!is_heavy_gpu_step(&batch_with(
-            StepMode::DecodeSampled,
-            1024,
-            true
-        )));
-        assert!(!is_heavy_gpu_step(&batch_with(
-            StepMode::PrefillGreedy,
-            HEAVY_STEP_MIN_TOKENS - 1,
-            true
-        )));
-        assert!(is_heavy_gpu_step(&batch_with(
-            StepMode::PrefillGreedy,
-            HEAVY_STEP_MIN_TOKENS,
-            true
-        )));
-        assert!(is_heavy_gpu_step(&batch_with(
-            StepMode::PrefillWrite,
-            4096,
-            true
-        )));
-        assert!(is_heavy_gpu_step(&batch_with(
-            StepMode::PrefillOutput,
-            8192,
-            true
-        )));
-        assert!(is_heavy_gpu_step(&batch_with(
-            StepMode::PrefillScored,
-            1024,
-            true
-        )));
-    }
-
-    #[test]
-    fn heavy_step_slot_handles_normal_early_and_uninvoked_raii_release() {
-        // 1. Normal flow: arm, background thread on a sibling device defers, lander invokes release.
-        let dev1 = DeviceId(56);
-        let dev_sibling = DeviceId(55);
-        let handle1 = platform::driver_gate::HeavyStepHandle::new(dev1);
-        let rel1 = HeavyStepRelease(handle1.clone());
-        handle1.arm();
-
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-        let woke = Arc::new(AtomicBool::new(false));
-        let woke_bg = Arc::clone(&woke);
-        let bg = std::thread::spawn(move || {
-            entered_tx.send(()).unwrap();
-            platform::driver_gate::wait_heavy_step_idle(dev_sibling);
-            woke_bg.store(true, Ordering::Release);
-        });
-        entered_rx.recv().unwrap();
-        for _ in 0..64 {
-            std::thread::yield_now();
-        }
-        assert!(!woke.load(Ordering::Acquire));
-
-        let release_at = Instant::now();
-        let lander = std::thread::spawn(move || {
-            rel1.0.release();
-            // Idempotent second release (and subsequent Drop) must not underflow.
-            rel1.0.release();
-        });
-        lander.join().unwrap();
-        bg.join().unwrap();
-        assert!(woke.load(Ordering::Acquire));
-        assert!(release_at.elapsed() < Duration::from_millis(200));
-
-        // 2. Fast-completion race: lander calls release BEFORE fallback arm().
-        let dev2 = DeviceId(57);
-        let handle2 = platform::driver_gate::HeavyStepHandle::new(dev2);
-        handle2.release();
-        handle2.arm();
-        let t2 = Instant::now();
-        let check2 = std::thread::spawn(move || {
-            platform::driver_gate::wait_heavy_step_idle(dev2);
-        });
-        check2.join().unwrap();
-        assert!(
-            t2.elapsed() < Duration::from_millis(50),
-            "early-released HeavyStepHandle must not arm a leaked HeavyStepGuard"
-        );
-
-        // 3. Uninvoked waker drop: dropping HeavyStepRelease without calling release() wakes waiter.
-        let dev3 = DeviceId(58);
-        let handle3 = platform::driver_gate::HeavyStepHandle::new(dev3);
-        let rel3 = HeavyStepRelease(handle3.clone());
-        handle3.arm();
-        let (entered3_tx, entered3_rx) = std::sync::mpsc::channel::<()>();
-        let woke3 = Arc::new(AtomicBool::new(false));
-        let woke3_bg = Arc::clone(&woke3);
-        let bg3 = std::thread::spawn(move || {
-            entered3_tx.send(()).unwrap();
-            platform::driver_gate::wait_heavy_step_idle(dev3);
-            woke3_bg.store(true, Ordering::Release);
-        });
-        entered3_rx.recv().unwrap();
-        for _ in 0..64 {
-            std::thread::yield_now();
-        }
-        assert!(!woke3.load(Ordering::Acquire));
-        let drop_at = Instant::now();
-        drop(rel3);
-        bg3.join().unwrap();
-        assert!(woke3.load(Ordering::Acquire));
-        assert!(drop_at.elapsed() < Duration::from_millis(200));
     }
 }

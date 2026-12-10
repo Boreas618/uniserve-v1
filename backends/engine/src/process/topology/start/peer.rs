@@ -246,18 +246,11 @@ pub(super) fn start_peer(
     })
 }
 
-/// Derives the foreground startup warmup profile from `launch`: cold starts warm greedy tiers
-/// with parallel capture threads, while co-resident replacements bound decode/verify tiers to the
-/// predecessor's observed concurrency and warm sampled/output graphs only when the predecessor
-/// served sampled or logprobs traffic.
+/// Derives the foreground startup warmup profile from `launch`: cold starts warm greedy decode
+/// tiers, while co-resident replacements bound decode/verify tiers to the predecessor's observed
+/// concurrency and warm sampled decode graphs only when the predecessor served sampled traffic.
 pub(super) fn warmup_profile(launch: &EngineArgs) -> crate::runner::buckets::WarmupProfile {
-    match &launch.predecessor {
-        None => crate::runner::buckets::WarmupProfile::Cold,
-        Some(predecessor) => crate::runner::buckets::WarmupProfile::Replace {
-            warm_sampled: predecessor.warm_sampled,
-            active_rows: predecessor.active_rows,
-        },
-    }
+    crate::runner::buckets::WarmupProfile::from_predecessor(launch.predecessor.as_ref())
 }
 
 /// Captures every bucket of every worker's runners, each worker's on its capture thread, and
@@ -339,9 +332,7 @@ pub(super) fn weight_binding(
 
     let target = LoadTarget::of(&launch.engine_config, model_runner.experts());
     Ok(Arc::new(
-        WeightBinding::new(served, target, remotes)
-            .with_host_parts(host_parts)
-            .defer_cold_warmup(launch.predecessor.is_some()),
+        WeightBinding::new(served, target, remotes).with_host_parts(host_parts),
     ))
 }
 

@@ -1022,6 +1022,59 @@ pub fn keep_kernel(digest: &str, contents: &[u8]) -> anyhow::Result<()> {
         .with_context(|| format!("keeping the kernel source {digest}"))
 }
 
+/// Bounded least-recently-used membership cache that evicts only the single oldest entry on
+/// overflow rather than flushing the entire cache.
+pub(super) struct BoundedLruSet<K> {
+    entries: std::collections::HashMap<K, u64>,
+    clock: u64,
+    capacity: usize,
+}
+
+impl<K: Eq + std::hash::Hash> BoundedLruSet<K> {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            clock: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub(super) fn contains_and_touch(&mut self, key: &K) -> bool {
+        if let Some(stamp) = self.entries.get_mut(key) {
+            self.clock = self.clock.wrapping_add(1);
+            *stamp = self.clock;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn remove(&mut self, key: &K) {
+        self.entries.remove(key);
+    }
+
+    pub(super) fn insert(&mut self, key: K)
+    where
+        K: Clone,
+    {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some(stamp) = self.entries.get_mut(&key) {
+            *stamp = self.clock;
+            return;
+        }
+        if self.entries.len() >= self.capacity
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|&(_, stamp)| *stamp)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, self.clock);
+    }
+}
+
 /// Keeps the kernel source `file`, of digest `digest`, on this host unless the host keeps that
 /// digest already: reuses `already_read` when [`index::digest_with_bytes`] just read the bytes
 /// from disk, and otherwise reads the file only when absent and verifies its digest before writing.
@@ -1030,24 +1083,21 @@ pub fn keep_kernel(digest: &str, contents: &[u8]) -> anyhow::Result<()> {
 ///
 /// As [`keep_kernel`], or a file that cannot be read or changed since it was digested.
 fn keep_kernel_file(digest: &str, file: &Path, already_read: Option<&[u8]>) -> anyhow::Result<()> {
-    // Bounded in-process cache verified against on-disk presence so external cache pruning never
-    // leaves a stale trust hit.
-    static KEPT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    // Bounded LRU cache verified against on-disk presence so external cache pruning never leaves
+    // a stale trust hit and growth evicts only the oldest entry.
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<BoundedLruSet<String>>> =
         std::sync::OnceLock::new();
     let kept = service::kernel_source(digest).context("naming a kernel source")?;
-    let known = KEPT.get_or_init(Default::default);
-    if service::lock(known).contains(digest) {
+    let known = KEPT.get_or_init(|| std::sync::Mutex::new(BoundedLruSet::new(4096)));
+    let digest_key = digest.to_owned();
+    if service::lock(known).contains_and_touch(&digest_key) {
         if kept.is_file() {
             return Ok(());
         }
-        service::lock(known).remove(digest);
+        service::lock(known).remove(&digest_key);
     }
     if kept.is_file() {
-        let mut guard = service::lock(known);
-        if guard.len() >= 4096 {
-            guard.clear();
-        }
-        guard.insert(digest.to_owned());
+        service::lock(known).insert(digest_key);
         return Ok(());
     }
     if let Some(contents) = already_read {
@@ -1062,7 +1112,7 @@ fn keep_kernel_file(digest: &str, file: &Path, already_read: Option<&[u8]>) -> a
         );
         keep_kernel(digest, &contents)?;
     }
-    service::lock(known).insert(digest.to_owned());
+    service::lock(known).insert(digest_key);
     Ok(())
 }
 

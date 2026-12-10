@@ -10,13 +10,8 @@ use super::handle::{
 use super::physical::PhysicalAllocation;
 use super::range::{VirtualRange, grant_devices};
 use super::release::{
-    ReleasedItem, ReleasedSegments, SET_ACCESS_CHUNK_BYTES, UNMAP_CHUNK_BYTES,
-    coalesce_access_runs, coalesce_unmap_runs_indexed, enter_vmm_driver_op,
+    ReleasedItem, ReleasedSegments, coalesce_access_runs, coalesce_unmap_runs_indexed,
 };
-
-/// Number of consecutive `cuMemMap` segment calls issued before cooperatively yielding so live
-/// serving collectives and scheduler threads interleave cleanly during multi-hundred-segment opens.
-const MAP_YIELD_INTERVAL: usize = 4;
 use crate::driver::driver;
 use crate::{DeviceId, Error, PrimaryContext, Quiet, Result};
 
@@ -272,25 +267,19 @@ impl SegmentedMapping {
         let mut staged: Vec<(usize, usize, usize, OwnedAllocationHandle)> =
             Vec::with_capacity(placed.len());
         let unwind_staged = |staged: &[(usize, usize, usize, OwnedAllocationHandle)]| {
-            for (idx, &(_, offset, bytes, _)) in staged.iter().enumerate() {
+            for &(_, offset, bytes, _) in staged {
                 let addr = self.address + offset as u64;
-                {
-                    let _op = enter_vmm_driver_op("cuMemUnmap");
-                    // SAFETY: `addr` was freshly mapped for `bytes` inside this call and never
-                    // exposed.
-                    let _ = unsafe { driver.mem_unmap(addr, bytes) };
-                }
-                if idx + 1 < staged.len() {
-                    std::thread::yield_now();
-                }
+                let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                // SAFETY: `addr` was freshly mapped for `bytes` inside this call and never
+                // exposed.
+                let _ = unsafe { driver.mem_unmap(addr, bytes) };
             }
         };
 
-        let placed_len = placed.len();
-        for (idx, (&(index, offset, bytes, _), handle)) in placed.iter().zip(imported).enumerate() {
+        for (&(index, offset, bytes, _), handle) in placed.iter().zip(imported) {
             let address = self.address + offset as u64;
             let map = {
-                let _op = enter_vmm_driver_op("cuMemMap");
+                let _op = crate::driver_gate::enter_driver_op("cuMemMap");
                 driver.check(
                     // SAFETY: the target lies inside the reserved range, unmapped; CUDA requires
                     // `offset == 0` in `cuMemMap`.
@@ -303,27 +292,18 @@ impl SegmentedMapping {
                 return Err(error);
             }
             staged.push((index, offset, bytes, handle));
-            if (idx + 1).is_multiple_of(MAP_YIELD_INTERVAL) && idx + 1 < placed_len {
-                std::thread::yield_now();
-            }
         }
 
-        // Coalesce contiguous mapped segments into runs capped at `SET_ACCESS_CHUNK_BYTES`
-        // (without splitting any segment) so multi-GiB imports release `driver_gate` between
-        // chunks instead of holding one multi-tens-of-ms `cuMemSetAccess` call.
+        // Coalesce contiguous mapped segments into maximal runs to amortize `cuMemSetAccess`.
         let runs = coalesce_access_runs(
             staged
                 .iter()
                 .map(|&(_, offset, bytes, _)| (offset, bytes, ())),
-            SET_ACCESS_CHUNK_BYTES,
         );
-        for (run_idx, &(offset, bytes, ())) in runs.iter().enumerate() {
+        for &(offset, bytes, ()) in &runs {
             if let Err(error) = self.grant(offset, bytes, protection) {
                 unwind_staged(&staged);
                 return Err(error);
-            }
-            if run_idx + 1 < runs.len() {
-                std::thread::yield_now();
             }
         }
 
@@ -401,19 +381,15 @@ impl SegmentedMapping {
                     spans.push((base_addr + offset as u64, bytes, index));
                 }
             }
-            let runs = coalesce_unmap_runs_indexed(spans, UNMAP_CHUNK_BYTES);
-            let run_count = runs.len();
+            let runs = coalesce_unmap_runs_indexed(spans);
             let mut unmapped_indices = Vec::new();
-            for (run_idx, (addr, bytes, tags)) in runs.into_iter().enumerate() {
+            for (addr, bytes, tags) in runs {
                 {
-                    let _op = enter_vmm_driver_op("cuMemUnmap");
+                    let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
                     // SAFETY: `[addr, addr + bytes)` is a contiguous run mapped by this mapping.
                     driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap")?;
                 }
                 unmapped_indices.extend(tags);
-                if run_idx + 1 < run_count {
-                    std::thread::yield_now();
-                }
             }
             let mut old_items = Vec::with_capacity(unmapped_indices.len());
             for index in unmapped_indices {
@@ -441,24 +417,16 @@ impl SegmentedMapping {
             let mut mapped_prefix: Vec<(usize, usize, OwnedAllocationHandle)> =
                 Vec::with_capacity(next_segments.len());
             let unwind_new = |mapped: &[(usize, usize, OwnedAllocationHandle)]| {
-                for (idx, &(offset, bytes, _)) in mapped.iter().enumerate() {
-                    {
-                        let _op = enter_vmm_driver_op("cuMemUnmap");
-                        // SAFETY: freshly mapped inside this remap call.
-                        let _ = unsafe { driver.mem_unmap(base_addr + offset as u64, bytes) };
-                    }
-                    if idx + 1 < mapped.len() {
-                        std::thread::yield_now();
-                    }
+                for &(offset, bytes, _) in mapped {
+                    let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                    // SAFETY: freshly mapped inside this remap call.
+                    let _ = unsafe { driver.mem_unmap(base_addr + offset as u64, bytes) };
                 }
             };
-            let next_len = next_segments.len();
-            for (idx, ((offset, bytes), handle)) in
-                next_segments.into_iter().zip(imported).enumerate()
-            {
+            for ((offset, bytes), handle) in next_segments.into_iter().zip(imported) {
                 let addr = base_addr + offset as u64;
                 let map_res = {
-                    let _op = enter_vmm_driver_op("cuMemMap");
+                    let _op = crate::driver_gate::enter_driver_op("cuMemMap");
                     driver.check(
                         // SAFETY: `[addr, addr + bytes)` was unmapped immediately above.
                         unsafe { driver.mem_map(addr, bytes, 0, handle.raw(), 0) },
@@ -470,25 +438,18 @@ impl SegmentedMapping {
                     return Err(error);
                 }
                 mapped_prefix.push((offset, bytes, handle));
-                if (idx + 1).is_multiple_of(MAP_YIELD_INTERVAL) && idx + 1 < next_len {
-                    std::thread::yield_now();
-                }
             }
             let access_runs = coalesce_access_runs(
                 mapped_prefix
                     .iter()
                     .map(|&(offset, bytes, _)| (offset, bytes, ())),
-                SET_ACCESS_CHUNK_BYTES,
             );
-            for (run_idx, &(offset, bytes, ())) in access_runs.iter().enumerate() {
+            for &(offset, bytes, ()) in &access_runs {
                 if let Err(error) =
                     grant_devices(base_addr + offset as u64, bytes, access, protection)
                 {
                     unwind_new(&mapped_prefix);
                     return Err(error);
-                }
-                if run_idx + 1 < access_runs.len() {
-                    std::thread::yield_now();
                 }
             }
 
@@ -570,13 +531,12 @@ impl SegmentedMapping {
             spans.push((self.address + offset as u64, bytes, index));
         }
 
-        let runs = coalesce_unmap_runs_indexed(spans, UNMAP_CHUNK_BYTES);
-        let run_count = runs.len();
+        let runs = coalesce_unmap_runs_indexed(spans);
         let mut unmap_result = Ok(());
         let mut unmapped_indices: Vec<usize> = Vec::with_capacity(unique.len());
-        for (run_idx, (address, bytes, tags)) in runs.into_iter().enumerate() {
+        for (address, bytes, tags) in runs {
             let unmapped = {
-                let _op = enter_vmm_driver_op("cuMemUnmap");
+                let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[address, address + bytes)` is a contiguous run mapped by this mapping.
                 driver.check(unsafe { driver.mem_unmap(address, bytes) }, "cuMemUnmap")
             };
@@ -584,9 +544,6 @@ impl SegmentedMapping {
                 unmapped_indices.extend(tags);
             }
             unmap_result = unmap_result.and(unmapped);
-            if run_idx + 1 < run_count {
-                std::thread::yield_now();
-            }
         }
 
         // Detach handles and emit trace unmap events strictly for segments whose `cuMemUnmap`
@@ -644,11 +601,8 @@ impl SegmentedMapping {
             let (offset, bytes, _, _) = item;
             match runs.last_mut() {
                 Some(run)
-                    if run.offset + run.bytes == offset
-                        && run
-                            .bytes
-                            .checked_add(bytes)
-                            .is_some_and(|total| total <= SET_ACCESS_CHUNK_BYTES) =>
+                    if run.offset.checked_add(run.bytes) == Some(offset)
+                        && run.bytes.checked_add(bytes).is_some() =>
                 {
                     run.bytes += bytes;
                     run.members.push(item);
@@ -693,9 +647,6 @@ impl SegmentedMapping {
                     }
                     return Err(error);
                 }
-                if applied_runs + 1 < runs.len() {
-                    std::thread::yield_now();
-                }
             }
 
             for seg in segments.iter_mut() {
@@ -728,7 +679,7 @@ impl SegmentedMapping {
         let driver = driver()?;
         let address = self.address + offset as u64;
         {
-            let _op = enter_vmm_driver_op("cuMemMap");
+            let _op = crate::driver_gate::enter_driver_op("cuMemMap");
             driver.check(
                 // SAFETY: the target lies inside the reserved range, unmapped.
                 unsafe { driver.mem_map(address, bytes, 0, handle.raw(), 0) },
@@ -737,7 +688,7 @@ impl SegmentedMapping {
         }
         if let Err(error) = self.grant(offset, bytes, self.segments[index].3) {
             // Unwind the mapping before `handle` drops so no VA range stays mapped without access.
-            let _op = enter_vmm_driver_op("cuMemUnmap");
+            let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
             // SAFETY: `address` was mapped for `bytes` immediately above and not yet exposed.
             let _ = unsafe { driver.mem_unmap(address, bytes) };
             return Err(error);

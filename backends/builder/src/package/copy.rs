@@ -27,7 +27,7 @@
 //! at different directories share one digest ([`super::source`]), so writing a tree of a digest
 //! the host holds adds the paths it lacks without changing the ones it has.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -44,7 +44,7 @@ const OBJECTS: &str = "objects";
 /// never removed, and once sealed changes only by a writer that adds paths to it, so a tree
 /// verified once is not read again to decide whether to write it. Every engine reads a tree
 /// again, verified, before it builds from it.
-static VERIFIED: std::sync::OnceLock<std::sync::Mutex<HashSet<(String, PathBuf)>>> =
+static VERIFIED: std::sync::OnceLock<std::sync::Mutex<super::BoundedLruSet<(String, PathBuf)>>> =
     std::sync::OnceLock::new();
 
 /// A copy of a source: each file's absolute path on the host that read it, to the SHA-256 of its
@@ -353,8 +353,8 @@ pub fn held(digest: &str, directory: &Path) -> anyhow::Result<bool> {
     }
     let store = Store::host()?;
     let key = (digest.to_owned(), directory.to_owned());
-    let verified = VERIFIED.get_or_init(Default::default);
-    if service::lock(verified).contains(&key) {
+    let verified = VERIFIED.get_or_init(|| std::sync::Mutex::new(super::BoundedLruSet::new(1024)));
+    if service::lock(verified).contains_and_touch(&key) {
         if store.tree_path(digest).is_file() {
             return Ok(true);
         }
@@ -362,11 +362,7 @@ pub fn held(digest: &str, directory: &Path) -> anyhow::Result<bool> {
     }
     let holds = store.held(digest, directory)?;
     if holds {
-        let mut guard = service::lock(verified);
-        if guard.len() >= 1024 {
-            guard.clear();
-        }
-        guard.insert(key);
+        service::lock(verified).insert(key);
     }
     Ok(holds)
 }

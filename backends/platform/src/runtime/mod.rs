@@ -21,10 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use cuda::CudaRuntime;
-pub use slab::{
-    EpochId, MAX_SLAB_BYTES, MIN_SLAB_BYTES, PhysicalSlab, SLAB_HBM_DIVISOR, SlabDeviceStats,
-    SlabLease, SlabPool, adaptive_slab_bytes,
-};
+pub use slab::{EpochId, PhysicalSlab, SlabDeviceStats, SlabLease, SlabPool, adaptive_slab_bytes};
 
 use crate::{DeviceId, Error, Point, PrimaryContext, Result, lock};
 
@@ -89,15 +86,6 @@ pub enum CopyPriority {
     /// Latency-critical switchover tail import: scheduled on a dedicated normal-priority stream.
     Critical,
 }
-
-/// Maximum coalesced operations submitted per background copy chunk before yielding back to
-/// [`crate::driver_gate::enter_background`] so live serving collective submissions retain strict
-/// priority without blind sleeping.
-pub const MAX_BACKGROUND_CHUNK_OPS: usize = 64;
-
-/// Maximum bytes submitted per background copy chunk (`64 MiB`), bounding peak background DMA
-/// occupancy on NVLink/HBM during concurrent decode.
-pub const MAX_BACKGROUND_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 /// One device-to-device (same-GPU or cross-GPU P2P) linear or 2D strided copy descriptor for
 /// [`CopyEngine::submit_ops`].
@@ -293,81 +281,6 @@ pub(crate) fn coalesce_copy_ops(ops: &[CopyOp]) -> Result<Vec<CopyOp>> {
     Ok(merged)
 }
 
-/// Partitions coalesced [`CopyOp`]s into chunks bounded by `(max_ops, max_bytes)` for
-/// [`CopyPriority::Background`] submission, splitting individual oversized 1D or 2D ops along
-/// byte/row boundaries so no single background chunk saturates NVLink/HBM ahead of live decode.
-pub(crate) fn chunk_background_ops(
-    ops: Vec<CopyOp>,
-    max_ops: usize,
-    max_bytes: usize,
-) -> Vec<Vec<CopyOp>> {
-    let max_ops = max_ops.max(1);
-    let max_bytes = max_bytes.max(1);
-    let mut chunks: Vec<Vec<CopyOp>> = Vec::new();
-    let mut cur: Vec<CopyOp> = Vec::new();
-    let mut cur_bytes: usize = 0;
-
-    let flush = |chunks: &mut Vec<Vec<CopyOp>>, cur: &mut Vec<CopyOp>, cur_bytes: &mut usize| {
-        if !cur.is_empty() {
-            chunks.push(std::mem::take(cur));
-            *cur_bytes = 0;
-        }
-    };
-
-    for op in ops {
-        let total = op.total_bytes();
-        if total == 0 {
-            continue;
-        }
-        if total <= max_bytes {
-            if !cur.is_empty()
-                && (cur.len() >= max_ops || cur_bytes.saturating_add(total) > max_bytes)
-            {
-                flush(&mut chunks, &mut cur, &mut cur_bytes);
-            }
-            cur.push(op);
-            cur_bytes = cur_bytes.saturating_add(total);
-        } else if op.is_linear() {
-            flush(&mut chunks, &mut cur, &mut cur_bytes);
-            let mut done = 0usize;
-            while done < total {
-                let take = (total - done).min(max_bytes);
-                chunks.push(vec![CopyOp::linear(
-                    op.src_device,
-                    op.src_ptr + done as u64,
-                    op.dst_device,
-                    op.dst_ptr + done as u64,
-                    take,
-                )]);
-                done += take;
-            }
-        } else {
-            flush(&mut chunks, &mut cur, &mut cur_bytes);
-            let rows_per_slab = (max_bytes / op.row_bytes).max(1);
-            let mut row = 0usize;
-            while row < op.rows {
-                let take = (op.rows - row).min(rows_per_slab);
-                chunks.push(vec![
-                    CopyOp {
-                        src_device: op.src_device,
-                        src_ptr: op.src_ptr + (row as u64) * (op.src_pitch as u64),
-                        dst_device: op.dst_device,
-                        dst_ptr: op.dst_ptr + (row as u64) * (op.dst_pitch as u64),
-                        row_bytes: op.row_bytes,
-                        rows: take,
-                        src_pitch: op.src_pitch,
-                        dst_pitch: op.dst_pitch,
-                    }
-                    .normalized(),
-                ]);
-                row += take;
-            }
-        }
-    }
-    flush(&mut chunks, &mut cur, &mut cur_bytes);
-    chunks
-}
-
 /// Cumulative counters recorded by a [`CopyEngine`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CopyStats {
@@ -505,45 +418,30 @@ impl CopyEngine {
         if coalesced.is_empty() {
             return Ok(CopyTicket::completed());
         }
-        let chunks = match priority {
-            CopyPriority::Background => chunk_background_ops(
-                coalesced,
-                MAX_BACKGROUND_CHUNK_OPS,
-                MAX_BACKGROUND_CHUNK_BYTES,
-            ),
-            CopyPriority::Critical => vec![coalesced],
-        };
-        let chunk_count = chunks.len() as u64;
         let mut total_ops = 0u64;
         let mut total_strided = 0u64;
         let mut total_bytes = 0u64;
-        for chunk in &chunks {
-            for op in chunk {
-                total_ops += 1;
-                if !op.is_linear() {
-                    total_strided += 1;
-                }
-                total_bytes = total_bytes.saturating_add(op.total_bytes() as u64);
+        for op in &coalesced {
+            total_ops += 1;
+            if !op.is_linear() {
+                total_strided += 1;
             }
+            total_bytes = total_bytes.saturating_add(op.total_bytes() as u64);
         }
 
         let ticket = match &self.backend {
             CopyBackend::Cuda(cuda) => {
                 // SAFETY: forwarded from `CopyEngine::submit_ops` caller contract.
-                unsafe { cuda.submit_chunks(&chunks, priority)? }
+                unsafe { cuda.submit_batch(&coalesced, priority)? }
             }
             CopyBackend::Simulated {
                 record_ops,
                 recorded_ops,
             } => {
-                for chunk in chunks {
-                    let _bg = (priority == CopyPriority::Background)
-                        .then(|| crate::driver_gate::enter_background("runtime_bg_copy"));
-                    if *record_ops {
-                        let mut log = lock(recorded_ops);
-                        for op in chunk {
-                            log.push((priority, op));
-                        }
+                if *record_ops {
+                    let mut log = lock(recorded_ops);
+                    for op in coalesced {
+                        log.push((priority, op));
                     }
                 }
                 CopyTicket::completed()
@@ -556,8 +454,7 @@ impl CopyEngine {
             self.strided_ops_submitted
                 .fetch_add(total_strided, Ordering::Relaxed);
             if priority == CopyPriority::Background {
-                self.background_chunks
-                    .fetch_add(chunk_count, Ordering::Relaxed);
+                self.background_chunks.fetch_add(1, Ordering::Relaxed);
             }
             self.bytes_submitted
                 .fetch_add(total_bytes, Ordering::Relaxed);
@@ -652,10 +549,7 @@ pub fn open_runtime(kind: DeviceKind, config: &RuntimeConfig) -> Result<Arc<dyn 
 // Pure-CPU in-memory runtime (`MockRuntime`, backing `Cpu` / `Meta` and tests)
 // ---------------------------------------------------------------------------
 
-/// Default simulated HBM capacity per device for [`MockRuntime`] (192 GiB, matching GB200).
-const MOCK_DEFAULT_TOTAL_MEMORY: u64 = 192u64 << 30;
-
-/// Default simulated VMM granularity for [`MockRuntime`] (2 MiB).
+/// Default simulated VMM granularity for [`MockRuntime`] (`2 MiB` OS hugepage granularity).
 const MOCK_DEFAULT_GRANULARITY: usize = 2 << 20;
 
 /// Pure-CPU [`DeviceRuntime`] backing `DeviceKind::Cpu`, `DeviceKind::Meta`, and deterministic
@@ -672,21 +566,37 @@ pub struct MockRuntime {
 }
 
 impl MockRuntime {
-    /// Opens a recording pure-CPU runtime of `kind` for unit tests (192 GiB / 2 MiB simulated
-    /// device capacity).
+    /// Opens a recording pure-CPU runtime of `kind` for unit tests using host-derived capacity
+    /// (or explicit [`Self::open_with_capacity`]).
     pub fn open(kind: DeviceKind, config: &RuntimeConfig) -> Result<Self> {
-        Self::open_inner(kind, config, true)
+        let total = crate::host::available_memory().unwrap_or(16_u64 << 30);
+        Self::open_inner(kind, config, total, MOCK_DEFAULT_GRANULARITY, true)
+    }
+
+    /// Opens a recording pure-CPU runtime with explicit simulated `total_memory` and `granularity`.
+    pub fn open_with_capacity(
+        kind: DeviceKind,
+        config: &RuntimeConfig,
+        total_memory: u64,
+        granularity: usize,
+    ) -> Result<Self> {
+        Self::open_inner(kind, config, total_memory, granularity, true)
     }
 
     /// Opens a non-recording pure-CPU host stub for production `DeviceKind::Cpu` / `Meta` paths so
     /// copy submissions never accumulate in memory.
     fn open_host(kind: DeviceKind, config: &RuntimeConfig) -> Result<Self> {
-        Self::open_inner(kind, config, false)
+        let total = crate::host::available_memory().unwrap_or(16_u64 << 30);
+        Self::open_inner(kind, config, total, MOCK_DEFAULT_GRANULARITY, false)
     }
 
-    fn open_inner(kind: DeviceKind, config: &RuntimeConfig, record_ops: bool) -> Result<Self> {
-        let total_memory = MOCK_DEFAULT_TOTAL_MEMORY;
-        let granularity = MOCK_DEFAULT_GRANULARITY;
+    fn open_inner(
+        kind: DeviceKind,
+        config: &RuntimeConfig,
+        total_memory: u64,
+        granularity: usize,
+        record_ops: bool,
+    ) -> Result<Self> {
         let slabs = SlabPool::simulated(total_memory, granularity, config.slab_bytes);
         for &(device, target_bytes) in &config.preallocate_bytes {
             slabs.preallocate(device, target_bytes)?;
@@ -769,17 +679,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adaptive_slab_bytes_clamps_and_aligns_to_vmm_granularity() {
+    fn adaptive_slab_bytes_scales_as_power_of_two_granule_multiple() {
         let mib = 1usize << 20;
         let gib = 1u64 << 30;
 
-        // 8 GiB / 1536 -> clamped up to 16 MiB.
-        assert_eq!(adaptive_slab_bytes(8 * gib, 2 * mib).ok(), Some(16 * mib));
-        // 24 GiB / 1536 = 16 MiB -> exact 16 MiB.
+        // Small capacity floors cleanly to a power-of-two granule multiple (8 GiB >> 10 = 8 MiB).
+        assert_eq!(adaptive_slab_bytes(8 * gib, 2 * mib).ok(), Some(8 * mib));
+        // 24 GiB >> 10 = 24 MiB -> floor power-of-2 multiple of 2 MiB = 16 MiB.
         assert_eq!(adaptive_slab_bytes(24 * gib, 2 * mib).ok(), Some(16 * mib));
-        // 80 GiB (H100) / 1536 = 53.3 MiB -> power-of-2 multiple of 2 MiB = 64 MiB.
+        // 80 GiB >> 10 = 80 MiB -> floor power-of-2 multiple of 2 MiB = 64 MiB.
         assert_eq!(adaptive_slab_bytes(80 * gib, 2 * mib).ok(), Some(64 * mib));
-        // 180 GiB & 192 GiB (GB200) / 1536 = 120..128 MiB -> 128 MiB.
+        // 180..192 GiB >> 10 = 180..192 MiB -> floor power-of-2 multiple of 2 MiB = 128 MiB.
         assert_eq!(
             adaptive_slab_bytes(180 * gib, 2 * mib).ok(),
             Some(128 * mib)
@@ -788,7 +698,7 @@ mod tests {
             adaptive_slab_bytes(192 * gib, 2 * mib).ok(),
             Some(128 * mib)
         );
-        // Custom 64 MiB granularity on 24 GiB -> 64 MiB (single granule).
+        // Custom 64 MiB granularity on 24 GiB -> 64 MiB (single granule floor).
         assert_eq!(adaptive_slab_bytes(24 * gib, 64 * mib).ok(), Some(64 * mib));
         // Zero granularity is refused.
         assert!(adaptive_slab_bytes(80 * gib, 0).is_err());
@@ -799,13 +709,13 @@ mod tests {
         let dev0 = DeviceId(0);
         let dev1 = DeviceId(1);
         let mib = 1usize << 20;
-        let slab = 128 * mib;
+        let slab = 64 * mib;
         let config = RuntimeConfig {
             devices: vec![dev0, dev1],
-            slab_bytes: None,
+            slab_bytes: Some(slab),
             preallocate_bytes: vec![(dev0, 4 * slab)],
         };
-        let rt = MockRuntime::open(DeviceKind::Cpu, &config).ok();
+        let rt = MockRuntime::open_with_capacity(DeviceKind::Cpu, &config, 64 << 30, 2 * mib).ok();
         assert!(rt.is_some());
         let Some(rt) = rt else {
             return;
@@ -984,70 +894,25 @@ mod tests {
         }];
         assert!(coalesce_copy_ops(&invalid).is_err());
 
-        // Verify background chunking splits an oversized 2D op along row boundaries cleanly.
-        let giant_2d = vec![
-            CopyOp {
-                src_device: DeviceId(1),
-                src_ptr: 0x10_0000,
-                dst_device: DeviceId(0),
-                dst_ptr: 0x20_0000,
-                row_bytes: 1024,
-                rows: 10,
-                src_pitch: 4096,
-                dst_pitch: 2048,
-            }
-            .normalized(),
-        ];
-        let chunks = chunk_background_ops(giant_2d, 64, 3072);
-        assert_eq!(chunks.len(), 4, "10 rows at 3 rows/slab => 3+3+3+1");
-        assert_eq!(chunks[0][0].rows, 3);
-        assert_eq!(chunks[1][0].src_ptr, 0x10_0000 + 3 * 4096);
-        assert_eq!(chunks[1][0].dst_ptr, 0x20_0000 + 3 * 2048);
-        assert_eq!(chunks[3][0].rows, 1);
-
-        // Verify serving collective submission preempts `CopyPriority::Background` via
-        // `driver_gate::enter_background()` without busy waiting or sleeping.
         let rt = MockRuntime::open(DeviceKind::Cpu, &RuntimeConfig::default()).expect("open mock");
-        let rt = Arc::new(rt);
-        crate::driver_gate::enter_collective_submit();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let rt_bg = Arc::clone(&rt);
-        let bg_handle = std::thread::spawn(move || {
-            let _ = started_tx.send(());
-            let bg_ops = [CopyOp {
-                src_device: DeviceId(1),
-                src_ptr: 0x1_0000,
-                dst_device: DeviceId(0),
-                dst_ptr: 0x2_0000,
-                row_bytes: 1024,
-                rows: 4,
-                src_pitch: 2048,
-                dst_pitch: 2048,
-            }
-            .normalized()];
-            // SAFETY: `MockRuntime` records descriptors without touching device memory.
-            let ticket = unsafe {
-                rt_bg
-                    .copy_engine()
-                    .submit_ops(&bg_ops, CopyPriority::Background)
-            }
-            .expect("background submit");
-            ticket.wait().expect("wait");
-            let _ = done_tx.send(());
-        });
-        started_rx.recv().expect("bg thread started");
-        assert!(
-            done_rx
-                .recv_timeout(std::time::Duration::from_millis(30))
-                .is_err(),
-            "Background CopyEngine chunk must defer while a serving collective submit is active"
-        );
-        crate::driver_gate::exit_collective_submit();
-        done_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("background submit completes once serving collective exits");
-        bg_handle.join().expect("join bg thread");
+        let bg_ops = [CopyOp {
+            src_device: DeviceId(1),
+            src_ptr: 0x1_0000,
+            dst_device: DeviceId(0),
+            dst_ptr: 0x2_0000,
+            row_bytes: 1024,
+            rows: 4,
+            src_pitch: 2048,
+            dst_pitch: 2048,
+        }
+        .normalized()];
+        // SAFETY: `MockRuntime` records descriptors without touching device memory.
+        let ticket = unsafe {
+            rt.copy_engine()
+                .submit_ops(&bg_ops, CopyPriority::Background)
+        }
+        .expect("background submit");
+        ticket.wait().expect("wait");
         let stats = rt.copy_engine().stats();
         assert_eq!(stats.strided_ops_submitted, 1);
         assert_eq!(stats.background_chunks, 1);
@@ -1113,8 +978,14 @@ mod tests {
     fn slab_pool_drops_stale_leases_after_clear_and_prevents_concurrent_prealloc_overcommit() {
         let dev0 = DeviceId(0);
         let mib = 1usize << 20;
-        let slab = 128 * mib;
-        let rt = MockRuntime::open(DeviceKind::Cpu, &RuntimeConfig::default()).expect("open mock");
+        let slab = 64 * mib;
+        let config = RuntimeConfig {
+            devices: vec![dev0],
+            slab_bytes: Some(slab),
+            preallocate_bytes: Vec::new(),
+        };
+        let rt = MockRuntime::open_with_capacity(DeviceKind::Cpu, &config, 64 << 30, 2 * mib)
+            .expect("open mock");
         let pool = rt.slab_pool();
 
         // Acquire a lease, then clear the pool while the lease is still in flight.

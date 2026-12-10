@@ -182,6 +182,8 @@ struct TinyRunner {
     /// The native kernels whose first use the runner's captures planned, as the capture thread
     /// of its device records them.
     used: RefCell<FirstUses>,
+    /// Buckets reported by [`Forward::buckets`].
+    buckets: Vec<Bucket>,
 }
 
 impl TinyRunner {
@@ -192,6 +194,7 @@ impl TinyRunner {
             graphs: Graphs::meta(kernels, INPUTS),
             bound: Cell::new(16),
             used: RefCell::new(FirstUses::new()),
+            buckets: vec![Bucket::decode(ROWS as u32, true), Bucket::decode(2, true)],
         }
     }
 
@@ -203,7 +206,7 @@ impl TinyRunner {
 
 impl Forward for TinyRunner {
     fn buckets(&self) -> Vec<Bucket> {
-        vec![Bucket::decode(ROWS as u32, true), Bucket::decode(2, true)]
+        self.buckets.clone()
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
@@ -268,6 +271,7 @@ impl Runner for TinyRunner {
             graphs,
             bound: Cell::new(16),
             used: RefCell::new(FirstUses::new()),
+            buckets: self.buckets.clone(),
         }))
     }
 
@@ -1675,4 +1679,43 @@ fn profiles_adopt_merges_partial_bucket_metadata_and_round_trips() {
         merged.region_bytes_for(INPUTS, &buckets),
         merged.region_bytes(INPUTS)
     );
+}
+
+#[test]
+fn on_demand_install_enforces_deterministic_lru_bound_and_allows_reinstall() {
+    let mut profiled = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
+    profiled.buckets.push(Bucket::decode(1, true));
+    profiled.graphs.profile_run(&profiled).unwrap();
+    let kernels = generation_of(&profiled, 1);
+
+    let mut runner = TinyRunner::new(Arc::clone(&kernels));
+    runner.buckets.push(Bucket::decode(1, true));
+    runner.graphs.profile_run(&runner).unwrap();
+    let buckets = runner.buckets();
+    assert!(buckets.len() >= 3);
+    let (b1, b2, b3) = (&buckets[0], &buckets[1], &buckets[2]);
+    runner.graphs.set_max_resident_graphs(Some(2));
+
+    let g1 = runner.graphs.capture(&runner, b1, &kernels).unwrap();
+    let g2 = runner.graphs.capture(&runner, b2, &kernels).unwrap();
+    let g3 = runner.graphs.capture(&runner, b3, &kernels).unwrap();
+
+    runner.graphs.install_on_demand(b1, 1, g1).unwrap();
+    runner.graphs.install_on_demand(b2, 1, g2).unwrap();
+    assert_eq!(runner.graphs.captured_count(), 2);
+
+    // Installing a 3rd bucket exceeds the cap of 2 and deterministically evicts the oldest (`b1`).
+    runner.graphs.install_on_demand(b3, 1, g3).unwrap();
+    assert_eq!(runner.graphs.captured_count(), 2);
+    assert_eq!(runner.graphs.needs_capture(b1), Some(1));
+    assert_eq!(runner.graphs.needs_capture(b2), None);
+    assert_eq!(runner.graphs.needs_capture(b3), None);
+
+    // Re-installing the evicted bucket succeeds cleanly and evicts the next-oldest (`b2`).
+    let g1_again = runner.graphs.capture(&runner, b1, &kernels).unwrap();
+    runner.graphs.install_on_demand(b1, 1, g1_again).unwrap();
+    assert_eq!(runner.graphs.captured_count(), 2);
+    assert_eq!(runner.graphs.needs_capture(b1), None);
+    assert_eq!(runner.graphs.needs_capture(b2), Some(1));
+    assert_eq!(runner.graphs.needs_capture(b3), None);
 }

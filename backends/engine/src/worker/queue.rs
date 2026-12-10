@@ -113,7 +113,6 @@ enum Activity {
     AttachHostRegions(usize),
     DetachHostRegions(usize),
     Capture,
-    CaptureCold,
     Prepare(u64),
     Captured(u64, usize, Bucket),
     SwitchBuckets(u64, usize),
@@ -136,7 +135,6 @@ impl Activity {
             Job::AttachHostRegions { regions, .. } => Self::AttachHostRegions(regions.len()),
             Job::DetachHostRegions(regions) => Self::DetachHostRegions(regions.len()),
             Job::Capture { .. } => Self::Capture,
-            Job::CaptureCold => Self::CaptureCold,
             Job::Prepare(next, _) => Self::Prepare(next.number()),
             Job::Captured { generation, key } => Self::Captured(*generation, key.0, key.1.clone()),
             Job::SwitchBuckets(number, keys) => Self::SwitchBuckets(*number, keys.len()),
@@ -174,8 +172,7 @@ impl Activity {
             Self::DetachHostRegions(count) => {
                 format!("removing {count} temporary host regions from the block tables")
             }
-            Self::Capture => "warming up: capturing the runners' hot buckets".to_owned(),
-            Self::CaptureCold => "warming up: queuing background cold bucket captures".to_owned(),
+            Self::Capture => "warming up: capturing the runners' active buckets".to_owned(),
             Self::Prepare(number) => format!("preparing generation {number}"),
             Self::Captured(generation, runner, bucket) => {
                 format!("installing bucket {bucket} of runner {runner} for generation {generation}")

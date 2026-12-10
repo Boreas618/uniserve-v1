@@ -146,35 +146,15 @@ pub fn copy<A: Access>(to: &Lease<A>, from: &Lease, stream: &Stream) -> Result<E
 }
 
 /// Maximum pageable host-to-device copy length CUDA stages asynchronously into its internal
-/// pinned buffer (`64 KiB`); larger pageable `cuMemcpyAsync` transfers synchronize `stream` inside
-/// the driver while busy-spinning in userspace unless `stream` is drained first via a blocking
-/// event wait.
+/// pinned buffer (`64 KiB`); larger pageable transfers stage through [`crate::PinnedBuffer`]
+/// carved from [`crate::PinnedSlabArena`] so the copy remains truly asynchronous on the stream
+/// without synchronous userspace spinning inside the driver.
 const PAGEABLE_ASYNC_STAGE_BYTES: usize = 64 * 1024;
-
-/// Maximum bytes transferred in one synchronous pageable `cuMemcpyAsync` slice (`4 MiB`), keeping
-/// multi-MiB pageable host uploads and readbacks bounded so no single driver call monopolizes
-/// internal CUDA transfer/context locks for tens of milliseconds.
-const PAGEABLE_COPY_CHUNK_BYTES: usize = 4 << 20;
-
-/// Yields `(offset, len)` slices partitioning `total_bytes` into chunks of at most `chunk_bytes`.
-fn pageable_chunks(total_bytes: usize, chunk_bytes: usize) -> impl Iterator<Item = (usize, usize)> {
-    let step = chunk_bytes.max(1);
-    let mut offset = 0usize;
-    std::iter::from_fn(move || {
-        if offset >= total_bytes {
-            return None;
-        }
-        let len = (total_bytes - offset).min(step);
-        let at = offset;
-        offset += len;
-        Some((at, len))
-    })
-}
 
 /// Copies the pageable host bytes `from` into the bytes `to` lends (whether kernel-facing
 /// [`Lease`] or base-private [`Lease<crate::ReadWrite>`]), behind the work `stream` holds
-/// (`cuMemcpyAsync`): the driver stages the bytes before the call returns, so `from` may be
-/// reused at once; the device writes `to` in stream order.
+/// (`cuMemcpyAsync`): the driver or [`crate::PinnedSlabArena`] stages the bytes before the call
+/// returns, so `from` may be reused at once; the device writes `to` in stream order.
 ///
 /// `from` is pageable memory: page-locked memory is reached through its lease, whose owner never
 /// lends it as a slice ([`Lease::page_locked`]).
@@ -201,36 +181,25 @@ pub fn copy_from_host<A: Access>(
         // (`<= 64 KiB`) before `cuMemcpyAsync` returns, within the borrow of `from`.
         unsafe { memcpy_async(to.raw_address(), from.as_ptr() as u64, from.len(), stream) }?;
     } else {
-        // Drain preceding GPU work on `stream` via an OS-blocking event wait BEFORE issuing large
-        // pageable `cuMemcpyAsync`: CUDA executes pageable H2D copies above 64 KiB synchronously
-        // while busy-spinning in userspace, which would otherwise stall co-resident serving ranks
-        // whenever `stream` waits behind an active kernel.
-        Point::record_blocking(stream)?.wait()?;
-        let base_dst = to.raw_address();
-        let base_src = from.as_ptr();
-        for (offset, len) in pageable_chunks(from.len(), PAGEABLE_COPY_CHUNK_BYTES) {
-            // SAFETY: `[offset, offset + len)` lies within both `to` (held by `recording`) and
-            // `from`, and each pageable chunk is staged before `cuMemcpyAsync` returns.
-            unsafe {
-                memcpy_async(
-                    base_dst + offset as u64,
-                    base_src.wrapping_add(offset) as u64,
-                    len,
-                    stream,
-                )
-            }?;
-            if offset + len < from.len() {
-                std::thread::yield_now();
-            }
-        }
+        // Stage through a pinned slice from `PinnedSlabArena` (O(1) alloc/free, zero runtime
+        // `cuMemHostAlloc`/`cuMemFreeHost`) so the H2D transfer stays purely asynchronous on
+        // `stream` without synchronizing or busy-spinning inside `cuMemcpyAsync`.
+        let mut staged = crate::PinnedBuffer::new(stream.device(), from.len())?;
+        // SAFETY: `staged` is freshly carved and not yet visible to any GPU stream.
+        unsafe { staged.as_mut_slice() }.copy_from_slice(from);
+        let staged = std::sync::Arc::new(staged);
+        let src_lease = staged.lease();
+        // SAFETY: both `to` and `src_lease` are held by `recording` until `stream` passes the copy.
+        unsafe { memcpy_async(to.raw_address(), src_lease.address(), from.len(), stream) }?;
+        recording.hold(src_lease);
     }
     recording.hold(to.clone());
     Ok(recording)
 }
 
 /// Copies the bytes `from` lends into the pageable host bytes `to`, behind the work `stream`
-/// holds, and returns once they are there: a copy into pageable memory completes before the
-/// driver's call returns, and a point recorded behind it is observed before this returns.
+/// holds, and returns once they are there: a copy into pageable memory completes before the call
+/// returns, and a point recorded behind it is observed before this returns.
 ///
 /// # Errors
 ///
@@ -244,30 +213,15 @@ pub fn copy_to_host(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> 
     }
 
     trace_read(stream, from)?;
-    // Drain preceding GPU work on `stream` via a blocking event wait BEFORE submitting the
-    // pageable `cuMemcpyAsync`: CUDA executes pageable D2H copies synchronously under the
-    // driver/context synchronization path while busy-spinning in userspace, which would
-    // otherwise stall co-resident serving threads on the same GPU whenever `stream` waits behind
-    // an active kernel or collective.
+    // Bounce through a pinned slice from `PinnedSlabArena` and wait via an OS-blocking stream
+    // point (`CU_EVENT_BLOCKING_SYNC`) so D2H readback never busy-spins inside synchronous
+    // pageable `cuMemcpyAsync`.
+    let staged = crate::PinnedBuffer::new(stream.device(), to.len())?;
+    // SAFETY: `staged` is live and exclusively owned until the blocking point below completes.
+    unsafe { memcpy_async(staged.address(), from.address(), to.len(), stream) }?;
     Point::record_blocking(stream)?.wait()?;
-    let base_dst = to.as_mut_ptr();
-    let base_src = from.address();
-    for (offset, len) in pageable_chunks(to.len(), PAGEABLE_COPY_CHUNK_BYTES) {
-        // SAFETY: `[offset, offset + len)` lies within `from` (leased for the call) and `to`
-        // (borrowed until the blocking point below completes).
-        unsafe {
-            memcpy_async(
-                base_dst.wrapping_add(offset) as u64,
-                base_src + offset as u64,
-                len,
-                stream,
-            )
-        }?;
-        if offset + len < to.len() {
-            std::thread::yield_now();
-        }
-    }
-    Point::record_blocking(stream)?.wait()?;
+    // SAFETY: the blocking point behind the D2H copy completed above.
+    to.copy_from_slice(unsafe { staged.as_slice() });
     Ok(())
 }
 
@@ -579,7 +533,7 @@ pub fn fill_rows_u32(
     })
 }
 
-/// Contiguous copies submitted together: one batched call per [`MAX_BATCH_COPIES`] copies
+/// Contiguous copies submitted together: one batched call per [`COPY_BATCH_CAPACITY`] copies
 /// between device memory, one call per copy with a page-locked end.
 ///
 /// Copies in one batch are unordered with respect to each other: a batch must
@@ -631,7 +585,7 @@ impl CopyBatch {
 
     /// Submits every copy on `stream`, behind the work the stream holds; an empty batch submits
     /// nothing. The copies between device memory are one `cuMemcpyBatchAsync_v2` call per
-    /// [`MAX_BATCH_COPIES`] of them, their sources read in stream order; a copy with a
+    /// [`COPY_BATCH_CAPACITY`] of them, their sources read in stream order; a copy with a
     /// page-locked end is one `cuMemcpyAsync`, which returns at once and reads its source in
     /// stream order. The returned work holds every copy's leases.
     ///
@@ -658,7 +612,7 @@ impl CopyBatch {
             }?;
         }
 
-        for chunk in self.device.chunks(MAX_BATCH_COPIES) {
+        for chunk in self.device.chunks(COPY_BATCH_CAPACITY) {
             let destinations: Vec<u64> = chunk.iter().map(|(to, _)| to.address()).collect();
             let sources: Vec<u64> = chunk.iter().map(|(_, from)| from.address()).collect();
             let sizes: Vec<usize> = chunk.iter().map(|(to, _)| to.bytes() as usize).collect();
@@ -679,9 +633,8 @@ const BATCH_CALL: &str = "cuMemcpyBatchAsync_v2";
 /// The call a copy with a page-locked or pageable end issues.
 const ENTRY_CALL: &str = "cuMemcpyAsync";
 
-/// Maximum entries passed to a single `cuMemcpyBatchAsync_v2` call, so that one
-/// call never hands the driver thousands of scattered transfers.
-const MAX_BATCH_COPIES: usize = 256;
+/// Maximum entries passed to a single `cuMemcpyBatchAsync_v2` / `cuMemcpy3DBatchAsync_v2` call.
+pub const COPY_BATCH_CAPACITY: usize = 256;
 
 /// Submits parallel arrays of contiguous copies between device storage with
 /// one batched call, their sources read in stream order.
@@ -793,38 +746,5 @@ mod tests {
         batch.push(pitched(224 + 16)).unwrap();
         assert!(batch.push(pitched(224 + 15)).is_err());
         assert_eq!(batch.len(), 1);
-    }
-
-    #[test]
-    fn pageable_chunks_partitions_transfers_without_gaps_or_overlap() {
-        assert!(
-            pageable_chunks(0, PAGEABLE_COPY_CHUNK_BYTES)
-                .next()
-                .is_none()
-        );
-
-        let exact: Vec<_> =
-            pageable_chunks(2 * PAGEABLE_COPY_CHUNK_BYTES, PAGEABLE_COPY_CHUNK_BYTES).collect();
-        assert_eq!(
-            exact,
-            vec![
-                (0, PAGEABLE_COPY_CHUNK_BYTES),
-                (PAGEABLE_COPY_CHUNK_BYTES, PAGEABLE_COPY_CHUNK_BYTES),
-            ]
-        );
-
-        let uneven: Vec<_> = pageable_chunks(
-            2 * PAGEABLE_COPY_CHUNK_BYTES + 123,
-            PAGEABLE_COPY_CHUNK_BYTES,
-        )
-        .collect();
-        assert_eq!(
-            uneven,
-            vec![
-                (0, PAGEABLE_COPY_CHUNK_BYTES),
-                (PAGEABLE_COPY_CHUNK_BYTES, PAGEABLE_COPY_CHUNK_BYTES),
-                (2 * PAGEABLE_COPY_CHUNK_BYTES, 123),
-            ]
-        );
     }
 }

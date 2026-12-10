@@ -760,43 +760,18 @@ fn devices_with_reserved_graph_memory(
     to_trim
 }
 
-/// Worker indices that currently hold at least one retired page-locked buffer requiring a
-/// quiescent drain (`cuMemFreeHost`). Checked outside `at_boundary` so workers with zero retired
-/// buffers are never round-tripped during the serving pause.
-fn workers_with_retired_buffers(workers: &[Arc<Worker>]) -> Result<Vec<usize>> {
-    let mut retired = Vec::new();
-    for (index, worker) in workers.iter().enumerate() {
-        let has_retired = worker.call("checking retired page-locked buffers", |runners| {
-            Ok(runners.iter().any(|runner| runner.has_retired_buffers()))
-        })?;
-        if has_retired {
-            retired.push(index);
-        }
-    }
-    Ok(retired)
-}
-
-/// Reclaims what superseded generations left on this process's workers: retired page-locked
-/// buffers, unreferenced GPU module images ([`Compiler::reclaim_unused_images`]), package modules
-/// no generation holds any more (`crate::modules::release_unused_modules`), deferred CUDA graph
-/// and buffer releases (`platform::reclaim::flush()`) and unused CUDA graph memory pools
-/// (`cuDeviceGraphMemTrim`), and the host memory the released graphs' driver allocations leave
-/// free in the C heap's capture arena (`crate::heap::release`, on a thread of its own).
+/// Reclaims what superseded generations left on this process's workers: unreferenced GPU module
+/// images ([`Compiler::reclaim_unused_images`]), package modules no generation holds any more
+/// (`crate::modules::release_unused_modules`), deferred CUDA graph and buffer releases
+/// (`platform::reclaim::flush()`) and unused CUDA graph memory pools (`cuDeviceGraphMemTrim`), and
+/// the host memory the released graphs' driver allocations leave free in the C heap's capture arena
+/// (`crate::heap::release`, on a thread of its own).
 ///
 /// Caller invariant: invoked only while every scheduler is paused at a quiescent batch boundary so
 /// zero NCCL collectives are in flight on any rank (local or peer).
 ///
 /// [`Compiler::reclaim_unused_images`]: crate::modules::kernels::Compiler::reclaim_unused_images
 pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) -> Result<()> {
-    let mut drained_buffers = 0_usize;
-    for worker in workers {
-        drained_buffers += worker.call("reclaiming retired page-locked buffers", |runners| {
-            Ok(runners
-                .iter_mut()
-                .map(|runner| runner.drain_retired())
-                .sum::<usize>())
-        })?;
-    }
     let compiler = crate::modules::kernels::compiler();
     let mut unloaded_images = compiler.map_or(0, |compiler| {
         compiler.reclaim_unused_images(false, Some(MAX_BOUNDARY_IMAGE_UNLOADS))
@@ -806,8 +781,8 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
     // runtimes released them before this boundary.
     let released_modules = crate::modules::release_unused_modules();
 
-    // Flush deferred `cuGraphExecDestroy` / `cuGraphDestroy` / `cuMemFree` / `cuMemFreeHost`
-    // / `cuLibraryUnload` queued during generation commit or rollback before checking NVML.
+    // Flush deferred `cuGraphExecDestroy` / `cuGraphDestroy` / `cuMemFree` / `cuLibraryUnload`
+    // queued during generation commit or rollback before checking NVML.
     platform::reclaim::flush()
         .context("flushing deferred CUDA releases at quiescent generation boundary")?;
 
@@ -846,7 +821,6 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
         };
         tracing::info!(
             %device,
-            drained_buffers,
             unloaded_images,
             released_modules,
             graph_used_before = before_graph.map(|(u, _)| u),
@@ -868,34 +842,21 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
         .context("setting the process's reservation to what it holds once released")
 }
 
-/// Runs the strictly quiescent subset of local reclamation inside `at_boundary`: drains only
-/// workers that reported retired page-locked buffers, unloads at most `MAX_BOUNDARY_IMAGE_UNLOADS`
-/// GPU module images, trims only devices with non-zero reserved graph memory, and flushes only
-/// when a quiescent CUDA release actually ran.
+/// Runs the strictly quiescent subset of local reclamation inside `at_boundary`: unloads at most
+/// `MAX_BOUNDARY_IMAGE_UNLOADS` GPU module images, trims only devices with non-zero reserved graph
+/// memory, and flushes only when a quiescent CUDA release actually ran.
 fn reclaim_quiescent_local(
-    workers: &[Arc<Worker>],
-    retired_workers: &[usize],
     devices_to_trim: &[(platform::DeviceId, (u64, u64))],
     exceeded: bool,
     released_modules: usize,
 ) -> Result<usize> {
-    let mut drained_buffers = 0_usize;
-    for &index in retired_workers {
-        drained_buffers +=
-            workers[index].call("reclaiming retired page-locked buffers", |runners| {
-                Ok(runners
-                    .iter_mut()
-                    .map(|runner| runner.drain_retired())
-                    .sum::<usize>())
-            })?;
-    }
     let compiler = crate::modules::kernels::compiler();
     let unloaded_images = compiler.map_or(0, |compiler| {
         compiler.reclaim_unused_images(exceeded, Some(MAX_BOUNDARY_IMAGE_UNLOADS))
     });
-    if drained_buffers > 0 || unloaded_images > 0 {
+    if unloaded_images > 0 {
         platform::reclaim::flush()
-            .context("flushing quiescent page-locked and image unloads at generation boundary")?;
+            .context("flushing quiescent image unloads at generation boundary")?;
     }
     let mut trimmed_any = false;
     for &(device, (used_before, reserved_before)) in devices_to_trim {
@@ -906,7 +867,6 @@ fn reclaim_quiescent_local(
         let after_graph = device.graph_memory_bytes().ok();
         tracing::info!(
             %device,
-            drained_buffers,
             unloaded_images,
             released_modules,
             graph_used_before = Some(used_before),
@@ -918,9 +878,8 @@ fn reclaim_quiescent_local(
     }
     if trimmed_any {
         let _ = platform::reclaim::flush();
-    } else if drained_buffers > 0 || unloaded_images > 0 || released_modules > 0 {
+    } else if unloaded_images > 0 || released_modules > 0 {
         tracing::info!(
-            drained_buffers,
             unloaded_images,
             released_modules,
             "reclaimed deferred CUDA resources at minimal batch boundary"
@@ -951,9 +910,9 @@ fn reclaim_inside_boundary(workers: &[Arc<Worker>], binding: &WeightBinding) -> 
 
 /// Reclaims resources after generation commit or discard while keeping the quiescent `at_boundary`
 /// pause minimal: host Wasmtime drops, deferred CUDA graph/buffer flushes, NVML reservation
-/// checks, capture-heap release, and `settle_process` all run outside `at_boundary`; only retired
-/// pinned-buffer drains, bounded GPU module image unloads, non-zero graph pool trims, and peer
-/// reclamation run inside `at_boundary`.
+/// checks, capture-heap release, and `settle_process` all run outside `at_boundary`; only bounded
+/// GPU module image unloads, non-zero graph pool trims, and peer reclamation run inside
+/// `at_boundary`.
 pub(crate) fn reclaim_at_boundary(
     schedulers: &[Sender<Message>],
     workers: &[Arc<Worker>],
@@ -971,39 +930,23 @@ pub(crate) fn reclaim_at_boundary(
     let compiler = crate::modules::kernels::compiler();
     let exceeded = compiler.is_some_and(|compiler| compiler.holds_unused_images())
         && check_exceeding_reservation(binding);
-    let retired_workers = workers_with_retired_buffers(workers)?;
     let devices_to_trim = devices_with_reserved_graph_memory(workers);
     let needs_images = compiler.is_some_and(|compiler| compiler.excess_unused_images(exceeded) > 0);
-    let needs_boundary = !retired_workers.is_empty()
-        || needs_images
-        || !devices_to_trim.is_empty()
-        || binding.has_peers();
+    let needs_boundary = needs_images || !devices_to_trim.is_empty() || binding.has_peers();
 
     // 2. Minimal quiescent boundary pause for collective-sensitive CUDA operations only.
     if needs_boundary {
         at_boundary(schedulers, || {
             if !binding.has_peers() {
-                reclaim_quiescent_local(
-                    workers,
-                    &retired_workers,
-                    &devices_to_trim,
-                    exceeded,
-                    released_modules,
-                )
-                .map(|_| ())
+                reclaim_quiescent_local(&devices_to_trim, exceeded, released_modules).map(|_| ())
             } else {
                 let slot_ctx = crate::process::control::host::SlotContext::current();
                 std::thread::scope(|scope| {
                     let peers = slot_ctx.spawn_scoped(scope, || {
                         binding.reclaim_peers().map_err(anyhow::Error::from)
                     });
-                    let local = reclaim_quiescent_local(
-                        workers,
-                        &retired_workers,
-                        &devices_to_trim,
-                        exceeded,
-                        released_modules,
-                    );
+                    let local =
+                        reclaim_quiescent_local(&devices_to_trim, exceeded, released_modules);
                     let peers = peers
                         .join()
                         .map_err(|_| anyhow!("reclaiming peer buffers and images panicked"))?;
