@@ -94,26 +94,6 @@ impl Derives {
     pub(super) fn has_allocating(&self, storage: u64) -> bool {
         self.allocating.contains_key(&storage)
     }
-
-    /// Extends `out` with every `(deployment, epoch)` that currently has an in-flight derivation
-    /// target allocated on `location` (`StorageHolder::Derive`).
-    pub(super) fn extend_gpu_deriving_epochs(
-        &self,
-        location: hlse_core::device_storage::LocationId,
-        ledger: &hlse_core::device_storage::DeviceStorage,
-        out: &mut BTreeSet<(hlse_core::device_storage::DeploymentId, u64)>,
-    ) {
-        for deriving in self.active.values() {
-            if deriving
-                .targets
-                .iter()
-                .any(|(_, derive)| derive.location() == location)
-                && let Some(st) = ledger.proc(deriving.client)
-            {
-                out.insert((st.identity.deployment, st.epoch));
-            }
-        }
-    }
 }
 
 impl Server {

@@ -347,7 +347,8 @@ impl Server {
                     self.transfers.client.is_some() && (mapped || backing.record.fabric.is_some());
                 if deferred_to_transfer {
                     self.storage_released(*storage, device_release);
-                } else if let Some((loc, _)) = device_release {
+                }
+                if let Some((loc, _)) = device_release {
                     self.reclaim.note_freed_gpu(loc);
                 }
             }

@@ -92,13 +92,17 @@ pub(super) struct Place {
     entry: Entry,
     /// The size its creator observed.
     bytes: u64,
-    /// The process whose allocation it is, while the ledger knows the process and the storage
-    /// holds no tensor yet.
+    /// The process whose allocation or in-flight derivation it is, while the ledger knows the
+    /// process.
     holder: Option<ProcId>,
+    /// `(deployment, epoch)` of the process holding an in-flight `StorageHolder::Derive` storage,
+    /// tracked separately from `retainers` so quota entries stay unchanged while
+    /// `gpu_epoch_storages` matches `DeviceStorage::gpu_epoch_holders` exactly.
+    derive_epoch: Option<(DeploymentId, u64)>,
     /// The KV cache segment its backing was created for, whatever its entry's item.
     segment: Option<Segment>,
-    /// Distinct `(scope, epoch)` pairs retaining or holding this storage.
-    retainers: Vec<(ScopeId, u64)>,
+    /// Distinct `(deployment, scope, epoch)` triples retaining or holding this storage.
+    retainers: Vec<(DeploymentId, ScopeId, u64)>,
 }
 
 impl Tally {
@@ -120,19 +124,27 @@ impl Tally {
         if let Some(segment) = place.segment {
             ::service::lock(&self.segments).add(place.quota.0, segment, &place.entry.2);
         }
-        for &(scope, epoch) in &place.retainers {
+        for &(dep, scope, epoch) in &place.retainers {
             *self
                 .scope_locations
-                .entry((place.quota.0, scope, epoch))
+                .entry((dep, scope, epoch))
                 .or_default()
                 .entry(place.quota.1)
                 .or_insert(0) += 1;
+            *self
+                .gpu_epoch_storages
+                .entry(place.quota.1)
+                .or_default()
+                .entry((dep, epoch))
+                .or_insert(0) += 1;
         }
-        if !place.entry.2.is_empty() {
-            let gpu_epochs = self.gpu_epoch_storages.entry(place.quota.1).or_default();
-            for &epoch in &place.entry.2 {
-                *gpu_epochs.entry((place.quota.0, epoch)).or_insert(0) += 1;
-            }
+        if let Some((dep, epoch)) = place.derive_epoch {
+            *self
+                .gpu_epoch_storages
+                .entry(place.quota.1)
+                .or_default()
+                .entry((dep, epoch))
+                .or_insert(0) += 1;
         }
         self.counted.insert(storage, place);
     }
@@ -165,9 +177,9 @@ impl Tally {
         if let Some(segment) = place.segment {
             ::service::lock(&self.segments).remove(place.quota.0, segment, &place.entry.2);
         }
-        for &(scope, epoch) in &place.retainers {
-            let key = (place.quota.0, scope, epoch);
-            if let Some(locs) = self.scope_locations.get_mut(&key) {
+        for &(dep, scope, epoch) in &place.retainers {
+            let scope_key = (dep, scope, epoch);
+            if let Some(locs) = self.scope_locations.get_mut(&scope_key) {
                 if let Some(count) = locs.get_mut(&place.quota.1) {
                     *count -= 1;
                     if *count == 0 {
@@ -175,20 +187,30 @@ impl Tally {
                     }
                 }
                 if locs.is_empty() {
-                    self.scope_locations.remove(&key);
+                    self.scope_locations.remove(&scope_key);
+                }
+            }
+            if let Some(gpu_epochs) = self.gpu_epoch_storages.get_mut(&place.quota.1) {
+                let epoch_key = (dep, epoch);
+                if let Some(count) = gpu_epochs.get_mut(&epoch_key) {
+                    *count -= 1;
+                    if *count == 0 {
+                        gpu_epochs.remove(&epoch_key);
+                    }
+                }
+                if gpu_epochs.is_empty() {
+                    self.gpu_epoch_storages.remove(&place.quota.1);
                 }
             }
         }
-        if !place.entry.2.is_empty()
+        if let Some((dep, epoch)) = place.derive_epoch
             && let Some(gpu_epochs) = self.gpu_epoch_storages.get_mut(&place.quota.1)
         {
-            for &epoch in &place.entry.2 {
-                let key = (place.quota.0, epoch);
-                if let Some(count) = gpu_epochs.get_mut(&key) {
-                    *count -= 1;
-                    if *count == 0 {
-                        gpu_epochs.remove(&key);
-                    }
+            let epoch_key = (dep, epoch);
+            if let Some(count) = gpu_epochs.get_mut(&epoch_key) {
+                *count -= 1;
+                if *count == 0 {
+                    gpu_epochs.remove(&epoch_key);
                 }
             }
             if gpu_epochs.is_empty() {
@@ -267,24 +289,40 @@ fn place_in(
     let storage = ledger.storage(id)?;
     let segment = storages.get(&id).and_then(|backing| backing.record.segment);
     let mut shared = false;
-    // Most storages have 1-4 distinct `(scope, epoch)` retainers; collecting into a small sorted
-    // `Vec` avoids three per-storage `BTreeSet` tree allocations on mass `Claim` retirement.
-    let mut retainers: Vec<(ScopeId, u64)> = Vec::new();
+    // Most storages have 1-4 distinct `(deployment, scope, epoch)` retainers; collecting into a
+    // small sorted `Vec` avoids per-storage `BTreeSet` tree allocations on mass `Claim` retirement
+    // while preserving the real retainer deployment for cross-deployment shared tensors.
+    let mut retainers: Vec<(DeploymentId, ScopeId, u64)> = Vec::new();
     for (key, location) in ledger.storage_tensors(id) {
         if let Some(tensor) = ledger.tensor(*key, *location) {
             shared |= tensor.access == TensorAccess::Shared;
-            for &(_, scope, epoch) in &tensor.retainers {
-                retainers.push((scope, epoch));
+            for &(dep, scope, epoch) in &tensor.retainers {
+                retainers.push((dep, scope, epoch));
             }
         }
     }
     let mut holder = None;
-    if let StorageState::Allocating(StorageHolder::Proc(proc_id))
-    | StorageState::Allocated(StorageHolder::Proc(proc_id)) = storage.state
-        && let Some(process) = ledger.proc(proc_id)
-    {
-        retainers.push((process.identity.scope, process.epoch));
-        holder = Some(proc_id);
+    let mut derive_epoch = None;
+    match storage.state {
+        StorageState::Allocating(StorageHolder::Proc(proc_id))
+        | StorageState::Allocated(StorageHolder::Proc(proc_id)) => {
+            if let Some(process) = ledger.proc(proc_id) {
+                retainers.push((
+                    process.identity.deployment,
+                    process.identity.scope,
+                    process.epoch,
+                ));
+                holder = Some(proc_id);
+            }
+        }
+        StorageState::Allocating(StorageHolder::Derive(proc_id))
+        | StorageState::Allocated(StorageHolder::Derive(proc_id)) => {
+            if let Some(process) = ledger.proc(proc_id) {
+                derive_epoch = Some((process.identity.deployment, process.epoch));
+                holder = Some(proc_id);
+            }
+        }
+        _ => {}
     }
     if retainers.len() > 1 {
         retainers.sort_unstable();
@@ -298,7 +336,7 @@ fn place_in(
     let mut only_scope: Option<ScopeId> = None;
     let mut multi_scope = false;
     let mut epochs: Vec<u64> = Vec::with_capacity(retainers.len());
-    for &(scope_id, epoch) in &retainers {
+    for &(_, scope_id, epoch) in &retainers {
         match only_scope {
             None => only_scope = Some(scope_id),
             Some(prev) if prev == scope_id => {}
@@ -325,6 +363,7 @@ fn place_in(
         ),
         bytes: storage.size,
         holder,
+        derive_epoch,
         segment,
         retainers,
     })
@@ -354,15 +393,15 @@ fn place_unchanged(
         return false;
     }
     let holder = match storage.state {
-        StorageState::Allocating(StorageHolder::Proc(proc_id))
-        | StorageState::Allocated(StorageHolder::Proc(proc_id))
+        StorageState::Allocating(StorageHolder::Proc(proc_id) | StorageHolder::Derive(proc_id))
+        | StorageState::Allocated(StorageHolder::Proc(proc_id) | StorageHolder::Derive(proc_id))
             if ledger.proc(proc_id).is_some() =>
         {
             Some(proc_id)
         }
         _ => None,
     };
-    if prev.holder != holder || holder.is_some() {
+    if prev.holder != holder || holder.is_some() || prev.derive_epoch.is_some() {
         return false;
     }
     let mut tensors = ledger.storage_tensors(id);
@@ -383,20 +422,20 @@ fn place_unchanged(
     if prev.entry.0 != tag {
         return false;
     }
-    // `prev.retainers` is sorted and deduplicated; verify exact set equality against
-    // `tensor.retainers` without allocating.
+    // `prev.retainers` is sorted and deduplicated; verify exact `(dep, scope, epoch)` set equality
+    // against `tensor.retainers` without allocating.
     if !tensor
         .retainers
         .iter()
-        .all(|&(_, scope, epoch)| prev.retainers.binary_search(&(scope, epoch)).is_ok())
+        .all(|&(dep, scope, epoch)| prev.retainers.binary_search(&(dep, scope, epoch)).is_ok())
     {
         return false;
     }
-    prev.retainers.iter().all(|&(scope, epoch)| {
+    prev.retainers.iter().all(|&(dep, scope, epoch)| {
         tensor
             .retainers
             .iter()
-            .any(|&(_, ts, te)| ts == scope && te == epoch)
+            .any(|&(td, ts, te)| td == dep && ts == scope && te == epoch)
     })
 }
 
@@ -719,5 +758,281 @@ impl Server {
                 ::storage::protocol::gpu_name(&gpu),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashMap};
+
+    use hlse_core::device_storage::{
+        DeviceStorage, GetMode, Input, LocationId, Output, ProcIdentity, Put, TensorAccess,
+    };
+    use hlse_core::{Key, Machine};
+
+    use super::{Tally, place_in, place_unchanged};
+    use crate::server::ledger::Names;
+
+    fn sync_tally(ledger: &mut DeviceStorage, names: &Names, tally: &mut Tally) {
+        let empty = HashMap::new();
+        for id in ledger.take_changed() {
+            if let Some(prev) = tally.counted.get(&id)
+                && place_unchanged(ledger, &empty, id, prev)
+            {
+                continue;
+            }
+            tally.remove(id);
+            if let Some(place) = place_in(ledger, names, &empty, id) {
+                tally.add(id, place);
+            }
+        }
+    }
+
+    fn tally_gpu_holders(tally: &Tally, loc: LocationId) -> Vec<(u32, u64)> {
+        let mut out = BTreeSet::new();
+        tally.extend_gpu_storage_epochs(loc, &mut out);
+        out.into_iter().collect()
+    }
+
+    #[test]
+    fn tally_gpu_epoch_storages_tracks_real_retainer_deployments_and_derives() {
+        let gpu: LocationId = 0;
+        let mut ledger = DeviceStorage::new(vec![gpu]);
+        ledger.track_changes();
+        let names = Names::default();
+        let mut tally = Tally::default();
+
+        // Connect head + worker for deployment 1 (epoch 1) and deployment 2 (epoch 5).
+        for (head, dep, scope, proc_id, epoch) in [(1, 1, 1, 10, 1), (2, 2, 2, 20, 5)] {
+            ledger.take(Input::HeadConnect {
+                head,
+                deployment: dep,
+            });
+            ledger.take(Input::Claim {
+                head,
+                claimant: 0,
+                scopes: vec![scope],
+                epoch,
+                retire: Vec::new(),
+                secret: u128::from(head),
+            });
+            ledger.take(Input::LaunchProc {
+                proc_id,
+                identity: ProcIdentity {
+                    deployment: dep,
+                    scope,
+                    generation: 1,
+                },
+                epoch,
+                token: Some(u128::from(head)),
+            });
+            ledger.take(Input::ConnectProc { proc_id });
+            while ledger.next().is_some() {}
+        }
+
+        // Deployment 1 (epoch 1) allocates and publishes a shared weight tensor `key1` on GPU 0.
+        ledger.take(Input::Allocate {
+            proc_id: 10,
+            location: gpu,
+            bytes: 256,
+            tag: 1,
+        });
+        let alloc = loop {
+            match ledger.next().expect("Allocate output") {
+                Output::Allocate(alloc) => break alloc,
+                _ => continue,
+            }
+        };
+        let storage_id = alloc.storage();
+        sync_tally(&mut ledger, &names, &mut tally);
+        assert_eq!(
+            tally_gpu_holders(&tally, gpu),
+            ledger.gpu_epoch_holders(gpu)
+        );
+        assert_eq!(tally_gpu_holders(&tally, gpu), vec![(1, 1)]);
+
+        ledger.take(alloc.done(256));
+        while ledger.next().is_some() {}
+        let key1 = Key([1u8; 32]);
+        ledger.take(Input::Put {
+            proc_id: 10,
+            storages: vec![storage_id],
+            tensors: vec![Put {
+                key: key1,
+                storage: storage_id,
+                offset: 0,
+                len: 256,
+                access: TensorAccess::Shared,
+                meta: Vec::new(),
+            }],
+        });
+        while ledger.next().is_some() {}
+        sync_tally(&mut ledger, &names, &mut tally);
+        assert_eq!(tally_gpu_holders(&tally, gpu), vec![(1, 1)]);
+
+        // Publish deployment 1 epoch 1 so deployment 1 epoch 2 can read-map `key1`.
+        ledger.take(Input::Publish {
+            head: 1,
+            epochs: vec![1],
+        });
+        ledger.take(Input::Claim {
+            head: 1,
+            claimant: 0,
+            scopes: vec![1],
+            epoch: 2,
+            retire: Vec::new(),
+            secret: 1,
+        });
+        ledger.take(Input::LaunchProc {
+            proc_id: 11,
+            identity: ProcIdentity {
+                deployment: 1,
+                scope: 1,
+                generation: 2,
+            },
+            epoch: 2,
+            token: Some(1),
+        });
+        ledger.take(Input::ConnectProc { proc_id: 11 });
+        while ledger.next().is_some() {}
+
+        // Deployment 1 (epoch 2) maps `key1` read-only -> retainers become `[(1, 1, 1), (1, 1, 2)]`.
+        ledger.take(Input::Get {
+            proc_id: 11,
+            keys: vec![key1],
+            at: vec![gpu],
+            mode: GetMode::Read,
+        });
+        while ledger.next().is_some() {}
+        let empty = HashMap::new();
+        assert!(
+            !place_unchanged(&ledger, &empty, storage_id, &tally.counted[&storage_id]),
+            "retainer addition must invalidate place_unchanged"
+        );
+        sync_tally(&mut ledger, &names, &mut tally);
+        assert_eq!(ledger.gpu_epoch_holders(gpu), vec![(1, 1), (1, 2)]);
+        assert_eq!(tally_gpu_holders(&tally, gpu), vec![(1, 1), (1, 2)]);
+        let rebuilt = Tally::from_ledger(&ledger, &names, &empty);
+        assert_eq!(tally_gpu_holders(&rebuilt, gpu), vec![(1, 1), (1, 2)]);
+
+        // Deployment 1 (epoch 1) drops `key1` while epoch 2 keeps it; deployment 2 (epoch 5)
+        // allocates and publishes its own tensor `key2` plus an in-flight `Input::Derive`
+        // (`StorageHolder::Derive`), and deployment 1 (epoch 2) holds an un-put `Allocate`
+        // (`StorageHolder::Proc`).
+        ledger.take(Input::Retain {
+            proc_id: 10,
+            keys: Vec::new(),
+            at: vec![gpu],
+        });
+        while ledger.next().is_some() {}
+        sync_tally(&mut ledger, &names, &mut tally);
+        assert_eq!(ledger.gpu_epoch_holders(gpu), vec![(1, 2)]);
+        assert_eq!(tally_gpu_holders(&tally, gpu), vec![(1, 2)]);
+
+        ledger.take(Input::Allocate {
+            proc_id: 20,
+            location: gpu,
+            bytes: 256,
+            tag: 2,
+        });
+        let alloc2 = loop {
+            match ledger.next().expect("dep 2 Allocate output") {
+                Output::Allocate(alloc) => break alloc,
+                _ => continue,
+            }
+        };
+        let storage2 = alloc2.storage();
+        ledger.take(alloc2.done(256));
+        while ledger.next().is_some() {}
+        let key2 = Key([2u8; 32]);
+        ledger.take(Input::Put {
+            proc_id: 20,
+            storages: vec![storage2],
+            tensors: vec![Put {
+                key: key2,
+                storage: storage2,
+                offset: 0,
+                len: 256,
+                access: TensorAccess::Shared,
+                meta: Vec::new(),
+            }],
+        });
+        while ledger.next().is_some() {}
+        ledger.take(Input::Derive {
+            proc_id: 20,
+            key: Key([3u8; 32]),
+            location: gpu,
+            bytes: 128,
+            sources: vec![(key2, gpu)],
+            meta: Vec::new(),
+            tag: 3,
+        });
+        let derive_tok = loop {
+            match ledger.next().expect("Derive output") {
+                Output::Derive(tok) => break tok,
+                _ => continue,
+            }
+        };
+        let derive_storage = derive_tok.storage();
+        ledger.take(Input::Allocate {
+            proc_id: 11,
+            location: gpu,
+            bytes: 64,
+            tag: 4,
+        });
+        while ledger.next().is_some() {}
+        sync_tally(&mut ledger, &names, &mut tally);
+        assert!(
+            !place_unchanged(
+                &ledger,
+                &empty,
+                derive_storage,
+                &tally.counted[&derive_storage]
+            ),
+            "StorageHolder::Derive must never match place_unchanged fast path"
+        );
+        let expected_all = vec![(1, 2), (2, 5)];
+        assert_eq!(ledger.gpu_epoch_holders(gpu), expected_all);
+        assert_eq!(tally_gpu_holders(&tally, gpu), expected_all);
+        let rebuilt_all = Tally::from_ledger(&ledger, &names, &empty);
+        assert_eq!(tally_gpu_holders(&rebuilt_all, gpu), expected_all);
+
+        // Drop deployment 2's retainer on `key2` while keeping its in-flight `Derive` storage:
+        // `(2, 5)` must still be present via `derive_epoch`.
+        ledger.take(Input::Retain {
+            proc_id: 20,
+            keys: Vec::new(),
+            at: vec![gpu],
+        });
+        while ledger.next().is_some() {}
+        sync_tally(&mut ledger, &names, &mut tally);
+        assert_eq!(ledger.gpu_epoch_holders(gpu), vec![(1, 2), (2, 5)]);
+        assert_eq!(tally_gpu_holders(&tally, gpu), vec![(1, 2), (2, 5)]);
+
+        // Direct cross-deployment verification on `Place`/`Tally`/`place_unchanged`: a storage
+        // owned by deployment 1 retained by `(dep 1, scope 1, epoch 1)` and
+        // `(dep 2, scope 2, epoch 5)` must index `(2, 5)` under deployment 2 (never fabricating
+        // `(1, 5)`), and `place_unchanged` must distinguish retainer deployment IDs even when
+        // `(scope, epoch)` match.
+        let mut cross_tally = Tally::default();
+        let cross_place = super::Place {
+            quota: (1, gpu),
+            entry: (::storage::StorageTag::Weights, None, vec![1, 5], None),
+            bytes: 512,
+            holder: None,
+            derive_epoch: None,
+            segment: None,
+            retainers: vec![(1, 1, 1), (2, 2, 5)],
+        };
+        cross_tally.add(999, cross_place);
+        assert_eq!(tally_gpu_holders(&cross_tally, gpu), vec![(1, 1), (2, 5)]);
+        let mut wrong_dep_place = place_in(&ledger, &names, &empty, storage_id).unwrap();
+        wrong_dep_place.retainers = vec![(2, 1, 2)];
+        assert!(
+            !place_unchanged(&ledger, &empty, storage_id, &wrong_dep_place),
+            "place_unchanged must reject mismatched retainer deployment IDs"
+        );
+        cross_tally.remove(999);
+        assert!(tally_gpu_holders(&cross_tally, gpu).is_empty());
     }
 }
