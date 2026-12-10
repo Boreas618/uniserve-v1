@@ -5,7 +5,7 @@ use hlse::mesh::Split;
 use registry::Handles;
 use tensor::{DType, Device, Tensor};
 
-use super::{Files, Read, Slot, TensorHost, code, lend_slot, rebind_slot};
+use super::{Files, Runtime, Slot, Weights, code, lend_slot, rebind_slot};
 
 const ROW_MAJOR: hlse::checkpoint::Layout = hlse::checkpoint::Layout::ROW_MAJOR;
 
@@ -16,12 +16,12 @@ const ROW_MAJOR: hlse::checkpoint::Layout = hlse::checkpoint::Layout::ROW_MAJOR;
 fn a_model_opened_again_reads_its_weights_without_a_loader() {
     let weight = Tensor::zeros((2, 3), DType::BF16, &Device::Cpu).unwrap();
     let name = "layers.0.mlp.down_proj.weight";
-    let mut host = TensorHost::reopened(
+    let mut host = Runtime::reopened(
         Files::at(PathBuf::from("/nonexistent")),
-        Read {
+        Weights {
             tensors: HashMap::from([(name.to_owned(), weight)]),
             extents: HashMap::from([(name.to_owned(), (vec![2, 3], DType::BF16))]),
-            ..Read::default()
+            ..Weights::default()
         },
     );
     let mut handles = Handles::new();
@@ -57,7 +57,7 @@ fn a_reference_call_keeps_the_identity_of_a_tensor_it_wrote_in_place() {
     use hlse::abi::Argument;
     use hlse_core::Access;
 
-    let mut host = TensorHost::reopened(Files::at(PathBuf::from("/nonexistent")), Read::default());
+    let mut host = Runtime::reopened(Files::at(PathBuf::from("/nonexistent")), Weights::default());
     let (mut caller, mut callee) = (Handles::new(), Handles::new());
     // A tensor the reference writes in place, as a step's present half is.
     let in_place = Tensor::zeros((0,), DType::U8, &Device::Cpu).unwrap();
@@ -177,13 +177,15 @@ fn a_read_in_another_floating_type_publishes_the_converted_weight_alone() {
     let checkpoint = Checkpoint::open(dir.path()).unwrap();
     let store = Arc::new(RecordingStore::default());
     let loader = CheckpointLoader::new(&checkpoint, store.as_ref(), None);
-    let mut host = TensorHost::new(Files::at(dir.path().to_path_buf()));
+    let mut host = Runtime::new(Files::at(dir.path().to_path_buf()));
     let mut handles = Handles::new();
 
     // SAFETY: `loader` outlives all calls before `end_lending`.
-    host.weights
-        .begin_open(unsafe { super::LoaderPtr::new(&loader) });
-    let read = |host: &mut TensorHost, handles: &mut Handles<_>, name: &str, dtype| {
+    host.opening = Some(super::Opening {
+        loader: Some(std::ptr::from_ref(&loader).cast::<weights::CheckpointLoader<'static>>()),
+        ..super::Opening::default()
+    });
+    let read = |host: &mut Runtime, handles: &mut Handles<_>, name: &str, dtype| {
         host.checkpoint_tensor(handles, name, (0, Split::WHOLE), dtype, ROW_MAJOR)
             .unwrap()
     };
@@ -202,9 +204,9 @@ fn a_read_in_another_floating_type_publishes_the_converted_weight_alone() {
         ]
     );
 
-    let mut reopened = TensorHost::reopened(
+    let mut reopened = Runtime::reopened(
         Files::at(PathBuf::from("/nonexistent")),
-        host.weights.take_read(),
+        std::mem::take(&mut host.weights),
     );
     let mut reopen_handles = Handles::new();
     let cast = read(
@@ -306,11 +308,13 @@ fn a_drafter_released_apart_is_read_as_a_component_of_the_models_checkpoint() {
 
     let store = KeyedStore::default();
     let loader = CheckpointLoader::new(&checkpoint, &store, None);
-    let mut host = TensorHost::new(Files::of(&checkpoint));
+    let mut host = Runtime::new(Files::of(&checkpoint));
     let mut handles = Handles::new();
     // SAFETY: `loader` outlives all calls before `end_lending`.
-    host.weights
-        .begin_open(unsafe { super::LoaderPtr::new(&loader) });
+    host.opening = Some(super::Opening {
+        loader: Some(std::ptr::from_ref(&loader).cast::<weights::CheckpointLoader<'static>>()),
+        ..super::Opening::default()
+    });
     let mut read = |name: &str| {
         host.checkpoint_tensor(&mut handles, name, (0, Split::WHOLE), DType::F32, ROW_MAJOR)
             .unwrap()
@@ -359,13 +363,10 @@ fn a_drafter_released_apart_is_read_as_a_component_of_the_models_checkpoint() {
 
 /// The base objects of a rank's host over no checkpoint, which a package reaches through
 /// `Objects::dispatch_object` as its calls do.
-fn rank_objects() -> (
-    registry::Objects,
-    std::sync::Arc<std::sync::Mutex<TensorHost>>,
-) {
+fn rank_objects() -> (registry::Objects, std::sync::Arc<std::sync::Mutex<Runtime>>) {
     let store = std::sync::Arc::new(crate::stats::Store::new());
-    let (mut objects, host) = super::tensor_objects(
-        TensorHost::new(Files::at(PathBuf::from("/nonexistent"))),
+    let (mut objects, host) = super::runtime_objects(
+        Runtime::new(Files::at(PathBuf::from("/nonexistent"))),
         &store,
         std::sync::Arc::new(registry::Unreachable),
     );
@@ -592,13 +593,13 @@ fn the_present_half_of_a_context_lends_the_bases_control_data_read_only() {
     let (mut objects, host) = rank_objects();
     let (present, identity) = {
         let mut host = service::lock(&host);
-        let marker = TensorHost::present(&ops::meta()).unwrap();
+        let marker = Runtime::present(&ops::meta()).unwrap();
         let present = host.lend(objects.handles_mut(), marker, registry::Access::Write);
         let identity = registry::koid(objects.handles(), present).unwrap();
         (present, identity)
     };
     let fields = vec!["keys".to_owned(), "values".to_owned()];
-    TensorHost::with_step(
+    Runtime::with_step(
         &host,
         &batch,
         vec![(identity, &blocks, fields)],
@@ -729,7 +730,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
     let checkpoint = Checkpoint::open(dir.path()).unwrap();
 
     let run_open = |store: &dyn RetainedWeights, toolchain: &str, pack_src: &str| {
-        let build = Build::new(toolchain, "sm_100a", "NVIDIA GB200");
+        let build = Build::new(toolchain, "test-arch", "test-gpu");
         let sources = Sources::of([
             ("test-pkg", "pack.cu", pack_src),
             ("test-pkg", "tmp.cu", "extern \"C\" void tmp() {}"),
@@ -745,8 +746,8 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
 
         let loader = CheckpointLoader::new(&checkpoint, store, None);
         let stats_store = std::sync::Arc::new(crate::stats::Store::new());
-        let (mut objects, host) = super::tensor_objects(
-            TensorHost::new(Files::at(dir.path().to_path_buf())),
+        let (mut objects, host) = super::runtime_objects(
+            Runtime::new(Files::at(dir.path().to_path_buf())),
             &stats_store,
             std::sync::Arc::new(registry::Unreachable),
         );
@@ -755,9 +756,10 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         let device = objects.startup("Device").unwrap();
 
         // SAFETY: `loader` outlives all calls before `end_lending`.
-        service::lock(&host)
-            .weights
-            .begin_open(unsafe { super::LoaderPtr::new(&loader) });
+        service::lock(&host).opening = Some(super::Opening {
+            loader: Some(std::ptr::from_ref(&loader).cast::<weights::CheckpointLoader<'static>>()),
+            ..super::Opening::default()
+        });
         let weight = service::lock(&host)
             .checkpoint_tensor(
                 objects.handles_mut(),
@@ -982,22 +984,22 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
 
 #[test]
 fn with_reference_clears_every_lent_pointer_including_sampling() {
-    let host = std::sync::Arc::new(std::sync::Mutex::new(TensorHost::new(Files::at(
+    let host = std::sync::Arc::new(std::sync::Mutex::new(Runtime::new(Files::at(
         std::path::PathBuf::new(),
     ))));
-    let step = super::StepBorrow::dangling_for_test();
+    let step = super::Step::dangling_for_test();
 
-    let result: Result<(), &str> = TensorHost::with_reference(&host, &step, &[], || {
+    let result: Result<(), &str> = Runtime::with_reference(&host, &step, &[], || {
         let guard = service::lock(&host);
-        assert!(guard.step.borrow().is_some());
+        assert!(guard.step.is_some());
         Err("simulated early error")
     });
     assert_eq!(result, Err("simulated early error"));
 
     let guard = service::lock(&host);
     assert!(
-        guard.step.borrow().is_none(),
-        "end_reference must drop StepBorrow atomically, clearing batch/exchange/state/sampling"
+        guard.step.is_none(),
+        "with_reference must drop Step atomically, clearing batch/exchange/state/sampling"
     );
 }
 
@@ -1007,7 +1009,7 @@ fn reopened_and_cloned_host_preserve_blocks_and_end_lending_clears_transient_sta
         "transformer".to_owned(),
         hlse::mesh::DeviceMesh::WHOLE,
     )]);
-    let mut host = TensorHost::new(Files::at(std::path::PathBuf::new()))
+    let mut host = Runtime::new(Files::at(std::path::PathBuf::new()))
         .bracketing(vec!["probe_fn".to_owned()])
         .placed_in(blocks.clone());
     host.compare.set_active_for_test(true);
@@ -1018,7 +1020,7 @@ fn reopened_and_cloned_host_preserve_blocks_and_end_lending_clears_transient_sta
         hlse::mesh::DeviceMesh::WHOLE,
         ops::family::ExpertOrder::new(),
     );
-    assert_eq!(cloned.weights.blocks(), Some(&blocks));
+    assert_eq!(cloned.blocks.as_ref(), Some(&blocks));
 
     let mut handles = Handles::new();
     let dummy = ops::meta_tensor(tensor::Shape::from(vec![1]), DType::F32).unwrap();
@@ -1032,8 +1034,8 @@ fn reopened_and_cloned_host_preserve_blocks_and_end_lending_clears_transient_sta
             .is_some_and(|probe| service::lock(probe).is_empty())
     );
     assert!(
-        !host.weights.is_opening(),
-        "end_lending must drop OpenSession"
+        host.opening.is_none(),
+        "end_lending must drop opening state"
     );
 
     let reopened = host.reopened_from(
@@ -1042,15 +1044,15 @@ fn reopened_and_cloned_host_preserve_blocks_and_end_lending_clears_transient_sta
         hlse::mesh::DeviceMesh::WHOLE,
         ops::family::ExpertOrder::new(),
     );
-    assert_eq!(reopened.weights.blocks(), Some(&blocks));
+    assert_eq!(reopened.blocks.as_ref(), Some(&blocks));
 }
 
 #[test]
-fn shape_host_abi_supports_normal_and_start_along_and_files_reject_overflow() {
+fn meta_abi_supports_normal_and_start_along_and_files_reject_overflow() {
     let checkpoint =
         std::sync::Arc::new(weights::Checkpoint::config_only(std::path::Path::new(".")));
     let store = std::sync::Arc::new(crate::stats::Store::new());
-    let (mut objects, _) = super::ShapeHost::new(checkpoint)
+    let (mut objects, _) = super::Meta::new(checkpoint)
         .into_objects(&store, std::sync::Arc::new(registry::Unreachable));
     let instance = objects.instantiate().unwrap();
     objects.enter(instance);
@@ -1146,27 +1148,27 @@ fn zero_element_declared_output_materializes_while_non_empty_unwritten_still_fai
     );
 }
 
-/// Independent lock domains: `ProbeStack`, `RequestStore` (`Scheduler`), and `CompareState`
-/// (`compares` / `reruns`) operate without acquiring the `TensorHost` mutex.
+/// Independent lock domains: `ProbeStack`, `RequestStore` (`Scheduler`), and `Compare`
+/// (`compares` / `reruns`) operate without acquiring the `Runtime` mutex.
 #[test]
-fn independent_lock_domains_do_not_contend_with_tensor_host_lock() {
+fn independent_lock_domains_do_not_contend_with_runtime_lock() {
     use hlse::objects::Scheduler as _;
 
     let store = std::sync::Arc::new(crate::stats::Store::new());
-    let host = TensorHost::new(Files::at(PathBuf::from("/nonexistent")))
+    let host = Runtime::new(Files::at(PathBuf::from("/nonexistent")))
         .bracketing(vec!["decode_step".to_owned()]);
     let probe = host.probe_stack().expect("probe stack enabled");
     let requests = host.requests_store();
-    let compare = host.compare_state();
+    let compare = host.compare();
     let _ = requests.begin_one(super::Record {
         extra: HashMap::from([("k".to_owned(), "v".to_owned())]),
         computed: 7,
         ..super::Record::default()
     });
     let (_objects, host) =
-        super::tensor_objects(host, &store, std::sync::Arc::new(registry::Unreachable));
+        super::runtime_objects(host, &store, std::sync::Arc::new(registry::Unreachable));
 
-    // Hold `TensorHost` lock across all three independent domain calls; any shared-lock
+    // Hold `Runtime` lock across all three independent domain calls; any shared-lock
     // dependency would deadlock here.
     let _held = service::lock(&host);
     service::lock(&probe).bracket(0, false);
@@ -1180,15 +1182,15 @@ fn independent_lock_domains_do_not_contend_with_tensor_host_lock() {
     assert!(!compare.compares("matmul"));
 }
 
-/// Shared wire-dispatch parity: `TensorBackend` enforces joint anti-aliasing borrow checks
-/// (`COPY_FROM` self-aliasing) and `DeviceBackend` decodes `(width, fill)` on `TOKEN_HISTORY`
-/// identically across both CUDA `TensorHost` and Meta `ShapeHost`.
+/// Shared wire-dispatch parity: `ObjectWire` enforces joint anti-aliasing borrow checks
+/// (`COPY_FROM` self-aliasing) and decodes `(width, fill)` on `TOKEN_HISTORY` identically
+/// across both CUDA `Runtime` and Meta `Meta`.
 #[test]
 fn shared_wire_dispatch_enforces_borrow_and_abi_parity_across_cuda_and_meta_hosts() {
     let checkpoint =
         std::sync::Arc::new(weights::Checkpoint::config_only(std::path::Path::new(".")));
     let store = std::sync::Arc::new(crate::stats::Store::new());
-    let (mut meta_objects, meta_host) = super::ShapeHost::new(checkpoint)
+    let (mut meta_objects, meta_host) = super::Meta::new(checkpoint)
         .into_objects(&store, std::sync::Arc::new(registry::Unreachable));
     let meta_inst = meta_objects.instantiate().unwrap();
     meta_objects.enter(meta_inst);

@@ -49,8 +49,8 @@ pub struct Args {
     #[arg(long, value_name = "FD")]
     pub lifeline: Option<i32>,
     /// The descriptor of the supervising daemon's Unix socketpair control channel
-    /// (`proto::HOST_CONTROL_OPTION`), used to multiplex same-build `EpochSlot`s inside this
-    /// resident `hlse engine` host (`ToHost` / `FromHost`).
+    /// (`proto::HOST_CONTROL_OPTION`), used to multiplex same-build epochs inside this resident
+    /// `hlse engine` process (`ToHost` / `FromHost`).
     #[arg(long, value_name = "FD", hide = true)]
     pub host_control: Option<i32>,
     /// The descriptor of the specification of a colocated sanitizer the engine starts
@@ -118,18 +118,18 @@ fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
     exit_reason::report_panics();
     // Once the log is up, to report a failure: it starts the C allocator's threads.
     crate::heap::start();
-    match crate::process::control::host::run_host_session(launch, host_control) {
+    match crate::process::control::host::Process::run_session(launch, host_control) {
         Ok(()) => {
-            tracing::info!("EngineHost ends cleanly after last epoch slot retired");
+            tracing::info!("engine process ends cleanly after last epoch retired");
             flush_stdio();
-            // SAFETY: every slot, worker, communicator, and device context has already been
+            // SAFETY: every epoch, worker, communicator, and device context has already been
             // closed and reset cleanly; `_exit(0)` skips multi-second C++/CUDA `atexit` teardown.
             unsafe { libc::_exit(0) };
         }
         Err((reason, true, wedged_engine)) => {
             tracing::error!(
                 error = %reason,
-                "EngineHost terminates immediately after sticky device/slot fault"
+                "engine process terminates immediately after sticky device or epoch fault"
             );
             exit_reason::state(&reason);
             crate::process::control::state_shared_memory();

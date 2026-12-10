@@ -1,4 +1,4 @@
-//! Control-loop telemetry, hosted Wasm/processor services, and shutdown status owned by
+//! Control-loop telemetry and hosted Wasm/processor services owned by
 //! [`MainProcess`](super::MainProcess).
 
 use std::sync::{Arc, Mutex};
@@ -132,6 +132,8 @@ impl HostServices {
         launch: &EngineArgs,
         store: Arc<crate::stats::Store>,
         egress: Arc<dyn registry::Egress>,
+        work_threads: usize,
+        query_threads: usize,
     ) -> Self {
         // The chat engine is loaded before the control thread serves anything, so no request's
         // handling reads the tokenizer: the first response an epoch update's target formats is a
@@ -152,9 +154,18 @@ impl HostServices {
             Some(crate::package::processor::PredecessorModules::Compatible(_)) | None => None,
         };
         Self {
-            handlers: Arc::new(HandlerPool::new(Arc::clone(&store), Arc::clone(&egress))),
+            handlers: Arc::new(HandlerPool::with_threads(
+                Arc::clone(&store),
+                Arc::clone(&egress),
+                work_threads,
+                query_threads,
+            )),
             controller: Arc::new(Mutex::new(None)),
-            router: Arc::new(Mutex::new(router::Router::new(store, egress))),
+            router: Arc::new(Mutex::new(router::Router::with_pool_cap(
+                store,
+                egress,
+                work_threads,
+            ))),
             chat,
             incompatible_predecessor,
         }
@@ -165,47 +176,5 @@ impl HostServices {
     pub(in crate::process) fn reset_packages(&self) {
         self.handlers.reset();
         service::lock(&self.router).clear();
-    }
-}
-
-/// Termination and sticky-fault status of the control loop.
-#[derive(Default)]
-pub(in crate::process) struct ShutdownState {
-    /// Why the control thread ends: a shutdown or the daemon gone (`Ok`), or a failure.
-    pub(in crate::process) ending: Option<Result<()>>,
-    /// Whether the supervising daemon ended this process with `SIGTERM`: its requests leave as
-    /// lost so the daemon continues them elsewhere.
-    pub(in crate::process) terminated: bool,
-    /// Whether this slot observed a sticky fault (unrecoverable CUDA device error, stalled
-    /// worker/collective, dead operations lane, unexpected peer crash while active, or sanitizer
-    /// memory tampering) that requires immediate `EngineHost` exit without in-process teardown.
-    pub(in crate::process) sticky_fault: bool,
-}
-
-impl ShutdownState {
-    /// Requests an orderly shutdown if no failure is already recorded.
-    pub(in crate::process) fn request_orderly(&mut self) {
-        self.ending.get_or_insert(Ok(()));
-    }
-
-    /// Marks `SIGTERM` termination so active requests leave as lost during orderly close.
-    pub(in crate::process) fn request_terminate(&mut self) {
-        self.terminated = true;
-        self.ending.get_or_insert(Ok(()));
-    }
-
-    /// Records a fatal epoch failure reason.
-    pub(in crate::process) fn fail(&mut self, reason: String) {
-        self.ending = Some(Err(anyhow::anyhow!(reason)));
-    }
-
-    /// Whether shutdown or termination has already begun.
-    pub(in crate::process) fn is_ending(&self) -> bool {
-        self.terminated || self.ending.is_some()
-    }
-
-    /// Takes the pending exit outcome if shutdown has been triggered.
-    pub(in crate::process) fn take_ending(&mut self) -> Option<Result<()>> {
-        self.ending.take()
     }
 }

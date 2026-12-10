@@ -16,7 +16,7 @@ use super::jobs::{
 use super::verify::format_succession_refusal;
 use super::{epoch, operations};
 use crate::executor::messages::RankOperation;
-use crate::process::control::jobs::{Job, Lane, SilentJob};
+use crate::process::control::jobs::{Lane, SilentJob};
 use crate::process::control::lifecycle::{self, Lifecycle, Update};
 use crate::process::control::{Input, MainProcess, state_shared_memory};
 use crate::process::sanitizer;
@@ -26,30 +26,11 @@ use crate::process::topology::start::Engine;
 /// Outcome of a refused cross-epoch sanitizer succession check.
 ///
 /// Numerical or functional refusals (`poison_tampered_bytes == 0`) are non-sticky so only the
-/// candidate slot tears down while the serving predecessor continues inside `EngineHost`.
+/// candidate epoch tears down while the serving predecessor continues inside the resident process.
 /// Bystander poison memory tampering (`poison_tampered_bytes > 0`) escalates to a sticky fault.
 pub(super) struct SuccessionRefusal {
     pub(super) reason: String,
     pub(super) sticky_fault: bool,
-}
-
-/// Fire-and-forget detached job executing GPU switch reclaim off `Lane::Serial` so disjoint
-/// GPU/region groups reclaim concurrently without blocking serial storage jobs or each other.
-struct ReclaimJob<F>(F);
-
-impl<F: FnOnce() + Send + 'static> Job for ReclaimJob<F> {
-    type Output = ();
-    const NOTIFY: bool = false;
-
-    fn lane(&self) -> Lane {
-        Lane::Detached("reclaim")
-    }
-
-    fn run(self) {
-        (self.0)();
-    }
-
-    fn finish((): (), _proc: &mut MainProcess) {}
 }
 
 impl MainProcess {
@@ -69,7 +50,7 @@ impl MainProcess {
         let binding = Arc::clone(&engine.execution.binding);
         let switch_host = Arc::clone(&self.storage.switch_host);
         let config = self.launch.engine_config.clone();
-        self.dispatch(ReclaimJob(move || {
+        self.dispatch(SilentJob::on(Lane::Detached("reclaim"), move || {
             if let Err(error) = operations::reclaim::reclaim_queued_gpu(
                 &schedulers,
                 &head,
@@ -185,9 +166,9 @@ impl MainProcess {
             }
             // Subscribe to unsolicited `Event::Reclaim` / `Event::LiftReclaim` signals relayed
             // from each peer host's local Storage Server over its peer link. Hold a `Weak`
-            // reference to `engine.execution.binding` because `WeightBinding` owns `Arc<Remote>` — a strong
-            // `Arc` here would form a permanent `WeightBinding <-> Remote` reference cycle and
-            // leak every retired multi-host epoch's GPU storage inside a shared `EngineHost`.
+            // reference to `engine.execution.binding` because `WeightBinding` owns `Arc<Remote>` —
+            // a strong `Arc` here would form a permanent `WeightBinding <-> Remote` reference cycle
+            // and leak every retired multi-host epoch's GPU storage inside a resident process.
             for remote in &engine.peers.remotes {
                 let control = self.jobs.control();
                 let binding = Arc::downgrade(&engine.execution.binding);
@@ -349,9 +330,9 @@ impl MainProcess {
     ///
     /// Returns [`SuccessionRefusal`] when the sanitizer refuses the candidate target. Numerical
     /// or functional refusals (`poison_tampered_bytes == 0`) are non-sticky so only the candidate
-    /// slot tears down while the serving predecessor continues uninterrupted inside `EngineHost`;
-    /// bystander poison memory tampering (`poison_tampered_bytes > 0`) escalates to a sticky fault
-    /// because the candidate already ran warmup kernels inside the same host process.
+    /// epoch tears down while the serving predecessor continues uninterrupted inside the resident
+    /// process; bystander poison memory tampering (`poison_tampered_bytes > 0`) escalates to a
+    /// sticky fault because the candidate already ran warmup kernels inside the same host process.
     pub(super) fn succeeded(
         &mut self,
         predecessor: u64,

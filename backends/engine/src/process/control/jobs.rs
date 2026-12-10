@@ -8,24 +8,31 @@
 //! `FormatJob`, `Notify`, `/metrics`, `/admin/query`) free of per-RPC OS thread creation while
 //! isolating observability scrapes and query statements from token streaming.
 
+use std::marker::PhantomData;
+use std::num::NonZeroUsize;
+
 use anyhow::{Context as _, Result};
 use crossbeam_channel::{Receiver, Sender};
 
 use super::MainProcess;
 use super::host::SlotContext;
 
-/// Number of persistent worker threads handling concurrent `HandleBytes` and `FormatEvents` RPCs.
-pub(in crate::process) const WORK_POOL_THREADS: usize = 16;
-
-/// Number of threads, and of `HandlerHost` instances, that execute `/admin/query` statements.
+/// Derives `(work_threads, query_threads)` for the persistent inference RPC and `/admin/query`
+/// worker pools from `worker_config.host_threads` (or half of `available_parallelism()`, at least
+/// one, matching `ranks::host_threads`).
 ///
-/// A statement runs as long as its tables take to read, with no bound but the rows it reads, so
-/// statements execute apart from the admin thread that serves `/metrics` and every other admin
-/// route: a long statement delays none of them. Statements execute concurrently, each in an
-/// instance of its own (an instance runs one call at a time, and its memory grows up to the
-/// handler's budget, 1 GiB); four bound what concurrent statements hold, in instances and in the
-/// daemon's cursors, while a statement waits only behind four that are already running.
-pub(in crate::process) const QUERY_POOL_THREADS: usize = 4;
+/// `/admin/query` statements run in independent Wasm instances up to the full handler memory
+/// budget each, so query concurrency scales sublinearly (`isqrt`) with available worker threads.
+pub(in crate::process) fn pool_thread_counts(
+    stated_host_threads: Option<NonZeroUsize>,
+) -> (usize, usize) {
+    let work = stated_host_threads.map_or_else(
+        || std::thread::available_parallelism().map_or(1, |cpus| (cpus.get() / 2).max(1)),
+        NonZeroUsize::get,
+    );
+    let query = work.isqrt().max(1);
+    (work, query)
+}
 
 /// Execution lane on which a background [`Job`] runs off the control thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +133,7 @@ impl ControlHandle {
 /// Persistent worker lanes and completion channel owned by [`MainProcess`].
 ///
 /// Dropping the queue closes every pool channel and joins all persistent worker threads so
-/// retiring one `EpochSlot` inside a multi-slot `EngineHost` leaves zero leaked OS threads.
+/// retiring one epoch inside a multi-epoch [`super::host::Process`] leaves zero leaked OS threads.
 pub(crate) struct JobQueue {
     completed: (Sender<Done>, Receiver<Done>),
     operations: Option<Sender<Task>>,
@@ -161,21 +168,27 @@ impl Drop for JobQueue {
 
 impl JobQueue {
     /// Starts the serialized operations thread and persistent worker pools bound to `context`.
-    pub(crate) fn with_context(context: SlotContext) -> Result<Self> {
+    pub(crate) fn with_context(
+        context: SlotContext,
+        work_threads: usize,
+        query_threads: usize,
+    ) -> Result<Self> {
+        let work_threads = work_threads.max(1);
+        let query_threads = query_threads.max(1);
         let completed = crossbeam_channel::unbounded::<Done>();
-        let mut handles = Vec::with_capacity(2 + WORK_POOL_THREADS + QUERY_POOL_THREADS);
+        let mut handles = Vec::with_capacity(2 + work_threads + query_threads);
         let (operations, op_handles) = spawn_pool("operations", 1, &completed.0, &context)
             .context("starting the operations thread")?;
         handles.extend(op_handles);
         let (work_pool, work_handles) =
-            spawn_pool("work-pool", WORK_POOL_THREADS, &completed.0, &context)
+            spawn_pool("work-pool", work_threads, &completed.0, &context)
                 .context("starting the engine work pool")?;
         handles.extend(work_handles);
         let (admin_pool, admin_handles) = spawn_pool("admin-pool", 1, &completed.0, &context)
             .context("starting the engine admin pool")?;
         handles.extend(admin_handles);
         let (query_pool, query_handles) =
-            spawn_pool("query-pool", QUERY_POOL_THREADS, &completed.0, &context)
+            spawn_pool("query-pool", query_threads, &completed.0, &context)
                 .context("starting the engine query pool")?;
         handles.extend(query_handles);
         Ok(Self {
@@ -288,8 +301,8 @@ impl JobQueue {
     }
 
     /// Spawns `job` on a named detached thread bound to this queue's [`SlotContext`] and returns
-    /// its [`JoinHandle`](std::thread::JoinHandle) so callers such as `StartJob` can join orderly
-    /// unwind before retiring an `EpochSlot`.
+    /// its [`JoinHandle`](std::thread::JoinHandle) so callers such as rank startup can join
+    /// orderly unwind before retiring an epoch.
     ///
     /// # Errors
     ///
@@ -409,6 +422,52 @@ where
     }
 }
 
+/// Closure-backed [`Job`] for one-off control dispatches without defining single-use wrapper
+/// structs.
+pub(crate) struct FnJob<W, F, O> {
+    lane: Lane,
+    work: W,
+    finish: F,
+    _output: PhantomData<fn() -> O>,
+}
+
+impl<W, F, O> FnJob<W, F, O>
+where
+    W: FnOnce() -> O + Send + 'static,
+    F: FnOnce(O, &mut MainProcess) + Send + 'static,
+    O: Send + 'static,
+{
+    pub(crate) fn new(lane: Lane, work: W, finish: F) -> Self {
+        Self {
+            lane,
+            work,
+            finish,
+            _output: PhantomData,
+        }
+    }
+}
+
+impl<W, F, O> Job for FnJob<W, F, O>
+where
+    W: FnOnce() -> O + Send + 'static,
+    F: FnOnce(O, &mut MainProcess) + Send + 'static,
+    O: Send + 'static,
+{
+    type Output = (O, F);
+
+    fn lane(&self) -> Lane {
+        self.lane
+    }
+
+    fn run(self) -> Self::Output {
+        ((self.work)(), self.finish)
+    }
+
+    fn finish((output, finish): Self::Output, proc: &mut MainProcess) {
+        finish(output, proc);
+    }
+}
+
 /// Fire-and-forget maintenance job (`NOTIFY = false`) executed off the control thread without
 /// waking the control loop on completion.
 pub(crate) struct SilentJob<F> {
@@ -418,10 +477,11 @@ pub(crate) struct SilentJob<F> {
 
 impl<F: FnOnce() + Send + 'static> SilentJob<F> {
     pub(crate) fn serial(work: F) -> Self {
-        Self {
-            lane: Lane::Serial,
-            work,
-        }
+        Self::on(Lane::Serial, work)
+    }
+
+    pub(crate) fn on(lane: Lane, work: F) -> Self {
+        Self { lane, work }
     }
 }
 
@@ -470,7 +530,7 @@ mod tests {
 
     #[test]
     fn serial_lane_preserves_fifo_order_and_silent_jobs_skip_notifications() {
-        let queue = JobQueue::with_context(SlotContext::default()).expect("job queue starts");
+        let queue = JobQueue::with_context(SlotContext::default(), 1, 1).expect("job queue starts");
         let log = Arc::new(Mutex::new(Vec::new()));
 
         // Silent job runs first on the serial lane without emitting a completion.
@@ -504,7 +564,7 @@ mod tests {
 
     #[test]
     fn detached_lane_and_control_handle_deliver_completions() {
-        let queue = JobQueue::with_context(SlotContext::default()).expect("job queue starts");
+        let queue = JobQueue::with_context(SlotContext::default(), 1, 1).expect("job queue starts");
         let ran = Arc::new(Mutex::new(Vec::new()));
 
         let ran_detached = Arc::clone(&ran);
@@ -529,7 +589,7 @@ mod tests {
 
     #[test]
     fn dropping_job_queue_joins_all_pool_threads() {
-        let queue = JobQueue::with_context(SlotContext::default()).expect("job queue starts");
+        let queue = JobQueue::with_context(SlotContext::default(), 1, 1).expect("job queue starts");
         let sentinel = Arc::new(());
         let carried = Arc::clone(&sentinel);
         queue
