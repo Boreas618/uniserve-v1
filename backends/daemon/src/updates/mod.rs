@@ -385,18 +385,22 @@ impl Updater {
     /// schedule (for example `pd_schedule` → built-in `Arrival`) immediately clears its gauges
     /// (such as `prefill_groups`) from `/metrics`, while preserving counters, histograms, and any
     /// fresh gauge readings emitted by the newly installed schedule after the switch.
+    ///
+    /// Runs strictly outside [`Self::state`] so contending on the observation store's stats lock
+    /// (for example with the 1s probe summary reporter) never stalls updater callers.
     fn expire_probed_gauges(&self) {
         let Some(recorder) = &self.recorder else {
             return;
         };
-        let store = recorder.store();
-        let stats = store.stats();
-        for name in recorder.probed() {
-            if stats.series(&name).window(Duration::ZERO).instrument()
-                == Some(crate::observation::Instrument::Gauge)
-            {
-                store.expire(&name, |_| true);
-            }
+        let probed = recorder.probed();
+        recorder.store().expire_gauges(&probed);
+    }
+
+    /// Runs post-transition side effects that acquire external locks or perform blocking I/O
+    /// strictly after [`Self::state`] has been released.
+    fn finish_publish(&self, expire_probed_gauges: bool) {
+        if expire_probed_gauges {
+            self.expire_probed_gauges();
         }
     }
 
@@ -819,9 +823,12 @@ impl Updater {
             .min()
     }
 
-    /// Publishes phase transitions, relaunches and watch updates collected by
-    /// [`Self::drive`].
-    fn publish(&self, state: &State, driven: Driven, now_ns: u64) {
+    /// Publishes phase transitions, relaunches and watch updates collected by [`Self::drive`]
+    /// in strict lockstep with [`Self::state`], returning whether probed gauges must be expired
+    /// after releasing [`Self::state`] via [`Self::finish_publish`].
+    #[must_use]
+    fn publish(&self, state: &State, driven: Driven, now_ns: u64) -> bool {
+        let expire_probed_gauges = driven.expire_probed_gauges;
         // One reader takes each kind of effect: a wake that finds it not waiting is kept for its
         // next wait.
         if driven.relaunch {
@@ -838,9 +845,6 @@ impl Updater {
         }
         if driven.hold_sanitizer {
             self.hold_sanitizer.notify_one();
-        }
-        if driven.expire_probed_gauges {
-            self.expire_probed_gauges();
         }
         let is_quiescent = state.is_quiescent();
         self.quiescent.send_if_modified(|current| {
@@ -861,7 +865,7 @@ impl Updater {
                 });
             }
             self.phase.send_replace(state.releasing());
-            return;
+            return expire_probed_gauges;
         }
         let Some(snap) = state.core.snapshot() else {
             // An update that ended stays in flight while its engines release what it kept, and
@@ -872,30 +876,33 @@ impl Updater {
                 *phase = releasing;
                 changed
             });
-            return;
+            return expire_probed_gauges;
         };
-        let report = state.completed(snapshot_to_report(&snap, now_ns, state.build_fallback()));
-        for (update, phase) in driven.entered {
-            let _ = self.transitions.send(Transition {
-                update,
-                phase,
-                report: UpdateReport {
+        if !driven.entered.is_empty() || !driven.lost.is_empty() {
+            let report = state.completed(snapshot_to_report(&snap, now_ns, state.build_fallback()));
+            for (update, phase) in driven.entered {
+                let _ = self.transitions.send(Transition {
+                    update,
                     phase,
-                    ..report.clone()
-                },
-                lost: None,
-            });
-        }
-        for (update, launch) in driven.lost {
-            let _ = self.transitions.send(Transition {
-                update,
-                phase: report.phase,
-                report: report.clone(),
-                lost: Some(launch),
-            });
+                    report: UpdateReport {
+                        phase,
+                        ..report.clone()
+                    },
+                    lost: None,
+                });
+            }
+            for (update, launch) in driven.lost {
+                let _ = self.transitions.send(Transition {
+                    update,
+                    phase: report.phase,
+                    report: report.clone(),
+                    lost: Some(launch),
+                });
+            }
         }
         self.phase
             .send_replace(Some((snap.number, stage_to_phase(snap.stage))));
+        expire_probed_gauges
     }
 
     /// Records every input from now on in `trace`, starting with the state the updater is in; a
@@ -980,12 +987,15 @@ impl Updater {
     /// Gives the machine the end of an effect the leader carried out (an engine it started
     /// again), which `ended` makes by consuming the effect, at the updater's time.
     pub(crate) fn done(&self, ended: impl FnOnce(u64) -> core::Input) {
-        let mut state = self.lock();
-        let now_ns = self.now_ns();
-        let input = ended(now_ns);
-        let record = update::done_json(&input);
-        let driven = self.drive(&mut state, input, record);
-        self.publish(&state, driven, now_ns);
+        let expire = {
+            let mut state = self.lock();
+            let now_ns = self.now_ns();
+            let input = ended(now_ns);
+            let record = update::done_json(&input);
+            let driven = self.drive(&mut state, input, record);
+            self.publish(&state, driven, now_ns)
+        };
+        self.finish_publish(expire);
     }
 
     /// Reports that the previous engine `relaunch` asked for did not start again, for `reason`,
@@ -998,14 +1008,18 @@ impl Updater {
         reason: String,
         targets: Vec<u64>,
     ) -> bool {
-        let mut state = self.lock();
-        let now_ns = self.now_ns();
-        let previous = relaunch.launch();
-        let input = relaunch.failed_beside(reason, targets, now_ns);
-        let record = update::done_json(&input);
-        let driven = self.drive(&mut state, input, record);
-        let kept = driven.kept.contains(&previous);
-        self.publish(&state, driven, now_ns);
+        let (kept, expire) = {
+            let mut state = self.lock();
+            let now_ns = self.now_ns();
+            let previous = relaunch.launch();
+            let input = relaunch.failed_beside(reason, targets, now_ns);
+            let record = update::done_json(&input);
+            let driven = self.drive(&mut state, input, record);
+            let kept = driven.kept.contains(&previous);
+            let expire = self.publish(&state, driven, now_ns);
+            (kept, expire)
+        };
+        self.finish_publish(expire);
         kept
     }
 
@@ -1091,13 +1105,16 @@ impl Updater {
     /// its links agreeing on engine interface `interface`, which the engine's row states once
     /// the machine adopts it.
     pub(crate) fn restarted(&self, restart: core::Restart, launch: u64, interface: Option<u32>) {
-        let mut state = self.lock();
-        state.interfaces.insert(launch, interface);
-        let now_ns = self.now_ns();
-        let input = restart.started(launch, now_ns);
-        let record = update::done_json(&input);
-        let driven = self.drive(&mut state, input, record);
-        self.publish(&state, driven, now_ns);
+        let expire = {
+            let mut state = self.lock();
+            state.interfaces.insert(launch, interface);
+            let now_ns = self.now_ns();
+            let input = restart.started(launch, now_ns);
+            let record = update::done_json(&input);
+            let driven = self.drive(&mut state, input, record);
+            self.publish(&state, driven, now_ns)
+        };
+        self.finish_publish(expire);
     }
 
     /// Whether update `number` is in flight swapping the replicas' programs in place: a program
@@ -1114,23 +1131,27 @@ impl Updater {
     /// which change until the previous epoch drains. Returns the update's number when it is such
     /// an update; any other update, and none, is left as it is and gives `None`.
     pub(crate) fn steer(&self, recompute: bool, share: u32) -> Option<u64> {
-        let mut state = self.lock();
-        let steered = state
-            .core
-            .snapshot()
-            .filter(|update| update.is_epoch && !update.back && !update.stage.ended())
-            .map(|update| update.number)?;
-        let now_ns = self.now_ns();
-        let driven = self.drive(
-            &mut state,
-            core::Input::Steer {
-                recompute,
-                share,
-                now_ns,
-            },
-            json!({"k": "steer", "recompute": recompute, "share": share}),
-        );
-        self.publish(&state, driven, now_ns);
+        let (steered, expire) = {
+            let mut state = self.lock();
+            let steered = state
+                .core
+                .snapshot()
+                .filter(|update| update.is_epoch && !update.back && !update.stage.ended())
+                .map(|update| update.number)?;
+            let now_ns = self.now_ns();
+            let driven = self.drive(
+                &mut state,
+                core::Input::Steer {
+                    recompute,
+                    share,
+                    now_ns,
+                },
+                json!({"k": "steer", "recompute": recompute, "share": share}),
+            );
+            let expire = self.publish(&state, driven, now_ns);
+            (steered, expire)
+        };
+        self.finish_publish(expire);
         Some(steered)
     }
 
@@ -1173,27 +1194,30 @@ impl Updater {
         hosts: Vec<String>,
     ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
         let (retained, end) = tokio::sync::oneshot::channel();
-        let mut state = self.lock();
-        state.retained = Some(retained);
-        let now_ns = self.now_ns();
-        let record = json!({
-            "k": "retain",
-            "engines": engines.iter().map(|(_, launch)| launch).collect::<Vec<_>>(),
-            "reaped": ended,
-            "epochs": epochs,
-            "hosts": hosts,
-        });
-        let driven = self.drive(
-            &mut state,
-            core::Input::Retain {
-                engines,
-                ended,
-                epochs,
-                hosts,
-            },
-            record,
-        );
-        self.publish(&state, driven, now_ns);
+        let expire = {
+            let mut state = self.lock();
+            state.retained = Some(retained);
+            let now_ns = self.now_ns();
+            let record = json!({
+                "k": "retain",
+                "engines": engines.iter().map(|(_, launch)| launch).collect::<Vec<_>>(),
+                "reaped": ended,
+                "epochs": epochs,
+                "hosts": hosts,
+            });
+            let driven = self.drive(
+                &mut state,
+                core::Input::Retain {
+                    engines,
+                    ended,
+                    epochs,
+                    hosts,
+                },
+                record,
+            );
+            self.publish(&state, driven, now_ns)
+        };
+        self.finish_publish(expire);
         end
     }
 
@@ -1346,32 +1370,36 @@ impl Updater {
     /// Starts `update`: its `Preparing` begins, and its acknowledgements arrive through
     /// [`Self::advance`].
     pub(crate) fn apply(&self, update: Update) -> Result<UpdateReport, UpdateError> {
-        let mut state = self.lock();
-        if state.core.is_active() {
-            return Err(UpdateError::InProgress);
-        }
-        state.trial = None;
-        state.transfers = None;
-        let now_ns = self.now_ns();
-        let (spec, payload, input_json) = update.into_core(state.core.retiring());
-        state.payload = Some(payload);
-        let driven = self.drive(&mut state, core::Input::Apply { spec, now_ns }, input_json);
-        if driven.refused_in_progress {
-            state.payload = None;
-            return Err(UpdateError::InProgress);
-        }
-        let report = driven
-            .ended
-            .as_ref()
-            .map(|(_, r)| r.clone())
-            .or_else(|| {
-                state
-                    .core
-                    .snapshot()
-                    .map(|s| snapshot_to_report(&s, now_ns, state.build_fallback()))
-            })
-            .ok_or(UpdateError::InProgress)?;
-        self.publish(&state, driven, now_ns);
+        let (report, expire) = {
+            let mut state = self.lock();
+            if state.core.is_active() {
+                return Err(UpdateError::InProgress);
+            }
+            state.trial = None;
+            state.transfers = None;
+            let now_ns = self.now_ns();
+            let (spec, payload, input_json) = update.into_core(state.core.retiring());
+            state.payload = Some(payload);
+            let driven = self.drive(&mut state, core::Input::Apply { spec, now_ns }, input_json);
+            if driven.refused_in_progress {
+                state.payload = None;
+                return Err(UpdateError::InProgress);
+            }
+            let report = driven
+                .ended
+                .as_ref()
+                .map(|(_, r)| r.clone())
+                .or_else(|| {
+                    state
+                        .core
+                        .snapshot()
+                        .map(|s| snapshot_to_report(&s, now_ns, state.build_fallback()))
+                })
+                .ok_or(UpdateError::InProgress)?;
+            let expire = self.publish(&state, driven, now_ns);
+            (report, expire)
+        };
+        self.finish_publish(expire);
         Ok(report)
     }
 
@@ -1381,55 +1409,70 @@ impl Updater {
     /// report or exit, so an engine's event always finds the launch its spawn's reply made a
     /// target.
     pub(crate) fn advance(&self) {
-        let mut state = self.lock();
-        let now_ns = self.now_ns();
-        let mut driven = Driven::default();
-        self.settle(&mut state, &mut driven);
-        let events = state.processes.events();
-        state.count_opens(&events);
-        if let Some((update, engines)) = &mut state.releasing_commit {
-            for event in &events {
-                match event {
-                    Event::Report {
-                        host,
-                        generation,
-                        report,
-                    } => {
-                        if let Some(report::Kind::Committed(committed)) = &report.kind
-                            && (committed.update == *update || committed.update == 0)
-                        {
-                            engines.remove(&(host.clone(), *generation));
+        let (expire, module_keys) = {
+            let mut state = self.lock();
+            let now_ns = self.now_ns();
+            let mut driven = Driven::default();
+            self.settle(&mut state, &mut driven);
+            let events = state.processes.events();
+            let module_keys = state.processes.take_module_keys();
+            state.count_opens(&events);
+            if let Some((update, engines)) = &mut state.releasing_commit {
+                for event in &events {
+                    match event {
+                        Event::Report {
+                            host,
+                            generation,
+                            report,
+                        } => {
+                            if let Some(report::Kind::Committed(committed)) = &report.kind
+                                && (committed.update == *update || committed.update == 0)
+                            {
+                                engines.remove(&(host.clone(), *generation));
+                            }
                         }
+                        Event::Exit(reaped) => {
+                            let exit = reaped.exit();
+                            engines.remove(&(exit.host.clone(), exit.generation));
+                        }
+                        Event::Hello { .. } => {}
                     }
-                    Event::Exit(reaped) => {
-                        let exit = reaped.exit();
-                        engines.remove(&(exit.host.clone(), exit.generation));
-                    }
-                    Event::Hello { .. } => {}
+                }
+                if engines.is_empty() {
+                    state.releasing_commit = None;
                 }
             }
-            if engines.is_empty() {
-                state.releasing_commit = None;
+            let input_json = (!events.is_empty()).then(|| {
+                json!({
+                    "k": "advance",
+                    "events": events.iter().map(trace_event).collect::<Vec<_>>(),
+                })
+            });
+            let core_events: Vec<core::EngineEvent> =
+                events.into_iter().filter_map(event_to_core).collect();
+            self.take(
+                &mut state,
+                core::Input::Events {
+                    events: core_events,
+                    now_ns,
+                },
+                input_json,
+                &mut driven,
+            );
+            let expire = self.publish(&state, driven, now_ns);
+            (expire, module_keys)
+        };
+        for (generation, keys) in module_keys {
+            if let Err(error) =
+                crate::package::revision::record_module_keys(&self.deployment, &keys)
+            {
+                tracing::warn!(
+                    generation,
+                    "the revision does not record the modules its engine loaded: {error:#}"
+                );
             }
         }
-        let input_json = (!events.is_empty()).then(|| {
-            json!({
-                "k": "advance",
-                "events": events.iter().map(trace_event).collect::<Vec<_>>(),
-            })
-        });
-        let core_events: Vec<core::EngineEvent> =
-            events.into_iter().filter_map(event_to_core).collect();
-        self.take(
-            &mut state,
-            core::Input::Events {
-                events: core_events,
-                now_ns,
-            },
-            input_json,
-            &mut driven,
-        );
-        self.publish(&state, driven, now_ns);
+        self.finish_publish(expire);
     }
 
     /// Whether an effect still awaits a node's reply.
@@ -1442,49 +1485,57 @@ impl Updater {
     /// to commit.
     #[cfg(test)]
     pub(crate) fn commit(&self) -> Option<UpdateReport> {
-        let mut state = self.lock();
-        if !state.core.can_commit() {
-            return None;
-        }
-        let now_ns = self.now_ns();
-        let driven = self.drive(
-            &mut state,
-            core::Input::Commit { now_ns },
-            json!({"k": "commit"}),
-        );
-        let report = driven.ended.as_ref().map(|(_, r)| r.clone()).or_else(|| {
-            state
-                .core
-                .snapshot()
-                .map(|s| snapshot_to_report(&s, now_ns, state.build_fallback()))
-        })?;
-        self.publish(&state, driven, now_ns);
+        let (report, expire) = {
+            let mut state = self.lock();
+            if !state.core.can_commit() {
+                return None;
+            }
+            let now_ns = self.now_ns();
+            let driven = self.drive(
+                &mut state,
+                core::Input::Commit { now_ns },
+                json!({"k": "commit"}),
+            );
+            let report = driven.ended.as_ref().map(|(_, r)| r.clone()).or_else(|| {
+                state
+                    .core
+                    .snapshot()
+                    .map(|s| snapshot_to_report(&s, now_ns, state.build_fallback()))
+            })?;
+            let expire = self.publish(&state, driven, now_ns);
+            (report, expire)
+        };
+        self.finish_publish(expire);
         Some(report)
     }
 
     /// Rolls the update in flight back with `failure` as its reason, and returns it as it stands;
     /// `None` when no update is in flight.
     pub(crate) fn rollback(&self, failure: Failure) -> Option<UpdateReport> {
-        let mut state = self.lock();
-        if !state.core.is_active() {
-            return None;
-        }
-        let now_ns = self.now_ns();
-        let driven = self.drive(
-            &mut state,
-            core::Input::Rollback {
-                failure: failure_to_core(failure),
-                now_ns,
-            },
-            json!({"k": "rollback"}),
-        );
-        let report = driven.ended.as_ref().map(|(_, r)| r.clone()).or_else(|| {
-            state
-                .core
-                .snapshot()
-                .map(|s| snapshot_to_report(&s, now_ns, state.build_fallback()))
-        })?;
-        self.publish(&state, driven, now_ns);
+        let (report, expire) = {
+            let mut state = self.lock();
+            if !state.core.is_active() {
+                return None;
+            }
+            let now_ns = self.now_ns();
+            let driven = self.drive(
+                &mut state,
+                core::Input::Rollback {
+                    failure: failure_to_core(failure),
+                    now_ns,
+                },
+                json!({"k": "rollback"}),
+            );
+            let report = driven.ended.as_ref().map(|(_, r)| r.clone()).or_else(|| {
+                state
+                    .core
+                    .snapshot()
+                    .map(|s| snapshot_to_report(&s, now_ns, state.build_fallback()))
+            })?;
+            let expire = self.publish(&state, driven, now_ns);
+            (report, expire)
+        };
+        self.finish_publish(expire);
         Some(report)
     }
 
@@ -1516,25 +1567,29 @@ impl Updater {
         controller: &str,
         reason: String,
     ) -> Option<Failure> {
-        let mut state = self.lock();
-        if state.core.in_flight() != Some((number, core::Stage::Trial)) {
-            return None;
-        }
-        let failure = Failure::new(
-            proto::admin::FailureKind::Decision,
-            format!("controller `{controller}` selected kept options: {reason}"),
-        );
-        let now_ns = self.now_ns();
-        let driven = self.drive(
-            &mut state,
-            core::Input::ThresholdFailed {
-                update: number,
-                failure: failure_to_core(failure.clone()),
-                now_ns,
-            },
-            json!({"k": "threshold"}),
-        );
-        self.publish(&state, driven, now_ns);
+        let (failure, expire) = {
+            let mut state = self.lock();
+            if state.core.in_flight() != Some((number, core::Stage::Trial)) {
+                return None;
+            }
+            let failure = Failure::new(
+                proto::admin::FailureKind::Decision,
+                format!("controller `{controller}` selected kept options: {reason}"),
+            );
+            let now_ns = self.now_ns();
+            let driven = self.drive(
+                &mut state,
+                core::Input::ThresholdFailed {
+                    update: number,
+                    failure: failure_to_core(failure.clone()),
+                    now_ns,
+                },
+                json!({"k": "threshold"}),
+            );
+            let expire = self.publish(&state, driven, now_ns);
+            (failure, expire)
+        };
+        self.finish_publish(expire);
         Some(failure)
     }
 
@@ -1546,41 +1601,47 @@ impl Updater {
 
     /// Commits update `number` once its trial reached its end with nothing rolling it back.
     pub(crate) fn conclude(&self, number: u64) {
-        let mut state = self.lock();
-        let now_ns = self.now_ns();
-        if !state
-            .core
-            .trial_ends_ns(number)
-            .is_some_and(|ends_ns| ends_ns <= now_ns)
-        {
-            return;
-        }
-        let driven = self.drive(
-            &mut state,
-            core::Input::Tick { now_ns },
-            json!({"k": "commit"}),
-        );
-        self.publish(&state, driven, now_ns);
+        let expire = {
+            let mut state = self.lock();
+            let now_ns = self.now_ns();
+            if !state
+                .core
+                .trial_ends_ns(number)
+                .is_some_and(|ends_ns| ends_ns <= now_ns)
+            {
+                return;
+            }
+            let driven = self.drive(
+                &mut state,
+                core::Input::Tick { now_ns },
+                json!({"k": "commit"}),
+            );
+            self.publish(&state, driven, now_ns)
+        };
+        self.finish_publish(expire);
     }
 
     /// The trial `begin` makes, given when the update's switch began, decides the update in flight
     /// from now on, and the status reports it.
     pub(crate) fn begin_trial(&self, begin: impl FnOnce(Instant) -> Trial) -> bool {
-        let mut state = self.lock();
-        let Some(switch_ns) = state.core.trial_switch_began_ns() else {
-            return false;
+        let expire = {
+            let mut state = self.lock();
+            let Some(switch_ns) = state.core.trial_switch_began_ns() else {
+                return false;
+            };
+            let switch = self
+                .origin
+                .checked_add(Duration::from_nanos(switch_ns))
+                .unwrap_or(self.origin);
+            state.trial = Some(begin(switch));
+            let driven = self.drive(
+                &mut state,
+                core::Input::BeginTrial,
+                json!({"k": "begin_trial"}),
+            );
+            self.publish(&state, driven, self.now_ns())
         };
-        let switch = self
-            .origin
-            .checked_add(Duration::from_nanos(switch_ns))
-            .unwrap_or(self.origin);
-        state.trial = Some(begin(switch));
-        let driven = self.drive(
-            &mut state,
-            core::Input::BeginTrial,
-            json!({"k": "begin_trial"}),
-        );
-        self.publish(&state, driven, self.now_ns());
+        self.finish_publish(expire);
         true
     }
 
@@ -1608,20 +1669,23 @@ impl Updater {
         generation: u64,
         program: bool,
     ) {
-        let mut state = self.lock();
-        let now_ns = self.now_ns();
-        let driven = self.drive(
-            &mut state,
-            core::Input::PromoteStandby {
-                host: host.to_owned(),
-                group: group.to_owned(),
-                rank,
-                launch: generation,
-                program,
-            },
-            json!({"k": "promote", "host": host, "launch": generation, "program": program}),
-        );
-        self.publish(&state, driven, now_ns);
+        let expire = {
+            let mut state = self.lock();
+            let now_ns = self.now_ns();
+            let driven = self.drive(
+                &mut state,
+                core::Input::PromoteStandby {
+                    host: host.to_owned(),
+                    group: group.to_owned(),
+                    rank,
+                    launch: generation,
+                    program,
+                },
+                json!({"k": "promote", "host": host, "launch": generation, "program": program}),
+            );
+            self.publish(&state, driven, now_ns)
+        };
+        self.finish_publish(expire);
     }
 
     /// Records epoch `epoch` as serving `deployment`, as the deployment's first launch serves it:
@@ -1645,41 +1709,44 @@ impl Updater {
     }
 
     fn adopt(&self, records: Vec<(u64, crate::epoch::EpochRecord)>, marks: Vec<Unavailable>) {
-        let mut state = self.lock();
-        let now_ns = self.now_ns();
-        let mut core_records = Vec::with_capacity(records.len());
-        for (epoch, record) in records {
-            core_records.push((
-                epoch,
-                core::EpochRecord {
-                    status: epoch_state_to_status(record.status),
-                    modules: trace::config_name(&record.config),
-                    previous: record.previous.as_ref().map(trace::config_name),
-                    generation: record.generation,
+        let expire = {
+            let mut state = self.lock();
+            let now_ns = self.now_ns();
+            let mut core_records = Vec::with_capacity(records.len());
+            for (epoch, record) in records {
+                core_records.push((
+                    epoch,
+                    core::EpochRecord {
+                        status: epoch_state_to_status(record.status),
+                        modules: trace::config_name(&record.config),
+                        previous: record.previous.as_ref().map(trace::config_name),
+                        generation: record.generation,
+                    },
+                ));
+                self.epochs.record(epoch, record);
+            }
+            let mut core_marks = Vec::with_capacity(marks.len());
+            for mark in marks {
+                core_marks.push(core::UnavailableMark {
+                    digest: mark.digest.clone(),
+                    epoch: mark.epoch,
+                    reason: mark.reason.clone(),
+                    at_ns: 0,
+                });
+                state.unavailable.insert(mark.digest.clone(), mark);
+            }
+            let record = update::adopt_json(&core_records, &core_marks);
+            let driven = self.drive(
+                &mut state,
+                core::Input::Adopt {
+                    records: core_records,
+                    unavailable: core_marks,
                 },
-            ));
-            self.epochs.record(epoch, record);
-        }
-        let mut core_marks = Vec::with_capacity(marks.len());
-        for mark in marks {
-            core_marks.push(core::UnavailableMark {
-                digest: mark.digest.clone(),
-                epoch: mark.epoch,
-                reason: mark.reason.clone(),
-                at_ns: 0,
-            });
-            state.unavailable.insert(mark.digest.clone(), mark);
-        }
-        let record = update::adopt_json(&core_records, &core_marks);
-        let driven = self.drive(
-            &mut state,
-            core::Input::Adopt {
-                records: core_records,
-                unavailable: core_marks,
-            },
-            record,
-        );
-        self.publish(&state, driven, now_ns);
+                record,
+            );
+            self.publish(&state, driven, now_ns)
+        };
+        self.finish_publish(expire);
     }
 
     /// Why `target` may not be applied without `force`: a rollback marked it unavailable.

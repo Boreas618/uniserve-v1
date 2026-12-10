@@ -1586,6 +1586,50 @@ impl Core {
         table.expire(name, matches);
     }
 
+    /// Expires every metric in `names` registered as [`Instrument::Gauge`] across both live atomic
+    /// partitions and the historical stats table with a single stats-lock acquisition and zero
+    /// table pruning or row scans.
+    pub(super) fn expire_gauges(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let registry = self.registry.load();
+        let gauges: Vec<&str> = names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| {
+                registry
+                    .get(*name)
+                    .is_some_and(|spec| spec.instrument == Instrument::Gauge)
+            })
+            .collect();
+        if gauges.is_empty() {
+            return;
+        }
+        drop(registry);
+
+        let snapshot = self.snapshot.load();
+        for target in snapshot.targets.values() {
+            let live = target.live.load();
+            for &name in &gauges {
+                if let Some(metric) = live.metrics.get(name) {
+                    for revisions in metric.series.values() {
+                        for (_, series) in revisions {
+                            series.expire();
+                        }
+                    }
+                }
+            }
+        }
+        drop(snapshot);
+
+        let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        self.drain_history_all(&mut table);
+        for &name in &gauges {
+            table.expire(name, |_| true);
+        }
+    }
+
     pub(super) fn mark_stale(&self, name: &str, before: i64, matches: impl Fn(&Labels) -> bool) {
         let snapshot = self.snapshot.load();
         for target in snapshot.targets.values() {

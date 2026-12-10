@@ -284,6 +284,12 @@ impl Store {
         self.core.expire(name, matches);
     }
 
+    /// Clears the current value of every metric in `names` whose registered instrument is
+    /// [`Instrument::Gauge`], leaving counters, histograms, and historical buckets intact.
+    pub(crate) fn expire_gauges(&self, names: &[String]) {
+        self.core.expire_gauges(names);
+    }
+
     /// Marks stale every series of the metric `name` whose labels `matches` admits and that was
     /// last written before `before`: it leaves the Prometheus exposition
     /// ([`Self::prometheus_snapshot_json`]) until it is written again, and its history stays.
