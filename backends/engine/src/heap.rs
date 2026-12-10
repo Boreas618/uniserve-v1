@@ -85,16 +85,18 @@ fn create() -> Result<Arena, i32> {
     })
 }
 
-/// The background threads that run the automatic arenas' decay. Purging is a light, mostly
-/// sleeping workload, and each thread serves the arenas whose index falls to it, so a few cover
-/// every arena of the process.
-const BACKGROUND_THREADS: usize = 4;
+/// Upper bound on jemalloc's background decay threads, derived from the process's available CPU
+/// parallelism (honoring CPU affinity and cgroup quotas). jemalloc creates background threads
+/// lazily on demand up to this ceiling as arenas accumulate decayed pages.
+fn background_thread_limit() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
 
 /// Hands the decay of the automatic arenas to jemalloc's background threads, so that no thread
 /// of the process purges pages as it allocates or frees. Call it once, at the start of the engine
 /// or shadow process, after the steps that must run before any thread exists (it starts threads).
 pub(crate) fn start() {
-    if let Err(error) = write(c"max_background_threads", BACKGROUND_THREADS) {
+    if let Err(error) = write(c"max_background_threads", background_thread_limit()) {
         tracing::warn!(
             error,
             "the number of the C allocator's background threads was not set"
@@ -392,5 +394,12 @@ mod tests {
             assert_eq!(read, 0, "mincore failed");
         }
         states.iter().filter(|&&state| state & 1 == 1).count()
+    }
+
+    #[test]
+    fn background_thread_limit_derives_from_available_parallelism() {
+        let expected = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        assert_eq!(background_thread_limit(), expected);
+        assert!(background_thread_limit() >= 1);
     }
 }
