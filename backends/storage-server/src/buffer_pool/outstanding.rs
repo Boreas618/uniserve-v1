@@ -22,11 +22,35 @@ enum Question {
     Migrate(Migrate),
 }
 
+/// A held allocator question together with the single arena it targets (`None` when the upcall is
+/// untagged and either targets multiple arenas or carries no demands, so callers conservatively
+/// treat it as blocking every arena on that queue until answered).
+#[derive(Debug)]
+struct HeldQuestion {
+    question: Question,
+    arena: Option<u32>,
+}
+
+/// Extracts the unique arena targeted by `Completion::Upcall`, returning `None` if the upcall is
+/// untagged and spans multiple arenas or carries no demands.
+fn upcall_arena(stated: &Completion) -> Option<u32> {
+    let Completion::Upcall { arena, demands, .. } = stated else {
+        return None;
+    };
+    (*arena).or_else(|| {
+        let first = demands.first()?.arena;
+        demands
+            .iter()
+            .all(|demand| demand.arena == first)
+            .then_some(first)
+    })
+}
+
 /// The tokens of the questions and moves the pool asked and no reply consumed yet, by queue pair
 /// and number.
 #[derive(Debug, Default)]
 pub(crate) struct Outstanding {
-    questions: BTreeMap<(QueueId, u64), Question>,
+    questions: BTreeMap<(QueueId, u64), HeldQuestion>,
     moves: BTreeMap<(QueueId, u64), Move>,
 }
 
@@ -48,14 +72,26 @@ impl Outstanding {
         match output {
             Output::Allocate(question) => {
                 let (queue, stated) = (question.owner(), question.stated());
-                self.questions
-                    .insert((queue, question.id()), Question::Allocate(question));
+                let arena = upcall_arena(&stated);
+                self.questions.insert(
+                    (queue, question.id()),
+                    HeldQuestion {
+                        question: Question::Allocate(question),
+                        arena,
+                    },
+                );
                 Ok((queue, stated))
             }
             Output::Migrate(question) => {
                 let (queue, stated) = (question.owner(), question.stated());
-                self.questions
-                    .insert((queue, question.id()), Question::Migrate(question));
+                let arena = upcall_arena(&stated);
+                self.questions.insert(
+                    (queue, question.id()),
+                    HeldQuestion {
+                        question: Question::Migrate(question),
+                        arena,
+                    },
+                );
                 Ok((queue, stated))
             }
             Output::Move(moved) => {
@@ -107,7 +143,7 @@ impl Outstanding {
                 question,
                 offsets,
                 moves,
-            } => match self.questions.remove(&(queue, question))? {
+            } => match self.questions.remove(&(queue, question))?.question {
                 Question::Allocate(asked) => Some((ReplyKind::Answered, asked.answer(offsets))),
                 Question::Migrate(asked) => Some((ReplyKind::Migrated, asked.answer(moves))),
             },
@@ -117,6 +153,23 @@ impl Outstanding {
             )),
             _ => None,
         }
+    }
+
+    /// Whether `queue` currently has an unanswered allocator upcall targeting `arena` (or an
+    /// untagged multi-arena/empty upcall conservatively covering every arena on `queue`).
+    pub(crate) fn has_open_question_for(&self, queue: QueueId, arena: u32) -> bool {
+        self.questions
+            .range((queue, 0)..=(queue, u64::MAX))
+            .any(|(_, held)| held.arena.is_none() || held.arena == Some(arena))
+    }
+
+    /// Drops held questions for `arena` belonging to queues other than `new_lessee` after
+    /// `Request::Lease { arena }` transfers ownership of the arena's ledger to `new_lessee`
+    /// (`Arenas::lease` resets the previous lessee's open question to `Question::Idle`).
+    pub(crate) fn clear_other_lessee_questions(&mut self, new_lessee: QueueId, arena: u32) {
+        self.questions.retain(|&(queue, _), held| {
+            queue == new_lessee || (held.arena.is_some() && held.arena != Some(arena))
+        });
     }
 
     /// The session `client` closed, and every batch of its groups ended with it (the pool's

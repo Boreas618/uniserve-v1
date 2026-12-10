@@ -934,18 +934,33 @@ fn value_at(table: &toml::Table, path: &str) -> Option<toml::Value> {
 /// Fails when a directory or the file cannot be created, written or synced.
 pub(crate) fn write_synced(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
     let parent = path
         .parent()
         .with_context(|| format!("{} has no directory", path.display()))?;
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let temporary = path.with_extension("new");
-    let mut file = std::fs::File::create(&temporary)
-        .with_context(|| format!("creating {}", temporary.display()))?;
-    file.write_all(contents)
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("writing {}", temporary.display()))?;
-    std::fs::rename(&temporary, path).with_context(|| format!("writing {}", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("file");
+    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(".{name}.new.{}.{seq}", std::process::id()));
+    let write_result = (|| -> anyhow::Result<()> {
+        let mut file = std::fs::File::create(&temporary)
+            .with_context(|| format!("creating {}", temporary.display()))?;
+        file.write_all(contents)
+            .and_then(|()| file.sync_all())
+            .with_context(|| format!("writing {}", temporary.display()))?;
+        std::fs::rename(&temporary, path).with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
     sync_directory(parent)
 }
 
@@ -1490,5 +1505,42 @@ mod tests {
             + Duration::from_secs(19_782 * 86_400 + 86_399)
             + Duration::from_millis(456);
         assert_eq!(format_rfc3339_millis(leap), "2024-02-29T23:59:59.456Z");
+    }
+
+    #[test]
+    fn concurrent_write_synced_to_same_path_never_races_on_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MODULE_KEYS);
+        let threads = 8usize;
+        let writes_per_thread = 25usize;
+
+        std::thread::scope(|scope| {
+            for tid in 0..threads {
+                let target = path.clone();
+                scope.spawn(move || {
+                    for iter in 0..writes_per_thread {
+                        let body = format!("writer-{tid}-iter-{iter}\n");
+                        write_synced(&target, body.as_bytes())
+                            .expect("concurrent write_synced must never collide on temp file");
+                    }
+                });
+            }
+        });
+
+        let final_contents = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            final_contents.starts_with("writer-") && final_contents.ends_with('\n'),
+            "final file must be an intact atomic rename, got: {final_contents:?}"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != MODULE_KEYS)
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no stray temporary files may remain: {leftovers:?}"
+        );
     }
 }

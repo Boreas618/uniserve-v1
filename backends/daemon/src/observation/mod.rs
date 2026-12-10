@@ -284,10 +284,17 @@ impl Store {
         self.core.expire(name, matches);
     }
 
-    /// Clears the current value of every metric in `names` whose registered instrument is
-    /// [`Instrument::Gauge`], leaving counters, histograms, and historical buckets intact.
-    pub(crate) fn expire_gauges(&self, names: &[String]) {
-        self.core.expire_gauges(names);
+    /// Non-blocking gauge expiration for lock-held callers: expires live series and enqueues
+    /// historical expiration without locking `stats`, returning overflow `(gauges, cutoff_ns)` only
+    /// when the bounded history channel is full so callers can finish outside their lock via
+    /// [`Self::mark_stale_gauges_history`].
+    pub(crate) fn expire_gauges_nonblocking(&self, names: &[String]) -> Option<(Vec<String>, i64)> {
+        self.core.expire_gauges_nonblocking(names)
+    }
+
+    /// Completes an overflow fallback returned by [`Self::expire_gauges_nonblocking`].
+    pub(crate) fn mark_stale_gauges_history(&self, names: &[String], before: i64) {
+        self.core.mark_stale_gauges_history(names, before);
     }
 
     /// Marks stale every series of the metric `name` whose labels `matches` admits and that was

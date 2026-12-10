@@ -1938,6 +1938,9 @@ struct SwapReplicaOptions {
     /// `(arrived_tx, release_rx)` lets a test run a second program swap to completion while the
     /// first swap's `Route(held)` reply is paused in flight.
     held_route_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    /// When true, `SetTransfer` replies with a non-empty RPC error so callers exercise failure
+    /// handling (WAL revert + aborting queued waves on the failed source replica).
+    fail_set_transfer: bool,
 }
 
 fn spawn_swap_replica(
@@ -2123,7 +2126,11 @@ fn spawn_swap_replica_with(
                     if !legacy_no_set_transfer_reply {
                         let operated = wire::Operated {
                             id: set.id,
-                            error: String::new(),
+                            error: if options.fail_set_transfer {
+                                "simulated SetTransfer RPC failure".to_owned()
+                            } else {
+                                String::new()
+                            },
                             reports: None,
                         };
                         let _ = reply_tx.send(wire::FromEngine {
@@ -3645,6 +3652,107 @@ async fn program_swap_pipelines_live_decode_handoffs_one_per_link_and_cancels_on
             .recv_timeout(Duration::from_millis(50))
             .is_err(),
         "superseded Swap #1 must never emit stale Wave 2 handoff after Swap #2 committed"
+    );
+
+    leader.shutdown().await.unwrap();
+}
+
+/// Regression for Round 1 P1-3 (`SetTransfer` RPC failure):
+/// When `SetTransfer(handoff)` fails on Replica 0 during Wave 0 with multiple active `gen > 0`
+/// decodes queued on `(0 -> 1)`:
+/// 1. `WalEntry.request.transfer` MUST be reverted to `false` (no dirty WAL left behind), and
+/// 2. remaining queued waves for the failed source replica MUST be dropped immediately (zero
+///    tight-loop retry storm against the failing replica).
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_set_transfer_rpc_failure_reverts_wal_and_aborts_failed_source_without_retry_storm()
+ {
+    let policy = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::Unified));
+    let next_policy = Arc::new(std::sync::Mutex::new(Some(SwapRoutePolicy::PdSplit {
+        prefills: 1,
+    })));
+    let launches = [95, 96];
+    let replicas = [
+        spawn_swap_replica_with(
+            launches[0],
+            1,
+            15_000,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+            SwapReplicaOptions {
+                fail_set_transfer: true,
+                ..Default::default()
+            },
+        ),
+        spawn_swap_replica(
+            launches[1],
+            16_000,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+        ),
+    ];
+    let clients: Vec<Arc<EngineClient>> = replicas.iter().map(|r| Arc::clone(&r.client)).collect();
+    let leader =
+        crate::test_support::leader_over(crate::test_support::SERVED_MODEL.to_owned(), clients);
+
+    let mut streams = Vec::new();
+    for _ in 0..3 {
+        let (mut stream, coords) = leader
+            .submit_routed(generating(), Some((0, 0)), None)
+            .await
+            .expect("submit active decode on replica 0");
+        assert_eq!(coords.0, 0);
+        let (local, transfer) = replicas[0]
+            .submitted_tx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(!transfer);
+        replicas[0]
+            .emit
+            .send((local, vec![scheduled(), tokens(0, 1).pop().unwrap()]))
+            .unwrap();
+        let _ = stream.recv().await;
+        let _ = stream.recv().await;
+        streams.push(stream);
+    }
+
+    assert_eq!(
+        run_program_swap(&leader, 2, "fail-set-transfer-1p1d", &launches).await,
+        Phase::Committed
+    );
+    // Wave 0 attempts `SetTransfer(handoff: [15_000])` ONCE and fails.
+    assert_eq!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Wave 0 must attempt SetTransfer once"),
+        (vec![15_000], Vec::new()),
+    );
+    // Waves 1..2 MUST NOT tight-loop retry against the failed source replica.
+    assert!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_millis(80))
+            .is_err(),
+        "failed source replica must not receive tight-loop retry SetTransfers"
+    );
+
+    // Verify WAL `transfer` flag on request #1 was reverted to `false` (not left dirty as `true`).
+    let snapshot = streams[0]
+        .checkpoint()
+        .expect("active stream checkpoints cleanly");
+    let record = snapshot
+        .record
+        .as_deref()
+        .expect("checkpoint carries generation record");
+    let decoded = proto::request::Request::decode_wire(record).expect("checkpoint record decodes");
+    let proto::request::Request::Generation(gen_req) = decoded else {
+        panic!("expected Generation request in checkpoint");
+    };
+    assert!(
+        !gen_req.transfer,
+        "failed SetTransfer RPC must revert WAL transfer flag back to false"
     );
 
     leader.shutdown().await.unwrap();

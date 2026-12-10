@@ -1769,3 +1769,263 @@ fn set_target_shrink_defers_until_open_upcall_reply_settles_with_zero_refusals()
     );
     assert_eq!(hosted.refused, 0);
 }
+
+/// Regression for Round 1 P0-1 (`deferred_hot` R1 monotonicity, strict `HotSub` FIFO, zero
+/// starvation under continuous load, and `is_quiet` accounting):
+/// While `Q1` is open on arena 0, interleaving `[SetTarget(shrink 128), Grow_2, Cold List,
+/// SetTarget(grow 256), Grow_3, Reply(Q1)]` must:
+/// 1. execute `Cold List` without breaking R1 monotonic `pool_id` assignment for deferred hot
+///    requests (zero `Cause::Request` refusals),
+/// 2. report `is_quiet() == false` while `deferred_hot` is non-empty,
+/// 3. settle `Reply(Q1)` immediately with zero `Output::Refused`,
+/// 4. run `SetTarget(128)` strictly BEFORE `Grow_2` (preventing continuous `Grow` upcalls from
+///    starving `SetTarget`),
+/// 5. hold `SetTarget(256)` + `Grow_3` behind `Grow_2`'s `Q2` in strict FIFO (preventing `Grow_3`
+///    from overtaking `SetTarget(256)` and causing a spurious shortage), and
+/// 6. execute `SetTarget(256)` strictly BEFORE `Grow_3` once `Reply(Q2)` settles.
+#[test]
+fn deferred_set_target_interleaved_with_grow_and_cold_list_preserves_monotonic_ids_fifo_and_zero_starvation()
+ {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_secs(1), None);
+    let mut engine = open(&mut hosted);
+
+    engine.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    engine.submit(
+        2,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(1), Completion::Attached { slot: 1 }))
+    );
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(2), Completion::Attached { slot: 2 }))
+    );
+
+    // Open Q1 on arena 0 via Grow_1.
+    engine.submit(
+        3,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
+    let q1 = engine.question();
+
+    // Interleave: SetTarget(shrink 128), Grow_2 (same arena 0), Cold List (Lane::Cold),
+    // SetTarget(grow 256), Grow_3 (same arena 0), WITHOUT sending Reply(Q1) yet.
+    engine.submit(
+        4,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 128,
+        },
+    );
+    engine.submit(
+        5,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(2), vec![(0, 1)])],
+        },
+    );
+    engine.submit(6, Request::List);
+    engine.submit(
+        7,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 256,
+        },
+    );
+    engine.submit(
+        8,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 3,
+            items: vec![(OwnerId(1), vec![(0, 65)])],
+        },
+    );
+
+    // Turn before Reply(Q1): Cold List advances `BufferPool::numbered` (`req_max`), while all 4
+    // Hot requests stay buffered in `deferred_hot` (`is_quiet() == false`) without pre-allocating
+    // stale `pool_id`s.
+    let (busy, _) = hosted.turn(DEPLOYMENT, 30);
+    assert!(busy);
+    assert!(
+        !hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()),
+        "deployment with deferred_hot requests must not report quiet"
+    );
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(6), Completion::Listing { keys: Vec::new() })
+        )
+    );
+
+    // Now send Reply(Q1) placing Owner 1's first block at offset 0 (inside [0, 128)).
+    // Turn must settle Q1, immediately run SetTarget(128) BEFORE Grow_2 (no Cause::Request and no
+    // starvation!), then run Grow_2 which opens Q2 while holding SetTarget(256) and Grow_3 in FIFO.
+    engine.submit(
+        9,
+        Request::Reply {
+            question: q1,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 40);
+    assert!(busy);
+    assert!(matches!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(3), Completion::Place { .. }))
+    ));
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(4), Completion::Resized { bytes: 128 })
+        )
+    );
+    let q2 = engine.question();
+    assert!(
+        !hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()),
+        "SetTarget(256) and Grow_3 must remain buffered behind Q2"
+    );
+
+    // Answer Q2 at offset 64 (valid under 128 bytes): SetTarget(256) MUST run strictly ahead of
+    // Grow_3's Upcall(Q3), both with fresh monotonic pool_ids (zero Cause::Request).
+    engine.submit(
+        10,
+        Request::Reply {
+            question: q2,
+            offsets: vec![Some(64)],
+            moves: Vec::new(),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 50);
+    assert!(busy);
+    assert!(matches!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(5), Completion::Place { .. }))
+    ));
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(7), Completion::Resized { bytes: 256 })
+        )
+    );
+    let q3 = engine.question();
+
+    // Answer Q3 at offset 192 (only valid because SetTarget(256) ran BEFORE Grow_3!).
+    engine.submit(
+        11,
+        Request::Reply {
+            question: q3,
+            offsets: vec![Some(192)],
+            moves: Vec::new(),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 60);
+    assert!(busy);
+    assert!(matches!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(8), Completion::Place { .. }))
+    ));
+    assert_eq!(hosted.refused, 0);
+    assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+}
+
+/// Regression for Round 1 P0-1 (`Request::Lease` takeover clearing stale questions):
+/// When Session A has an unanswered allocator `Upcall` on arena 0 and Session B takes over the
+/// lease via `Request::Lease { arena: 0 }`, `Outstanding` must clear Session A's displaced
+/// question (matching `Arenas::lease`) so a later lease re-acquisition + `SetTarget` on Session A
+/// completes immediately instead of wedging forever in `deferred_hot`.
+#[test]
+fn lease_takeover_clears_previous_lessee_open_question_so_later_set_target_never_wedges() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_secs(1), None);
+    let mut session_a = open(&mut hosted);
+    let mut session_b = open(&mut hosted);
+
+    session_a.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy);
+    assert_eq!(
+        session_a.completion_with_lane(),
+        (Lane::Hot, (RequestId(1), Completion::Attached { slot: 1 }))
+    );
+
+    // Session A opens Q1 on arena 0 and never answers it before Session B steals the lease.
+    session_a.submit(
+        2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
+    let _displaced_q1 = session_a.question();
+
+    // Session B acquires the lease on arena 0 (`Arenas::lease` drops Session A's open question).
+    session_b.submit(1, Request::Lease { arena: 0 });
+    let (busy, _) = hosted.turn(DEPLOYMENT, 30);
+    assert!(busy);
+    assert_eq!(
+        session_b.completion_with_lane(),
+        (Lane::Hot, (RequestId(1), Completion::Done))
+    );
+    assert!(matches!(
+        session_a.completion_with_lane(),
+        (Lane::Hot, (RequestId(2), Completion::Shortage { .. }))
+    ));
+
+    // Session A re-acquires the lease and submits `SetTarget(128)`: must NOT wedge behind
+    // `_displaced_q1`!
+    session_a.submit(3, Request::Lease { arena: 0 });
+    session_a.submit(
+        4,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 128,
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 40);
+    assert!(busy);
+    assert_eq!(
+        session_a.completion_with_lane(),
+        (Lane::Hot, (RequestId(3), Completion::Done))
+    );
+    assert_eq!(
+        session_a.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(4), Completion::Resized { bytes: 128 })
+        )
+    );
+    assert_eq!(hosted.refused, 0);
+    assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+}

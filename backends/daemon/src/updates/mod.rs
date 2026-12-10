@@ -162,12 +162,61 @@ pub(crate) fn spawn_advancer(
     Ok(())
 }
 
+/// Serializes on-disk persistence of engine-reported `module_keys` strictly outside
+/// [`Updater::state`] so concurrent `advance()` callers (the `hlse-updater` OS thread and async
+/// Tokio callers via [`Updater::closed_engines`]) never race on `module_keys` read-modify-write
+/// and Tokio worker threads never block on `fsync`.
+struct ModuleKeysWriter {
+    deployment: String,
+    pending: Mutex<Vec<(u64, Vec<String>)>>,
+    io: Mutex<()>,
+}
+
+impl ModuleKeysWriter {
+    fn new(deployment: String) -> Self {
+        Self {
+            deployment,
+            pending: Mutex::new(Vec::new()),
+            io: Mutex::new(()),
+        }
+    }
+
+    fn enqueue(&self, batch: Vec<(u64, Vec<String>)>) -> bool {
+        if batch.is_empty() {
+            return false;
+        }
+        service::lock(&self.pending).extend(batch);
+        true
+    }
+
+    fn flush(&self) {
+        let _io = service::lock(&self.io);
+        let batch = std::mem::take(&mut *service::lock(&self.pending));
+        if batch.is_empty() {
+            return;
+        }
+        let mut merged = std::collections::BTreeSet::new();
+        let mut last_generation = 0;
+        for (generation, keys) in batch {
+            last_generation = generation;
+            merged.extend(keys);
+        }
+        let keys: Vec<String> = merged.into_iter().collect();
+        if let Err(error) = crate::package::revision::record_module_keys(&self.deployment, &keys) {
+            tracing::warn!(
+                generation = last_generation,
+                "the revision does not record the modules its engine loaded: {error:#}"
+            );
+        }
+    }
+}
+
 /// The daemon's updater: the backend of [`hlse_core::updater::Updater`]. It carries out each
 /// output and gives the machine each one's end, and holds the machine's lock only while the
 /// machine takes an input and gives its outputs: every node's reply is awaited outside it.
 pub(crate) struct Updater {
     epochs: Arc<Epochs>,
-    deployment: String,
+    module_keys: Arc<ModuleKeysWriter>,
     origin: Instant,
     state: Mutex<State>,
     phase: tokio::sync::watch::Sender<Option<(u64, Phase)>>,
@@ -324,7 +373,7 @@ impl Updater {
         let (transitions, entered) = tokio::sync::mpsc::unbounded_channel();
         Self {
             epochs,
-            deployment: processes.deployment().to_owned(),
+            module_keys: Arc::new(ModuleKeysWriter::new(processes.deployment().to_owned())),
             origin: Instant::now(),
             state: Mutex::new(State {
                 core: core::Updater::new(),
@@ -381,26 +430,16 @@ impl Updater {
         Some((updater, epochs, awake))
     }
 
-    /// Marks stale every gauge metric previously emitted by packages/probes so switching off a
-    /// schedule (for example `pd_schedule` → built-in `Arrival`) immediately clears its gauges
-    /// (such as `prefill_groups`) from `/metrics`, while preserving counters, histograms, and any
-    /// fresh gauge readings emitted by the newly installed schedule after the switch.
-    ///
-    /// Runs strictly outside [`Self::state`] so contending on the observation store's stats lock
-    /// (for example with the 1s probe summary reporter) never stalls updater callers.
-    fn expire_probed_gauges(&self) {
-        let Some(recorder) = &self.recorder else {
-            return;
-        };
-        let probed = recorder.probed();
-        recorder.store().expire_gauges(&probed);
-    }
-
-    /// Runs post-transition side effects that acquire external locks or perform blocking I/O
-    /// strictly after [`Self::state`] has been released.
-    fn finish_publish(&self, expire_probed_gauges: bool) {
-        if expire_probed_gauges {
-            self.expire_probed_gauges();
+    /// Runs post-transition side effects that may acquire external locks strictly after
+    /// [`Self::state`] has been released (currently only the bounded history-channel overflow
+    /// fallback from [`Store::expire_gauges_nonblocking`]).
+    fn finish_publish(&self, deferred_expire: Option<(Vec<String>, i64)>) {
+        if let Some((gauges, cutoff_ns)) = deferred_expire
+            && let Some(recorder) = &self.recorder
+        {
+            recorder
+                .store()
+                .mark_stale_gauges_history(&gauges, cutoff_ns);
         }
     }
 
@@ -824,11 +863,24 @@ impl Updater {
     }
 
     /// Publishes phase transitions, relaunches and watch updates collected by [`Self::drive`]
-    /// in strict lockstep with [`Self::state`], returning whether probed gauges must be expired
-    /// after releasing [`Self::state`] via [`Self::finish_publish`].
+    /// in strict lockstep with [`Self::state`].
+    ///
+    /// When `driven.expire_probed_gauges` is set, live probed gauges are expired and a FIFO
+    /// historical expiration op is enqueued **before** notifying `phase`/`transitions` via
+    /// wait-free [`Store::expire_gauges_nonblocking`] (never locking the observation store's
+    /// `stats` mutex under [`Self::state`] and never racing behind a newly activated schedule's
+    /// fresh gauge writes). Returns any overflow `(gauges, cutoff_ns)` to finish after releasing
+    /// [`Self::state`] via [`Self::finish_publish`].
     #[must_use]
-    fn publish(&self, state: &State, driven: Driven, now_ns: u64) -> bool {
-        let expire_probed_gauges = driven.expire_probed_gauges;
+    fn publish(&self, state: &State, driven: Driven, now_ns: u64) -> Option<(Vec<String>, i64)> {
+        let deferred_expire = if driven.expire_probed_gauges {
+            self.recorder.as_ref().and_then(|recorder| {
+                let probed = recorder.probed();
+                recorder.store().expire_gauges_nonblocking(&probed)
+            })
+        } else {
+            None
+        };
         // One reader takes each kind of effect: a wake that finds it not waiting is kept for its
         // next wait.
         if driven.relaunch {
@@ -865,7 +917,7 @@ impl Updater {
                 });
             }
             self.phase.send_replace(state.releasing());
-            return expire_probed_gauges;
+            return deferred_expire;
         }
         let Some(snap) = state.core.snapshot() else {
             // An update that ended stays in flight while its engines release what it kept, and
@@ -876,7 +928,7 @@ impl Updater {
                 *phase = releasing;
                 changed
             });
-            return expire_probed_gauges;
+            return deferred_expire;
         };
         if !driven.entered.is_empty() || !driven.lost.is_empty() {
             let report = state.completed(snapshot_to_report(&snap, now_ns, state.build_fallback()));
@@ -902,7 +954,7 @@ impl Updater {
         }
         self.phase
             .send_replace(Some((snap.number, stage_to_phase(snap.stage))));
-        expire_probed_gauges
+        deferred_expire
     }
 
     /// Records every input from now on in `trace`, starting with the state the updater is in; a
@@ -976,7 +1028,7 @@ impl Updater {
 
     /// The deployment's name, which names it at every node's daemon and servers.
     pub(crate) fn deployment(&self) -> &str {
-        &self.deployment
+        &self.module_keys.deployment
     }
 
     /// The phases updates enter, for the one reader that logs them; `None` once taken.
@@ -1163,7 +1215,7 @@ impl Updater {
         &self,
         closed: &std::collections::BTreeSet<u64>,
     ) -> crate::supervision::processes::ClosedEngines {
-        self.advance();
+        self.advance_inner(false);
         self.lock().processes.closed_engines(closed)
     }
 
@@ -1409,6 +1461,10 @@ impl Updater {
     /// report or exit, so an engine's event always finds the launch its spawn's reply made a
     /// target.
     pub(crate) fn advance(&self) {
+        self.advance_inner(true);
+    }
+
+    fn advance_inner(&self, flush_module_keys_sync: bool) {
         let (expire, module_keys) = {
             let mut state = self.lock();
             let now_ns = self.now_ns();
@@ -1462,14 +1518,14 @@ impl Updater {
             let expire = self.publish(&state, driven, now_ns);
             (expire, module_keys)
         };
-        for (generation, keys) in module_keys {
-            if let Err(error) =
-                crate::package::revision::record_module_keys(&self.deployment, &keys)
-            {
-                tracing::warn!(
-                    generation,
-                    "the revision does not record the modules its engine loaded: {error:#}"
-                );
+        if self.module_keys.enqueue(module_keys) {
+            if flush_module_keys_sync {
+                self.module_keys.flush();
+            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let writer = Arc::clone(&self.module_keys);
+                handle.spawn_blocking(move || writer.flush());
+            } else {
+                self.module_keys.flush();
             }
         }
         self.finish_publish(expire);

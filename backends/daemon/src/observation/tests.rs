@@ -1149,7 +1149,9 @@ fn expire_gauges_clears_only_gauges_in_live_and_history_without_touching_counter
         "inter_token_latency_seconds".to_owned(),
         "unregistered_metric".to_owned(),
     ];
-    store.expire_gauges(&names);
+    if let Some((gauges, cutoff_ns)) = store.expire_gauges_nonblocking(&names) {
+        store.mark_stale_gauges_history(&gauges, cutoff_ns);
+    }
 
     let rows: Vec<serde_json::Value> =
         serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
@@ -1183,5 +1185,54 @@ fn expire_gauges_clears_only_gauges_in_live_and_history_without_touching_counter
     assert!(
         rows_after.iter().any(|row| row["name"] == "prefill_groups"),
         "fresh gauge sample must re-expose the series"
+    );
+}
+
+#[test]
+fn expire_gauges_nonblocking_linearizes_before_post_switch_writes() {
+    let (store, _clock) = store(short());
+    let labels = Labels::default();
+
+    // Old schedule writes gauge before switch.
+    store.set("prefill_groups", &labels, 1, 4.0).unwrap();
+
+    // Non-blocking expiration clears live series and enqueues FIFO history op without locking
+    // `stats` (returns `None` on normal fast path).
+    let names = vec!["prefill_groups".to_owned()];
+    assert!(
+        store.expire_gauges_nonblocking(&names).is_none(),
+        "normal fast path must enqueue HistoryOp::ExpireGauges without overflow"
+    );
+
+    // Immediately after the transition (even on the SAME frozen clock timestamp), the new
+    // schedule writes a fresh reading; draining history must apply ExpireGauges strictly BEFORE
+    // this new sample, never erasing it.
+    store.set("prefill_groups", &labels, 2, 1.0).unwrap();
+
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+    let live_value = rows
+        .iter()
+        .find(|row| row["name"] == "prefill_groups")
+        .and_then(|row| row["value"].as_f64());
+    assert_eq!(live_value, Some(1.0));
+    assert_eq!(
+        store
+            .stats()
+            .series("prefill_groups")
+            .window(Duration::from_secs(60))
+            .last(),
+        Some(1.0)
+    );
+
+    // Without a subsequent write, expiring via non-blocking path clears live exposition.
+    assert!(store.expire_gauges_nonblocking(&names).is_none());
+    let rows_expired: Vec<serde_json::Value> =
+        serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+    assert!(
+        !rows_expired
+            .iter()
+            .any(|row| row["name"] == "prefill_groups"),
+        "gauge must be expired from live exposition when no new sample arrived"
     );
 }
