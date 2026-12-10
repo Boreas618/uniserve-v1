@@ -3,7 +3,7 @@
 //! Each backend interface below must have at least two working registrations exercised without
 //! requiring GPU hardware:
 //!
-//! 1. Device backend: `cuda` (`ops::cuda`, `TensorHost`) and `meta` (`ops::meta`, `ShapeHost`).
+//! 1. Device backend: `cuda` (`ops::cuda`, `host::Runtime`) and `meta` (`ops::meta`, `host::Meta`).
 //! 2. `load`: `load/safetensors` (`hlse-builtins`) and `load/dummy` (`packages/mock`).
 //! 3. `Tier`: `"host"` (`hlse-builtins`) and `"mock"` (`MockTier` + `packages/mock`), resolved
 //!    through the package registry.

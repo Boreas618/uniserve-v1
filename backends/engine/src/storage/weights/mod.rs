@@ -128,7 +128,7 @@ pub(crate) struct WeightsUpdated {
 /// The mappings of a shared allocation share its physical memory.
 #[derive(Clone)]
 struct Mapping {
-    /// RAII registration in the host-owned [`DeviceBufferRegistry`] so co-resident co-resident epochs
+    /// RAII registration in the host-owned [`DeviceBufferRegistry`] so co-resident epochs
     /// resolve this weight's live VA directly for zero-IPC P2P derivation. Declared BEFORE
     /// `storage` so dropping a mapping unregisters before its storage drops.
     registration: Option<Arc<BufferRegistration>>,

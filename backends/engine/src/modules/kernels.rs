@@ -307,7 +307,7 @@ fn prune_unused_entries<T>(
 pub(crate) struct Compiler {
     jobs: Jobs,
     /// The keys the revision(s) hosted in this process record: each is looked up in the cache's
-    /// roots by the key alone. Guarded by a mutex so subsequent co-resident co-resident epochs can merge
+    /// roots by the key alone. Guarded by a mutex so subsequent co-resident epochs can merge
     /// their revision records without reinitializing the compiler or re-running `uv sync`.
     recorded: Mutex<BTreeSet<Key>>,
     /// The key of every module the process loaded on any of its devices, which its reports state.
