@@ -22,9 +22,7 @@ use super::super::numeric_gate::OperatorCheck;
 use super::super::poison::POISON_WORD;
 use super::super::replay::{ReplayPlan, SuiteOutputs};
 use super::ipc::Failure;
-use super::memory::{
-    SANITIZER_VMM_GRANULARITY, reserve_outside, sanitizer_comparison, settle_nvml_outside,
-};
+use super::memory::{reserve_outside, sanitizer_comparison, settle_nvml_outside, vmm_granularity};
 use super::modules::compile_and_load;
 use super::rank::{GoldenRank, collect_rank_results, reset_region, spawn_rank};
 
@@ -306,7 +304,9 @@ fn remodel_rank(
     let (range, region) = match peak <= rank.region_bytes {
         true => (None, None),
         false => {
-            let bytes = peak.next_multiple_of(SANITIZER_VMM_GRANULARITY);
+            let granularity = vmm_granularity(rank.device)
+                .map_err(|error| Failure::clean(format!("{error:#}")))?;
+            let bytes = peak.next_multiple_of(granularity);
             let base = match client {
                 Some(client) => client
                     .sanitizer_usage(rank.device)

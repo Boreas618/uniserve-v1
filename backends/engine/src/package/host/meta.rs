@@ -1,12 +1,11 @@
-//! Meta device backend (`device = "meta"` / [`ShapeHost`]): runs model `open`, `state`, `next`,
-//! `forward`, and `draft` over strided/offset [`MetaTensor`] views using the shared WASM
-//! wire-protocol dispatch layer ([`super::backends`]).
+//! Meta-device backend (`device = "meta"` / [`Meta`]): runs model `open`, `state`, `next`,
+//! and `forward` over strided/offset [`MetaTensor`] views through [`super::wire`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use hlse::checkpoint::Layout;
-use hlse::mesh::{Axis, DeviceMesh, Split};
+use hlse::mesh::{DeviceMesh, Split};
 use hlse::progress::Acceptance;
 use ops::family::{ExpertOrder, ExpertShape};
 use registry::{Access, Extent, Handle, Handles, Koid, ObjectEntry, Objects, Term, koid};
@@ -14,14 +13,12 @@ use tensor::DType;
 
 use crate::storage::context::StateField;
 
-use super::backends::{HostOps, RequestStore, TensorMeta, shape_objects};
 use super::derived::ViewOp;
 use super::files::{Files, concatenated, extents, holds, shard, staged};
-use super::open::read_type;
-use super::{FIELD, PAGES, Paged, Record, contiguous_strides, declared_fields};
+use super::wire::{RequestStore, meta_objects};
+use super::{FIELD, PAGES, Paged, Record, contiguous_strides, declared_fields, read_type};
 
-/// A strided, offset tensor view on the `"meta"` device: holds zero device storage while
-/// preserving exact shapes, element strides, storage offsets, dtypes, and optional host bytes.
+/// A strided, offset tensor view on the `"meta"` device with zero device allocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MetaTensor {
     pub(crate) shape: Vec<usize>,
@@ -32,7 +29,6 @@ pub(crate) struct MetaTensor {
 }
 
 impl MetaTensor {
-    /// A row-major contiguous meta tensor of `shape` and `dtype`.
     pub(crate) fn contiguous(shape: Vec<usize>, dtype: DType) -> Self {
         let strides = contiguous_strides(&shape);
         Self {
@@ -44,7 +40,6 @@ impl MetaTensor {
         }
     }
 
-    /// A host-resident meta tensor carrying raw little-endian `bytes`.
     pub(crate) fn host(shape: Vec<usize>, dtype: DType, bytes: Vec<u8>) -> Self {
         let strides = contiguous_strides(&shape);
         Self {
@@ -56,7 +51,6 @@ impl MetaTensor {
         }
     }
 
-    /// Reshapes this view to `new_shape`, checking element count equality.
     pub(crate) fn reshape(&self, new_shape: Vec<usize>) -> Result<Self, String> {
         let old_count: usize = self.shape.iter().product();
         let new_count: usize = new_shape.iter().product();
@@ -72,7 +66,6 @@ impl MetaTensor {
         })
     }
 
-    /// Narrows `axis` to `start..start + len`, advancing `offset` by `start * strides[axis]`.
     pub(crate) fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self, String> {
         let rank = self.shape.len();
         let extent = self
@@ -95,7 +88,6 @@ impl MetaTensor {
         })
     }
 
-    /// Swaps axes `first` and `second` in both `shape` and `strides`.
     pub(crate) fn transpose(&self, first: usize, second: usize) -> Result<Self, String> {
         let rank = self.shape.len();
         if first >= rank || second >= rank {
@@ -116,7 +108,6 @@ impl MetaTensor {
         })
     }
 
-    /// Reorders axes according to permutation `dims`.
     pub(crate) fn permute(&self, dims: &[usize]) -> Result<Self, String> {
         let rank = self.shape.len();
         if dims.len() != rank {
@@ -142,7 +133,6 @@ impl MetaTensor {
         })
     }
 
-    /// Broadcasts to `target` with stride 0 on expanded/prepended axes.
     pub(crate) fn broadcast_as(&self, target: Vec<usize>) -> Result<Self, String> {
         let rank = self.shape.len();
         if target.len() < rank {
@@ -180,8 +170,6 @@ impl MetaTensor {
         })
     }
 
-    /// Reinterprets the bytes this view addresses as elements of `target`, matching CUDA
-    /// `Tensor::view`.
     pub(crate) fn view_as(&self, target: DType) -> Result<Self, String> {
         if self.dtype == target {
             return Ok(self.clone());
@@ -210,7 +198,10 @@ impl MetaTensor {
     }
 }
 
-fn meta_ref(handles: &Handles<ObjectEntry>, handle: Handle) -> Result<&MetaTensor, String> {
+pub(super) fn meta_ref(
+    handles: &Handles<ObjectEntry>,
+    handle: Handle,
+) -> Result<&MetaTensor, String> {
     handles
         .check(handle, Objects::TENSOR_INTERFACE, Access::Read)
         .ok()
@@ -286,11 +277,9 @@ fn reshape_meta(
         .map_err(|fault| fault.to_string())
 }
 
-/// Summary of model layout discovered by running one-token forward/draft on the `"meta"` device.
+/// Summary of model layout discovered by running one-token forward on the `"meta"` device.
 pub(crate) struct ShapeSummary {
-    /// The width and element type of the model's hidden rows, its forward's last hidden state.
     pub(crate) hidden: Option<(usize, DType)>,
-    /// The ids the model's logits span, their last extent.
     pub(crate) vocabulary: Option<usize>,
     pub(crate) paged: Paged,
     pub(crate) rows: BTreeMap<String, (Vec<usize>, DType)>,
@@ -299,28 +288,26 @@ pub(crate) struct ShapeSummary {
     pub(crate) routed_blocks: BTreeMap<String, u32>,
 }
 
-/// The `"meta"` device backend (`device = "meta"`): executes model `open`, `state`, `next`, and
-/// `forward` over [`MetaTensor`] views via the shared [`super::backends`] wire-protocol layer.
-pub(crate) struct ShapeHost {
-    checkpoint: Arc<weights::Checkpoint>,
-    files: Files,
-    drafts: u32,
-    acceptance: Acceptance,
+/// Flat meta-device state for shape probing and `Model::next`.
+pub(crate) struct Meta {
+    pub(super) checkpoint: Arc<weights::Checkpoint>,
+    pub(super) files: Files,
+    pub(super) drafts: u32,
+    pub(super) acceptance: Acceptance,
     requests: RequestStore,
     paged: Paged,
     rows: BTreeMap<String, (Vec<usize>, DType)>,
     hidden: Option<(usize, DType)>,
     vocabulary: Option<usize>,
-    routed_blocks: BTreeMap<String, u32>,
-    history: Option<(usize, usize)>,
-    routed: Option<ExpertShape>,
-    order: ExpertOrder,
+    pub(super) routed_blocks: BTreeMap<String, u32>,
+    pub(super) history: Option<(usize, usize)>,
+    pub(super) routed: Option<ExpertShape>,
+    pub(super) order: ExpertOrder,
     contexts: Vec<(Koid, String, Vec<StateField>)>,
-    blocks: Option<BTreeMap<String, DeviceMesh>>,
+    pub(super) blocks: Option<BTreeMap<String, DeviceMesh>>,
 }
 
-impl ShapeHost {
-    /// Creates a meta-device host for `checkpoint` using `"safetensors"` load format by default.
+impl Meta {
     pub(crate) fn new(checkpoint: Arc<weights::Checkpoint>) -> Self {
         let files = Files::of(&checkpoint);
         Self {
@@ -346,8 +333,6 @@ impl ShapeHost {
         self.requests.clone()
     }
 
-    /// Binds the rank's place in each block of the model that holds it, and the components no
-    /// block of the deployment reads.
     pub(crate) fn placed_in(
         mut self,
         blocks: BTreeMap<String, DeviceMesh>,
@@ -358,43 +343,34 @@ impl ShapeHost {
         self
     }
 
-    /// Sets the deployment weight load format (`"safetensors"` or `"dummy"`).
     pub(crate) fn with_format(mut self, format: impl Into<String>) -> Self {
         self.files = self.files.with_format(format);
         self
     }
 
-    /// Sets the speculative draft count exposed through `Checkpoint::drafts`.
     pub(crate) fn with_drafts(mut self, drafts: u32) -> Self {
         self.drafts = drafts;
         self
     }
 
-    /// Sets how the deployment's verifications accept drafts, exposed through
-    /// `Checkpoint::acceptance`.
     pub(crate) fn with_acceptance(mut self, acceptance: Acceptance) -> Self {
         self.acceptance = acceptance;
         self
     }
 
-    /// Sets the deployment expert slot order.
     pub(crate) fn ordered(mut self, order: ExpertOrder) -> Self {
         self.order = order;
         self
     }
 
-    /// Registers `Checkpoint`, `Tensor`, `Device` (`"meta"`), `Module` (no-op), `Graph` (no-op),
-    /// and independent `RequestStore` backends into [`Objects`] via the shared registration path.
     pub(crate) fn into_objects(
         self,
         store: &Arc<crate::stats::Store>,
         egress: Arc<dyn registry::Egress>,
     ) -> (Objects, Arc<Mutex<Self>>) {
-        shape_objects(self, store, egress)
+        meta_objects(self, store, egress)
     }
 
-    /// Serves the request `waiting` states and its opaque `extras` to the model's `next` until
-    /// [`Self::end_next`].
     pub(crate) fn begin_next(
         &mut self,
         waiting: crate::package::Waiting,
@@ -418,7 +394,8 @@ impl ShapeHost {
 
     pub(crate) fn end_next(&mut self, handles: &mut Handles<ObjectEntry>) {
         self.requests.clear();
-        self.end_call(handles);
+        self.contexts.clear();
+        handles.end_call();
     }
 
     pub(crate) fn prepare_pass(
@@ -493,7 +470,8 @@ impl ShapeHost {
     }
 
     pub(crate) fn finish_pass(&mut self, handles: &mut Handles<ObjectEntry>) {
-        self.end_call(handles);
+        self.contexts.clear();
+        handles.end_call();
     }
 
     pub(crate) fn record_outputs(
@@ -561,7 +539,137 @@ impl ShapeHost {
         self.contexts.iter().find(|(lent, ..)| *lent == identity)
     }
 
-    fn context_field(
+    pub(super) fn checkpoint_holds(&self, name: &str) -> bool {
+        self.files.load_format() != "dummy" && holds(&self.checkpoint, name)
+    }
+
+    pub(super) fn checkpoint_tensor(
+        &self,
+        handles: &mut Handles<ObjectEntry>,
+        name: &str,
+        (axis, split): (u32, Split),
+        dtype: DType,
+        layout: Layout,
+    ) -> Result<u32, String> {
+        if self.files.load_format() == "dummy" {
+            return Err(format!(
+                "load_format = \"dummy\" does not read checkpoint weight `{name}`"
+            ));
+        }
+        let (mut dims, stored) = extents(&self.checkpoint, name)
+            .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+        if split.parts > 1 {
+            let (_, selection) = shard(name, &dims, (axis, split))?;
+            for (axis, runs) in selection {
+                dims[axis as usize] = runs.iter().map(|(_, len)| *len as usize).sum();
+            }
+        }
+        weights::check_arrange(name, &dims, layout).map_err(|error| error.to_string())?;
+        let read = MetaTensor::contiguous(layout.extents(&dims), read_type(stored, dtype));
+        Ok(adopt_meta(handles, read, Access::Read))
+    }
+
+    pub(super) fn checkpoint_select(
+        &self,
+        handles: &mut Handles<ObjectEntry>,
+        parts: &[hlse::base::Part],
+        (shape, dtype): (&[usize], DType),
+        layout: Layout,
+    ) -> Result<u32, String> {
+        if self.files.load_format() == "dummy" {
+            return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
+        }
+        let (first, _) = parts.first().ok_or("a read of no parts")?;
+        let (_, stored) = extents(&self.checkpoint, first)
+            .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
+
+        let shape = match shape {
+            [] => {
+                let (stage, staged) = staged(&self.checkpoint, parts)?;
+                concatenated(&staged, |name| extents(stage, name).map(|(dims, _)| dims))?.0
+            }
+            stated => stated.to_vec(),
+        };
+        weights::check_arrange(first, &shape, layout).map_err(|error| error.to_string())?;
+        let read = MetaTensor::contiguous(layout.extents(&shape), read_type(stored, dtype));
+        Ok(adopt_meta(handles, read, Access::Read))
+    }
+
+    pub(super) fn tensor_view(
+        &self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: u32,
+        op: ViewOp,
+    ) -> Result<u32, String> {
+        let meta = meta_ref(handles, handle)?;
+        match op {
+            ViewOp::Reshape(shape) => reshape_meta(handles, handle, meta.reshape(shape)?),
+            ViewOp::Narrow { axis, start, len } => {
+                derive_meta(handles, handle, meta.narrow(axis, start, len)?)
+            }
+            ViewOp::Transpose(first, second) => {
+                derive_meta(handles, handle, meta.transpose(first, second)?)
+            }
+            ViewOp::Permute(dims) => derive_meta(handles, handle, meta.permute(&dims)?),
+            ViewOp::BroadcastAs(shape) => derive_meta(handles, handle, meta.broadcast_as(shape)?),
+            ViewOp::ViewAs(target) => derive_meta(handles, handle, meta.view_as(target)?),
+        }
+    }
+
+    pub(super) fn tensor_copy(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        to: u32,
+        from: u32,
+    ) -> Result<(), String> {
+        let src = meta_ref(handles, from)?.clone();
+        if let Some((_, context, _)) = self.context_of(handles, to) {
+            self.rows.insert(context.clone(), (src.shape, src.dtype));
+            return Ok(());
+        }
+        let mut dst = meta_ref(handles, to)?.clone();
+        if dst.shape != src.shape {
+            return Err(format!(
+                "copy_from: tensor {from} of {:?} into tensor {to} of {:?}",
+                src.shape, dst.shape
+            ));
+        }
+        if src.host_bytes.is_some() && dst.dtype == src.dtype {
+            dst.host_bytes = src.host_bytes;
+            handles
+                .rebind(to, Objects::TENSOR_INTERFACE, ObjectEntry::payload(dst))
+                .map_err(|fault| fault.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn tensor_dispatch(
+        &self,
+        handles: &mut Handles<ObjectEntry>,
+        (hidden, ids): (u32, u32),
+    ) -> Result<Vec<u32>, String> {
+        let (rows, dtype) = {
+            let hidden = meta_ref(handles, hidden)?;
+            (hidden.shape.clone(), hidden.dtype)
+        };
+        let routes = meta_ref(handles, ids)?.shape.clone();
+        let lent = [
+            (MetaTensor::contiguous(rows.clone(), dtype), Access::Read),
+            (
+                MetaTensor::contiguous(routes.clone(), DType::U32),
+                Access::Read,
+            ),
+            (MetaTensor::contiguous(routes, DType::F32), Access::Read),
+            (MetaTensor::contiguous(vec![1], DType::U32), Access::Read),
+            (MetaTensor::contiguous(rows, dtype), Access::Write),
+        ];
+        Ok(lent
+            .into_iter()
+            .map(|(tensor, access)| lend_meta(handles, tensor, access))
+            .collect())
+    }
+
+    pub(super) fn context_field(
         &self,
         handles: &mut Handles<ObjectEntry>,
         present: u32,
@@ -592,7 +700,7 @@ impl ShapeHost {
         Ok((lent, vec![1, 1]))
     }
 
-    fn context_pages(
+    pub(super) fn context_pages(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         present: u32,
@@ -628,335 +736,41 @@ impl ShapeHost {
         Ok((lent, vec![1, 1]))
     }
 
-    fn end_call(&mut self, handles: &mut Handles<ObjectEntry>) {
-        self.contexts.clear();
-        handles.end_call();
-    }
-}
-
-impl HostOps for ShapeHost {
-    fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String> {
-        self.files.read(name)
-    }
-
-    fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String> {
-        if self.files.load_format() == "dummy" {
-            return Ok(false);
-        }
-        Ok(holds(&self.checkpoint, name))
-    }
-
-    fn checkpoint_tensor(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        name: &str,
-        (axis, split): (u32, Split),
-        dtype: DType,
-        layout: Layout,
-    ) -> Result<u32, String> {
-        if self.files.load_format() == "dummy" {
-            return Err(format!(
-                "load_format = \"dummy\" does not read checkpoint weight `{name}`"
-            ));
-        }
-        let (mut dims, stored) = extents(&self.checkpoint, name)
-            .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
-        if split.parts > 1 {
-            let (_, selection) = shard(name, &dims, (axis, split))?;
-            for (axis, runs) in selection {
-                dims[axis as usize] = runs.iter().map(|(_, len)| *len as usize).sum();
-            }
-        }
-        weights::check_arrange(name, &dims, layout).map_err(|error| error.to_string())?;
-        let read = MetaTensor::contiguous(layout.extents(&dims), read_type(stored, dtype));
-        Ok(adopt_meta(handles, read, Access::Read))
-    }
-
-    fn checkpoint_select(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        parts: &[hlse::base::Part],
-        (shape, dtype): (&[usize], DType),
-        layout: Layout,
-    ) -> Result<u32, String> {
-        if self.files.load_format() == "dummy" {
-            return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
-        }
-        let (first, _) = parts.first().ok_or("a read of no parts")?;
-        let (_, stored) = extents(&self.checkpoint, first)
-            .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
-
-        let shape = match shape {
-            [] => {
-                let (stage, staged) = staged(&self.checkpoint, parts)?;
-                concatenated(&staged, |name| extents(stage, name).map(|(dims, _)| dims))?.0
-            }
-            stated => stated.to_vec(),
-        };
-        weights::check_arrange(first, &shape, layout).map_err(|error| error.to_string())?;
-        let read = MetaTensor::contiguous(layout.extents(&shape), read_type(stored, dtype));
-        Ok(adopt_meta(handles, read, Access::Read))
-    }
-
-    fn checkpoint_mesh(&self, block: &str) -> Result<DeviceMesh, String> {
-        super::block_mesh(self.blocks.as_ref(), block)
-    }
-
-    fn checkpoint_format(&self) -> &str {
-        self.files.load_format()
-    }
-
-    fn checkpoint_drafts(&self) -> u32 {
-        self.drafts
-    }
-
-    fn checkpoint_acceptance(&self) -> &Acceptance {
-        &self.acceptance
-    }
-
-    fn tensor_meta(
+    pub(super) fn device_temporary(
         &self,
-        handles: &Handles<ObjectEntry>,
-        handle: u32,
-    ) -> Result<TensorMeta, String> {
-        let meta = meta_ref(handles, handle)?;
-        Ok(TensorMeta {
-            shape: meta.shape.clone(),
-            strides: meta.strides.clone(),
-            offset: meta.offset,
-            dtype: meta.dtype,
-        })
-    }
-
-    fn tensor_view(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: u32,
-        op: ViewOp,
-    ) -> Result<u32, String> {
-        let meta = meta_ref(handles, handle)?;
-        match op {
-            ViewOp::Reshape(shape) => {
-                let viewed = meta.reshape(shape)?;
-                reshape_meta(handles, handle, viewed)
-            }
-            ViewOp::Narrow { axis, start, len } => {
-                let viewed = meta.narrow(axis, start, len)?;
-                derive_meta(handles, handle, viewed)
-            }
-            ViewOp::Transpose(first, second) => {
-                let viewed = meta.transpose(first, second)?;
-                derive_meta(handles, handle, viewed)
-            }
-            ViewOp::Permute(dims) => {
-                let viewed = meta.permute(&dims)?;
-                derive_meta(handles, handle, viewed)
-            }
-            ViewOp::BroadcastAs(shape) => {
-                let viewed = meta.broadcast_as(shape)?;
-                derive_meta(handles, handle, viewed)
-            }
-            ViewOp::ViewAs(target) => {
-                let viewed = meta.view_as(target)?;
-                derive_meta(handles, handle, viewed)
-            }
-        }
-    }
-
-    fn tensor_read_bytes(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: u32,
-    ) -> Result<Vec<u8>, String> {
-        meta_ref(handles, handle).map(|m| {
-            m.host_bytes.clone().unwrap_or_else(|| {
-                let count: usize = m.shape.iter().product();
-                vec![0u8; count * m.dtype.size_in_bytes().unwrap_or(1)]
-            })
-        })
-    }
-
-    fn tensor_copy(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        to: u32,
-        from: u32,
-    ) -> Result<(), String> {
-        let src = meta_ref(handles, from)?.clone();
-        if let Some((_, context, _)) = self.context_of(handles, to) {
-            self.rows.insert(context.clone(), (src.shape, src.dtype));
-            return Ok(());
-        }
-        let mut dst = meta_ref(handles, to)?.clone();
-        if dst.shape != src.shape {
-            return Err(format!(
-                "copy_from: tensor {from} of {:?} into tensor {to} of {:?}",
-                src.shape, dst.shape
-            ));
-        }
-        if src.host_bytes.is_some() && dst.dtype == src.dtype {
-            dst.host_bytes = src.host_bytes;
-            handles
-                .rebind(to, Objects::TENSOR_INTERFACE, ObjectEntry::payload(dst))
-                .map_err(|fault| fault.to_string())?;
-        }
-        Ok(())
-    }
-
-    fn tensor_all_reduce(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        _axis: Axis,
-        handle: u32,
-    ) -> Result<(), String> {
-        meta_ref(handles, handle).map(drop)
-    }
-
-    fn tensor_all_gather(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        _axis: Axis,
-        send: u32,
-        receive: u32,
-    ) -> Result<(), String> {
-        meta_ref(handles, send).and_then(|_| meta_ref(handles, receive).map(drop))
-    }
-
-    fn tensor_all_to_all(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        _axis: Axis,
-        send: u32,
-        receive: u32,
-    ) -> Result<(), String> {
-        meta_ref(handles, send).and_then(|_| meta_ref(handles, receive).map(drop))
-    }
-
-    fn tensor_start_all_to_all(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        _axis: Axis,
-        send: u32,
-        receive: u32,
-    ) -> Result<u32, String> {
-        meta_ref(handles, send).and_then(|_| meta_ref(handles, receive).map(|_| 0))
-    }
-
-    fn tensor_start_gather_rows(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        _axis: Axis,
-        handle: u32,
-        _own: u64,
-        _range: (u64, u64),
-    ) -> Result<u32, String> {
-        meta_ref(handles, handle).map(|_| 0)
-    }
-
-    fn tensor_broadcast(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        _axis: Axis,
-        handle: u32,
-        _root: u32,
-    ) -> Result<u32, String> {
-        meta_ref(handles, handle)
-            .cloned()
-            .map(|meta| adopt_meta(handles, meta, Access::Write))
-    }
-
-    fn tensor_dispatch(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        _axis: Axis,
-        (hidden, ids, _weights): (u32, u32, u32),
-    ) -> Result<Vec<u32>, String> {
-        let (rows, dtype) = {
-            let hidden = meta_ref(handles, hidden)?;
-            (hidden.shape.clone(), hidden.dtype)
-        };
-        let routes = meta_ref(handles, ids)?.shape.clone();
-        let lent = [
-            (MetaTensor::contiguous(rows.clone(), dtype), Access::Read),
-            (
-                MetaTensor::contiguous(routes.clone(), DType::U32),
-                Access::Read,
-            ),
-            (MetaTensor::contiguous(routes, DType::F32), Access::Read),
-            (MetaTensor::contiguous(vec![1], DType::U32), Access::Read),
-            (MetaTensor::contiguous(rows, dtype), Access::Write),
-        ];
-        Ok(lent
-            .into_iter()
-            .map(|(tensor, access)| lend_meta(handles, tensor, access))
-            .collect())
-    }
-
-    fn tensor_combine(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        _axis: Axis,
-        (sums, out): (u32, u32),
-    ) -> Result<(), String> {
-        meta_ref(handles, sums).and_then(|_| meta_ref(handles, out).map(drop))
-    }
-
-    fn tensor_context_field(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: u32,
-        _layer: u64,
-        name: &str,
-    ) -> Result<(Vec<u32>, Vec<u64>), String> {
-        self.context_field(handles, handle, name)
-    }
-
-    fn tensor_context_pages(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: u32,
-        _layer: u64,
-        name: &str,
-    ) -> Result<(Vec<u32>, Vec<u64>), String> {
-        self.context_pages(handles, handle, name)
-    }
-
-    fn device_temporary(
-        &mut self,
         handles: &mut Handles<ObjectEntry>,
         shape: &[u64],
         target: DType,
-    ) -> Result<u32, String> {
+    ) -> u32 {
         let shape = shape.iter().map(|&extent| extent as usize).collect();
-        Ok(adopt_meta(
+        adopt_meta(
             handles,
             MetaTensor::contiguous(shape, target),
             Access::Write,
-        ))
+        )
     }
 
-    fn device_host(
-        &mut self,
+    pub(super) fn device_host(
+        &self,
         handles: &mut Handles<ObjectEntry>,
         shape: &[u64],
         target: DType,
         bytes: &[u8],
-    ) -> Result<u32, String> {
+    ) -> u32 {
         let shape = shape.iter().map(|&extent| extent as usize).collect();
-        Ok(adopt_meta(
+        adopt_meta(
             handles,
             MetaTensor::host(shape, target, bytes.to_vec()),
             Access::Write,
-        ))
+        )
     }
 
-    fn device_normal(
-        &mut self,
+    pub(super) fn device_normal(
+        &self,
         handles: &mut Handles<ObjectEntry>,
         shapes: &[Vec<u64>],
-        _seed: u64,
-    ) -> Result<Vec<u32>, String> {
-        Ok(shapes
+    ) -> Vec<u32> {
+        shapes
             .iter()
             .map(|shape| {
                 let shape = shape.iter().map(|&extent| extent as usize).collect();
@@ -966,45 +780,31 @@ impl HostOps for ShapeHost {
                     Access::Write,
                 )
             })
-            .collect())
+            .collect()
     }
 
-    fn device_compile_module(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        _source: &[u8],
-    ) -> Result<u32, String> {
-        handles
-            .lend(
-                Objects::MODULE_INTERFACE,
-                ObjectEntry::payload(()),
-                Extent::whole(),
-                Access::Read,
-                Term::Mount,
-            )
-            .map_err(|fault| fault.to_string())
-    }
-
-    fn device_routed(&mut self, block: &str, shape: ExpertShape) -> Vec<u32> {
-        if !block.is_empty() {
-            self.routed_blocks.insert(block.to_owned(), shape.experts);
-        }
-        self.routed = Some(shape);
-        self.order.get(block).cloned().unwrap_or_default()
-    }
-
-    fn device_token_history(
+    pub(super) fn device_token_history(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         width: u32,
         fill: u32,
-    ) -> Result<u32, String> {
+    ) -> u32 {
         self.history = Some((width as usize, fill as usize));
-        Ok(lend_meta(
+        lend_meta(
             handles,
             MetaTensor::contiguous(vec![1, width as usize], DType::U32),
             Access::Read,
-        ))
+        )
+    }
+
+    pub(super) fn tensor_broadcast(
+        &self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: u32,
+    ) -> Result<u32, String> {
+        meta_ref(handles, handle)
+            .cloned()
+            .map(|meta| adopt_meta(handles, meta, Access::Write))
     }
 }
 
@@ -1014,11 +814,11 @@ mod tests {
 
     #[test]
     fn context_pages_lends_i64_slots_for_meta_probe() {
-        let mut host = ShapeHost::new(Arc::new(weights::Checkpoint::config_only(
+        let mut meta = Meta::new(Arc::new(weights::Checkpoint::config_only(
             std::path::Path::new("."),
         )));
         let mut handles = Handles::new();
-        let (_, present) = host.lend_context(
+        let (_, present) = meta.lend_context(
             &mut handles,
             "kv",
             vec![StateField {
@@ -1028,7 +828,7 @@ mod tests {
             }],
         );
 
-        let (lent, numbers) = host
+        let (lent, numbers) = meta
             .context_pages(&mut handles, present, "key")
             .expect("context_pages lends probe tensors");
         assert_eq!(numbers, vec![1, 1]);

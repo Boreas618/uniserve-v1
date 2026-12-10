@@ -273,7 +273,7 @@ mod tests {
             path: "dyn_add.py",
             text: TEXT,
         }];
-        let build = Build::new("test-tc", "sm_100a", "NVIDIA GB200");
+        let build = Build::new("test-tc", "test-arch", "test-gpu");
         let expected = Key::new(
             &Source::Triton {
                 files: FILES,

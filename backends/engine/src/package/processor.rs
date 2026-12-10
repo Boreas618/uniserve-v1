@@ -2,9 +2,9 @@
 //! so concurrent requests run without serialization and in-flight sessions keep their arrival
 //! generation.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use hlse::interface::Interface;
 use hlse::objects::{Checkpoint, Media};
@@ -36,10 +36,6 @@ const FILE: u32 = 0;
 const CHAT: u32 = 8;
 const TOKEN_ID: u32 = 9;
 const ENCODE: u32 = 10;
-
-/// The generations whose pools stay open: the serving one and those requests in flight still
-/// name, as an update leaves at most one generation on trial beside the kept one.
-const POOLS: usize = 4;
 
 /// The modules of a generation, as a request's session names the processor it was rendered by:
 /// the directory and digest of the built-in packages and of the deployment's package
@@ -133,6 +129,79 @@ impl Modules {
     }
 }
 
+/// Generation pool table retaining at most the active generation (plus one draining predecessor
+/// during an initial hot-restart transition) strongly, and previously active or on-demand
+/// generations weakly so superseded `wasmtime::Module`s and pool metadata reclaim as soon as their
+/// last in-flight request completes.
+#[derive(Default)]
+struct PoolRegistry {
+    active: Option<(Modules, Arc<Pool>)>,
+    predecessor: Option<(Modules, Arc<Pool>)>,
+    retired: HashMap<Modules, Weak<Pool>>,
+}
+
+type ReapBundle = (Option<Arc<Pool>>, Option<Arc<Pool>>, Vec<Vec<Instance>>);
+
+impl PoolRegistry {
+    fn prune_dead(&mut self) {
+        self.retired.retain(|_, weak| weak.strong_count() > 0);
+    }
+
+    fn lookup(&mut self, modules: &Modules) -> Option<Arc<Pool>> {
+        if let Some((active_modules, active_pool)) = &self.active
+            && active_modules == modules
+        {
+            return Some(Arc::clone(active_pool));
+        }
+        if let Some((pred_modules, pred_pool)) = &self.predecessor
+            && pred_modules == modules
+        {
+            return Some(Arc::clone(pred_pool));
+        }
+        self.prune_dead();
+        self.retired.get(modules).and_then(Weak::upgrade)
+    }
+
+    /// Replaces the active generation with `(modules, pool)` and returns all superseded strong
+    /// handles and drained idle instances for off-path reaping.
+    fn adopt_pool(&mut self, modules: &Modules, pool: Arc<Pool>) -> ReapBundle {
+        self.prune_dead();
+        let previous = self.active.replace((modules.clone(), pool));
+        self.retired.remove(modules);
+        let mut drained_idle: Vec<Vec<Instance>> = Vec::new();
+        for weak in self.retired.values() {
+            if let Some(older) = weak.upgrade() {
+                drained_idle.push(std::mem::take(&mut *lock(&older.idle)));
+            }
+        }
+        let retired_predecessor = if previous.is_some()
+            || self
+                .predecessor
+                .as_ref()
+                .is_some_and(|(pred_modules, _)| pred_modules == modules)
+        {
+            self.predecessor.take().map(|(pred_modules, pred_pool)| {
+                drained_idle.push(std::mem::take(&mut *lock(&pred_pool.idle)));
+                if pred_modules != *modules && Arc::strong_count(&pred_pool) > 1 {
+                    self.retired
+                        .insert(pred_modules, Arc::downgrade(&pred_pool));
+                }
+                pred_pool
+            })
+        } else {
+            None
+        };
+        let retired_active = previous.map(|(old_modules, old_pool)| {
+            drained_idle.push(std::mem::take(&mut *lock(&old_pool.idle)));
+            if old_modules != *modules && Arc::strong_count(&old_pool) > 1 {
+                self.retired.insert(old_modules, Arc::downgrade(&old_pool));
+            }
+            old_pool
+        });
+        (retired_active, retired_predecessor, drained_idle)
+    }
+}
+
 /// The processors of one checkpoint, by the generation whose modules register them.
 pub(crate) struct Processors {
     checkpoint: PathBuf,
@@ -151,8 +220,8 @@ pub(crate) struct Processors {
     chat: Arc<ChatOptions>,
     store: Arc<crate::stats::Store>,
     egress: Arc<dyn registry::Egress>,
-    /// The open pools, the most recently used first.
-    pools: Mutex<VecDeque<(Modules, Arc<Pool>)>>,
+    /// Active generation pool (strong) and in-flight retired pools (weak).
+    pools: Mutex<PoolRegistry>,
 }
 
 impl Processors {
@@ -196,7 +265,7 @@ impl Processors {
             chat: Arc::new(chat.clone()),
             store,
             egress,
-            pools: Mutex::new(VecDeque::new()),
+            pools: Mutex::new(PoolRegistry::default()),
         }
     }
 
@@ -345,42 +414,47 @@ impl Processors {
         let pool = self.pool(modules)?;
         let instance = pool.open()?;
         pool.return_idle(instance);
+        let displaced = {
+            let mut pools = lock(&self.pools);
+            let is_active = pools
+                .active
+                .as_ref()
+                .is_some_and(|(active_modules, _)| active_modules == modules);
+            if !is_active {
+                pools.retired.remove(modules);
+                pools
+                    .predecessor
+                    .replace((modules.clone(), Arc::clone(&pool)))
+            } else {
+                None
+            }
+        };
+        if let Some((_, old_pred)) = displaced {
+            let drained = std::mem::take(&mut *lock(&old_pred.idle));
+            crate::reaper::reap((old_pred, drained));
+        }
         Ok(())
     }
 
     /// Opens the pool of the generation `modules` names over `loaded`, its built-in packages'
     /// module and its deployment's, which the caller holds already.
+    ///
+    /// Replaces the active generation strongly; any superseded generation drops its idle WASM
+    /// instances immediately and transitions to a [`Weak`] entry that reclaims its compiled
+    /// [`Module`] handles as soon as the last in-flight request using it completes.
     pub(crate) fn adopt(&self, modules: &Modules, (builtins, package): (Module, Option<Module>)) {
         let pool = self.pooled(builtins, package);
         let Some(pool) = pool else {
             return;
         };
-        // The pools replaced are taken out under the lock every request's processor takes, and
-        // dropped beside it (`crate::reaper`).
-        let replaced = {
-            let mut pools = lock(&self.pools);
-            let previous = pools
-                .iter()
-                .position(|(named, _)| named == modules)
-                .and_then(|at| pools.remove(at));
-            pools.push_front((modules.clone(), pool));
-            let kept = pools.len().min(POOLS);
-            let beyond = pools.split_off(kept);
-            (previous, beyond)
-        };
+        let replaced = lock(&self.pools).adopt_pool(modules, pool);
         crate::reaper::reap(replaced);
     }
 
     /// The pool of `modules`, opened outside the pool-table lock when none is cached.
     fn pool(&self, modules: &Modules) -> Result<Arc<Pool>, String> {
-        {
-            let mut pools = lock(&self.pools);
-            if let Some(at) = pools.iter().position(|(named, _)| named == modules) {
-                let entry = pools.remove(at).ok_or("a pool vanished from its list")?;
-                let pool = Arc::clone(&entry.1);
-                pools.push_front(entry);
-                return Ok(pool);
-            }
+        if let Some(existing) = lock(&self.pools).lookup(modules) {
+            return Ok(existing);
         }
 
         // Load and compile WASM modules without holding `self.pools` so concurrent HTTP requests
@@ -392,19 +466,21 @@ impl Processors {
 
         let (pool, evicted) = {
             let mut pools = lock(&self.pools);
-            if let Some(at) = pools.iter().position(|(named, _)| named == modules) {
-                let entry = pools.remove(at).ok_or("a pool vanished from its list")?;
-                let existing = Arc::clone(&entry.1);
-                pools.push_front(entry);
-                (existing, (Some(candidate), VecDeque::new()))
+            if let Some(existing) = pools.lookup(modules) {
+                (existing, Some(candidate))
+            } else if pools.active.is_none() {
+                pools.active = Some((modules.clone(), Arc::clone(&candidate)));
+                (candidate, None)
             } else {
-                pools.push_front((modules.clone(), Arc::clone(&candidate)));
-                let kept = pools.len().min(POOLS);
-                let beyond = pools.split_off(kept);
-                (candidate, (None, beyond))
+                pools
+                    .retired
+                    .insert(modules.clone(), Arc::downgrade(&candidate));
+                (candidate, None)
             }
         };
-        crate::reaper::reap(evicted);
+        if let Some(evicted) = evicted {
+            crate::reaper::reap(evicted);
+        }
         Ok(pool)
     }
 
@@ -495,9 +571,7 @@ impl Pool {
     /// instances off the request path so transient concurrency spikes do not retain unbounded
     /// Wasm linear memories.
     fn return_idle(&self, instance: Instance) {
-        let cap = std::thread::available_parallelism()
-            .map_or(4, std::num::NonZeroUsize::get)
-            .min(32);
+        let cap = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         let overflow = {
             let mut idle = lock(&self.idle);
             if idle.len() < cap {
@@ -739,5 +813,56 @@ mod tests {
         predecessor.builtins_digest.clear();
         assert_eq!(Modules::classify_predecessor(&predecessor), None);
         assert_eq!(Modules::served_by(&predecessor), None);
+    }
+
+    #[test]
+    fn pool_registry_reclaims_superseded_generations_once_in_flight_calls_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"architectures":["M"]}"#).unwrap();
+        let builtins = registry::tree_builtins().expect("build builtins");
+        let processors = Processors::new(dir.path(), None, false, &ChatOptions::default());
+
+        let modules_for = |generation: usize| {
+            Modules::of(
+                &package("/srv/hlse/packages/builtins", &format!("b-{generation}")),
+                None,
+            )
+        };
+        let make_pool = || processors.pooled(builtins.clone(), None).unwrap();
+
+        let mut reg = PoolRegistry::default();
+        let g1 = modules_for(1);
+        let p1 = make_pool();
+        let p1_weak = Arc::downgrade(&p1);
+        drop(reg.adopt_pool(&g1, p1));
+
+        // Hold one in-flight handle to generation 1 while adopting generation 2.
+        let in_flight_g1 = reg.lookup(&g1).expect("g1 is active");
+        let g2 = modules_for(2);
+        let p2 = make_pool();
+        let p2_weak = Arc::downgrade(&p2);
+        let evicted = reg.adopt_pool(&g2, p2);
+        drop(evicted);
+
+        // Generation 1 remains discoverable while in flight; generation 2 is now active.
+        assert_eq!(p1_weak.strong_count(), 1);
+        assert!(reg.lookup(&g1).is_some());
+        assert_eq!(reg.retired.len(), 1);
+
+        // Once the in-flight call finishes, generation 1 reclaims immediately.
+        drop(in_flight_g1);
+        assert_eq!(p1_weak.strong_count(), 0);
+        reg.prune_dead();
+        assert!(reg.retired.is_empty());
+
+        // Adopting further idle generations reclaims superseded pools immediately with zero
+        // unbounded retention.
+        let g3 = modules_for(3);
+        let evicted = reg.adopt_pool(&g3, make_pool());
+        drop(evicted);
+        assert_eq!(p2_weak.strong_count(), 0);
+        assert!(reg.retired.is_empty());
+        assert!(reg.predecessor.is_none());
+        assert_eq!(reg.active.as_ref().map(|(m, _)| m), Some(&g3));
     }
 }

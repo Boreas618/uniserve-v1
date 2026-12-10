@@ -25,7 +25,8 @@
 //! leader closes ends at once: the leader ended, and with it the sandbox.
 
 use std::io::Write as _;
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs as _};
+use std::os::fd::AsFd as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -38,10 +39,6 @@ use serde::{Deserialize, Serialize};
 use super::progress::{Progress, Standing};
 use super::worker::Failure;
 use super::{SanitizerRequest, read_frame, write_frame};
-
-/// How long the leader waits for a member's answer to a diagnosis before it reports the member
-/// silent.
-const DIAGNOSIS_BOUND: Duration = Duration::from_secs(5);
 
 /// A frame the leader sends a member.
 #[derive(Debug, Serialize, Deserialize)]
@@ -141,25 +138,32 @@ impl Leader {
             .context("polling the sandbox's member listener")?;
         let mut accepted: Vec<(u32, String, TcpStream)> = Vec::with_capacity(members);
         while accepted.len() < members {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero()
+                || !service::poll_readable(listener.as_fd(), Some(left))
+                    .context("polling the sandbox's member listener")?
+            {
+                bail!(
+                    "{} of the sandbox's {members} member processes connected in time",
+                    accepted.len()
+                );
+            }
             let (mut stream, from) = match listener.accept() {
                 Ok(connection) => connection,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        bail!(
-                            "{} of the sandbox's {members} member processes connected in time",
-                            accepted.len()
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(error) => return Err(error).context("accepting a sandbox member"),
             };
             stream
                 .set_nonblocking(false)
                 .context("taking a sandbox member's link")?;
             let left = deadline.saturating_duration_since(Instant::now());
-            stream.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+            if left.is_zero() {
+                bail!(
+                    "{} of the sandbox's {members} member processes connected in time",
+                    accepted.len()
+                );
+            }
+            stream.set_read_timeout(Some(left))?;
             let hello = read_frame::<Up>(&mut stream);
             stream.set_read_timeout(None)?;
             match hello {
@@ -223,8 +227,8 @@ impl Leader {
     }
 
     /// Where every member's ranks stand, in rank order, each member asked at once and waited for
-    /// within [`DIAGNOSIS_BOUND`], and the hosts of the members that did not answer.
-    pub(super) fn diagnose(&self) -> (Vec<Standing>, Vec<String>) {
+    /// within `timeout`, and the hosts of the members that did not answer.
+    pub(super) fn diagnose(&self, timeout: Duration) -> (Vec<Standing>, Vec<String>) {
         let mut standings = Vec::new();
         let mut silent = Vec::new();
         let asked: Vec<bool> = self
@@ -234,7 +238,7 @@ impl Leader {
             .collect();
         for (member, asked) in self.members.iter().zip(asked) {
             let answer = asked
-                .then(|| service::lock(&member.diagnoses).recv_timeout(DIAGNOSIS_BOUND))
+                .then(|| service::lock(&member.diagnoses).recv_timeout(timeout))
                 .and_then(Result::ok);
             match answer {
                 Some(answer) => standings.extend(answer),
@@ -332,19 +336,41 @@ impl Member {
         progress: &Arc<Progress>,
         lost: &Lost,
     ) -> Result<(Self, Receiver<SanitizerRequest>)> {
-        let mut stream = loop {
-            match TcpStream::connect(endpoint) {
-                Ok(stream) => break stream,
-                // The engine bound the listener before it started any process of the sandbox:
-                // a refusal is a host that is not reachable yet, retried within the bound.
-                Err(error) if Instant::now() < deadline => {
-                    tracing::debug!(%error, endpoint, "the sandbox's leader is not reachable yet");
-                    std::thread::sleep(Duration::from_millis(100));
+        // The engine bound the leader's listener before starting any member process, so each
+        // resolved address accepts a bounded kernel TCP handshake directly without sleep retries.
+        let addrs: Vec<std::net::SocketAddr> = endpoint
+            .to_socket_addrs()
+            .with_context(|| format!("resolving the sandbox's leader at {endpoint}"))?
+            .collect();
+        if addrs.is_empty() {
+            bail!("the sandbox's leader address {endpoint} resolved to no socket address");
+        }
+        let mut last_error = None;
+        let mut connected = None;
+        for addr in addrs {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match TcpStream::connect_timeout(&addr, left) {
+                Ok(stream) => {
+                    connected = Some(stream);
+                    break;
                 }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("reaching the sandbox's leader at {endpoint}"));
-                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let mut stream = match connected {
+            Some(stream) => stream,
+            None => {
+                let error = last_error.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "deadline expired before connecting to the sandbox's leader",
+                    )
+                });
+                return Err(error)
+                    .with_context(|| format!("reaching the sandbox's leader at {endpoint}"));
             }
         };
         let _ = stream.set_nodelay(true);
@@ -690,7 +716,7 @@ mod tests {
             let diag = scope.spawn(move || {
                 let mut diagnosed = 0_usize;
                 while !diag_done.load(Ordering::Relaxed) {
-                    let (standings, silent) = diag_leader.diagnose();
+                    let (standings, silent) = diag_leader.diagnose(Duration::from_secs(5));
                     assert!(silent.is_empty(), "member went silent during framing test");
                     assert_eq!(standings.len(), 1);
                     diagnosed += 1;

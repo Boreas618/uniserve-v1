@@ -1,20 +1,17 @@
 //! Host-program hot-swap orchestration (`ApplyProgram`, `ProgramReady`, `Instances`, and
 //! undo-program retention) separated from general telemetry and daemon reporting.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Result;
-use crossbeam_channel::Sender;
 use proto::request::wire;
 
 use super::MainProcess;
-use super::jobs::{Job, Lane};
+use super::jobs::{FnJob, Lane};
 use super::reports::starting;
 use crate::executor::messages::RankOperation;
-use crate::process::ingress::{chat, handlers, router};
-use crate::process::topology::binding::WeightBinding;
+use crate::process::ingress::{handlers, router};
 use crate::process::updates::generation;
-use crate::scheduler::Message;
 
 /// What a program's modules take, as `MainProcess::apply_program` classifies them: a swap at the
 /// next step boundary of the program prepared beside serving, or a generation with the modules
@@ -167,21 +164,92 @@ impl MainProcess {
             return self.install_program(front, id, kept);
         }
 
-        self.dispatch(PrepareProgramJob {
-            front,
-            id,
-            binding,
-            schedulers,
-            router,
-            pooled,
-            chat,
-            serving,
-            target,
-            handed,
-            store,
-            egress,
-            probing,
-        });
+        self.dispatch(FnJob::new(
+            Lane::Detached("work"),
+            move || -> Result<Program> {
+                let installing = std::time::Instant::now();
+                let builtins = crate::modules::installed(&target.0, handed.0.as_ref())?;
+                let module = target
+                    .1
+                    .as_ref()
+                    .map(|package| crate::modules::installed(package, handed.1.as_ref()))
+                    .transpose()?;
+                service::logging::phase("install", installing);
+                let device_probes = |builtins, pkg| {
+                    probing.as_ref().map_or_else(
+                        || crate::probes::Probing::device_points(builtins, pkg, &store, &egress),
+                        |probing| probing.device(builtins, pkg),
+                    )
+                };
+                let alike = service::logging::timed("alike", || -> weights::Result<bool> {
+                    if device_probes(&serving.0, serving.1.as_ref())
+                        != device_probes(&target.0, target.1.as_ref())
+                    {
+                        return Ok(false);
+                    }
+                    crate::modules::computes_alike(
+                        (&serving.0, serving.1.as_ref()),
+                        (&target.0, target.1.as_ref()),
+                    )
+                })?;
+                // Read the modules back after `computes_alike` so any on-demand slice digest is
+                // carried in `Built` when handing the compiled module to sibling processes.
+                let built = (
+                    crate::modules::module(&target.0)
+                        .map(|cached| crate::modules::Built::of(&cached))
+                        .unwrap_or_else(|_| crate::modules::Built::of(&builtins)),
+                    match (&target.1, &module) {
+                        (Some(package), Some(loaded)) => Some(
+                            crate::modules::module(package)
+                                .map(|cached| crate::modules::Built::of(&cached))
+                                .unwrap_or_else(|_| crate::modules::Built::of(loaded)),
+                        ),
+                        _ => None,
+                    },
+                );
+                if !alike {
+                    return Ok(Program::Generation(built));
+                }
+
+                // The target's host programs are instantiated, and so validated, before any
+                // serving state changes: every scheduler's schedule, the router's registry and
+                // the handlers the next calls take.
+                let checking = std::time::Instant::now();
+                if schedulers.is_empty() {
+                    crate::scheduler::Scheduler::check_schedule(&builtins, module.as_ref())
+                        .map_err(|fault| anyhow::anyhow!("the program's schedule: {fault}"))?;
+                }
+                let instances = Instances::prepare(
+                    (&schedulers, &router, pooled),
+                    (&target.0, target.1.as_ref()),
+                    (&builtins, module.as_ref()),
+                    (&store, &egress, probing.as_ref()),
+                )?;
+                chat.check_processor(&builtins, module.as_ref())
+                    .map_err(|error| anyhow::anyhow!("the program's processor: {error}"))?;
+                service::logging::phase("check", checking);
+                service::logging::timed("peers", || {
+                    binding.on_peers(&RankOperation::ServeProbes {
+                        builtins: target.0.clone(),
+                        package: target.1.clone(),
+                        built: Box::new(built.clone()),
+                    })
+                })?;
+                Ok(Program::Swap(Box::new(ProgramReady {
+                    target: target.clone(),
+                    schedule: (builtins, module),
+                    built,
+                    instances,
+                })))
+            },
+            move |prepared, proc| match prepared {
+                Ok(Program::Swap(program)) => proc.install_program(front, id, program),
+                Ok(Program::Generation(built)) => {
+                    proc.operated(front, id, Ok(Some(program_applied(false, built))));
+                }
+                Err(error) => proc.operated(front, id, Err(error)),
+            },
+        ));
     }
 
     /// Prepares `replaced`, the program a swap just replaced, again beside serving, and keeps it
@@ -204,219 +272,50 @@ impl MainProcess {
             Arc::clone(&self.links.egress_relay) as Arc<dyn registry::Egress>;
         let router = Arc::clone(&self.services.router);
         let pooled = self.services.handlers.idle();
-        self.dispatch(KeepProgramJob {
-            changes,
-            replaced,
-            schedulers,
-            router,
-            pooled,
-            store,
-            egress,
-            probing,
-        });
-    }
-}
-
-/// Builds, compares, and instantiates candidate host program modules beside serving for
-/// `ApplyProgram`.
-struct PrepareProgramJob {
-    front: usize,
-    id: u64,
-    binding: Arc<WeightBinding>,
-    schedulers: Vec<Sender<Message>>,
-    router: Arc<Mutex<router::Router>>,
-    pooled: usize,
-    chat: Arc<chat::ChatEngine>,
-    serving: (proto::config::Package, Option<proto::config::Package>),
-    target: (proto::config::Package, Option<proto::config::Package>),
-    handed: (Option<crate::modules::Built>, Option<crate::modules::Built>),
-    store: Arc<crate::stats::Store>,
-    egress: Arc<dyn registry::Egress>,
-    probing: Option<Arc<crate::probes::Probing>>,
-}
-
-impl Job for PrepareProgramJob {
-    type Output = (usize, u64, Result<Program>);
-
-    fn lane(&self) -> Lane {
-        Lane::Detached("work")
-    }
-
-    fn run(self) -> Self::Output {
-        let Self {
-            front,
-            id,
-            binding,
-            schedulers,
-            router,
-            pooled,
-            chat,
-            serving,
-            target,
-            handed,
-            store,
-            egress,
-            probing,
-        } = self;
-        let prepared = (|| -> Result<Program> {
-            let installing = std::time::Instant::now();
-            let builtins = crate::modules::installed(&target.0, handed.0.as_ref())?;
-            let module = target
-                .1
-                .as_ref()
-                .map(|package| crate::modules::installed(package, handed.1.as_ref()))
-                .transpose()?;
-            service::logging::phase("install", installing);
-            let device_probes = |builtins, pkg| {
-                probing.as_ref().map_or_else(
-                    || crate::probes::Probing::device_points(builtins, pkg, &store, &egress),
-                    |probing| probing.device(builtins, pkg),
-                )
-            };
-            let alike = service::logging::timed("alike", || -> weights::Result<bool> {
-                if device_probes(&serving.0, serving.1.as_ref())
-                    != device_probes(&target.0, target.1.as_ref())
-                {
-                    return Ok(false);
+        self.dispatch(FnJob::new(
+            Lane::Detached("work"),
+            move || {
+                let kept = (|| -> Result<ProgramReady> {
+                    let builtins = crate::modules::module(&replaced.0)?;
+                    let module = replaced
+                        .1
+                        .as_ref()
+                        .map(crate::modules::module)
+                        .transpose()?;
+                    let built = (
+                        crate::modules::Built::of(&builtins),
+                        module.as_ref().map(crate::modules::Built::of),
+                    );
+                    let instances = Instances::prepare(
+                        (&schedulers, &router, pooled),
+                        (&replaced.0, replaced.1.as_ref()),
+                        (&builtins, module.as_ref()),
+                        (&store, &egress, probing.as_ref()),
+                    )?;
+                    Ok(ProgramReady {
+                        target: replaced,
+                        schedule: (builtins, module),
+                        built,
+                        instances,
+                    })
+                })();
+                match kept {
+                    Ok(kept) => Some(Box::new(kept)),
+                    Err(error) => {
+                        tracing::warn!(
+                            "the replaced program is not kept for a swap back: {error:#}"
+                        );
+                        None
+                    }
                 }
-                crate::modules::computes_alike(
-                    (&serving.0, serving.1.as_ref()),
-                    (&target.0, target.1.as_ref()),
-                )
-            })?;
-            // Read the modules back after `computes_alike` so any on-demand slice digest is
-            // carried in `Built` when handing the compiled module to sibling processes.
-            let built = (
-                crate::modules::module(&target.0)
-                    .map(|cached| crate::modules::Built::of(&cached))
-                    .unwrap_or_else(|_| crate::modules::Built::of(&builtins)),
-                match (&target.1, &module) {
-                    (Some(package), Some(loaded)) => Some(
-                        crate::modules::module(package)
-                            .map(|cached| crate::modules::Built::of(&cached))
-                            .unwrap_or_else(|_| crate::modules::Built::of(loaded)),
-                    ),
-                    _ => None,
-                },
-            );
-            if !alike {
-                return Ok(Program::Generation(built));
-            }
-
-            // The target's host programs are instantiated, and so validated, before any serving
-            // state changes: every scheduler's schedule, the router's registry and the handlers
-            // the next calls take.
-            let checking = std::time::Instant::now();
-            if schedulers.is_empty() {
-                crate::scheduler::Scheduler::check_schedule(&builtins, module.as_ref())
-                    .map_err(|fault| anyhow::anyhow!("the program's schedule: {fault}"))?;
-            }
-            let instances = Instances::prepare(
-                (&schedulers, &router, pooled),
-                (&target.0, target.1.as_ref()),
-                (&builtins, module.as_ref()),
-                (&store, &egress, probing.as_ref()),
-            )?;
-            chat.check_processor(&builtins, module.as_ref())
-                .map_err(|error| anyhow::anyhow!("the program's processor: {error}"))?;
-            service::logging::phase("check", checking);
-            service::logging::timed("peers", || {
-                binding.on_peers(&RankOperation::ServeProbes {
-                    builtins: target.0.clone(),
-                    package: target.1.clone(),
-                    built: Box::new(built.clone()),
-                })
-            })?;
-            Ok(Program::Swap(Box::new(ProgramReady {
-                target: target.clone(),
-                schedule: (builtins, module),
-                built,
-                instances,
-            })))
-        })();
-        (front, id, prepared)
-    }
-
-    fn finish((front, id, prepared): Self::Output, proc: &mut MainProcess) {
-        match prepared {
-            Ok(Program::Swap(program)) => proc.install_program(front, id, program),
-            Ok(Program::Generation(built)) => {
-                proc.operated(front, id, Ok(Some(program_applied(false, built))));
-            }
-            Err(error) => proc.operated(front, id, Err(error)),
-        }
-    }
-}
-
-/// Re-instantiates a replaced program beside serving so an undo/restore can swap back at the next
-/// step if no newer change intervened.
-struct KeepProgramJob {
-    changes: u64,
-    replaced: (proto::config::Package, Option<proto::config::Package>),
-    schedulers: Vec<Sender<Message>>,
-    router: Arc<Mutex<router::Router>>,
-    pooled: usize,
-    store: Arc<crate::stats::Store>,
-    egress: Arc<dyn registry::Egress>,
-    probing: Option<Arc<crate::probes::Probing>>,
-}
-
-impl Job for KeepProgramJob {
-    type Output = (u64, Option<Box<ProgramReady>>);
-
-    fn lane(&self) -> Lane {
-        Lane::Detached("work")
-    }
-
-    fn run(self) -> Self::Output {
-        let Self {
-            changes,
-            replaced,
-            schedulers,
-            router,
-            pooled,
-            store,
-            egress,
-            probing,
-        } = self;
-        let kept = (|| -> Result<ProgramReady> {
-            let builtins = crate::modules::module(&replaced.0)?;
-            let module = replaced
-                .1
-                .as_ref()
-                .map(crate::modules::module)
-                .transpose()?;
-            let built = (
-                crate::modules::Built::of(&builtins),
-                module.as_ref().map(crate::modules::Built::of),
-            );
-            let instances = Instances::prepare(
-                (&schedulers, &router, pooled),
-                (&replaced.0, replaced.1.as_ref()),
-                (&builtins, module.as_ref()),
-                (&store, &egress, probing.as_ref()),
-            )?;
-            Ok(ProgramReady {
-                target: replaced,
-                schedule: (builtins, module),
-                built,
-                instances,
-            })
-        })();
-        match kept {
-            Ok(kept) => (changes, Some(Box::new(kept))),
-            Err(error) => {
-                tracing::warn!("the replaced program is not kept for a swap back: {error:#}");
-                (changes, None)
-            }
-        }
-    }
-
-    fn finish((changes, program): Self::Output, proc: &mut MainProcess) {
-        // A program kept is the swapped one's alternative only while nothing changed since.
-        if changes == proc.generations.changes {
-            proc.generations.kept_program = program;
-        }
+            },
+            move |program, proc| {
+                // A program kept is the swapped one's alternative only while nothing changed since.
+                if changes == proc.generations.changes {
+                    proc.generations.kept_program = program;
+                }
+            },
+        ));
     }
 }
 
