@@ -73,6 +73,7 @@ impl ArenaState for Layout {
         arena: u32,
         bytes: u64,
         _pages: &[(u64, u64)],
+        _granularity: u64,
         held: impl IntoIterator<Item = Page>,
     ) -> Self {
         Self::new(arena, bytes, held)

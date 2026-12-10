@@ -5,10 +5,11 @@ use hlse::allocator::{Allocator, Arena, Demand, Location, Medium, Page, Room, Va
 use hlse::request::{Request, RequestId};
 use hlse_testing::{Base, Record};
 
-use super::{SLAB, Slabs};
+use super::Slabs;
 
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
+const SLAB: u64 = 2 * MIB;
 
 /// A base whose host has one device arena of `slabs` slabs.
 fn base(slabs: u64) -> Base {
@@ -18,6 +19,7 @@ fn base(slabs: u64) -> Base {
         medium: Medium::Device,
         bytes: slabs * SLAB,
         pages: Vec::new(),
+        granularity: SLAB,
     });
     base
 }
@@ -366,6 +368,7 @@ fn an_arena_that_grew_is_placed_in_past_its_earlier_end() {
         medium: Medium::Device,
         bytes: 4 * SLAB,
         pages: Vec::new(),
+        granularity: SLAB,
     });
     let grown =
         base.run(|| slabs.allocate(&[demand(1, 0, 2 * MIB, 64), demand(1, 0, 2 * MIB, 64)]));
@@ -404,6 +407,7 @@ fn an_arena_that_ends_before_held_pages_places_nothing_past_its_end() {
         medium: Medium::Device,
         bytes: 2 * SLAB,
         pages: Vec::new(),
+        granularity: SLAB,
     });
     let bounded: Vec<Demand> = (0..20).map(|_| demand(2, 0, kv, 64)).collect();
     let offsets = base.run(|| slabs.allocate(&bounded));
@@ -419,6 +423,7 @@ fn an_arena_that_ends_before_held_pages_places_nothing_past_its_end() {
         medium: Medium::Device,
         bytes: 4 * SLAB,
         pages: Vec::new(),
+        granularity: SLAB,
     });
     let offsets = base.run(|| slabs.allocate(&[demand(3, 0, kv, 64)]));
     assert_eq!(offsets, [Some(3 * SLAB + kv)]);
@@ -502,6 +507,7 @@ fn celled(cells: u64) -> Base {
         medium: Medium::Device,
         bytes: cells * CELL + 30 * SLAB,
         pages: vec![(KV, 256), (CONV, 256), (CHECKPOINT, 256)],
+        granularity: SLAB,
     });
     base
 }
@@ -919,6 +925,7 @@ fn takeover_rebuilds_runs_at_aligned_slot_size_for_wide_pages() {
         medium: Medium::Device,
         bytes: cells * CELL,
         pages: pages.clone(),
+        granularity: SLAB,
     };
     let state_demand = |request| Demand {
         align: STATE_ALIGN,
@@ -1040,6 +1047,7 @@ fn takeover_disambiguates_multiple_alignments_for_the_same_page_bytes() {
         medium: Medium::Device,
         bytes: 2 * SLAB,
         pages: vec![(BYTES, TIGHT), (BYTES, WIDE)],
+        granularity: SLAB,
     };
     let wide_demand = |request| Demand {
         align: WIDE,
@@ -1102,6 +1110,7 @@ fn evacuate_tail_moves_pages_past_shrunk_bound_below_end() {
         medium: Medium::Device,
         bytes: 4 * CELL,
         pages: pages.clone(),
+        granularity: SLAB,
     });
     let mut slabs = Slabs::new(64);
 
@@ -1133,6 +1142,7 @@ fn evacuate_tail_moves_pages_past_shrunk_bound_below_end() {
         medium: Medium::Device,
         bytes: limit_bytes,
         pages,
+        granularity: SLAB,
     });
 
     // Periodic empty `migrate(&[])` evacuates movable pages past `limit_bytes` (highest cells
@@ -1185,6 +1195,7 @@ fn evacuate_tail_past_bound_does_not_inflate_closing_room() {
         medium: Medium::Device,
         bytes: 3 * CELL,
         pages: pages.clone(),
+        granularity: SLAB,
     });
     let mut slabs = Slabs::new(64);
 
@@ -1210,6 +1221,7 @@ fn evacuate_tail_past_bound_does_not_inflate_closing_room() {
         medium: Medium::Device,
         bytes: 2 * CELL,
         pages: pages.clone(),
+        granularity: SLAB,
     });
     let moves = base.run(|| slabs.migrate(&[]));
     assert_eq!(moves.len(), 4);
@@ -1237,6 +1249,7 @@ fn evacuate_tail_past_bound_does_not_inflate_closing_room() {
         medium: Medium::Device,
         bytes: 3 * CELL,
         pages,
+        granularity: SLAB,
     });
     let fits_grown = base.run(|| {
         slabs.room(&[Room {
@@ -1269,6 +1282,7 @@ fn evacuate_tail_breaks_cross_class_deadlock_by_compacting_below_bound() {
         medium: Medium::Device,
         bytes: 3 * CELL,
         pages: pages.clone(),
+        granularity: SLAB,
     });
     let mut slabs = Slabs::new(64);
 
@@ -1312,6 +1326,7 @@ fn evacuate_tail_breaks_cross_class_deadlock_by_compacting_below_bound() {
         medium: Medium::Device,
         bytes: limit_bytes,
         pages,
+        granularity: SLAB,
     });
 
     // Step 1: CHECKPOINT cannot place directly (`avail == 0`), so `evacuate_tail` triggers
@@ -1356,6 +1371,7 @@ fn evacuate_tail_streams_partial_waves_out_of_closing_tail_cell() {
         medium: Medium::Device,
         bytes: 2 * CELL,
         pages: pages.clone(),
+        granularity: SLAB,
     });
     let mut slabs = Slabs::new(64);
 
@@ -1381,6 +1397,7 @@ fn evacuate_tail_streams_partial_waves_out_of_closing_tail_cell() {
         medium: Medium::Device,
         bytes: limit_bytes,
         pages,
+        granularity: SLAB,
     });
 
     let wave1 = base.run(|| slabs.migrate(&[]));
@@ -1414,6 +1431,7 @@ fn evacuate_tail_drains_multiple_cells_within_byte_budget() {
         medium: Medium::Device,
         bytes: 8 * CELL,
         pages: pages.clone(),
+        granularity: SLAB,
     });
     let mut slabs = Slabs::with_copy_budget(64, 512 * MIB);
 
@@ -1439,6 +1457,7 @@ fn evacuate_tail_drains_multiple_cells_within_byte_budget() {
         medium: Medium::Device,
         bytes: limit_bytes,
         pages,
+        granularity: SLAB,
     });
 
     let moves = base.run(|| slabs.migrate(&[]));
@@ -1461,6 +1480,7 @@ fn evacuate_tail_native_respects_mapped_ceiling() {
         medium: Medium::Device,
         bytes: 4 * CELL,
         pages,
+        granularity: SLAB,
     };
     let mut slabs = Slabs::new_native(64, 0, vec![arena]);
 
@@ -1509,4 +1529,54 @@ fn evacuate_tail_native_respects_mapped_ceiling() {
         slabs.migrate_native(&[], 0).is_empty(),
         "no pages may evacuate once mapped <= bound"
     );
+}
+
+/// Cell sizing honors each arena's host-reported [`Arena::granularity`] rather than assuming a
+/// fixed 2 MiB slab, and falls back cleanly when `granularity == 0`.
+#[test]
+fn slabs_honors_dynamic_arena_granularity_and_zero_fallback() {
+    // 4 MiB device granularity: two demands of distinct sizes land at 0 and 4 MiB.
+    let mut base = Base::default();
+    let gran_4m = 4 * MIB;
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 3 * gran_4m,
+        pages: Vec::new(),
+        granularity: gran_4m,
+    });
+    let mut slabs = Slabs::new(64);
+    let placed =
+        base.run(|| slabs.allocate(&[demand(1, 0, 256 * KIB, 64), demand(1, 1, 512 * KIB, 64)]));
+    assert_eq!(placed, vec![Some(0), Some(gran_4m)]);
+
+    // 64 KiB host granularity: two demands of distinct sizes land at 0 and 64 KiB.
+    let mut host_base = Base::default();
+    let gran_64k = 64 * KIB;
+    host_base.arena(Arena {
+        index: 0,
+        medium: Medium::Host,
+        bytes: 4 * gran_64k,
+        pages: Vec::new(),
+        granularity: gran_64k,
+    });
+    let mut host_slabs = Slabs::new(64);
+    let host_placed = host_base
+        .run(|| host_slabs.allocate(&[demand(1, 0, 16 * KIB, 64), demand(1, 1, 32 * KIB, 64)]));
+    assert_eq!(host_placed, vec![Some(0), Some(gran_64k)]);
+
+    // `granularity == 0` with declared pages derives the slab quantum from the largest declared
+    // aligned page size without dividing by zero.
+    let mut unspec = Base::default();
+    unspec.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 4 * MIB,
+        pages: vec![(256 * KIB, 256), (MIB, 256)],
+        granularity: 0,
+    });
+    let mut unspec_slabs = Slabs::new(64);
+    let unspec_placed =
+        unspec.run(|| unspec_slabs.allocate(&[demand(1, 0, 256 * KIB, 64), demand(1, 1, MIB, 64)]));
+    assert_eq!(unspec_placed, vec![Some(0), Some(MIB)]);
 }

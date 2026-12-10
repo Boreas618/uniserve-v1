@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use crate::arena::aligned_size;
 
-use super::{Mirror, SLAB};
+use super::Mirror;
 
 /// The units of `unit` bytes of the run of `size`-byte slots: the fewest, from those `size`
 /// needs, whose bytes it divides to within 1/64.
@@ -18,24 +18,37 @@ pub(super) fn span_of(size: u64, unit: u64) -> usize {
         .unwrap_or(least)
 }
 
-/// The bytes of a cell of an arena whose page sizes are `pages` (`(bytes, align)` each): the
-/// fewest slabs, from those of the largest slot's run ([`span_of`]), whose bytes every slot
-/// (`aligned_size(bytes, align)`) divides to within 1/64; one slab when the base states no page.
-/// Every slot of at most 1/64 of a cell fits any cell, so only the slots larger than that decide,
-/// and a cell of 64 times the largest slot's run fits them all.
-pub(super) fn cell_of(pages: &[(u64, u64)]) -> u64 {
-    let Some(largest) = pages
+/// The bytes of a cell of an arena whose page sizes are `pages` (`(bytes, align)` each) and whose
+/// host-reported backing allocation granularity is `granularity`: the fewest slabs, from those of
+/// the largest slot's run ([`span_of`]), whose bytes every slot (`aligned_size(bytes, align)`)
+/// divides to within 1/64; one slab when the base states no page. Every slot of at most 1/64 of a
+/// cell fits any cell, so only the slots larger than that decide, and a cell of 64 times the
+/// largest slot's run fits them all.
+///
+/// When the host leaves `granularity` unspecified (`0`), falls back to the largest declared
+/// aligned page size, or `arena_bytes.max(1)` when neither granularity nor page sizes are given.
+pub(super) fn cell_of(pages: &[(u64, u64)], granularity: u64, arena_bytes: u64) -> u64 {
+    let largest = pages
         .iter()
         .filter(|&&(bytes, _)| bytes > 0)
         .map(|&(bytes, align)| aligned_size(bytes, align))
-        .max()
-    else {
-        return SLAB;
+        .max();
+
+    let slab = if granularity > 0 {
+        granularity
+    } else if let Some(largest) = largest {
+        largest
+    } else {
+        arena_bytes.max(1)
     };
-    let least = span_of(largest, SLAB);
+
+    let Some(largest) = largest else {
+        return slab;
+    };
+    let least = span_of(largest, slab);
 
     let fits = |span: usize| {
-        let bytes = span as u64 * SLAB;
+        let bytes = span as u64 * slab;
         pages
             .iter()
             .filter(|&&(page_bytes, _)| page_bytes > 0)
@@ -48,7 +61,7 @@ pub(super) fn cell_of(pages: &[(u64, u64)]) -> u64 {
         .find(|&span| fits(span))
         .unwrap_or(least);
 
-    span as u64 * SLAB
+    span as u64 * slab
 }
 
 /// One run of cells side by side holding slots of one size, as its first cell records it.
