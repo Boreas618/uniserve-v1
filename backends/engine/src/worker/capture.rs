@@ -65,7 +65,7 @@ use service::lock;
 
 use crate::batch::BatchOutput;
 use crate::runner::Forward;
-use crate::runner::buckets::Bucket;
+use crate::runner::buckets::{Bucket, PlanLogitsTier, PlanModeClass, PlanTokenTier};
 use crate::runner::graphs::{FirstUses, Graph, Launches, Profiles, RetargetPlan};
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState};
 use crate::worker::queue::Queue;
@@ -89,12 +89,127 @@ pub(crate) type Instances = BTreeMap<usize, Pair>;
 /// captured without another examination.
 pub(crate) type Handed = (Key, Option<Launches>, bool);
 
+/// Native-plan coverage for one runner (mode classes, token-dimension tiers, and logits-dimension
+/// tiers). A bucket is covered once its mode class, token tier, and — when `has_outputs()` — its
+/// logits tier have all been planned on the device.
+#[derive(Default)]
+struct TierSet {
+    modes: BTreeSet<PlanModeClass>,
+    tokens: BTreeSet<PlanTokenTier>,
+    logits: BTreeSet<PlanLogitsTier>,
+}
+
+impl TierSet {
+    fn record(&mut self, bucket: &Bucket) {
+        self.modes.insert(bucket.mode_class());
+        self.tokens.insert(bucket.token_tier());
+        if bucket.mode.has_outputs() {
+            self.logits.insert(bucket.logits_tier());
+        }
+    }
+
+    fn covers(&self, bucket: &Bucket) -> bool {
+        self.modes.contains(&bucket.mode_class())
+            && self.tokens.contains(&bucket.token_tier())
+            && (!bucket.mode.has_outputs() || self.logits.contains(&bucket.logits_tier()))
+    }
+}
+
+/// Per-runner native-plan tier coverage owned by the capture thread across the serving default
+/// instances and any active trial instances (`Change::Model` / `Change::Shapes` with
+/// `force_replan`).
+#[derive(Default)]
+struct PlannedTiers {
+    default: BTreeMap<usize, TierSet>,
+    trial: BTreeMap<(u64, usize), TierSet>,
+}
+
+impl PlannedTiers {
+    fn from_startup(buckets: BTreeSet<Key>) -> Self {
+        let mut tiers = Self::default();
+        for (runner, bucket) in buckets {
+            tiers.record_default(runner, &bucket);
+        }
+        tiers
+    }
+
+    fn begin_trial(&mut self, generation: u64, runner: usize) {
+        self.trial.entry((generation, runner)).or_default();
+    }
+
+    fn record_default(&mut self, runner: usize, bucket: &Bucket) {
+        self.default.entry(runner).or_default().record(bucket);
+    }
+
+    fn covers_default(&self, runner: usize, bucket: &Bucket) -> bool {
+        self.default
+            .get(&runner)
+            .is_some_and(|set| set.covers(bucket))
+    }
+
+    fn record_trial(&mut self, generation: u64, runner: usize, bucket: &Bucket) {
+        self.trial
+            .entry((generation, runner))
+            .or_default()
+            .record(bucket);
+    }
+
+    fn covers_trial(&self, generation: u64, runner: usize, bucket: &Bucket) -> bool {
+        self.trial
+            .get(&(generation, runner))
+            .is_some_and(|set| set.covers(bucket))
+    }
+
+    /// Promotes a committed trial generation's planned tiers for `runner` into `default` (when
+    /// that trial planned under `force_replan`) and clears trial tiers at or below `generation`.
+    fn promote_trial(&mut self, generation: u64, runner: usize) {
+        if let Some(set) = self.trial.remove(&(generation, runner)) {
+            self.default.insert(runner, set);
+        }
+        self.trial
+            .retain(|&(g, r), _| !(r == runner && g <= generation));
+    }
+
+    /// Clears default and prior trial tiers for `runner` when a freshly constructed capture pair
+    /// replaces the runner's instance without a promoted trial pair.
+    fn reset_runner(&mut self, generation: u64, runner: usize) {
+        self.default.remove(&runner);
+        self.trial
+            .retain(|&(g, r), _| !(r == runner && g <= generation));
+    }
+
+    /// Discards trial tiers for a rolled-back or drained generation without disturbing serving
+    /// `default` tiers.
+    fn clear_trial(&mut self, generation: u64) {
+        self.trial.retain(|&(g, _), _| g != generation);
+    }
+
+    fn retain_uncancelled(&mut self, readiness: &Readiness) {
+        self.trial
+            .retain(|&(generation, _), _| !readiness.is_bg_cancelled(generation));
+    }
+}
+
+/// Ensures any waiter blocked on `Readiness` (including `wait_preplans` during `Thread::switch`)
+/// wakes immediately if the capture thread ever unwinds unexpectedly.
+struct ShutdownOnExit(Arc<Readiness>);
+
+impl Drop for ShutdownOnExit {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
 /// A generation's buckets passed to the capture thread.
 pub(crate) struct Work {
     /// The generation the buckets are captured under.
     pub(crate) kernels: Arc<Generation>,
     /// The generation that serves beside it, `None` at warm-up, when no bucket has a graph.
     pub(crate) serving: Option<Arc<Generation>>,
+    /// Independent native-plan representative tiers (`plan_tier_buckets`) walked on the isolated
+    /// planning stream before `Readiness::wait` / `Thread::switch` can settle, ensuring no live
+    /// collective eager forward ever encounters an un-planned shape.
+    pub(crate) preplans: Vec<Key>,
     /// The buckets in the order they are examined.
     pub(crate) buckets: Vec<Handed>,
     /// Pre-planned graph retargets executed concurrently on the background capture pool in MRU
@@ -103,10 +218,6 @@ pub(crate) struct Work {
     /// The forward instances of the shapes the generation prepared, which capture their
     /// runners' buckets in place of the thread's own for this work.
     pub(crate) instances: Instances,
-    /// Runners whose trial `instances` were already promoted into the capture thread's default
-    /// `instances` during an asynchronous `FinishCommit` while this `Work` was still running,
-    /// preserving `force_replan` semantics for any remaining cold buckets.
-    pub(crate) promoted_runners: BTreeSet<usize>,
     /// Whether every bucket is captured again, whatever its examination finds: CUPTI samples
     /// the generation's graphs otherwise than the serving ones.
     pub(crate) recapture: bool,
@@ -275,6 +386,7 @@ impl Capturer {
         let thread = std::thread::Builder::new()
             .name(name)
             .spawn(move || {
+                let _shutdown_on_exit = ShutdownOnExit(Arc::clone(&readiness_thread));
                 // The device's context stays current on the thread, as on its worker's: a native
                 // module reads the device from the runtime.
                 let context = device.map(platform::PrimaryContext::retain);
@@ -296,10 +408,11 @@ impl Capturer {
                 crate::heap::bind();
 
                 // The native kernels whose first use was planned on the device, over the rank's
-                // load and every generation the thread captures, and the buckets planned on the
-                // device: the plans native modules build for a bucket's shapes on its first launch
-                // are built by its planning walk.
-                let (mut used, mut planned) = planned;
+                // load and every generation the thread captures, and the independent shape tiers
+                // planned on the device: the plans native modules build for a bucket's shapes on
+                // its first launch are built by its planning walk.
+                let (mut used, startup_planned) = planned;
+                let mut planned = PlannedTiers::from_startup(startup_planned);
                 let mut trial_instances: BTreeMap<(u64, usize), Pair> = BTreeMap::new();
                 let mut pending_drains: Vec<(u64, std::sync::mpsc::SyncSender<()>)> = Vec::new();
                 let mut deferred_work: VecDeque<Work> = VecDeque::new();
@@ -318,6 +431,7 @@ impl Capturer {
                         &work_rx,
                         &mut deferred_work,
                         &mut trial_instances,
+                        &mut planned,
                         &readiness_thread,
                         &mut pending_drains,
                     );
@@ -578,7 +692,7 @@ fn drain_priority(
         &mut VecDeque<Work>,
     ),
     readiness: &Readiness,
-    (used, planned): (&mut FirstUses, &mut BTreeSet<Key>),
+    (used, planned): (&mut FirstUses, &mut PlannedTiers),
     pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
 ) {
     while let Ok(pjob) = priority_rx.try_recv() {
@@ -606,7 +720,7 @@ fn handle_priority(
     mut current_work: Option<&mut Work>,
     (queue, work_rx, deferred_work): (&Queue, &Receiver<Work>, &mut VecDeque<Work>),
     readiness: &Readiness,
-    (used, planned): (&mut FirstUses, &mut BTreeSet<Key>),
+    (used, planned): (&mut FirstUses, &mut PlannedTiers),
     pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
 ) {
     match job {
@@ -626,6 +740,7 @@ fn handle_priority(
             }
             for action in renews {
                 let runner = action.runner();
+                let is_promote = matches!(action, RenewAction::Promote { .. });
                 let next_pair = match action {
                     RenewAction::Promote {
                         runner,
@@ -638,21 +753,13 @@ fn handle_priority(
                                 current_work
                                     .as_deref_mut()
                                     .filter(|w| w.kernels.number() == generation)
-                                    .and_then(|w| {
-                                        let pair = w.instances.remove(&runner)?;
-                                        w.promoted_runners.insert(runner);
-                                        Some(pair)
-                                    })
+                                    .and_then(|w| w.instances.remove(&runner))
                             })
                             .or_else(|| {
                                 deferred_work
                                     .iter_mut()
                                     .find(|w| w.kernels.number() == generation)
-                                    .and_then(|w| {
-                                        let pair = w.instances.remove(&runner)?;
-                                        w.promoted_runners.insert(runner);
-                                        Some(pair)
-                                    })
+                                    .and_then(|w| w.instances.remove(&runner))
                             });
                         match pair {
                             Some(pair) => {
@@ -674,6 +781,11 @@ fn handle_priority(
                 readiness.clear_trial_instances_up_to(runner, generation);
                 match next_pair {
                     Ok(pair) => {
+                        if is_promote {
+                            planned.promote_trial(generation, runner);
+                        } else {
+                            planned.reset_runner(generation, runner);
+                        }
                         let previous = instances.insert(runner, pair);
                         drop(previous);
                     }
@@ -691,11 +803,13 @@ fn handle_priority(
         }
         PriorityJob::DrainGeneration { generation, done } => {
             trial_instances.retain(|&(g, _), _| g != generation);
+            planned.clear_trial(generation);
             pending_drains.push((generation, done));
             flush_drains(
                 work_rx,
                 deferred_work,
                 trial_instances,
+                planned,
                 readiness,
                 pending_drains,
             );
@@ -806,6 +920,7 @@ fn flush_drains(
     work_rx: &Receiver<Work>,
     deferred_work: &mut VecDeque<Work>,
     trial_instances: &mut BTreeMap<(u64, usize), Pair>,
+    planned: &mut PlannedTiers,
     readiness: &Readiness,
     pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
 ) {
@@ -813,6 +928,7 @@ fn flush_drains(
         return;
     }
     trial_instances.retain(|&(generation, _), _| !readiness.is_bg_cancelled(generation));
+    planned.retain_uncancelled(readiness);
     while let Ok(work) = work_rx.try_recv() {
         let generation = work.kernels.number();
         if !work.cancelled.load(Ordering::Acquire) && !readiness.is_bg_cancelled(generation) {
@@ -842,8 +958,8 @@ fn capture_cold_bucket(
     (capture, planning): (&dyn Forward, &dyn Forward),
     (runner, bucket): &Key,
     (epoch, kernels, serving): (u64, &Arc<Generation>, Option<&Generation>),
-    force_replan: bool,
-    (used, planned): (&mut FirstUses, &mut BTreeSet<Key>),
+    is_trial_replan: bool,
+    (used, planned): (&mut FirstUses, &mut PlannedTiers),
     readiness: &Readiness,
 ) -> Result<ColdCaptureOutcome> {
     let generation = kernels.number();
@@ -858,8 +974,12 @@ fn capture_cold_bucket(
     // a replaced model generation whose kernel keys are no longer in `kernels`.
     graphs.refresh_profile_if_stale(capture, bucket, serving, kernels)?;
     let first = graphs.first_uses(bucket, serving, kernels, used)?;
-    let key = (*runner, bucket.clone());
-    if !first.is_empty() || force_replan || !planned.contains(&key) {
+    let covered = if is_trial_replan {
+        planned.covers_trial(generation, *runner, bucket)
+    } else {
+        planned.covers_default(*runner, bucket)
+    };
+    if !first.is_empty() || !covered {
         if is_cancelled() {
             return Ok(ColdCaptureOutcome::Cancelled);
         }
@@ -867,7 +987,11 @@ fn capture_cold_bucket(
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
         }
-        planned.insert(key);
+        if is_trial_replan {
+            planned.record_trial(generation, *runner, bucket);
+        } else {
+            planned.record_default(*runner, bucket);
+        }
     }
     let plan_time = began.elapsed();
 
@@ -914,6 +1038,177 @@ fn capture_cold_bucket(
     Ok(ColdCaptureOutcome::Captured(Box::new(graph)))
 }
 
+/// Walks `preplans` on the isolated planning stream before `work.retargets`, `work.buckets`,
+/// `Readiness::wait`, or `Thread::switch` can settle, ensuring every independent `(mode, tokens,
+/// logits)` tier of every runner is planned before any live collective eager forward can run under
+/// `work.kernels`. Returns `true` when pre-planning completed cleanly and `false` when cancelled or
+/// failed (after recording the failure on `readiness`).
+#[expect(clippy::too_many_arguments)]
+fn run_preplans(
+    device: Option<DeviceId>,
+    (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
+    work: &mut Work,
+    (queue, priority_rx, work_rx, deferred_work): (
+        &Queue,
+        &Receiver<PriorityJob>,
+        &Receiver<Work>,
+        &mut VecDeque<Work>,
+    ),
+    readiness: &Readiness,
+    (used, planned): (&mut FirstUses, &mut PlannedTiers),
+    pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
+    preplans: Vec<Key>,
+) -> bool {
+    let generation = work.kernels.number();
+    let began = Instant::now();
+
+    // Phase 1: Inspect every tier before mutating `used`. If ANY tier of a runner introduces a
+    // newly loaded native `.so` `Image`, that `.so`'s tactic cache starts empty for ALL tiers of
+    // that runner, so we must plan every tier of that runner (not just the first bucket that
+    // encountered the `Image`).
+    let mut runner_new_native: BTreeSet<usize> = BTreeSet::new();
+    let mut scanned = Vec::with_capacity(preplans.len());
+    for (runner, bucket) in preplans {
+        drain_priority(
+            device,
+            (instances, trial_instances),
+            Some(work),
+            (queue, priority_rx, work_rx, deferred_work),
+            readiness,
+            (used, planned),
+            pending_drains,
+        );
+        if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
+            return false;
+        }
+        let inspected = match work
+            .instances
+            .get(&runner)
+            .or_else(|| instances.get(&runner))
+        {
+            Some((capture, _)) => {
+                let graphs = capture.graphs();
+                let serving = work.serving.as_deref();
+                graphs
+                    .refresh_profile_if_stale(&**capture, &bucket, serving, &work.kernels)
+                    .and_then(|()| graphs.first_uses(&bucket, serving, &work.kernels, used))
+            }
+            None => Err(Error::Invariant(format!(
+                "generation {generation} pre-plan names runner {runner}, and the worker holds {}",
+                instances.len()
+            ))),
+        };
+        match inspected {
+            Ok(first) => {
+                if !first.is_empty() {
+                    runner_new_native.insert(runner);
+                }
+                scanned.push((runner, bucket, first));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    device = ?device,
+                    runner,
+                    %bucket,
+                    generation,
+                    %error,
+                    "a pre-plan tier inspection failed; the generation is not ready"
+                );
+                readiness.fail_preplans(generation, error.to_string());
+                return false;
+            }
+        }
+    }
+
+    // Phase 2: Execute `Graphs::plan` on the isolated planning stream for every tier needing
+    // planning. New native `Image` pointers are only committed into `used` once ALL tiers finish
+    // cleanly so a mid-pass failure or cancellation never poisons a later retry with the same `.so`.
+    let mut pending_used: Vec<Arc<ops::Image>> = Vec::new();
+    let mut new_native_done: BTreeMap<usize, TierSet> = BTreeMap::new();
+    let mut planned_count = 0_usize;
+    let mut total_runs = 0_u64;
+
+    for (runner, bucket, first) in &scanned {
+        drain_priority(
+            device,
+            (instances, trial_instances),
+            Some(work),
+            (queue, priority_rx, work_rx, deferred_work),
+            readiness,
+            (used, planned),
+            pending_drains,
+        );
+        if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
+            return false;
+        }
+
+        let is_trial = work.instances.contains_key(runner) && work.force_replan;
+        let new_native = runner_new_native.contains(runner);
+        let needs_plan = if is_trial {
+            !planned.covers_trial(generation, *runner, bucket)
+        } else if new_native {
+            !new_native_done
+                .get(runner)
+                .is_some_and(|set| set.covers(bucket))
+        } else {
+            !first.is_empty() || !planned.covers_default(*runner, bucket)
+        };
+        if !needs_plan {
+            continue;
+        }
+
+        let outcome = match work.instances.get(runner).or_else(|| instances.get(runner)) {
+            Some((_, planning)) => planning.graphs().plan(&**planning, bucket, &work.kernels),
+            None => Err(Error::Invariant(format!(
+                "generation {generation} pre-plan names runner {runner}, and the worker holds {}",
+                instances.len()
+            ))),
+        };
+        match outcome {
+            Ok(cost) => {
+                planned_count += 1;
+                total_runs += cost.planned.runs;
+                if is_trial {
+                    planned.record_trial(generation, *runner, bucket);
+                } else {
+                    planned.record_default(*runner, bucket);
+                }
+                if new_native {
+                    new_native_done.entry(*runner).or_default().record(bucket);
+                }
+                pending_used.extend(first.iter().cloned());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    device = ?device,
+                    runner = *runner,
+                    %bucket,
+                    generation,
+                    %error,
+                    "a pre-plan tier walk failed; the generation is not ready"
+                );
+                readiness.fail_preplans(generation, error.to_string());
+                return false;
+            }
+        }
+    }
+
+    for kernel in &pending_used {
+        used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
+    }
+    tracing::info!(
+        device = ?device,
+        generation,
+        tiers = scanned.len(),
+        planned = planned_count,
+        runs = total_runs,
+        elapsed_ms = began.elapsed().as_secs_f64() * 1e3,
+        "generation pre-plan tiers completed"
+    );
+    readiness.finish_preplans(generation);
+    true
+}
+
 /// Examines, plans and captures each bucket of `work` in order, and hands each result to
 /// the worker. The first failure is passed too, and ends the work: no later bucket of the
 /// generation is examined.
@@ -929,10 +1224,34 @@ fn capture(
     ),
     readiness: &Readiness,
     mut work: Work,
-    (used, planned): (&mut FirstUses, &mut BTreeSet<Key>),
+    (used, planned): (&mut FirstUses, &mut PlannedTiers),
     pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
 ) {
     let generation = work.kernels.number();
+
+    if work.force_replan {
+        for &runner in work.instances.keys() {
+            planned.begin_trial(generation, runner);
+        }
+    }
+
+    // Pre-plan every independent `(mode, tokens, logits)` tier before any retarget, capture,
+    // readiness settlement, or switch can complete for `generation`.
+    if !work.preplans.is_empty() {
+        let preplans = std::mem::take(&mut work.preplans);
+        if !run_preplans(
+            device,
+            (instances, trial_instances),
+            &mut work,
+            (queue, priority_rx, work_rx, deferred_work),
+            readiness,
+            (used, planned),
+            pending_drains,
+            preplans,
+        ) {
+            return;
+        }
+    }
 
     // Process pre-planned kernel-source graph retargets first (hottest MRU buckets first).
     // Service incoming priority requests (on-demand capture, Renew, DrainGeneration) between
@@ -1089,7 +1408,7 @@ fn capture_bucket(
     (capture, planning): (&dyn Forward, &dyn Forward),
     (runner, bucket): (usize, &Bucket),
     (held, examined): (Option<&Launches>, bool),
-    (work, used, planned): (&Work, &mut FirstUses, &mut BTreeSet<Key>),
+    (work, used, planned): (&Work, &mut FirstUses, &mut PlannedTiers),
 ) -> Result<CaptureOutcome> {
     let generation = work.kernels.number();
     let began = Instant::now();
@@ -1105,10 +1424,13 @@ fn capture_bucket(
     let began = Instant::now();
     graphs.refresh_profile_if_stale(capture, bucket, serving, &work.kernels)?;
     let first = graphs.first_uses(bucket, serving, &work.kernels, used)?;
-    let key = (runner, bucket.clone());
-    let own_instances =
-        work.instances.contains_key(&runner) || work.promoted_runners.contains(&runner);
-    if !first.is_empty() || (own_instances && work.force_replan) || !planned.contains(&key) {
+    let is_trial = work.instances.contains_key(&runner) && work.force_replan;
+    let covered = if is_trial {
+        planned.covers_trial(generation, runner, bucket)
+    } else {
+        planned.covers_default(runner, bucket)
+    };
+    if !first.is_empty() || !covered {
         if work.cancelled.load(Ordering::Acquire) {
             return Ok(CaptureOutcome::Cancelled);
         }
@@ -1118,7 +1440,11 @@ fn capture_bucket(
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
         }
-        planned.insert(key);
+        if is_trial {
+            planned.record_trial(generation, runner, bucket);
+        } else {
+            planned.record_default(runner, bucket);
+        }
     }
     let plan_time = began.elapsed();
 
@@ -1191,6 +1517,18 @@ struct CoordinatorInner {
     trial_instance_keys: BTreeSet<(u64, usize)>,
     failed_reasons: BTreeMap<u64, String>,
     waiters: BTreeMap<u64, Vec<Waiter>>,
+    /// Generations whose background `Work::preplans` pass has not yet completed. While a
+    /// generation is present here, `settle_generation` withholds `Ok(())` readiness settlements
+    /// (still delivering `Err` immediately on failure) and `Thread::switch` awaits
+    /// `preplan_waiters` even when `order` is empty.
+    preplans_pending: BTreeSet<u64>,
+    /// Failure reasons recorded specifically when `Work::preplans` fails, so a late
+    /// `Thread::switch(generation)` still refuses to switch even after `preplans_pending` was
+    /// cleared.
+    preplans_failed: BTreeMap<u64, String>,
+    /// Waiters explicitly awaiting completion of `Work::preplans` for a generation (used by
+    /// `Thread::switch` when switching without a prior `ready()` wait, e.g. `order.is_empty()`).
+    preplan_waiters: BTreeMap<u64, Vec<Arc<SubmissionState>>>,
     /// Cold buckets currently queued or capturing asynchronously on the capture thread, mapped to
     /// their admission epoch (deduplicates repeated cold hits in O(1) and prevents stale in-flight
     /// jobs from colliding with fresh captures after a rollback).
@@ -1295,11 +1633,13 @@ impl CoordinatorInner {
         let Some(waiters) = self.waiters.remove(&generation) else {
             return Vec::new();
         };
+        let preplans_pending = self.preplans_pending.contains(&generation);
         let mut settled = Vec::new();
         let mut waiting = Vec::new();
         for (keys, state) in waiters {
             match self.coord.readiness_settled(generation, keys.as_deref()) {
-                Some(Ok(())) => settled.push((state, Ok(()))),
+                Some(Ok(())) if !preplans_pending => settled.push((state, Ok(()))),
+                Some(Ok(())) => waiting.push((keys, state)),
                 Some(Err(())) => {
                     let reason = self
                         .failed_reasons
@@ -1334,19 +1674,31 @@ impl Readiness {
         cancelled: Arc<AtomicBool>,
         trial_runners: &[usize],
     ) -> bool {
-        let mut inner = lock(&self.inner);
-        if !inner.coord.submit_work(generation) {
-            return false;
+        let (admitted, cancelled_preplan_waiters) = {
+            let mut inner = lock(&self.inner);
+            if !inner.coord.submit_work(generation) {
+                inner.preplans_pending.remove(&generation);
+                let waiters = inner
+                    .preplan_waiters
+                    .remove(&generation)
+                    .unwrap_or_default();
+                (false, waiters)
+            } else {
+                inner
+                    .cancel_flags
+                    .entry(generation)
+                    .or_default()
+                    .push(cancelled);
+                for &runner in trial_runners {
+                    inner.trial_instance_keys.insert((generation, runner));
+                }
+                (true, Vec::new())
+            }
+        };
+        for state in cancelled_preplan_waiters {
+            state.finish(Status::Cancelled);
         }
-        inner
-            .cancel_flags
-            .entry(generation)
-            .or_default()
-            .push(cancelled);
-        for &runner in trial_runners {
-            inner.trial_instance_keys.insert((generation, runner));
-        }
-        true
+        admitted
     }
 
     /// Whether the capture thread owns a trial instance pair for `(generation, runner)` that can
@@ -1389,11 +1741,19 @@ impl Readiness {
             inner.cold_evicted.clear();
             inner.cold_notify = None;
             inner.trial_instance_keys.clear();
-            let cancelled_waiters: Vec<Arc<SubmissionState>> = std::mem::take(&mut inner.waiters)
-                .into_values()
-                .flatten()
-                .map(|(_, state)| state)
-                .collect();
+            inner.preplans_pending.clear();
+            inner.preplans_failed.clear();
+            let mut cancelled_waiters: Vec<Arc<SubmissionState>> =
+                std::mem::take(&mut inner.waiters)
+                    .into_values()
+                    .flatten()
+                    .map(|(_, state)| state)
+                    .collect();
+            cancelled_waiters.extend(
+                std::mem::take(&mut inner.preplan_waiters)
+                    .into_values()
+                    .flatten(),
+            );
             let cancelled_cold_waiters: Vec<Arc<SubmissionState>> =
                 std::mem::take(&mut inner.cold_waiters)
                     .into_values()
@@ -1458,6 +1818,14 @@ impl Readiness {
             inner.cold_in_flight.retain(|&(g, _), _| g >= next);
             inner.cold_failed.retain(|&(g, _), _| g >= next);
             inner.trial_instance_keys.retain(|&(g, _)| g >= next);
+            inner.preplans_pending.retain(|&g| g >= next);
+            inner.preplans_failed.retain(|&g, _| g >= next);
+            let old_preplan_gens: Vec<u64> = inner
+                .preplan_waiters
+                .keys()
+                .copied()
+                .filter(|&g| g < next)
+                .collect();
             let dropped_handles: Vec<Result<Option<Graph>>> = old_keys
                 .into_iter()
                 .filter_map(|k| inner.handles.remove(&k))
@@ -1466,11 +1834,16 @@ impl Readiness {
                 .into_iter()
                 .filter_map(|k| inner.cold_handles.remove(&k))
                 .collect();
-            let cancelled_cold_waiters: Vec<Arc<SubmissionState>> = old_cold_waiter_keys
+            let mut cancelled_cold_waiters: Vec<Arc<SubmissionState>> = old_cold_waiter_keys
                 .into_iter()
                 .filter_map(|k| inner.cold_waiters.remove(&k))
                 .flatten()
                 .collect();
+            for g in old_preplan_gens {
+                if let Some(waiters) = inner.preplan_waiters.remove(&g) {
+                    cancelled_cold_waiters.extend(waiters);
+                }
+            }
             (dropped_handles, dropped_cold, cancelled_cold_waiters)
         };
         drop(dropped_handles);
@@ -1514,6 +1887,8 @@ impl Readiness {
             inner.cold_failed.retain(|&(g, _), _| g != generation);
             inner.cold_evicted.retain(|&(g, _)| g != generation);
             inner.trial_instance_keys.retain(|&(g, _)| g != generation);
+            inner.preplans_pending.remove(&generation);
+            inner.preplans_failed.remove(&generation);
             let dropped_handles: Vec<Result<Option<Graph>>> = old_keys
                 .into_iter()
                 .filter_map(|k| inner.handles.remove(&k))
@@ -1522,11 +1897,14 @@ impl Readiness {
                 .into_iter()
                 .filter_map(|k| inner.cold_handles.remove(&k))
                 .collect();
-            let cancelled_cold_waiters: Vec<Arc<SubmissionState>> = old_cold_waiter_keys
+            let mut cancelled_cold_waiters: Vec<Arc<SubmissionState>> = old_cold_waiter_keys
                 .into_iter()
                 .filter_map(|k| inner.cold_waiters.remove(&k))
                 .flatten()
                 .collect();
+            if let Some(waiters) = inner.preplan_waiters.remove(&generation) {
+                cancelled_cold_waiters.extend(waiters);
+            }
             (dropped_handles, dropped_cold, cancelled_cold_waiters)
         };
         drop(dropped_handles);
@@ -2059,11 +2437,26 @@ impl Readiness {
 
     /// The preparation of generation `generation` began: it examines the buckets of `order`, in
     /// that order, the first `fresh` of which have no graph that serves them, and the first
-    /// `foreground` of which form the compact hot set gating `Prepared` and initial switch.
-    pub(crate) fn begin(&self, generation: u64, order: Vec<Key>, fresh: usize, foreground: usize) {
+    /// `foreground` of which form the compact hot set gating `Prepared` and initial switch. When
+    /// `has_preplans` is `true`, `Ok(())` readiness settlements and [`Self::wait_preplans_ready`]
+    /// are gated on completion of `Work::preplans`.
+    pub(crate) fn begin_with_preplans(
+        &self,
+        generation: u64,
+        order: Vec<Key>,
+        fresh: usize,
+        foreground: usize,
+        has_preplans: bool,
+    ) {
         let settled = {
             let mut inner = lock(&self.inner);
             let order_ids: Vec<WorkerKey> = order.iter().map(|k| inner.intern_key(k)).collect();
+            inner.preplans_failed.remove(&generation);
+            if has_preplans {
+                inner.preplans_pending.insert(generation);
+            } else {
+                inner.preplans_pending.remove(&generation);
+            }
             inner
                 .coord
                 .begin_readiness(generation, order_ids, fresh, foreground);
@@ -2071,6 +2464,100 @@ impl Readiness {
             inner.settle_generation(generation)
         };
         finish(settled);
+    }
+
+    /// Marks `Work::preplans` completed for `generation`, waking any [`Self::wait_preplans_ready`]
+    /// callers and settling any readiness waiters that were waiting only on pre-planning.
+    pub(crate) fn finish_preplans(&self, generation: u64) {
+        let (settled, preplan_waiters, failed_reason) = {
+            let mut inner = lock(&self.inner);
+            inner.preplans_pending.remove(&generation);
+            let preplan_waiters = inner
+                .preplan_waiters
+                .remove(&generation)
+                .unwrap_or_default();
+            let failed_reason = inner
+                .preplans_failed
+                .get(&generation)
+                .or_else(|| inner.failed_reasons.get(&generation))
+                .cloned();
+            let settled = inner.settle_generation(generation);
+            (settled, preplan_waiters, failed_reason)
+        };
+        finish(settled);
+        for state in preplan_waiters {
+            match &failed_reason {
+                None => state.finish(Status::Success((BatchOutput::default(), Vec::new()))),
+                Some(reason) => {
+                    let fault: Arc<Fault> = Arc::new(Error::Invalid(reason.clone()));
+                    state.finish(Status::Failed(fault));
+                }
+            }
+        }
+    }
+
+    /// Records a `Work::preplans` failure for `generation`, failing both `preplan_waiters` (even
+    /// for late `Thread::switch` arrivals) and generation readiness `waiters`.
+    pub(crate) fn fail_preplans(&self, generation: u64, reason: String) {
+        let (settled, preplan_waiters, reason) = {
+            let mut inner = lock(&self.inner);
+            let stored = inner
+                .preplans_failed
+                .entry(generation)
+                .or_insert_with(|| reason.clone())
+                .clone();
+            inner.failed_reasons.entry(generation).or_insert(reason);
+            inner.preplans_pending.remove(&generation);
+            let preplan_waiters = inner
+                .preplan_waiters
+                .remove(&generation)
+                .unwrap_or_default();
+            inner.coord.fail_readiness(generation);
+            (inner.settle_generation(generation), preplan_waiters, stored)
+        };
+        finish(settled);
+        for state in preplan_waiters {
+            let fault: Arc<Fault> = Arc::new(Error::Invalid(reason.clone()));
+            state.finish(Status::Failed(fault));
+        }
+    }
+
+    /// Ensures `Work::preplans` for `generation` completed cleanly before switching runners:
+    /// returns immediately when no pre-planning is pending and none failed, blocks on a
+    /// `preplan_waiter` while pre-planning is still running, and surfaces any pre-plan failure or
+    /// cancellation even if it occurred before this call.
+    pub(crate) fn wait_preplans_ready(&self, generation: u64) -> Result<()> {
+        let submission = {
+            let mut inner = lock(&self.inner);
+            if let Some(reason) = inner.preplans_failed.get(&generation) {
+                return Err(Error::Invalid(reason.clone()));
+            }
+            if !inner.preplans_pending.contains(&generation) {
+                return Ok(());
+            }
+            if inner.shut_down
+                || inner.coord.is_retired(generation)
+                || inner.coord.is_bg_cancelled(generation)
+            {
+                return Err(Error::State(
+                    "generation pre-planning was cancelled before switch",
+                ));
+            }
+            let (submission, state) = Submission::pending(SubmissionId(generation));
+            inner
+                .preplan_waiters
+                .entry(generation)
+                .or_default()
+                .push(state);
+            submission
+        };
+        match submission.wait() {
+            Status::Success(_) => Ok(()),
+            Status::Failed(fault) => Err(Error::Invalid(fault.to_string())),
+            Status::Cancelled => Err(Error::State(
+                "generation pre-planning was cancelled before switch",
+            )),
+        }
     }
 
     /// The worker installed the result of `key` for generation `generation`.
@@ -2094,52 +2581,92 @@ impl Readiness {
 
     /// Generation `generation` will not be ready, for `reason`: every wait for it fails.
     pub(crate) fn fail(&self, generation: u64, reason: String) {
-        let settled = {
+        let (settled, preplan_waiters, reason) = {
             let mut inner = lock(&self.inner);
-            inner.failed_reasons.entry(generation).or_insert(reason);
+            let stored = inner
+                .failed_reasons
+                .entry(generation)
+                .or_insert(reason)
+                .clone();
+            inner.preplans_pending.remove(&generation);
+            let preplan_waiters = inner
+                .preplan_waiters
+                .remove(&generation)
+                .unwrap_or_default();
             inner.coord.fail_readiness(generation);
-            inner.settle_generation(generation)
+            (inner.settle_generation(generation), preplan_waiters, stored)
         };
         finish(settled);
+        for state in preplan_waiters {
+            let fault: Arc<Fault> = Arc::new(Error::Invalid(reason.clone()));
+            state.finish(Status::Failed(fault));
+        }
     }
 
     /// Forgets every readiness entry up to `generation`, once its update ended: a later wait for
     /// one of them waits for a preparation that does not come.
     pub(crate) fn forget(&self, generation: u64) {
-        let mut inner = lock(&self.inner);
-        let mut to_forget: BTreeSet<u64> = BTreeSet::new();
-        for i in 0..inner.coord.readiness_order.len() {
-            let g = *inner.coord.readiness_order.key_at(i);
-            if g <= generation {
-                to_forget.insert(g);
+        let cancelled_preplan_waiters = {
+            let mut inner = lock(&self.inner);
+            let mut to_forget: BTreeSet<u64> = BTreeSet::new();
+            for i in 0..inner.coord.readiness_order.len() {
+                let g = *inner.coord.readiness_order.key_at(i);
+                if g <= generation {
+                    to_forget.insert(g);
+                }
             }
-        }
-        for i in 0..inner.coord.readiness_failed.len() {
-            let g = *inner.coord.readiness_failed.key_at(i);
-            if g <= generation {
-                to_forget.insert(g);
+            for i in 0..inner.coord.readiness_failed.len() {
+                let g = *inner.coord.readiness_failed.key_at(i);
+                if g <= generation {
+                    to_forget.insert(g);
+                }
             }
-        }
-        for &g in inner.failed_reasons.keys() {
-            if g <= generation {
-                to_forget.insert(g);
+            for &g in inner.failed_reasons.keys() {
+                if g <= generation {
+                    to_forget.insert(g);
+                }
             }
-        }
-        for &g in inner.waiters.keys() {
-            if g <= generation {
-                to_forget.insert(g);
+            for &g in inner.waiters.keys() {
+                if g <= generation {
+                    to_forget.insert(g);
+                }
             }
+            for &g in &inner.preplans_pending {
+                if g <= generation {
+                    to_forget.insert(g);
+                }
+            }
+            for &g in inner.preplans_failed.keys() {
+                if g <= generation {
+                    to_forget.insert(g);
+                }
+            }
+            for &g in inner.preplan_waiters.keys() {
+                if g <= generation {
+                    to_forget.insert(g);
+                }
+            }
+            let mut cancelled_preplan_waiters = Vec::new();
+            for g in to_forget {
+                inner.coord.forget_readiness(g);
+                inner.failed_reasons.remove(&g);
+                inner.waiters.remove(&g);
+                inner.preplans_pending.remove(&g);
+                inner.preplans_failed.remove(&g);
+                if let Some(waiters) = inner.preplan_waiters.remove(&g) {
+                    cancelled_preplan_waiters.extend(waiters);
+                }
+            }
+            // Retain `generation`'s cancellation flags and cold-failure tombstones so background
+            // cold captures of a newly committed reshaped generation keep running until a
+            // subsequent generation prepares.
+            inner.cancel_flags.retain(|&g, _| g >= generation);
+            inner.cold_failed.retain(|&(g, _), _| g >= generation);
+            cancelled_preplan_waiters
+        };
+        for state in cancelled_preplan_waiters {
+            state.finish(Status::Cancelled);
         }
-        for g in to_forget {
-            inner.coord.forget_readiness(g);
-            inner.failed_reasons.remove(&g);
-            inner.waiters.remove(&g);
-        }
-        // Retain `generation`'s cancellation flags and cold-failure tombstones so background cold
-        // captures of a newly committed reshaped generation keep running until a subsequent
-        // generation prepares.
-        inner.cancel_flags.retain(|&g, _| g >= generation);
-        inner.cold_failed.retain(|&(g, _), _| g >= generation);
     }
 
     /// The buckets generation `generation` examines, in order, and how many of the first of
@@ -2238,8 +2765,8 @@ mod tests {
 
         let bucket = Bucket::decode(4, true);
         let key = (0_usize, bucket);
-        readiness_a.begin(2, vec![key.clone()], 1, 1);
-        readiness_b.begin(2, vec![key.clone()], 1, 1);
+        readiness_a.begin_with_preplans(2, vec![key.clone()], 1, 1, false);
+        readiness_b.begin_with_preplans(2, vec![key.clone()], 1, 1, false);
 
         // Cancellation on slot A never leaks into slot B.
         cap_a
@@ -2263,7 +2790,7 @@ mod tests {
         drop(work_rx);
         drop(priority_rx);
         let readiness = Arc::new(Readiness::default());
-        readiness.begin(7, vec![(0, Bucket::decode(4, true))], 1, 1);
+        readiness.begin_with_preplans(7, vec![(0, Bucket::decode(4, true))], 1, 1, false);
 
         let capturer = Capturer {
             work: Some(work_tx),
@@ -2417,7 +2944,7 @@ mod tests {
         let mut trial_instances = BTreeMap::new();
         let mut current_work: Option<Work> = None;
         let mut used = FirstUses::new();
-        let mut planned = BTreeSet::new();
+        let mut planned = PlannedTiers::default();
         let mut pending_drains = Vec::new();
         let queue = Queue::new(Vec::new());
 
@@ -2429,11 +2956,11 @@ mod tests {
             .send(Work {
                 kernels: Arc::clone(&gen2),
                 serving: Some(Arc::clone(&gen1)),
+                preplans: Vec::new(),
                 buckets: Vec::new(),
                 retargets: Vec::new(),
                 resident: BTreeMap::new(),
                 instances: trial_map,
-                promoted_runners: BTreeSet::new(),
                 recapture: false,
                 force_replan: false,
                 cancelled: Arc::new(AtomicBool::new(false)),
@@ -2562,5 +3089,295 @@ mod tests {
         );
         readiness_bg.ready(1, k4);
         assert!(matches!(pending_b4.wait(), Status::Success(_)));
+    }
+
+    #[test]
+    fn planned_tiers_covers_sibling_modes_isolates_trials_and_promotes_or_clears_cleanly() {
+        use crate::batch::StepMode;
+        use crate::runner::buckets::{Buckets, WarmupProfile, load_plan_buckets};
+
+        let mut all = Vec::new();
+        for rows in [1, 8, 16, 64] {
+            all.push(Bucket::decode(rows, true));
+            all.push(Bucket::decode(rows, false));
+        }
+        for rows in [8, 16, 64] {
+            for tokens in [16, 64, 512, 8192] {
+                if tokens >= rows {
+                    for mode in [
+                        StepMode::PREFILL_WRITE,
+                        StepMode::PREFILL_OUTPUT,
+                        StepMode::PREFILL_GREEDY,
+                        StepMode::PREFILL_SCORED,
+                    ] {
+                        all.push(Bucket::prefill(rows, tokens, mode));
+                    }
+                }
+            }
+        }
+        let ordered: Vec<Bucket> = Buckets::new(all).capture_order().cloned().collect();
+        let startup: BTreeSet<Key> = load_plan_buckets(&ordered, WarmupProfile::Cold)
+            .into_iter()
+            .map(|b| (0usize, b))
+            .collect();
+        assert!(startup.len() < ordered.len());
+
+        // Startup `load_plan_buckets` seeding must cover EVERY bucket (including all uncaptured
+        // sibling modes and intermediate prefill tiers like `prefill(16, 512, PREFILL_OUTPUT)`).
+        let mut tiers = PlannedTiers::from_startup(startup);
+        for bucket in &ordered {
+            assert!(
+                tiers.covers_default(0, bucket),
+                "startup PlannedTiers must cover sibling bucket {bucket}"
+            );
+        }
+
+        // Trial planning stays strictly isolated from serving default tiers.
+        let trial_bucket = Bucket::prefill(8, 1024, StepMode::PREFILL_GREEDY);
+        assert!(!tiers.covers_default(0, &trial_bucket));
+        tiers.begin_trial(2, 0);
+        tiers.record_trial(2, 0, &trial_bucket);
+        assert!(tiers.covers_trial(2, 0, &trial_bucket));
+        assert!(!tiers.covers_default(0, &trial_bucket));
+
+        // Rollback (`clear_trial`) discards trial tiers without touching serving default tiers.
+        tiers.clear_trial(2);
+        assert!(!tiers.covers_trial(2, 0, &trial_bucket));
+        assert!(tiers.covers_default(0, &Bucket::prefill(16, 512, StepMode::PREFILL_OUTPUT)));
+
+        // Commit (`promote_trial`) atomically replaces serving default tiers with gen 3's trial.
+        tiers.begin_trial(3, 0);
+        tiers.record_trial(3, 0, &trial_bucket);
+        tiers.promote_trial(3, 0);
+        assert!(tiers.covers_default(0, &trial_bucket));
+        assert!(!tiers.covers_default(0, &Bucket::prefill(16, 512, StepMode::PREFILL_OUTPUT)));
+
+        // `reset_runner` (fresh `RenewAction::Install`) clears default coverage for that runner.
+        tiers.reset_runner(4, 0);
+        assert!(!tiers.covers_default(0, &trial_bucket));
+    }
+
+    #[test]
+    fn preplans_gate_readiness_and_switch_until_cold_tier_finishes_even_when_order_is_empty() {
+        use std::sync::mpsc;
+
+        use crate::batch::StepMode;
+
+        struct GatedPreplanForward {
+            bucket: Bucket,
+            graphs: crate::runner::graphs::Graphs,
+            entered: mpsc::SyncSender<Bucket>,
+            release: Mutex<mpsc::Receiver<Result<()>>>,
+        }
+        impl Forward for GatedPreplanForward {
+            fn buckets(&self) -> Vec<Bucket> {
+                vec![self.bucket.clone()]
+            }
+            fn forward(&self, bucket: &Bucket) -> Result<Vec<tensor::Tensor>> {
+                let _ = self.entered.send(bucket.clone());
+                lock(&self.release)
+                    .recv()
+                    .unwrap_or_else(|_| Err(Error::State("gate closed")))?;
+                Ok(Vec::new())
+            }
+            fn idle_inputs(&self, _bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
+                columns.fill(0);
+                Ok(())
+            }
+            fn graphs(&self) -> &crate::runner::graphs::Graphs {
+                &self.graphs
+            }
+            fn packages(&self) -> Arc<dyn ops::Packages> {
+                crate::runner::graphs::tests::packages()
+            }
+        }
+
+        let cold_tier = Bucket::prefill(8, 512, StepMode::PREFILL_GREEDY);
+        let gen1 = Arc::new(crate::modules::kernels::generation(1));
+        let gen2 = Arc::new(crate::modules::kernels::generation(2));
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let (plan_entered_tx, _plan_entered_rx) = mpsc::sync_channel(1);
+        let (_plan_release_tx, plan_release_rx) = mpsc::sync_channel(1);
+
+        let mut instances = Instances::new();
+        instances.insert(
+            0,
+            (
+                Box::new(GatedPreplanForward {
+                    bucket: cold_tier.clone(),
+                    graphs: crate::runner::graphs::Graphs::meta(Arc::clone(&gen1), 64),
+                    entered: entered_tx,
+                    release: Mutex::new(release_rx),
+                }),
+                Box::new(GatedPreplanForward {
+                    bucket: cold_tier.clone(),
+                    graphs: crate::runner::graphs::Graphs::meta(Arc::clone(&gen1), 64),
+                    entered: plan_entered_tx,
+                    release: Mutex::new(plan_release_rx),
+                }),
+            ),
+        );
+
+        let readiness = Arc::new(Readiness::default());
+        let queue = Queue::new(Vec::new());
+        let cap = Capturer::spawn(
+            None,
+            instances,
+            1,
+            queue,
+            Arc::clone(&readiness),
+            (FirstUses::new(), BTreeSet::new()),
+        )
+        .expect("capturer starts");
+
+        // `order` is EMPTY (cold-only update), yet `has_preplans = true` MUST keep both
+        // `Readiness::wait` and `Readiness::wait_preplans_ready` gated until `Work::preplans`
+        // finishes inspecting/planning the cold tier.
+        readiness.begin_with_preplans(2, Vec::new(), 0, 0, true);
+        let wait_ready = readiness.wait(2, None);
+        assert!(wait_ready.status().is_none());
+
+        cap.submit(Work {
+            kernels: Arc::clone(&gen2),
+            serving: Some(Arc::clone(&gen1)),
+            preplans: vec![(0, cold_tier.clone())],
+            buckets: Vec::new(),
+            retargets: Vec::new(),
+            instances: Instances::new(),
+            recapture: false,
+            force_replan: false,
+            resident: BTreeMap::new(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
+        .expect("submit work");
+
+        // Deterministic proof: capture thread has entered `run_preplans` for `cold_tier`.
+        assert_eq!(entered_rx.recv().unwrap(), cold_tier);
+        assert!(
+            wait_ready.status().is_none(),
+            "readiness must stay pending while Work::preplans is still executing"
+        );
+
+        // A concurrent `Thread::switch` calling `wait_preplans_ready(2)` must block until release.
+        let (wait_started_tx, wait_started_rx) = mpsc::sync_channel(1);
+        let (wait_done_tx, wait_done_rx) = mpsc::sync_channel(1);
+        let readiness_switch = Arc::clone(&readiness);
+        let switch_thread = std::thread::spawn(move || {
+            wait_started_tx.send(()).unwrap();
+            let res = readiness_switch.wait_preplans_ready(2);
+            let _ = wait_done_tx.send(res);
+        });
+        wait_started_rx.recv().unwrap();
+        assert!(
+            wait_done_rx.try_recv().is_err(),
+            "wait_preplans_ready must not return while cold preplan tier is blocked"
+        );
+
+        // Release the cold preplan tier: both `wait_ready` and `wait_preplans_ready` settle Ok.
+        release_tx.send(Ok(())).unwrap();
+        assert!(matches!(wait_ready.wait(), Status::Success(_)));
+        wait_done_rx
+            .recv()
+            .unwrap()
+            .expect("switch unblocks cleanly");
+        switch_thread.join().unwrap();
+        drop(cap);
+    }
+
+    #[test]
+    fn preplans_failure_refuses_late_switch_and_fails_readiness_waiters() {
+        use crate::batch::StepMode;
+
+        struct FailingPreplanForward {
+            bucket: Bucket,
+            graphs: crate::runner::graphs::Graphs,
+        }
+        impl Forward for FailingPreplanForward {
+            fn buckets(&self) -> Vec<Bucket> {
+                vec![self.bucket.clone()]
+            }
+            fn forward(&self, _bucket: &Bucket) -> Result<Vec<tensor::Tensor>> {
+                Err(Error::Invalid("simulated preplan tier failure".into()))
+            }
+            fn idle_inputs(&self, _bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
+                columns.fill(0);
+                Ok(())
+            }
+            fn graphs(&self) -> &crate::runner::graphs::Graphs {
+                &self.graphs
+            }
+            fn packages(&self) -> Arc<dyn ops::Packages> {
+                crate::runner::graphs::tests::packages()
+            }
+        }
+
+        let cold_tier = Bucket::prefill(8, 512, StepMode::PREFILL_GREEDY);
+        let gen1 = Arc::new(crate::modules::kernels::generation(1));
+        let gen2 = Arc::new(crate::modules::kernels::generation(2));
+
+        let mut instances = Instances::new();
+        instances.insert(
+            0,
+            (
+                Box::new(FailingPreplanForward {
+                    bucket: cold_tier.clone(),
+                    graphs: crate::runner::graphs::Graphs::meta(Arc::clone(&gen1), 64),
+                }),
+                Box::new(FailingPreplanForward {
+                    bucket: cold_tier.clone(),
+                    graphs: crate::runner::graphs::Graphs::meta(Arc::clone(&gen1), 64),
+                }),
+            ),
+        );
+
+        let readiness = Arc::new(Readiness::default());
+        let queue = Queue::new(Vec::new());
+        let cap = Capturer::spawn(
+            None,
+            instances,
+            1,
+            queue,
+            Arc::clone(&readiness),
+            (FirstUses::new(), BTreeSet::new()),
+        )
+        .expect("capturer starts");
+
+        readiness.begin_with_preplans(2, Vec::new(), 0, 0, true);
+        let wait_ready = readiness.wait(2, None);
+        cap.submit(Work {
+            kernels: Arc::clone(&gen2),
+            serving: Some(Arc::clone(&gen1)),
+            preplans: vec![(0, cold_tier)],
+            buckets: Vec::new(),
+            retargets: Vec::new(),
+            instances: Instances::new(),
+            recapture: false,
+            force_replan: false,
+            resident: BTreeMap::new(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
+        .expect("submit work");
+
+        let Status::Failed(fault) = wait_ready.wait() else {
+            panic!("expected preplan failure to fail readiness waiter");
+        };
+        assert!(
+            fault.to_string().contains("simulated preplan tier failure"),
+            "unexpected fault: {fault}"
+        );
+
+        // Even AFTER `preplans_pending` was cleared by failure, a late `wait_preplans_ready(2)`
+        // (simulating `Thread::switch(2)` on an `order.is_empty()` update) MUST still fail.
+        let late_err = readiness
+            .wait_preplans_ready(2)
+            .expect_err("late switch must refuse a generation whose preplans failed");
+        assert!(
+            late_err
+                .to_string()
+                .contains("simulated preplan tier failure"),
+            "unexpected late switch error: {late_err}"
+        );
+        drop(cap);
     }
 }

@@ -874,14 +874,24 @@ impl Runner for ModelRunner {
         self.union.take().map(crate::runner::UnionMember::new)
     }
 
-    /// The runner's forward over `graphs`: the model, the slot state, the cache and the state
-    /// buffers, the content staging and the union's regions are the runner's own, which idle
-    /// inputs address only at their padding rows and pages.
+    /// The runner's forward over `graphs` backed by an independent cloned `PackageModel` (fresh
+    /// Wasm model + `Kernels` stores over the already-cached weights): shares the model's device
+    /// weights and fixed-address slot/cache/state views while never sharing any Wasm store mutex
+    /// with the serving worker thread.
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
-        let shape = self
-            .active
-            .for_capture(Arc::clone(&self.active.model), graphs);
+        let model = self.active.model.clone_instance()?;
+        let shape = self.active.for_capture(model, graphs);
         Ok(Box::new(self.instance(shape)))
+    }
+
+    fn capture_pair(&self, capture: Graphs, planning: Graphs) -> Result<crate::runner::Pair> {
+        // The capture and planning instances run strictly sequentially on one capture thread, so
+        // they share a single isolated `PackageModel` clone that is completely disjoint from the
+        // serving worker's `self.active.model`.
+        let model = self.active.model.clone_instance()?;
+        let capture_runner = self.instance(self.active.for_capture(Arc::clone(&model), capture));
+        let planning_runner = self.instance(self.active.for_capture(model, planning));
+        Ok((Box::new(capture_runner), Box::new(planning_runner)))
     }
 
     /// The forward of a shape of `options` over graphs that hold no device, for the profile run
@@ -904,7 +914,11 @@ impl Runner for ModelRunner {
             return Ok(None);
         };
 
-        let shape = self.shape(options, model, false, |inputs| {
+        // Isolate the off-worker measurement instance's Wasm stores from the serving worker's
+        // `self.active.model` so `Worker::measure`'s `profile_run` never contends on serving
+        // Wasm locks or mutates `Runtime::axes` concurrently with live batches.
+        let isolated = model.clone_instance()?;
+        let shape = self.shape(options, &isolated, false, |inputs| {
             self.active.graphs.measuring(Arc::clone(kernels), inputs)
         })?;
         let storage = self.shape_bytes(&shape)?;
@@ -964,19 +978,37 @@ impl Runner for ModelRunner {
             .map_or(&[], |(_, shape)| shape.config.functions.as_slice())
     }
 
-    /// The forward of the prepared shape over `graphs`, as [`Runner::capturer`] makes the
-    /// serving shape's.
+    /// The forward of the prepared shape over `graphs`, backed by an isolated `PackageModel`
+    /// clone so background capture/planning never contends on the serving worker's Wasm locks.
     fn reshaped_capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
         let Some((_, prepared)) = self.shapes.prepared() else {
             return Err(Error::State("the runner prepares no shape"));
         };
-        let shape = prepared.for_capture(Arc::clone(&prepared.model), graphs);
+        let model = prepared.model.clone_instance()?;
+        let shape = prepared.for_capture(model, graphs);
         Ok(Box::new(self.instance(shape)))
     }
 
-    /// The capture and planning instances of the serving shape computing with `model`, each
-    /// with the runner policy of `model`'s modules: the buckets the capture instance states are
-    /// those that policy captures, or a vision runner's own fixed encoder buckets.
+    fn reshaped_capture_pair(&self) -> Result<(crate::runner::Pair, Vec<Bucket>)> {
+        let Some((_, prepared)) = self.shapes.prepared() else {
+            return Err(Error::State("the runner prepares no shape"));
+        };
+        let model = prepared.model.clone_instance()?;
+        let capture_runner =
+            self.instance(prepared.for_capture(Arc::clone(&model), prepared.graphs.beside()?));
+        let all_buckets = Forward::buckets(&capture_runner);
+        let planning_runner =
+            self.instance(prepared.for_capture(model, prepared.graphs.planning(&all_buckets)?));
+        Ok((
+            (Box::new(capture_runner), Box::new(planning_runner)),
+            all_buckets,
+        ))
+    }
+
+    /// The capture and planning instances of the serving shape computing with an isolated clone of
+    /// `model` (disjoint from the serving instance held by [`Runner::prepare_model`]), each with
+    /// the runner policy of `model`'s modules: the buckets the capture instance states are those
+    /// that policy captures, or a vision runner's own fixed encoder buckets.
     fn instances(
         &self,
         model: &crate::runner::model::Model,
@@ -985,12 +1017,13 @@ impl Runner for ModelRunner {
             return Ok(None);
         };
 
-        let capture: Box<dyn Forward> = self.remodeled(model, self.active.graphs.beside()?)?;
+        let isolated = model.clone_instance()?;
+        let capture: Box<dyn Forward> = self.remodeled(&isolated, self.active.graphs.beside()?)?;
         // The planning region is the runner's standing one, made at the worker's start for the
         // buckets it captures; a model whose buckets outgrow it computes in a shape of its own.
         let captured = Forward::buckets(self);
         let planning: Box<dyn Forward> =
-            self.remodeled(model, self.active.graphs.planning(&captured)?)?;
+            self.remodeled(&isolated, self.active.graphs.planning(&captured)?)?;
         Ok(Some((capture, planning)))
     }
 
