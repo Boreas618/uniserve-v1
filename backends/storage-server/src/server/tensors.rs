@@ -387,7 +387,16 @@ impl Server {
                     Err((ErrorKind::Quota, msg))
                 }
             }
-            Err(ReserveError::Reclaimable(err) | ReserveError::Immediate(err)) => Err(err),
+            Err(ReserveError::Reclaimable(err)) => {
+                if owner != hlse_core::device_storage::WindowOwner::TransferServer {
+                    let shortfall = self.compute_shortfall(caller, location, 0, true, limit);
+                    if shortfall > 0 {
+                        self.request_transfer_context_release(location, shortfall);
+                    }
+                }
+                Err(err)
+            }
+            Err(ReserveError::Immediate(err)) => Err(err),
         }
     }
 
@@ -732,8 +741,12 @@ impl Server {
                 // Zero-shortfall single-epoch KV segment growth arriving behind a transient
                 // measurement window or queue falls through to `ReclaimQueue` FIFO wait (`#334`);
                 // any other non-reclaimable allocation runs immediately and returns the standard
-                // quota refusal if it exceeds the limit.
+                // quota refusal if it exceeds the limit (while asking an idle Transfer Server to
+                // release its primary context so subsequent grows see the reclaimed headroom).
                 if shortfall > 0 || !self.must_queue_on(location_id, owner) {
+                    if shortfall > 0 {
+                        self.request_transfer_context_release(location_id, shortfall);
+                    }
                     return self.try_allocate_immediate(
                         (id, request),
                         location,

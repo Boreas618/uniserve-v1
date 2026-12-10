@@ -359,7 +359,7 @@ impl Window {
                 let moved = |before: Option<u64>, after: Option<u64>| {
                     before
                         .zip(after)
-                        .map(|(before, after)| after.wrapping_sub(before))
+                        .map(|(before, after)| counter_delta(before, after))
                 };
                 Ok((
                     gpu,
@@ -460,6 +460,33 @@ pub fn record(
     }
     measured.calibration.write(output)?;
     Ok(Verdict::Recorded { copy_ms })
+}
+
+/// Byte delta between two consecutive NVML traffic counter readings.
+///
+/// NVML exposes `NVML_FI_DEV_PCIE_COUNT_{TX,RX}_BYTES` as a 32-bit unsigned hardware counter
+/// zero-extended into `u64`, whereas NVLink throughput counters are 64-bit. A naive 64-bit
+/// `after.wrapping_sub(before)` turns a 32-bit rollover (e.g. `0xFFFF_FE00 -> 0x0006_05A8`) into
+/// `0xFFFF_FFFF_0006_07A8` (~18.4 EB).
+///
+/// - When `after >= before`, returns the exact difference `after - before`.
+/// - When `after < before` and both readings fit in `u32`, computes the 32-bit modular difference
+///   `wrapped = after32.wrapping_sub(before32)`; if `wrapped <= u32::MAX / 2` (half-modulus
+///   wraparound disambiguation), returns `wrapped` as the true rollover delta, otherwise saturates
+///   to `0` (counter reset or non-monotonic backwards jitter).
+/// - When `after < before` and either reading exceeds `u32::MAX`, saturates to `0` via
+///   `saturating_sub`.
+fn counter_delta(before: u64, after: u64) -> u64 {
+    if after >= before {
+        return after - before;
+    }
+    if let (Ok(before32), Ok(after32)) = (u32::try_from(before), u32::try_from(after)) {
+        let wrapped = after32.wrapping_sub(before32);
+        if wrapped <= u32::MAX / 2 {
+            return u64::from(wrapped);
+        }
+    }
+    after.saturating_sub(before)
 }
 
 fn millis(duration: Duration) -> u64 {
@@ -771,5 +798,132 @@ mod tests {
             Duration::from_millis(2 * 9 * (81 + 256))
         );
         assert!(bound(4, 8, chunk, 5) > bound(4, 8, chunk, 0));
+    }
+
+    #[test]
+    fn counter_delta_handles_32bit_pcie_wraparound_and_resets() {
+        // Normal monotonic increases (both 32-bit and 64-bit).
+        assert_eq!(counter_delta(100, 350), 250);
+        assert_eq!(counter_delta(1 << 40, (1 << 40) + LIMIT), LIMIT);
+
+        // 32-bit NVML PCIe counter rollover (`0xFFFF_FE00 -> 0x0006_05A8`), where naive
+        // 64-bit `wrapping_sub` yielded `18_446_744_069_414_979_496`.
+        let before = 0xFFFF_FE00_u64;
+        let after = 0x0006_05A8_u64;
+        assert_eq!(after.wrapping_sub(before), 18_446_744_069_414_979_496_u64);
+        assert_eq!(counter_delta(before, after), 395_176_u64);
+
+        // Busy traffic crossing the 32-bit boundary still reports the true rolled-over delta.
+        assert_eq!(counter_delta(0xFFFF_0000, 0x0100_0000), 0x0101_0000);
+
+        // Small backwards jitter or mid-range reset saturates cleanly to 0 instead of ~4 GiB.
+        assert_eq!(counter_delta(100_000_000, 99_999_000), 0);
+        assert_eq!(counter_delta(100_000_000, 0), 0);
+
+        // 64-bit counter reset or non-monotonic drop saturates cleanly to 0 instead of ~18.4 EB.
+        assert_eq!(counter_delta(1 << 40, 0), 0);
+        assert_eq!(counter_delta((1 << 40) + 512, 1 << 40), 0);
+    }
+
+    /// A 32-bit NVML PCIe counter rolling past `u32::MAX` with quiet traffic (`< LIMIT`) must
+    /// record the calibration cleanly instead of underflowing to ~18.4 EB, while busy traffic
+    /// crossing the same 32-bit rollover still blocks the recording.
+    #[test]
+    fn a_32bit_pcie_rollover_during_quiet_window_records_calibration() {
+        struct RolloverHost {
+            readings: RefCell<VecDeque<Traffic>>,
+            measuring: Cell<bool>,
+        }
+
+        impl Monitor for RolloverHost {
+            fn traffic(&self, _gpu: DeviceUuid) -> Result<Traffic, Error> {
+                Ok(self.readings.borrow_mut().pop_front().unwrap_or_default())
+            }
+
+            fn utilization_samples(
+                &self,
+                _gpu: DeviceUuid,
+                since: SystemTime,
+            ) -> Result<Vec<UtilizationSample>, Error> {
+                let sample = |after_ms: u64| UtilizationSample {
+                    taken: since + Duration::from_millis(after_ms),
+                    percent: 0,
+                };
+                Ok(if self.measuring.get() {
+                    vec![sample(100), sample(267)]
+                } else {
+                    vec![sample(100)]
+                })
+            }
+
+            fn free(&self, _gpu: DeviceUuid) -> Result<u64, Error> {
+                Ok(80 << 30)
+            }
+        }
+
+        use std::collections::VecDeque;
+
+        // Quiet 32-bit rollover in the after window (`395_176 B < LIMIT`): calibration recorded.
+        let quiet_host = RolloverHost {
+            readings: RefCell::new(VecDeque::from([
+                Traffic {
+                    pcie_rx: Some(0xFFFF_0000),
+                    ..Traffic::default()
+                },
+                Traffic {
+                    pcie_rx: Some(0xFFFF_1000),
+                    ..Traffic::default()
+                },
+                Traffic {
+                    pcie_rx: Some(0xFFFF_FE00),
+                    ..Traffic::default()
+                },
+                Traffic {
+                    pcie_rx: Some(0x0006_05A8),
+                    ..Traffic::default()
+                },
+            ])),
+            measuring: Cell::new(false),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("transfer-calibration.json");
+        let verdict = record(&quiet_host, &[TIMED], PER_PATH, &output, |_room| {
+            quiet_host.measuring.set(true);
+            Ok(Measured {
+                calibration: super::super::tests::calibration(),
+                copies: Duration::from_millis(500),
+            })
+        })
+        .unwrap();
+        assert_eq!(verdict, Verdict::Recorded { copy_ms: 500 });
+        assert!(output.exists());
+
+        // Busy 32-bit rollover in the before window (`0x0101_0000 >= LIMIT`): rejected as `Busy`.
+        let busy_host = RolloverHost {
+            readings: RefCell::new(VecDeque::from([
+                Traffic {
+                    pcie_rx: Some(0xFFFF_0000),
+                    ..Traffic::default()
+                },
+                Traffic {
+                    pcie_rx: Some(0x0100_0000),
+                    ..Traffic::default()
+                },
+            ])),
+            measuring: Cell::new(false),
+        };
+        let busy_output = directory.path().join("busy.json");
+        let busy_verdict = record(&busy_host, &[TIMED], PER_PATH, &busy_output, |_room| {
+            panic!("busy rollover host must not be measured")
+        })
+        .unwrap();
+        let Verdict::Busy { blocker } = busy_verdict else {
+            panic!("expected Busy on busy 32-bit rollover, got {busy_verdict:?}");
+        };
+        assert_eq!(
+            (blocker.counter, blocker.side, blocker.reading),
+            (Counter::PcieRx, Side::Before, Some(0x0101_0000))
+        );
+        assert!(!busy_output.exists());
     }
 }

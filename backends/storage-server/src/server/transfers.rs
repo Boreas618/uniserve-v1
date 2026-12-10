@@ -366,6 +366,9 @@ pub(super) struct Transfers {
     pub(super) tasks: BTreeMap<u64, Task>,
     pub(super) next_task: u64,
     pub(super) sessions: BTreeMap<u64, ClientId>,
+    /// GPUs explicitly pinned by each open `Request::OpenSession` (absent only for sessions
+    /// restored across `exec`, which conservatively count as pinning every GPU until closed).
+    session_gpus: BTreeMap<u64, Vec<[u8; 16]>>,
     pub(super) next_session: u64,
     /// The allocations the connected Transfer Server was given.
     given: BTreeSet<Allocation>,
@@ -468,6 +471,7 @@ impl Transfers {
             tasks: BTreeMap::new(),
             next_task: 1,
             sessions: BTreeMap::new(),
+            session_gpus: BTreeMap::new(),
             next_session: 1,
             given: BTreeSet::new(),
             given_version: 0,
@@ -702,6 +706,7 @@ impl Server {
                 let session = self.transfers.next_session;
                 self.transfers.next_session += 1;
                 self.transfers.sessions.insert(session, id);
+                self.transfers.session_gpus.insert(session, gpus.clone());
                 self.connections.push_event(
                     transfer,
                     Event::Session {
@@ -1886,8 +1891,20 @@ impl Server {
         self.settle_revocations();
     }
 
+    /// Whether any open explicit `Request::OpenSession` currently pins `gpu` (or an exec-restored
+    /// session whose GPU set was not snapshotted is still open).
+    pub(super) fn transfer_session_pins_gpu(&self, gpu: [u8; 16]) -> bool {
+        self.transfers.sessions.keys().any(|session| {
+            self.transfers
+                .session_gpus
+                .get(session)
+                .is_none_or(|gpus| gpus.contains(&gpu))
+        })
+    }
+
     fn close_transfer(&mut self, session: u64) {
         self.transfers.sessions.remove(&session);
+        self.transfers.session_gpus.remove(&session);
         if let Some(transfer) = self.transfers.client {
             self.connections.push_event(
                 transfer,
@@ -1948,6 +1965,7 @@ impl Server {
         self.transfers.releasing.clear();
         self.transfers.calibration.clear_on_disconnect();
         self.transfers.sessions.clear();
+        self.transfers.session_gpus.clear();
         // The process may still copy until it has exited: it is ended, and its tasks end
         // once it has, so no submitter reads a destination or reuses a source a copy of
         // theirs still touches.
