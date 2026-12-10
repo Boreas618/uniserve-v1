@@ -72,12 +72,28 @@ struct State {
     next: u64,
     pending: VecDeque<Entry>,
     in_flight: Option<InFlight>,
+    /// Set by [`Queue::begin_close`] to reject new submissions and drain queued/parked jobs while
+    /// keeping idle workers parked inside [`Queue::next`] until [`Queue::finish_close`] sets
+    /// `closed = true`.
+    closing: bool,
     closed: bool,
     /// The remainders of jobs whose work runs on another thread, each under its [`ParkKey`],
     /// with the job's first turn as it was in flight: the job stays in flight until its work ended.
     parked: Vec<(ParkKey, Entry, InFlight)>,
     /// Keys whose off-thread work ended before their remainder was held aside.
     resumed: Vec<ParkKey>,
+}
+
+/// Atomic snapshot returned by [`Queue::begin_close`] under the queue mutex so multi-rank shutdown
+/// observes in-flight execution and cancelled batches with zero TOCTOU window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CloseReport {
+    /// Whether the worker held an active in-flight turn (running turn or parked off-thread work)
+    /// when closure began.
+    pub(crate) in_flight: bool,
+    /// Whether beginning closure cancelled at least one pending or parked batch execution turn
+    /// (`Job::Execute` or `Job::Resume`).
+    pub(crate) cancelled_execute: bool,
 }
 
 /// One job in the queue, with the completion its submitter waits on.
@@ -230,6 +246,7 @@ impl Queue {
                 next: 0,
                 pending: VecDeque::new(),
                 in_flight: None,
+                closing: false,
                 closed: false,
                 parked: Vec::new(),
                 resumed: Vec::new(),
@@ -283,7 +300,7 @@ impl Queue {
         }
 
         let mut state = lock(&self.state);
-        if state.closed {
+        if state.closing || state.closed {
             return Err(Error::State("the worker's queue is closed"));
         }
 
@@ -308,7 +325,9 @@ impl Queue {
         let mut state = lock(&self.state);
 
         loop {
-            if let Some(entry) = state.pending.pop_front() {
+            if !state.closing
+                && let Some(entry) = state.pending.pop_front()
+            {
                 state.in_flight = Some(InFlight::from_job(&entry.job));
                 self.sync_oldest(&state);
                 return Some(entry);
@@ -341,7 +360,7 @@ impl Queue {
             let mut state = lock(&self.state);
             let prev = state.in_flight.take();
 
-            if state.closed {
+            if state.closing || state.closed {
                 self.sync_oldest(&state);
                 drop(state);
                 drop(prev);
@@ -367,7 +386,7 @@ impl Queue {
             let mut state = lock(&self.state);
             let turn = state.in_flight.take();
 
-            if state.closed {
+            if state.closing || state.closed {
                 self.sync_oldest(&state);
                 drop(state);
                 drop(turn);
@@ -408,7 +427,7 @@ impl Queue {
         let mut notify = false;
         let dropped_work = {
             let mut state = lock(&self.state);
-            if state.closed {
+            if state.closing || state.closed {
                 return;
             }
 
@@ -499,16 +518,16 @@ impl Queue {
         lock(&self.state).in_flight.as_ref().map(InFlight::describe)
     }
 
-    /// Closes the queue: no further job is taken, the queued jobs and the batches held aside for
-    /// their host work end as cancelled, and the worker returns once the job in flight ended.
-    ///
-    /// Returns `true` if at least one cancelled pending or parked job was a batch execution turn
-    /// (`Job::Execute` or `Job::Resume`), allowing multi-rank shutdown to detect asymmetric batch
-    /// cancellation when a sibling rank is still in flight inside a collective.
-    pub(crate) fn close(&self) -> bool {
-        let (cancelled, dropped_work): (Vec<Entry>, Vec<InFlight>) = {
+    /// Phase 1 of queue shutdown: marks the queue closing (refusing further submissions),
+    /// atomically records whether work is currently in flight, and drains/cancels all pending and
+    /// parked jobs while keeping `closed == false` so idle workers remain parked inside
+    /// [`Queue::next`] and cannot race into `Thread::retire()` / `Communicator::try_destroy()`
+    /// before the caller runs [`super::Worker::abort_communicators`].
+    pub(crate) fn begin_close(&self) -> CloseReport {
+        let (in_flight, cancelled, dropped_work): (bool, Vec<Entry>, Vec<InFlight>) = {
             let mut state = lock(&self.state);
-            state.closed = true;
+            state.closing = true;
+            let in_flight = state.in_flight.is_some() || !state.parked.is_empty();
             state.resumed.clear();
 
             let mut parked = Vec::with_capacity(state.parked.len());
@@ -519,12 +538,12 @@ impl Queue {
             }
             self.sync_oldest(&state);
             (
+                in_flight,
                 state.pending.drain(..).chain(parked).collect(),
                 dropped_work,
             )
         };
         drop(dropped_work);
-        self.ready.notify_all();
 
         let mut cancelled_execute = false;
         for entry in cancelled {
@@ -533,7 +552,33 @@ impl Queue {
             }
             entry.submission.finish(Status::Cancelled);
         }
-        cancelled_execute
+        CloseReport {
+            in_flight,
+            cancelled_execute,
+        }
+    }
+
+    /// Phase 2 of queue shutdown: marks the queue closed and wakes the worker thread so it exits
+    /// [`Queue::next`] and enters `Thread::retire()`.
+    pub(crate) fn finish_close(&self) {
+        {
+            let mut state = lock(&self.state);
+            state.closing = true;
+            state.closed = true;
+        }
+        self.ready.notify_all();
+    }
+
+    /// Closes the queue in one step: no further job is taken, the queued jobs and the batches held
+    /// aside for their host work end as cancelled, and the worker returns once the job in flight
+    /// ended.
+    ///
+    /// Returns `true` if at least one cancelled pending or parked job was a batch execution turn
+    /// (`Job::Execute` or `Job::Resume`).
+    pub(crate) fn close(&self) -> bool {
+        let report = self.begin_close();
+        self.finish_close();
+        report.cancelled_execute
     }
 }
 
@@ -556,7 +601,96 @@ impl std::fmt::Debug for Queue {
             .field("pending", &state.pending.len())
             .field("parked", &state.parked.len())
             .field("in_flight", &state.in_flight.is_some())
+            .field("closing", &state.closing)
             .field("closed", &state.closed)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+    use crate::batch::{Columns, ScheduleOutput, Shape};
+
+    fn decode_job() -> Job {
+        Job::Execute {
+            sequence: Some(1),
+            batch: Arc::new(ScheduleOutput {
+                id: BatchId(1),
+                group: storage::runtime::GroupId(0),
+                function: Cow::Borrowed("decode"),
+                kernels: 0,
+                schedule: 0,
+                revision: 0,
+                copy_budget: 0,
+                shape: Shape::decode(1, true),
+                requests: Vec::new(),
+                columns: Columns::default(),
+                media: Vec::new(),
+                new_slots: Vec::new(),
+            }),
+            guard: None,
+        }
+    }
+
+    #[test]
+    fn begin_close_cancels_pending_and_holds_idle_worker_until_finish_close() {
+        let queue = Arc::new(Queue::new(vec!["decode".to_owned()]));
+        let pending = queue.submit(decode_job()).expect("submit before close");
+
+        // Phase 1: `begin_close` atomically reports `in_flight = false, cancelled_execute = true`,
+        // cancels pending submissions, rejects new submissions, and keeps `next()` parked.
+        let report = queue.begin_close();
+        assert_eq!(
+            report,
+            CloseReport {
+                in_flight: false,
+                cancelled_execute: true,
+            }
+        );
+        assert!(matches!(pending.wait(), Status::Cancelled));
+        assert!(queue.submit(decode_job()).is_err());
+
+        let (exited_tx, exited_rx) = crossbeam_channel::bounded::<bool>(1);
+        let q = Arc::clone(&queue);
+        let worker = std::thread::spawn(move || {
+            let next = q.next();
+            let _ = exited_tx.send(next.is_none());
+        });
+
+        // While only `begin_close` has run (`closed == false`), `next()` must not return `None`.
+        assert!(exited_rx.try_recv().is_err());
+
+        // Phase 2: `finish_close` releases the idle worker out of `next()`.
+        queue.finish_close();
+        assert!(
+            exited_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("worker exits after finish_close")
+        );
+        worker.join().expect("worker joins");
+    }
+
+    #[test]
+    fn begin_close_atomically_reports_in_flight_job() {
+        let queue = Queue::new(vec!["decode".to_owned()]);
+        let submission = queue.submit(decode_job()).expect("submit");
+        let entry = queue.next().expect("worker takes job");
+
+        let report = queue.begin_close();
+        assert_eq!(
+            report,
+            CloseReport {
+                in_flight: true,
+                cancelled_execute: false,
+            }
+        );
+        queue.complete(entry.submission, Ok((BatchOutput::default(), Vec::new())));
+        assert!(matches!(submission.wait(), Status::Success(_)));
+
+        queue.finish_close();
+        assert!(queue.next().is_none());
     }
 }

@@ -998,7 +998,22 @@ impl Worker {
         self.rank
     }
 
-    /// Closes the worker's queue so its thread exits after draining queued work, without joining.
+    /// Phase 1 of queue shutdown: rejects new submissions, cancels pending/parked jobs, and
+    /// atomically reports in-flight and cancelled-execute state while holding an idle worker
+    /// inside `Queue::next()` so it cannot enter `Thread::retire()` / `Communicator::try_destroy`
+    /// before [`Self::abort_communicators`] runs.
+    pub(crate) fn begin_close_queue(&self) -> queue::CloseReport {
+        self.queue.begin_close()
+    }
+
+    /// Phase 2 of queue shutdown: wakes the worker thread out of `Queue::next()` so it enters
+    /// `Thread::retire()`.
+    pub(crate) fn finish_close_queue(&self) {
+        self.queue.finish_close();
+    }
+
+    /// Closes the worker's queue in one step so its thread exits after draining queued work,
+    /// without joining.
     ///
     /// Returns `true` if closing the queue cancelled a pending or parked batch execution turn.
     pub(crate) fn close_queue(&self) -> bool {

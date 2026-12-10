@@ -897,3 +897,301 @@ fn asymmetric_queue_close_with_in_flight_worker_aborts_communicators_before_join
         crate::worker::completion::Status::Cancelled
     ));
 }
+
+/// P0-2 regression: when rank 0 is blocked in a collective while sibling rank 1 is completely idle
+/// in `Queue::next()`, `Engine::close()` must execute `begin_close_queues -> abort_communicators
+/// -> finish_close_queues` so the idle rank CANNOT enter `Thread::retire()` -> `ncclCommDestroy()`
+/// (holding the communicator's `teardown` lock) ahead of `abort_communicators()`, eliminating the
+/// AB-BA deadlock.
+#[test]
+fn idle_sibling_rank_cannot_enter_retire_before_abort_communicators() {
+    let (leader_conn, peer_conn) = tcp_pair();
+    let (lost_tx, lost_rx) = crossbeam_channel::bounded::<()>(1);
+    let leader_liveness = Liveness::with_cancel(
+        Arc::new(move || {
+            let _ = lost_tx.send(());
+        }),
+        Arc::new(CancelSignal::default()),
+        LONG,
+    );
+
+    let kernels = Arc::new(crate::modules::kernels::generation(FIRST_GENERATION));
+    let watermark = Watermark::new(GROUP, 2, Vec::new());
+
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (r0_entered_tx, r0_entered_rx) = crossbeam_channel::bounded::<()>(1);
+    let (r0_unblock_tx, r0_unblock_rx) = crossbeam_channel::bounded::<()>(1);
+    // Models `CommLifecycle::teardown` on idle rank 1: if `retire` acquires it before
+    // `abort_communicators`, `ncclCommDestroy` blocks on `r0_retired_rx` while holding the lock,
+    // reproducing the exact AB-BA deadlock against `abort_communicators`.
+    let r1_teardown_aborted = Arc::new(Mutex::new(false));
+    let (r0_retired_tx, r0_retired_rx) = crossbeam_channel::bounded::<()>(1);
+
+    let events_r0_retire = Arc::clone(&events);
+    let r0 = ShutdownRunner::new(
+        Arc::clone(&kernels),
+        Some((r0_entered_tx, r0_unblock_rx)),
+        None,
+        Some(Box::new(move || {
+            service::lock(&events_r0_retire).push("rank0_retired");
+            let _ = r0_retired_tx.send(());
+        })),
+    );
+    let events_r1_retire = Arc::clone(&events);
+    let r1_teardown_retire = Arc::clone(&r1_teardown_aborted);
+    let r1 = ShutdownRunner::new(
+        Arc::clone(&kernels),
+        None,
+        None,
+        Some(Box::new(move || {
+            let aborted = service::lock(&r1_teardown_retire);
+            if !*aborted {
+                // Simulate collective `ncclCommDestroy` blocking while holding `teardown`.
+                let _ = r0_retired_rx.recv();
+            }
+            service::lock(&events_r1_retire).push("rank1_retired");
+        })),
+    );
+
+    let w0 = Arc::new(
+        Worker::spawn(
+            None,
+            vec![Box::new(r0)],
+            Arc::clone(&kernels),
+            PageTable::new(GROUP, &[(0, 1024)], &[0]),
+            Arc::clone(&watermark),
+            0,
+        )
+        .expect("rank 0 worker"),
+    );
+    let w1 = Arc::new(
+        Worker::spawn(
+            None,
+            vec![Box::new(r1)],
+            kernels,
+            PageTable::new(GROUP, &[(0, 1024)], &[0]),
+            Arc::clone(&watermark),
+            1,
+        )
+        .expect("rank 1 worker"),
+    );
+    let route = Arc::new(
+        Route::new(
+            vec![watermark],
+            vec![Arc::clone(&w0), Arc::clone(&w1)],
+            Vec::new(),
+        )
+        .expect("route"),
+    );
+
+    let events_a0 = Arc::clone(&events);
+    w0.on_communicator_abort(move || {
+        service::lock(&events_a0).push("abort_rank0");
+        let _ = r0_unblock_tx.send(());
+    });
+    let events_a1 = Arc::clone(&events);
+    let r1_teardown_abort = Arc::clone(&r1_teardown_aborted);
+    w1.on_communicator_abort(move || {
+        *service::lock(&r1_teardown_abort) = true;
+        service::lock(&events_a1).push("abort_rank1");
+    });
+
+    // Block only rank 0 inside a collective; rank 1 stays completely idle in `Queue::next()`.
+    let _s0 = w0.submit(1, decode_batch(1)).expect("rank 0 batch");
+    r0_entered_rx
+        .recv_timeout(LONG)
+        .expect("rank 0 entered collective");
+
+    let remote =
+        Remote::spawn(1, leader_conn, Arc::clone(&leader_liveness)).expect("remote spawns");
+    drop(peer_conn);
+    lost_rx
+        .recv_timeout(LONG)
+        .expect("leader observed abrupt peer loss");
+
+    let engine = build_engine(
+        vec![w0, w1],
+        route,
+        PeerLinks {
+            peer_hosts: None,
+            remotes: vec![remote],
+            upstream: None,
+            peer_modules: None,
+            sanitizer_member: None,
+            liveness: Some(leader_liveness),
+        },
+        Box::new(|| Ok(())),
+    );
+
+    let (done_tx, done_rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
+    let closer = std::thread::spawn(move || {
+        let _ = done_tx.send(engine.close(|_, _| {}));
+    });
+    done_rx
+        .recv_timeout(LONG)
+        .expect("two-phase queue close must prevent idle rank from deadlocking abort_communicators")
+        .expect("engine close succeeds");
+    closer.join().expect("closer thread");
+
+    let trace = service::lock(&events).clone();
+    assert_eq!(
+        &trace[..2],
+        &["abort_rank0", "abort_rank1"],
+        "both communicator aborts must complete before any worker enters retire: {trace:?}"
+    );
+    assert!(trace.contains(&"rank0_retired"));
+    assert!(trace.contains(&"rank1_retired"));
+}
+
+/// P0-3 regression: under normal Phase-1 `Close`/`CloseAck` on a multi-host engine with active
+/// traffic, when the leader has batch B in flight inside a collective (`any_in_flight = true,
+/// cancelled_execute = false`) while the peer cancels batch B from its queue, BOTH sides must
+/// abort communicators before releasing workers into retirement so neither side deadlocks on the
+/// collective or `ncclCommDestroy`.
+#[test]
+fn multi_host_active_traffic_asymmetric_close_aborts_both_sides() {
+    let (leader_conn, peer_conn) = tcp_pair();
+
+    let leader_liveness =
+        Liveness::with_cancel(Arc::new(|| {}), Arc::new(CancelSignal::default()), LONG);
+    let (peer_closed_tx, peer_closed_rx) = crossbeam_channel::bounded::<()>(1);
+    let peer_liveness = Liveness::with_cancel(
+        Arc::new(move || {
+            let _ = peer_closed_tx.send(());
+        }),
+        Arc::new(CancelSignal::default()),
+        LONG,
+    );
+
+    let (leader_entered_tx, leader_entered_rx) = crossbeam_channel::bounded::<()>(1);
+    let (leader_unblock_tx, leader_unblock_rx) = crossbeam_channel::bounded::<()>(1);
+    let (peer_entered_tx, peer_entered_rx) = crossbeam_channel::bounded::<()>(1);
+    let (peer_unblock_tx, peer_unblock_rx) = crossbeam_channel::bounded::<()>(1);
+
+    let leader_aborts = Arc::new(AtomicUsize::new(0));
+    let peer_aborts = Arc::new(AtomicUsize::new(0));
+    let peer_aborted_flag = Arc::new(AtomicBool::new(false));
+    let (never_tx, never_rx) = crossbeam_channel::bounded::<()>(1);
+
+    let (leader_worker, leader_route) =
+        spawn_worker_route(Some((leader_entered_tx, leader_unblock_rx)), None, None);
+    let la = Arc::clone(&leader_aborts);
+    leader_worker.on_communicator_abort(move || {
+        la.fetch_add(1, Ordering::AcqRel);
+        let _ = leader_unblock_tx.send(());
+    });
+
+    // On the peer, retiring without an abort models collective `ncclCommDestroy` waiting forever
+    // for the leader (which already aborted rather than entering `ncclCommDestroy`).
+    let peer_aborted_retire = Arc::clone(&peer_aborted_flag);
+    let (peer_worker, peer_route) = spawn_worker_route(
+        Some((peer_entered_tx, peer_unblock_rx)),
+        None,
+        Some(Box::new(move || {
+            if !peer_aborted_retire.load(Ordering::Acquire) {
+                let _ = never_rx.recv();
+            }
+        })),
+    );
+    let pa = Arc::clone(&peer_aborts);
+    let peer_aborted_hook = Arc::clone(&peer_aborted_flag);
+    peer_worker.on_communicator_abort(move || {
+        peer_aborted_hook.store(true, Ordering::Release);
+        pa.fetch_add(1, Ordering::AcqRel);
+        let _ = peer_unblock_tx.send(());
+    });
+
+    // Leader has batch B in flight inside its collective (`any_in_flight = true`, zero pending
+    // cancelled jobs on leader).
+    let _leader_batch = leader_worker
+        .submit(1, decode_batch(10))
+        .expect("leader batch");
+    leader_entered_rx
+        .recv_timeout(LONG)
+        .expect("leader worker entered collective");
+
+    // Peer holds batch 9 in flight and batch 10 queued (`cancelled_execute = true`).
+    let _peer_inflight = peer_worker
+        .submit(1, decode_batch(9))
+        .expect("peer batch 9");
+    peer_entered_rx
+        .recv_timeout(LONG)
+        .expect("peer worker entered batch 9");
+    let peer_pending_b = peer_worker
+        .submit(2, decode_batch(10))
+        .expect("peer pending batch 10");
+
+    let upstream = Upstream::serve_jobs(
+        peer_conn,
+        Arc::clone(&peer_route),
+        Arc::clone(&peer_liveness),
+    )
+    .expect("peer upstream serves");
+    let remote =
+        Remote::spawn(1, leader_conn, Arc::clone(&leader_liveness)).expect("remote spawns");
+
+    let leader_engine = build_engine(
+        vec![leader_worker],
+        leader_route,
+        PeerLinks {
+            peer_hosts: None,
+            remotes: vec![remote],
+            upstream: None,
+            peer_modules: None,
+            sanitizer_member: None,
+            liveness: Some(leader_liveness),
+        },
+        Box::new(|| Ok(())),
+    );
+    let peer_engine = build_engine(
+        vec![peer_worker],
+        peer_route,
+        PeerLinks {
+            peer_hosts: None,
+            remotes: Vec::new(),
+            upstream: Some(upstream),
+            peer_modules: None,
+            sanitizer_member: None,
+            liveness: Some(peer_liveness),
+        },
+        Box::new(|| Ok(())),
+    );
+
+    let peer_thread = std::thread::spawn(move || {
+        peer_closed_rx
+            .recv_timeout(LONG)
+            .expect("peer observed leader Phase-1 Close");
+        peer_engine.close(|_, _| {})
+    });
+
+    let (done_tx, done_rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
+    let leader_thread = std::thread::spawn(move || {
+        let _ = done_tx.send(leader_engine.close(|_, _| {}));
+    });
+
+    done_rx
+        .recv_timeout(LONG)
+        .expect("multi-host active-traffic close must abort both sides without deadlocking")
+        .expect("leader close succeeds");
+    leader_thread.join().expect("leader thread");
+    peer_thread
+        .join()
+        .expect("peer thread")
+        .expect("peer close succeeds");
+
+    drop(never_tx);
+    assert_eq!(
+        leader_aborts.load(Ordering::Acquire),
+        1,
+        "leader must abort communicators when closing a multi-host engine with in-flight work"
+    );
+    assert_eq!(
+        peer_aborts.load(Ordering::Acquire),
+        1,
+        "peer must abort communicators before retiring when closing with active/cancelled work"
+    );
+    assert!(matches!(
+        peer_pending_b.wait(),
+        crate::worker::completion::Status::Cancelled
+    ));
+}
