@@ -11,6 +11,7 @@ use hlse_core::dual_pool::{
 use hlse_core::machine::Machine;
 
 use super::extent::Extent;
+use super::split::balanced_dual_rw;
 use super::{Arena, ArenaSubregion, MigrationDirection, first_unit_of};
 use crate::error::{Error, Result};
 use crate::storage::allocation::Storage;
@@ -179,10 +180,13 @@ impl DualShell {
         // Physical conservation for `create_fitting` / `whole` / `fitting_segments`:
         // `rw_table_segments.len() + ro_table_segments.len() == pool.capacity() == N`,
         // `rw_owned <= rw_table_segments.len()`, and `ro_owned <= ro_table_segments.len()`.
+        // Enforce the symmetric 1:1 bisection floor (`balanced_dual_rw(total)`) so steady growth
+        // splits capacity evenly between `ImmutableArena` (`ro`) and `MutableArena` (`rw`) rather
+        // than freezing `rw` at its initial seed while pouring the rest into `ro`.
         let total = self.pool.capacity() as u32;
         let ro_owned = self.pool.owned_count(Subregion::Immutable) as u32;
         let rw_owned = self.pool.owned_count(Subregion::Mutable) as u32;
-        let rw_target = u32::from(total > 0)
+        let rw_target = balanced_dual_rw(total)
             .max(self.rw_demand_segments)
             .max(rw_owned)
             .min(total.saturating_sub(ro_owned));
@@ -538,9 +542,10 @@ impl Arena {
     }
 
     /// Plans cold-start / post-grow working-buffer pre-mapping counts `(want_rw, want_ro)` from
-    /// [`DualPool`]'s free pool without running any CUDA VMM call: maps `Mutable` up to
-    /// `max(1, rw_demand_segments)` first, and only leading `Immutable`-owned (`column = 0`)
-    /// parked handles into `Immutable`.
+    /// [`DualPool`]'s free pool without running any CUDA VMM call: maps `Mutable`-owned parked
+    /// handles into `Mutable` up to `balanced_dual_rw(total)` (plus any active `rw_demand_segments`
+    /// or 1-segment floor), and only leading `Immutable`-owned (`column = 0`) parked handles into
+    /// `Immutable`.
     pub(crate) fn plan_premap_initial_buffers(&self) -> (u32, u32) {
         let Some(segments) = self.device.as_ref().and_then(|d| d.segments.as_ref()) else {
             return (0, 0);
@@ -553,10 +558,15 @@ impl Arena {
             return (0, 0);
         }
         let total = dual.pool.capacity() as u32;
-        let rw_target = u32::from(total > 0).max(dual.rw_demand_segments);
-        let want_rw = rw_target
-            .saturating_sub(dual.pool.rw_held() as u32)
-            .min(free);
+        let rw_held = dual.pool.rw_held() as u32;
+        let rw_parked_owned = dual.pool.parked_owned(Subregion::Mutable) as u32;
+        let balanced_rw_need = balanced_dual_rw(total)
+            .saturating_sub(rw_held)
+            .min(rw_parked_owned);
+        let demand_rw_need = u32::from(total > 0)
+            .max(dual.rw_demand_segments)
+            .saturating_sub(rw_held);
+        let want_rw = balanced_rw_need.max(demand_rw_need).min(free);
         let remaining = free.saturating_sub(want_rw);
         let ro_owned_front = dual
             .pool

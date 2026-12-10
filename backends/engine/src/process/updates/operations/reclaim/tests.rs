@@ -1181,3 +1181,341 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
     remote.close();
     peer_thread.join().unwrap();
 }
+
+/// `unshared_tail_start` and `tail_plan` operate strictly on the contiguous unshared suffix
+/// past the last shared segment so reclaim never tries to bound/evict shared prefix segments
+/// when `needed_bytes` exceeds the unshared suffix, and accurately reports no releasable tail
+/// when the trailing segment is shared.
+#[test]
+fn unshared_tail_start_and_tail_plan_bound_contiguous_unshared_suffix() {
+    let seg = |ordinal: u32| storage::Segment { epoch: 1, ordinal };
+    let seg_units = 16u32;
+    let reserved = 1u32;
+    let unit_bytes = 1u64 << 20;
+    let seg_bytes = u64::from(seg_units) * unit_bytes;
+    let table: Vec<(storage::Segment, u32, u32)> = (0..12u32)
+        .map(|ord| (seg(ord), ord * seg_units, seg_units))
+        .collect();
+
+    // Shared prefix `[0..4]`, unshared tail `[4..12]` (8 segments).
+    let shared: BTreeSet<storage::Segment> = (0..4).map(seg).collect();
+    assert_eq!(unshared_tail_start(&table, &shared), 4);
+
+    // Asking for 3 segments plans from segment 9 (`9..12`).
+    assert_eq!(
+        tail_plan(&table, &shared, reserved, unit_bytes, 3 * seg_bytes),
+        Some((9, 9 * seg_units - reserved))
+    );
+
+    // Asking for MORE than the 8 unshared tail segments MUST clamp at `first = 4` (the unshared
+    // suffix boundary), never falling back to segment 1 inside the shared prefix `[0..4]`.
+    assert_eq!(
+        tail_plan(&table, &shared, reserved, unit_bytes, 20 * seg_bytes),
+        Some((4, 4 * seg_units - reserved))
+    );
+
+    // When the tail segment (`11`) itself is shared, no contiguous unshared suffix exists.
+    let tail_shared = BTreeSet::from([seg(11)]);
+    assert_eq!(unshared_tail_start(&table, &tail_shared), table.len());
+    assert_eq!(
+        tail_plan(&table, &tail_shared, reserved, unit_bytes, seg_bytes),
+        None
+    );
+}
+
+/// When `kv_rw` is at its 1-segment floor and `kv_ro` holds a shared prefix `[0..3]` followed by
+/// an unshared tail `[3..6]` with running requests pinned ONLY inside the shared prefix `[0..3]`,
+/// `reclaim_gpu_with_deadline` harvests the unshared `kv_ro` tail immediately without stalling on
+/// the shared prefix and reports `exhausted = false`.
+#[test]
+fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
+    use std::collections::BTreeMap;
+
+    use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::topology::binding::{Room, Target, WeightBinding};
+    use crate::storage::pool::info::{CacheSegment, CacheTable};
+
+    const SEG_UNITS: u32 = 16;
+    const UNIT_BYTES: u64 = 4096;
+    const SEG_BYTES: u64 = SEG_UNITS as u64 * UNIT_BYTES;
+    const G0: GroupId = GroupId(0);
+
+    let server = StorageServer::start();
+    let gpu = [0x61; 16];
+    let head =
+        StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+
+    let ro_segments: Vec<(storage::Segment, u32, u32)> = (0..6u32)
+        .map(|ordinal| {
+            (
+                storage::Segment { epoch: 1, ordinal },
+                ordinal * SEG_UNITS,
+                SEG_UNITS,
+            )
+        })
+        .collect();
+    let open = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-rw".to_owned(),
+                tier: Medium::Device,
+                space: "kv-rw".to_owned(),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 1,
+                units: 6 * SEG_UNITS - 1,
+                limit: 6 * SEG_UNITS,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-ro".to_owned(),
+                tier: Medium::Device,
+                space: "kv-ro".to_owned(),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 1,
+                units: 6 * SEG_UNITS - 1,
+                limit: 6 * SEG_UNITS,
+                segments: ro_segments,
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0; 32],
+            encoding: [0; 32],
+            context: None,
+            pages: Vec::new(),
+        }],
+        trajectory: 0,
+        groups: vec![runtime::Group {
+            id: G0,
+            memory: "memory-0".to_owned(),
+            slots: 2,
+            regions: vec![vec![0, 1]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![G0]],
+    };
+    let mut pairs = head.open(open).unwrap();
+    let mut pair = pairs.remove(0);
+    let (_, opened) = head.session().unwrap();
+    let rw_num = opened.regions[0].0;
+    let ro_num = opened.regions[1].0;
+
+    // Peer owns `gpu`, reports `kv_rw` at its 1-segment floor, reports `kv_ro` segments `0..3` as
+    // shared and `3..6` as unshared, and records both `ReleaseSegments` and `ReportReclaimed`.
+    let shared_prefix: BTreeSet<storage::Segment> = (0..3u32)
+        .map(|ordinal| storage::Segment { epoch: 1, ordinal })
+        .collect();
+    let reported = Arc::new(Mutex::new(Vec::<([u8; 16], bool)>::new()));
+    let released_from = Arc::new(Mutex::new(Vec::<(u8, u32)>::new()));
+    let reported_bg = Arc::clone(&reported);
+    let released_bg = Arc::clone(&released_from);
+
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let reply = match &operation {
+                        DataOperation::DeviceRooms { .. } => OperatedReply::DeviceRooms(vec![(
+                            gpu,
+                            Room {
+                                quota: 0,
+                                quota_deficit: 0,
+                                free: 0,
+                                elsewhere: 0,
+                            },
+                            UNIT_BYTES,
+                        )]),
+                        DataOperation::ReclaimGpuInfo { .. } => {
+                            OperatedReply::ReclaimGpuInfo(ReclaimGpuInfo {
+                                host_link_bytes_per_second: None,
+                                shared_cache_segments: shared_prefix.clone(),
+                                has_other_epoch: true,
+                            })
+                        }
+                        DataOperation::DualLayout { .. } => OperatedReply::DualLayout(None),
+                        DataOperation::SegmentTables { region, .. } if *region == rw_num => {
+                            OperatedReply::Tables(vec![Some(CacheTable {
+                                segments: vec![CacheSegment {
+                                    epoch: 1,
+                                    ordinal: 0,
+                                    units: SEG_UNITS,
+                                }],
+                                held: 1,
+                            })])
+                        }
+                        DataOperation::SegmentTables { .. } => {
+                            let segments = (0..6u32)
+                                .map(|ordinal| CacheSegment {
+                                    epoch: 1,
+                                    ordinal,
+                                    units: SEG_UNITS,
+                                })
+                                .collect();
+                            OperatedReply::Tables(vec![Some(CacheTable { segments, held: 6 })])
+                        }
+                        DataOperation::ReleaseSegments { region, from, .. } => {
+                            released_bg.lock().unwrap().push((*region, *from));
+                            OperatedReply::Devices(vec![0])
+                        }
+                        DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
+                        DataOperation::ReportReclaimed { gpu: g, exhausted } => {
+                            reported_bg.lock().unwrap().push((*g, *exhausted));
+                            OperatedReply::Unit
+                        }
+                        other => panic!("unexpected peer operation: {other:?}"),
+                    };
+                    channel
+                        .deliver(&FromPeer {
+                            id,
+                            response: MainProcessResponse::Operated { reply },
+                        })
+                        .expect("deliver peer reply");
+                }
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            }
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let config = testkit::serving::launch().engine_config;
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![G0], Arc::clone(&remote))],
+    );
+    binding.record_peer_gpu(1, gpu);
+
+    // Running requests sit strictly inside shared prefix `[0..3)` (`running_reach = 2 * SEG_UNITS`).
+    // Because `tail_plan` clamps at `first = 3` (`kept = 3 * SEG_UNITS - 1`), `past_running == 0`
+    // and the unshared `kv_ro` tail `[3..6)` harvests immediately.
+    let (sched_tx, sched_rx) = crossbeam_channel::unbounded();
+    let sched_thread = std::thread::spawn(move || {
+        use storage::Interest;
+        use storage::runtime::{Completion, Request, RequestId};
+
+        let mut seq = 0_u64;
+        while let Ok(msg) = sched_rx.recv() {
+            match msg {
+                Message::InspectTail(region, kept, reply) => {
+                    assert_eq!(region, ro_num);
+                    let reach = 2 * SEG_UNITS;
+                    let _ = reply.send(crate::scheduler::TailState {
+                        reach,
+                        running_reach: reach,
+                        past_unowned: 0,
+                        past_running: usize::from(reach > kept),
+                        tail_by_class: Vec::new(),
+                        hosted_by_class: Vec::new(),
+                        resident_by_class: Vec::new(),
+                        pending_demand: 0,
+                    });
+                }
+                Message::Bound(region, kept, _, _, reply) => {
+                    assert_eq!(region, ro_num);
+                    seq += 1;
+                    let id = RequestId(seq);
+                    let mut buf = Vec::new();
+                    Request::SetTarget {
+                        arena: u32::from(region),
+                        bytes: u64::from(kept) * UNIT_BYTES,
+                    }
+                    .encode(id, &mut buf);
+                    assert!(pair.submit(&buf).unwrap());
+                    let deadline = Instant::now() + LONG;
+                    let mut record = Vec::new();
+                    loop {
+                        let seen = pair.signals();
+                        if pair.next_completion(&mut record).unwrap() {
+                            let (got_id, completion) = Completion::decode(&record).unwrap();
+                            if got_id == id {
+                                assert_eq!(
+                                    completion,
+                                    Completion::Resized {
+                                        bytes: u64::from(kept) * UNIT_BYTES,
+                                    }
+                                );
+                                break;
+                            }
+                            continue;
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(pair.wait(Interest::RECORDS, seen, Some(remaining)).unwrap());
+                    }
+                    let _ = reply.send(Bounded::Reached(kept));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let switch_host = Mutex::new(ReclaimState::default());
+    // Request 10 segments (> all 3 unshared tail segments): must reclaim `[3..6)` without
+    // stalling on the pinned shared prefix `[0..3)` or falsely reporting `exhausted = true`.
+    reclaim_gpu_with_deadline(
+        std::slice::from_ref(&sched_tx),
+        &head,
+        &binding,
+        &switch_host,
+        gpu,
+        10 * SEG_BYTES,
+        Some(Duration::from_secs(5)),
+    )
+    .unwrap();
+
+    drop(sched_tx);
+    sched_thread.join().unwrap();
+    assert_eq!(*released_from.lock().unwrap(), vec![(ro_num, 3)]);
+    assert_eq!(*reported.lock().unwrap(), vec![(gpu, false)]);
+    assert_eq!(
+        head.server_segments("kv-ro")
+            .unwrap()
+            .into_iter()
+            .map(|(seg, _, _)| seg)
+            .collect::<Vec<_>>(),
+        (0..3u32)
+            .map(|ordinal| storage::Segment { epoch: 1, ordinal })
+            .collect::<Vec<_>>(),
+        "shared prefix [0..3) must remain intact on StorageServer after harvesting unshared tail"
+    );
+
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+}

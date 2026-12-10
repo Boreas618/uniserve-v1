@@ -29,12 +29,87 @@ use crate::{DeviceId, Error, PrimaryContext, Quiet, Result};
 /// meanwhile ([`super::created_bytes`]). Dropping the mapping queues the teardown
 /// of its mapped segments, its creating handles and the range to the
 /// reclaimer.
+/// Reserved unmapped segment prepared under a brief [`SegmentedMapping`] lock so `private::reserve`,
+/// `PhysicalAllocation::create_with_lock`, `cuMemImportFromShareableHandle`, `cuMemMap`, and
+/// `cuMemSetAccess` execute completely outside the mapping mutex.
+#[must_use]
+pub struct SegmentedCreatePlan {
+    device: DeviceId,
+    address: u64,
+    access: Arc<[DeviceId]>,
+    protection: Protection,
+    index: usize,
+    offset: usize,
+    bytes: usize,
+    reserved: usize,
+    check_granularity: bool,
+}
+
+/// Staged created segment produced outside [`SegmentedMapping`]'s mutex, ready for O(1) commit via
+/// [`SegmentedMapping::commit_create`].
+#[must_use]
+pub struct SegmentedCreated {
+    index: usize,
+    offset: usize,
+    bytes: usize,
+    protection: Protection,
+    handle: OwnedAllocationHandle,
+    created: PhysicalAllocation,
+    reservation: crate::private::PrivateReservation,
+}
+
+/// Reserved unmapped segment indices prepared under a brief [`SegmentedMapping`] lock so
+/// `import_descriptors`, `cuMemMap`, and coalesced `cuMemSetAccess` execute completely outside the
+/// mapping mutex.
+#[must_use]
+pub struct SegmentedImportPlan {
+    device: DeviceId,
+    address: u64,
+    access: Arc<[DeviceId]>,
+    protection: Protection,
+    /// `(index, offset, bytes, caller_pos)` sorted by ascending `offset` for access coalescing.
+    placed: Vec<(usize, usize, usize, usize)>,
+}
+
+/// Staged imported segments produced outside [`SegmentedMapping`]'s mutex, ready for O(k) commit
+/// via [`SegmentedMapping::commit_import_many`].
+#[must_use]
+pub struct SegmentedImported {
+    protection: Protection,
+    staged: Vec<(usize, usize, OwnedAllocationHandle)>,
+}
+
+/// Reserved indices to clear from `in_flight` via [`SegmentedMapping::abort_in_flight`] after an
+/// out-of-lock create/import failure.
+#[must_use]
+pub struct SegmentedAbort {
+    indices: Vec<usize>,
+}
+
+/// Pre-validated unmap plan prepared under a brief [`SegmentedMapping`] lock so coalesced
+/// `cuMemUnmap` runs execute completely outside the mapping mutex.
+#[must_use]
+pub struct SegmentedUnmapPlan {
+    device: DeviceId,
+    indices: Vec<usize>,
+    spans: Vec<(u64, usize, usize)>,
+}
+
+/// Result of executing a [`SegmentedUnmapPlan`] outside [`SegmentedMapping`]'s mutex, consumed by
+/// [`SegmentedMapping::commit_unmap_many`].
+#[must_use]
+pub struct SegmentedUnmapOutcome {
+    indices: Vec<usize>,
+    unmapped_indices: Vec<usize>,
+    unmap_result: Result<()>,
+}
+
 pub struct SegmentedMapping {
     device: DeviceId,
     address: u64,
     bytes: usize,
     /// The devices granted access, `device` first.
-    access: Vec<DeviceId>,
+    access: Arc<[DeviceId]>,
     /// The protection a segment is mapped with unless it states its own.
     protection: Protection,
     /// Each segment's offset and length, its refcounted physical handle while mapped (shared when
@@ -44,6 +119,9 @@ pub struct SegmentedMapping {
     segments: Vec<(usize, usize, Option<Arc<OwnedAllocationHandle>>, Protection)>,
     /// Each segment's reserved length: what an unmapped segment's length returns to.
     reserved: Vec<usize>,
+    /// Per-segment in-flight guard preventing overlapping VMM mutations while driver calls run
+    /// outside the caller's mapping mutex.
+    in_flight: Vec<bool>,
     /// Each segment's creating handle while this mapping created it and
     /// keeps it mapped, with the fabric handle it exports when it has one.
     created: Vec<Option<Arc<PhysicalAllocation>>>,
@@ -93,8 +171,9 @@ impl SegmentedMapping {
             device,
             address: range.address(),
             bytes: total,
-            access: devices,
+            access: Arc::from(devices),
             protection: Protection::ReadWrite,
+            in_flight: vec![false; segments.len()],
             created: segments.iter().map(|_| None).collect(),
             private_reservations: segments.iter().map(|_| None).collect(),
             reserved: lengths.to_vec(),
@@ -143,23 +222,17 @@ impl SegmentedMapping {
     ///
     /// Fails when the segment is mapped already or the driver refuses.
     pub fn create(&mut self, index: usize) -> Result<OwnedFd> {
-        let (_, bytes) = self.unmapped(index)?;
-        // Pre-book exact physical bytes in `Item::Private` before `cuMemCreate`.
-        // `PhysicalAllocation::create` already accounts these pages in `created_bytes`, so use
-        // `NvmlPresence::Excluded` to avoid subtracting them twice from NVML.
-        let reservation = crate::private::reserve(
-            self.device,
-            bytes as u64,
-            crate::private::NvmlPresence::Excluded,
-        )?;
-        let window = crate::private::lock_device_window(self.device);
-        // A failed import drops `created` and `reservation`, releasing both storage and budget.
-        let (created, descriptor) =
-            PhysicalAllocation::create_with_lock(self.device, bytes, &window)?;
-        self.import(index, &descriptor)?;
-        self.created[index] = Some(Arc::new(created));
-        self.private_reservations[index] = Some(reservation);
-        Ok(descriptor)
+        let plan = self.prepare_create(index, None)?;
+        match plan.execute() {
+            Ok((created, descriptor)) => {
+                self.commit_create(created);
+                Ok(descriptor)
+            }
+            Err((error, abort)) => {
+                self.abort_in_flight(abort);
+                Err(error)
+            }
+        }
     }
 
     /// Creates physical storage of `bytes` and maps it at the start of segment `index`, whose
@@ -174,24 +247,77 @@ impl SegmentedMapping {
     /// Fails when the segment is mapped already, `bytes` is no positive multiple of the
     /// granularity or exceeds the segment's reserved length, or the driver refuses.
     pub fn create_within(&mut self, index: usize, bytes: usize) -> Result<()> {
-        let (_, length) = self.unmapped(index)?;
-        // What a created allocation's size is a multiple of (`PhysicalAllocation::create`).
-        let granularity = PhysicalAllocation::granularity(self.device)?;
-        if bytes == 0 || !bytes.is_multiple_of(granularity) || bytes > length {
-            return Err(Error::invalid(format!(
-                "segment {index} of {length} bytes cannot hold a part of {bytes} bytes in \
-                 multiples of the {granularity}-byte granularity"
-            )));
+        let plan = self.prepare_create(index, Some(bytes))?;
+        match plan.execute() {
+            Ok((created, _descriptor)) => {
+                self.commit_create(created);
+                Ok(())
+            }
+            Err((error, abort)) => {
+                self.abort_in_flight(abort);
+                Err(error)
+            }
         }
+    }
 
-        // The segment is mapped over `bytes` from here on; a failed creation restores its length.
-        self.segments[index].1 = bytes;
-        let created = self.create(index);
-        if created.is_err() {
-            self.segments[index].1 = length;
+    /// Phase 1 (under brief mapping mutex) for [`Self::create`] / [`Self::create_within`]:
+    /// validates `index` is unmapped and not `in_flight`, marks it `in_flight`, and returns a
+    /// [`SegmentedCreatePlan`] so allocation, `cuMemMap`, and `cuMemSetAccess` run outside the
+    /// mutex.
+    pub fn prepare_create(
+        &mut self,
+        index: usize,
+        bytes: Option<usize>,
+    ) -> Result<SegmentedCreatePlan> {
+        let (offset, reserved) = self.unmapped(index)?;
+        let (target_bytes, check_granularity) = match bytes {
+            Some(b) => {
+                if b == 0 || b > reserved {
+                    return Err(Error::invalid(format!(
+                        "segment {index} of {reserved} bytes cannot hold {b} bytes"
+                    )));
+                }
+                (b, true)
+            }
+            None => (reserved, false),
+        };
+        self.in_flight[index] = true;
+        Ok(SegmentedCreatePlan {
+            device: self.device,
+            address: self.address,
+            access: Arc::clone(&self.access),
+            protection: self.protection,
+            index,
+            offset,
+            bytes: target_bytes,
+            reserved,
+            check_granularity,
+        })
+    }
+
+    /// Phase 3 (under brief mapping mutex) for [`Self::prepare_create`]: clears `in_flight`,
+    /// installs the created segment handles, and emits the trace map event.
+    pub fn commit_create(&mut self, created: SegmentedCreated) {
+        let index = created.index;
+        self.in_flight[index] = false;
+        self.segments[index].1 = created.bytes;
+        self.segments[index].2 = Some(Arc::new(created.handle));
+        self.segments[index].3 = created.protection;
+        self.created[index] = Some(Arc::new(created.created));
+        self.private_reservations[index] = Some(created.reservation);
+        crate::trace::map(crate::trace::Range::Address(
+            self.address + created.offset as u64,
+        ));
+    }
+
+    /// Phase 3 rollback (under brief mapping mutex): clears `in_flight` on reserved segment slots
+    /// whose out-of-lock create or import step failed.
+    pub fn abort_in_flight(&mut self, abort: SegmentedAbort) {
+        for index in abort.indices {
+            if let Some(flag) = self.in_flight.get_mut(index) {
+                *flag = false;
+            }
         }
-        // No other process maps the storage, so its descriptor is not kept.
-        created.map(drop)
     }
 
     /// The fabric handle of segment `index`, when this mapping created it,
@@ -238,13 +364,33 @@ impl SegmentedMapping {
     /// Fails when a segment does not exist, is duplicated, or is mapped already, before anything
     /// is mapped, or when the driver refuses.
     pub fn import_many(&mut self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
-        let mut placed = Vec::with_capacity(imports.len());
-        for &(index, descriptor) in imports {
-            let (offset, bytes) = self.unmapped(index)?;
-            placed.push((index, offset, bytes, descriptor));
-        }
-        if placed.is_empty() {
+        if imports.is_empty() {
             return Ok(());
+        }
+        let indices: Vec<usize> = imports.iter().map(|&(idx, _)| idx).collect();
+        let descriptors: Vec<&OwnedFd> = imports.iter().map(|&(_, fd)| fd).collect();
+        let plan = self.prepare_import_many(&indices)?;
+        match plan.execute(&descriptors) {
+            Ok(imported) => {
+                self.commit_import_many(imported);
+                Ok(())
+            }
+            Err((error, abort)) => {
+                self.abort_in_flight(abort);
+                Err(error)
+            }
+        }
+    }
+
+    /// Phase 1 (under brief mapping mutex) for [`Self::import_many`]: validates every segment in
+    /// `indices` is unmapped, unique, and not `in_flight`, marks them `in_flight`, and returns a
+    /// [`SegmentedImportPlan`] so `import_descriptors`, `cuMemMap`, and coalesced `cuMemSetAccess`
+    /// execute completely outside the mutex.
+    pub fn prepare_import_many(&mut self, indices: &[usize]) -> Result<SegmentedImportPlan> {
+        let mut placed = Vec::with_capacity(indices.len());
+        for (pos, &index) in indices.iter().enumerate() {
+            let (offset, bytes) = self.unmapped(index)?;
+            placed.push((index, offset, bytes, pos));
         }
         // Runs are found in address order, whatever order the caller named the segments in.
         placed.sort_by_key(|&(_, offset, _, _)| offset);
@@ -254,66 +400,29 @@ impl SegmentedMapping {
                 dup[0].0
             )));
         }
-
-        let context = PrimaryContext::retain(self.device)?;
-        let _guard = context.enter()?;
-        let driver = driver()?;
-        let protection = self.protection;
-
-        let descriptors: Vec<&OwnedFd> = placed.iter().map(|&(_, _, _, d)| d).collect();
-        let workers = default_import_workers(descriptors.len());
-        let imported = import_descriptors(self.device, &descriptors, workers)?;
-
-        let mut staged: Vec<(usize, usize, usize, OwnedAllocationHandle)> =
-            Vec::with_capacity(placed.len());
-        let unwind_staged = |staged: &[(usize, usize, usize, OwnedAllocationHandle)]| {
-            for &(_, offset, bytes, _) in staged {
-                let addr = self.address + offset as u64;
-                let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                // SAFETY: `addr` was freshly mapped for `bytes` inside this call and never
-                // exposed.
-                let _ = unsafe { driver.mem_unmap(addr, bytes) };
-            }
-        };
-
-        for (&(index, offset, bytes, _), handle) in placed.iter().zip(imported) {
-            let address = self.address + offset as u64;
-            let map = {
-                let _op = crate::driver_gate::enter_driver_op("cuMemMap");
-                driver.check(
-                    // SAFETY: the target lies inside the reserved range, unmapped; CUDA requires
-                    // `offset == 0` in `cuMemMap`.
-                    unsafe { driver.mem_map(address, bytes, 0, handle.raw(), 0) },
-                    "cuMemMap",
-                )
-            };
-            if let Err(error) = map {
-                unwind_staged(&staged);
-                return Err(error);
-            }
-            staged.push((index, offset, bytes, handle));
+        for &(index, _, _, _) in &placed {
+            self.in_flight[index] = true;
         }
+        Ok(SegmentedImportPlan {
+            device: self.device,
+            address: self.address,
+            access: Arc::clone(&self.access),
+            protection: self.protection,
+            placed,
+        })
+    }
 
-        // Coalesce contiguous mapped segments into maximal runs to amortize `cuMemSetAccess`.
-        let runs = coalesce_access_runs(
-            staged
-                .iter()
-                .map(|&(_, offset, bytes, _)| (offset, bytes, ())),
-        );
-        for &(offset, bytes, ()) in &runs {
-            if let Err(error) = self.grant(offset, bytes, protection) {
-                unwind_staged(&staged);
-                return Err(error);
-            }
-        }
-
-        for (index, offset, _, handle) in staged {
+    /// Phase 3 (under brief mapping mutex) for [`Self::prepare_import_many`]: clears `in_flight`,
+    /// installs every imported segment handle, and emits trace map events.
+    pub fn commit_import_many(&mut self, imported: SegmentedImported) {
+        let protection = imported.protection;
+        for (index, offset, handle) in imported.staged {
             let address = self.address + offset as u64;
+            self.in_flight[index] = false;
             self.segments[index].2 = Some(Arc::new(handle));
             self.segments[index].3 = protection;
             crate::trace::map(crate::trace::Range::Address(address));
         }
-        Ok(())
     }
 
     /// Replace this range's backing at unchanged addresses under `quiet`, authorized through the
@@ -335,6 +444,11 @@ impl SegmentedMapping {
         allocations: &[(usize, &OwnedFd)],
         protection: Protection,
     ) -> Result<()> {
+        if self.in_flight.iter().any(|&busy| busy) {
+            return Err(Error::invalid(
+                "cannot remap segmented range while a segment VMM operation is in flight",
+            ));
+        }
         let granularity = HandleType::Descriptor.granularity(self.device)?;
         let mut extent = 0_usize;
         let mut next_segments = Vec::with_capacity(allocations.len());
@@ -466,7 +580,9 @@ impl SegmentedMapping {
             }
             *default_protection = protection;
             Ok(())
-        })
+        })?;
+        self.in_flight = vec![false; self.segments.len()];
+        Ok(())
     }
 
     /// Unmaps segment `index` and releases this process's mapped reference to
@@ -505,11 +621,25 @@ impl SegmentedMapping {
     ///
     /// Fails if any index is out of range or the primary context / driver cannot be entered.
     pub fn take_release_many(&mut self, indices: &[usize]) -> Result<ReleasedSegments> {
+        let plan = self.prepare_unmap_many(indices)?;
+        let outcome = plan.execute();
+        Ok(self.commit_unmap_many(outcome))
+    }
+
+    /// Phase 1 (under brief mapping mutex) for [`Self::take_release_many`]: validates bounds and
+    /// `in_flight`, marks every mapped target `in_flight`, and returns a [`SegmentedUnmapPlan`] so
+    /// coalesced `cuMemUnmap` runs execute completely outside the mutex.
+    pub fn prepare_unmap_many(&mut self, indices: &[usize]) -> Result<SegmentedUnmapPlan> {
         let mut unique: Vec<usize> = Vec::with_capacity(indices.len());
         for &index in indices {
             let Some((_, _, handle, _)) = self.segments.get(index) else {
                 return Err(Error::invalid(format!("segment {index} does not exist")));
             };
+            if self.in_flight[index] {
+                return Err(Error::invalid(format!(
+                    "segment {index} has a VMM operation in flight"
+                )));
+            }
             if handle.is_some() {
                 unique.push(index);
             }
@@ -517,39 +647,36 @@ impl SegmentedMapping {
         unique.sort_unstable();
         unique.dedup();
         if unique.is_empty() {
-            return Ok(ReleasedSegments::empty(self.device));
+            return Ok(SegmentedUnmapPlan {
+                device: self.device,
+                indices: Vec::new(),
+                spans: Vec::new(),
+            });
         }
-
-        // Retain and enter the context BEFORE unmapping or mutating `self.segments`.
-        let context = PrimaryContext::retain(self.device)?;
-        let _guard = context.enter()?;
-        let driver = driver()?;
-
         let mut spans: Vec<(u64, usize, usize)> = Vec::with_capacity(unique.len());
         for &index in &unique {
+            self.in_flight[index] = true;
             let (offset, bytes, _, _) = self.segments[index];
             spans.push((self.address + offset as u64, bytes, index));
         }
+        Ok(SegmentedUnmapPlan {
+            device: self.device,
+            indices: unique,
+            spans,
+        })
+    }
 
-        let runs = coalesce_unmap_runs_indexed(spans);
-        let mut unmap_result = Ok(());
-        let mut unmapped_indices: Vec<usize> = Vec::with_capacity(unique.len());
-        for (address, bytes, tags) in runs {
-            let unmapped = {
-                let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                // SAFETY: `[address, address + bytes)` is a contiguous run mapped by this mapping.
-                driver.check(unsafe { driver.mem_unmap(address, bytes) }, "cuMemUnmap")
-            };
-            if unmapped.is_ok() {
-                unmapped_indices.extend(tags);
+    /// Phase 3 (under brief mapping mutex) for [`Self::prepare_unmap_many`]: clears `in_flight`,
+    /// detaches handles and emits trace unmap events strictly for segments whose `cuMemUnmap`
+    /// succeeded, and returns a [`ReleasedSegments`] batch for out-of-lock `cuMemRelease`.
+    pub fn commit_unmap_many(&mut self, outcome: SegmentedUnmapOutcome) -> ReleasedSegments {
+        for index in outcome.indices {
+            if let Some(flag) = self.in_flight.get_mut(index) {
+                *flag = false;
             }
-            unmap_result = unmap_result.and(unmapped);
         }
-
-        // Detach handles and emit trace unmap events strictly for segments whose `cuMemUnmap`
-        // run succeeded.
-        let mut items: Vec<ReleasedItem> = Vec::with_capacity(unmapped_indices.len());
-        for index in unmapped_indices {
+        let mut items: Vec<ReleasedItem> = Vec::with_capacity(outcome.unmapped_indices.len());
+        for index in outcome.unmapped_indices {
             let (offset, bytes, handle, _) = &mut self.segments[index];
             let Some(handle) = handle.take() else {
                 continue;
@@ -568,11 +695,11 @@ impl SegmentedMapping {
             });
         }
 
-        Ok(ReleasedSegments {
+        ReleasedSegments {
             device: self.device,
-            unmap_result,
+            unmap_result: outcome.unmap_result,
             items,
-        })
+        }
     }
 
     /// Changes every mapped segment's access in place under `quiet`, authorized through the
@@ -583,6 +710,11 @@ impl SegmentedMapping {
     ///
     /// Fails when the permission map refuses under `quiet` or the driver refuses.
     pub fn protect(&mut self, quiet: &Quiet, protection: Protection) -> Result<()> {
+        if self.in_flight.iter().any(|&busy| busy) {
+            return Err(Error::invalid(
+                "cannot protect segmented range while a segment VMM operation is in flight",
+            ));
+        }
         let mut mapped_segs: Vec<(usize, usize, usize, Protection)> = Vec::new();
         for (index, &(offset, bytes, ref handle, old_prot)) in self.segments.iter().enumerate() {
             if handle.is_some() {
@@ -657,8 +789,13 @@ impl SegmentedMapping {
         })
     }
 
-    /// Segment `index`'s offset and length, when it is not mapped.
+    /// Segment `index`'s offset and length, when it is not mapped and not `in_flight`.
     fn unmapped(&self, index: usize) -> Result<(usize, usize)> {
+        if self.in_flight.get(index).copied().unwrap_or(false) {
+            return Err(Error::invalid(format!(
+                "segment {index} has a VMM operation in flight"
+            )));
+        }
         match self.segments.get(index) {
             None => Err(Error::invalid(format!("segment {index} does not exist"))),
             Some((_, _, Some(_), _)) => Err(Error::invalid(format!("segment {index} is mapped"))),
@@ -707,6 +844,272 @@ impl SegmentedMapping {
             &self.access,
             protection,
         )
+    }
+}
+
+impl SegmentedCreatePlan {
+    fn into_abort(self) -> SegmentedAbort {
+        SegmentedAbort {
+            indices: vec![self.index],
+        }
+    }
+
+    /// Executes `private::reserve`, `PhysicalAllocation::create_with_lock`,
+    /// `cuMemImportFromShareableHandle`, `cuMemMap`, and `cuMemSetAccess` completely outside any
+    /// [`SegmentedMapping`] mutex.
+    pub fn execute(
+        self,
+    ) -> std::result::Result<(SegmentedCreated, OwnedFd), (Error, SegmentedAbort)> {
+        if self.check_granularity {
+            let granularity = match PhysicalAllocation::granularity(self.device) {
+                Ok(granularity) => granularity,
+                Err(error) => return Err((error, self.into_abort())),
+            };
+            if self.bytes == 0
+                || !self.bytes.is_multiple_of(granularity)
+                || self.bytes > self.reserved
+            {
+                return Err((
+                    Error::invalid(format!(
+                        "segment {} of {} bytes cannot hold a part of {} bytes in multiples of \
+                         the {granularity}-byte granularity",
+                        self.index, self.reserved, self.bytes
+                    )),
+                    self.into_abort(),
+                ));
+            }
+        }
+        let reservation = match crate::private::reserve(
+            self.device,
+            self.bytes as u64,
+            crate::private::NvmlPresence::Excluded,
+        ) {
+            Ok(reservation) => reservation,
+            Err(error) => return Err((error, self.into_abort())),
+        };
+        let window = crate::private::lock_device_window(self.device);
+        let (created, descriptor) =
+            match PhysicalAllocation::create_with_lock(self.device, self.bytes, &window) {
+                Ok(pair) => pair,
+                Err(error) => return Err((error, self.into_abort())),
+            };
+        let context = match PrimaryContext::retain(self.device) {
+            Ok(context) => context,
+            Err(error) => return Err((error, self.into_abort())),
+        };
+        let _guard = match context.enter() {
+            Ok(guard) => guard,
+            Err(error) => return Err((error, self.into_abort())),
+        };
+        let driver = match driver() {
+            Ok(driver) => driver,
+            Err(error) => return Err((error, self.into_abort())),
+        };
+        let handle = match import_descriptor(descriptor.as_fd()) {
+            Ok(handle) => handle,
+            Err(error) => return Err((error, self.into_abort())),
+        };
+        let address = self.address + self.offset as u64;
+        let mapped = {
+            let _op = crate::driver_gate::enter_driver_op("cuMemMap");
+            driver.check(
+                // SAFETY: `[address, address + self.bytes)` lies inside the reserved range, unmapped.
+                unsafe { driver.mem_map(address, self.bytes, 0, handle.raw(), 0) },
+                "cuMemMap",
+            )
+        };
+        if let Err(error) = mapped {
+            return Err((error, self.into_abort()));
+        }
+        if let Err(error) = grant_devices(address, self.bytes, &self.access, self.protection) {
+            let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
+            // SAFETY: unwind the fresh mapping made immediately above before dropping `handle`.
+            let _ = unsafe { driver.mem_unmap(address, self.bytes) };
+            return Err((error, self.into_abort()));
+        }
+        Ok((
+            SegmentedCreated {
+                index: self.index,
+                offset: self.offset,
+                bytes: self.bytes,
+                protection: self.protection,
+                handle,
+                created,
+                reservation,
+            },
+            descriptor,
+        ))
+    }
+}
+
+impl SegmentedImportPlan {
+    fn into_abort(self) -> SegmentedAbort {
+        SegmentedAbort {
+            indices: self.placed.into_iter().map(|(index, ..)| index).collect(),
+        }
+    }
+
+    /// Executes `import_descriptors`, `cuMemMap`, and coalesced `cuMemSetAccess` completely
+    /// outside any [`SegmentedMapping`] mutex, unwinding cleanly on error.
+    pub fn execute(
+        self,
+        descriptors: &[&OwnedFd],
+    ) -> std::result::Result<SegmentedImported, (Error, SegmentedAbort)> {
+        if self.placed.is_empty() {
+            return Ok(SegmentedImported {
+                protection: self.protection,
+                staged: Vec::new(),
+            });
+        }
+        if descriptors.len() != self.placed.len() {
+            return Err((
+                Error::invalid(format!(
+                    "expected {} descriptors for reserved slots, got {}",
+                    self.placed.len(),
+                    descriptors.len()
+                )),
+                self.into_abort(),
+            ));
+        }
+        let context = match PrimaryContext::retain(self.device) {
+            Ok(context) => context,
+            Err(error) => return Err((error, self.into_abort())),
+        };
+        let _guard = match context.enter() {
+            Ok(guard) => guard,
+            Err(error) => return Err((error, self.into_abort())),
+        };
+        let driver = match driver() {
+            Ok(driver) => driver,
+            Err(error) => return Err((error, self.into_abort())),
+        };
+        let ordered_fds: Vec<&OwnedFd> = self
+            .placed
+            .iter()
+            .map(|&(_, _, _, pos)| descriptors[pos])
+            .collect();
+        let workers = default_import_workers(ordered_fds.len());
+        let imported = match import_descriptors(self.device, &ordered_fds, workers) {
+            Ok(imported) => imported,
+            Err(error) => return Err((error, self.into_abort())),
+        };
+
+        let mut staged: Vec<(usize, usize, usize, OwnedAllocationHandle)> =
+            Vec::with_capacity(self.placed.len());
+        let unwind_staged = |staged: &[(usize, usize, usize, OwnedAllocationHandle)]| {
+            for &(_, offset, bytes, _) in staged {
+                let addr = self.address + offset as u64;
+                let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                // SAFETY: `addr` was freshly mapped for `bytes` inside this call and never exposed.
+                let _ = unsafe { driver.mem_unmap(addr, bytes) };
+            }
+        };
+
+        for (&(index, offset, bytes, _), handle) in self.placed.iter().zip(imported) {
+            let address = self.address + offset as u64;
+            let map = {
+                let _op = crate::driver_gate::enter_driver_op("cuMemMap");
+                driver.check(
+                    // SAFETY: the target lies inside the reserved range, unmapped; CUDA requires
+                    // `offset == 0` in `cuMemMap`.
+                    unsafe { driver.mem_map(address, bytes, 0, handle.raw(), 0) },
+                    "cuMemMap",
+                )
+            };
+            if let Err(error) = map {
+                unwind_staged(&staged);
+                return Err((error, self.into_abort()));
+            }
+            staged.push((index, offset, bytes, handle));
+        }
+
+        let runs = coalesce_access_runs(
+            staged
+                .iter()
+                .map(|&(_, offset, bytes, _)| (offset, bytes, ())),
+        );
+        for &(offset, bytes, ()) in &runs {
+            if let Err(error) = grant_devices(
+                self.address + offset as u64,
+                bytes,
+                &self.access,
+                self.protection,
+            ) {
+                unwind_staged(&staged);
+                return Err((error, self.into_abort()));
+            }
+        }
+
+        Ok(SegmentedImported {
+            protection: self.protection,
+            staged: staged
+                .into_iter()
+                .map(|(index, offset, _, handle)| (index, offset, handle))
+                .collect(),
+        })
+    }
+}
+
+impl SegmentedUnmapPlan {
+    /// Executes coalesced `cuMemUnmap` runs completely outside any [`SegmentedMapping`] mutex.
+    pub fn execute(self) -> SegmentedUnmapOutcome {
+        if self.indices.is_empty() {
+            return SegmentedUnmapOutcome {
+                indices: self.indices,
+                unmapped_indices: Vec::new(),
+                unmap_result: Ok(()),
+            };
+        }
+        let context = match PrimaryContext::retain(self.device) {
+            Ok(context) => context,
+            Err(error) => {
+                return SegmentedUnmapOutcome {
+                    indices: self.indices,
+                    unmapped_indices: Vec::new(),
+                    unmap_result: Err(error),
+                };
+            }
+        };
+        let _guard = match context.enter() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return SegmentedUnmapOutcome {
+                    indices: self.indices,
+                    unmapped_indices: Vec::new(),
+                    unmap_result: Err(error),
+                };
+            }
+        };
+        let driver = match driver() {
+            Ok(driver) => driver,
+            Err(error) => {
+                return SegmentedUnmapOutcome {
+                    indices: self.indices,
+                    unmapped_indices: Vec::new(),
+                    unmap_result: Err(error),
+                };
+            }
+        };
+
+        let runs = coalesce_unmap_runs_indexed(self.spans);
+        let mut unmap_result = Ok(());
+        let mut unmapped_indices: Vec<usize> = Vec::with_capacity(self.indices.len());
+        for (address, bytes, tags) in runs {
+            let unmapped = {
+                let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                // SAFETY: `[address, address + bytes)` is a contiguous run mapped by this mapping.
+                driver.check(unsafe { driver.mem_unmap(address, bytes) }, "cuMemUnmap")
+            };
+            if unmapped.is_ok() {
+                unmapped_indices.extend(tags);
+            }
+            unmap_result = unmap_result.and(unmapped);
+        }
+        SegmentedUnmapOutcome {
+            indices: self.indices,
+            unmapped_indices,
+            unmap_result,
+        }
     }
 }
 

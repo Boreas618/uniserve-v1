@@ -106,6 +106,10 @@ pub(in crate::process) struct EpochStorage {
     pub(in crate::process) reclaim_watch: Option<operations::reclaim::ReclaimWatch>,
     /// Active GPU reclaim coordination state.
     pub(in crate::process) switch_host: Arc<Mutex<operations::reclaim::ReclaimState>>,
+    /// Monotonic generation incremented on every accepted `EpochLoop::drain`, tagging detached
+    /// drain completion callbacks (`idle_replies` and `replies`) so a late callback from a rolled-
+    /// back earlier drain can never release active step pages or park a subsequent drain.
+    pub(in crate::process) drain_gen: u64,
 }
 
 impl EpochStorage {
@@ -121,6 +125,7 @@ impl EpochStorage {
             prepared_experts: BTreeMap::new(),
             reclaim_watch: None,
             switch_host: Arc::new(Mutex::new(operations::reclaim::ReclaimState::default())),
+            drain_gen: 0,
         }
     }
 

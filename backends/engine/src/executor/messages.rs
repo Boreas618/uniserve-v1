@@ -304,6 +304,10 @@ pub(crate) enum DataOperation {
     /// Maps trailing unmapped chunked VMM step-page chunks (`column = 1`) into available GPU room
     /// off worker threads (`WeightBinding::grow_step_pages`). Returns total chunks newly mapped.
     GrowStepPages,
+    /// Unmaps and releases all mapped chunked VMM step-page chunks (`column = 1`) across every
+    /// rank once the draining epoch will execute no further forward step (`running == 0 &&
+    /// in_flight == 0`), settling Storage Server private/process accounting immediately.
+    ReleaseStepPages,
     /// Suspends the graph pools and releases every segment. Returns every rank's segment table.
     Sleep,
     /// Suspends the graph pools.
@@ -471,6 +475,8 @@ pub(crate) enum OperatedReply {
     Bool(bool),
     /// Unsigned count reply (`GrowStepPages`).
     Count(u32),
+    /// Freed CUDA device ordinals and bytes per device (`ReleaseStepPages`).
+    StepReleased { devices: Vec<u32>, bytes: u64 },
     /// CUDA device ordinals freed by segment release (`ReleaseSegments`).
     Devices(Vec<u32>),
     /// Per-rank KV segment tables (`CreateSegments`, `SegmentTables`, `Sleep`).
@@ -505,6 +511,7 @@ impl OperatedReply {
             Self::Unit => "unit",
             Self::Bool(_) => "bool",
             Self::Count(_) => "count",
+            Self::StepReleased { .. } => "step_released",
             Self::Devices(_) => "devices",
             Self::Tables(_) => "tables",
             Self::Places(_) => "places",
@@ -1020,6 +1027,7 @@ mod link_tests {
                 demand_segments: 4096,
             },
             DataOperation::GrowStepPages,
+            DataOperation::ReleaseStepPages,
             DataOperation::Sleep,
             DataOperation::SuspendGraphs,
             DataOperation::RestoreGraphs,
@@ -1137,6 +1145,12 @@ mod link_tests {
             MainProcessResponse::result(batch::BatchOutput::default(), &stamped(), 14),
             MainProcessResponse::Operated {
                 reply: OperatedReply::Devices(vec![3]),
+            },
+            MainProcessResponse::Operated {
+                reply: OperatedReply::StepReleased {
+                    devices: vec![0, 1],
+                    bytes: 1 << 30,
+                },
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::Unit,
