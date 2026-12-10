@@ -4314,6 +4314,231 @@ fn quota_pressure_emits_reclaim_to_transfer_server_and_admits_once_context_relea
     });
     assert_eq!(await_reclaim(&mut transfer), (GPU, 600));
     settle_transfer_ctx(&mut transfer, 0);
-    let (_worker, freed) = reclaim_thread.join().unwrap();
+    let (mut worker, freed) = reclaim_thread.join().unwrap();
     assert_eq!(freed, 400);
+
+    // 3) Regression for `#1726` (P1): tightening `limit` WITHOUT raising any reservation
+    //    (`raises_bytes == 0`, `limit: Some(500)`) while an idle Transfer Server holds 400 B of
+    //    `TransferContext` (`400 + 100 + 400 = 900 > 500`, shortfall `400 <= 400`) must suspend,
+    //    emit `Event::Reclaim(400)` to Transfer Server, and succeed on the first try once
+    //    Transfer Server settles `WindowEnd(TransferContext, 0)`.
+    settle_transfer_ctx(&mut transfer, 400);
+    let tighten_thread = std::thread::spawn(move || {
+        worker
+            .reserve(GPU, 2000, Some(500), vec![(StorageTag::Process, 400)])
+            .expect("tightening limit with raises_bytes==0 must wait for idle TransferContext");
+        worker
+    });
+    assert_eq!(await_reclaim(&mut transfer), (GPU, 400));
+    settle_transfer_ctx(&mut transfer, 0);
+    let mut worker = tighten_thread.join().unwrap();
+    let tightened = quota_of(&mut worker);
+    assert_eq!((tightened.limit, tightened.usage()), (Some(500), 500));
+}
+
+/// Regression test (`#1726` P0): on a non-Fabric GPU (`fabric: None` on every `Allocated` /
+/// `AllocatedBatch`), sequential `Allocate` and `AllocateBatch` calls must keep `TransferContext`
+/// warm (zero `Event::Reclaim` while storages remain on the GPU), and once all storages and
+/// reservations retire (`device_total_usage == TransferContext`), Storage Server must immediately
+/// emit `Event::Reclaim` so the GPU settles back to `0 MiB`.
+#[test]
+fn non_fabric_sequential_allocations_keep_context_warm_and_release_when_gpu_empties() {
+    use std::os::fd::AsFd as _;
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{
+        ContextBytes, Event, Link, LinkBandwidth, LinkEnd, Location, Request as ServerRequest,
+    };
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let meas_id = transfer
+        .submit(
+            &ServerRequest::Measured {
+                links: vec![LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Host,
+                        destination: LinkEnd::Host,
+                    },
+                    bytes_per_second: 1 << 30,
+                }],
+                ends: Vec::new(),
+                reads: Vec::new(),
+                contexts: vec![ContextBytes {
+                    gpu: GPU,
+                    bytes: 400,
+                }],
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+                granularities: vec![(GPU, 1)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(meas_id, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+
+    let settle_transfer_ctx = |transfer: &mut ::storage::Client, bytes: u64| {
+        let wb = transfer
+            .submit(&ServerRequest::WindowBegin { gpu: GPU }, &[])
+            .unwrap();
+        assert!(matches!(
+            transfer.wait_response(wb, None, Some(deadline)).unwrap(),
+            ::storage::client::Wait::Done(_)
+        ));
+        let we = transfer
+            .submit(
+                &ServerRequest::WindowEnd {
+                    gpu: GPU,
+                    total: 4096,
+                    tag: StorageTag::TransferContext,
+                    bytes,
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(
+            transfer.wait_response(we, None, Some(deadline)).unwrap(),
+            ::storage::client::Wait::Done(_)
+        ));
+    };
+
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    head.publish(vec![1]).unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+
+    // Run 3 sequential non-Fabric allocations (`Allocate` -> `AllocateBatch` -> `Allocate`) on a
+    // worker thread while the mock Transfer Server retains `TransferContext = 400` on the first
+    // allocation and returns `fabric: None` on every reply.
+    let alloc_thread = std::thread::spawn(move || {
+        let (s1, _r1, _fd1) = worker
+            .allocate(Location::Device { gpu: GPU }, 128, None)
+            .unwrap();
+        let batch = worker
+            .allocate_batch(Location::Device { gpu: GPU }, vec![128, 128])
+            .unwrap();
+        let (s4, _r4, _fd4) = worker
+            .allocate(Location::Device { gpu: GPU }, 128, None)
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+        (worker, s1, batch, s4)
+    });
+
+    let mut retained = false;
+    let mut answered = 0usize;
+    while answered < 3 {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((
+                Event::Allocate {
+                    request,
+                    gpu,
+                    bytes,
+                },
+                _,
+            )) => {
+                assert_eq!(gpu, GPU);
+                if !retained {
+                    settle_transfer_ctx(&mut transfer, 400);
+                    retained = true;
+                }
+                let fd = memfd(&vec![0u8; bytes as usize]);
+                let id = transfer
+                    .submit(
+                        &ServerRequest::Allocated {
+                            request,
+                            bytes,
+                            fabric: None,
+                            failure: None,
+                        },
+                        &[fd.as_fd()],
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(id, None, Some(deadline)).unwrap(),
+                    ::storage::client::Wait::Done(_)
+                ));
+                answered += 1;
+            }
+            ::storage::client::Wait::Done((
+                Event::AllocateBatch {
+                    request,
+                    gpu,
+                    storages,
+                },
+                _,
+            )) => {
+                assert_eq!(gpu, GPU);
+                let fds: Vec<_> = storages
+                    .iter()
+                    .map(|&(_, bytes)| memfd(&vec![0u8; bytes as usize]))
+                    .collect();
+                let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+                let entries: Vec<_> = storages
+                    .into_iter()
+                    .map(|(sid, bytes)| (sid, bytes, None))
+                    .collect();
+                let id = transfer
+                    .submit(
+                        &ServerRequest::AllocatedBatch {
+                            request,
+                            storages: entries,
+                            failure: None,
+                        },
+                        &borrowed,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(id, None, Some(deadline)).unwrap(),
+                    ::storage::client::Wait::Done(_)
+                ));
+                answered += 1;
+            }
+            ::storage::client::Wait::Done((Event::Reclaim { .. }, _)) => {
+                panic!(
+                    "Storage Server must not emit Event::Reclaim while non-Fabric storages live"
+                );
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("unexpected wait while serving non-Fabric allocations: {other:?}"),
+        }
+    }
+    let (worker, _s1, _batch, _s4) = alloc_thread.join().unwrap();
+
+    // Confirm no spurious `Event::Reclaim` arrives while the 4 non-Fabric storages remain live.
+    assert!(
+        matches!(
+            transfer
+                .wait_next_event(None, Some(Instant::now() + Duration::from_millis(50)))
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "TransferContext must remain warm while non-Fabric storages live on the GPU"
+    );
+
+    // Retire the worker and unclaim the epoch so every non-Fabric storage leaves the GPU;
+    // Storage Server must immediately emit `Event::Reclaim(400)` to drop the GPU to `0 MiB`.
+    drop(worker);
+    head.unclaim(1, vec![scope("text", 0)]).unwrap();
+    loop {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+                assert_eq!((gpu, bytes), (GPU, 400));
+                break;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected empty-GPU Event::Reclaim(400), got {other:?}"),
+        }
+    }
+    settle_transfer_ctx(&mut transfer, 0);
+    let quotas = head.usage(vec![GPU]).unwrap().quotas;
+    assert_eq!(quotas.iter().map(::storage::Quota::usage).sum::<u64>(), 0);
 }

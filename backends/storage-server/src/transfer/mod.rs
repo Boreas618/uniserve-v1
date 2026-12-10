@@ -120,7 +120,7 @@ use platform::{DeviceId, PhysicalAllocation};
 use rustix::event::{PollFd, PollFlags, poll};
 
 pub use calibration::Calibration;
-use contexts::{Contexts, GpuContext, Hold, Reservation, Reservations, ResourcePin};
+use contexts::{Contexts, GpuContext, Hold, Reservation, Reservations};
 use devices::Gpus;
 use network::{Direction, Exposure, Inbound, Leases, Network};
 use staging::Staging;
@@ -482,23 +482,17 @@ enum Done {
     /// The device storage of the server's allocation `request`: its POSIX
     /// descriptor, its size, rounded up to the GPU's granularity, and its
     /// creating handle when it exported a fabric handle; or why it could not
-    /// be created. `hold` stays alive until the main thread records any
-    /// returned fabric handle in `self.created` with its [`ResourcePin`], so
-    /// the GPU context never tears down in the gap between the allocator thread
-    /// and the main thread.
+    /// be created.
     Allocated {
         request: u64,
         allocated: Result<(OwnedFd, u64, Option<PhysicalAllocation>), String>,
-        hold: Option<Hold>,
     },
     /// The device storages of the server's atomic batch allocation `request`: each entry is
     /// `(storage, descriptor, observed_bytes, creating_handle)`, or why the batch could not be
-    /// created (with every earlier entry rolled back). `hold` stays alive until the main thread
-    /// pins every returned fabric handle in `self.created`.
+    /// created (with every earlier entry rolled back).
     AllocatedBatch {
         request: u64,
         allocated: Result<Vec<BatchStorage>, String>,
-        hold: Option<Hold>,
     },
     /// Nothing of the storages the server freed is held by this process any more: no task holds
     /// their allocations, their mappings are torn down and their creating handles released
@@ -621,9 +615,9 @@ impl Allocators {
                         if stopping.load(Ordering::Acquire) {
                             break;
                         }
-                        // Each allocation runs in the GPU's session; pass `hold` back to the main
-                        // thread so any fabric handle is pinned in `self.created` before `hold`
-                        // drops, avoiding a teardown race on the first allocation of a GPU.
+                        // Each allocation runs in the GPU's session; once retained, the session
+                        // stays resident across subsequent Fabric and non-Fabric allocations until
+                        // the Storage Server requests release (`Event::Reclaim`) or shutdown.
                         let done = match job {
                             AllocJob::Single {
                                 request,
@@ -637,11 +631,7 @@ impl Allocators {
                                     .map_err(|error| {
                                         format!("on GPU {}: {error}", platform::DeviceUuid(gpu))
                                     });
-                                Done::Allocated {
-                                    request,
-                                    allocated,
-                                    hold: Some(hold),
-                                }
+                                Done::Allocated { request, allocated }
                             }
                             AllocJob::Batch {
                                 request,
@@ -673,11 +663,7 @@ impl Allocators {
                                     .map_err(|error| {
                                         format!("on GPU {}: {error}", platform::DeviceUuid(gpu))
                                     });
-                                Done::AllocatedBatch {
-                                    request,
-                                    allocated,
-                                    hold: Some(hold),
-                                }
+                                Done::AllocatedBatch { request, allocated }
                             }
                         };
                         let _ = done_tx.send(done);
@@ -724,21 +710,6 @@ enum ResponseSink {
     Freed(mpsc::SyncSender<Result<u64, String>>),
 }
 
-/// A given allocation paired with its optional passive GPU resource pin.
-///
-/// Field drop order is intentional: `mapping` drops first (calling `contexts.forget(id)`) before
-/// `_pin` decrements the GPU's resource count and potentially schedules session teardown.
-struct GivenAllocation {
-    mapping: Arc<Mapping>,
-    _pin: Option<ResourcePin>,
-}
-
-/// A fabric-backed device storage created by this process paired with its passive GPU resource pin.
-struct CreatedStorage {
-    allocation: PhysicalAllocation,
-    _pin: Option<ResourcePin>,
-}
-
 /// The Transfer Server's state on its main thread.
 struct TransferServer {
     /// Dropped first (and explicitly closed at the start of `TransferServer::drop`) so any
@@ -751,12 +722,11 @@ struct TransferServer {
     /// The host's calibration, which ranks the GPUs that may run a copy.
     calibration: Arc<Calibration>,
     /// The allocations the server gave, until it takes them back.
-    allocations: HashMap<Allocation, GivenAllocation>,
+    allocations: HashMap<Allocation, Arc<Mapping>>,
     /// The creating handles of the device storage this process created with
     /// a fabric handle, by the ledger's storage number, until the server
-    /// frees the storage: each keeps its fabric handle importable and pins
-    /// its GPU's context residency until released or evicted under pressure.
-    created: HashMap<u64, CreatedStorage>,
+    /// frees the storage: each keeps its fabric handle importable.
+    created: HashMap<u64, PhysicalAllocation>,
     /// The storages this process holds an allocation of, whether the server still gives it or
     /// a task that copies it holds it after the server took it back.
     held: Arc<Held>,
@@ -949,13 +919,6 @@ impl TransferServer {
                     Allocation::Storage { storage } => Some(self.held.hold(storage)),
                     Allocation::Fabric { .. } | Allocation::Remote { .. } => None,
                 };
-                let pin = match &end {
-                    LinkEnd::Device { gpu } => self
-                        .gpus
-                        .by_uuid(*gpu)
-                        .and_then(|found| self.contexts.pin_resource(found.device)),
-                    LinkEnd::Host | LinkEnd::Remote { .. } => None,
-                };
                 let mapped = Mapping::new(
                     end,
                     bytes,
@@ -965,13 +928,7 @@ impl TransferServer {
                     self.contexts.forget_hook(),
                     hold,
                 );
-                self.allocations.insert(
-                    allocation,
-                    GivenAllocation {
-                        mapping: Arc::new(mapped),
-                        _pin: pin,
-                    },
-                );
+                self.allocations.insert(allocation, Arc::new(mapped));
             }
             Event::AllocationReleased { allocation } => {
                 // A task that copies it holds it until its copies complete;
@@ -1410,7 +1367,6 @@ impl TransferServer {
                 let _ = self.helpers.sender.send(Done::Allocated {
                     request,
                     allocated: Err(message),
-                    hold: None,
                 });
                 let _ = rustix::io::write(&*self.helpers.wake, b"x");
             }
@@ -1447,7 +1403,6 @@ impl TransferServer {
                 let _ = self.helpers.sender.send(Done::AllocatedBatch {
                     request,
                     allocated: Err(message),
-                    hold: None,
                 });
                 let _ = rustix::io::write(&*self.helpers.wake, b"x");
             }
@@ -1471,7 +1426,7 @@ impl TransferServer {
     fn release(&mut self, storages: Vec<u64>) {
         let created: Vec<(u64, PhysicalAllocation)> = storages
             .iter()
-            .filter_map(|storage| Some((*storage, self.created.remove(storage)?.allocation)))
+            .filter_map(|storage| Some((*storage, self.created.remove(storage)?)))
             .collect();
 
         // Dropping the server's reference here ends its hold when no task copies the storage;
@@ -1602,28 +1557,14 @@ impl TransferServer {
                 }
                 None
             }
-            Done::Allocated {
-                request,
-                allocated,
-                hold,
-            } => Some(match allocated {
+            Done::Allocated { request, allocated } => Some(match allocated {
                 Ok((descriptor, bytes, created)) => {
                     let fabric = created
                         .as_ref()
                         .and_then(PhysicalAllocation::fabric_handle)
                         .map(FabricHandle);
                     if let Some(created) = created {
-                        let pin = hold
-                            .as_ref()
-                            .map(Hold::pin_resource)
-                            .or_else(|| self.contexts.pin_resource(created.device()));
-                        self.created.insert(
-                            request,
-                            CreatedStorage {
-                                allocation: created,
-                                _pin: pin,
-                            },
-                        );
+                        self.created.insert(request, created);
                     }
                     (
                         Request::Allocated {
@@ -1648,11 +1589,7 @@ impl TransferServer {
                     )
                 }
             }),
-            Done::AllocatedBatch {
-                request,
-                allocated,
-                hold,
-            } => Some(match allocated {
+            Done::AllocatedBatch { request, allocated } => Some(match allocated {
                 Ok(items) => {
                     let mut storages = Vec::with_capacity(items.len());
                     let mut descriptors = Vec::with_capacity(items.len());
@@ -1662,17 +1599,7 @@ impl TransferServer {
                             .and_then(PhysicalAllocation::fabric_handle)
                             .map(FabricHandle);
                         if let Some(created) = created {
-                            let pin = hold
-                                .as_ref()
-                                .map(Hold::pin_resource)
-                                .or_else(|| self.contexts.pin_resource(created.device()));
-                            self.created.insert(
-                                storage,
-                                CreatedStorage {
-                                    allocation: created,
-                                    _pin: pin,
-                                },
-                            );
+                            self.created.insert(storage, created);
                         }
                         storages.push((storage, bytes, fabric));
                         descriptors.push(descriptor);
@@ -1847,7 +1774,7 @@ impl TransferServer {
             Allocation::Storage { .. } => self
                 .allocations
                 .get(allocation)
-                .map(|given| Side::Given(Arc::clone(&given.mapping)))
+                .map(|mapped| Side::Given(Arc::clone(mapped)))
                 .ok_or_else(|| format!("{allocation:?} was not given to the Transfer Server")),
             Allocation::Fabric { handle, gpu, bytes } => Ok(Side::Fabric {
                 handle: handle.0,

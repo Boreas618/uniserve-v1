@@ -213,12 +213,19 @@ impl Waiter {
             Self::Quota {
                 reserver,
                 location,
+                limit,
                 tags,
                 ..
             } => {
                 let (add, in_quota) =
                     server.reservation_raise_delta(client, reserver, *location, tags);
-                (add > 0).then_some((add, in_quota))
+                if add > 0 {
+                    Some((add, in_quota || limit.is_some()))
+                } else if limit.is_some() {
+                    Some((0, true))
+                } else {
+                    None
+                }
             }
             Self::Derive { members, .. } | Self::Restore { members, .. } => {
                 members.values().next().map(|&(_, needed)| (needed, true))
@@ -682,9 +689,83 @@ impl Server {
                 .is_some_and(|gpu| !self.transfer_session_pins_gpu(gpu))
     }
 
+    /// Whether `location` (`gpu`) holds no non-`TransferContext` physical usage (no storages,
+    /// no worker reservations, no `Staging`, no other overruns) and has no active Transfer Server
+    /// session, in-flight allocation/derivation/move/task/exposure, measurement window, or
+    /// pending admission on `location`.
+    fn is_gpu_idle_for_transfer_context(&self, location: LocationId, gpu: [u8; 16]) -> bool {
+        let ctx_bytes = self.transfer_context_bytes_on(location);
+        if ctx_bytes == 0 {
+            return false;
+        }
+        if self.device_total_usage(location) != ctx_bytes {
+            return false;
+        }
+        if self.reclaim.queue.window_holder(location).is_some()
+            || !self.reclaim.queue.pending_on(location).is_empty()
+        {
+            return false;
+        }
+        if self.transfer_session_pins_gpu(gpu) {
+            return false;
+        }
+        if self.transfers.allocating.values().any(|p| p.gpu == gpu) {
+            return false;
+        }
+        if self.transfers.has_task_touching_gpu(gpu) {
+            return false;
+        }
+        true
+    }
+
+    /// Releases the Transfer Server's `PrimaryContext` on `location` when no deployment, worker,
+    /// storage, reservation, session, or transfer activity remains there (guaranteeing `0 MiB`
+    /// on stop across both Fabric and non-Fabric GPUs).
+    pub(super) fn maybe_release_idle_transfer_context(&mut self, location: LocationId) {
+        let Some(gpu) = self.store.names.gpu(location) else {
+            return;
+        };
+        if self.is_gpu_idle_for_transfer_context(location, gpu) {
+            let ctx_bytes = self.transfer_context_bytes_on(location);
+            self.request_transfer_context_release(location, ctx_bytes);
+        }
+    }
+
+    /// Scans all GPUs currently holding `StorageTag::TransferContext > 0` and requests release on
+    /// any GPU whose non-`TransferContext` usage and transfer activity have dropped to zero.
+    pub(super) fn release_idle_transfer_contexts(&mut self) {
+        if self.transfers.client.is_none() {
+            return;
+        }
+        let Some(item) = StorageTag::TransferContext.slot_id() else {
+            return;
+        };
+        let mut locs: Vec<LocationId> = self
+            .store
+            .ledger
+            .transfer_reservations()
+            .iter()
+            .filter(|((_, it), bytes)| *it == item && *bytes > 0)
+            .map(|((loc, _), _)| *loc)
+            .collect();
+        for ov in self.reclaim.queue.overruns() {
+            if ov.owner == WindowOwner::TransferServer
+                && ov.item == item
+                && ov.bytes > 0
+                && !locs.contains(&ov.gpu)
+            {
+                locs.push(ov.gpu);
+            }
+        }
+        for loc in locs {
+            self.maybe_release_idle_transfer_context(loc);
+        }
+    }
+
     /// Called whenever storage or reservations are freed on `location`: absorbs any driver
     /// overruns into [`DeviceStorage`] first, notifies [`ReclaimQueue`] of any target epoch that
-    /// no longer holds memory on `location`, and wakes FIFO pending requests on `location`.
+    /// no longer holds memory on `location`, wakes FIFO pending requests on `location`, and
+    /// releases an idle `TransferContext` if no other usage or work remains on `location`.
     pub(super) fn on_gpu_space_freed(&mut self, location: LocationId) {
         if self.transfer_context_bytes_on(location) == 0 {
             self.reclaim.transfer_reclaim_in_flight.remove(&location);
@@ -714,6 +795,7 @@ impl Server {
         if !self.reclaim.queue.pending_on(location).is_empty() {
             self.try_resolve_pending(location);
         }
+        self.maybe_release_idle_transfer_context(location);
     }
 
     /// Called on every GPU that has pending entries or overruns after an operation that may have
@@ -730,6 +812,7 @@ impl Server {
         for loc in gpus {
             self.on_gpu_space_freed(loc);
         }
+        self.release_idle_transfer_contexts();
     }
 
     /// Drains any GPUs recorded by [`Coordinator::note_freed_gpu`] safely outside

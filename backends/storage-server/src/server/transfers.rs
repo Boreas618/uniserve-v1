@@ -447,6 +447,16 @@ struct Total {
 }
 
 impl Transfers {
+    /// Whether any active transfer task copies over a link touching `gpu`.
+    pub(super) fn has_task_touching_gpu(&self, gpu: [u8; 16]) -> bool {
+        let target = LinkEnd::Device { gpu };
+        self.tasks.values().any(|task| {
+            task.links
+                .iter()
+                .any(|link| link.source == target || link.destination == target)
+        })
+    }
+
     /// Whether any freed device storage releases are queued to be pushed to the Transfer Server.
     pub(super) fn has_unsent_releases(&self) -> bool {
         !self.unsent.is_empty()
