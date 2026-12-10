@@ -42,6 +42,10 @@ struct GateState {
     gate: BipartiteGate,
     holders_a: Vec<(u64, HolderInfo)>,
     holders_b: Vec<(u64, HolderInfo)>,
+    /// Last holder whose release drained its side to zero while opposite callers were waiting,
+    /// paired with the exact duration it held the gate (recorded only on contended drain exits).
+    last_release_a: Option<(HolderInfo, u64)>,
+    last_release_b: Option<(HolderInfo, u64)>,
     next_token: u64,
 }
 
@@ -51,6 +55,8 @@ impl GateState {
             gate: BipartiteGate::new(),
             holders_a: Vec::new(),
             holders_b: Vec::new(),
+            last_release_a: None,
+            last_release_b: None,
             next_token: 1,
         }
     }
@@ -74,6 +80,13 @@ impl GateState {
             Side::B => &self.holders_a,
         };
         slots.iter().map(|&(_, info)| info).min_by_key(|i| i.since)
+    }
+
+    fn last_release_opposite(&self, side: Side) -> Option<(HolderInfo, u64)> {
+        match side {
+            Side::A => self.last_release_b,
+            Side::B => self.last_release_a,
+        }
     }
 }
 
@@ -132,7 +145,7 @@ impl Gate {
             Side::A => g.can_enter_a(),
             Side::B => g.can_enter_b(),
         };
-        let (wait_start, blocker) = if !can_enter(&state.gate) {
+        let (wait_start, blocker, released) = if !can_enter(&state.gate) {
             let start = Instant::now();
             let blocker = state.oldest_opposite(side);
             let waited = match side {
@@ -150,14 +163,14 @@ impl Gate {
                 Side::B => state.gate.finish_enter_b(waited),
             };
             debug_assert!(entered);
-            (Some(start), blocker)
+            (Some(start), blocker, state.last_release_opposite(side))
         } else {
             let entered = match side {
                 Side::A => state.gate.finish_enter_a(false),
                 Side::B => state.gate.finish_enter_b(false),
             };
             debug_assert!(entered);
-            (None, None)
+            (None, None, None)
         };
         let acquired = Instant::now();
         let token = state.alloc_token();
@@ -179,7 +192,7 @@ impl Gate {
                     Side::A => self.op_a,
                     Side::B => self.op_b,
                 };
-                record_gate_wait(sink, op, acquired, wait_us, blocker, caller);
+                record_gate_wait(sink, op, acquired, wait_us, blocker, released, caller);
             }
         }
         token
@@ -188,14 +201,27 @@ impl Gate {
     fn exit(&self, side: Side, token: u64) {
         let mut state = crate::lock(&self.state);
         let slots = state.holders_mut(side);
-        if let Some(pos) = slots.iter().position(|&(t, _)| t == token) {
-            slots.swap_remove(pos);
-        }
+        let exited_info = slots
+            .iter()
+            .position(|&(t, _)| t == token)
+            .map(|pos| slots.swap_remove(pos).1);
         let notify = match side {
             Side::A => state.gate.exit_a(),
             Side::B => state.gate.exit_b(),
         };
         if notify {
+            if let Some(info) = exited_info {
+                let held_us = u64::try_from(
+                    Instant::now()
+                        .saturating_duration_since(info.since)
+                        .as_micros(),
+                )
+                .unwrap_or(u64::MAX);
+                match side {
+                    Side::A => state.last_release_a = Some((info, held_us)),
+                    Side::B => state.last_release_b = Some((info, held_us)),
+                }
+            }
             self.wake.notify_all();
         }
     }
@@ -209,13 +235,20 @@ fn record_gate_wait(
     acquired: Instant,
     wait_us: u64,
     blocker: Option<HolderInfo>,
+    released: Option<(HolderInfo, u64)>,
     caller: &'static Location<'static>,
 ) {
     let Some(sink) = sink.or_else(crate::observability::sink) else {
         return;
     };
-    let holder = match blocker {
-        Some(info) => {
+    let holder = match (released, blocker) {
+        (Some((info, held_us)), _) => format!(
+            "{}@{}:{} (held {held_us}us)",
+            info.tag,
+            info.loc.file(),
+            info.loc.line()
+        ),
+        (None, Some(info)) => {
             let held_us = u64::try_from(acquired.saturating_duration_since(info.since).as_micros())
                 .unwrap_or(u64::MAX);
             format!(
@@ -225,7 +258,7 @@ fn record_gate_wait(
                 info.loc.line()
             )
         }
-        None => "unknown".to_owned(),
+        (None, None) => "unknown".to_owned(),
     };
     sink(op, wait_us, &holder, caller);
 }
@@ -1092,6 +1125,172 @@ mod tests {
             outcome,
             Ok(Some(GateError::DriverOpWhileSubmit)),
             "driver_op inside graph-submit group must fail immediately instead of hanging"
+        );
+    }
+
+    #[test]
+    fn waiting_plan_stops_concurrent_capture_daisy_chaining_at_bucket_boundary() {
+        // Reproduces the 4-worker warm-up contention pattern on `CAPTURE_PLAN_GATE`:
+        // 4 concurrent background capture threads each loop over 8 buckets back-to-back with zero
+        // gap while an online serving worker enters Side B (`plan` / `GroupMode::Eager`).
+        // Once Side B registers as waiting, NO capture thread may start a second bucket ahead of
+        // Side B: Side B must run strictly after the single in-flight wave of 4 buckets drains.
+        const CAPTURE_WORKERS: usize = 4;
+        const BUCKETS_PER_WORKER: usize = 8;
+
+        let gate = Arc::new(Gate::new("capture", "plan"));
+        let wave_one_entered = Arc::new(std::sync::Barrier::new(CAPTURE_WORKERS + 1));
+        let wave_one_release = Arc::new(std::sync::Barrier::new(CAPTURE_WORKERS + 1));
+        let captures_started = Arc::new(AtomicUsize::new(0));
+        let plan_entered = Arc::new(AtomicBool::new(false));
+        let captures_before_plan = Arc::new(AtomicUsize::new(0));
+        let plan_saw_overlap = Arc::new(AtomicBool::new(false));
+        let active_captures = Arc::new(AtomicUsize::new(0));
+
+        let mut workers = Vec::with_capacity(CAPTURE_WORKERS);
+        for _ in 0..CAPTURE_WORKERS {
+            let g = Arc::clone(&gate);
+            let w_enter = Arc::clone(&wave_one_entered);
+            let w_rel = Arc::clone(&wave_one_release);
+            let started = Arc::clone(&captures_started);
+            let active = Arc::clone(&active_captures);
+            workers.push(thread::spawn(move || {
+                for bucket in 0..BUCKETS_PER_WORKER {
+                    let tok = g.enter(
+                        Side::A,
+                        false,
+                        "capture",
+                        Location::caller(),
+                        None,
+                        u64::MAX,
+                    );
+                    active.fetch_add(1, Ordering::AcqRel);
+                    started.fetch_add(1, Ordering::AcqRel);
+                    if bucket == 0 {
+                        w_enter.wait();
+                        w_rel.wait();
+                    }
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    g.exit(Side::A, tok);
+                }
+            }));
+        }
+
+        // Wait until all 4 capture workers hold bucket 0 concurrently (`active_a == 4`).
+        wave_one_entered.wait();
+        assert_eq!(captures_started.load(Ordering::Acquire), CAPTURE_WORKERS);
+
+        // Online worker enters Side B (`plan`) while all 4 captures are in flight.
+        let g_plan = Arc::clone(&gate);
+        let p_entered = Arc::clone(&plan_entered);
+        let c_started = Arc::clone(&captures_started);
+        let c_before = Arc::clone(&captures_before_plan);
+        let p_overlap = Arc::clone(&plan_saw_overlap);
+        let active_obs = Arc::clone(&active_captures);
+        let plan_thread = thread::spawn(move || {
+            let tok = g_plan.enter(Side::B, false, "plan", Location::caller(), None, u64::MAX);
+            if active_obs.load(Ordering::Acquire) > 0 {
+                p_overlap.store(true, Ordering::Release);
+            }
+            c_before.store(c_started.load(Ordering::Acquire), Ordering::Release);
+            p_entered.store(true, Ordering::Release);
+            g_plan.exit(Side::B, tok);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::lock(&gate.state).gate.waiters_b == 0 {
+            assert!(Instant::now() < deadline, "plan waiter did not register");
+            std::hint::spin_loop();
+        }
+        // As soon as Side B registered, `prefer_a` flipped to `false`, blocking capture bucket 1.
+        assert!(!crate::lock(&gate.state).gate.prefer_a);
+        assert!(!crate::lock(&gate.state).gate.can_enter_a());
+
+        // Release bucket 0 on all 4 capture workers: every worker must yield at the bucket 0 -> 1
+        // boundary so `plan_thread` runs BEFORE ANY worker starts bucket 1.
+        wave_one_release.wait();
+        plan_thread.join().expect("plan thread completed");
+        for w in workers {
+            w.join().expect("capture worker completed");
+        }
+
+        assert!(plan_entered.load(Ordering::Acquire));
+        assert!(!plan_saw_overlap.load(Ordering::Acquire));
+        assert_eq!(
+            captures_before_plan.load(Ordering::Acquire),
+            CAPTURE_WORKERS,
+            "background capture daisy-chained past a waiting online plan instead of yielding at bucket boundary"
+        );
+        assert_eq!(
+            captures_started.load(Ordering::Acquire),
+            CAPTURE_WORKERS * BUCKETS_PER_WORKER
+        );
+    }
+
+    #[test]
+    fn fair_plan_never_starves_waiting_capture() {
+        let gate = Arc::new(Gate::new("capture", "plan"));
+        let (p1_entered_tx, p1_entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (p1_release_tx, p1_release_rx) = std::sync::mpsc::sync_channel(1);
+
+        let g1 = Arc::clone(&gate);
+        let p1 = thread::spawn(move || {
+            let tok = g1.enter(Side::B, false, "plan1", Location::caller(), None, u64::MAX);
+            p1_entered_tx.send(()).unwrap();
+            p1_release_rx.recv().unwrap();
+            g1.exit(Side::B, tok);
+        });
+        p1_entered_rx.recv().unwrap();
+
+        let cap_ran = Arc::new(AtomicBool::new(false));
+        let cap_ran_c = Arc::clone(&cap_ran);
+        let g_cap = Arc::clone(&gate);
+        let cap = thread::spawn(move || {
+            let tok = g_cap.enter(
+                Side::A,
+                false,
+                "capture",
+                Location::caller(),
+                None,
+                u64::MAX,
+            );
+            cap_ran_c.store(true, Ordering::Release);
+            g_cap.exit(Side::A, tok);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::lock(&gate.state).gate.waiters_a == 0 {
+            assert!(Instant::now() < deadline, "capture waiter did not register");
+            std::hint::spin_loop();
+        }
+        assert!(crate::lock(&gate.state).gate.prefer_a);
+        assert!(!crate::lock(&gate.state).gate.can_enter_b());
+
+        let p2_jumped = Arc::new(AtomicBool::new(false));
+        let p2_jumped_c = Arc::clone(&p2_jumped);
+        let cap_obs = Arc::clone(&cap_ran);
+        let g2 = Arc::clone(&gate);
+        let p2 = thread::spawn(move || {
+            let tok = g2.enter(Side::B, false, "plan2", Location::caller(), None, u64::MAX);
+            if !cap_obs.load(Ordering::Acquire) {
+                p2_jumped_c.store(true, Ordering::Release);
+            }
+            g2.exit(Side::B, tok);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::lock(&gate.state).gate.waiters_b == 0 {
+            assert!(Instant::now() < deadline, "late plan waiter did not park");
+            std::hint::spin_loop();
+        }
+
+        p1_release_tx.send(()).unwrap();
+        p1.join().unwrap();
+        cap.join().unwrap();
+        p2.join().unwrap();
+        assert!(
+            !p2_jumped.load(Ordering::Acquire),
+            "late Side B plan daisy-chained ahead of waiting Side A capture"
         );
     }
 }

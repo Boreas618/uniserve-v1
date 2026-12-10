@@ -34,6 +34,7 @@ pub use lifecycle::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machine::Machine;
 
     #[test]
     fn lifecycle_unexamined_trial_isolation_commit_evict_and_rollback_preserve() {
@@ -200,6 +201,81 @@ mod tests {
         assert!(gate.can_enter_a());
         assert!(gate.finish_enter_a(true));
         assert!(!gate.exit_a());
+
+        // Symmetric anti-daisy-chaining: when 4 concurrent Side A holders (e.g. multi-worker
+        // background captures) are active and Side B (`plan` / `GroupMode::Eager`) begins waiting,
+        // `prefer_a` flips to `false` immediately so no Side A holder exiting its current bucket
+        // can barge into a second bucket ahead of Side B.
+        let mut cp = BipartiteGate::new();
+        for _ in 0..4 {
+            assert!(cp.can_enter_a());
+            assert!(cp.finish_enter_a(false));
+        }
+        assert!(cp.prefer_a);
+        assert!(cp.begin_wait_b());
+        assert!(!cp.prefer_a);
+        assert!(!cp.can_enter_a());
+        // Three of four Side A holders finish their current bucket: Side A still cannot re-enter!
+        for _ in 0..3 {
+            assert!(!cp.exit_a());
+            assert!(!cp.can_enter_a());
+            assert!(cp.begin_wait_a());
+            assert!(!cp.prefer_a);
+        }
+        // Final Side A holder exits -> wakes waiting Side B immediately.
+        assert!(cp.exit_a());
+        assert!(cp.can_enter_b());
+        assert!(!cp.can_enter_a());
+        // Side B enters: last Side B waiter drains while Side A waiters remain -> flips `prefer_a`
+        // back to `true` so new Side B arrivals cannot daisy-chain past waiting Side A.
+        assert!(cp.finish_enter_b(true));
+        assert!(cp.prefer_a);
+        assert!(!cp.can_enter_b());
+        assert!(cp.exit_b());
+        assert!(cp.can_enter_a());
+    }
+
+    #[test]
+    fn capture_coordinator_pause_and_resume_cold_across_rollback_and_commit() {
+        let mut cc = CaptureCoordinator::new();
+        assert!(!cc.is_cold_blocked(1));
+
+        // Prepare(2): cancels background Work < 2 and reversibly pauses cold captures < 2.
+        cc.take(CaptureInput::CancelBackgroundOlderThan { next: 2 });
+        assert_eq!(cc.next(), Some(CaptureOutput::Ack));
+        cc.take(CaptureInput::PauseCold { below: 2 });
+        assert_eq!(cc.next(), Some(CaptureOutput::Ack));
+        assert!(cc.is_bg_cancelled(1));
+        assert!(cc.is_cold_blocked(1));
+        assert!(!cc.is_cold_blocked(2));
+
+        // Rollback for an unrelated generation does not lift the pause.
+        assert!(!cc.resume_cold(3, false));
+        assert!(cc.is_cold_blocked(1));
+
+        // Rollback(2) lifts the pause and restores cold-capture eligibility for gen 1 even though
+        // `is_bg_cancelled(1)` remains permanently true.
+        cc.take(CaptureInput::ResumeCold {
+            generation: 2,
+            commit: false,
+        });
+        assert_eq!(cc.next(), Some(CaptureOutput::Ack));
+        assert!(cc.is_bg_cancelled(1));
+        assert!(!cc.is_cold_blocked(1));
+
+        // Commit(2) permanently advances `committed_gen` and lifts any pause <= 2.
+        cc.pause_cold(2);
+        assert!(cc.is_cold_blocked(1));
+        assert!(cc.resume_cold(2, true));
+        assert!(cc.is_cold_blocked(1));
+        assert!(!cc.is_cold_blocked(2));
+
+        // A later Prepare(3) -> Rollback(3) restores gen 2 while keeping gen 1 permanently blocked.
+        cc.pause_cold(3);
+        assert!(cc.is_cold_blocked(2));
+        assert!(cc.resume_cold(3, false));
+        assert!(cc.is_cold_blocked(1));
+        assert!(!cc.is_cold_blocked(2));
     }
 
     #[test]

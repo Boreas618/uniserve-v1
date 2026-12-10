@@ -280,7 +280,10 @@ impl BipartiteGate {
             final(self).waiters_b == old(self).waiters_b,
             final(self).deferred_b == old(self).deferred_b,
             ok ==> final(self).waiters_a == old(self).waiters_a + 1,
-            ok && old(self).active_b > 0 ==> final(self).prefer_a == true,
+            ok && old(self).active_b > 0 ==> (
+                final(self).prefer_a == true && !final(self).spec_can_enter_b()
+            ),
+            ok && old(self).active_b == 0 ==> final(self).prefer_a == old(self).prefer_a,
             !ok ==> *final(self) == *old(self),
     {
         if self.waiters_a == usize::MAX {
@@ -294,6 +297,10 @@ impl BipartiteGate {
     }
 
     /// Completes entry onto side A once [`Self::can_enter_a`] holds.
+    ///
+    /// Once the final queued side-A waiter of the current turn enters while side-B waiters are
+    /// pending, yields `prefer_a = false` so newly arriving side-A threads cannot daisy-chain a
+    /// second wave ahead of waiting side-B callers.
     pub fn finish_enter_a(&mut self, waited: bool) -> (ok: bool)
         requires
             old(self).inv(),
@@ -307,7 +314,11 @@ impl BipartiteGate {
             ok && !waited ==> final(self).waiters_a == old(self).waiters_a,
             ok ==> final(self).waiters_b == old(self).waiters_b,
             ok ==> final(self).deferred_b == old(self).deferred_b,
-            ok ==> final(self).prefer_a == old(self).prefer_a,
+            ok && final(self).waiters_a == 0 && final(self).waiters_b > 0 ==> (
+                final(self).prefer_a == false && !final(self).spec_can_enter_a()
+            ),
+            ok && !(final(self).waiters_a == 0 && final(self).waiters_b > 0)
+                ==> final(self).prefer_a == old(self).prefer_a,
             !ok ==> *final(self) == *old(self),
     {
         if !self.can_enter_a() {
@@ -323,6 +334,9 @@ impl BipartiteGate {
             self.waiters_a = self.waiters_a - 1;
         }
         self.active_a = self.active_a + 1;
+        if self.waiters_a == 0 && self.waiters_b > 0 {
+            self.prefer_a = false;
+        }
         true
     }
 
@@ -374,7 +388,10 @@ impl BipartiteGate {
         false
     }
 
-    /// Registers a waiting fair-turn side-B caller.
+    /// Registers a waiting fair-turn side-B caller. When side A is currently active, sets
+    /// `prefer_a = false` so newly arriving side-A callers (such as concurrent multi-worker
+    /// background captures starting their next bucket) yield at the bucket boundary instead of
+    /// daisy-chaining ahead of this side-B caller.
     pub fn begin_wait_b(&mut self) -> (ok: bool)
         requires
             old(self).inv(),
@@ -384,18 +401,28 @@ impl BipartiteGate {
             final(self).active_b == old(self).active_b,
             final(self).waiters_a == old(self).waiters_a,
             final(self).deferred_b == old(self).deferred_b,
-            final(self).prefer_a == old(self).prefer_a,
             ok ==> final(self).waiters_b == old(self).waiters_b + 1,
+            ok && old(self).active_a > 0 ==> (
+                final(self).prefer_a == false && !final(self).spec_can_enter_a()
+            ),
+            ok && old(self).active_a == 0 ==> final(self).prefer_a == old(self).prefer_a,
             !ok ==> *final(self) == *old(self),
     {
         if self.waiters_b == usize::MAX {
             return false;
         }
         self.waiters_b = self.waiters_b + 1;
+        if self.active_a > 0 {
+            self.prefer_a = false;
+        }
         true
     }
 
     /// Completes entry onto side B once [`Self::can_enter_b`] holds.
+    ///
+    /// Once the final queued side-B waiter of the current turn enters while side-A waiters are
+    /// pending, yields `prefer_a = true` so newly arriving side-B threads cannot daisy-chain a
+    /// second wave ahead of waiting side-A callers.
     pub fn finish_enter_b(&mut self, waited: bool) -> (ok: bool)
         requires
             old(self).inv(),
@@ -409,7 +436,11 @@ impl BipartiteGate {
             ok && !waited ==> final(self).waiters_b == old(self).waiters_b,
             ok ==> final(self).waiters_a == old(self).waiters_a,
             ok ==> final(self).deferred_b == old(self).deferred_b,
-            ok ==> final(self).prefer_a == old(self).prefer_a,
+            ok && final(self).waiters_b == 0 && final(self).waiters_a > 0 ==> (
+                final(self).prefer_a == true && !final(self).spec_can_enter_b()
+            ),
+            ok && !(final(self).waiters_b == 0 && final(self).waiters_a > 0)
+                ==> final(self).prefer_a == old(self).prefer_a,
             !ok ==> *final(self) == *old(self),
     {
         if !self.can_enter_b() {
@@ -425,6 +456,9 @@ impl BipartiteGate {
             self.waiters_b = self.waiters_b - 1;
         }
         self.active_b = self.active_b + 1;
+        if self.waiters_b == 0 && self.waiters_a > 0 {
+            self.prefer_a = true;
+        }
         true
     }
 
