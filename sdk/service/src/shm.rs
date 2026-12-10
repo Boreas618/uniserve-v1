@@ -48,9 +48,10 @@
 //! file states nothing, and a process that ignores the variable leaves the file empty, so either
 //! side may be of another build.
 
+use std::ffi::CStr;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -65,93 +66,55 @@ const FINAL_SEALS: SealFlags = SealFlags::WRITE
     .union(SealFlags::SHRINK)
     .union(SealFlags::SEAL);
 
-/// A physically reserved writable anonymous memory file (`memfd_create` + `fallocate`) wrapped by
-/// `service` so higher-layer crates (such as `proto`) can stream bytes into shared memory and seal
-/// it into an immutable [`OwnedFd`] without touching `std::fs::File` directly.
-#[derive(Debug)]
-pub struct AnonymousFile(File);
-
-impl AnonymousFile {
-    /// Allocates `size` bytes of physically reserved anonymous shared memory (`memfd_create`).
-    ///
-    /// # Errors
-    ///
-    /// Fails as [`anonymous`] does.
-    pub fn new(size: usize) -> io::Result<Self> {
-        anonymous(size).map(Self)
-    }
-
-    /// Seals the file against further writes, resizing, and seal changes, returning its owned
-    /// descriptor for read-only mapping or `SCM_RIGHTS` transfer.
-    ///
-    /// # Errors
-    ///
-    /// Fails as [`seal`] does.
-    pub fn seal(self) -> io::Result<OwnedFd> {
-        seal(&self.0)?;
-        Ok(OwnedFd::from(self.0))
-    }
-}
-
-impl io::Write for AnonymousFile {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
-    }
-}
-
-impl AsFd for AnonymousFile {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
-    }
-}
-
-/// Allocates `size` bytes of physically reserved anonymous shared memory (`memfd_create`) and
-/// returns its writable descriptor.
+/// Allocates an anonymous sealable shared-memory file (`memfd_create(name, MFD_CLOEXEC |
+/// MFD_ALLOW_SEALING)`) and returns its writable [`File`].
 ///
-/// The memory has no name: it reaches another process only as a descriptor passed beside a
+/// When `size` is `Some(bytes)`, physically reserves `bytes` bytes via `fallocate` so later mapped
+/// writes cannot raise `SIGBUS`; when `size` is `None`, leaves the file unreserved for streaming
+/// writers whose final length is not known upfront.
+///
+/// The memory has no name on disk: it reaches another process only as a descriptor passed beside a
 /// message (`SCM_RIGHTS`), and the kernel frees it once the last descriptor and the last mapping
 /// of it are gone, so nothing outlives a process that crashes. The file admits seals ([`seal`]).
 ///
 /// # Errors
 ///
-/// Fails when `size` is zero or does not fit a file offset, or when the kernel refuses the file or
-/// its storage.
-pub fn anonymous(size: usize) -> io::Result<File> {
-    if size == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "shared memory must not be empty",
-        ));
-    }
-    // A file's length is a signed offset (`off_t`).
-    if i64::try_from(size).is_err() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "shared memory is too large",
-        ));
+/// Fails when `size` is `Some(0)` or does not fit a file offset, or when the kernel refuses the
+/// file or its storage.
+pub fn anonymous(name: &CStr, size: Option<usize>) -> io::Result<File> {
+    if let Some(size) = size {
+        if size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared memory must not be empty",
+            ));
+        }
+        // A file's length is a signed offset (`off_t`).
+        if i64::try_from(size).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared memory is too large",
+            ));
+        }
     }
 
-    let descriptor = rustix::fs::memfd_create(
-        c"hlse-media",
-        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-    )?;
+    let descriptor =
+        rustix::fs::memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
     let file = File::from(descriptor);
-    reserve(&file, size as u64)?;
+    if let Some(size) = size {
+        reserve(&file, size as u64)?;
+    }
     Ok(file)
 }
 
-/// Seals `file`, an [`anonymous`] file whose contents are final, against writes, size changes and
-/// further seals. A writable shared mapping of it must not exist.
+/// Seals `descriptor`, an [`anonymous`] file whose contents are final, against writes, size
+/// changes and further seals. A writable shared mapping of it must not exist.
 ///
 /// # Errors
 ///
 /// When the kernel refuses a seal: the file admits none, or a writable mapping of it exists.
-pub fn seal(file: &File) -> io::Result<()> {
-    rustix::fs::fcntl_add_seals(file, FINAL_SEALS)?;
+pub fn seal(descriptor: &impl AsFd) -> io::Result<()> {
+    rustix::fs::fcntl_add_seals(descriptor, FINAL_SEALS)?;
     Ok(())
 }
 
@@ -510,15 +473,23 @@ mod tests {
     #[test]
     fn anonymous_file_seals_against_writes() {
         assert_eq!(
-            anonymous(0).unwrap_err().kind(),
+            anonymous(c"hlse-test", Some(0)).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
-        let mut file = anonymous(16).unwrap();
+        let mut file = anonymous(c"hlse-test", Some(16)).unwrap();
         assert!(!sealed(&file).unwrap());
         file.write_all(b"0123456789abcdef").unwrap();
         seal(&file).unwrap();
         assert!(sealed(&file).unwrap());
         assert!(file.write_all(b"x").is_err());
+
+        // Streaming anonymous files (`size = None`) grow on write and seal identically.
+        let mut streaming = anonymous(c"hlse-test-stream", None).unwrap();
+        assert!(!sealed(&streaming).unwrap());
+        streaming.write_all(b"streamed").unwrap();
+        seal(&streaming).unwrap();
+        assert!(sealed(&streaming).unwrap());
+        assert!(streaming.write_all(b"y").is_err());
     }
 
     /// A statement names each NCCL file a process maps once, and only those still linked: a file

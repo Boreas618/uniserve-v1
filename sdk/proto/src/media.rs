@@ -11,7 +11,7 @@
 //! `Submit`, one per condition in request order, and the engine's media reader decodes them; a
 //! request's generated artifact travels from the engine to the daemon beside its event.
 
-use std::io::{self, Write as _};
+use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use service::Mapping;
@@ -42,7 +42,7 @@ const _: () = assert!(PART_BYTES < crate::MESSAGE_BYTES);
 /// without keeping a second complete payload in a `Vec`, and the finished medium is mapped from
 /// it. Dropping an incomplete transfer releases its storage.
 pub struct MediaReceiver {
-    file: service::shm::AnonymousFile,
+    file: OwnedFd,
     size: u64,
     written: u64,
 }
@@ -56,7 +56,7 @@ impl MediaReceiver {
                 "a medium's size exceeds the address space",
             )
         })?;
-        let file = service::shm::AnonymousFile::new(length)?;
+        let file = OwnedFd::from(service::shm::anonymous(c"hlse-media", Some(length))?);
         Ok(Self {
             file,
             size,
@@ -72,7 +72,7 @@ impl MediaReceiver {
                 "a medium's parts exceed or change their declared length",
             ));
         }
-        self.file.write_all(data)?;
+        write_all_at(&self.file, self.written, data)?;
         self.written += data.len() as u64;
         Ok(())
     }
@@ -91,9 +91,33 @@ impl MediaReceiver {
                 "a medium's transfer is incomplete or its frame changes the length",
             ));
         }
-        let descriptor = self.file.seal()?;
-        MappedMedia::map(descriptor, size)
+        service::shm::seal(&self.file)?;
+        MappedMedia::map(self.file, size)
     }
+}
+
+/// Writes every byte of `data` into `descriptor` starting at `offset` via `pwrite(2)`, retrying
+/// on `EINTR` and advancing across short writes.
+fn write_all_at(descriptor: &OwnedFd, mut offset: u64, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        match rustix::io::pwrite(descriptor, data, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole media buffer",
+                ));
+            }
+            Ok(written) => {
+                data = &data[written..];
+                offset = offset.checked_add(written as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "media write offset overflow")
+                })?;
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(io::Error::from(error)),
+        }
+    }
+    Ok(())
 }
 
 /// The first `bytes` bytes of an anonymous memory file, mapped read-only for as long as this
@@ -119,10 +143,10 @@ impl MappedMedia {
     /// Fails when `bytes` is empty, or when the kernel refuses the file, its storage, its seals
     /// or the mapping; no file is left behind.
     pub fn copy(bytes: &[u8]) -> io::Result<Self> {
-        let mut file = service::shm::anonymous(bytes.len())?;
-        file.write_all(bytes)?;
-        service::shm::seal(&file)?;
-        Self::map(file.into(), bytes.len() as u64)
+        let descriptor = OwnedFd::from(service::shm::anonymous(c"hlse-media", Some(bytes.len()))?);
+        write_all_at(&descriptor, 0, bytes)?;
+        service::shm::seal(&descriptor)?;
+        Self::map(descriptor, bytes.len() as u64)
     }
 
     /// Maps the whole of the sealed memory file `descriptor` names, which another process passed
@@ -211,9 +235,9 @@ mod tests {
     /// A file anyone could still write is refused: a mapping reads bytes no process changes.
     #[test]
     fn an_unsealed_file_is_refused() {
-        let mut file = service::shm::anonymous(5).unwrap();
-        file.write_all(b"bytes").unwrap();
-        assert!(MappedMedia::whole(file.into()).is_err());
+        let descriptor = OwnedFd::from(service::shm::anonymous(c"hlse-media", Some(5)).unwrap());
+        write_all_at(&descriptor, 0, b"bytes").unwrap();
+        assert!(MappedMedia::whole(descriptor).is_err());
     }
 
     /// A medium's parts are written into a file of the receiver's own and mapped once complete.
