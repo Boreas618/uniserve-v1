@@ -253,7 +253,7 @@ pub(crate) struct Rank {
     /// resets of the units of segments created again.
     pub stream: Stream,
     /// Keeps this rank's private VMM and measurement-window accounting hook registered until the
-    /// rank closes (multiplexed across co-resident co-resident epochs on the same GPU).
+    /// rank closes (multiplexed across co-resident epochs on the same GPU).
     pub _private: Option<Arc<crate::storage::client::AccountingGuard>>,
     /// How the rank loads its model.
     pub model: Arc<dyn ModelLoad>,

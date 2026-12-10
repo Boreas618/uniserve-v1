@@ -1,5 +1,5 @@
 //! In-process device buffer address registry for zero-IPC same-context P2P copies between
-//! co-resident co-resident epochs inside one `hlse engine` host process.
+//! co-resident epochs inside one `hlse engine` host process.
 //!
 //! Each rank registers its mapped weight tensors and KV arena segments by `(Key, gpu_uuid)` with
 //! an `Arc` keepalive token. When a sibling epoch in the same OS process derives weights

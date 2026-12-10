@@ -3861,7 +3861,7 @@ fn unretain_drops_subset_of_segments_with_exact_quota_accounting() {
 }
 
 /// Regression test: multi-GPU `Request::Derive` enqueues ALL target GPUs simultaneously in
-/// ascending `LocationId` order under one `MultiGpuGroup`, emitting `Event::Reclaim` for every
+/// ascending `LocationId` order, emitting `Event::Reclaim` for every
 /// shortfall GPU in parallel on submission, holding an early-cleared GPU's standing reclaim until
 /// all sibling GPUs clear (preventing predecessor KV regrow oscillation), and lifting every GPU
 /// together once the derive fires.
