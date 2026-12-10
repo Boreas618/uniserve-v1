@@ -534,7 +534,7 @@ pub(crate) fn visible_devices_from(
                 (
                     device.ordinal,
                     device.ordinal,
-                    Some(device.uuid.to_string()),
+                    device.uuid.map(|u| u.to_string()),
                 )
             })
             .collect();
@@ -554,15 +554,17 @@ pub(crate) fn visible_devices_from(
             let uuid = host_gpus
                 .iter()
                 .find(|device| device.ordinal == physical)
-                .map(|device| device.uuid.to_string());
+                .and_then(|device| device.uuid.map(|u| u.to_string()));
             out.push((logical, physical, uuid));
         } else if raw.starts_with("GPU-")
             && let Some(device) = host_gpus.iter().find(|device| {
-                let text = device.uuid.to_string();
-                text == raw || text.starts_with(raw)
+                device.uuid.is_some_and(|uuid| {
+                    let text = uuid.to_string();
+                    text == raw || text.starts_with(raw)
+                })
             })
         {
-            out.push((logical, device.ordinal, Some(device.uuid.to_string())));
+            out.push((logical, device.ordinal, device.uuid.map(|u| u.to_string())));
         }
     }
     out
@@ -1224,23 +1226,38 @@ mod tests {
         let host = vec![
             HostDevice {
                 ordinal: 0,
-                uuid: u0,
+                pci_bus_id: "0008:01:00.0".to_owned(),
+                uuid: Some(u0),
+            },
+            HostDevice {
+                ordinal: 1,
+                pci_bus_id: "0008:02:00.0".to_owned(),
+                uuid: None,
             },
             HostDevice {
                 ordinal: 2,
-                uuid: u2,
+                pci_bus_id: "0008:03:00.0".to_owned(),
+                uuid: Some(u2),
             },
         ];
 
         assert_eq!(
             visible_devices_from(None, &host),
-            vec![(0, 0, Some(u0.to_string())), (2, 2, Some(u2.to_string())),]
+            vec![
+                (0, 0, Some(u0.to_string())),
+                (1, 1, None),
+                (2, 2, Some(u2.to_string())),
+            ]
         );
         assert!(visible_devices_from(Some(""), &host).is_empty());
         assert!(visible_devices_from(Some("NoDevFiles"), &host).is_empty());
         assert_eq!(
-            visible_devices_from(Some("2, 0"), &host),
-            vec![(0, 2, Some(u2.to_string())), (1, 0, Some(u0.to_string())),]
+            visible_devices_from(Some("2, 1, 0"), &host),
+            vec![
+                (0, 2, Some(u2.to_string())),
+                (1, 1, None),
+                (2, 0, Some(u0.to_string())),
+            ]
         );
         assert_eq!(
             visible_devices_from(Some("GPU-22222222"), &host),

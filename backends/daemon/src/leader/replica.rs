@@ -1278,7 +1278,8 @@ impl Replica {
                                 .and_then(|domain| domain.first())
                                 .map(|member| member.host.clone())
                         })?;
-                    let actions = standbys.failed(&host, failure);
+                    let domain_failure = domain_replacement_failure(failure);
+                    let actions = standbys.failed(&host, &domain_failure);
                     Some(match &control {
                         Some(control) => allocate(standbys, control, actions),
                         None => actions,
@@ -2143,6 +2144,23 @@ pub(super) fn keeps_standby(wanted: bool, serving: EngineState, epoch_serves: bo
     wanted && epoch_serves && serving == EngineState::Serving
 }
 
+/// Normalizes a fatal serving-engine failure for `Standbys::failed` once the lost engine process
+/// has already exited and been reaped: domain-replacing kinds (`Device`, `ProcessExit`, `Stalled`)
+/// keep their exact structured kind, while non-domain-replacing fatal exit reasons (`Scheduler`,
+/// `Work`, `Operations`, `Weights`) map to `FailureKind::ProcessExit` (preserving `reason` and
+/// `device`) so parked standbys still promote in place and multi-host domain siblings still
+/// receive `Action::Stop`.
+pub(super) fn domain_replacement_failure(failure: &proto::admin::Failure) -> proto::admin::Failure {
+    if failure.kind.replaces_domain() {
+        return failure.clone();
+    }
+    proto::admin::Failure {
+        kind: proto::admin::FailureKind::ProcessExit,
+        device: failure.device,
+        reason: failure.reason.clone(),
+    }
+}
+
 /// The first rank each host of `config`'s world holds, by host.
 fn first_ranks(config: &proto::config::EngineConfig) -> anyhow::Result<BTreeMap<String, u32>> {
     Ok(crate::engine::control::world_hosts(config)?
@@ -2180,4 +2198,179 @@ fn domain_processes(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::admin::{EpochState, Failure, FailureKind};
+    use proto::common::FaultKind;
+    use proto::request::StandbyStorage;
+
+    #[test]
+    fn non_domain_replacing_fatal_exits_normalize_to_process_exit_and_promote_standbys() {
+        // Multi-host failure domain with parked standby on both hosts.
+        let mut standbys = Standbys::new(vec![
+            RunningProcess {
+                rank: 0,
+                host: "host-a".to_owned(),
+                group: "g0".to_owned(),
+                generation: 1,
+                standby_generation: Some(2),
+                epoch: Some(1),
+            },
+            RunningProcess {
+                rank: 1,
+                host: "host-b".to_owned(),
+                group: "g0".to_owned(),
+                generation: 3,
+                standby_generation: Some(4),
+                epoch: Some(1),
+            },
+        ]);
+        let room = BTreeMap::from([
+            (
+                "host-a".to_owned(),
+                StandbyRoom {
+                    crowded: false,
+                    fits_suspended: true,
+                },
+            ),
+            (
+                "host-b".to_owned(),
+                StandbyRoom {
+                    crowded: false,
+                    fits_suspended: true,
+                },
+            ),
+        ]);
+        let spawned = standbys.serve(
+            EpochState::Serving,
+            StandbyOptions {
+                enabled: true,
+                storage: StandbyStorage::Auto,
+            },
+            &room,
+        );
+        assert_eq!(spawned.len(), 2);
+        standbys.parked("host-a", 2);
+        standbys.parked("host-b", 4);
+
+        for kind in [
+            FailureKind::Fault(FaultKind::Work),
+            FailureKind::Fault(FaultKind::Scheduler),
+            FailureKind::Fault(FaultKind::Operations),
+            FailureKind::Fault(FaultKind::Weights),
+        ] {
+            let original = Failure {
+                kind,
+                device: Some(0),
+                reason: format!("fatal {kind:?} exit"),
+            };
+            let normalized = domain_replacement_failure(&original);
+            assert_eq!(normalized.kind, FailureKind::ProcessExit);
+            assert_eq!(normalized.device, original.device);
+            assert_eq!(normalized.reason, original.reason);
+        }
+
+        // Domain-replacing kinds stay intact.
+        for kind in [
+            FailureKind::Fault(FaultKind::Device),
+            FailureKind::Fault(FaultKind::ProcessExit),
+            FailureKind::Stalled,
+            FailureKind::ProcessExit,
+        ] {
+            let original = Failure {
+                kind,
+                device: Some(0),
+                reason: format!("fatal {kind:?}"),
+            };
+            assert_eq!(domain_replacement_failure(&original), original);
+        }
+
+        // Passing an unnormalized `Work` fault yields no replacement actions; normalizing via
+        // `domain_replacement_failure` after the process exited promotes both parked standbys and
+        // stops host-b's serving engine.
+        let work_failure = Failure {
+            kind: FailureKind::Fault(FaultKind::Work),
+            device: Some(0),
+            reason: "worker batch failure caused exit".to_owned(),
+        };
+        assert!(standbys.failed("host-a", &work_failure).is_empty());
+
+        let actions = standbys.failed("host-a", &domain_replacement_failure(&work_failure));
+        assert_eq!(
+            actions,
+            vec![
+                Action::Promote {
+                    host: "host-a".to_owned(),
+                    generation: 2,
+                },
+                Action::Promote {
+                    host: "host-b".to_owned(),
+                    generation: 4,
+                },
+            ],
+            "expected both parked standbys to promote on fatal Work exit"
+        );
+    }
+
+    #[test]
+    fn non_domain_replacing_fatal_exit_without_standby_stops_sibling_and_relaunches_domain() {
+        let mut standbys = Standbys::new(vec![
+            RunningProcess {
+                rank: 0,
+                host: "host-a".to_owned(),
+                group: "g0".to_owned(),
+                generation: 1,
+                standby_generation: None,
+                epoch: Some(1),
+            },
+            RunningProcess {
+                rank: 1,
+                host: "host-b".to_owned(),
+                group: "g0".to_owned(),
+                generation: 2,
+                standby_generation: None,
+                epoch: Some(1),
+            },
+        ]);
+        let scheduler_failure = Failure {
+            kind: FailureKind::Fault(FaultKind::Scheduler),
+            device: None,
+            reason: "scheduler fatal exit".to_owned(),
+        };
+        assert!(standbys.failed("host-a", &scheduler_failure).is_empty());
+
+        let initial = standbys.failed("host-a", &domain_replacement_failure(&scheduler_failure));
+        assert!(
+            initial
+                .iter()
+                .any(|action| matches!(action, Action::Allocate { host, .. } if host == "host-a")),
+            "expected host-a relaunch allocation, got {initial:?}"
+        );
+        assert!(
+            initial
+                .iter()
+                .any(|action| matches!(action, Action::Allocate { host, .. } if host == "host-b")),
+            "expected host-b relaunch allocation, got {initial:?}"
+        );
+        let mut resolved = Vec::new();
+        resolved.extend(standbys.allocated("host-a", 10));
+        resolved.extend(standbys.allocated("host-b", 11));
+        assert!(
+            resolved.iter().any(|action| matches!(
+                action,
+                Action::Stop { host, generation: 2, .. } if host == "host-b"
+            )),
+            "expected sibling host-b stop on scheduler fatal exit, got {resolved:?}"
+        );
+        assert!(
+            resolved.iter().any(|action| matches!(
+                action,
+                Action::Relaunch { host, generation: 10, .. } if host == "host-a"
+            )),
+            "expected host-a relaunch, got {resolved:?}"
+        );
+    }
 }
