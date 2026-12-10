@@ -405,19 +405,21 @@ impl Session {
         let Some(mut staged) = self.staged.take() else {
             return Err(Failure::clean("no candidate is staged"));
         };
-        // Pre-plan all candidate replay buckets (cubin lazy-load, cuBLASLt heuristic/plan
-        // selection, attention runner init) on each rank's least-priority planning stream outside
-        // the replay GPU step so candidate first-forward runs only the bounded forward itself.
-        preplan_candidate_ranks(
-            &mut self.ranks,
-            &mut staged.candidates,
-            &self.plan.full.buckets,
-        );
-        let suite_began = Instant::now();
         let turnstile = self
             .turnstile
             .as_deref()
             .map(|client| (client, self.step_timeout));
+        // Pre-plan all candidate replay buckets (cubin lazy-load, cuBLASLt heuristic/plan
+        // selection, attention runner init) on each rank's least-priority planning stream outside
+        // the replay GPU step, passively gating every bucket's GPU plan kernels behind
+        // `TurnstileClient::wait_idle` so non-MPS plan work never collides with live serving.
+        preplan_candidate_ranks(
+            &mut self.ranks,
+            &mut staged.candidates,
+            &self.plan.full.buckets,
+            turnstile,
+        );
+        let suite_began = Instant::now();
         let results = run_replay_suites(
             &mut self.ranks,
             Some(&mut staged.candidates),
@@ -709,10 +711,10 @@ fn size_and_warm_golden(
         );
 
         // Pre-plan all unique replay buckets (`full` + `halves`) on each rank's least-priority
-        // planning stream outside the replay GPU step so cuBLASLt handle/heuristic setup,
-        // `fastest()` algorithm selection, and vendor cubin lazy-loading complete before
-        // `golden_full` or `golden_half_*`.
-        preplan_golden_ranks(&mut ranks, &plan.all_buckets, memory_limit);
+        // planning stream outside the replay GPU step, passively gating every bucket's GPU plan
+        // kernels behind `TurnstileClient::wait_idle` so non-MPS cubin loading and cuBLASLt
+        // `fastest()` benchmarking never run while live serving is active on the same GPUs.
+        preplan_golden_ranks(&mut ranks, &plan.all_buckets, memory_limit, turnstile);
 
         // Execute `golden_full` to warm first-launch driver handles, check bystander `PoisonPool`
         // integrity on the Gen 0 baseline, and verify exact post-forward NVML storage stays
@@ -1056,10 +1058,16 @@ fn bounded_replay_prefill_chunk<'a>(
 }
 
 /// Pre-plans all `buckets` on each `GoldenRank` in parallel on a least-priority stream outside the
-/// replay GPU step, moving cubin lazy-loading, attention runner init, and cuBLASLt heuristic /
-/// algorithm selection out of the idle-GPU execution step. Skips gracefully when `memory_limit`
-/// leaves insufficient room for the planning region.
-fn preplan_golden_ranks(ranks: &mut [GoldenRank], buckets: &[Bucket], memory_limit: u64) {
+/// replay GPU step, passively waiting for idle GPUs via `TurnstileClient::wait_idle` before each
+/// bucket's GPU plan kernels so non-MPS cubin loading and cuBLASLt `fastest()` benchmarking never
+/// collide with active live serving. Skips gracefully when `memory_limit` leaves insufficient room
+/// for the planning region or when the idle gate is revoked/timed out.
+fn preplan_golden_ranks(
+    ranks: &mut [GoldenRank],
+    buckets: &[Bucket],
+    memory_limit: u64,
+    turnstile: Option<(&TurnstileClient, Duration)>,
+) {
     if ranks.is_empty() || buckets.is_empty() {
         return;
     }
@@ -1152,6 +1160,18 @@ fn preplan_golden_ranks(ranks: &mut [GoldenRank], buckets: &[Bucket], memory_lim
                     let ordered = rank_sharded_order(buckets, index, rank_count);
                     let mut planned_runs = 0u64;
                     for bucket in &ordered {
+                        if let Some((client, timeout)) = turnstile
+                            && let Err(error) = client.wait_idle(timeout)
+                        {
+                            tracing::info!(
+                                rank = index,
+                                device = rank.device.0,
+                                %bucket,
+                                error = %format!("{error:#}"),
+                                "stopping sanitizer GoldenRef pre-plan: idle gate did not clear"
+                            );
+                            break;
+                        }
                         match capturer
                             .graphs()
                             .plan(capturer.as_ref(), bucket, &rank.kernels)
@@ -1188,12 +1208,14 @@ fn preplan_golden_ranks(ranks: &mut [GoldenRank], buckets: &[Bucket], memory_lim
 }
 
 /// Pre-plans `buckets` for a staged candidate generation's kernels outside the replay GPU step,
-/// strictly reusing each rank's already-allocated `PlanningRegion` (zero new GPU memory
-/// allocation) so newly compiled candidate cubins never lazy-load inside `candidate_full`.
+/// passively waiting for idle GPUs via `TurnstileClient::wait_idle` before each bucket's GPU plan
+/// kernels while strictly reusing each rank's already-allocated `PlanningRegion` (zero new GPU
+/// memory allocation).
 fn preplan_candidate_ranks(
     ranks: &mut [GoldenRank],
     candidates: &mut [Candidate],
     buckets: &[Bucket],
+    turnstile: Option<(&TurnstileClient, Duration)>,
 ) {
     if ranks.is_empty() || candidates.is_empty() || buckets.is_empty() {
         return;
@@ -1228,6 +1250,18 @@ fn preplan_candidate_ranks(
                     let ordered = rank_sharded_order(buckets, index, rank_count);
                     let mut planned_runs = 0u64;
                     for bucket in &ordered {
+                        if let Some((client, timeout)) = turnstile
+                            && let Err(error) = client.wait_idle(timeout)
+                        {
+                            tracing::info!(
+                                rank = index,
+                                device = rank.device.0,
+                                %bucket,
+                                error = %format!("{error:#}"),
+                                "stopping sanitizer candidate pre-plan: idle gate did not clear"
+                            );
+                            break;
+                        }
                         if let Ok(cost) =
                             capturer
                                 .graphs()

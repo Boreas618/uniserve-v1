@@ -516,7 +516,11 @@ impl Scheduler {
                 adapter: state.adapter,
                 blocks: state.blocks,
                 tables: state.tables,
-                covered_owners: state.covered_owners,
+                covered_owners: state
+                    .covered_owners
+                    .into_iter()
+                    .map(|owner| (self.handoff.session, owner))
+                    .collect(),
             });
         }
         // If the orchestrator already timed out and dropped `reply`, detach every pinned helper

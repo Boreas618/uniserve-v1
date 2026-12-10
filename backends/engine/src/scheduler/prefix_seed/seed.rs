@@ -670,9 +670,9 @@ impl Scheduler {
                     if self.arenas.overwritten.contains(&class) {
                         continue;
                     }
-                    for &pred_owner in &prefix.covered_owners {
+                    for &(pred_session, pred_owner) in &prefix.covered_owners {
                         seeded_owners
-                            .entry((home, prefix.pred_session, pred_owner.0))
+                            .entry((home, pred_session, pred_owner.0))
                             .or_default()
                             .entry(class)
                             .or_default()
