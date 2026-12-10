@@ -1407,16 +1407,7 @@ impl WeightBinding {
             };
             let mapped = handle.mapped_chunks();
             let lengths = handle.chunk_lengths();
-            let mut target = mapped;
-            let mut planned_bytes = 0u64;
-            while target < lengths.len() {
-                let next_bytes = planned_bytes.saturating_add(lengths[target]);
-                if !room.holds(next_bytes, 0) {
-                    break;
-                }
-                planned_bytes = next_bytes;
-                target += 1;
-            }
+            let (target, planned_bytes) = planned_background_step_chunks(mapped, lengths, room);
             if target > mapped {
                 if let Some(entry) = rooms_by_device.get_mut(&rank.device) {
                     entry.quota = entry.quota.saturating_sub(planned_bytes);
@@ -1487,6 +1478,168 @@ impl WeightBinding {
             Some(error) => Err(error),
             None => Ok(total_mapped),
         }
+    }
+
+    /// Unmaps and releases all mapped chunked VMM step pages (`column = 1`) across every local
+    /// and peer rank once a draining epoch reaches `running == 0 && in_flight == 0` (even while
+    /// lent KV blocks still await successor import), synchronously releasing `Item::Private`
+    /// reservations and re-settling `Item::Process` in Storage Server.
+    ///
+    /// Idempotent: returns empty `(devices, 0)` once step pages are already unmapped.
+    pub(crate) fn release_step_pages(&self) -> Result<(Released, u64)> {
+        let responses = self.ask_peers(None, || DataOperation::ReleaseStepPages)?;
+        let peers: Vec<u32> = responses.iter().map(|(rank, _)| *rank).collect();
+        let here = self.release_step_pages_here();
+        let peers_released = collect_replies(responses, |reply| match reply {
+            OperatedReply::StepReleased { devices, bytes } => Ok((devices, bytes)),
+            other => Err(other),
+        });
+        let ((here_devices, here_bytes), theirs) = both(here, peers_released)?;
+
+        let mut released = Vec::new();
+        let mut max_bytes = here_bytes;
+        if !here_devices.is_empty() {
+            released.push((None, here_devices));
+        }
+        for (peer_rank, (devices, bytes)) in peers.into_iter().zip(theirs) {
+            max_bytes = max_bytes.max(bytes);
+            if !devices.is_empty() {
+                released.push((Some(peer_rank), devices));
+            }
+        }
+        Ok((released, max_bytes))
+    }
+
+    /// Local ranks' side of [`Self::release_step_pages`]: verifies any rank holds mapped step
+    /// pages, drains every worker via [`Self::each_of`] so no forward batch or stream fill is in
+    /// flight on step pages, unmaps/releases all chunks in parallel off worker threads, updates KV
+    /// gauges, and settles Storage Server `Item::Process` alongside the synchronous
+    /// `PrivateReservation` drop.
+    pub(super) fn release_step_pages_here(&self) -> Result<(Vec<u32>, u64)> {
+        let any_mapped = self.ranks.iter().any(|rank| {
+            rank.cache
+                .as_ref()
+                .and_then(|cache| lock(cache).step_grow_handle())
+                .is_some_and(|handle| handle.mapped_chunks() > 0)
+        });
+        if !any_mapped {
+            return Ok((Vec::new(), 0));
+        }
+
+        // Phase 1: serialize behind every previously submitted worker job and detach any pending
+        // async zeroing events recorded by demand-paged `ensure_step_slots`.
+        let drained = self.each_of(
+            None,
+            "draining worker streams before releasing idle step pages",
+            |index, rank| {
+                let cache = rank.cache.as_ref().map(Arc::clone);
+                Box::new(move |_: &mut [Box<dyn Runner>]| {
+                    let Some(cache) = cache else {
+                        return Ok((index, None, Vec::new()));
+                    };
+                    let mut guard = lock(&cache);
+                    let handle = guard.step_grow_handle();
+                    let pending = if handle.as_ref().is_some_and(|h| h.mapped_chunks() > 0) {
+                        guard.take_in_flight_work()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((index, handle, pending))
+                })
+            },
+        )?;
+
+        let mut tasks = Vec::new();
+        for (index, handle, pending) in drained {
+            let Some(handle) = handle else {
+                continue;
+            };
+            if handle.mapped_chunks() == 0 {
+                continue;
+            }
+            let rank = &self.ranks[index];
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            tasks.push((
+                rank.device,
+                Arc::clone(cache),
+                handle,
+                rank.stream.clone(),
+                self.kv_gauge(index),
+                pending,
+            ));
+        }
+        if tasks.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        // Phase 2: await any detached zeroing events and control-stream fills, then release all
+        // mapped step-page VMM chunks off worker threads (`Storage::release_segments` drops every
+        // `PrivateReservation` synchronously, lowering `Item::Private` in Storage Server at once).
+        let mut by_device: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut failure = None;
+        let slot_ctx = crate::process::control::host::EpochContext::current();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = tasks
+                .into_iter()
+                .map(|(device, cache, handle, stream, gauge, pending)| {
+                    let slot_ctx = slot_ctx.clone();
+                    scope.spawn(move || -> Result<(u32, u64)> {
+                        let _ctx = slot_ctx.enter();
+                        for event in pending {
+                            event.wait()?;
+                        }
+                        stream.synchronize()?;
+                        let (chunks, released_bytes) =
+                            platform::reclaim::relaxed(|| handle.release_all())?;
+                        if chunks > 0 {
+                            let guard = lock(&cache);
+                            publish(gauge.as_deref(), &guard);
+                            crate::profiling::storage_remapped();
+                        }
+                        Ok((device.0 as u32, released_bytes))
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                let ended = handle.join().unwrap_or_else(|_| {
+                    Err(Error::Invariant(
+                        "a step-page release worker thread panicked".into(),
+                    ))
+                });
+                match ended {
+                    Ok((device_ord, bytes)) if bytes > 0 => {
+                        *by_device.entry(device_ord).or_insert(0) += bytes;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        });
+
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if by_device.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        // Flush any deferred reclaim entries and settle exact `Item::Process` alongside the
+        // synchronous `Item::Private` drop so Storage Server quota reflects all freed bytes now.
+        let _ = platform::reclaim::flush();
+        if let Err(error) = self.ledger.settle_process(&self.ranks) {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "settling exact process storage after releasing idle step pages failed"
+            );
+        }
+        let devices: Vec<u32> = by_device.keys().copied().collect();
+        let max_bytes = by_device.values().copied().max().unwrap_or(0);
+        Ok((devices, max_bytes))
     }
 
     fn select_dual_ranks(&self, groups: &[GroupId]) -> Result<Vec<DualRankTarget>> {
@@ -1562,6 +1715,34 @@ impl WeightBinding {
         }
         Ok(first)
     }
+}
+
+/// Computes the target leading step-page chunk count and byte delta for speculative background
+/// expansion (`WeightBinding::grow_step_pages`).
+///
+/// While any other epoch of the deployment still holds storage on the GPU (`room.elsewhere > 0`),
+/// defers all speculative pre-mapping so coexisting epochs keep step pages strictly demand-paged
+/// via `KvStorage::ensure_step_slots` and leave full HBM headroom for KV cache. Once solo
+/// (`room.elsewhere == 0`), maps every trailing chunk that fits in `room`.
+pub(super) fn planned_background_step_chunks(
+    mapped: usize,
+    lengths: &[u64],
+    room: Room,
+) -> (usize, u64) {
+    if room.elsewhere > 0 {
+        return (mapped, 0);
+    }
+    let mut target = mapped;
+    let mut planned_bytes = 0u64;
+    while target < lengths.len() {
+        let next_bytes = planned_bytes.saturating_add(lengths[target]);
+        if !room.holds(next_bytes, 0) {
+            break;
+        }
+        planned_bytes = next_bytes;
+        target += 1;
+    }
+    (target, planned_bytes)
 }
 
 /// Whether an arena step-page mapping error carries a typed Storage Server `ErrorKind::Quota`

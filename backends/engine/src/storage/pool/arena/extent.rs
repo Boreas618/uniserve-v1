@@ -221,6 +221,36 @@ impl Extent {
         }
     }
 
+    /// Waits, for at most `bound`, until every live launch lease on this arena has returned
+    /// (including leases whose KV extent was `0`), so `column = 1` step pages can be unmapped
+    /// without racing a finishing forward launch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] naming the remaining live leases if `bound` elapses.
+    pub(crate) fn wait_all_returned(&self, bound: Duration) -> Result<()> {
+        let deadline = Instant::now() + bound;
+        let mut ledger = self.ledger();
+        loop {
+            let live: usize = ledger.live.values().sum();
+            if live == 0 {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::Invalid(format!(
+                    "{live} launches in flight still lease the arena: step pages are not released"
+                )));
+            }
+            ledger = self
+                .0
+                .returned
+                .wait_timeout(ledger, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
     /// Waits, for at most `bound`, until no launch issued before `ImmutableArena` shrank past byte
     /// `from` still holds a lease.
     pub(crate) fn wait_ro_returned(&self, from: u64, bound: Duration) -> Result<()> {

@@ -8,7 +8,7 @@ use anyhow::Result;
 use crossbeam_channel::Sender;
 use service::lock;
 
-use super::{ReclaimCandidate, ReleaseContext, gpu_reclaim_info, tail_plan};
+use super::{ReclaimCandidate, ReleaseContext, gpu_reclaim_info, tail_plan, unshared_tail_start};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask, stopped};
 use crate::scheduler::{Bounded, Message};
@@ -385,11 +385,7 @@ pub(super) fn release_region_tail(
     }
     let release_from = if candidate.retained {
         let live_shared = gpu_reclaim_info(ctx.head, ctx.binding, ctx.gpu)?.shared_cache_segments;
-        candidate
-            .table
-            .iter()
-            .rposition(|(seg, _, _)| live_shared.contains(seg))
-            .map_or(release_from, |pos| (pos + 1).max(release_from))
+        unshared_tail_start(&candidate.table, &live_shared).max(release_from)
     } else {
         release_from
     };

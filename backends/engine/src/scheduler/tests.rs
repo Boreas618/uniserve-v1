@@ -3952,3 +3952,80 @@ fn shortage_rollback_pages_deallocates_and_forwards_freed_to_executor() {
         "atomic Shortage rollback_pages must deallocate pages in scheduler allocator"
     );
 }
+
+/// `Message::AwaitDrainIdle` must remain pending while an in-flight batch is running, fire
+/// immediately once `running == 0 && in_flight == 0` EVEN WHILE lent KV owners remain held in
+/// `drain.lent` (before `Drain`'s final reply arrives), and close without replying if `Resume`
+/// cancels the drain before it becomes idle.
+#[test]
+fn await_drain_idle_fires_before_lent_return_and_cancels_on_resume() {
+    // Part 1: fires immediately once `in_flight == 0` even while a lent owner remains outstanding.
+    let (mut sched, mut pool, _, _) = make_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Simulate one in-flight batch at drain start.
+    sched.groups[0].in_flight = 1;
+    let (drain_tx, drain_rx) = crossbeam_channel::bounded(1);
+    let (idle_tx, idle_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(Instant::now()),
+        true,
+        true,
+        drain_tx,
+    ));
+    sched.apply(Message::AwaitDrainIdle(idle_tx));
+
+    // Attach a standing lent owner (`drain.lent` non-empty) while `in_flight == 1`.
+    sched
+        .lifecycle
+        .draining
+        .as_mut()
+        .expect("drain active")
+        .lent
+        .insert(OwnerId(99), 42);
+    sched.step();
+    assert!(
+        idle_rx.try_recv().is_err(),
+        "AwaitDrainIdle must wait while a batch is still in flight"
+    );
+    assert!(
+        drain_rx.try_recv().is_err(),
+        "Drain reply must wait while in_flight > 0 and lent owner stands"
+    );
+
+    // Batch completes (`in_flight` drops to 0) while `drain.lent` STILL holds OwnerId(99).
+    sched.groups[0].in_flight = 0;
+    sched.step();
+    assert!(
+        idle_rx.try_recv().is_ok(),
+        "AwaitDrainIdle must fire as soon as running == 0 && in_flight == 0, even with lent KV blocks"
+    );
+    assert!(
+        drain_rx.try_recv().is_err(),
+        "Drain reply must still wait until lent KV owner returns"
+    );
+
+    // Part 2: `Resume` cancelling an active drain drops `idle_reply` without firing `Ok(())`.
+    let (mut sched2, mut pool2, _, _) = make_scheduler();
+    finish_initial_listing(&mut sched2, &mut pool2, Vec::new());
+    sched2.groups[0].in_flight = 1;
+    let (drain_tx2, _drain_rx2) = crossbeam_channel::bounded(1);
+    let (idle_tx2, idle_rx2) = crossbeam_channel::bounded(1);
+    sched2.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(Instant::now()),
+        true,
+        true,
+        drain_tx2,
+    ));
+    sched2.apply(Message::AwaitDrainIdle(idle_tx2));
+    sched2.apply(Message::Resume);
+    assert!(
+        matches!(
+            idle_rx2.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        ),
+        "Resume must cancel AwaitDrainIdle without firing"
+    );
+}

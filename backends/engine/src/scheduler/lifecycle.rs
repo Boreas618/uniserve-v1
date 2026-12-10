@@ -19,6 +19,9 @@ use super::types::{self, Error, Output};
 /// answered its shrink to nothing.
 pub(super) struct Drain {
     pub(super) reply: Sender<()>,
+    /// One-shot reply notified as soon as `running == 0 && waiting == 0 && in_flight == 0 &&
+    /// queued == 0`, even while lent KV blocks still await successor import (`Message::AwaitDrainIdle`).
+    pub(super) idle_reply: Option<Sender<()>>,
     /// What a request that leaves migrates for.
     pub(super) cause: MigrationCause,
     /// Exact deadline when running requests are evicted or lent (drives event-loop wakeup).
@@ -63,6 +66,7 @@ impl Drain {
     ) -> Self {
         Self {
             reply,
+            idle_reply: None,
             cause,
             deadline,
             fallback,
@@ -228,11 +232,61 @@ impl Scheduler {
         }
     }
 
+    /// Registers a one-shot waiter (`Message::AwaitDrainIdle`) notified the moment this draining
+    /// scheduler has zero running, waiting, queued, or in-flight forward batches (`running == 0
+    /// && in_flight == 0`), even while lent KV blocks still await successor import.
+    ///
+    /// If the scheduler is already paused after completing its drain, replies immediately; if the
+    /// drain is later cancelled by [`Self::resume`], the sender is dropped without replying so
+    /// callers do not release active step pages.
+    pub(super) fn await_drain_idle(&mut self, reply: Sender<()>) {
+        if let Some(drain) = self.lifecycle.draining.as_mut() {
+            drain.idle_reply = Some(reply);
+            self.notify_drain_idle();
+        } else if self.lifecycle.paused
+            && self.serving.drained()
+            && self.requests.waiting.is_empty()
+            && self
+                .groups
+                .iter()
+                .all(|group| group.in_flight == 0 && group.queued.is_empty())
+        {
+            let _ = reply.send(());
+        }
+    }
+
+    /// Fires `drain.idle_reply` as soon as the draining scheduler will launch no further forward
+    /// batch (`running == 0 && waiting == 0 && in_flight == 0 && queued == 0`).
+    pub(super) fn notify_drain_idle(&mut self) {
+        let Some(drain) = self.lifecycle.draining.as_ref() else {
+            return;
+        };
+        if drain.idle_reply.is_none() {
+            return;
+        }
+        let idle = self.serving.drained()
+            && self.requests.waiting.is_empty()
+            && self
+                .groups
+                .iter()
+                .all(|group| group.in_flight == 0 && group.queued.is_empty());
+        if idle
+            && let Some(reply) = self
+                .lifecycle
+                .draining
+                .as_mut()
+                .and_then(|drain| drain.idle_reply.take())
+        {
+            let _ = reply.send(());
+        }
+    }
+
     /// Responds to a drain once the machine holds no request (`Serving::drained`), none waits
     /// and every lend the drain made ended; with `shrink`, it first evicts every published block,
     /// waits for in-flight batches and retiring pages to clear, and targets every context arena of
     /// the scheduler's groups all the way to zero before replying.
     pub(super) fn respond_to_drain(&mut self) {
+        self.notify_drain_idle();
         let Some(drain) = &self.lifecycle.draining else {
             return;
         };
@@ -353,6 +407,7 @@ impl Scheduler {
     /// Gives the context arenas' memory back while a drain to an epoch of another layout
     /// (`shrink`) waits for its requests to end.
     pub(super) fn give_back(&mut self) {
+        self.notify_drain_idle();
         let Some(drain) = self
             .lifecycle
             .draining

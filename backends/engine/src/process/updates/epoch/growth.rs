@@ -41,12 +41,15 @@ pub(crate) fn grow_round(
     // region"` overlap while another session drains or shrinks never freezes `BufferPool::mapped`
     // for the rest of the engine's lifetime.
     blocked_grants.clear();
-    let step_mapped = binding.grow_step_pages()? as usize;
     sync_dual_rw_demand(schedulers, head, binding)?;
     let created = create_fitting_with_blocked(head, binding, None, Some(round), blocked_grants)?;
     if created > 0 {
         map_parked_owned_after_grow(head, binding, blocked_grants)?;
     }
+    // Expand trailing chunked step pages only AFTER KV segments and only on solo GPUs
+    // (`room.elsewhere == 0` enforced inside `WeightBinding::grow_step_pages`) so coexisting
+    // epochs keep step pages demand-paged and leave full HBM headroom for KV cache.
+    let step_mapped = binding.grow_step_pages()? as usize;
     let reached = grow_regions(schedulers, head, binding)?;
     Ok((created + step_mapped, reached))
 }
@@ -539,10 +542,13 @@ pub(crate) fn settle_warm(
     import_shared_segments(head, binding)
         .context("importing deferred shared predecessor KV segments")?;
     sync_mapped_tables(head, binding)?;
+    create_fitting(head, binding, arena, None)?;
+    // Expand trailing chunked step pages only AFTER KV segments and only on solo GPUs
+    // (`room.elsewhere == 0`): cold starts already mapped all chunks in `Arena::open`, while
+    // coexisting/replacing epochs stay demand-paged until their predecessor retires.
     binding
         .grow_step_pages()
         .context("expanding chunked VMM step pages for warm serving")?;
-    create_fitting(head, binding, arena, None)?;
     if arena.is_none() {
         raise_stated_units_to_mapped(head, binding)?;
     }
