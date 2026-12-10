@@ -89,6 +89,8 @@ mod models;
 mod segments;
 
 pub(crate) use self::experts::WeightsUpdated;
+#[cfg(test)]
+pub(crate) use self::segments::compute_temporary_host_table_parts;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -233,6 +235,9 @@ pub(crate) type Released = Vec<(Option<u32>, Vec<u32>)>;
 pub(crate) struct Rank {
     /// The rank's number in its epoch.
     pub rank: u32,
+    /// The host name the deployment's `worker_groups` places this rank on (`ranks::open::rank_host`),
+    /// used to match per-host Storage Server part descriptors across multi-host deployments.
+    pub host: String,
     /// The rank's worker. Weak, because the epoch's close joins the worker's thread and owns
     /// the last handle.
     pub worker: Weak<Worker>,
@@ -273,6 +278,7 @@ pub(crate) struct Rank {
 /// concurrent updates.
 pub(super) struct BoundRank {
     pub(super) rank: u32,
+    pub(super) host: String,
     pub(super) worker: Weak<Worker>,
     pub(super) device: DeviceId,
     gpu_uuid: OnceLock<[u8; 16]>,
@@ -292,6 +298,7 @@ impl BoundRank {
     fn from_rank(rank: Rank) -> Self {
         Self {
             rank: rank.rank,
+            host: rank.host,
             worker: rank.worker,
             device: rank.device,
             gpu_uuid: OnceLock::new(),
@@ -438,6 +445,9 @@ pub(crate) struct WeightBinding {
     models: ModelStore,
     graphs: GraphLifecycle,
     ledger: QuotaLedger,
+    /// Shared per-process registry of temporary switch-time host parts mapped on demand when
+    /// `host_tier = false`, evicted cleanly on [`Self::detach_temporary_host_parts`].
+    switch_host_parts: crate::storage::pool::host_pages::HostParts,
 }
 
 /// An expert redistribution between its pairing and its commit.
@@ -630,6 +640,7 @@ impl WeightBinding {
             models: ModelStore::new(target),
             graphs: GraphLifecycle::new(),
             ledger,
+            switch_host_parts: crate::storage::pool::host_pages::HostParts::default(),
         }
     }
 
@@ -1311,6 +1322,9 @@ impl WeightBinding {
                     .into_iter()
                     .flat_map(|(_, devices)| devices)
                     .collect();
+                if !devices.is_empty() {
+                    let _ = self.release_free_slabs_for_devices(&devices, u64::MAX);
+                }
                 OperatedReply::Devices(devices)
             }
             Op::CreateSegments { groups, region, to } => {
@@ -1372,6 +1386,9 @@ impl WeightBinding {
             Op::ReleaseStepPages => {
                 let (devices, bytes) = self.release_step_pages_here()?;
                 OperatedReply::StepReleased { devices, bytes }
+            }
+            Op::MappedStepSlots { groups } => {
+                OperatedReply::Count(self.mapped_step_slots_here(&groups))
             }
             Op::LoweredLimits { fractions } => {
                 OperatedReply::LoweredLimits(self.lowered_here(&fractions)?)

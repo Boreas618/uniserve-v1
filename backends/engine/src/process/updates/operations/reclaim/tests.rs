@@ -1617,3 +1617,1160 @@ fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
     remote.close();
     peer_thread.join().unwrap();
 }
+
+/// `build_switch_host_plans` skips planning when `host_tier = true`, when `prefix_caching = false`,
+/// or when `tail == 0`; otherwise computes canonical `host kv <class> <short>` regions sized to
+/// exact unheld tail demand, bounded strictly by `available_host_bytes`, and supports incremental
+/// growth across successive reclaim waves.
+#[test]
+fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_tier() {
+    use storage::runtime::{Class, Group, GroupId, Open};
+
+    use super::host::build_switch_host_plans;
+    use super::state::AttachedSwitchHost;
+
+    let open = Open {
+        oldest: storage::runtime::VERSIONS.oldest(),
+        newest: Some(storage::runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: Vec::new(),
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [1; 32],
+            encoding: [2; 32],
+            context: Some(storage::runtime::Context::Appended { positions: 16 }),
+            pages: vec![(4096, 4096)],
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: GroupId(0),
+            memory: "host0/0,host0/1".to_owned(),
+            slots: 0,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+
+    // Permanent `host_tier = true` never attaches temporary switch host regions.
+    let mut cfg = testkit::serving::launch().engine_config;
+    cfg.parallel.worker_groups.clear();
+    cfg.kv_cache.host_tier = true;
+    cfg.kv_cache.prefix_caching = true;
+    assert!(
+        build_switch_host_plans(&cfg, None, &open, (&[4], &[0], &[8]), &[], 1 << 30).is_empty()
+    );
+
+    // `prefix_caching = false` never attaches temporary switch host regions.
+    cfg.kv_cache.host_tier = false;
+    cfg.kv_cache.prefix_caching = false;
+    assert!(
+        build_switch_host_plans(&cfg, None, &open, (&[4], &[0], &[8]), &[], 1 << 30).is_empty()
+    );
+
+    // `tail == 0` attaches nothing.
+    cfg.kv_cache.prefix_caching = true;
+    assert!(
+        build_switch_host_plans(&cfg, None, &open, (&[0], &[0], &[8]), &[], 1 << 30).is_empty()
+    );
+
+    // Tensor parallel width = 2 ranks (`unit_bytes = 2 * 4096 = 8192`).
+    // Budget = 5 units (40960 bytes); tail = 3, resident = 8 -> plans 3 active units, limit capped
+    // to 5 affordable units, canonical name `host kv 0 <16-hex>`.
+    let plans = build_switch_host_plans(&cfg, None, &open, (&[3], &[0], &[8]), &[], 5 * 8192);
+    assert_eq!(plans.len(), 1);
+    let plan = &plans[0];
+    assert_eq!(plan.class, 0);
+    assert!(plan.is_new);
+    assert!(plan.attachment.region.name.starts_with("host kv 0 "));
+    assert_eq!(plan.attachment.region.name.len(), "host kv 0 ".len() + 16);
+    assert_eq!(plan.attachment.region.part_bytes, 4096);
+    assert_eq!(plan.attachment.region.unit_bytes, 8192);
+    assert_eq!(plan.attachment.region.units, 3);
+    assert_eq!(plan.attachment.region.limit, 5);
+
+    // Second wave: 3 units already attached and 3 hosted; 4 more unheld tail blocks arrive, but
+    // only 2 additional units fit inside the 5-unit total budget -> incremental `is_new = false`
+    // grows active units from 3 to 5.
+    let existing = vec![AttachedSwitchHost {
+        class: 0,
+        name: plan.attachment.region.name.clone(),
+        region_number: 7,
+        active_units: 3,
+        limit_units: 5,
+        unit_bytes: 8192,
+    }];
+    let wave2 = build_switch_host_plans(&cfg, None, &open, (&[4], &[3], &[8]), &existing, 5 * 8192);
+    assert_eq!(wave2.len(), 1);
+    assert!(!wave2[0].is_new);
+    assert_eq!(wave2[0].attachment.region.units, 5);
+    assert_eq!(wave2[0].attachment.region.limit, 5);
+    assert_eq!(wave2[0].attachment.region.name, plan.attachment.region.name);
+}
+
+/// End-to-end pure-CPU behavioral test for `host_tier = false` switch-time KV host offload:
+/// when `Event::Reclaim` encounters unheld cached tail blocks (`tail_by_class = [4]`),
+/// `reclaim_gpu` attaches a canonical temporary host region on the real in-process `StorageServer`,
+/// fans `DataOperation::AttachHost` out to peers, sends `Message::AttachHost` before
+/// `Message::DemoteUnheld` to the scheduler, releases the tail segments, and reports
+/// `exhausted = false`. When `lift_reclaim` runs once solo (`has_other_epoch = false`), it sends
+/// `Message::DetachHost`, fans `DataOperation::DetachHost` out to peers, detaches the region on
+/// the `StorageServer`, and clears `switch_host.has_attached_hosts()` with zero leaks.
+#[test]
+fn reclaim_with_host_tier_false_attaches_switch_host_offloads_unheld_tail_and_detaches_on_lift() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::topology::binding::{Room, Target, WeightBinding};
+    use crate::storage::pool::info::{CacheSegment, CacheTable};
+
+    const SEG_UNITS: u32 = 16;
+    const UNIT_BYTES: u64 = 4096;
+    const SEG_BYTES: u64 = SEG_UNITS as u64 * UNIT_BYTES;
+    const G0: GroupId = GroupId(0);
+
+    let server = StorageServer::start();
+    let gpu = [0x77; 16];
+    let head =
+        StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+
+    let kv_segments: Vec<(storage::Segment, u32, u32)> = (0..4u32)
+        .map(|ordinal| {
+            (
+                storage::Segment { epoch: 1, ordinal },
+                ordinal * SEG_UNITS,
+                SEG_UNITS,
+            )
+        })
+        .collect();
+    let open = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 0,
+                units: 4 * SEG_UNITS,
+                limit: 4 * SEG_UNITS,
+                segments: kv_segments,
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [1; 32],
+            encoding: [2; 32],
+            context: Some(storage::runtime::Context::Appended { positions: 16 }),
+            pages: vec![(UNIT_BYTES, UNIT_BYTES)],
+        }],
+        trajectory: 0,
+        groups: vec![runtime::Group {
+            id: G0,
+            memory: "localhost/0".to_owned(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![G0]],
+    };
+    let mut pairs = head.open(open).unwrap();
+    let mut pair = pairs.remove(0);
+    let (_, opened) = head.session().unwrap();
+    let kv_num = opened.regions[0].0;
+
+    let has_other_epoch = Arc::new(AtomicBool::new(true));
+    let has_other_epoch_bg = Arc::clone(&has_other_epoch);
+    let peer_attached = Arc::new(Mutex::new(Vec::<String>::new()));
+    let peer_detached = Arc::new(Mutex::new(Vec::<String>::new()));
+    let reported = Arc::new(Mutex::new(Vec::<([u8; 16], bool)>::new()));
+    let peer_attached_bg = Arc::clone(&peer_attached);
+    let peer_detached_bg = Arc::clone(&peer_detached);
+    let reported_bg = Arc::clone(&reported);
+
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+        let mut owned = 4u32;
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let reply = match &operation {
+                        DataOperation::DeviceRooms { .. } => OperatedReply::DeviceRooms(vec![(
+                            gpu,
+                            Room {
+                                quota: 0,
+                                quota_deficit: 0,
+                                free: 0,
+                                elsewhere: 0,
+                            },
+                            UNIT_BYTES,
+                        )]),
+                        DataOperation::ReclaimGpuInfo { .. } => {
+                            OperatedReply::ReclaimGpuInfo(ReclaimGpuInfo {
+                                host_link_bytes_per_second: Some(32 << 30),
+                                shared_cache_segments: BTreeSet::new(),
+                                has_other_epoch: has_other_epoch_bg.load(Ordering::Acquire),
+                            })
+                        }
+                        DataOperation::DualLayout { .. } => OperatedReply::DualLayout(None),
+                        DataOperation::SegmentTables { .. } => {
+                            let segments = (0..owned)
+                                .map(|ordinal| CacheSegment {
+                                    epoch: 1,
+                                    ordinal,
+                                    units: SEG_UNITS,
+                                })
+                                .collect();
+                            OperatedReply::Tables(vec![Some(CacheTable {
+                                segments,
+                                held: owned,
+                            })])
+                        }
+                        DataOperation::AttachHost { entries, .. } => {
+                            for (_, name, _, _) in entries {
+                                lock(&peer_attached_bg).push(name.clone());
+                            }
+                            OperatedReply::Places(Vec::new())
+                        }
+                        DataOperation::DetachHost { names } => {
+                            lock(&peer_detached_bg).extend(names.iter().cloned());
+                            OperatedReply::Unit
+                        }
+                        DataOperation::ReleaseSegments { from, .. } => {
+                            owned = owned.min(*from);
+                            OperatedReply::Devices(vec![0])
+                        }
+                        DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
+                        DataOperation::FittingSegments { .. } => OperatedReply::Reach(None),
+                        DataOperation::GrowStepPages => OperatedReply::Count(0),
+                        DataOperation::MappedStepSlots { .. } => OperatedReply::Count(u32::MAX),
+                        DataOperation::ReportReclaimed { gpu: g, exhausted } => {
+                            lock(&reported_bg).push((*g, *exhausted));
+                            OperatedReply::Unit
+                        }
+                        other => panic!("unexpected peer operation: {other:?}"),
+                    };
+                    channel
+                        .deliver(&FromPeer {
+                            id,
+                            response: MainProcessResponse::Operated { reply },
+                        })
+                        .expect("deliver peer reply");
+                }
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            }
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let mut config = testkit::serving::launch().engine_config;
+    config.kv_cache.host_tier = false;
+    config.kv_cache.prefix_caching = true;
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![G0], Arc::clone(&remote))],
+    );
+    binding.record_peer_gpu(1, gpu);
+
+    let sched_events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let sched_events_bg = Arc::clone(&sched_events);
+    let (sched_tx, sched_rx) = crossbeam_channel::unbounded();
+    let sched_thread = std::thread::spawn(move || {
+        use storage::Interest;
+        use storage::runtime::{Completion, Request, RequestId};
+
+        let mut seq = 0_u64;
+        while let Ok(msg) = sched_rx.recv() {
+            match msg {
+                Message::InspectTail(region, kept, reply) => {
+                    assert_eq!(region, kv_num);
+                    let _ = reply.send(crate::scheduler::TailState {
+                        reach: 4 * SEG_UNITS,
+                        running_reach: kept,
+                        past_unowned: 4,
+                        past_running: 0,
+                        tail_by_class: vec![4],
+                        hosted_by_class: vec![0],
+                        resident_by_class: vec![8],
+                        pending_demand: 0,
+                    });
+                }
+                Message::AttachHost(classes, bps, reply) => {
+                    assert_eq!(classes, vec![0]);
+                    assert_eq!(bps, Some(32 << 30));
+                    lock(&sched_events_bg).push("attach_host");
+                    let _ = reply.send(());
+                }
+                Message::DemoteUnheld(region, kept, reply) => {
+                    assert_eq!(region, kv_num);
+                    assert!(kept < 4 * SEG_UNITS);
+                    lock(&sched_events_bg).push("demote_unheld");
+                    let _ = reply.send(crate::scheduler::DemotedUnheld {
+                        blocks: 4,
+                        bytes: 4 * UNIT_BYTES,
+                        by_class: vec![4],
+                    });
+                }
+                Message::Bound(region, kept, _, _, reply) => {
+                    assert_eq!(region, kv_num);
+                    lock(&sched_events_bg).push("bound");
+                    seq += 1;
+                    let id = RequestId(seq);
+                    let mut buf = Vec::new();
+                    Request::SetTarget {
+                        arena: u32::from(region),
+                        bytes: u64::from(kept) * UNIT_BYTES,
+                    }
+                    .encode(id, &mut buf);
+                    assert!(pair.submit(&buf).unwrap());
+                    let deadline = Instant::now() + LONG;
+                    let mut record = Vec::new();
+                    loop {
+                        let seen = pair.signals();
+                        if pair.next_completion(&mut record).unwrap() {
+                            let (got_id, completion) = Completion::decode(&record).unwrap();
+                            if got_id == id {
+                                assert_eq!(
+                                    completion,
+                                    Completion::Resized {
+                                        bytes: u64::from(kept) * UNIT_BYTES,
+                                    }
+                                );
+                                break;
+                            }
+                            continue;
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(pair.wait(Interest::RECORDS, seen, Some(remaining)).unwrap());
+                    }
+                    let _ = reply.send(Bounded::Reached(kept));
+                }
+                Message::DetachHost(classes, reply) => {
+                    assert_eq!(classes, vec![0]);
+                    lock(&sched_events_bg).push("detach_host");
+                    let _ = reply.send(());
+                }
+                Message::Resize(_, units, reply) => {
+                    let _ = reply.send(units);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let switch_host = Mutex::new(ReclaimState::default());
+    reclaim_gpu(
+        std::slice::from_ref(&sched_tx),
+        &head,
+        &binding,
+        &switch_host,
+        &config,
+        gpu,
+        SEG_BYTES,
+    )
+    .expect("reclaim with host_tier = false succeeds");
+
+    assert!(
+        lock(&switch_host).has_attached_hosts(),
+        "temporary switch-time host region must stay recorded until lift_reclaim"
+    );
+    let attached_names = lock(&peer_attached).clone();
+    assert_eq!(attached_names.len(), 1);
+    assert!(attached_names[0].starts_with("host kv 0 "));
+    assert_eq!(*lock(&reported), vec![(gpu, false)]);
+    assert_eq!(
+        *lock(&sched_events),
+        vec!["attach_host", "demote_unheld", "bound"],
+        "scheduler must receive AttachHost before DemoteUnheld and Bound"
+    );
+
+    // Once solo (`has_other_epoch = false`), `lift_reclaim` cleanly detaches the temporary host
+    // region on scheduler, peer, and StorageServer, clearing `has_attached_hosts()`.
+    has_other_epoch.store(false, Ordering::Release);
+    let (lift_gen, _, _) = lock(&switch_host).clear_pending_with_regions(gpu);
+    lift_reclaim(
+        std::slice::from_ref(&sched_tx),
+        &head,
+        &binding,
+        &switch_host,
+        gpu,
+        lift_gen,
+    )
+    .expect("lift_reclaim detaches temporary host cleanly");
+
+    assert!(
+        !lock(&switch_host).has_attached_hosts(),
+        "lift_reclaim must clear all temporary switch-time host records once solo"
+    );
+    assert_eq!(*lock(&peer_detached), attached_names);
+    assert_eq!(
+        *lock(&sched_events),
+        vec!["attach_host", "demote_unheld", "bound", "detach_host"]
+    );
+
+    drop(sched_tx);
+    sched_thread.join().unwrap();
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+}
+
+/// Multi-host regression for P0-2 (sub-defects 1 & 2):
+/// 1. `build_switch_host_plans` MUST order each group's `(host, part)` host-part descriptors by
+///    `ranks::member_order(wg)` (matching `ranks::layout::text_layout`), NOT raw `wg.ranks` order,
+///    when `blocks["model"].ranks` is a non-identity permutation.
+/// 2. `compute_temporary_host_table_parts` MUST resolve each rank's copy bit using its real host
+///    name (`rank.host`, e.g., `"node-b"`) rather than splitting the group-wide `placement.memory`
+///    string (`"node-a/0,...,node-b/0,..."`), so every rank on BOTH `"node-a"` and `"node-b"`
+///    receives a distinct `Some(bit)` and admits D2H `Store` copies in `PageTable::map` instead of
+///    silently skipping all copies on peer nodes.
+#[test]
+fn multi_host_switch_host_plan_uses_member_order_and_peer_ranks_resolve_real_host_copy_bits() {
+    use proto::config::{
+        BlockConfig, RankDevice, WorkerGroupConfig, WorkerGroupId, WorkerGroupRole, WorkerRank,
+    };
+    use storage::runtime::{
+        Class, Completion, Group, GroupId, Medium, Open, Page, Request, RequestId,
+    };
+
+    use super::host::build_switch_host_plans;
+    use crate::process::topology::binding::compute_temporary_host_table_parts;
+    use crate::storage::pool::tables::PageTable;
+
+    const G0: GroupId = GroupId(0);
+    const ARENA: u8 = 1;
+    const TEMP_HOST: u8 = 5;
+
+    // 2-host TP4 group with a non-identity `blocks["model"].ranks` permutation `[2, 0, 3, 1]`:
+    //   member_order position 0 (part 0) -> wg.ranks[2] ("node-b", dev 0)
+    //   member_order position 1 (part 1) -> wg.ranks[0] ("node-a", dev 0)
+    //   member_order position 2 (part 2) -> wg.ranks[3] ("node-b", dev 1)
+    //   member_order position 3 (part 3) -> wg.ranks[1] ("node-a", dev 1)
+    let mut blocks = BTreeMap::new();
+    let mut model_block = BlockConfig::parallel(vec![2, 0, 3, 1]);
+    model_block.tensor_parallel_size = 4;
+    blocks.insert("model".to_owned(), model_block);
+    let mut cfg = testkit::serving::launch().engine_config;
+    cfg.kv_cache.host_tier = false;
+    cfg.kv_cache.prefix_caching = true;
+    cfg.parallel.data_parallel_size = std::num::NonZeroUsize::new(1).unwrap();
+    cfg.parallel.worker_groups = vec![WorkerGroupConfig {
+        id: WorkerGroupId("g0".to_owned()),
+        role: WorkerGroupRole::Model,
+        copies: 1,
+        ranks: vec![
+            WorkerRank {
+                host: "node-a".to_owned(),
+                device: RankDevice::cuda(0),
+            },
+            WorkerRank {
+                host: "node-a".to_owned(),
+                device: RankDevice::cuda(1),
+            },
+            WorkerRank {
+                host: "node-b".to_owned(),
+                device: RankDevice::cuda(0),
+            },
+            WorkerRank {
+                host: "node-b".to_owned(),
+                device: RankDevice::cuda(1),
+            },
+        ],
+        blocks,
+        queue_depth: 2,
+        mem_fraction_static: None,
+    }];
+
+    let open = Open {
+        oldest: storage::runtime::VERSIONS.oldest(),
+        newest: Some(storage::runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: Vec::new(),
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [1; 32],
+            encoding: [2; 32],
+            context: Some(storage::runtime::Context::Appended { positions: 16 }),
+            pages: vec![(4096, 4096)],
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: G0,
+            memory: "node-a/0,node-a/1,node-b/0,node-b/1".to_owned(),
+            slots: 0,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![G0]],
+    };
+
+    let plans = build_switch_host_plans(&cfg, None, &open, (&[2], &[0], &[8]), &[], 1 << 30);
+    assert_eq!(plans.len(), 1);
+    let attach = &plans[0].attachment;
+    assert_eq!(attach.region.part_bytes, 4096);
+    assert_eq!(attach.region.unit_bytes, 4 * 4096);
+    assert_eq!(
+        attach.parts,
+        vec![(
+            G0,
+            vec![(
+                0,
+                vec![
+                    ("node-b".to_owned(), 0),
+                    ("node-a".to_owned(), 1),
+                    ("node-b".to_owned(), 2),
+                    ("node-a".to_owned(), 3),
+                ],
+            )],
+        )],
+        "group_host_parts must follow ranks::member_order(wg)"
+    );
+
+    // Sorted unique `(host, part)` order for copy part bits is:
+    //   bit 0: ("node-a", 1)
+    //   bit 1: ("node-a", 3)
+    //   bit 2: ("node-b", 0)
+    //   bit 3: ("node-b", 2)
+    let entries = vec![(0u8, attach.region.name.clone(), 4096u64, TEMP_HOST)];
+    let expected = [
+        ("node-a", 1u32, 0u32),
+        ("node-a", 3u32, 1u32),
+        ("node-b", 0u32, 2u32),
+        ("node-b", 2u32, 3u32),
+    ];
+    let store = Request::Store {
+        group: G0,
+        keys: vec![storage::Key([0x55; 32])],
+        tier: Medium::Host,
+    };
+    let page = |arena, offset, bytes| Page {
+        arena,
+        offset,
+        bytes,
+    };
+
+    for (host, part, expected_bit) in expected {
+        let (table_regions, table_parts) = compute_temporary_host_table_parts(
+            G0,
+            host,
+            part,
+            std::slice::from_ref(attach),
+            &entries,
+        );
+        assert_eq!(table_regions, vec![(TEMP_HOST, 4096)]);
+        assert_eq!(
+            table_parts,
+            vec![(TEMP_HOST, Some(expected_bit))],
+            "rank ({host}, part {part}) must resolve its exact host copy bit"
+        );
+
+        let mut tables = PageTable::new(G0, &[(ARENA, 4096)], &[1]);
+        tables.attach_host_regions(&table_regions, &table_parts);
+        let stored = Completion::Copy {
+            group: G0,
+            keys: vec![storage::Key([0x55; 32])],
+            from: vec![page(u32::from(ARENA), 0, 4096)],
+            to: vec![page(u32::from(TEMP_HOST), 4096, 4096)],
+            encodings: None,
+            parts: vec![1u64 << expected_bit],
+        };
+        tables
+            .map(u32::MAX, RequestId(1), Some(&store), &stored)
+            .unwrap();
+        let (queued, bytes) = tables.queued_copies().next().expect("queued D2H store");
+        assert_eq!(
+            bytes, 4096,
+            "peer rank ({host}, part {part}) must NOT silently skip D2H copy"
+        );
+        assert_eq!(queued.pages.len(), 1);
+    }
+}
+
+/// Multi-host regression for P0-2 (sub-defects 3 & 4):
+/// 1. When head's `BufferPool` retains a larger `pool_limit` (32 units) from a previously retired
+///    epoch while the current switch plan only requests `limit = 8`, `ensure_switch_host_attached`
+///    MUST write back the authoritative `effective_limit` (32) and `actual_units` into
+///    `spec.region.{limit, units}` before sending `DataOperation::AttachHost` to peers so peers
+///    never map an undersized memfd.
+/// 2. Peer `OperatedReply::Places` returned by `DataOperation::AttachHost` MUST be registered at
+///    `head` via `head.place_remote(...)` (verified both on success with a real peer endpoint and
+///    by verifying an invalid empty peer endpoint is rejected by `StorageServer::place_remote`
+///    and triggers clean rollback).
+#[test]
+fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer_parts() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use storage::runtime::{self, Class, GroupId, HostAttachment, Medium, Open, Region};
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use super::host::{build_switch_host_plans, ensure_switch_host_attached};
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, Place,
+        ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::topology::binding::{Target, WeightBinding};
+
+    const UNIT_BYTES: u64 = 4096;
+    const G0: GroupId = GroupId(0);
+
+    let server = StorageServer::start();
+    let head =
+        StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+
+    let open = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 0,
+                units: 32,
+                limit: 32,
+                segments: vec![(
+                    storage::Segment {
+                        epoch: 1,
+                        ordinal: 0,
+                    },
+                    0,
+                    32,
+                )],
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [1; 32],
+            encoding: [2; 32],
+            context: Some(storage::runtime::Context::Appended { positions: 16 }),
+            pages: vec![(UNIT_BYTES, UNIT_BYTES)],
+        }],
+        trajectory: 0,
+        groups: vec![runtime::Group {
+            id: G0,
+            memory: "node-a/0,node-b/0".to_owned(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![G0]],
+    };
+    let _pairs = head.open(open.clone()).unwrap();
+
+    let mut config = testkit::serving::launch().engine_config;
+    config.parallel.worker_groups.clear();
+    config.kv_cache.host_tier = false;
+    config.kv_cache.prefix_caching = true;
+
+    // Seed head's `BufferPool` with a larger `limit = 32` for the canonical class-0 host region,
+    // then detach it so the pool preserves `pool_limit = 32` while the next switch-host plan only
+    // asks for `resident = 8` (`req_limit = 8`).
+    let seed_plans =
+        build_switch_host_plans(&config, None, &open, (&[4], &[0], &[32]), &[], 1 << 30);
+    assert_eq!(seed_plans.len(), 1);
+    let canonical_name = seed_plans[0].attachment.region.name.clone();
+    let (_, _, seed_limit) = head
+        .attach_host_with_limit(seed_plans[0].attachment.clone())
+        .unwrap();
+    assert_eq!(seed_limit, 32);
+    head.detach_host(canonical_name.clone()).unwrap();
+
+    let seen_specs: Arc<Mutex<Vec<HostAttachment>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_specs_bg = Arc::clone(&seen_specs);
+    let return_bad_endpoint = Arc::new(AtomicBool::new(false));
+    let return_bad_endpoint_bg = Arc::clone(&return_bad_endpoint);
+    let peer_detached = Arc::new(Mutex::new(Vec::<String>::new()));
+    let peer_detached_bg = Arc::clone(&peer_detached);
+
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let reply = match operation {
+                        DataOperation::AttachHost {
+                            attachments,
+                            entries,
+                        } => {
+                            lock(&seen_specs_bg).extend(attachments);
+                            let endpoint = if return_bad_endpoint_bg.load(Ordering::Acquire) {
+                                String::new()
+                            } else {
+                                "127.0.0.1:19999".to_owned()
+                            };
+                            let places = entries
+                                .into_iter()
+                                .map(|(_, name, _, _)| {
+                                    (
+                                        endpoint.clone(),
+                                        Place {
+                                            region: name,
+                                            memory: "node-b".to_owned(),
+                                            part: 1,
+                                            runs: Vec::new(),
+                                            layout: None,
+                                        },
+                                    )
+                                })
+                                .collect();
+                            OperatedReply::Places(places)
+                        }
+                        DataOperation::DetachHost { names } => {
+                            lock(&peer_detached_bg).extend(names);
+                            OperatedReply::Unit
+                        }
+                        other => panic!("unexpected peer operation: {other:?}"),
+                    };
+                    channel
+                        .deliver(&FromPeer {
+                            id,
+                            response: MainProcessResponse::Operated { reply },
+                        })
+                        .unwrap();
+                }
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            }
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![G0], Arc::clone(&remote))],
+    );
+    let (sched_tx, sched_rx) = crossbeam_channel::unbounded();
+    let sched_thread = std::thread::spawn(move || {
+        while let Ok(msg) = sched_rx.recv() {
+            match msg {
+                Message::AttachHost(_, _, reply) | Message::DetachHost(_, reply) => {
+                    let _ = reply.send(());
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let gpu = [0x42; 16];
+    let switch_host = Mutex::new(ReclaimState::default());
+    let start_lift_epoch = lock(&switch_host).enter_direct_reclaim(gpu);
+    let shared_segments = BTreeSet::new();
+    let empty_shared = BTreeSet::new();
+    let ctx = ReleaseContext {
+        schedulers: std::slice::from_ref(&sched_tx),
+        head: &head,
+        binding: &binding,
+        switch_host: &switch_host,
+        config: &config,
+        gpu,
+        start_lift_epoch,
+        active_group: None,
+        host_link_bps: Some(32 << 30),
+        shared_segments: &shared_segments,
+        empty_shared: &empty_shared,
+    };
+    let tail = crate::scheduler::TailState {
+        reach: 32,
+        running_reach: 16,
+        past_unowned: 4,
+        past_running: 0,
+        tail_by_class: vec![4],
+        hosted_by_class: vec![0],
+        resident_by_class: vec![8],
+        pending_demand: 0,
+    };
+
+    // 1. First verify an invalid empty peer endpoint is genuinely submitted to
+    //    `head.place_remote(...)`, rejected by real `StorageServer`, and cleanly rolled back.
+    return_bad_endpoint.store(true, Ordering::Release);
+    let err = ensure_switch_host_attached(&ctx, &tail).unwrap_err();
+    assert!(
+        err.to_string().contains("temporary host part"),
+        "expected head.place_remote failure on invalid empty peer endpoint, got: {err:#}"
+    );
+    assert!(!lock(&switch_host).has_attached_hosts());
+    assert_eq!(*lock(&peer_detached), vec![canonical_name.clone()]);
+
+    // 2. Now return a valid peer endpoint: `spec.region.limit` sent to peer MUST be the
+    //    authoritative `effective_limit = 32` (not stale `req_limit = 8`), `spec.region.units`
+    //    MUST match `actual_units` (4), and `head.place_remote` MUST succeed cleanly.
+    lock(&seen_specs).clear();
+    return_bad_endpoint.store(false, Ordering::Release);
+    ensure_switch_host_attached(&ctx, &tail).expect("multi-host switch attach succeeds");
+
+    let specs = lock(&seen_specs).clone();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].region.name, canonical_name);
+    assert_eq!(
+        specs[0].region.limit, 32,
+        "peer AttachHost must receive authoritative effective_limit (32), never stale req_limit (8)"
+    );
+    assert_eq!(specs[0].region.units, 4);
+    assert_eq!(lock(&switch_host).attached_hosts().len(), 1);
+    assert_eq!(lock(&switch_host).attached_hosts()[0].limit_units, 32);
+
+    drop(sched_tx);
+    sched_thread.join().unwrap();
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+}
+
+/// Regression for P0-3 (`ensure_switch_host_attached` two-class partial-failure rollback):
+/// After class 0 is attached and actively serving host copies, a subsequent `ensure_switch_host_attached`
+/// attempt for class 1 that fails on peer MUST roll back ONLY class 1 (`Message::DetachHost([1])`
+/// and `DataOperation::DetachHost { names: [class_1_name] }` and `head.detach_host(class_1_name)`),
+/// keeping class 0 intact in `ReclaimState`, on `StorageServer`, on scheduler, and on peers.
+#[test]
+fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_class() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use super::host::ensure_switch_host_attached;
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::topology::binding::{Target, WeightBinding};
+
+    const UNIT_BYTES: u64 = 4096;
+    const G0: GroupId = GroupId(0);
+
+    let server = StorageServer::start();
+    let head =
+        StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+
+    let open = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 0,
+                units: 32,
+                limit: 32,
+                segments: vec![(
+                    storage::Segment {
+                        epoch: 1,
+                        ordinal: 0,
+                    },
+                    0,
+                    32,
+                )],
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [1; 32],
+                encoding: [2; 32],
+                context: Some(storage::runtime::Context::Appended { positions: 16 }),
+                pages: vec![(UNIT_BYTES, UNIT_BYTES)],
+            },
+            Class {
+                units: 1,
+                host: None,
+                tensors: [3; 32],
+                encoding: [4; 32],
+                context: Some(storage::runtime::Context::Appended { positions: 16 }),
+                pages: vec![(UNIT_BYTES, UNIT_BYTES)],
+            },
+        ],
+        trajectory: 0,
+        groups: vec![runtime::Group {
+            id: G0,
+            memory: "node-a/0,node-b/0".to_owned(),
+            slots: 1,
+            regions: vec![vec![0], vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![G0]],
+    };
+    let _pairs = head.open(open).unwrap();
+
+    let mut config = testkit::serving::launch().engine_config;
+    config.parallel.worker_groups.clear();
+    config.kv_cache.host_tier = false;
+    config.kv_cache.prefix_caching = true;
+
+    let fail_attach = Arc::new(AtomicBool::new(false));
+    let fail_attach_bg = Arc::clone(&fail_attach);
+    let peer_attached = Arc::new(Mutex::new(Vec::<String>::new()));
+    let peer_detached = Arc::new(Mutex::new(Vec::<String>::new()));
+    let peer_attached_bg = Arc::clone(&peer_attached);
+    let peer_detached_bg = Arc::clone(&peer_detached);
+
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let response = match operation {
+                        DataOperation::AttachHost { entries, .. } => {
+                            if fail_attach_bg.load(Ordering::Acquire) {
+                                MainProcessResponse::Error {
+                                    error: crate::executor::messages::MainProcessResponseError {
+                                        message: "injected peer host-part attach failure"
+                                            .to_owned(),
+                                        code: None,
+                                        fatal: false,
+                                        phase: None,
+                                        route: None,
+                                    },
+                                    requests: Vec::new(),
+                                    ended: 0,
+                                }
+                            } else {
+                                for (_, name, _, _) in entries {
+                                    lock(&peer_attached_bg).push(name);
+                                }
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Places(Vec::new()),
+                                }
+                            }
+                        }
+                        DataOperation::DetachHost { names } => {
+                            lock(&peer_detached_bg).extend(names);
+                            MainProcessResponse::Operated {
+                                reply: OperatedReply::Unit,
+                            }
+                        }
+                        other => panic!("unexpected peer operation: {other:?}"),
+                    };
+                    channel.deliver(&FromPeer { id, response }).unwrap();
+                }
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            }
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![G0], Arc::clone(&remote))],
+    );
+
+    let sched_attached = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let sched_detached = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let sched_attached_bg = Arc::clone(&sched_attached);
+    let sched_detached_bg = Arc::clone(&sched_detached);
+    let (sched_tx, sched_rx) = crossbeam_channel::unbounded();
+    let sched_thread = std::thread::spawn(move || {
+        while let Ok(msg) = sched_rx.recv() {
+            match msg {
+                Message::AttachHost(classes, _, reply) => {
+                    lock(&sched_attached_bg).push(classes);
+                    let _ = reply.send(());
+                }
+                Message::DetachHost(classes, reply) => {
+                    lock(&sched_detached_bg).push(classes);
+                    let _ = reply.send(());
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let gpu = [0x99; 16];
+    let switch_host = Mutex::new(ReclaimState::default());
+    let start_lift_epoch = lock(&switch_host).enter_direct_reclaim(gpu);
+    let shared_segments = BTreeSet::new();
+    let empty_shared = BTreeSet::new();
+    let ctx = ReleaseContext {
+        schedulers: std::slice::from_ref(&sched_tx),
+        head: &head,
+        binding: &binding,
+        switch_host: &switch_host,
+        config: &config,
+        gpu,
+        start_lift_epoch,
+        active_group: None,
+        host_link_bps: Some(32 << 30),
+        shared_segments: &shared_segments,
+        empty_shared: &empty_shared,
+    };
+
+    // Wave 1: class 0 attaches cleanly and begins serving live copies.
+    let tail_wave1 = crate::scheduler::TailState {
+        reach: 32,
+        running_reach: 16,
+        past_unowned: 4,
+        past_running: 0,
+        tail_by_class: vec![4, 0],
+        hosted_by_class: vec![0, 0],
+        resident_by_class: vec![8, 8],
+        pending_demand: 0,
+    };
+    ensure_switch_host_attached(&ctx, &tail_wave1).expect("wave 1 class 0 attach succeeds");
+    let attached_after_wave1 = lock(&switch_host).attached_hosts();
+    assert_eq!(attached_after_wave1.len(), 1);
+    assert_eq!(attached_after_wave1[0].class, 0);
+    let class0_name = attached_after_wave1[0].name.clone();
+    assert!(class0_name.starts_with("host kv 0 "));
+
+    // Wave 2: class 1 arrives while class 0 is live, and peer fails AttachHost.
+    fail_attach.store(true, Ordering::Release);
+    let tail_wave2 = crate::scheduler::TailState {
+        reach: 32,
+        running_reach: 16,
+        past_unowned: 4,
+        past_running: 0,
+        tail_by_class: vec![0, 3],
+        hosted_by_class: vec![4, 0],
+        resident_by_class: vec![8, 8],
+        pending_demand: 0,
+    };
+    let err = ensure_switch_host_attached(&ctx, &tail_wave2).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("injected peer host-part attach failure")
+    );
+
+    // Scheduler and peer rollback MUST name ONLY class 1, never live class 0.
+    assert_eq!(*lock(&sched_attached), vec![vec![0]]);
+    assert_eq!(*lock(&sched_detached), vec![vec![1]]);
+    let detached_names = lock(&peer_detached).clone();
+    assert_eq!(detached_names.len(), 1);
+    assert!(detached_names[0].starts_with("host kv 1 "));
+    assert_ne!(detached_names[0], class0_name);
+
+    // Class 0 stays recorded in `ReclaimState` and remains mapped on head `StorageServer`, while
+    // rolled-back class 1 is cleanly detached from `StorageServer`.
+    let remaining = lock(&switch_host).attached_hosts();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].class, 0);
+    assert_eq!(remaining[0].name, class0_name);
+    let rank_client = StorageClient::connect_rank(
+        &crate::storage::client::StorageLaunch {
+            socket: server.socket.to_string_lossy().into_owned(),
+            deployment: DEPLOYMENT.to_owned(),
+            claim: server.claim(1),
+            tcp: None,
+            peers: Vec::new(),
+            epoch: 1,
+            standby: false,
+            standby_storage: proto::request::StandbyStorage::default(),
+        },
+        "g0",
+        0,
+        1,
+    )
+    .expect("connect rank client");
+    let (units, _fd) = rank_client
+        .host_part(&class0_name, 0, UNIT_BYTES, None)
+        .expect("class 0 host region must remain live on StorageServer after class 1 rollback");
+    assert!(units >= 4);
+    assert!(
+        rank_client
+            .host_part(&detached_names[0], 0, UNIT_BYTES, None)
+            .is_err(),
+        "rolled-back class 1 host region must be detached from StorageServer"
+    );
+
+    drop(sched_tx);
+    sched_thread.join().unwrap();
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+}

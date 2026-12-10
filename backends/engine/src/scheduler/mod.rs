@@ -387,7 +387,11 @@ impl Scheduler {
                 .iter()
                 .find(|group| group.id == *id)
                 .ok_or_else(|| Error::Storage(format!("the session states no group {}", id.0)))?;
-            workers.push(WorkerGroup::new(config, capacity, group.clone()));
+            let mut worker = WorkerGroup::new(config, capacity, group.clone());
+            if let Some(&(_, units)) = opened.regions.get(usize::from(group.slots)) {
+                worker.mapped_slots = units.min(worker.capacity.slots);
+            }
+            workers.push(worker);
         }
         let given = config.clone();
         let config = resolved(config, &workers)?;

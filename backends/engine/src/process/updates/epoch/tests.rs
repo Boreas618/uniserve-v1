@@ -1429,6 +1429,7 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
                                     seg_units: SEGMENT_UNITS,
                                 }))
                             }
+                            DataOperation::MappedStepSlots { .. } => OperatedReply::Count(u32::MAX),
                             other => panic!(
                                 "unexpected peer operation (must not migrate Mutable into kv_ro): {other:?}"
                             ),
@@ -1493,6 +1494,184 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
         Some((ro_num, true)),
         "RwToRo while grow rounds still have headroom must defer without borrowing Mutable segments"
     );
+
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+    drop(head);
+    drop(server);
+}
+
+/// Multi-host regression for P0-1 (`ask_resizes` + `DataOperation::MappedStepSlots`):
+/// When a remote-only DP group (zero local ranks on head) had its step pages released (`0` mapped
+/// slots on peer), `ask_resizes` MUST detect `mapped_step_slots == 0` via peer RPC, trigger
+/// `DataOperation::GrowStepPages`, re-query `MappedStepSlots`, and cap the group's `slots` region
+/// to the peer's actual pre-mapped ceiling (`12`, never the full `64`). When the peer already has
+/// pre-mapped slots (`20`), `ask_resizes` MUST cap `slots` in a single query without invoking
+/// `GrowStepPages`.
+#[test]
+fn ask_resizes_queries_peer_mapped_step_slots_grows_remote_group_and_caps_slots() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    use storage::runtime::{self, Class, Group, GroupId, Medium, Open, Region};
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::topology::binding::{Target, WeightBinding};
+    use crate::storage::client::StorageClient;
+
+    const G_REMOTE: GroupId = GroupId(0);
+    let server = StorageServer::start();
+    let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
+        .expect("connect head");
+
+    let open = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 0,
+                units: SEGMENT_UNITS,
+                limit: SEGMENT_UNITS,
+                segments: vec![(
+                    storage::Segment {
+                        epoch: 1,
+                        ordinal: 0,
+                    },
+                    0,
+                    SEGMENT_UNITS,
+                )],
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 1,
+                units: 64,
+                limit: 65,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0; 32],
+            encoding: [0; 32],
+            context: None,
+            pages: Vec::new(),
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: G_REMOTE,
+            memory: "node-b/0".to_owned(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![G_REMOTE]],
+    };
+    let _pairs = head.open(open).expect("open session");
+    let (_, opened) = head.session().expect("session");
+    let slots_num = opened.regions[1].0;
+
+    // Peer starts at 0 mapped step slots (after `release_step_pages()`); `GrowStepPages` maps
+    // only 12 slots under peer GPU quota.
+    let peer_slots = Arc::new(AtomicU32::new(0));
+    let grow_calls = Arc::new(AtomicUsize::new(0));
+    let peer_slots_bg = Arc::clone(&peer_slots);
+    let grow_calls_bg = Arc::clone(&grow_calls);
+
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let reply = match operation {
+                        DataOperation::MappedStepSlots { groups } => {
+                            assert_eq!(groups, vec![G_REMOTE]);
+                            OperatedReply::Count(peer_slots_bg.load(Ordering::Acquire))
+                        }
+                        DataOperation::GrowStepPages => {
+                            grow_calls_bg.fetch_add(1, Ordering::AcqRel);
+                            peer_slots_bg.store(12, Ordering::Release);
+                            OperatedReply::Count(1)
+                        }
+                        other => panic!("unexpected peer operation: {other:?}"),
+                    };
+                    channel
+                        .deliver(&FromPeer {
+                            id,
+                            response: MainProcessResponse::Operated { reply },
+                        })
+                        .unwrap();
+                }
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            }
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let config = testkit::serving::launch().engine_config;
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![G_REMOTE], Arc::clone(&remote))],
+    );
+
+    // Pass 1: peer has 0 mapped slots -> triggers `GrowStepPages` once and bounds `slots` to 12.
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (resizing, _) = super::ask_resizes(std::slice::from_ref(&tx), &head, &binding).unwrap();
+    let mut resized_slots = None;
+    while let Ok(msg) = rx.try_recv() {
+        if let Message::Resize(region, units, reply) = msg {
+            if region == slots_num {
+                resized_slots = Some(units);
+            }
+            let _ = reply.send(units);
+        }
+    }
+    let _ = super::reached(resizing).unwrap();
+    assert_eq!(grow_calls.load(Ordering::Acquire), 1);
+    assert_eq!(resized_slots, Some(12));
+
+    // Pass 2: peer already has 20 mapped slots -> no redundant `GrowStepPages`, bounds to 20.
+    peer_slots.store(20, Ordering::Release);
+    let (resizing, _) = super::ask_resizes(std::slice::from_ref(&tx), &head, &binding).unwrap();
+    let mut resized_slots = None;
+    while let Ok(msg) = rx.try_recv() {
+        if let Message::Resize(region, units, reply) = msg {
+            if region == slots_num {
+                resized_slots = Some(units);
+            }
+            let _ = reply.send(units);
+        }
+    }
+    let _ = super::reached(resizing).unwrap();
+    assert_eq!(grow_calls.load(Ordering::Acquire), 1);
+    assert_eq!(resized_slots, Some(20));
 
     drop(binding);
     remote.close();

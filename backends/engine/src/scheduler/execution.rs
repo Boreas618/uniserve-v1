@@ -40,6 +40,16 @@ impl Launched {
         self.launch.step()
     }
 
+    /// The worker group index this launch runs on.
+    pub(super) fn group(&self) -> usize {
+        self.launch.group() as usize
+    }
+
+    /// Every request row scheduled in this launched batch.
+    pub(super) fn rows(&self) -> &[LaunchRow] {
+        self.launch.rows()
+    }
+
     /// Copies the launched rows at `positions` in order, skipping any out-of-range index.
     pub(super) fn rows_at(&self, positions: &[usize]) -> Vec<LaunchRow> {
         let rows = self.launch.rows();

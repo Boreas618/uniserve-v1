@@ -1,5 +1,7 @@
 //! KV-plane segment release, creation, sleep, and quota sizing for [`WeightBinding`].
 
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::process::topology::ranks::Place;
 use crate::storage::capacity::CapacityPlanner;
@@ -1431,11 +1433,10 @@ impl WeightBinding {
                     scope.spawn(move || -> Result<u32> {
                         let _ctx = slot_ctx.enter();
                         let before = handle.mapped_chunks();
-                        let res = platform::reclaim::relaxed(|| {
-                            handle.map_to(target, Some(&stream), true)
-                        });
+                        let res =
+                            platform::reclaim::relaxed(|| handle.map_to(target, Some(&stream)));
                         let mapped_now = match res {
-                            Ok((n, _)) => n as u32,
+                            Ok(n) => n as u32,
                             Err(error) if is_step_quota_error(&error) => {
                                 let progressed = handle.mapped_chunks().saturating_sub(before);
                                 tracing::info!(
@@ -1527,7 +1528,7 @@ impl WeightBinding {
         }
 
         // Phase 1: serialize behind every previously submitted worker job and detach any pending
-        // async zeroing events recorded by demand-paged `ensure_step_slots`.
+        // in-flight stream work before unmapping step pages.
         let drained = self.each_of(
             None,
             "draining worker streams before releasing idle step pages",
@@ -1642,6 +1643,377 @@ impl WeightBinding {
         Ok((devices, max_bytes))
     }
 
+    /// Minimum number of leading 1-based request slots whose `column = 1` step pages are
+    /// currently pre-mapped across this process's ranks of `groups` (`u32::MAX` when none of
+    /// those ranks uses chunked step pages).
+    pub(crate) fn mapped_step_slots_here(&self, groups: &[GroupId]) -> u32 {
+        self.ranks
+            .iter()
+            .filter(|rank| rank.of(groups))
+            .filter_map(|rank| rank.cache.as_ref())
+            .map(|cache| lock(cache).mapped_step_slots())
+            .min()
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Minimum number of leading 1-based request slots whose `column = 1` step pages are
+    /// currently pre-mapped across all local and peer ranks of `groups` (`u32::MAX` when no rank
+    /// of `groups` anywhere uses chunked step pages).
+    ///
+    /// # Errors
+    ///
+    /// When a peer holding a rank of `groups` fails to respond.
+    pub(crate) fn mapped_step_slots(&self, groups: &[GroupId]) -> Result<u32> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::MappedStepSlots {
+            groups: groups.to_vec(),
+        })?;
+        let local = self.mapped_step_slots_here(groups);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::Count(slots) => Ok(slots),
+            other => Err(other),
+        })?;
+        Ok(peers.into_iter().fold(local, u32::min))
+    }
+
+    /// Returns the first local rank's [`crate::storage::pool::CacheLayout`], if any rank holds a
+    /// KV cache (`None` on rankless CPU test harnesses).
+    pub(crate) fn cache_layout(&self) -> Option<Arc<crate::storage::pool::CacheLayout>> {
+        self.ranks
+            .iter()
+            .filter_map(|rank| rank.cache.as_ref())
+            .next()
+            .map(|cache| Arc::clone(lock(cache).layout()))
+    }
+
+    /// Maps temporary switch-time host region parts (`(class, region_name, part_bytes,
+    /// region_number)`) on every local rank, relays `attachments` + `entries` to peers, and
+    /// registers every peer's temporary host `Place` at `head` (`PlaceRemote`) so switch-time host
+    /// offload works identically across single-host and multi-host deployments.
+    pub(crate) fn attach_temporary_host_parts(
+        &self,
+        head: &StorageClient,
+        attachments: &[storage::runtime::HostAttachment],
+        entries: &[(u8, String, u64, u8)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let responses = self.ask_peers(None, || DataOperation::AttachHost {
+            attachments: attachments.to_vec(),
+            entries: entries.to_vec(),
+        })?;
+        let here = self.attach_temporary_host_parts_here(attachments, entries);
+        let peer_places = collect_replies(responses, |reply| match reply {
+            OperatedReply::Places(places) => Ok(places),
+            other => Err(other),
+        });
+        let (_, peer_places) = both(here, peer_places)?;
+        for (endpoint, place) in peer_places.into_iter().flatten() {
+            head.place_remote(
+                &place.region,
+                &place.memory,
+                place.part,
+                (&endpoint, place.layout),
+                &place.runs,
+            )
+            .map_err(|error| {
+                Error::Invariant(format!(
+                    "stating where a peer's rank keeps its temporary host part of region {}: \
+                     {error:#}",
+                    place.region
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Local ranks' side of [`Self::attach_temporary_host_parts`]. Maps and CUDA-registers
+    /// temporary switch-time host parts in parallel strictly outside `Mutex<KvStorage>`, installs
+    /// them into each rank's [`HostCache`] and [`CacheRegions::host`], registers the new host
+    /// region numbers and copy part bits on each rank's [`PageTable`] via
+    /// [`Worker::attach_host_regions`], advertises local head parts to Storage Server, and returns
+    /// deduplicated `(endpoint, Place)` records for peer ranks so the scheduler node states them
+    /// via `PlaceRemote`.
+    pub(crate) fn attach_temporary_host_parts_here(
+        &self,
+        attachments: &[storage::runtime::HostAttachment],
+        entries: &[(u8, String, u64, u8)],
+    ) -> Result<Vec<(String, Place)>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut selected = Vec::with_capacity(self.ranks.len());
+        for rank in &self.ranks {
+            let Some(cache) = rank.cache.as_ref().map(Arc::clone) else {
+                continue;
+            };
+            let worker = rank.worker.upgrade();
+            let client = Arc::clone(&rank.client);
+            let host = rank.host.clone();
+            let (info, placement, all_installed) = {
+                let guard = lock(&cache);
+                let info = guard.temporary_host_attach_info();
+                let placement = guard.primary_placement();
+                let all_installed = info.is_some_and(|(_, _, needs_stream)| !needs_stream)
+                    && entries.iter().all(|&(_, _, _, region_number)| {
+                        guard.has_temporary_host_region(region_number)
+                    });
+                (info, placement, all_installed)
+            };
+            if let Some((device, part, needs_stream)) = info {
+                selected.push((
+                    device,
+                    client,
+                    cache,
+                    worker,
+                    host,
+                    part,
+                    placement,
+                    needs_stream,
+                    all_installed,
+                ));
+            }
+        }
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let host_parts = &self.switch_host_parts;
+        let epoch_ctx = crate::process::control::host::EpochContext::current();
+        let results: Vec<Result<Vec<(String, Place)>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = selected
+                .into_iter()
+                .map(
+                    |(
+                        device,
+                        client,
+                        cache,
+                        worker,
+                        host,
+                        part,
+                        placement,
+                        needs_stream,
+                        all_installed,
+                    )| {
+                        let epoch_ctx = epoch_ctx.clone();
+                        scope.spawn(move || -> Result<Vec<(String, Place)>> {
+                            let _ctx = epoch_ctx.enter();
+                            if !all_installed {
+                                let mapped = crate::storage::pool::host::HostCache::map_temporary(
+                                    (host_parts, &client),
+                                    device,
+                                    entries,
+                                    part,
+                                )?;
+                                let host_stream = if needs_stream {
+                                    Some(platform::Stream::with_least_priority(device)?)
+                                } else {
+                                    None
+                                };
+                                lock(&cache).attach_temporary_host(host_stream, mapped)?;
+                                if let Some(worker) = worker {
+                                    let (table_regions, table_parts) =
+                                        compute_temporary_host_table_parts(
+                                            worker.group(),
+                                            &host,
+                                            part,
+                                            attachments,
+                                            entries,
+                                        );
+                                    let sub =
+                                        worker.attach_host_regions(table_regions, table_parts)?;
+                                    match sub.wait() {
+                                        crate::error::Status::Success(_) => {}
+                                        crate::error::Status::Failed(fault) => {
+                                            return Err(Error::Shared(fault));
+                                        }
+                                        crate::error::Status::Cancelled => {
+                                            return Err(Error::State(
+                                                "the rank's worker closed before registering \
+                                                 temporary host regions",
+                                            ));
+                                        }
+                                    }
+                                }
+                                if let Some(placement) = placement.as_ref()
+                                    && placement.remote.is_none()
+                                {
+                                    for (_, name, _, _) in entries {
+                                        client.place(name, &host, part, &[], None).map_err(
+                                            |error| {
+                                                Error::transport_source(
+                                                    "advertising temporary host part",
+                                                    error,
+                                                )
+                                            },
+                                        )?;
+                                    }
+                                }
+                            }
+
+                            let mut remote_places = Vec::new();
+                            if let Some(endpoint) =
+                                placement.as_ref().and_then(|p| p.remote.as_ref())
+                            {
+                                for (_, name, _, _) in entries {
+                                    remote_places.push((
+                                        endpoint.clone(),
+                                        Place {
+                                            region: name.clone(),
+                                            memory: host.clone(),
+                                            part,
+                                            runs: Vec::new(),
+                                            layout: None,
+                                        },
+                                    ));
+                                }
+                            }
+                            Ok(remote_places)
+                        })
+                    },
+                )
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Error::Invariant(
+                            "temporary host-part attach worker thread panicked".into(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+        let mut remote_places: Vec<(String, Place)> = Vec::new();
+        for result in results {
+            for (endpoint, place) in result? {
+                let duplicate = remote_places.iter().any(|(ep, held)| {
+                    ep == &endpoint
+                        && held.region == place.region
+                        && held.memory == place.memory
+                        && held.part == place.part
+                });
+                if !duplicate {
+                    remote_places.push((endpoint, place));
+                }
+            }
+        }
+        Ok(remote_places)
+    }
+
+    /// Detaches only the temporary switch-time host regions named in `names` from every local rank
+    /// and peer, removing them from each rank's [`PageTable`] and `self.switch_host_parts` so the
+    /// last `Arc<HostPart>` unregisters and unmaps strictly outside `Mutex<KvStorage>` without
+    /// disturbing any other live temporary host class.
+    pub(crate) fn detach_temporary_host_parts(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let responses = self.ask_peers(None, || DataOperation::DetachHost {
+            names: names.to_vec(),
+        });
+        self.detach_temporary_host_parts_here(names);
+        if let Ok(responses) = responses
+            && let Err(error) = expect_unit(responses)
+        {
+            tracing::warn!(
+                %error,
+                "detaching temporary switch-time host parts on peer failed"
+            );
+        }
+    }
+
+    /// Local ranks' side of [`Self::detach_temporary_host_parts`], detaching strictly `names`.
+    pub(crate) fn detach_temporary_host_parts_here(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let mut evicted = Vec::new();
+        let mut dropped_parts = Vec::new();
+        let mut worker_subs = Vec::new();
+        for rank in &self.ranks {
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            let detached = lock(cache).detach_temporary_host(names);
+            evicted.extend(detached.evicted);
+            dropped_parts.extend(detached.dropped_parts);
+            if !detached.regions.is_empty()
+                && let Some(worker) = rank.worker.upgrade()
+                && let Ok(sub) = worker.detach_host_regions(detached.regions)
+            {
+                worker_subs.push(sub);
+            }
+        }
+        for sub in worker_subs {
+            let _ = sub.wait();
+        }
+        for (name, part) in evicted {
+            self.switch_host_parts.remove(&name, part);
+        }
+        for name in names {
+            self.switch_host_parts.remove_region(name);
+        }
+        drop(dropped_parts);
+    }
+
+    /// Returns parked free physical slabs held in this process's resident [`SlabPool`] on the
+    /// local GPU matching `gpu` back to the CUDA driver (`cuMemRelease`) up to `target_bytes`
+    /// (`u64::MAX` releases all free slabs on `gpu`), flushing deferred reclaim entries and
+    /// settling `Item::Process` when bytes were freed.
+    pub(crate) fn release_free_slabs_for_gpu(&self, gpu: [u8; 16], target_bytes: u64) -> u64 {
+        if target_bytes == 0 {
+            return 0;
+        }
+        let devices: Vec<DeviceId> = self
+            .ranks
+            .iter()
+            .filter(|rank| rank.device_uuid().is_ok_and(|uuid| uuid == gpu))
+            .map(|rank| rank.device)
+            .collect();
+        self.release_free_slabs_for_device_ids(&devices, target_bytes)
+    }
+
+    /// Returns parked free physical slabs held in this process's resident [`SlabPool`] across
+    /// local CUDA ordinals `devices` up to `target_bytes` (`u64::MAX` releases all free slabs),
+    /// flushing deferred reclaim entries and settling `Item::Process` when bytes were freed.
+    pub(super) fn release_free_slabs_for_devices(&self, devices: &[u32], target_bytes: u64) -> u64 {
+        let device_ids: Vec<DeviceId> = devices
+            .iter()
+            .copied()
+            .filter_map(|ord| i32::try_from(ord).ok().map(DeviceId))
+            .collect();
+        self.release_free_slabs_for_device_ids(&device_ids, target_bytes)
+    }
+
+    fn release_free_slabs_for_device_ids(&self, device_ids: &[DeviceId], target_bytes: u64) -> u64 {
+        if target_bytes == 0 || device_ids.is_empty() {
+            return 0;
+        }
+        let Some(runtime) = crate::process::control::host::current_runtime() else {
+            return 0;
+        };
+        let released = release_free_slabs_on_runtime(runtime.as_ref(), device_ids, target_bytes);
+        if released > 0 {
+            let _ = platform::reclaim::flush();
+            if let Err(error) = self.ledger.settle_process(&self.ranks) {
+                tracing::warn!(
+                    ?device_ids,
+                    released_bytes = released,
+                    error = %format!("{error:#}"),
+                    "settling exact process storage after releasing SlabPool free slabs failed"
+                );
+            }
+            tracing::info!(
+                ?device_ids,
+                released_bytes = released,
+                target_bytes,
+                "released parked SlabPool free slabs back to CUDA during Event::Reclaim"
+            );
+        }
+        released
+    }
+
     fn select_dual_ranks(&self, groups: &[GroupId]) -> Result<Vec<DualRankTarget>> {
         let mut selected = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
@@ -1717,21 +2089,50 @@ impl WeightBinding {
     }
 }
 
-/// Computes the target leading step-page chunk count and byte delta for speculative background
-/// expansion (`WeightBinding::grow_step_pages`).
+/// Releases parked free slabs across `devices` on `runtime`'s [`platform::runtime::SlabPool`]
+/// until `target_bytes` have been returned to the driver (or all free slabs on `devices` when
+/// `target_bytes == u64::MAX`), returning exact physical bytes released.
+pub(super) fn release_free_slabs_on_runtime(
+    runtime: &dyn platform::runtime::DeviceRuntime,
+    devices: &[DeviceId],
+    target_bytes: u64,
+) -> u64 {
+    if target_bytes == 0 {
+        return 0;
+    }
+    let pool = runtime.slab_pool();
+    let mut remaining = target_bytes;
+    let mut total = 0u64;
+    let mut seen = BTreeSet::new();
+    for &device in devices {
+        if !seen.insert(device) {
+            continue;
+        }
+        if remaining == 0 {
+            break;
+        }
+        let released = if target_bytes == u64::MAX {
+            pool.release_all_free(device)
+        } else {
+            pool.release_free(device, remaining)
+        };
+        total = total.saturating_add(released);
+        remaining = remaining.saturating_sub(released);
+    }
+    total
+}
+
+/// Computes the target leading step-page chunk count and byte delta for off-hotpath step-page
+/// pre-mapping (`WeightBinding::grow_step_pages`).
 ///
-/// While any other epoch of the deployment still holds storage on the GPU (`room.elsewhere > 0`),
-/// defers all speculative pre-mapping so coexisting epochs keep step pages strictly demand-paged
-/// via `KvStorage::ensure_step_slots` and leave full HBM headroom for KV cache. Once solo
-/// (`room.elsewhere == 0`), maps every trailing chunk that fits in `room`.
+/// Maps every trailing chunk that fits within live GPU quota and free memory (`room.holds`),
+/// regardless of whether another epoch still coexists on the GPU (`room.elsewhere`), because the
+/// inference worker hot path never maps step pages on demand.
 pub(super) fn planned_background_step_chunks(
     mapped: usize,
     lengths: &[u64],
     room: Room,
 ) -> (usize, u64) {
-    if room.elsewhere > 0 {
-        return (mapped, 0);
-    }
     let mut target = mapped;
     let mut planned_bytes = 0u64;
     while target < lengths.len() {
@@ -1964,4 +2365,47 @@ fn place_units(client: &StorageClient, cache: &Mutex<KvStorage>) -> Result<()> {
             })?;
     }
     Ok(())
+}
+
+/// Per-rank `(table_regions, table_parts)` passed to [`Worker::attach_host_regions`] when
+/// dynamically attaching temporary switch-time host regions.
+pub(crate) type TemporaryHostTableParts = (Vec<(u8, u64)>, Vec<(u8, Option<u32>)>);
+
+/// Computes `(table_regions, table_parts)` for dynamically attached switch-time host regions on a
+/// single rank of `group` located on `host` with member share `part`, matching
+/// `ranks::open::host_part_bits` bit-for-bit so multi-host peer ranks resolve their true host copy
+/// bit from their own deployment host rather than the group-wide `placement.memory` string.
+pub(crate) fn compute_temporary_host_table_parts(
+    group: GroupId,
+    host: &str,
+    part: u32,
+    attachments: &[storage::runtime::HostAttachment],
+    entries: &[(u8, String, u64, u8)],
+) -> TemporaryHostTableParts {
+    let mut table_regions = Vec::with_capacity(entries.len());
+    let mut table_parts = Vec::with_capacity(entries.len());
+    for (idx, &(class, _, part_bytes, region_number)) in entries.iter().enumerate() {
+        table_regions.push((region_number, part_bytes));
+        if let Some(attach) = attachments.get(idx)
+            && let Some((_, class_parts)) = attach.parts.iter().find(|(g, _)| *g == group)
+            && let Some((_, ranks)) = class_parts.iter().find(|(c, _)| *c == class)
+            && !ranks.is_empty()
+        {
+            let eff_part = if attach.region.unit_bytes > attach.region.part_bytes {
+                part
+            } else {
+                0
+            };
+            let mut ordered: Vec<(&str, u32)> =
+                ranks.iter().map(|(on, at)| (on.as_str(), *at)).collect();
+            ordered.sort_unstable();
+            ordered.dedup();
+            let bit = ordered
+                .iter()
+                .position(|stated| *stated == (host, eff_part))
+                .and_then(|pos| u32::try_from(pos).ok());
+            table_parts.push((region_number, bit));
+        }
+    }
+    (table_regions, table_parts)
 }
