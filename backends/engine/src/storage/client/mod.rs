@@ -61,12 +61,14 @@ use platform::private::StorageAccounting;
 use proto::request::StandbyStorage;
 use serde::{Deserialize, Serialize};
 use service::lock;
-use storage::protocol::{ErrorKind, Request, Response, Sharing, UnitRun};
+use storage::protocol::{Request, Response, Sharing, UnitRun};
 use storage::runtime::{Open, Opened};
 use storage::{Claim, Client, Key, Location, Quota, Role, Scope, StorageTag, TensorRecord};
 
-use accounting::{DeviceAccountingHub, ServingAccounting, ShadowAccounting, SlotAccountingKind};
-pub(crate) use accounting::{ReclaimGpuInfo, SlotAccountingGuard};
+use accounting::{DeviceAccounting, ServingAccounting, ShadowAccounting};
+pub(crate) use accounting::{ReclaimGpuInfo, SlotAccountingGuard, take_last_quota_refusal};
+#[cfg(test)]
+pub(in crate::storage) use rpc::available_device_room_from_quotas;
 use transport::{FullDuplex, unexpected_response};
 
 use crate::error::{Error, Result};
@@ -325,7 +327,7 @@ impl StorageClient {
     /// before `cuMemCreate` and every [`platform::private::MeasuredWindow`] serializes through a
     /// dedicated Storage Server connection without deadlocking on `self.state`.
     ///
-    /// Serving ranks register into the per-device [`DeviceAccountingHub`] (one entry per distinct
+    /// Serving ranks register into the per-device [`DeviceAccounting`] (one entry per distinct
     /// epoch on `device`) so co-resident `EpochSlot`s seamlessly share `platform::private` and a
     /// retiring slot cleanly zeroes its own `ProcessQuota` without tearing down accounting for
     /// surviving slots. Returns `Ok(None)` if another rank of the same epoch already registered
@@ -355,12 +357,10 @@ impl StorageClient {
                     client: dedicated,
                 }) as Arc<dyn StorageAccounting>)
             })?;
-            return Ok(guard.map(|guard| {
-                SlotAccountingGuard(SlotAccountingKind::Standalone { _guard: guard })
-            }));
+            return Ok(guard.map(SlotAccountingGuard::standalone));
         }
 
-        let hub = DeviceAccountingHub::for_device(device);
+        let hub = DeviceAccounting::for_device(device);
         if lock(&hub.slots)
             .iter()
             .any(|(_, epoch, _)| *epoch == self.inner.epoch)
@@ -412,28 +412,6 @@ impl StorageClient {
                 unexpected_response("local_copy_done", &other),
             )),
         }
-    }
-
-    /// Registers a mapped KV segment part in the process-wide [`host_buffers()`] address table so
-    /// sibling co-resident epochs inside this `hlse engine` host can resolve same-PID `LocalCopy`
-    /// spans without IPC handle export/import.
-    /// Updates a single process-owned ledger tag without changing the deployment's quota limit.
-    fn reserve_tag(&self, device: DeviceId, total: u64, tag: StorageTag, bytes: u64) -> Result<()> {
-        let gpu = self.gpu(device)?;
-        self.inner
-            .transport
-            .reserve(gpu, total, None, None, vec![(tag, bytes)])
-            .map_err(|error| match error {
-                storage::Error::Server {
-                    kind: ErrorKind::Quota,
-                    message,
-                } => Error::Unsupported(format!(
-                    "the {} storage on {device} does not fit its quota: {message}",
-                    tag.name()
-                )),
-                error => storage_error("reserving private device storage", error),
-            })?;
-        Ok(())
     }
 
     /// The group name of this rank's scope, when this is a rank connection.

@@ -69,7 +69,6 @@ use platform::{DeviceId, DeviceRange, Lease, ReadWrite, Stream};
 use proto::config::WriteProtection;
 use storage::runtime::Page;
 
-pub(crate) use dual::{DualMapFree, DualRetireWork};
 pub(crate) use extent::Extent;
 pub(crate) use split::{
     SplitRelease, SplitRestore, StepChunkState, StepGrowHandle, StepLayout, initial_dual_seed,
@@ -559,7 +558,7 @@ impl Arena {
         self.mut_va_start() + self.region_bytes()
     }
 
-    /// GuardPage length in bytes (`2 MiB` on GB200 in `"always"` mode, `0` otherwise).
+    /// GuardPage length in bytes (one device VMM granularity in `"always"` mode, `0` otherwise).
     pub(crate) fn guard_bytes(&self) -> u64 {
         self.guard_bytes
     }

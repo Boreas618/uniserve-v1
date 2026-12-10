@@ -96,7 +96,7 @@ use super::staging::{self, Place, Staging, Way};
 use super::storage::Mapping;
 use super::transport::{
     ActiveTransfer, MemoryKind, MooncakeEndpoint, NixlEndpoint, RegionHandle, RegisteredRange,
-    RemoteTarget, RowTransfer, Transport as RdmaTransport, TransportAccess,
+    RemoteTarget, RowTransfer, Transport as RdmaTransport,
 };
 
 /// An exposure id paired with each remote registration and its resolved transport target.
@@ -734,29 +734,6 @@ impl Network {
             .map_err(Clone::clone)
     }
 
-    /// Registers a raw mapped storage range `[address, address + len)` with transport `T`.
-    ///
-    /// # Safety
-    ///
-    /// `[address, address + len)` must stay mapped (and writable when `writable` is true) until
-    /// after the returned [`RegisteredRange`] drops, with no Rust references aliasing its bytes.
-    unsafe fn register_with<T: RdmaTransport>(
-        &self,
-        kind: MemoryKind,
-        address: u64,
-        len: usize,
-        writable: bool,
-    ) -> Result<RegisteredRange, String>
-    where
-        Self: TransportAccess<T>,
-    {
-        let transport = self.transport()?;
-        // SAFETY: forwarded from caller.
-        unsafe { transport.register(kind, address, len, writable) }
-            .map(RegisteredRange::new::<T>)
-            .map_err(|error| format!("registering storage: {error}"))
-    }
-
     /// Registers a raw mapped storage range `[address, address + len)` with the agent or engine of
     /// `transport`.
     ///
@@ -773,14 +750,28 @@ impl Network {
         writable: bool,
     ) -> Result<RegisteredRange, String> {
         match transport {
-            // SAFETY: forwarded from caller.
-            Transport::Nixl => unsafe {
-                self.register_with::<nixl::Agent>(kind, address, len, writable)
-            },
-            // SAFETY: forwarded from caller.
-            Transport::Mooncake => unsafe {
-                self.register_with::<mooncake::Engine>(kind, address, len, writable)
-            },
+            Transport::Nixl => {
+                let agent = self.agent()?;
+                // SAFETY: forwarded from caller.
+                unsafe {
+                    <super::nixl::Agent as super::transport::Transport>::register(
+                        agent, kind, address, len, writable,
+                    )
+                }
+                .map(RegisteredRange::Nixl)
+                .map_err(|error| format!("registering storage: {error}"))
+            }
+            Transport::Mooncake => {
+                let engine = self.engine()?;
+                // SAFETY: forwarded from caller.
+                unsafe {
+                    <super::mooncake::Engine as super::transport::Transport>::register(
+                        engine, kind, address, len, writable,
+                    )
+                }
+                .map(RegisteredRange::Mooncake)
+                .map_err(|error| format!("registering storage: {error}"))
+            }
         }
     }
 
@@ -834,7 +825,7 @@ impl Network {
         &self,
         endpoint: &str,
         direction: Direction,
-        items: &[(&RegionHandle, &RemoteTarget, RowTransfer)],
+        items: &[(RegionHandle, &RemoteTarget, RowTransfer)],
     ) -> Result<ActiveTransfer, String> {
         let Some(&(_, first_remote, _)) = items.first() else {
             return Err(format!(
@@ -1172,7 +1163,7 @@ impl Network {
                 let resolved = ranges
                     .into_iter()
                     .map(|range| {
-                        let target = RemoteTarget::new::<mooncake::Engine>(MooncakeEndpoint {
+                        let target = RemoteTarget::Mooncake(MooncakeEndpoint {
                             segment,
                             address: range.address,
                         });
@@ -1217,7 +1208,7 @@ impl Network {
             let mut resolved = Vec::with_capacity(ranges.len());
             for range in ranges {
                 let region = source_region(&range).map_err(copy)?;
-                let target = RemoteTarget::new::<nixl::Agent>(NixlEndpoint {
+                let target = RemoteTarget::Nixl(NixlEndpoint {
                     peer: peer.clone(),
                     region,
                 });
@@ -1237,18 +1228,6 @@ impl Network {
             self.prune_disconnected(endpoint);
         }
         result
-    }
-}
-
-impl TransportAccess<nixl::Agent> for Network {
-    fn transport(&self) -> Result<&nixl::Agent, String> {
-        self.agent()
-    }
-}
-
-impl TransportAccess<mooncake::Engine> for Network {
-    fn transport(&self) -> Result<&mooncake::Engine, String> {
-        self.engine()
     }
 }
 
@@ -1428,7 +1407,7 @@ mod tests {
         let source = Source {
             endpoint: "peer:1".into(),
             end: LinkEnd::Host,
-            reach: RemoteTarget::new::<mooncake::Engine>(MooncakeEndpoint {
+            reach: RemoteTarget::Mooncake(MooncakeEndpoint {
                 segment: 0,
                 address: 0,
             }),
@@ -1771,7 +1750,7 @@ mod tests {
                 Arc::new(Source {
                     endpoint: "peer:1".into(),
                     end: LinkEnd::Host,
-                    reach: RemoteTarget::new::<mooncake::Engine>(MooncakeEndpoint {
+                    reach: RemoteTarget::Mooncake(MooncakeEndpoint {
                         segment: 0,
                         address: i * 16_384,
                     }),

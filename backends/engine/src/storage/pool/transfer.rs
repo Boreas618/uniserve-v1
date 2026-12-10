@@ -1,14 +1,12 @@
-//! KV data-plane page moves, recurrent-state restores, host-tier mapping, temporary switch-time
-//! host offload attachment, and device-host block transfers.
+//! KV data-plane page moves, recurrent-state restores, host-tier mapping, and device-host block
+//! transfers.
 
-use std::sync::Arc;
-
-use platform::{CopyBatch, DeviceId, Event, Lease, Pending, ReadWrite, SmCopyBatch, Stream};
+use platform::{CopyBatch, Event, Lease, Pending, ReadWrite, SmCopyBatch, Stream};
 use storage::runtime::Page;
 
 use super::KvStorage;
-use super::host::{HostCache, MappedTemporaryHost};
-use super::host_pages::{self, HostParts};
+use super::host::HostCache;
+use super::host_pages::HostParts;
 use super::layout;
 use super::per_page::push_matching_moves;
 use crate::error::{Error, Result};
@@ -224,85 +222,6 @@ impl KvStorage {
         }
         self.host = Some(host);
         Ok(())
-    }
-
-    /// Returns `(device, needs_host_stream)` so the caller can map temporary switch-time host
-    /// parts and construct a host copy stream outside `KvStorage`'s mutex.
-    pub(crate) fn temporary_host_attach_info(&self) -> Option<(DeviceId, bool)> {
-        self.arena
-            .device_id()
-            .map(|device| (device, self.host.is_none()))
-    }
-
-    /// Whether temporary switch-time host region `region_number` is already installed in this
-    /// rank's host tier (pure prefix growth needs only `HostPart::register_through` and can skip
-    /// re-locking `KvStorage` and re-submitting `worker.attach_host_regions`).
-    pub(crate) fn has_temporary_host_region(&self, region_number: u8) -> bool {
-        self.host
-            .as_ref()
-            .is_some_and(|host| host.has_temporary_region(region_number))
-    }
-
-    /// Installs already-mapped temporary switch-time host parts into this rank's host tier
-    /// without performing any I/O or CUDA registration while holding the cache mutex.
-    pub(crate) fn install_temporary_host_parts(
-        &mut self,
-        mapped: Vec<MappedTemporaryHost>,
-        stream: Option<Stream>,
-    ) -> Result<()> {
-        let Some(device) = self.arena.device_id() else {
-            return Ok(());
-        };
-        let classes = self.config.layout.classes.len();
-        let host = match &mut self.host {
-            Some(host) => host,
-            None => {
-                let stream = match stream {
-                    Some(stream) => stream,
-                    None => Stream::with_least_priority(device)?,
-                };
-                self.host.insert(HostCache::empty(classes, stream))
-            }
-        };
-        let numbers: Vec<(u8, u8)> = mapped
-            .iter()
-            .map(|entry| (entry.class, entry.region))
-            .collect();
-        host.install_temporary(mapped);
-        if let Some(regions) = &mut self.regions {
-            for (class, region_number) in numbers {
-                if let Some(slot) = regions.host.get_mut(usize::from(class)) {
-                    *slot = Some(region_number);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Detaches temporary switch-time host regions named in `names` (or all temporary regions when
-    /// empty) from this rank's lookup tables and clears their region numbers from
-    /// [`CacheRegions::host`], returning `(detached_region_numbers, removed_names, dropped_parts)`
-    /// so the caller removes those regions from `PageTable` and releases pinned host mappings
-    /// (`cuMemHostUnregister`) AFTER dropping the cache mutex.
-    pub(crate) fn detach_temporary_host_parts(
-        &mut self,
-        names: &[String],
-    ) -> (Vec<u8>, Vec<String>, Vec<Arc<host_pages::HostPart>>) {
-        let Some(host) = &mut self.host else {
-            return (Vec::new(), Vec::new(), Vec::new());
-        };
-        let (detached, removed_names, dropped_parts) = host.detach_temporary(names);
-        if let Some(regions) = &mut self.regions {
-            for slot in &mut regions.host {
-                if slot.is_some_and(|num| detached.contains(&num)) {
-                    *slot = None;
-                }
-            }
-        }
-        if host.is_empty() {
-            self.host = None;
-        }
-        (detached, removed_names, dropped_parts)
     }
 
     /// Issues `copies`, each from a page to a page of as many bytes, between the arena's region

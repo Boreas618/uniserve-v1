@@ -1,7 +1,7 @@
 //! Storage Server control-plane RPCs: tensor lookup/allocation/publication, quota and
 //! reservation enforcement, retention bookkeeping, and transfer sessions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 
 use platform::DeviceId;
@@ -603,6 +603,25 @@ impl StorageClient {
             .sum())
     }
 
+    /// Unallocated quota/device room currently free on each GPU in `gpus` without triggering
+    /// reclaim (`None` for a GPU whose quota and total have not been stated yet).
+    pub(in crate::storage) fn available_device_room(
+        &self,
+        gpus: &[[u8; 16]],
+    ) -> Result<BTreeMap<[u8; 16], Option<u64>>> {
+        if gpus.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let usage = self
+            .usage_raw(gpus.to_vec())
+            .map_err(|error| storage_error("reading available GPU quota room", error))?;
+        Ok(available_device_room_from_quotas(
+            &self.inner.deployment,
+            &usage.quotas,
+            gpus,
+        ))
+    }
+
     /// Reserves `items` of the rank on the GPU of `device` of `total` bytes, stating the
     /// epoch's limit `quota` there, and returns the deployment's quota of the GPU after it.
     pub(crate) fn reserve(
@@ -700,9 +719,6 @@ impl StorageClient {
             return Ok(());
         }
 
-        const ALLOCATE_BATCH_MAX: usize = 64;
-        const IMPORT_SLICE_SEGMENTS: usize = 8;
-
         let mut mapped_by_plane: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
         let mut tensors = Vec::with_capacity(requests.len());
         let mut storages: Vec<u64> = Vec::with_capacity(requests.len());
@@ -729,7 +745,9 @@ impl StorageClient {
             };
 
             if let Some(gpu) = batch_gpu {
-                for chunk in requests.chunks(ALLOCATE_BATCH_MAX) {
+                // Bound each `AllocateBatch` RPC strictly by Linux `SCM_MAX_FD`
+                // (`service::frame::MAX_DESCRIPTORS`) because each storage returns one FD.
+                for chunk in requests.chunks(service::frame::MAX_DESCRIPTORS) {
                     let sizes: Vec<u64> = chunk
                         .iter()
                         .map(|&(plane_idx, part_idx, _)| {
@@ -796,25 +814,16 @@ impl StorageClient {
                 }
             }
 
-            // Map imported descriptors in small `driver_gate` slices with `yield_now()` between
-            // slices so a large `AllocateBatch` never holds the CUDA VMM gate long enough to stall
-            // live decode batches.
             for (plane_idx, granted) in granted_by_plane.iter().enumerate() {
                 if granted.is_empty() {
                     continue;
                 }
-                let slice_count = granted.len().div_ceil(IMPORT_SLICE_SEGMENTS);
-                for (si, slice) in granted.chunks(IMPORT_SLICE_SEGMENTS).enumerate() {
-                    let imports: Vec<(usize, &OwnedFd)> = slice
-                        .iter()
-                        .map(|(part_idx, descriptor)| (*part_idx, descriptor))
-                        .collect();
-                    planes[plane_idx].1.import_segments(&imports)?;
-                    mapped_by_plane[plane_idx].extend(slice.iter().map(|(part_idx, _)| *part_idx));
-                    if si + 1 < slice_count {
-                        std::thread::yield_now();
-                    }
-                }
+                let imports: Vec<(usize, &OwnedFd)> = granted
+                    .iter()
+                    .map(|(part_idx, descriptor)| (*part_idx, descriptor))
+                    .collect();
+                planes[plane_idx].1.import_segments(&imports)?;
+                mapped_by_plane[plane_idx].extend(granted.iter().map(|(part_idx, _)| *part_idx));
             }
 
             self.put(
@@ -851,4 +860,47 @@ impl StorageClient {
 
         Ok(())
     }
+}
+
+/// Computes each requested GPU's immediately available unallocated ledger room from Storage Server
+/// `quotas`, capping this deployment's free quota headroom by whole-GPU free ledger capacity.
+/// Returns `None` for a GPU that has neither a stated quota limit nor a stated total memory.
+pub(in crate::storage) fn available_device_room_from_quotas(
+    deployment: &str,
+    quotas: &[Quota],
+    gpus: &[[u8; 16]],
+) -> BTreeMap<[u8; 16], Option<u64>> {
+    let mut rooms = BTreeMap::new();
+    for &gpu in gpus {
+        let dep_quota = quotas
+            .iter()
+            .find(|quota| quota.gpu == gpu && quota.deployment.as_deref() == Some(deployment));
+        let total = quotas
+            .iter()
+            .filter(|quota| quota.gpu == gpu)
+            .map(|quota| quota.total)
+            .max()
+            .unwrap_or(0);
+        let gpu_used: u64 = quotas
+            .iter()
+            .filter(|quota| quota.gpu == gpu)
+            .map(Quota::usage)
+            .fold(0_u64, u64::saturating_add);
+        let dep_limit = dep_quota.and_then(|quota| quota.limit);
+        let room = match (dep_limit, total) {
+            (Some(limit), total) => {
+                let dep_used = dep_quota.map_or(0, Quota::usage);
+                let dep_free = limit.saturating_sub(dep_used);
+                if total > 0 {
+                    Some(dep_free.min(total.saturating_sub(gpu_used)))
+                } else {
+                    Some(dep_free)
+                }
+            }
+            (None, 0) => None,
+            (None, total) => Some(total.saturating_sub(gpu_used)),
+        };
+        rooms.insert(gpu, room);
+    }
+    rooms
 }

@@ -39,11 +39,6 @@ use super::contexts::{Hold, StagingReservation};
 use super::storage::Mapping;
 use super::transport::RegionHandle;
 
-/// The least bytes of one chunk of a staging: a quarter of the bytes a peer's live exposures
-/// take at most on one host, so that a staging of a peer at that bound holds four chunks and a
-/// handoff of tens of megabytes fits a chunk.
-const CHUNK_BYTES: u64 = ::storage::protocol::STAGING_BYTES / 4;
-
 /// The alignment of a place in its chunk: a page, so that no two places share one.
 const ALIGNMENT: u64 = 4096;
 
@@ -90,10 +85,6 @@ enum Reach {
     /// Host storage mapped in this process: CPU copies resolve checked pointers via `mapping`.
     Host,
 }
-
-/// Maximum device copies grouped into one [`CopyBatch`] submission during staging placement or
-/// landing (matching `platform::CopyBatch`'s 256-entry hardware batch size).
-const MAX_STAGING_BATCH_COPIES: usize = 256;
 
 /// A place of an exposure in its peer's staging. Dropping it returns its bytes to the staging.
 pub(super) struct Place {
@@ -207,7 +198,7 @@ impl Staging {
         }
         let mut allocated: Vec<(Arc<Storage>, u64, u64)> = Vec::with_capacity(sizes.len());
         let mut chunks = ::service::lock(&self.state);
-        for &bytes in sizes {
+        for (idx, &bytes) in sizes.iter().enumerate() {
             let wanted = bytes.next_multiple_of(ALIGNMENT);
             let found = chunks.iter_mut().find_map(|chunk| {
                 let offset = take(&mut chunk.free, wanted)?;
@@ -216,8 +207,13 @@ impl Staging {
             match found {
                 Some((storage, offset)) => allocated.push((storage, offset, bytes)),
                 None => {
-                    // Create a new chunk large enough for this request (and at least CHUNK_BYTES).
-                    let created = match self.create(wanted.max(CHUNK_BYTES), &mut register) {
+                    // Size the new chunk to cover all remaining places in this batch (rounded up
+                    // to device granularity or OS page size inside `self.create`).
+                    let remaining: u64 = sizes[idx..]
+                        .iter()
+                        .map(|b| b.next_multiple_of(ALIGNMENT))
+                        .fold(0u64, u64::saturating_add);
+                    let created = match self.create(remaining.max(wanted), &mut register) {
                         Ok(storage) => Arc::new(storage),
                         Err(error) => {
                             // Roll back all places already reserved in this batch while still
@@ -395,46 +391,12 @@ pub(super) struct Range<'a> {
     pub(super) offset: u64,
 }
 
-/// Tracks destination ranges staged in a per-GPU [`CopyBatch`] during [`Way::Land`] so any
-/// overlapping destination writes flush in strict stream order before adding the next copy.
-#[derive(Default)]
-struct DstOverlap {
-    intervals: Vec<(u64, u64)>,
-    min: u64,
-    max: u64,
-}
-
-impl DstOverlap {
-    fn conflicts(&self, range: (u64, u64)) -> bool {
-        if self.intervals.is_empty() || range.1 <= self.min || self.max <= range.0 {
-            return false;
-        }
-        self.intervals
-            .iter()
-            .any(|&(start, end)| range.0 < end && start < range.1)
-    }
-
-    fn record(&mut self, range: (u64, u64)) {
-        if self.intervals.is_empty() {
-            self.min = range.0;
-            self.max = range.1;
-        } else {
-            self.min = self.min.min(range.0);
-            self.max = self.max.max(range.1);
-        }
-        self.intervals.push(range);
-    }
-
-    fn clear(&mut self) {
-        self.intervals.clear();
-    }
-}
-
 struct DeviceStagingStream {
     device: DeviceId,
     stream: Stream,
     batch: CopyBatch,
-    overlap: DstOverlap,
+    /// Destination ranges staged in `batch` during [`Way::Land`] to detect overlapping writes.
+    land_dsts: Vec<(u64, u64)>,
 }
 
 impl DeviceStagingStream {
@@ -443,7 +405,7 @@ impl DeviceStagingStream {
             return Ok(());
         }
         let batch = std::mem::replace(&mut self.batch, CopyBatch::new());
-        self.overlap.clear();
+        self.land_dsts.clear();
         let submitted = batch
             .submit(&self.stream)
             .map_err(|error| format!("submitting a staging copy batch: {error}"))?;
@@ -532,20 +494,23 @@ fn issue(
                             device,
                             stream,
                             batch: CopyBatch::new(),
-                            overlap: DstOverlap::default(),
+                            land_dsts: Vec::new(),
                         });
                         let last = streams.len() - 1;
                         &mut streams[last]
                     }
                 };
-                // Flush on `Way::Land` if a peer exposed overlapping destination ranges, or when
-                // the hardware batch reaches its cap.
+                // Flush on `Way::Land` if a peer exposed overlapping destination ranges;
+                // `CopyBatch::submit` chunks hardware submissions internally.
                 let dst_interval = (
                     destination.address(),
                     destination.address().saturating_add(destination.bytes()),
                 );
-                if entry.batch.len() >= MAX_STAGING_BATCH_COPIES
-                    || (matches!(way, Way::Land) && entry.overlap.conflicts(dst_interval))
+                if matches!(way, Way::Land)
+                    && entry
+                        .land_dsts
+                        .iter()
+                        .any(|&(start, end)| dst_interval.0 < end && start < dst_interval.1)
                 {
                     entry.flush(issued)?;
                 }
@@ -554,7 +519,7 @@ fn issue(
                     .push(destination, source)
                     .map_err(|error| format!("staging a copy into batch: {error}"))?;
                 if matches!(way, Way::Land) {
-                    entry.overlap.record(dst_interval);
+                    entry.land_dsts.push(dst_interval);
                 }
             }
             None => {
@@ -609,20 +574,6 @@ mod tests {
     }
 
     #[test]
-    fn dst_overlap_accepts_disjoint_and_detects_overlapping_land_ranges() {
-        let mut overlap = DstOverlap::default();
-        assert!(!overlap.conflicts((1000, 2000)));
-        overlap.record((1000, 2000));
-        assert!(!overlap.conflicts((2000, 3000)));
-        overlap.record((2000, 3000));
-        assert!(!overlap.conflicts((500, 1000)));
-        assert!(overlap.conflicts((1500, 1600)));
-        assert!(overlap.conflicts((2999, 4000)));
-        overlap.clear();
-        assert!(!overlap.conflicts((1500, 1600)));
-    }
-
-    #[test]
     fn place_many_and_release_places_coalesce_free_list_and_roll_back_on_error() {
         let staging = Arc::new(Staging::new(
             Transport::Mooncake,
@@ -634,9 +585,7 @@ mod tests {
         ));
 
         let dummy_reg = |_: Transport, mapping: &Mapping, _: Option<&Hold>| {
-            Ok(RegionHandle::new::<super::super::mooncake::Engine>(
-                mapping.host_address()?,
-            ))
+            Ok(RegionHandle::Mooncake(mapping.host_address()?))
         };
 
         // Allocate 64 page-aligned places in a single lock, verify disjointness and contiguity.
@@ -647,18 +596,21 @@ mod tests {
             assert_eq!(place.offset, i as u64 * ALIGNMENT);
             assert_eq!(place.bytes, 4096);
         }
-        let chunk_bytes = ::service::lock(&staging.state)[0].storage.mapping.bytes();
-        assert_eq!(
-            ::service::lock(&staging.state)[0].free,
+        let (chunk_bytes, free_after_alloc) = {
+            let state = ::service::lock(&staging.state);
+            (state[0].storage.mapping.bytes(), state[0].free.clone())
+        };
+        let expected_free = if chunk_bytes > 64 * ALIGNMENT {
             vec![(64 * ALIGNMENT, chunk_bytes - 64 * ALIGNMENT)]
-        );
+        } else {
+            Vec::new()
+        };
+        assert_eq!(free_after_alloc, expected_free);
 
         // Batch release returns all 64 places in one lock, coalescing back to the whole chunk.
         release_places(places);
-        assert_eq!(
-            ::service::lock(&staging.state)[0].free,
-            vec![(0, chunk_bytes)]
-        );
+        let free_after_release = ::service::lock(&staging.state)[0].free.clone();
+        assert_eq!(free_after_release, vec![(0, chunk_bytes)]);
 
         // A failing registration when a second chunk is needed rolls back earlier batch places.
         let fail_on_new_chunk = |_: Transport, _: &Mapping, _: Option<&Hold>| {

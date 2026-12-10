@@ -16,11 +16,6 @@ use service::{Connection, Endpoint};
 use super::{StorageId, peers};
 use crate::ClientId;
 
-/// Maximum low-priority maintenance/inspection requests served per `Server::turn` before
-/// returning to `poll(2)` so newly arriving high-priority requests and buffer-pool notices preempt
-/// maintenance bursts immediately.
-pub(super) const LOW_PRIORITY_SLICE: usize = 1;
-
 /// Outcome of serving one request from a client's high- or low-priority lane.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StepQueue {
@@ -51,8 +46,8 @@ pub(super) struct Client {
     /// High-priority serving, completion, reclaim, and control-plane requests, served ahead of
     /// maintenance and inspection traffic.
     pub(super) high: VecDeque<(u64, Request, Vec<OwnedFd>)>,
-    /// Low-priority maintenance, inspection, and background requests, served in bounded slices
-    /// only after all ready high-priority queues are drained.
+    /// Low-priority maintenance, inspection, and background requests, served after all ready
+    /// high-priority queues are drained.
     pub(super) low: VecDeque<(u64, Request, Vec<OwnedFd>)>,
     /// Whether a request taken from the queue waits for an asynchronous operation on a
     /// non-multiplexed client, holding its queue until that response is sent.
@@ -200,10 +195,6 @@ pub(super) struct Connections {
     /// Round-robin cursor over connected clients for the low-priority request lane so one client's
     /// maintenance burst cannot starve another's.
     pub(super) low_cursor: ClientId,
-    /// True when the previous `serve_queues` turn stopped after serving a bounded low-priority
-    /// slice while additional unblocked low-priority requests remain queued; triggers a zero-wait
-    /// `poll(2)` pass so newly arrived high-priority frames and notices preempt them immediately.
-    pub(super) pending_low_slice: bool,
 }
 
 impl Connections {
@@ -218,7 +209,6 @@ impl Connections {
             peers: HashMap::new(),
             events: Vec::new(),
             low_cursor: 0,
-            pending_low_slice: false,
         })
     }
 
@@ -238,7 +228,6 @@ impl Connections {
             peers,
             events: Vec::new(),
             low_cursor: 0,
-            pending_low_slice: false,
         }
     }
 

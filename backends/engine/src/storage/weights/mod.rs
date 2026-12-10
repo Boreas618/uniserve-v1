@@ -479,7 +479,7 @@ impl WeightStore {
     }
 
     /// Like [`Self::allocate_batch`], returning `Ok(Err(reason))` when the GPU's quota refuses,
-    /// so callers with optional staging can halve or drop the staging entry cleanly.
+    /// so callers with optional staging can fall back to the minimum staging floor or drop it.
     pub(crate) fn try_allocate_batch(
         &self,
         what: &str,

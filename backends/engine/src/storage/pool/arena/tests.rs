@@ -1,7 +1,7 @@
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use super::dual::{DetachSnapshot, DualShell, PoolHandleMeta};
-use super::split::{RELEASE_CHUNK_SEGMENTS, partition_park_tail_chunks, partition_release_chunks};
+use super::dual::{DetachSnapshot, DualShell};
 use super::{Arena, ArenaProtection, Extent};
 
 /// A give-back waits for the launches whose lease reaches its units, and only for those: a
@@ -19,10 +19,13 @@ fn a_give_back_waits_for_the_launches_that_lease_its_units() {
     let after = extent.lease().unwrap();
     assert!(extent.wait_returned(48, short).is_err());
 
+    let ready = Arc::new(Barrier::new(2));
+    let ready_bg = Arc::clone(&ready);
     let returned = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
+        ready_bg.wait();
         drop(before);
     });
+    ready.wait();
     extent.wait_returned(48, Duration::from_secs(10)).unwrap();
     returned.join().unwrap();
 
@@ -93,25 +96,26 @@ fn arena_classify_range_enforces_single_and_dual_bounds() {
 }
 
 /// `initial_dual_seed` conserves exact physical segments (`ro + rw == target_total`), funds
-/// `kv_rw` first on fresh cross-layout opens up to `warm_rw_segments(units)`, and preserves
-/// existing shared tables on same-layout updates.
+/// `MutableArena` first on fresh regions (keeping 1 `ImmutableArena` segment for prefix
+/// publishing when `target_total >= 2`), and preserves existing shared tables on same-layout
+/// updates.
 #[test]
 fn initial_dual_seed_funds_rw_first_on_fresh_regions_and_preserves_existing() {
     use super::{initial_dual_seed, warm_rw_segments};
 
     assert_eq!(initial_dual_seed(0, (0, 0), 0), (0, 0));
     assert_eq!(initial_dual_seed(10, (0, 0), 1), (0, 1));
-    assert_eq!(warm_rw_segments(7_928), 1_024);
-    assert_eq!(initial_dual_seed(7_928, (0, 0), 7_928), (6_904, 1_024));
+    assert_eq!(warm_rw_segments(0), 0);
+    assert_eq!(warm_rw_segments(1), 1);
+    assert_eq!(warm_rw_segments(7_928), 7_928);
+    assert_eq!(initial_dual_seed(7_928, (0, 0), 7_928), (1, 7_927));
     assert_eq!(initial_dual_seed(26_900, (0, 0), 991), (1, 990));
     assert_eq!(initial_dual_seed(8_042, (0, 0), 125), (1, 124));
     for total in [2_u32, 3, 4, 8, 10, 64, 1_000] {
         let (ro, rw) = initial_dual_seed(total, (0, 0), total);
         assert_eq!(ro + rw, total, "total={total}");
-        assert!(ro >= 1 && rw >= 1, "total={total}");
+        assert_eq!((ro, rw), (1, total - 1), "total={total}");
     }
-    assert_eq!(initial_dual_seed(8, (0, 0), 8), (6, 2));
-    assert_eq!(initial_dual_seed(10, (0, 0), 10), (8, 2));
     assert_eq!(initial_dual_seed(26_900, (3_400, 958), 4_358), (3_400, 958));
 }
 
@@ -243,11 +247,7 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
     );
     // `part_index = 0` is still retained inside `rw_slots`, so `Immutable` starts at `1`.
     assert_eq!(park_planned(&mut shell, Subregion::Immutable, 1), vec![1]);
-    let unique: HashSet<usize> = shell
-        .meta
-        .values()
-        .map(|m: &PoolHandleMeta| m.part_index)
-        .collect();
+    let unique: HashSet<usize> = shell.meta.values().map(|m| m.1).collect();
     assert_eq!(
         unique.len(),
         shell.meta.len(),
@@ -275,7 +275,7 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
         park_planned(&mut shell, Subregion::Immutable, 2),
         vec![5, 6]
     );
-    let unique: HashSet<usize> = shell.meta.values().map(|m| m.part_index).collect();
+    let unique: HashSet<usize> = shell.meta.values().map(|m| m.1).collect();
     assert_eq!(unique.len(), shell.meta.len());
 
     // Case 3: Unmigrated `DualPool` (`!has_foreign && mapped == owned`) keeps the direct
@@ -382,7 +382,7 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
     assert!(park.is_some());
     assert!(!planned.contains(&4) && !planned.contains(&5));
 
-    // Raising `rw_demand_segments` past `warm_rw_segments(8) == 2` funds `rw_table_segments`
+    // Raising `rw_demand_segments` past the 1-segment writable floor funds `rw_table_segments`
     // directly up to `capacity - ro_owned == 6` while conserving `ro + rw == 8`.
     shell.rw_demand_segments = 5;
     shell.sync_views(&all_ro, 2);
@@ -462,161 +462,6 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
         .map(|s| s.ordinal)
         .collect();
     assert_eq!(after_grows, vec![0, 1, 2, 3, 4, 5, 6, 7]);
-}
-
-#[test]
-fn split_release_chunks_segments_and_preserves_parked_keys() {
-    // 32 mapped VA slots whose migrated Storage Server keys (`400..432`) are disjoint from the
-    // VA slot indices (`730..762`), plus 12 parked-only keys (`10..22`).
-    let mapped_segments: Vec<(usize, Option<usize>)> =
-        (0..32).map(|i| (730 + i, Some(400 + i))).collect();
-    let parked_keys: Vec<usize> = (10..22).collect();
-
-    assert_eq!(RELEASE_CHUNK_SEGMENTS, 8);
-    let chunks = partition_release_chunks(&mapped_segments, &parked_keys, RELEASE_CHUNK_SEGMENTS);
-    assert_eq!(
-        chunks.len(),
-        6,
-        "2 parked key-only chunks + 4 mapped chunks"
-    );
-
-    // Every chunk strictly caps BOTH mapped segment count and unretained key count at 8.
-    for (segs, keys) in &chunks {
-        assert!(segs.len() <= RELEASE_CHUNK_SEGMENTS);
-        assert!(keys.len() <= RELEASE_CHUNK_SEGMENTS);
-    }
-
-    // Parked-only keys come first in bounded key-only chunks.
-    assert_eq!(chunks[0], (Vec::new(), (10..18).collect()));
-    assert_eq!(chunks[1], (Vec::new(), (18..22).collect()));
-
-    // Each mapped chunk unmaps 8 VA slots paired 1-to-1 with those exact slots' migrated keys.
-    for chunk_idx in 0..4 {
-        let base = chunk_idx * 8;
-        let expected_segs: Vec<usize> = (730 + base..730 + base + 8).collect();
-        let expected_keys: Vec<usize> = (400 + base..400 + base + 8).collect();
-        assert_eq!(chunks[2 + chunk_idx], (expected_segs, expected_keys));
-    }
-
-    // Unretained (`None`) mapped slots are still unmapped without emitting phantom keys.
-    let mixed = partition_release_chunks(
-        &[(5, Some(105)), (6, None), (7, Some(107))],
-        &[],
-        RELEASE_CHUNK_SEGMENTS,
-    );
-    assert_eq!(mixed, vec![(vec![5, 6, 7], vec![105, 107])]);
-
-    // Parked-only release with zero mapped segments still chunks at `RELEASE_CHUNK_SEGMENTS`.
-    let parked_only = partition_release_chunks(&[], &(0..10).collect::<Vec<_>>(), 8);
-    assert_eq!(
-        parked_only,
-        vec![(Vec::new(), (0..8).collect()), (Vec::new(), vec![8, 9])]
-    );
-    assert!(partition_release_chunks(&[], &[], RELEASE_CHUNK_SEGMENTS).is_empty());
-}
-
-/// Two concurrent [`execute_release_chunks`] invocations on independent ranks/epochs must execute
-/// `release_chunk` simultaneously without serializing behind any process-wide mutex, drain
-/// `prepare_unmap` strictly before each chunk release, and cap every chunk at
-/// `RELEASE_CHUNK_SEGMENTS` segments and keys with exact 1-to-1 `(slot, key_part)` pairing.
-#[test]
-fn split_release_runs_concurrently_across_ranks_without_global_gate() {
-    use std::cell::RefCell;
-    use std::sync::{Condvar, Mutex};
-
-    use super::split::execute_release_chunks;
-
-    let gate = (Mutex::new(0usize), Condvar::new());
-    let run_rank = |rank_offset: usize| -> Vec<(Vec<usize>, Vec<usize>)> {
-        let mapped_segments: Vec<(usize, Option<usize>)> = (0..16)
-            .map(|i| (100 + rank_offset + i, Some(500 + rank_offset + i)))
-            .collect();
-        let parked_keys = vec![1 + rank_offset, 2 + rank_offset, 3 + rank_offset];
-        let prepared_last: RefCell<Option<Vec<usize>>> = RefCell::new(None);
-        let mut recorded = Vec::new();
-
-        execute_release_chunks(
-            &mapped_segments,
-            &parked_keys,
-            |segs| {
-                *prepared_last.borrow_mut() = Some(segs.to_vec());
-                Ok(())
-            },
-            |segs, keys| {
-                assert_eq!(
-                    prepared_last.borrow_mut().take().as_deref(),
-                    Some(segs),
-                    "prepare_unmap must precede release_chunk for the exact same segment slice"
-                );
-                assert!(segs.len() <= RELEASE_CHUNK_SEGMENTS);
-                assert!(keys.len() <= RELEASE_CHUNK_SEGMENTS);
-                if !segs.is_empty() {
-                    let expected_keys: Vec<usize> = segs.iter().map(|&s| s + 400).collect();
-                    assert_eq!(keys, expected_keys);
-                }
-                recorded.push((segs.to_vec(), keys.to_vec()));
-
-                let (lock, cvar) = &gate;
-                let mut arrived = lock.lock().unwrap();
-                *arrived += 1;
-                cvar.notify_all();
-                let (guard, timeout) = cvar
-                    .wait_timeout_while(arrived, Duration::from_secs(5), |count| *count < 2)
-                    .unwrap();
-                assert!(
-                    !timeout.timed_out() && *guard >= 2,
-                    "concurrent SplitRelease chunk executions serialized behind a global lock"
-                );
-                Ok(())
-            },
-        )
-        .unwrap();
-        recorded
-    };
-
-    let (r0, r1) = std::thread::scope(|scope| {
-        let t0 = scope.spawn(|| run_rank(0));
-        let t1 = scope.spawn(|| run_rank(50));
-        (t0.join().unwrap(), t1.join().unwrap())
-    });
-
-    assert_eq!(r0.len(), 3, "1 parked key-only chunk + 2 mapped chunks");
-    assert_eq!(r1.len(), 3, "1 parked key-only chunk + 2 mapped chunks");
-}
-
-#[test]
-fn partition_park_tail_chunks_matches_monolithic_deque_order_for_both_sides() {
-    use std::collections::VecDeque;
-
-    let simulate_park = |deque: &mut VecDeque<usize>, start: usize, count: usize, front: bool| {
-        let mut moved: Vec<usize> = (start..start + count).collect();
-        moved.reverse();
-        for item in moved {
-            if front {
-                deque.push_front(item);
-            } else {
-                deque.push_back(item);
-            }
-        }
-    };
-
-    for front in [true, false] {
-        for (start, count) in [(0, 0), (3, 1), (10, 8), (10, 17), (5, 154)] {
-            let mut mono = VecDeque::from([900, 901]);
-            simulate_park(&mut mono, start, count, front);
-
-            let mut chunked = VecDeque::from([900, 901]);
-            let chunks = partition_park_tail_chunks(start, count, RELEASE_CHUNK_SEGMENTS);
-            for &(chunk_start, chunk_len) in &chunks {
-                assert!(chunk_len <= RELEASE_CHUNK_SEGMENTS);
-                simulate_park(&mut chunked, chunk_start, chunk_len, front);
-            }
-            assert_eq!(
-                chunked, mono,
-                "chunked park_tail mismatch for front={front} start={start} count={count}"
-            );
-        }
-    }
 }
 
 /// Partial `SplitRelease::run` failures at Step 0 (before parked release), Step 1 (after
@@ -784,13 +629,10 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
         Subregion::Immutable,
         "borrowed Immutable handle must survive in free_slots with exact metadata"
     );
-    assert_eq!(
-        shell.meta[&shell.pool.free_slots()[0].handle_id].part_index,
-        3
-    );
+    assert_eq!(shell.meta[&shell.pool.free_slots()[0].handle_id].1, 3);
     assert_eq!(
         shell.meta[&shell.pool.rw_slots()[0].handle_id]
-            .run
+            .2
             .as_ref()
             .unwrap()
             .key,
@@ -935,9 +777,10 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
     use std::collections::HashMap;
 
     use hlse_core::Machine;
-    use hlse_core::dual_pool::{DualPool, DualPoolInput, MigrateDir, RetireKind, Subregion};
+    use hlse_core::dual_pool::{
+        DualPool, DualPoolInput, DualPoolOutput, MigrateDir, RetireKind, Subregion,
+    };
 
-    use super::dual::DualRetireOp;
     use crate::storage::exclusive::CacheSegment;
 
     let all_ro: Vec<CacheSegment> = (0..6u32)
@@ -1005,12 +848,18 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
     shell.sync_views(&all_ro, 2);
 
     // 1. `plan_map_free` leaves live `ro_held`/`rw_held`/`free_held` untouched while in flight.
-    let plan = shell
+    let (requested, plan) = shell
         .plan_map_free(Subregion::Mutable, 1)
         .unwrap()
         .expect("free pool has a Mutable handle");
-    assert_eq!(plan.requested, 1);
-    assert_eq!(plan.parked_indices.len(), 1);
+    assert_eq!(requested, 1);
+    assert!(matches!(
+        plan,
+        DualPoolOutput::MapFree {
+            ref parked_indices,
+            ..
+        } if parked_indices.len() == 1
+    ));
     assert!(shell.vmm_in_flight);
     assert_eq!(
         (
@@ -1028,14 +877,7 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
 
     // Commit advances `rw_held` 1 -> 2 and clears `vmm_in_flight`.
     let committed = shell
-        .commit_map_free(
-            Subregion::Mutable,
-            plan.requested,
-            plan.dst_start,
-            &plan.parked_indices,
-            &all_ro,
-            2,
-        )
+        .commit_map_free(Subregion::Mutable, requested, &plan, &all_ro, 2)
         .unwrap();
     assert_eq!(committed, 1);
     assert!(!shell.vmm_in_flight);
@@ -1061,7 +903,7 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
     let _ = shell.pool.next();
 
     let op = shell.plan_complete_retire().unwrap();
-    assert!(matches!(op, DualRetireOp::MoveRange { count: 1, .. }));
+    assert!(matches!(op, DualPoolOutput::MoveRange { count: 1, .. }));
     assert!(shell.vmm_in_flight);
     assert!(
         shell.pool.pending().is_some(),

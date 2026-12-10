@@ -1,5 +1,5 @@
 //! Head buffer-pool session management, reclaim event streaming, segment grants/withdrawals,
-//! switch-time host tier attachment, and rank region placement.
+//! and rank region placement.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
@@ -7,7 +7,7 @@ use std::sync::PoisonError;
 
 use anyhow::{Context as _, bail};
 use storage::protocol::{Event, Request, Response, UnitLayout, UnitRun};
-use storage::runtime::{GroupId, HostAttachment, Medium, Open, Opened, Segments};
+use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
 use storage::{QueueDescriptors, QueuePair, Segment, StorageTag};
 
 use super::accounting::ReclaimGpuInfo;
@@ -324,58 +324,6 @@ impl StorageClient {
             host_link_bytes_per_second,
             shared_cache_segments,
             has_other_epoch,
-        }
-    }
-
-    /// Attaches a temporary switch-time host region to this head's open buffer pool session
-    /// (Interface v19 `AttachHost`), returning `(region_number, active_units)`.
-    pub(crate) fn attach_host(&self, attach: HostAttachment) -> anyhow::Result<(u8, u32)> {
-        let (region, units, _) = self.attach_host_with_limit(attach)?;
-        Ok((region, units))
-    }
-
-    /// Attaches a temporary switch-time host region to this head's open buffer pool session
-    /// (Interface v19 `AttachHost`), returning `(region_number, active_units, limit_units)` where
-    /// `limit_units` is the Storage Server's authoritative host-part unit ceiling (`0` if omitted
-    /// by an older server).
-    pub(crate) fn attach_host_with_limit(
-        &self,
-        attach: HostAttachment,
-    ) -> anyhow::Result<(u8, u32, u32)> {
-        match self
-            .inner
-            .transport
-            .request(&Request::AttachHost(attach))
-            .context("attaching a temporary switch-time host region")?
-            .0
-        {
-            Response::HostAttached {
-                region,
-                units,
-                limit,
-            } => Ok((region, units, limit)),
-            other => Err(
-                anyhow::Error::new(unexpected_response("attach_host", &other))
-                    .context("attaching a temporary switch-time host region"),
-            ),
-        }
-    }
-
-    /// Detaches a temporary switch-time host region from this head's open buffer pool session
-    /// (Interface v19 `DetachHost`).
-    pub(crate) fn detach_host(&self, region: String) -> anyhow::Result<bool> {
-        match self
-            .inner
-            .transport
-            .request(&Request::DetachHost { region })
-            .context("detaching a temporary switch-time host region")?
-            .0
-        {
-            Response::HostDetached { retired } => Ok(retired),
-            other => Err(
-                anyhow::Error::new(unexpected_response("detach_host", &other))
-                    .context("detaching a temporary switch-time host region"),
-            ),
         }
     }
 

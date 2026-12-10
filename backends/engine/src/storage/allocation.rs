@@ -299,34 +299,19 @@ impl SegmentedState {
     }
 }
 
-/// Owns a [`DualMapping`] alongside per-segment [`DeviceBufferRegistry`] registrations and
-/// per-segment/parked [`SlabLease`] + [`PrivateReservation`] guards for process-local segments
-/// backed by the resident host's [`platform::runtime::SlabPool`].
+/// Tuple holding a [`DualMapping`] alongside per-segment [`DeviceBufferRegistry`] registrations
+/// and per-segment/parked [`SlabLease`] + [`PrivateReservation`] guards.
 ///
-/// Field drop order is load-bearing: `buffers` drops FIRST (removing any surviving
-/// `DeviceBufferRegistry` entries), then `mapping` drops (running `cuMemUnmap` and dropping its
-/// `Arc<PhysicalAllocation>` clones while `SlabLease` keeps the pool's `Arc` refcount `>= 1`,
-/// avoiding `cuMemRelease`), and finally `segment_slabs` / `parked_slabs` return every slab to
-/// `SlabPool`'s free list and release exact `Item::Private` reservations.
-struct DualMappingState {
-    buffers: SegmentBufferTable,
-    mapping: DualMapping,
-    segment_slabs: Vec<Option<(SlabLease, PrivateReservation)>>,
-    parked_slabs: VecDeque<Option<(SlabLease, PrivateReservation)>>,
-}
-
-impl DualMappingState {
-    fn new(mapping: DualMapping, segment_count: usize) -> Self {
-        let mut segment_slabs = Vec::with_capacity(segment_count);
-        segment_slabs.resize_with(segment_count, || None);
-        Self {
-            buffers: SegmentBufferTable::new(segment_count),
-            mapping,
-            segment_slabs,
-            parked_slabs: VecDeque::new(),
-        }
-    }
-}
+/// Tuple drop order is strictly left-to-right and load-bearing: `0` (`buffers`) drops FIRST
+/// (removing surviving `DeviceBufferRegistry` entries), `1` (`mapping`) drops SECOND (running
+/// `cuMemUnmap` while `SlabLease` keeps the pool's `Arc` refcount `>= 1`), and `2`/`3`
+/// (`segment_slabs` / `parked_slabs`) drop LAST to return slabs and release `Item::Private`.
+type DualMappingTuple = (
+    SegmentBufferTable,
+    DualMapping,
+    Vec<Option<(SlabLease, PrivateReservation)>>,
+    VecDeque<Option<(SlabLease, PrivateReservation)>>,
+);
 
 /// One allocation owned by the worker: device storage, or a mapping of storage another process
 /// created.
@@ -375,16 +360,9 @@ enum Kind {
         /// foreground `write_lease_at` and `segment_mapped` never block behind background VMM
         /// calls holding `mapping`.
         view: DualView,
-        mapping: Mutex<DualMappingState>,
+        mapping: Mutex<DualMappingTuple>,
     },
 }
-
-/// Maximum bytes pinned in a single `cuMemHostRegister` call for unit-indexed host KV parts.
-///
-/// Bounding each registration slice to <= 64 MiB (or one exact LCM quantum of `unit_bytes` and
-/// the OS page size when larger, e.g. 122.8 MiB for 16,097,280 B GDN units on 64 KiB pages)
-/// keeps each `cuMemHostRegister` call brief under the in-process `driver_gate`.
-const HOST_REGISTER_CHUNK_BYTES: usize = 64 << 20;
 
 /// Non-destructively faults physical pages and installs page-table entries for
 /// `[pointer, pointer + len)` on the calling thread's NUMA node BEFORE entering
@@ -392,7 +370,7 @@ const HOST_REGISTER_CHUNK_BYTES: usize = 64 << 20;
 ///
 /// On Linux `memfd`, newly extended tail pages are sparse holes until first fault; moving kernel
 /// page allocation and zero-fill out of `cuMemHostRegister_v2` avoids holding `driver_gate`
-/// (which blocks live collective decode launches) across tens of milliseconds of page faults.
+/// (which blocks live collective decode launches) across page faults.
 fn prefault_host_slice(pointer: *mut u8, len: usize, writable: bool) {
     if len == 0 {
         return;
@@ -453,248 +431,12 @@ pub(crate) fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-fn gcd_usize(a: usize, b: usize) -> usize {
-    gcd_u64(a as u64, b as u64) as usize
-}
-
-/// Computes the largest byte quantum `<= max_chunk_bytes` that is an exact multiple of both
-/// `unit_bytes` and `page_size` (falling back to one aligned quantum when the least common
-/// multiple exceeds `max_chunk_bytes`).
-///
-/// Every non-final `cuMemHostRegister` slice boundary placed at a multiple of this quantum is
-/// simultaneously OS-page-aligned and unit-aligned so individual unit transfers never straddle two
-/// registrations. Returns `usize::MAX` when `unit_bytes == 0` (monolithic host mappings that
-/// expose a single [`HostMapping::primary_range`]).
-pub(crate) fn host_register_chunk_bytes(
-    unit_bytes: usize,
-    page_size: usize,
-    max_chunk_bytes: usize,
-) -> usize {
-    if unit_bytes == 0 {
-        return usize::MAX;
-    }
-    let page = page_size.max(1);
-    let stride_units = page / gcd_usize(unit_bytes, page);
-    let align_bytes = stride_units.saturating_mul(unit_bytes).max(unit_bytes);
-    if align_bytes >= max_chunk_bytes {
-        align_bytes
-    } else {
-        (max_chunk_bytes / align_bytes) * align_bytes
-    }
-}
-
-/// Fixed unit- and OS-page-aligned chunk grid tracking sparse CUDA host registrations across
-/// `[0, total_bytes)`.
-///
-/// Each chunk `idx` owns `[idx * chunk_bytes, ((idx + 1) * chunk_bytes).min(total_bytes))`
-/// (or `[0, total_bytes)` when `chunk_bytes == usize::MAX` for monolithic mappings). Because
-/// `chunk_bytes` is an exact multiple of both `unit_bytes` and OS page size, every unit-sized
-/// KV copy stays strictly inside one chunk, no two chunks share an OS page, and missing chunks
-/// can be registered independently in any order without overlapping earlier registrations.
-struct HostChunkTable<R> {
-    total_bytes: usize,
-    chunk_bytes: usize,
-    registered_bytes: usize,
-    chunks: Vec<Option<R>>,
-}
-
-impl<R> HostChunkTable<R> {
-    fn new(total_bytes: usize, chunk_bytes: usize) -> Self {
-        let step = chunk_bytes.max(1);
-        let num_chunks = if total_bytes == 0 {
-            0
-        } else if step == usize::MAX {
-            1
-        } else {
-            total_bytes.div_ceil(step)
-        };
-        Self {
-            total_bytes,
-            chunk_bytes: step,
-            registered_bytes: 0,
-            chunks: (0..num_chunks).map(|_| None).collect(),
-        }
-    }
-
-    /// Byte range `(start, len)` owned by chunk `idx`, or `None` if `idx` is out of bounds.
-    fn chunk_bounds(&self, idx: usize) -> Option<(usize, usize)> {
-        if idx >= self.chunks.len() {
-            return None;
-        }
-        if self.chunk_bytes == usize::MAX {
-            return Some((0, self.total_bytes));
-        }
-        let start = idx.checked_mul(self.chunk_bytes)?;
-        let end = start.saturating_add(self.chunk_bytes).min(self.total_bytes);
-        Some((start, end.saturating_sub(start)))
-    }
-
-    /// Number of leading chunks needed to cover `[0, min(target_bytes, total_bytes))`.
-    fn prefix_chunk_count(&self, target_bytes: usize) -> usize {
-        let clamped = target_bytes.min(self.total_bytes);
-        if clamped == 0 || self.chunks.is_empty() {
-            return 0;
-        }
-        if self.chunk_bytes == usize::MAX {
-            1
-        } else {
-            clamped.div_ceil(self.chunk_bytes).min(self.chunks.len())
-        }
-    }
-
-    /// Validates `[offset, offset + bytes)` against `total_bytes` and chunk boundaries, returning
-    /// `(chunk_idx, chunk_start, chunk_len)`.
-    fn locate(&self, offset: usize, bytes: usize) -> Result<(usize, usize, usize)> {
-        let end = offset.checked_add(bytes).ok_or_else(|| {
-            Error::Invalid("host range offset + bytes overflows address space".into())
-        })?;
-        if end > self.total_bytes {
-            return Err(Error::Invalid(format!(
-                "{bytes} bytes from byte {offset} reach past the {} bytes of host mapping",
-                self.total_bytes
-            )));
-        }
-        if self.chunks.is_empty() {
-            return Err(Error::Invalid(
-                "host mapping holds no registered slice".into(),
-            ));
-        }
-        let idx = if self.chunk_bytes == usize::MAX {
-            0
-        } else if bytes == 0 && offset == self.total_bytes {
-            self.chunks.len() - 1
-        } else {
-            offset / self.chunk_bytes
-        };
-        let (start, len) = self.chunk_bounds(idx).ok_or_else(|| {
-            Error::Invalid("host range chunk index lies outside host mapping".into())
-        })?;
-        if end > start.saturating_add(len) {
-            return Err(Error::Invalid(format!(
-                "{bytes} bytes from byte {offset} span across host registration chunk boundary \
-                 [{start}, {})",
-                start.saturating_add(len)
-            )));
-        }
-        Ok((idx, start, len))
-    }
-
-    fn get(&self, idx: usize) -> Option<&R> {
-        self.chunks.get(idx).and_then(Option::as_ref)
-    }
-
-    fn is_registered(&self, idx: usize) -> bool {
-        self.get(idx).is_some()
-    }
-
-    fn insert(&mut self, idx: usize, len: usize, registration: R) {
-        if let Some(slot) = self.chunks.get_mut(idx)
-            && slot.is_none()
-        {
-            *slot = Some(registration);
-            self.registered_bytes = self.registered_bytes.saturating_add(len);
-        }
-    }
-
-    fn registered_bytes(&self) -> usize {
-        self.registered_bytes
-    }
-
-    fn clear_and_take(&mut self) -> Vec<Option<R>> {
-        self.registered_bytes = 0;
-        std::mem::take(&mut self.chunks)
-    }
-}
-
-/// Registers every missing chunk in `[0, prefix_chunk_count(target_bytes))` under `extend_lock`,
-/// calling `register(start, len)` strictly outside `registrations` so concurrent readers on
-/// already-registered chunks never block on `cuMemHostRegister`.
-fn register_prefix_chunks<R>(
-    registrations: &Mutex<HostChunkTable<R>>,
-    extend_lock: &Mutex<()>,
-    target_bytes: usize,
-    mut register: impl FnMut(usize, usize) -> Result<R>,
-) -> Result<()> {
-    let _extend = lock(extend_lock);
-    let pending: Vec<(usize, usize, usize)> = {
-        let table = lock(registrations);
-        let limit = table.prefix_chunk_count(target_bytes);
-        (0..limit)
-            .filter(|&idx| !table.is_registered(idx))
-            .filter_map(|idx| {
-                let (start, len) = table.chunk_bounds(idx)?;
-                Some((idx, start, len))
-            })
-            .collect()
-    };
-    let count = pending.len();
-    for (pos, (idx, start, len)) in pending.into_iter().enumerate() {
-        let registration = register(start, len)?;
-        lock(registrations).insert(idx, len, registration);
-        if pos + 1 < count {
-            std::thread::yield_now();
-        }
-    }
-    Ok(())
-}
-
-/// Resolves `[offset, offset + bytes)` within its fixed chunk, hitting the lock-only fast path
-/// when the chunk is already registered and lazily registering ONLY that single chunk outside
-/// `registrations` (serialized by `extend_lock`) when a sibling session concurrently grew the
-/// shared host region on the Storage Server ahead of our background prefix sync.
-fn resolve_or_register_chunk<R, T>(
-    registrations: &Mutex<HostChunkTable<R>>,
-    extend_lock: &Mutex<()>,
-    offset: usize,
-    bytes: usize,
-    register: impl FnOnce(usize, usize) -> Result<R>,
-    slice: impl Fn(&R, usize, usize) -> Result<T>,
-) -> Result<T> {
-    let (idx, chunk_start, chunk_len) = {
-        let table = lock(registrations);
-        let (idx, start, len) = table.locate(offset, bytes)?;
-        if let Some(reg) = table.get(idx) {
-            return slice(reg, offset - start, bytes);
-        }
-        (idx, start, len)
-    };
-
-    // Rare cross-session growth race: acquire `extend_lock` (never held across fast-path reads),
-    // re-check the chunk slot in case `register_through` or a sibling worker already registered
-    // it, and otherwise pin ONLY this single chunk (`<= HOST_REGISTER_CHUNK_BYTES`).
-    let _extend = lock(extend_lock);
-    {
-        let table = lock(registrations);
-        if let Some(reg) = table.get(idx) {
-            return slice(reg, offset - chunk_start, bytes);
-        }
-    }
-    let registration = register(chunk_start, chunk_len)?;
-    let mut table = lock(registrations);
-    table.insert(idx, chunk_len, registration);
-    let reg = table.get(idx).ok_or_else(|| {
-        Error::Invalid("host mapping chunk disappeared immediately after registration".into())
-    })?;
-    slice(reg, offset - chunk_start, bytes)
-}
-
-/// A shared mapping of a host memfd, registered in fixed unit- and page-aligned chunks with CUDA
-/// so device copies read and write it directly without pinning unused tail pages and without
-/// failing when a sibling session grows a shared canonical host region mid-flight.
+/// A shared mapping of a host memfd, registered once with CUDA so device copies read and write it
+/// directly. Field drop order is load-bearing: `registration` unregisters before `_memory` unmaps.
 struct HostMapping {
-    /// Sparse chunk registrations covering registered chunks within `[0, total_bytes)`. Fields
-    /// drop in declaration order, so every registration unregisters before `_memory` unmaps the
-    /// range.
-    registrations: Mutex<HostChunkTable<HostRegistration>>,
-    /// Serializes incremental and on-demand chunk registrations so `cuMemHostRegister` runs
-    /// outside [`Self::registrations`] and never blocks concurrent [`Self::slice_range`] fast-path
-    /// readers on live decode or offload paths.
-    extend_lock: Mutex<()>,
-    device: DeviceId,
-    read_only: bool,
-    writable: bool,
-    /// Base device-visible address of `memory` (immutable for the lifetime of this mapping).
+    registration: HostRegistration,
     address: u64,
+    bytes: usize,
     _memory: SharedMap,
 }
 
@@ -702,20 +444,6 @@ struct HostMapping {
 struct SharedMap {
     address: usize,
     bytes: usize,
-}
-
-impl Drop for HostMapping {
-    fn drop(&mut self) {
-        // Drain registered chunks explicitly BEFORE `_memory` (`SharedMap`) drops and unmaps
-        // the virtual address range.
-        let chunks = {
-            let mut table = lock(&self.registrations);
-            table.clear_and_take()
-        };
-        for registration in chunks.into_iter().flatten() {
-            drop(registration);
-        }
-    }
 }
 
 impl Drop for SharedMap {
@@ -726,26 +454,19 @@ impl Drop for SharedMap {
 }
 
 impl HostMapping {
-    /// Maps `total_bytes` of `descriptor` from its start, writable or read-only, and pins the
-    /// leading chunks covering `[0, initial_register_bytes)` in `device`'s context
-    /// (`cuMemHostRegister_v2`). Additional chunks up to `total_bytes` are pinned proactively via
-    /// [`HostMapping::register_through`] or on demand per chunk inside [`HostMapping::slice_range`].
-    /// When `unit_bytes > 0`, chunks are fixed unit- and OS-page-aligned slices of at most
-    /// [`HOST_REGISTER_CHUNK_BYTES`].
-    fn map_prefix(
+    /// Maps `total_bytes` of `descriptor` from its start, writable or read-only, and pins the full
+    /// range in `device`'s context (`cuMemHostRegister_v2`).
+    fn map(
         descriptor: &OwnedFd,
         total_bytes: usize,
-        initial_register_bytes: usize,
-        unit_bytes: usize,
         device: DeviceId,
         writable: bool,
     ) -> Result<Self> {
         use std::os::fd::AsRawFd;
 
-        let register_len = initial_register_bytes.min(total_bytes);
-        if register_len == 0 {
+        if total_bytes == 0 {
             return Err(Error::Invalid(
-                "host mapping initial registration must cover at least one byte".into(),
+                "host mapping must cover at least one byte".into(),
             ));
         }
         let protection = if writable {
@@ -780,125 +501,34 @@ impl HostMapping {
         };
         let pointer = address.cast::<u8>();
 
-        // A read-only mapping registers for reads alone where the device supports it; elsewhere
-        // (GB200 reports no support) a plain registration is the only one it takes, and the
-        // engine's devices still only read it, since it maps no write access.
+        // A read-only mapping registers for reads alone where the device supports it; elsewhere a
+        // plain registration is used while the mmap itself remains `PROT_READ`.
         let read_only = !writable && HostRegistration::read_only_supported(device)?;
-        let chunk_bytes = host_register_chunk_bytes(
-            unit_bytes,
-            crate::storage::pool::host_pages::os_page_size() as usize,
-            HOST_REGISTER_CHUNK_BYTES,
-        );
-        let mut table = HostChunkTable::new(total_bytes, chunk_bytes);
-        let initial_chunks = table.prefix_chunk_count(register_len).max(1);
-        for idx in 0..initial_chunks {
-            let Some((chunk_start, chunk_len)) = table.chunk_bounds(idx) else {
-                break;
-            };
-            let slice_ptr = pointer.wrapping_add(chunk_start);
-            // SAFETY: `[chunk_start, chunk_start + chunk_len)` lies strictly inside `memory`,
-            // which outlives every registration (`registrations` drops before `_memory`), and
-            // distinct chunks are strictly disjoint and OS-page-aligned.
-            let registration =
-                unsafe { register_host_slice(device, read_only, writable, slice_ptr, chunk_len) }?;
-            table.insert(idx, chunk_len, registration);
-            if idx + 1 < initial_chunks {
-                std::thread::yield_now();
-            }
-        }
-        let base_address = table
-            .get(0)
-            .map_or(address as u64, HostRegistration::address);
+        // SAFETY: `[pointer, pointer + total_bytes)` lies strictly inside `memory`, which outlives
+        // `registration` by struct field drop order.
+        let registration =
+            unsafe { register_host_slice(device, read_only, writable, pointer, total_bytes) }?;
+        let base_address = registration.address();
 
         Ok(Self {
-            registrations: Mutex::new(table),
-            extend_lock: Mutex::new(()),
-            device,
-            read_only,
-            writable,
+            registration,
             address: base_address,
+            bytes: total_bytes,
             _memory: memory,
         })
     }
 
-    /// Extends page-locked CUDA registration through all chunks covering `[0, target_bytes)`
-    /// (`<= total_bytes`), pinning only missing chunks outside [`Self::registrations`] so
-    /// concurrent [`Self::slice_range`] fast-path readers never stall on `cuMemHostRegister`.
-    fn register_through(&self, target_bytes: usize) -> Result<()> {
-        let base_ptr = self._memory.address as *mut u8;
-        register_prefix_chunks(
-            &self.registrations,
-            &self.extend_lock,
-            target_bytes,
-            |chunk_start, chunk_len| {
-                let pointer = base_ptr.wrapping_add(chunk_start);
-                // SAFETY: `[chunk_start, chunk_start + chunk_len)` lies strictly inside `_memory`
-                // (`chunk_start + chunk_len <= self._memory.bytes`), outlives this registration
-                // (`registrations` drops before `_memory`), and cannot overlap any existing chunk
-                // because `extend_lock` serializes registration and chunk indices partition
-                // `[0, total_bytes)` on unit+page boundaries.
-                unsafe {
-                    register_host_slice(
-                        self.device,
-                        self.read_only,
-                        self.writable,
-                        pointer,
-                        chunk_len,
-                    )
-                }
-            },
-        )
-    }
-
-    /// Resolves `[offset, offset + bytes)` within a single chunk registration, lazily registering
-    /// ONLY that chunk if a sibling session grew the shared host region on the Storage Server
-    /// past our last background prefix sync. Fails if the range exceeds `total_bytes` or spans
-    /// two separate chunk registrations.
+    /// Resolves `[offset, offset + bytes)` within the host registration.
     fn slice_range(&self, offset: usize, bytes: usize) -> Result<DeviceRange> {
-        let base_ptr = self._memory.address as *mut u8;
-        resolve_or_register_chunk(
-            &self.registrations,
-            &self.extend_lock,
-            offset,
-            bytes,
-            |chunk_start, chunk_len| {
-                tracing::debug!(
-                    device = ?self.device,
-                    offset,
-                    bytes,
-                    chunk_start,
-                    chunk_len,
-                    total_bytes = self._memory.bytes,
-                    "lazily registering single host mapping chunk after concurrent sibling growth"
-                );
-                let pointer = base_ptr.wrapping_add(chunk_start);
-                // SAFETY: `[chunk_start, chunk_start + chunk_len)` lies strictly inside `_memory`,
-                // outlives this registration (`registrations` drops before `_memory`), and cannot
-                // overlap any existing chunk because `extend_lock` serializes registration on the
-                // fixed disjoint chunk grid.
-                unsafe {
-                    register_host_slice(
-                        self.device,
-                        self.read_only,
-                        self.writable,
-                        pointer,
-                        chunk_len,
-                    )
-                }
-            },
-            |reg, local_offset, len| Ok(DeviceRange::from(reg).slice(local_offset, len)?),
-        )
+        Ok(DeviceRange::from(&self.registration).slice(offset, bytes)?)
     }
 
-    /// Total bytes registered across all currently pinned chunks.
     fn registered_bytes(&self) -> usize {
-        lock(&self.registrations).registered_bytes()
+        self.bytes
     }
 
-    /// Range of the first registered chunk (equals the whole mapping for monolithic mappings).
     fn primary_range(&self) -> DeviceRange {
-        let table = lock(&self.registrations);
-        table.get(0).map_or(DeviceRange::EMPTY, DeviceRange::from)
+        DeviceRange::from(&self.registration)
     }
 }
 
@@ -1008,13 +638,20 @@ impl Storage {
             })
             .collect();
 
+        let mut segment_slabs = Vec::with_capacity(segments.len());
+        segment_slabs.resize_with(segments.len(), || None);
         Ok(Arc::new(Self {
             kind: Kind::DualSegmented {
                 device,
                 range,
                 layout,
                 view,
-                mapping: Mutex::new(DualMappingState::new(mapping, segments.len())),
+                mapping: Mutex::new((
+                    SegmentBufferTable::new(segments.len()),
+                    mapping,
+                    segment_slabs,
+                    VecDeque::new(),
+                )),
             },
         }))
     }
@@ -1106,7 +743,7 @@ impl Storage {
         };
         let replaced = match &self.kind {
             Kind::Segmented { mapping, .. } => lock(mapping).buffers.replace(index, binding),
-            Kind::DualSegmented { mapping, .. } => lock(mapping).buffers.replace(index, binding),
+            Kind::DualSegmented { mapping, .. } => lock(mapping).0.replace(index, binding),
             _ => None,
         };
         drop(replaced);
@@ -1117,7 +754,7 @@ impl Storage {
     pub(crate) fn unregister_all_buffers(&self) {
         let regs = match &self.kind {
             Kind::Segmented { mapping, .. } => lock(mapping).buffers.take_all_registrations(),
-            Kind::DualSegmented { mapping, .. } => lock(mapping).buffers.take_all_registrations(),
+            Kind::DualSegmented { mapping, .. } => lock(mapping).0.take_all_registrations(),
             _ => return,
         };
         drop(regs);
@@ -1142,9 +779,9 @@ impl Storage {
             Kind::Segmented { mapping, .. } => lock(mapping)
                 .buffers
                 .take_registrations(indices, remove_bindings),
-            Kind::DualSegmented { mapping, .. } => lock(mapping)
-                .buffers
-                .take_registrations(indices, remove_bindings),
+            Kind::DualSegmented { mapping, .. } => {
+                lock(mapping).0.take_registrations(indices, remove_bindings)
+            }
             _ => return Ok(()),
         };
         let count = regs.len();
@@ -1181,7 +818,7 @@ impl Storage {
                 created
                     .into_iter()
                     .filter_map(|(dst_idx, key, gpu, reg)| {
-                        state.buffers.install_registration(dst_idx, key, gpu, reg)
+                        state.0.install_registration(dst_idx, key, gpu, reg)
                     })
                     .collect()
             }
@@ -1196,9 +833,7 @@ impl Storage {
     pub(crate) fn create_segment(&self, index: usize) -> Result<OwnedFd> {
         match &self.kind {
             Kind::Segmented { mapping, .. } => Ok(lock(mapping).mapping.create(index)?),
-            Kind::DualSegmented { mapping, .. } => {
-                Ok(lock(mapping).mapping.create_segment(index)?)
-            }
+            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).1.create_segment(index)?),
             _ => Err(Error::Invariant("the storage is not segmented".into())),
         }
     }
@@ -1206,10 +841,12 @@ impl Storage {
     /// Creates process-local (non-exported) physical storage for segment `index` inside a dual
     /// mapping (e.g., ephemeral `MutableArena` segments that are never retained at StorageServer).
     pub(crate) fn create_segment_local(&self, index: usize) -> Result<()> {
+        let _ = crate::storage::client::take_last_quota_refusal();
         match &self.kind {
-            Kind::DualSegmented { mapping, .. } => {
-                Ok(lock(mapping).mapping.create_segment_local(index)?)
-            }
+            Kind::DualSegmented { mapping, .. } => lock(mapping)
+                .1
+                .create_segment_local(index)
+                .map_err(map_private_reserve_error),
             _ => Err(Error::Invariant(
                 "local segment allocation requires a dual-segmented storage".into(),
             )),
@@ -1255,11 +892,13 @@ impl Storage {
                 // re-enters `StorageClient`. `CudaSlabAllocator` uses `PhysicalAllocation::create`
                 // (counted in `platform::created_bytes`), so `NvmlPresence::Excluded` prevents
                 // double-counting against NVML diffs.
+                let _ = crate::storage::client::take_last_quota_refusal();
                 let reservation =
-                    private::reserve(*device, bytes as u64, private::NvmlPresence::Excluded)?;
+                    private::reserve(*device, bytes as u64, private::NvmlPresence::Excluded)
+                        .map_err(map_private_reserve_error)?;
                 let mut state = lock(mapping);
-                state.mapping.map_allocation_segments(&[(index, allocs)])?;
-                if let Some(slot) = state.segment_slabs.get_mut(index) {
+                state.1.map_allocation_segments(&[(index, allocs)])?;
+                if let Some(slot) = state.2.get_mut(index) {
                     *slot = Some((lease, reservation));
                 }
                 return Ok(());
@@ -1274,13 +913,16 @@ impl Storage {
     /// retained parts, which its owner maps only while it needs them. Released by
     /// [`Storage::release_segments`], as a retained segment is.
     pub(crate) fn create_within(&self, index: usize, bytes: usize) -> Result<()> {
+        let _ = crate::storage::client::take_last_quota_refusal();
         match &self.kind {
-            Kind::Segmented { mapping, .. } => {
-                Ok(lock(mapping).mapping.create_within(index, bytes)?)
-            }
-            Kind::DualSegmented { mapping, .. } => {
-                Ok(lock(mapping).mapping.create_segment_within(index, bytes)?)
-            }
+            Kind::Segmented { mapping, .. } => lock(mapping)
+                .mapping
+                .create_within(index, bytes)
+                .map_err(map_private_reserve_error),
+            Kind::DualSegmented { mapping, .. } => lock(mapping)
+                .1
+                .create_segment_within(index, bytes)
+                .map_err(map_private_reserve_error),
             _ => Err(Error::Invariant("the storage is not segmented".into())),
         }
     }
@@ -1292,9 +934,7 @@ impl Storage {
     pub(crate) fn import_segments(&self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
         match &self.kind {
             Kind::Segmented { mapping, .. } => Ok(lock(mapping).mapping.import_many(imports)?),
-            Kind::DualSegmented { mapping, .. } => {
-                Ok(lock(mapping).mapping.import_segments(imports)?)
-            }
+            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).1.import_segments(imports)?),
             _ => Err(Error::Invariant("the storage is not segmented".into())),
         }
     }
@@ -1314,10 +954,10 @@ impl Storage {
             ),
             Kind::DualSegmented { mapping, .. } => {
                 let mut state = lock(mapping);
-                let batch = state.mapping.take_release_segments(indices)?;
+                let batch = state.1.take_release_segments(indices)?;
                 let mut slabs = Vec::new();
                 for &idx in indices {
-                    if let Some(entry) = state.segment_slabs.get_mut(idx).and_then(Option::take) {
+                    if let Some(entry) = state.2.get_mut(idx).and_then(Option::take) {
                         slabs.push(entry);
                     }
                 }
@@ -1331,6 +971,37 @@ impl Storage {
         let result = released.release();
         drop(released_slabs);
         Ok(result?)
+    }
+
+    /// Executes a verified [`hlse_core::dual_pool::DualPoolOutput`] VMM remap (`MapFree`,
+    /// `MoveRange`, or `ParkRange`) directly outside `Mutex<KvStorage>`.
+    pub(crate) fn apply_dual_pool_output(
+        self: &Arc<Self>,
+        output: &hlse_core::dual_pool::DualPoolOutput,
+    ) -> Result<()> {
+        use hlse_core::dual_pool::DualPoolOutput;
+        match output {
+            DualPoolOutput::MapFree {
+                dst_start,
+                parked_indices,
+                ..
+            } => self.map_parked_indices(*dst_start, parked_indices),
+            DualPoolOutput::MoveRange {
+                src_start,
+                dst_start,
+                count,
+                ..
+            } => self.move_segments_range(*src_start, *dst_start, *count),
+            DualPoolOutput::ParkRange {
+                src_start,
+                count,
+                push_front,
+                ..
+            } => self.park_range(*src_start, *count, *push_front, true),
+            other => Err(Error::Invariant(format!(
+                "DualPoolOutput {other:?} is not a VMM remap operation"
+            ))),
+        }
     }
 
     /// Migrates `count` contiguous mapped segments `[src_start, src_start + count)` directly into
@@ -1354,15 +1025,13 @@ impl Storage {
         let pending = match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
                 let mut state = lock(mapping);
-                state
-                    .mapping
-                    .move_segments_range(src_start, dst_start, count)?;
+                state.1.move_segments_range(src_start, dst_start, count)?;
                 for k in 0..count {
                     let src_idx = src_start + count - 1 - k;
                     let dst_idx = dst_start + k;
-                    state.segment_slabs[dst_idx] = state.segment_slabs[src_idx].take();
+                    state.2[dst_idx] = state.2[src_idx].take();
                 }
-                state.buffers.move_range(src_start, dst_start, count)
+                state.0.move_range(src_start, dst_start, count)
             }
             _ => {
                 return Err(Error::Invariant(
@@ -1395,22 +1064,22 @@ impl Storage {
         match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
                 let mut state = lock(mapping);
-                state.mapping.park_range(start, count, front, reverse)?;
+                state.1.park_range(start, count, front, reverse)?;
                 let mut moved: Vec<Option<(SlabLease, PrivateReservation)>> = (start
                     ..start + count)
-                    .map(|idx| state.segment_slabs[idx].take())
+                    .map(|idx| state.2[idx].take())
                     .collect();
                 if reverse {
                     moved.reverse();
                 }
                 for item in moved {
                     if front {
-                        state.parked_slabs.push_front(item);
+                        state.3.push_front(item);
                     } else {
-                        state.parked_slabs.push_back(item);
+                        state.3.push_back(item);
                     }
                 }
-                state.buffers.park_range(start, count, front, reverse);
+                state.0.park_range(start, count, front, reverse);
                 Ok(())
             }
             _ => Err(Error::Invariant(
@@ -1431,18 +1100,18 @@ impl Storage {
         let pending = match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
                 let mut state = lock(mapping);
-                state.mapping.map_parked_indices(start, parked_indices)?;
+                state.1.map_parked_indices(start, parked_indices)?;
                 let mut slots: Vec<Option<Option<(SlabLease, PrivateReservation)>>> =
-                    state.parked_slabs.drain(..).map(Some).collect();
+                    state.3.drain(..).map(Some).collect();
                 for (k, &parked_idx) in parked_indices.iter().enumerate() {
                     if let Some(entry) = slots.get_mut(parked_idx).and_then(Option::take) {
-                        state.segment_slabs[start + k] = entry;
+                        state.2[start + k] = entry;
                     }
                 }
                 for remaining in slots.into_iter().flatten() {
-                    state.parked_slabs.push_back(remaining);
+                    state.3.push_back(remaining);
                 }
-                state.buffers.map_parked_indices(start, parked_indices)
+                state.0.map_parked_indices(start, parked_indices)
             }
             _ => {
                 return Err(Error::Invariant(
@@ -1458,7 +1127,7 @@ impl Storage {
     /// `DualSegmented` storage).
     pub(crate) fn parked_count(&self) -> usize {
         match &self.kind {
-            Kind::DualSegmented { mapping, .. } => lock(mapping).mapping.parked_count(),
+            Kind::DualSegmented { mapping, .. } => lock(mapping).1.parked_count(),
             _ => 0,
         }
     }
@@ -1470,19 +1139,19 @@ impl Storage {
         let (released, batch, released_slabs, released_buffers) = match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
                 let mut state = lock(mapping);
-                let (released, batch) = state.mapping.take_release_parked(count, front);
+                let (released, batch) = state.1.take_release_parked(count, front);
                 let mut slabs = Vec::new();
                 for _ in 0..released {
                     let popped = if front {
-                        state.parked_slabs.pop_front()
+                        state.3.pop_front()
                     } else {
-                        state.parked_slabs.pop_back()
+                        state.3.pop_back()
                     };
                     if let Some(Some(entry)) = popped {
                         slabs.push(entry);
                     }
                 }
-                let buffers = state.buffers.release_parked(released, front);
+                let buffers = state.0.release_parked(released, front);
                 (released, batch, slabs, buffers)
             }
             _ => {
@@ -1507,18 +1176,18 @@ impl Storage {
                 let mut sorted: Vec<usize> = indices
                     .iter()
                     .copied()
-                    .filter(|&idx| idx < state.parked_slabs.len())
+                    .filter(|&idx| idx < state.3.len())
                     .collect();
                 sorted.sort_unstable_by(|a, b| b.cmp(a));
                 sorted.dedup();
-                let (released, batch) = state.mapping.take_release_parked_indices(&sorted);
+                let (released, batch) = state.1.take_release_parked_indices(&sorted);
                 let mut slabs = Vec::new();
                 for &idx in &sorted {
-                    if let Some(Some(entry)) = state.parked_slabs.remove(idx) {
+                    if let Some(Some(entry)) = state.3.remove(idx) {
                         slabs.push(entry);
                     }
                 }
-                let buffers = state.buffers.release_parked_indices(&sorted);
+                let buffers = state.0.release_parked_indices(&sorted);
                 (released, batch, slabs, buffers)
             }
             _ => {
@@ -1621,45 +1290,10 @@ impl Storage {
         device: DeviceId,
         writable: bool,
     ) -> Result<Arc<Self>> {
-        Self::map_host_prefix(&descriptor, bytes, bytes, 0, device, writable)
-    }
-
-    /// Maps `total_bytes` of host storage `descriptor` while pinning only the initial prefix
-    /// `[0, initial_register_bytes)` with `cuMemHostRegister_v2`, allowing temporary switch host
-    /// regions to grow registration incrementally via [`Storage::register_host_through`].
-    /// When `unit_bytes > 0`, registration splits into unit- and OS-page-aligned slices of at most
-    /// [`HOST_REGISTER_CHUNK_BYTES`].
-    pub(crate) fn map_host_prefix(
-        descriptor: &OwnedFd,
-        total_bytes: usize,
-        initial_register_bytes: usize,
-        unit_bytes: usize,
-        device: DeviceId,
-        writable: bool,
-    ) -> Result<Arc<Self>> {
-        let mapping = HostMapping::map_prefix(
-            descriptor,
-            total_bytes,
-            initial_register_bytes,
-            unit_bytes,
-            device,
-            writable,
-        )?;
-
+        let mapping = HostMapping::map(&descriptor, bytes, device, writable)?;
         Ok(Arc::new(Self {
             kind: Kind::HostMapped(mapping),
         }))
-    }
-
-    /// Extends page-locked registration on a [`Storage::map_host_prefix`] mapping through
-    /// `target_bytes`, pinning only the newly added suffix.
-    pub(crate) fn register_host_through(&self, target_bytes: usize) -> Result<()> {
-        match &self.kind {
-            Kind::HostMapped(mapping) => mapping.register_through(target_bytes),
-            _ => Err(Error::State(
-                "only host-mapped storage supports incremental host registration",
-            )),
-        }
     }
 
     /// Returns a page-locked [`Lease`] over `[offset, offset + bytes)` of a host-mapped storage,
@@ -1855,13 +1489,23 @@ impl Storage {
     }
 }
 
+fn map_private_reserve_error(error: platform::Error) -> Error {
+    if let Some(message) = crate::storage::client::take_last_quota_refusal() {
+        Error::transport_source(
+            "quota refused local segment storage",
+            storage::Error::Server {
+                kind: storage::protocol::ErrorKind::Quota,
+                message,
+            },
+        )
+    } else {
+        Error::from(error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{
-        HOST_REGISTER_CHUNK_BYTES, HostChunkTable, SegmentBufferBinding, SegmentBufferTable,
-        drain_registrations, host_register_chunk_bytes, register_prefix_chunks,
-        resolve_or_register_chunk,
-    };
+    use super::{SegmentBufferBinding, SegmentBufferTable, drain_registrations};
 
     #[test]
     fn segment_buffer_table_drains_before_park_move_and_release_and_tracks_relocations() {
@@ -2055,38 +1699,6 @@ mod tests {
     }
 
     #[test]
-    fn host_register_chunk_bytes_respects_unit_and_page_alignment() {
-        // Monolithic mapping (unit_bytes == 0) keeps one single slice.
-        assert_eq!(
-            host_register_chunk_bytes(0, 65_536, HOST_REGISTER_CHUNK_BYTES),
-            usize::MAX
-        );
-
-        // Non-power-of-two GDN unit bytes (16,097,280 B) on 64 KiB ARM64 pages:
-        // gcd(16_097_280, 65_536) = 8_192 -> stride = 8 units (128,778,240 B).
-        // One stride (122.8 MiB) exceeds the 64 MiB cap, so returns exactly one aligned stride.
-        let gdn_unit = 16_097_280usize;
-        let page = 65_536usize;
-        let chunk = host_register_chunk_bytes(gdn_unit, page, HOST_REGISTER_CHUNK_BYTES);
-        assert_eq!(chunk % gdn_unit, 0);
-        assert_eq!(chunk % page, 0);
-        assert_eq!(chunk, 8 * gdn_unit);
-
-        // Standard 2 MiB attention unit bytes on 64 KiB pages -> exact 64 MiB chunk.
-        let attn_unit = 2usize << 20;
-        let attn_chunk = host_register_chunk_bytes(attn_unit, page, HOST_REGISTER_CHUNK_BYTES);
-        assert_eq!(attn_chunk, HOST_REGISTER_CHUNK_BYTES);
-        assert_eq!(attn_chunk % attn_unit, 0);
-        assert_eq!(attn_chunk % page, 0);
-
-        // When a single aligned quantum exceeds max_chunk_bytes, returns that aligned quantum.
-        let huge_unit = 300usize << 20;
-        let huge_chunk = host_register_chunk_bytes(huge_unit, page, HOST_REGISTER_CHUNK_BYTES);
-        assert_eq!(huge_chunk, huge_unit);
-        assert_eq!(huge_chunk % page, 0);
-    }
-
-    #[test]
     fn prefault_host_slice_is_non_destructive_on_mapped_memory() {
         let len = 131_072usize;
         // SAFETY: anonymous private mapping for unit test; unmapped before return.
@@ -2115,302 +1727,5 @@ mod tests {
             assert_eq!(slice[65_536], 0xA5);
             libc::munmap(ptr, len);
         }
-    }
-
-    #[test]
-    fn host_chunk_table_registers_missing_chunk_on_demand_without_filling_gap_or_double_registering()
-     {
-        use std::collections::BTreeSet;
-        use std::sync::Mutex;
-
-        // Exact DP4 class-0 host region geometry from `microbench-pd-2181adb730`:
-        // unit_bytes = 1,310,720 B, limit_units = 27,442, ARM64 64 KiB pages -> 66,846,720 B
-        // (51 units/chunk, 539 chunks total; final chunk 538 holds 4 units).
-        let unit_bytes = 1_310_720usize;
-        let limit_units = 27_442usize;
-        let total_bytes = limit_units * unit_bytes;
-        let chunk_bytes = host_register_chunk_bytes(unit_bytes, 65_536, HOST_REGISTER_CHUNK_BYTES);
-        let units_per_chunk = chunk_bytes / unit_bytes;
-        assert_eq!(units_per_chunk, 51);
-        assert_eq!(chunk_bytes, units_per_chunk * unit_bytes);
-
-        let registrations = Mutex::new(HostChunkTable::<(usize, usize)>::new(
-            total_bytes,
-            chunk_bytes,
-        ));
-        let extend_lock = Mutex::new(());
-        let registered_ranges: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-        let register = |start: usize, len: usize| {
-            registered_ranges.lock().expect("lock").push((start, len));
-            Ok((start, len))
-        };
-        let slice = |reg: &(usize, usize), local_off: usize, len: usize| {
-            assert!(local_off + len <= reg.1);
-            Ok((reg.0, local_off, len))
-        };
-
-        // 1. Initial prefix registration covers `5,326` units -> 105 aligned chunks (`[0..5355)`).
-        let init_chunks = 5_326usize.div_ceil(units_per_chunk);
-        assert_eq!(init_chunks, 105);
-        register_prefix_chunks(&registrations, &extend_lock, 5_326 * unit_bytes, register)
-            .expect("initial prefix registration succeeds");
-        assert_eq!(registered_ranges.lock().expect("lock").len(), init_chunks);
-        assert_eq!(
-            registrations.lock().expect("lock").registered_bytes(),
-            init_chunks * chunk_bytes
-        );
-
-        // 2. Sibling DP session grows the canonical region to 17,832 units and BufferPool hands
-        //    this session unit 10,504 (`byte 13,767,802,880`) mid-`DemoteUnheld` before our
-        //    background prefix sync runs. On-demand resolution MUST pin ONLY chunk 205
-        //    (`[10455..10506)`), never the entire gap `[105..205)`.
-        let unit_10504_chunk = 10_504 / units_per_chunk;
-        let unit_10504_local = 10_504 % units_per_chunk;
-        assert_eq!((unit_10504_chunk, unit_10504_local), (205, 49));
-        let unit_10504_off = 10_504 * unit_bytes;
-        let resolved = resolve_or_register_chunk(
-            &registrations,
-            &extend_lock,
-            unit_10504_off,
-            unit_bytes,
-            register,
-            slice,
-        )
-        .expect("on-demand single-chunk registration succeeds");
-        assert_eq!(
-            resolved,
-            (
-                unit_10504_chunk * chunk_bytes,
-                unit_10504_local * unit_bytes,
-                unit_bytes
-            )
-        );
-        assert_eq!(
-            registered_ranges.lock().expect("lock").len(),
-            init_chunks + 1
-        );
-        assert_eq!(
-            registered_ranges.lock().expect("lock").last().copied(),
-            Some((unit_10504_chunk * chunk_bytes, chunk_bytes))
-        );
-
-        // 3. Another copy inside chunk 205 hits the fast path with zero additional registrations.
-        let resolved_same = resolve_or_register_chunk(
-            &registrations,
-            &extend_lock,
-            10_505 * unit_bytes,
-            unit_bytes,
-            |_, _| panic!("chunk 205 must already be registered"),
-            slice,
-        )
-        .expect("same-chunk fast path succeeds");
-        assert_eq!(
-            resolved_same,
-            (unit_10504_chunk * chunk_bytes, 50 * unit_bytes, unit_bytes)
-        );
-
-        // 4. Subsequent background `register_through` up to 17,832 units (350 chunks) fills ONLY
-        //    missing chunks `[105..205)` and `[206..350)` without double-registering any chunk.
-        let target_chunks = 17_832usize.div_ceil(units_per_chunk);
-        assert_eq!(target_chunks, 350);
-        register_prefix_chunks(&registrations, &extend_lock, 17_832 * unit_bytes, register)
-            .expect("prefix catch-up registration succeeds");
-        {
-            let log = registered_ranges.lock().expect("lock");
-            assert_eq!(log.len(), target_chunks);
-            let unique: BTreeSet<(usize, usize)> = log.iter().copied().collect();
-            assert_eq!(
-                unique.len(),
-                log.len(),
-                "every chunk must be registered at most once"
-            );
-        }
-
-        // 5. Final partial tail chunk (chunk 538, 4 units) registers cleanly on demand.
-        let last_chunk = (limit_units - 1) / units_per_chunk;
-        let last_local = (limit_units - 1) % units_per_chunk;
-        let last_chunk_units = limit_units - last_chunk * units_per_chunk;
-        assert_eq!((last_chunk, last_local, last_chunk_units), (538, 3, 4));
-        let last_unit_off = (limit_units - 1) * unit_bytes;
-        let last = resolve_or_register_chunk(
-            &registrations,
-            &extend_lock,
-            last_unit_off,
-            unit_bytes,
-            register,
-            slice,
-        )
-        .expect("final tail chunk registers cleanly");
-        assert_eq!(
-            last,
-            (
-                last_chunk * chunk_bytes,
-                last_local * unit_bytes,
-                unit_bytes
-            )
-        );
-        assert_eq!(
-            registered_ranges.lock().expect("lock").last().copied(),
-            Some((last_chunk * chunk_bytes, last_chunk_units * unit_bytes))
-        );
-
-        // 6. Out-of-bounds, overflow, and cross-chunk-boundary spans fail cleanly with 0 registrations.
-        let before_err_count = registered_ranges.lock().expect("lock").len();
-        assert!(
-            resolve_or_register_chunk(
-                &registrations,
-                &extend_lock,
-                total_bytes,
-                unit_bytes,
-                register,
-                slice,
-            )
-            .is_err()
-        );
-        assert!(
-            resolve_or_register_chunk(
-                &registrations,
-                &extend_lock,
-                usize::MAX,
-                1,
-                register,
-                slice,
-            )
-            .is_err()
-        );
-        assert!(
-            resolve_or_register_chunk(
-                &registrations,
-                &extend_lock,
-                chunk_bytes - 64,
-                128,
-                register,
-                slice,
-            )
-            .is_err()
-        );
-        assert_eq!(
-            registered_ranges.lock().expect("lock").len(),
-            before_err_count
-        );
-
-        // 7. Monolithic mapping (`chunk_bytes == usize::MAX`) registers `[0..total)` in 1 chunk.
-        let mono_regs = Mutex::new(HostChunkTable::<(usize, usize)>::new(131_072, usize::MAX));
-        let mono_extend = Mutex::new(());
-        let mut mono_calls = 0usize;
-        register_prefix_chunks(&mono_regs, &mono_extend, 131_072, |start, len| {
-            mono_calls += 1;
-            Ok((start, len))
-        })
-        .expect("monolithic prefix succeeds");
-        assert_eq!(mono_calls, 1);
-        let mono_slice = resolve_or_register_chunk(
-            &mono_regs,
-            &mono_extend,
-            4096,
-            65_536,
-            |_, _| panic!("monolithic chunk already registered"),
-            slice,
-        )
-        .expect("monolithic slice succeeds");
-        assert_eq!(mono_slice, (0, 4096, 65_536));
-    }
-
-    #[test]
-    fn host_chunk_table_concurrent_on_demand_registers_once_without_blocking_fast_reads() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Arc, Barrier, Mutex};
-
-        let chunk_bytes = 65_536usize;
-        let total_bytes = 8 * chunk_bytes;
-        let registrations = Arc::new(Mutex::new(HostChunkTable::<(usize, usize)>::new(
-            total_bytes,
-            chunk_bytes,
-        )));
-        let extend_lock = Arc::new(Mutex::new(()));
-
-        // Pre-register chunk 0 upfront.
-        register_prefix_chunks(&registrations, &extend_lock, chunk_bytes, |s, l| Ok((s, l)))
-            .expect("chunk 0 pre-registered");
-
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let reg_calls = Arc::new(AtomicUsize::new(0));
-
-        // Worker A triggers lazy registration of chunk 5 and pauses inside `register` while
-        // holding `extend_lock` (NOT `registrations`).
-        let regs_a = Arc::clone(&registrations);
-        let ext_a = Arc::clone(&extend_lock);
-        let entered_a = Arc::clone(&entered);
-        let release_a = Arc::clone(&release);
-        let calls_a = Arc::clone(&reg_calls);
-        let worker_a = std::thread::spawn(move || {
-            resolve_or_register_chunk(
-                &regs_a,
-                &ext_a,
-                5 * chunk_bytes + 128,
-                256,
-                |start, len| {
-                    calls_a.fetch_add(1, Ordering::AcqRel);
-                    entered_a.wait();
-                    release_a.wait();
-                    Ok((start, len))
-                },
-                |reg, local_off, len| Ok((reg.0, local_off, len)),
-            )
-            .expect("worker A resolves chunk 5")
-        });
-
-        // Wait until worker A holds `extend_lock` inside `register(chunk 5)`.
-        entered.wait();
-
-        // Worker B simultaneously requests the SAME unregistered chunk 5: it waits on
-        // `extend_lock` and MUST observe chunk 5 already populated without calling `register`.
-        let regs_b = Arc::clone(&registrations);
-        let ext_b = Arc::clone(&extend_lock);
-        let calls_b = Arc::clone(&reg_calls);
-        let worker_b = std::thread::spawn(move || {
-            resolve_or_register_chunk(
-                &regs_b,
-                &ext_b,
-                5 * chunk_bytes + 512,
-                128,
-                |start, len| {
-                    calls_b.fetch_add(1, Ordering::AcqRel);
-                    Ok((start, len))
-                },
-                |reg, local_off, len| Ok((reg.0, local_off, len)),
-            )
-            .expect("worker B resolves chunk 5 via double-checked lock")
-        });
-
-        // Fast-path reader on already-registered chunk 0 MUST complete immediately while worker A
-        // is still paused inside `register(chunk 5)` holding `extend_lock`.
-        let fast = resolve_or_register_chunk(
-            &registrations,
-            &extend_lock,
-            64,
-            128,
-            |_, _| panic!("chunk 0 already registered"),
-            |reg, local_off, len| Ok((reg.0, local_off, len)),
-        )
-        .expect("fast-path reader does not block on extend_lock");
-        assert_eq!(fast, (0, 64, 128));
-
-        // Release worker A and join both workers.
-        release.wait();
-        assert_eq!(
-            worker_a.join().expect("worker A joined"),
-            (5 * chunk_bytes, 128, 256)
-        );
-        assert_eq!(
-            worker_b.join().expect("worker B joined"),
-            (5 * chunk_bytes, 512, 128)
-        );
-        assert_eq!(
-            reg_calls.load(Ordering::Acquire),
-            1,
-            "concurrent requests for the same missing chunk must register it exactly once"
-        );
     }
 }

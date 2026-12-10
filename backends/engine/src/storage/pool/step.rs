@@ -26,10 +26,8 @@ use super::layout::{CacheLayout, MAX_ALIGN};
 
 /// Number of request slots grouped into each 2 MiB-aligned VMM step-page chunk.
 ///
-/// For `Qwen3.6-35B-A3B` BF16 + MTP-3 (`slots = 128`, `spares_per_slot = 3`, 30 recurrent +
-/// 30 conv fields), one 8-slot chunk is `1,474 MiB` (`1.44 GiB` / `1.55 GB`) and all 16 chunks
-/// total `23,584 MiB` (`23.03 GiB` / `24.73 GB`), saving `23.18 GB/GPU` when a coexisting epoch
-/// opens with only chunk 0 mapped while bounding each demand-page chunk to sub-millisecond zeroing.
+/// Grouping slots per chunk keeps each chunk [`MAX_ALIGN`]-aligned while bounding per-chunk
+/// demand-page allocation and zeroing latency.
 pub(crate) const STEP_CHUNK_SLOTS: u32 = 8;
 
 /// How many step pages the rank keeps.
@@ -322,7 +320,7 @@ mod tests {
         CacheLayout::new(&contexts, 16, DType::BF16).unwrap()
     }
 
-    fn qwen36_mtp3_layout() -> CacheLayout {
+    fn multi_layer_recurrent_layout() -> CacheLayout {
         let conv = StateField {
             name: "conv".to_owned(),
             dtype: DType::BF16,
@@ -470,13 +468,12 @@ mod tests {
         }
     }
 
-    /// Validates exact `Qwen3.6-35B-A3B` BF16 + MTP-3 geometry (`slots = 128`, `spares = 3`,
-    /// 30×(`48 KiB` conv + `2 MiB` recurrent)): 16 chunks of `1,474 MiB` (`1.44 GiB`), saving
-    /// `> 21 GiB` (`> 23 GB`) when opening a coexisting epoch with chunk 0 mapped while adding only
-    /// `4 MiB` total alignment overhead across all 16 chunks.
+    /// Validates multi-layer recurrent + conv chunked step-page layout (`slots = 128`,
+    /// `spares = 3`, 30×(`48 KiB` conv + `2 MiB` recurrent)): 16 VMM-aligned chunks where mapping
+    /// only chunk 0 defers 15/16 of the reserved step-page footprint.
     #[test]
-    fn qwen36_mtp3_chunked_step_pages_bounds_coexisting_footprint() {
-        let layout = qwen36_mtp3_layout();
+    fn multi_layer_recurrent_chunked_step_pages_bounds_initial_prefix_footprint() {
+        let layout = multi_layer_recurrent_layout();
         let slots = 128u32;
         let spares_per_slot = 3u32;
         let region = 100u64 << 30;

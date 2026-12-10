@@ -71,12 +71,6 @@ use crate::error::{Error, Result};
 use local::{retain_sources, try_derive_local_copy};
 use waves::{UnpublishedStorages, convert_host_waves, held, unpack_small_blob};
 
-/// Maximum staging bytes reserved per GPU for one host-coordinated conversion wave before halving
-/// on a quota/resource refusal. 2 GiB saturates GB200 NVLink (~300+ GB/s per link) in ~7-12 ms
-/// per wave while keeping transient staging VRAM small enough to bundle into the single upfront
-/// `AllocateBatch` alongside conversion targets.
-const WAVE_STAGING_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
-
 /// Process-local sequence ensuring temporary staging and small-weight packing blobs never collide
 /// with any previously retained tensor key at the Storage Server.
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);

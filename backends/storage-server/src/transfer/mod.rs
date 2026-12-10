@@ -121,7 +121,6 @@ use rustix::event::{PollFd, PollFlags, poll};
 
 pub use calibration::Calibration;
 use contexts::{Contexts, GpuContext, Hold, Reservation, Reservations};
-pub use contexts::{IDLE_GRACE, RDMA_IDLE_GRACE};
 use devices::Gpus;
 use network::{Direction, Exposure, Inbound, Leases, Network};
 use staging::Staging;
@@ -824,11 +823,6 @@ impl TransferServer {
                 },
                 response,
             ),
-            Reservation::RequestReclaim {
-                gpu,
-                bytes,
-                response,
-            } => (Request::RequestReclaim { gpu, bytes }, Some(response)),
         };
         let id = client.submit(&request, &[])?;
         match response {

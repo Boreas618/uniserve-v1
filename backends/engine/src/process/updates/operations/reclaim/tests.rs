@@ -1,6 +1,4 @@
-use super::host::{apply_switch_host_plans, shared_host_needed_by_class, take_attached_for_detach};
-use super::peer_return::{MAX_RECLAIM_RELEASE_CHUNK, reclaim_release_steps};
-use super::state::{GroupClaim, TemporaryHost};
+use super::state::GroupClaim;
 use super::watch::{execute_local_copy_with, run_local_copy_pipeline};
 use super::*;
 use std::collections::BTreeMap;
@@ -92,48 +90,6 @@ fn reclaimable_tail_order_prefers_retained_immutable_cache_before_local_mutable_
     let ordered = reclaimable_tail_order(&vec![immutable_pinned, mutable_empty]);
     assert_eq!(ordered[0].region, 1);
     assert_eq!(ordered[1].region, 0);
-}
-
-#[test]
-fn wait_slice_shares_one_bounded_budget_across_remaining_pinned_regions() {
-    // Pass 2 wait budget must stay strictly well below Storage Server's 30 s pending reclaim
-    // deadline so partial tail releases land in waves before pending admission expires.
-    assert!(
-        super::RECLAIM_WAIT_BUDGET <= Duration::from_secs(10),
-        "RECLAIM_WAIT_BUDGET {:?} must be well below Storage Server's 30 s deadline",
-        super::RECLAIM_WAIT_BUDGET
-    );
-    let start = Instant::now();
-    let budget_end = start + super::RECLAIM_WAIT_BUDGET;
-
-    // Two pinned regions share the Pass 2 wait budget evenly without overshooting.
-    let first = wait_slice(start, budget_end, 2).expect("budget available");
-    assert_eq!(first.duration_since(start), super::RECLAIM_WAIT_BUDGET / 2);
-
-    // Second region after half elapsed gets the remaining half, ending at `budget_end`.
-    let second = wait_slice(first, budget_end, 1).expect("remaining budget available");
-    assert_eq!(second, budget_end);
-
-    // Exhausted budget returns None immediately without overshooting.
-    assert_eq!(wait_slice(budget_end, budget_end, 1), None);
-    assert_eq!(
-        wait_slice(budget_end + Duration::from_millis(1), budget_end, 1),
-        None
-    );
-}
-
-#[test]
-fn reclaim_release_steps_chunks_large_tails_to_bounded_descending_targets() {
-    assert!(reclaim_release_steps(100, 100, MAX_RECLAIM_RELEASE_CHUNK).is_empty());
-    assert!(reclaim_release_steps(100, 120, MAX_RECLAIM_RELEASE_CHUNK).is_empty());
-    assert_eq!(
-        reclaim_release_steps(6956, 6951, MAX_RECLAIM_RELEASE_CHUNK),
-        vec![6951]
-    );
-    assert_eq!(
-        reclaim_release_steps(150, 50, MAX_RECLAIM_RELEASE_CHUNK),
-        vec![118, 86, 54, 50]
-    );
 }
 
 #[test]
@@ -390,261 +346,10 @@ fn local_copy_pipeline_overlaps_submissions_without_blocking_on_prior_completion
 }
 
 #[test]
-fn switch_host_growth_registers_workers_before_expanding_storage_server() {
-    use crate::process::topology::ranks::SwitchHostAttachment;
-
-    let make_plan =
-        |class: u8, name: &str, units: u32, limit: u32, is_growth: bool| SwitchHostAttachment {
-            class,
-            attachment: storage::runtime::HostAttachment {
-                region: storage::runtime::Region {
-                    name: name.to_owned(),
-                    tier: storage::runtime::Medium::Host,
-                    space: name.to_owned(),
-                    unit_bytes: 4 * 655360,
-                    part_bytes: 655360,
-                    reserved: 0,
-                    units,
-                    limit,
-                    memory: String::new(),
-                    segments: Vec::new(),
-                },
-                bindings: vec![(class, 1)],
-                parts: Vec::new(),
-            },
-            limit_bytes: if is_growth {
-                0
-            } else {
-                u64::from(limit) * 4 * 655360
-            },
-            is_growth,
-        };
-
-    // Case 1: Mixed batch — class 0 grows in place (already attached as region 3) while class
-    // 2 is brand-new (assigned region 7 by Storage Server). Growth MUST register on workers
-    // strictly BEFORE Storage Server opens the expanded units, and brand-new class 2 MUST
-    // register on workers strictly BEFORE schedulers open it.
-    let switch_host = Mutex::new({
-        let mut state = SwitchHostState::default();
-        state.attached = vec![TemporaryHost {
-            class: 0,
-            name: "host kv 0 abc".to_owned(),
-            region_number: 3,
-            limit_units: 9388,
-            active_units: 368,
-            owned_units: 368,
-            limit_bytes: 9388 * 4 * 655360,
-        }];
-        state
-    });
-    let attached_regions = lock(&switch_host).attached_region_numbers();
-    let empty_server = BTreeMap::new();
-    let events: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
-    apply_switch_host_plans(
-        vec![
-            make_plan(0, "host kv 0 abc", 647, 9388, true),
-            make_plan(2, "host kv 2 def", 992, 14154, false),
-        ],
-        &attached_regions,
-        &empty_server,
-        &switch_host,
-        (
-            |attach| {
-                let name = attach.region.name.clone();
-                let units = attach.region.units;
-                events
-                    .borrow_mut()
-                    .push(format!("server_attach:{name}:{units}"));
-                let num = if name.contains("kv 0") { 3 } else { 7 };
-                Ok((num, units, attach.region.limit))
-            },
-            |names| events.borrow_mut().push(format!("server_detach:{names:?}")),
-        ),
-        (
-            |attachments, entries| {
-                for (attach, (class, name, _, num)) in attachments.iter().zip(entries) {
-                    events.borrow_mut().push(format!(
-                        "worker_reg:c{class}:{name}:r{num}:u{}",
-                        attach.region.units
-                    ));
-                }
-                Ok(())
-            },
-            |names| events.borrow_mut().push(format!("worker_detach:{names:?}")),
-        ),
-        |classes| {
-            events.borrow_mut().push(format!("sched_open:{classes:?}"));
-            Ok(())
-        },
-    )
-    .expect("mixed growth + new attach succeeds");
-
-    assert_eq!(
-        events.into_inner(),
-        vec![
-            "worker_reg:c0:host kv 0 abc:r3:u647",
-            "server_attach:host kv 0 abc:647",
-            "server_attach:host kv 2 def:992",
-            "worker_reg:c2:host kv 2 def:r7:u992",
-            "sched_open:[2]",
-        ]
-    );
-    let state = lock(&switch_host);
-    assert_eq!(state.attached_units().get(&0), Some(&(647, 9388)));
-    assert_eq!(state.attached_units().get(&2), Some(&(992, 14154)));
-    assert_eq!(state.attached_region_numbers().get(&2), Some(&7));
-    drop(state);
-
-    // Case 2: If worker pre-registration fails during growth, Storage Server MUST NOT be
-    // called at all (zero unmapped units exposed).
-    let mut server_called = false;
-    let attached_regions = lock(&switch_host).attached_region_numbers();
-    let failed = apply_switch_host_plans(
-        vec![make_plan(0, "host kv 0 abc", 700, 9388, true)],
-        &attached_regions,
-        &empty_server,
-        &switch_host,
-        (
-            |_| {
-                server_called = true;
-                Ok((3, 700, 9388))
-            },
-            |_| {},
-        ),
-        (
-            |_, _| Err(anyhow::anyhow!("cuMemHostRegister failed")),
-            |_| {},
-        ),
-        |_| Ok(()),
-    );
-    assert!(failed.is_err());
-    assert!(
-        !server_called,
-        "Storage Server must not expand host region when worker pre-registration fails"
-    );
-    assert_eq!(
-        lock(&switch_host).attached_units().get(&0),
-        Some(&(647, 9388))
-    );
-
-    // Case 3: If another epoch concurrently grew the shared canonical region further on
-    // Storage Server (`actual_units = 768 > target = 700`), a follow-up worker registration
-    // covers the extra suffix `768`.
-    let mut reg_units = Vec::new();
-    apply_switch_host_plans(
-        vec![make_plan(0, "host kv 0 abc", 700, 9388, true)],
-        &attached_regions,
-        &empty_server,
-        &switch_host,
-        (|_| Ok((3, 768, 9388)), |_| {}),
-        (
-            |attachments, _| {
-                reg_units.extend(attachments.iter().map(|a| a.region.units));
-                Ok(())
-            },
-            |_| {},
-        ),
-        |_| Ok(()),
-    )
-    .expect("external concurrent growth follows up registration");
-    assert_eq!(reg_units, vec![700, 768]);
-    assert_eq!(
-        lock(&switch_host).attached_units().get(&0),
-        Some(&(768, 9388))
-    );
-
-    // Case 4 (S1-021): If Phase 4 (`open_schedulers`) fails after server+worker registration,
-    // newly attached classes MUST be rolled back on both workers and Storage Server without
-    // leaking into `switch_host.attached`.
-    let rollback_events: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
-    let attached_regions = lock(&switch_host).attached_region_numbers();
-    let phase4_err = apply_switch_host_plans(
-        vec![make_plan(3, "host kv 3 ghi", 512, 4096, false)],
-        &attached_regions,
-        &empty_server,
-        &switch_host,
-        (
-            |attach| Ok((9, attach.region.units, attach.region.limit)),
-            |names| {
-                rollback_events
-                    .borrow_mut()
-                    .push(format!("server_detach:{names:?}"));
-            },
-        ),
-        (
-            |_, _| Ok(()),
-            |names| {
-                rollback_events
-                    .borrow_mut()
-                    .push(format!("worker_detach:{names:?}"));
-            },
-        ),
-        |_| Err(anyhow::anyhow!("scheduler stopped")),
-    );
-    assert!(phase4_err.is_err());
-    assert_eq!(
-        rollback_events.into_inner(),
-        vec![
-            "worker_detach:[\"host kv 3 ghi\"]",
-            "server_detach:[\"host kv 3 ghi\"]",
-        ]
-    );
-    assert!(
-        !lock(&switch_host).attached_units().contains_key(&3),
-        "rolled-back class must not be recorded in SwitchHostState"
-    );
-}
-
-#[test]
-fn take_attached_for_detach_preserves_concurrent_active_gpus_unless_forced() {
-    let gpu_a = [9u8; 16];
-    let switch_host = Mutex::new({
-        let mut state = SwitchHostState::default();
-        state.attached = vec![TemporaryHost {
-            class: 0,
-            name: "host kv 0 keep".to_owned(),
-            region_number: 4,
-            limit_units: 1024,
-            active_units: 256,
-            owned_units: 256,
-            limit_bytes: 1024 * 65536,
-        }];
-        state.active_gpus = BTreeSet::from([gpu_a]);
-        state
-    });
-
-    // Non-forced detach must keep both `attached` and `active_gpus` intact when another GPU
-    // concurrently entered reclaim.
-    assert!(take_attached_for_detach(&switch_host, false).is_empty());
-    {
-        let state = lock(&switch_host);
-        assert!(state.active_gpus.contains(&gpu_a));
-        assert_eq!(state.attached.len(), 1);
-    }
-
-    // Forced shutdown detach clears `active_gpus` and returns every attached region.
-    let taken = take_attached_for_detach(&switch_host, true);
-    assert_eq!(taken.len(), 1);
-    assert!(lock(&switch_host).active_gpus.is_empty());
-}
-
-#[test]
-fn clear_all_pending_aborts_in_flight_reclaim_and_enables_host_detach() {
+fn clear_all_pending_aborts_in_flight_reclaim_and_cancels_queued() {
     let gpu_a = [0x11_u8; 16];
     let gpu_b = [0x22_u8; 16];
-    let switch_host = Mutex::new({
-        let mut state = SwitchHostState::default();
-        state.attached = vec![TemporaryHost {
-            class: 0,
-            name: "host kv 0 rollback".to_owned(),
-            region_number: 3,
-            limit_units: 1024,
-            active_units: 256,
-            owned_units: 256,
-            limit_bytes: 1024 * 65536,
-        }];
-        state
-    });
+    let switch_host = Mutex::new(SwitchHostState::default());
 
     assert!(lock(&switch_host).enqueue_reclaim(gpu_a, 4 << 30));
     assert!(lock(&switch_host).enqueue_reclaim(gpu_b, 8 << 30));
@@ -659,13 +364,11 @@ fn clear_all_pending_aborts_in_flight_reclaim_and_enables_host_detach() {
     assert!(!lock(&switch_host).is_reclaim_cancelled(gpu_a, epoch_a));
 
     // Rolling back the failed target (`Command::Grow` -> `clear_all_pending`) cancels both the
-    // in-flight reclaim on gpu_a and the queued reclaim on gpu_b, and unblocks temporary host
-    // detachment immediately.
+    // in-flight reclaim on gpu_a and the queued reclaim on gpu_b.
     assert!(lock(&switch_host).clear_all_pending());
     assert!(lock(&switch_host).is_reclaim_cancelled(gpu_a, epoch_a));
     assert!(lock(&switch_host).take_queued(gpu_b).is_none());
     assert!(!lock(&switch_host).has_active_reclaim());
-    assert!(lock(&switch_host).ready_to_detach());
 
     // Even if a brand-new `Event::Reclaim` arrives later for gpu_a, the older in-flight run
     // (`epoch_a`) stays permanently cancelled and must not hijack the new reclaim's state.
@@ -675,12 +378,7 @@ fn clear_all_pending_aborts_in_flight_reclaim_and_enables_host_detach() {
         .take_queued(gpu_a)
         .expect("fresh reclaim after rollback");
     assert!(!lock(&switch_host).is_reclaim_cancelled(gpu_a, epoch_a2));
-
-    // Clearing again makes `take_attached_for_detach(false)` return the temporary host region.
     assert!(lock(&switch_host).clear_all_pending());
-    let detached = take_attached_for_detach(&switch_host, false);
-    assert_eq!(detached.len(), 1);
-    assert_eq!(detached[0].name, "host kv 0 rollback");
 }
 
 #[test]
@@ -802,76 +500,6 @@ fn shared_region_group_coalesces_tp_gpus_and_isolates_disjoint_lifts() {
 }
 
 #[test]
-fn shared_host_needed_by_class_accounts_for_sibling_session_units_and_local_slack() {
-    // Sibling DP session 1 already created 665 units on Storage Server (`server_units = 665`).
-    // Session 2 arrives with zero owned units and needs 665 tail blocks -> MUST request 1330
-    // units so Storage Server grows by +665 instead of attaching with `missing = 0`.
-    let server_units = BTreeMap::from([(0u8, 665u32)]);
-    let empty_attached = BTreeMap::new();
-    let empty_owned = BTreeMap::new();
-    assert_eq!(
-        shared_host_needed_by_class(
-            &[665, 0],
-            &[0, 0],
-            &empty_attached,
-            &empty_owned,
-            &server_units
-        ),
-        vec![1330, 0]
-    );
-
-    // Session 1 previously added 672 units and filled 660 of them (local_slack = 12). Meanwhile
-    // session 2 grew the canonical region to 1344 units. When session 1 now needs 200 more blocks,
-    // it only needs 188 new units past 1344 (`target = 1532`).
-    let server_after_s2 = BTreeMap::from([(0u8, 1344u32)]);
-    let s1_attached = BTreeMap::from([(0u8, (672u32, 4096u32))]);
-    let s1_owned = BTreeMap::from([(0u8, 672u32)]);
-    assert_eq!(
-        shared_host_needed_by_class(&[200], &[660], &s1_attached, &s1_owned, &server_after_s2),
-        vec![1532]
-    );
-
-    // If session 1 only used 200 of its 672 owned units (local_slack = 472 >= tail 200),
-    // `extra_needed = 0` so `target = 1344` (registers session 2's prefix without extra growth).
-    assert_eq!(
-        shared_host_needed_by_class(&[200], &[200], &s1_attached, &s1_owned, &server_after_s2),
-        vec![1344]
-    );
-
-    // Regression (DP4 shared host region overrun): session 1 attached class 0 at 5,326 units and
-    // class 2 at 21,788 units; sibling sessions 2..4 grew Storage Server to 17,832 / 52,690 units.
-    // Even when session 1 currently has `tail == 0` (or an empty `tail_by_class`), it MUST emit
-    // `server_units` so local workers proactively pre-register up to the live BufferPool extent
-    // before `DemoteUnheld` issues copies into `[5326..17832)`.
-    let dp4_attached =
-        BTreeMap::from([(0u8, (5_326u32, 27_442u32)), (2u8, (21_788u32, 77_867u32))]);
-    let dp4_owned = BTreeMap::from([(0u8, 5_326u32), (2u8, 21_788u32)]);
-    let dp4_server = BTreeMap::from([(0u8, 17_832u32), (2u8, 52_690u32)]);
-    assert_eq!(
-        shared_host_needed_by_class(
-            &[0, 0, 0],
-            &[0, 0, 0],
-            &dp4_attached,
-            &dp4_owned,
-            &dp4_server
-        ),
-        vec![17_832, 0, 52_690]
-    );
-    assert_eq!(
-        shared_host_needed_by_class(&[], &[], &dp4_attached, &dp4_owned, &dp4_server),
-        vec![17_832, 0, 52_690]
-    );
-
-    // Once session 1 has caught up (`cur_active == server_units`) and `tail == 0`, returns zeros
-    // so no redundant attach/registration RPC is issued.
-    let dp4_synced = BTreeMap::from([(0u8, (17_832u32, 27_442u32)), (2u8, (52_690u32, 77_867u32))]);
-    assert_eq!(
-        shared_host_needed_by_class(&[0, 0, 0], &[0, 0, 0], &dp4_synced, &dp4_owned, &dp4_server),
-        vec![0, 0, 0]
-    );
-}
-
-#[test]
 fn running_block_keeps_non_exhausted_only_when_bound_allowed_or_retained_remains() {
     // Retained `kv_ro` pinned by running requests (`allows_bound = true`) stays non-exhausted so
     // Pass 2 can compact and reclaim it.
@@ -891,7 +519,7 @@ fn running_block_keeps_non_exhausted_only_when_bound_allowed_or_retained_remains
 /// End-to-end behavioral regression (Task 2): once retained `kv_ro` is drained to its minimum
 /// floor (`from = 1`, zero releasable segments) and writable `kv_rw` has active decode requests
 /// covering its entire tail (`NoStarveWriteArena` forbids bounding `kv_rw` below `running_reach`),
-/// `reclaim_gpu_with_budgets` MUST:
+/// `reclaim_gpu_with_deadline` MUST:
 /// 1. harvest any empty tail strictly above `running_reach` first (`freed_bytes > 0`, `exhausted = false`),
 /// 2. on the follow-up reclaim with zero empty tail left above `running_reach`, issue zero
 ///    `Message::Bound` to `kv_rw` and immediately report `ReportReclaimed { gpu, exhausted: true }`
@@ -1167,15 +795,13 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
 
         let switch_host = Mutex::new(SwitchHostState::default());
         let started = Instant::now();
-        reclaim_gpu_with_budgets(
+        reclaim_gpu_with_deadline(
             std::slice::from_ref(&tx),
             &head,
             &binding,
             &switch_host,
-            &config,
             gpu,
             u64::from(2 * SEG_UNITS) * UNIT_BYTES,
-            Duration::from_millis(50),
             wait_budget,
         )
         .expect("reclaim succeeds");
@@ -1284,172 +910,4 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         elapsed3 >= Duration::from_millis(150),
         "Pass 2 must actually wait its budget on retained kv_ro (took {elapsed3:?})"
     );
-}
-
-#[test]
-fn apply_switch_host_plans_records_only_self_added_units_as_owned() {
-    use crate::process::topology::ranks::SwitchHostAttachment;
-
-    let switch_host = Mutex::new(SwitchHostState::default());
-    let plan = SwitchHostAttachment {
-        class: 0,
-        attachment: storage::runtime::HostAttachment {
-            region: storage::runtime::Region {
-                name: "host kv 0 dp4".to_owned(),
-                tier: storage::runtime::Medium::Host,
-                space: "host kv 0 dp4".to_owned(),
-                unit_bytes: 655360,
-                part_bytes: 655360,
-                reserved: 0,
-                units: 1344,
-                limit: 4096,
-                memory: String::new(),
-                segments: Vec::new(),
-            },
-            bindings: vec![(0, 1)],
-            parts: Vec::new(),
-        },
-        limit_bytes: 4096 * 655360,
-        is_growth: false,
-    };
-
-    // Session 1 already had 672 units on the Storage Server before Session 2 attached and grew
-    // to 1344. Session 2 must record `active_units = 1344` and `owned_units = 672`.
-    let pre_server = BTreeMap::from([(0u8, 672u32)]);
-    apply_switch_host_plans(
-        vec![plan],
-        &BTreeMap::new(),
-        &pre_server,
-        &switch_host,
-        (
-            |attach| Ok((5, attach.region.units, attach.region.limit)),
-            |_| {},
-        ),
-        (|_, _| Ok(()), |_| {}),
-        |_| Ok(()),
-    )
-    .expect("session 2 attach succeeds");
-
-    let state = lock(&switch_host);
-    assert_eq!(state.attached_units().get(&0), Some(&(1344, 4096)));
-    assert_eq!(state.owned_units().get(&0), Some(&672));
-}
-
-#[test]
-fn apply_switch_host_plans_propagates_authoritative_server_limit_to_workers_and_state() {
-    use crate::process::topology::ranks::SwitchHostAttachment;
-
-    let unit_bytes = 32_194_560u64;
-    let part_bytes = 16_097_280u64;
-    let make_plan =
-        |class: u8, name: &str, units: u32, limit: u32, is_growth: bool| SwitchHostAttachment {
-            class,
-            attachment: storage::runtime::HostAttachment {
-                region: storage::runtime::Region {
-                    name: name.to_owned(),
-                    tier: storage::runtime::Medium::Host,
-                    space: name.to_owned(),
-                    unit_bytes,
-                    part_bytes,
-                    reserved: 0,
-                    units,
-                    limit,
-                    memory: String::new(),
-                    segments: Vec::new(),
-                },
-                bindings: vec![(class, 1)],
-                parts: Vec::new(),
-            },
-            limit_bytes: if is_growth {
-                0
-            } else {
-                u64::from(limit).saturating_mul(unit_bytes)
-            },
-            is_growth,
-        };
-
-    let switch_host = Mutex::new(SwitchHostState::default());
-    let empty_regions = BTreeMap::new();
-    let empty_server = BTreeMap::new();
-
-    // Case 1 (retire+reopen with smaller local limit) & Case 2 (sibling with larger local limit):
-    // - class 1 proposes (units=1084, limit=1100), server returns authoritative limit=1246;
-    // - class 2 proposes (units=1246, limit=1803), server returns authoritative limit=1246.
-    // Both worker/peer attachments AND `SwitchHostState` MUST adopt 1246.
-    let mut seen_worker_limits = Vec::new();
-    apply_switch_host_plans(
-        vec![
-            make_plan(1, "host kv 1 reopen", 1084, 1100, false),
-            make_plan(2, "host kv 2 sibling", 1246, 1803, false),
-        ],
-        &empty_regions,
-        &empty_server,
-        &switch_host,
-        (
-            |attach| {
-                let reg = if attach.region.name.contains("kv 1") {
-                    7
-                } else {
-                    8
-                };
-                Ok((reg, attach.region.units, 1246))
-            },
-            |_| {},
-        ),
-        (
-            |attachments, _| {
-                seen_worker_limits.extend(
-                    attachments
-                        .iter()
-                        .map(|a| (a.region.name.clone(), a.region.units, a.region.limit)),
-                );
-                Ok(())
-            },
-            |_| {},
-        ),
-        |_| Ok(()),
-    )
-    .expect("authoritative server limits propagate cleanly");
-
-    assert_eq!(
-        seen_worker_limits,
-        vec![
-            ("host kv 1 reopen".to_owned(), 1084, 1246),
-            ("host kv 2 sibling".to_owned(), 1246, 1246),
-        ]
-    );
-    {
-        let state = lock(&switch_host);
-        assert_eq!(state.attached_units().get(&1), Some(&(1084, 1246)));
-        assert_eq!(state.attached_units().get(&2), Some(&(1246, 1246)));
-        assert_eq!(state.attached_bytes(), 2 * 1246 * unit_bytes);
-    }
-
-    // Case 3: During growth on class 1, if Storage Server reports an even higher authoritative
-    // limit (`1600 > 1246`), Phase 3 follow-up worker registration must propagate `1600` to peers
-    // and update `SwitchHostState`.
-    let attached_regions = lock(&switch_host).attached_region_numbers();
-    let mut growth_worker_calls = Vec::new();
-    apply_switch_host_plans(
-        vec![make_plan(1, "host kv 1 reopen", 1200, 1246, true)],
-        &attached_regions,
-        &empty_server,
-        &switch_host,
-        (|_| Ok((7, 1200, 1600)), |_| {}),
-        (
-            |attachments, _| {
-                growth_worker_calls
-                    .extend(attachments.iter().map(|a| (a.region.units, a.region.limit)));
-                Ok(())
-            },
-            |_| {},
-        ),
-        |_| Ok(()),
-    )
-    .expect("growth propagates raised authoritative limit");
-
-    assert_eq!(growth_worker_calls, vec![(1200, 1246), (1200, 1600)]);
-    let state = lock(&switch_host);
-    assert_eq!(state.attached_units().get(&1), Some(&(1200, 1600)));
-    assert_eq!(state.attached_bytes(), (1600 + 1246) * unit_bytes);
 }
