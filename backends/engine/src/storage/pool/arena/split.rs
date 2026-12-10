@@ -510,18 +510,23 @@ impl StepGrowHandle {
             let length = self.chunk_lengths[current];
             if let Some(storage) = &self.storage {
                 let part_idx = self.part_start + current;
-                let length_usize = usize::try_from(length)
-                    .map_err(|_| Error::Invalid("step-page chunk exceeds usize".into()))?;
-                let map_res = if self.dual_storage {
-                    storage.create_segment_local_pooled(part_idx, self.own_epoch, length_usize)
-                } else {
-                    storage.create_segment(part_idx).map(|_| ())
-                };
-                if let Err(error) = map_res {
-                    if let Some(event) = pending_zero {
-                        let _ = event.wait();
+                // A chunk may already be physically mapped if a prior `release_all` failed
+                // partway through leaving a non-prefix residual chunk mapped; reuse its physical
+                // backing and still zero it on `stream` before publishing `extent.step_end`.
+                if !storage.segment_mapped(part_idx)? {
+                    let length_usize = usize::try_from(length)
+                        .map_err(|_| Error::Invalid("step-page chunk exceeds usize".into()))?;
+                    let map_res = if self.dual_storage {
+                        storage.create_segment_local_pooled(part_idx, self.own_epoch, length_usize)
+                    } else {
+                        storage.create_segment(part_idx).map(|_| ())
+                    };
+                    if let Err(error) = map_res {
+                        if let Some(event) = pending_zero {
+                            let _ = event.wait();
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
                 }
                 if let Some(stream) = stream {
                     let range = storage.lease().slice(offset, length)?;
@@ -562,6 +567,91 @@ impl StepGrowHandle {
         }
         Ok((mapped_now, pending_zero))
     }
+
+    /// Unmaps and releases all currently mapped `column = 1` step-page chunks (`0..mapped`),
+    /// resetting `state.mapped` to `0` and `extent.step_end` to `step_va_start` while preserving
+    /// the virtual address reservation for transparent on-demand re-mapping if the epoch is ever
+    /// resumed (`KvStorage::ensure_step_slots`).
+    ///
+    /// Callers must ensure no forward batch or GPU kernel on this rank is accessing step pages
+    /// (`running == 0 && in_flight == 0` and worker stream drained) before calling.
+    pub(crate) fn release_all(&self) -> Result<(usize, u64)> {
+        let _guard = lock(&self.state.gate);
+        let current = self.state.mapped();
+        let chunks_to_release = match &self.storage {
+            Some(storage) => collect_step_release_chunks(current, self.chunk_lengths.len(), |i| {
+                storage.segment_mapped(self.part_start + i).unwrap_or(false)
+            }),
+            None => (0..current).collect(),
+        };
+        if chunks_to_release.is_empty() {
+            return Ok((0, 0));
+        }
+
+        let current_bytes: u64 = self.chunk_lengths[..current].iter().copied().sum();
+        let released_bytes: u64 = chunks_to_release
+            .iter()
+            .map(|&i| self.chunk_lengths[i])
+            .sum();
+        self.extent.set_step_end(self.step_va_start);
+        self.state.mapped.store(0, Ordering::Release);
+
+        // Drain any finishing forward launch or copy lease on this arena before unmapping
+        // `column = 1` physical segments (fast path: empty ledger returns immediately).
+        if let Err(error) = self.extent.wait_all_returned(RETURN_BOUND) {
+            self.state.mapped.store(current, Ordering::Release);
+            self.extent.set_step_end(self.step_va_start + current_bytes);
+            return Err(error);
+        }
+
+        if let Some(storage) = &self.storage {
+            let indices: Vec<usize> = chunks_to_release
+                .iter()
+                .map(|&i| self.part_start + i)
+                .collect();
+            if let Err(error) = storage.release_segments(&indices) {
+                // Expose only the contiguous leading mapped prefix to `Extent::step_end` so
+                // kernels can never fault on an unmapped lower chunk; any non-prefix residual
+                // chunk past a hole is picked up cleanly by a retry `release_all` or reused and
+                // zeroed by `map_to`.
+                let surviving = contiguous_mapped_prefix(self.chunk_lengths.len(), |i| {
+                    storage.segment_mapped(self.part_start + i).unwrap_or(false)
+                });
+                let surviving_bytes: u64 = self.chunk_lengths[..surviving].iter().copied().sum();
+                self.state.mapped.store(surviving, Ordering::Release);
+                self.extent
+                    .set_step_end(self.step_va_start + surviving_bytes);
+                return Err(error);
+            }
+        }
+
+        let released_chunks = chunks_to_release.len();
+        tracing::info!(
+            released_chunks,
+            total_chunks = self.chunk_lengths.len(),
+            released_bytes,
+            "released idle chunked VMM step pages"
+        );
+        Ok((released_chunks, released_bytes))
+    }
+}
+
+/// Returns every step-page chunk index in `0..total` that is either within the published prefix
+/// `0..current` or still physically mapped (e.g. a non-prefix residual chunk left behind by an
+/// earlier partial `release_all` failure).
+pub(super) fn collect_step_release_chunks(
+    current: usize,
+    total: usize,
+    is_mapped: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    (0..total)
+        .filter(|&i| i < current || is_mapped(i))
+        .collect()
+}
+
+/// Returns the length of the longest contiguous mapped leading prefix `0..k` across `0..total`.
+pub(super) fn contiguous_mapped_prefix(total: usize, is_mapped: impl Fn(usize) -> bool) -> usize {
+    (0..total).take_while(|&i| is_mapped(i)).count()
 }
 
 /// Computes the exact newly created bytes `Arena::open` must pre-reclaim across `column == 0`
@@ -598,14 +688,31 @@ pub(super) type Split = (
     (usize, usize),
 );
 
-/// Computes initial `(target_ro, target_rw)` segment counts summing to `target_total` for a
-/// dual-arena (`"always"`) rank whose full region spans `units` segments and currently holds
-/// `existing = (existing_ro, existing_rw)` segments in the buffer pool's segment tables.
+/// Symmetric 1:1 bisection target for `MutableArena` (`kv_rw`) within `total` physical segments:
+/// `0` when empty, `1` when `total == 1` (writable workspace takes precedence over read-only
+/// prefix cache for a single segment), and `total / 2` otherwise so `ImmutableArena` (`ro`) and
+/// `MutableArena` (`rw`) split capacity equally.
+pub(crate) const fn balanced_dual_rw(total: u32) -> u32 {
+    if total == 0 {
+        0
+    } else if total == 1 {
+        1
+    } else {
+        total / 2
+    }
+}
+
+/// Computes initial or grown `(target_ro, target_rw)` segment counts summing to `target_total`
+/// for a dual-arena (`"always"`) rank whose full region spans `units` segments and currently
+/// holds `existing = (existing_ro, existing_rw)` segments in the buffer pool's segment tables.
 ///
-/// Fresh arenas (`existing == (0, 0)`) have no cached prefixes yet, so they keep at most one
-/// `ImmutableArena` segment for initial prefix publishing (when `target_total >= 2`) and fund
-/// `MutableArena` with the remainder. Existing arenas preserve their shared `ImmutableArena` and
-/// `MutableArena` counts.
+/// Enforces the symmetric 1:1 dual-arena bisection invariant (`balanced_dual_rw(target_total)`):
+/// - Fresh arenas (`existing == (0, 0)`) divide `target_total` symmetrically between
+///   `ImmutableArena` (`ro`) and `MutableArena` (`rw`), giving `rw` the single segment when
+///   `target_total == 1`.
+/// - Existing arenas preserve `existing_ro` and `existing_rw` without shrinking either and direct
+///   newly added segments into `MutableArena` (`rw`) first until `rw >= balanced_dual_rw(target_total)`
+///   before funding additional `ImmutableArena` (`ro`) segments.
 pub(crate) fn initial_dual_seed(
     units: u32,
     (existing_ro, existing_rw): (u32, u32),
@@ -614,11 +721,11 @@ pub(crate) fn initial_dual_seed(
     if target_total == 0 {
         return (0, 0);
     }
+    let balanced_rw = balanced_dual_rw(target_total);
     if existing_ro == 0 && existing_rw == 0 {
-        let ro = u32::from(target_total >= 2);
-        (ro, target_total.saturating_sub(ro))
+        (target_total.saturating_sub(balanced_rw), balanced_rw)
     } else {
-        let rw_floor = existing_rw.max(u32::from(units > 0));
+        let rw_floor = existing_rw.max(balanced_rw).max(u32::from(units > 0));
         let ro = existing_ro.min(target_total.saturating_sub(existing_rw));
         let extra = target_total.saturating_sub(ro.saturating_add(existing_rw));
         let rw_extra = rw_floor.saturating_sub(existing_rw).min(extra);

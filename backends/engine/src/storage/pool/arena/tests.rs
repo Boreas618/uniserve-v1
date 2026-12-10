@@ -95,25 +95,40 @@ fn arena_classify_range_enforces_single_and_dual_bounds() {
     assert_eq!(dual.classify_range(u64::MAX, 1), None, "overflowing span");
 }
 
-/// `initial_dual_seed` conserves exact physical segments (`ro + rw == target_total`), funds
-/// `MutableArena` first on fresh regions (keeping 1 `ImmutableArena` segment for prefix
-/// publishing when `target_total >= 2`), and preserves existing shared tables on same-layout
-/// updates.
+/// `initial_dual_seed` conserves exact physical segments (`ro + rw == target_total`), splits
+/// capacity symmetrically 1:1 (`ro` / `rw`, giving `rw` the sole segment when `target_total == 1`)
+/// on fresh regions, preserves existing shared counts on same-layout updates, and fills `rw` up to
+/// `balanced_dual_rw(target_total)` during growth so `rw` never freezes at its initial seed.
 #[test]
-fn initial_dual_seed_funds_rw_first_on_fresh_regions_and_preserves_existing() {
-    use super::initial_dual_seed;
+fn initial_dual_seed_enforces_symmetric_50_50_split_on_cold_start_and_growth() {
+    use super::split::{balanced_dual_rw, initial_dual_seed};
 
     assert_eq!(initial_dual_seed(0, (0, 0), 0), (0, 0));
     assert_eq!(initial_dual_seed(10, (0, 0), 1), (0, 1));
-    assert_eq!(initial_dual_seed(7_928, (0, 0), 7_928), (1, 7_927));
-    assert_eq!(initial_dual_seed(26_900, (0, 0), 991), (1, 990));
-    assert_eq!(initial_dual_seed(8_042, (0, 0), 125), (1, 124));
-    for total in [2_u32, 3, 4, 8, 10, 64, 1_000] {
+    assert_eq!(initial_dual_seed(10, (0, 0), 2), (1, 1));
+    assert_eq!(initial_dual_seed(511, (0, 0), 511), (256, 255));
+    assert_eq!(initial_dual_seed(7_928, (0, 0), 7_928), (3_964, 3_964));
+    assert_eq!(initial_dual_seed(26_900, (0, 0), 991), (496, 495));
+    assert_eq!(initial_dual_seed(8_042, (0, 0), 125), (63, 62));
+    for total in [2_u32, 3, 4, 8, 10, 63, 64, 511, 1_000] {
         let (ro, rw) = initial_dual_seed(total, (0, 0), total);
         assert_eq!(ro + rw, total, "total={total}");
-        assert_eq!((ro, rw), (1, total - 1), "total={total}");
+        assert_eq!(rw, balanced_dual_rw(total), "total={total}");
+        assert_eq!(ro, total - rw, "total={total}");
     }
+
+    // No growth: preserves existing shared `(ro, rw)` verbatim.
     assert_eq!(initial_dual_seed(26_900, (3_400, 958), 4_358), (3_400, 958));
+
+    // Growth from small initial seed `(1, 1)` or `(100, 5)` must fill `rw` evenly to 50/50
+    // (`target_total / 2`) rather than freezing `rw` and pouring 100% of new segments into `ro`.
+    assert_eq!(initial_dual_seed(511, (1, 1), 511), (256, 255));
+    assert_eq!(initial_dual_seed(511, (100, 5), 511), (256, 255));
+    // Skewed legacy `ro` preserves all 400 shared `ro` segments and directs all 106 added segments
+    // into `rw`.
+    assert_eq!(initial_dual_seed(511, (400, 5), 511), (400, 111));
+    // Already `rw`-heavy growth balances `ro` up to 50/50 without shrinking `rw`.
+    assert_eq!(initial_dual_seed(100, (1, 50), 100), (50, 50));
 }
 
 /// `Extent::wait_ro_returned` drains only launches issued before `ImmutableArena` shrank.
@@ -691,6 +706,145 @@ fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
     assert_eq!(extent.step_end(), step_start + 4 * chunk);
     assert_eq!(arena.classify_range(step_start, 4 * chunk), Some(false));
     assert_eq!(arena.classify_range(step_start + 4 * chunk, 1), None);
+
+    // Releasing idle step pages (`Drain` idle) must wait for any live `Extent::lease()` (even when
+    // KV extent is `0`) to drop before unmapping, then reset `mapped_chunks` to `0` and
+    // `Extent::step_end` to `step_start`, while preserving the VA span for transparent re-mapping.
+    let zero_extent = Extent::new(0, None);
+    let zero_lease = zero_extent.lease().unwrap();
+    assert!(
+        zero_extent
+            .wait_all_returned(Duration::from_millis(5))
+            .is_err(),
+        "wait_all_returned must also track leases acquired at KV extent 0"
+    );
+    drop(zero_lease);
+    zero_extent
+        .wait_all_returned(Duration::from_millis(5))
+        .unwrap();
+
+    let active_lease = extent.lease().unwrap();
+    let started = Arc::new(Barrier::new(2));
+    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    let release_handle = handle.clone();
+    let started_bg = Arc::clone(&started);
+    let releaser = std::thread::spawn(move || {
+        started_bg.wait();
+        let res = release_handle.release_all();
+        let _ = done_tx.send(res);
+    });
+    started.wait();
+    assert!(
+        matches!(
+            done_rx.recv_timeout(Duration::from_millis(20)),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        ),
+        "release_all must wait for live Extent::lease() before completing"
+    );
+    drop(active_lease);
+    let (released_chunks, released_bytes) = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    releaser.join().unwrap();
+    assert_eq!(released_chunks, 4);
+    assert_eq!(released_bytes, 4 * chunk);
+    assert_eq!(handle.mapped_chunks(), 0);
+    assert_eq!(handle.mapped_bytes(), 0);
+    assert_eq!(extent.step_end(), step_start);
+    assert_eq!(
+        arena.classify_range(step_start, chunk),
+        None,
+        "released chunk 0 must be rejected until demand-mapped again"
+    );
+    // Repeat release is an idempotent no-op.
+    assert_eq!(handle.release_all().unwrap(), (0, 0));
+
+    // Re-mapping on demand after rollback restores access monotonically.
+    assert!(arena.ensure_step_chunks(2, None).unwrap().is_none());
+    assert_eq!(handle.mapped_chunks(), 2);
+    assert_eq!(extent.step_end(), step_start + 2 * chunk);
+    assert_eq!(arena.classify_range(step_start, 2 * chunk), Some(false));
+    assert_eq!(arena.classify_range(step_start + 2 * chunk, chunk), None);
+
+    // Non-prefix residual recovery (Defect 4b): if chunk 0 unmapped while chunks 1 and 3
+    // remained mapped after a partial release failure, the published prefix stays `0` (never
+    // exposing unmapped chunk 0) while a retry `release_all` scan with `current == 0` still finds
+    // and releases residual chunks `[1, 3]`.
+    let residual = [false, true, false, true];
+    assert_eq!(
+        super::split::contiguous_mapped_prefix(4, |i| residual[i]),
+        0,
+        "hole at chunk 0 must keep published prefix at 0"
+    );
+    assert_eq!(
+        super::split::collect_step_release_chunks(0, 4, |i| residual[i]),
+        vec![1, 3],
+        "retry release_all with current == 0 must still harvest non-prefix residual chunks"
+    );
+    assert_eq!(super::split::contiguous_mapped_prefix(4, |i| i < 2), 2);
+}
+
+/// `DualShell::sync_views` budgets `rw_table_segments` and `ro_table_segments` symmetrically
+/// (50/50) even when `rw_demand_segments == 0` and only a small cold-start seed is currently owned,
+/// preventing `create_fitting` from locking 99% of KV segments into `ImmutableArena` (`ro`).
+#[test]
+fn dual_shell_sync_views_budgets_50_50_split_without_freezing_rw() {
+    use std::collections::HashMap;
+
+    use crate::storage::exclusive::CacheSegment;
+    use hlse_core::Machine;
+    use hlse_core::dual_pool::{DualPool, DualPoolInput, Subregion};
+
+    let capacity = 511usize;
+    let mut shell = DualShell {
+        pool: DualPool::new(capacity),
+        mut_va_start: 1024,
+        meta: HashMap::new(),
+        next_handle_id: 1,
+        ro_runs: Vec::new(),
+        rw_runs: Vec::new(),
+        ro_table_segments: Vec::new(),
+        rw_table_segments: Vec::new(),
+        rw_demand_segments: 0,
+        last_detach: None,
+        vmm_in_flight: false,
+    };
+    let all_ro: Vec<CacheSegment> = (0..capacity as u32)
+        .map(|ordinal| CacheSegment {
+            epoch: 1,
+            ordinal,
+            units: 1,
+        })
+        .collect();
+    let rw_start = shell.pool.rw_start_index();
+    let h_ro = shell.alloc_handle(Subregion::Immutable, all_ro[0], 0, None);
+    shell.pool.take(DualPoolInput::SeedMapped {
+        subregion: Subregion::Immutable,
+        handle: h_ro,
+    });
+    let _ = shell.pool.next();
+    for i in 0..5u32 {
+        let seg = CacheSegment {
+            epoch: 1,
+            ordinal: i,
+            units: 1,
+        };
+        let h_rw = shell.alloc_handle(Subregion::Mutable, seg, rw_start + i as usize, None);
+        shell.pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Mutable,
+            handle: h_rw,
+        });
+        let _ = shell.pool.next();
+    }
+
+    shell.sync_views(&all_ro, 1);
+    assert_eq!(shell.rw_table_segments.len(), 255);
+    assert_eq!(shell.ro_table_segments.len(), 256);
+    assert_eq!(
+        shell.rw_table_segments.len() + shell.ro_table_segments.len(),
+        capacity
+    );
 }
 
 /// `pre_reclaim_created_bytes` counts newly created `column == 0` segments plus ONLY `create: true`

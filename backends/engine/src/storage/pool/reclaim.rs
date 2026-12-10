@@ -130,6 +130,13 @@ impl KvStorage {
         Ok(())
     }
 
+    /// Detaches all pending GPU events recorded by asynchronous page fills (such as demand-paged
+    /// step-page zeroing) so callers can await completion outside `Mutex<KvStorage>` before
+    /// unmapping step-page segments.
+    pub(crate) fn take_in_flight_work(&mut self) -> Vec<Event<Pending>> {
+        self.in_flight_work.drain(..).collect()
+    }
+
     /// Detaches pending GPU events and returns the [`Extent`] drain target for an active
     /// dual-arena retire so the caller can await GPU event completion and [`Extent`]'s condvar
     /// outside `Mutex<KvStorage>` without polling or `thread::sleep`.
