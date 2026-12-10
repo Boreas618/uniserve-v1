@@ -911,3 +911,273 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         "Pass 2 must actually wait its budget on retained kv_ro (took {elapsed3:?})"
     );
 }
+
+/// Regression: if one Stage-2 candidate's scheduler disconnects mid-`Select` (`None =>` error),
+/// RAII guards MUST unregister the `SwitchHostState::cancel_waiters` entry AND send
+/// `Message::LiftBound` to every remaining bound sibling candidate so no scheduler is left pinned
+/// and no cancel waiter leaks.
+#[test]
+fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_waiter() {
+    use std::time::Duration;
+
+    use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::topology::binding::{Room, Target, WeightBinding};
+    use crate::storage::client::StorageClient;
+    use crate::storage::pool::info::{CacheSegment, CacheTable};
+
+    const SEG_UNITS: u32 = 16;
+    const UNIT_BYTES: u64 = 4096;
+    const G0: GroupId = GroupId(0);
+    const G1: GroupId = GroupId(1);
+    let gpu = [0x6B_u8; 16];
+    let server = StorageServer::start();
+    let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
+        .expect("connect head");
+
+    let make_region = |name: &str| Region {
+        name: name.to_owned(),
+        tier: Medium::Device,
+        space: name.to_owned(),
+        unit_bytes: UNIT_BYTES,
+        part_bytes: UNIT_BYTES,
+        reserved: 1,
+        units: 2 * SEG_UNITS - 1,
+        limit: 2 * SEG_UNITS,
+        segments: (0..2)
+            .map(|ord| {
+                (
+                    storage::Segment {
+                        epoch: 1,
+                        ordinal: ord,
+                    },
+                    ord * SEG_UNITS,
+                    SEG_UNITS,
+                )
+            })
+            .collect(),
+        memory: String::new(),
+    };
+    let class = |units| Class {
+        units,
+        host: None,
+        tensors: [0; 32],
+        encoding: [0; 32],
+        context: None,
+        pages: Vec::new(),
+    };
+    let open = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            make_region("kv-sched-0"),
+            make_region("kv-sched-1"),
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![class(1), class(0)],
+        trajectory: 1,
+        groups: vec![
+            runtime::Group {
+                id: G0,
+                memory: "memory-0".to_owned(),
+                slots: 2,
+                regions: vec![vec![0], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            },
+            runtime::Group {
+                id: G1,
+                memory: "memory-1".to_owned(),
+                slots: 2,
+                regions: vec![vec![1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            },
+        ],
+        schedulers: vec![vec![G0], vec![G1]],
+    };
+    let _pairs = head.open(open).expect("open 2-scheduler session");
+    let (_, opened) = head.session().expect("session");
+    let reg0 = opened.regions[0].0;
+
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let reply = match &operation {
+                        DataOperation::DeviceRooms { .. } => OperatedReply::DeviceRooms(vec![(
+                            gpu,
+                            Room {
+                                quota: 1 << 30,
+                                free: 1 << 30,
+                                elsewhere: 0,
+                                quota_deficit: 0,
+                            },
+                            UNIT_BYTES,
+                        )]),
+                        DataOperation::SegmentTables { .. } => {
+                            let segments = (0..2)
+                                .map(|ord| CacheSegment {
+                                    epoch: 1,
+                                    ordinal: ord,
+                                    units: SEG_UNITS,
+                                })
+                                .collect();
+                            OperatedReply::Tables(vec![Some(CacheTable { segments, held: 2 })])
+                        }
+                        DataOperation::DualReclaimInfo { .. } => OperatedReply::DualReclaim(None),
+                        DataOperation::ReclaimGpuInfo { .. } => OperatedReply::ReclaimGpuInfo(
+                            crate::storage::client::ReclaimGpuInfo::default(),
+                        ),
+                        DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
+                        DataOperation::ReportReclaimed { .. } => OperatedReply::Unit,
+                        other => panic!("unexpected peer operation: {other:?}"),
+                    };
+                    channel
+                        .deliver(&FromPeer {
+                            id,
+                            response: MainProcessResponse::Operated { reply },
+                        })
+                        .expect("deliver peer reply");
+                }
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            }
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let config = testkit::serving::launch().engine_config;
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![G0, G1], Arc::clone(&remote))],
+    );
+
+    let (tx0, rx0) = crossbeam_channel::unbounded::<Message>();
+    let (tx1, rx1) = crossbeam_channel::unbounded::<Message>();
+    let (s0_bound_tx, s0_bound_rx) = crossbeam_channel::bounded(1);
+
+    // Scheduler 0 reports its tail pinned in Stage 1 (`past_running > 0`, so Stage 1 issues zero
+    // `Message::Bound`), holds its Stage-2 `Message::Bound` reply open, and waits for RAII
+    // `Message::LiftBound(Some(reg0))` once Scheduler 1 disconnects mid-`Select`.
+    let s0 = std::thread::spawn(move || {
+        let mut held_reply = None;
+        let mut saw_lift = false;
+        while let Ok(msg) = rx0.recv() {
+            match msg {
+                Message::InspectTail(_, kept, _, reply) => {
+                    let reach = 2 * SEG_UNITS - 1;
+                    let _ = reply.send(crate::scheduler::TailState {
+                        reach,
+                        running_reach: reach,
+                        past_unowned: 0,
+                        past_running: usize::from(reach > kept),
+                        tail_by_class: Vec::new(),
+                        hosted_by_class: Vec::new(),
+                        resident_by_class: Vec::new(),
+                        pending_demand: 0,
+                    });
+                }
+                Message::Bound(_, _, _, _, reply) => {
+                    held_reply = Some(reply);
+                    let _ = s0_bound_tx.send(());
+                }
+                Message::LiftBound(Some(region)) if region == reg0 => {
+                    saw_lift = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop(held_reply);
+        saw_lift
+    });
+
+    // Scheduler 1 also enters Stage 2 directly, waits until Scheduler 0 has received its Stage-2
+    // `Message::Bound`, and drops its reply channel to force `Select`'s `None => Err(stopped(1))`.
+    let s1 = std::thread::spawn(move || {
+        while let Ok(msg) = rx1.recv() {
+            match msg {
+                Message::InspectTail(_, kept, _, reply) => {
+                    let reach = 2 * SEG_UNITS - 1;
+                    let _ = reply.send(crate::scheduler::TailState {
+                        reach,
+                        running_reach: reach,
+                        past_unowned: 0,
+                        past_running: usize::from(reach > kept),
+                        tail_by_class: Vec::new(),
+                        hosted_by_class: Vec::new(),
+                        resident_by_class: Vec::new(),
+                        pending_demand: 0,
+                    });
+                }
+                Message::Bound(_, _, _, _, reply) => {
+                    let _ = s0_bound_rx.recv();
+                    drop(reply);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let switch_host = Mutex::new(SwitchHostState::default());
+    let result = reclaim_gpu_with_deadline(
+        &[tx0.clone(), tx1.clone()],
+        &head,
+        &binding,
+        &switch_host,
+        gpu,
+        u64::from(SEG_UNITS) * UNIT_BYTES,
+        Duration::from_secs(5),
+    );
+    let err = result.expect_err("disconnected Stage-2 scheduler must error");
+    assert!(
+        format!("{err:#}").contains("scheduler 1"),
+        "expected Stage-2 scheduler 1 disconnect error, got: {err:#}"
+    );
+
+    drop(tx0);
+    drop(tx1);
+    assert!(
+        s0.join().unwrap(),
+        "RAII BoundWaiters must send Message::LiftBound to surviving sibling"
+    );
+    s1.join().unwrap();
+    assert_eq!(
+        lock(&switch_host).cancel_waiter_count(),
+        0,
+        "RAII CancelRegistration must unregister cancel_waiter on Stage-2 error"
+    );
+
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+}

@@ -56,7 +56,7 @@
 //! copies it ([`Contexts::forget`]), so that a GPU busy for long does not
 //! keep released storage mapped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
@@ -79,6 +79,9 @@ pub(super) struct GpuContext {
     pub(super) device: DeviceId,
     pub(super) uuid: [u8; 16],
     pub(super) total: u64,
+    /// Calibrated CUDA primary-context footprint on this GPU, used as the exact reclaim demand on
+    /// CUDA OOM when retaining the context.
+    pub(super) context_bytes: u64,
     pub(super) read_only_registration: bool,
 }
 
@@ -107,6 +110,13 @@ pub(super) enum Reservation {
         bytes: u64,
         response: Option<mpsc::SyncSender<Result<(), String>>>,
     },
+    /// Request explicit Storage Server reclaim on `gpu` after a CUDA OOM during context retain,
+    /// returning the exact physical bytes freed (`0` once all reclaimable epochs are exhausted).
+    RequestReclaim {
+        gpu: [u8; 16],
+        bytes: u64,
+        response: mpsc::SyncSender<Result<u64, String>>,
+    },
 }
 
 /// The way to the main thread for reservations: their queue and its wake pipe.
@@ -125,27 +135,47 @@ impl Reservations {
     }
 }
 
+/// Bounded asynchronous release queue processed by `hlse-transfer-release`.
+///
+/// Each GPU slot enqueues at most once (`State::queued_for_release`), so dropping the last
+/// [`Hold`] on ANY thread (including the Transfer Server's main loop thread) never blocks on
+/// `WindowBegin` RPCs or CUDA driver teardown.
+struct ReleaseQueueState {
+    pending: VecDeque<Arc<Slot>>,
+    closed: bool,
+}
+
+type ReleaseQueue = Arc<(Mutex<ReleaseQueueState>, Condvar)>;
+
 /// The GPUs' contexts, one slot per GPU the process copies on.
 pub(super) struct Contexts {
     slots: Vec<Arc<Slot>>,
-    /// The queue of the release thread, which drops the holds the main thread
-    /// ends. Closed in [`Drop`] before joining `release_thread`.
-    releases: Option<mpsc::Sender<Vec<Hold>>>,
-    /// Shared shutdown flag so dropping holds during teardown skip dead Storage Server RPCs.
+    /// Queue waking `release_thread` whenever any GPU slot's last [`Hold`] drops.
+    release_queue: ReleaseQueue,
+    /// Shared shutdown flag so releases after Storage Server disconnect skip dead RPCs.
     stopping: Arc<AtomicBool>,
-    /// Background thread that drops released holds off the main thread.
+    /// Background thread that runs [`Slot::release_if_idle`] off caller/main threads.
     release_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Contexts {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        self.releases.take();
+        {
+            let (lock, cv) = &*self.release_queue;
+            ::service::lock(lock).closed = true;
+            cv.notify_all();
+        }
         if let Some(handle) = self.release_thread.take()
             && handle.thread().id() != std::thread::current().id()
             && handle.join().is_err()
         {
             tracing::warn!("the GPU context release thread panicked");
+        }
+        // Any remaining live sessions after the release thread exits are cleaned up under
+        // `stopping = true` without issuing RPCs.
+        self.stopping.store(true, Ordering::Release);
+        for slot in &self.slots {
+            slot.release_if_idle();
         }
     }
 }
@@ -159,13 +189,30 @@ impl Contexts {
     /// Fails when the background release thread cannot start.
     pub(super) fn new(gpus: Vec<GpuContext>, reservations: Reservations) -> std::io::Result<Self> {
         let reservations = Arc::new(reservations);
-        let (releases, released) = mpsc::channel::<Vec<Hold>>();
-        // The thread ends when the contexts, and with them the queue's sender, drop.
+        let release_queue: ReleaseQueue = Arc::new((
+            Mutex::new(ReleaseQueueState {
+                pending: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_queue = Arc::clone(&release_queue);
         let release_thread = std::thread::Builder::new()
             .name("hlse-transfer-release".into())
             .spawn(move || {
-                for holds in released {
-                    drop(holds);
+                let (lock, cv) = &*worker_queue;
+                loop {
+                    let slot = {
+                        let mut queue = ::service::lock(lock);
+                        while queue.pending.is_empty() && !queue.closed {
+                            queue = ::service::wait(cv, queue);
+                        }
+                        match queue.pending.pop_front() {
+                            Some(slot) => slot,
+                            None => return,
+                        }
+                    };
+                    slot.release_if_idle();
                 }
             })?;
         let stopping = Arc::new(AtomicBool::new(false));
@@ -175,11 +222,13 @@ impl Contexts {
                 Arc::new(Slot {
                     gpu,
                     reservations: Arc::clone(&reservations),
+                    release_queue: Arc::clone(&release_queue),
                     stopping: Arc::clone(&stopping),
                     state: Mutex::new(State {
                         holders: 0,
                         session: None,
                         changing: false,
+                        queued_for_release: false,
                     }),
                     changed: Condvar::new(),
                     staging: Mutex::new(0),
@@ -187,15 +236,15 @@ impl Contexts {
             })
             .collect();
         Ok(Self {
-            releases: Some(releases),
             slots,
+            release_queue,
             stopping,
             release_thread: Some(release_thread),
         })
     }
 
-    /// Marks the context manager as shutting down so any dropping `Hold` releases its GPU session
-    /// directly without issuing `WindowBegin`/`WindowEnd` RPCs to a dead Storage Server.
+    /// Marks the context manager as shutting down so any queued or subsequent release tears down
+    /// its GPU session directly without issuing `WindowBegin`/`WindowEnd` RPCs to a dead server.
     pub(super) fn begin_shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
     }
@@ -206,19 +255,10 @@ impl Contexts {
         Arc::new(move |id| contexts.forget(id))
     }
 
-    /// End `holds` on the release thread: the last hold of a GPU releases its
-    /// context, which waits for the driver, and the thread that ends them
-    /// waits for no release.
+    /// Ends `holds`; dropping the last hold of any GPU schedules asynchronous release on
+    /// `hlse-transfer-release` without blocking the caller.
     pub(super) fn release(&self, holds: Vec<Hold>) {
-        match &self.releases {
-            Some(sender) => {
-                if let Err(mpsc::SendError(holds)) = sender.send(holds) {
-                    // The release thread ends only with the contexts, which `self` still holds.
-                    drop(holds);
-                }
-            }
-            None => drop(holds),
-        }
+        drop(holds);
     }
 
     /// A hold on `device`; its context is retained once the hold uses it
@@ -288,6 +328,7 @@ impl Contexts {
 pub(super) struct Slot {
     gpu: GpuContext,
     reservations: Arc<Reservations>,
+    release_queue: ReleaseQueue,
     stopping: Arc<AtomicBool>,
     state: Mutex<State>,
     /// Signalled when a session started or closed.
@@ -304,6 +345,8 @@ struct State {
     /// Whether a session is starting or closing, outside the lock: its
     /// reservation waits for the server, and its release for the driver.
     changing: bool,
+    /// Whether this slot is currently queued in `release_queue` awaiting `release_if_idle`.
+    queued_for_release: bool,
 }
 
 impl Slot {
@@ -354,8 +397,9 @@ impl Slot {
     /// exclusive device measurement window, retains and enters the primary context, flushes
     /// deferred driver calls, measures this process's NVML storage minus its already-accounted
     /// `cuMemCreate` and private VMM handles, and settles `StorageTag::TransferContext` to that exact
-    /// driver-context size. On CUDA OOM, it exits the window, requests doubling-segment reclaim on
-    /// the GPU, and retries.
+    /// driver-context size. On CUDA OOM, it exits the window, requests reclaim for this GPU's
+    /// calibrated context size via Storage Server, and retries while positive physical bytes are
+    /// freed.
     fn retain(&self) -> Result<Arc<Session>, String> {
         let nvml = platform::Nvml::init().map_err(|error| {
             format!(
@@ -366,13 +410,21 @@ impl Slot {
         self.retain_with(|device, read_only_registration| {
             let _ = platform::reclaim::flush();
             let context = PrimaryContext::retain(device).map_err(|error| {
-                format!("retaining the CUDA context of {}: {error}", self.name())
+                let is_oom = matches!(error, platform::Error::Driver { code: 2, .. });
+                (
+                    format!("retaining the CUDA context of {}: {error}", self.name()),
+                    is_oom,
+                )
             })?;
             // Enter the context once to ensure driver initialization completes before sampling
             // this process's NVML storage.
             if let Err(error) = context.enter() {
+                let is_oom = matches!(error, platform::Error::Driver { code: 2, .. });
                 drop(context);
-                return Err(format!("entering CUDA context of {}: {error}", self.name()));
+                return Err((
+                    format!("entering CUDA context of {}: {error}", self.name()),
+                    is_oom,
+                ));
             }
             let (nvml_bytes, created_bytes, measured) = {
                 // Hold the local device window lock across flush + sampling (matching
@@ -406,53 +458,120 @@ impl Slot {
 
     /// Executes the per-GPU `WindowBegin` -> retain/measure -> `WindowEnd` protocol using
     /// `acquire_context`, completely independent across GPUs.
+    ///
+    /// On CUDA OOM (`is_oom == true`), exits the device window and requests reclaim for this GPU's
+    /// calibrated `context_bytes` from Storage Server, retrying strictly while Storage Server
+    /// reports `freed > 0` physical bytes reclaimed.
     fn retain_with(
         &self,
-        acquire_context: impl FnOnce(DeviceId, bool) -> Result<(Arc<Session>, u64, u64, u64), String>,
+        mut acquire_context: impl FnMut(
+            DeviceId,
+            bool,
+        )
+            -> Result<(Arc<Session>, u64, u64, u64), (String, bool)>,
     ) -> Result<Arc<Session>, String> {
         let started = Instant::now();
-        let (win_tx, win_rx) = mpsc::sync_channel(1);
-        self.reservations.send(Reservation::WindowBegin {
-            gpu: self.gpu.uuid,
-            response: win_tx,
-        })?;
-        win_rx
-            .recv()
-            .map_err(|_| "the Transfer Server stops".to_owned())?
-            .map_err(|refusal| {
-                format!(
-                    "entering device measurement window on {}: {refusal}",
-                    self.name()
-                )
-            })?;
+        let reclaim_bytes = if self.gpu.context_bytes > 0 {
+            self.gpu.context_bytes
+        } else {
+            platform::DeviceAllocation::granularity(self.gpu.device).unwrap_or(0) as u64
+        };
 
-        match acquire_context(self.gpu.device, self.gpu.read_only_registration) {
-            Ok((session, nvml_bytes, created_bytes, measured)) => {
-                let (end_tx, end_rx) = mpsc::sync_channel(1);
-                self.reservations.send(Reservation::WindowEnd {
-                    gpu: self.gpu.uuid,
-                    total: self.gpu.total,
-                    tag: StorageTag::TransferContext,
-                    bytes: measured,
-                    response: Some(end_tx),
+        loop {
+            let (win_tx, win_rx) = mpsc::sync_channel(1);
+            self.reservations.send(Reservation::WindowBegin {
+                gpu: self.gpu.uuid,
+                response: win_tx,
+            })?;
+            win_rx
+                .recv()
+                .map_err(|_| "the Transfer Server stops".to_owned())?
+                .map_err(|refusal| {
+                    format!(
+                        "entering device measurement window on {}: {refusal}",
+                        self.name()
+                    )
                 })?;
-                let _ = end_rx.recv();
-                tracing::info!(
-                    gpu = %self.name(),
-                    nvml_bytes,
-                    created_bytes,
-                    measured_bytes = measured,
-                    milliseconds = started.elapsed().as_secs_f64() * 1e3,
-                    "retained and measured the GPU's CUDA context for transfers"
-                );
-                Ok(session)
-            }
-            Err(message) => {
-                let _ = platform::reclaim::flush();
-                self.end_window_with(0);
-                Err(message)
+
+            match acquire_context(self.gpu.device, self.gpu.read_only_registration) {
+                Ok((session, nvml_bytes, created_bytes, measured)) => {
+                    let (end_tx, end_rx) = mpsc::sync_channel(1);
+                    self.reservations.send(Reservation::WindowEnd {
+                        gpu: self.gpu.uuid,
+                        total: self.gpu.total,
+                        tag: StorageTag::TransferContext,
+                        bytes: measured,
+                        response: Some(end_tx),
+                    })?;
+                    let _ = end_rx.recv();
+                    tracing::info!(
+                        gpu = %self.name(),
+                        nvml_bytes,
+                        created_bytes,
+                        measured_bytes = measured,
+                        milliseconds = started.elapsed().as_secs_f64() * 1e3,
+                        "retained and measured the GPU's CUDA context for transfers"
+                    );
+                    return Ok(session);
+                }
+                Err((message, is_oom)) => {
+                    let _ = platform::reclaim::flush();
+                    self.end_window_with(0);
+                    if is_oom && reclaim_bytes > 0 {
+                        tracing::warn!(
+                            gpu = %self.name(),
+                            reclaim_bytes,
+                            "retaining Transfer Server CUDA context hit OOM; requesting reclaim"
+                        );
+                        let (rec_tx, rec_rx) = mpsc::sync_channel(1);
+                        self.reservations.send(Reservation::RequestReclaim {
+                            gpu: self.gpu.uuid,
+                            bytes: reclaim_bytes,
+                            response: rec_tx,
+                        })?;
+                        if rec_rx
+                            .recv()
+                            .ok()
+                            .and_then(Result::ok)
+                            .is_some_and(|freed| freed > 0)
+                        {
+                            continue;
+                        }
+                    }
+                    return Err(message);
+                }
             }
         }
+    }
+
+    /// Runs on `hlse-transfer-release` (or during final `Contexts::drop`) to tear down an idle
+    /// GPU session when `holders == 0`. Returns immediately if a new hold arrived meanwhile.
+    fn release_if_idle(&self) {
+        let session = {
+            let mut state = self.lock();
+            state.queued_for_release = false;
+            loop {
+                if state.holders > 0 {
+                    return;
+                }
+                if !state.changing {
+                    break;
+                }
+                state = ::service::wait(&self.changed, state);
+            }
+            if state.holders > 0 {
+                return;
+            }
+            let Some(session) = state.session.take() else {
+                return;
+            };
+            state.changing = true;
+            session
+        };
+        let stopping = self.stopping.load(Ordering::Acquire);
+        self.release(&session, stopping);
+        self.lock().changing = false;
+        self.changed.notify_all();
     }
 
     /// The moment the Transfer Server stops holding the GPU's context: inside the GPU's exclusive
@@ -532,23 +651,24 @@ struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let slot = &self.slot;
-        let session = {
-            let mut state = slot.lock();
+        let enqueue = {
+            let mut state = self.slot.lock();
             state.holders -= 1;
-            if state.holders > 0 || state.changing {
-                return;
+            if state.holders == 0 && state.session.is_some() && !state.queued_for_release {
+                state.queued_for_release = true;
+                true
+            } else {
+                false
             }
-            let Some(session) = state.session.take() else {
-                return;
-            };
-            state.changing = true;
-            session
         };
-        let stopping = slot.stopping.load(Ordering::Acquire);
-        slot.release(&session, stopping);
-        slot.lock().changing = false;
-        slot.changed.notify_all();
+        if enqueue {
+            let (lock, cv) = &*self.slot.release_queue;
+            let mut queue = ::service::lock(lock);
+            if !queue.closed {
+                queue.pending.push_back(Arc::clone(&self.slot));
+                cv.notify_one();
+            }
+        }
     }
 }
 
@@ -873,6 +993,7 @@ mod tests {
                 device: DeviceId(0),
                 uuid: [9u8; 16],
                 total: 1 << 30,
+                context_bytes: 512 << 20,
                 read_only_registration: false,
             }],
             Reservations {
@@ -929,6 +1050,7 @@ mod tests {
                 device: DeviceId(0),
                 uuid: gpu0,
                 total: 1 << 30,
+                context_bytes: 512 << 20,
                 read_only_registration: false,
             }],
             Reservations {
@@ -937,22 +1059,6 @@ mod tests {
             },
         )
         .unwrap();
-
-        let responder = std::thread::spawn(move || {
-            let mut ended = Vec::new();
-            while let Ok(msg) = receiver.recv() {
-                match msg {
-                    Reservation::WindowBegin { response, .. } => {
-                        let _ = response.send(Ok(()));
-                    }
-                    Reservation::WindowEnd { gpu, bytes, .. } => {
-                        ended.push((gpu, bytes));
-                    }
-                    _ => {}
-                }
-            }
-            ended
-        });
 
         let hold_a = contexts.hold(DeviceId(0)).unwrap();
         let hold_b = contexts.hold(DeviceId(0)).unwrap();
@@ -963,12 +1069,132 @@ mod tests {
         }));
         drop(hold_a);
         assert!(contexts.slots[0].lock().session.is_some());
+
+        // Dropping the last hold on the SAME thread that owns `receiver` (simulating the Transfer
+        // Server main thread in `Event::PeerEnded` or `transfer()`) MUST return immediately
+        // without blocking on `WindowBegin`, then let this same thread service `WindowBegin` and
+        // `WindowEnd(0)` cleanly.
         drop(hold_b);
-        assert!(contexts.slots[0].lock().session.is_none());
+        let msg = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("release thread must issue WindowBegin asynchronously");
+        match msg {
+            Reservation::WindowBegin { gpu, response } => {
+                assert_eq!(gpu, gpu0);
+                response.send(Ok(())).unwrap();
+            }
+            _ => panic!("expected WindowBegin for async GPU release"),
+        }
+        let end_msg = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("release thread must settle TransferContext to 0");
+        match end_msg {
+            Reservation::WindowEnd { gpu, bytes, .. } => {
+                assert_eq!((gpu, bytes), (gpu0, 0));
+            }
+            _ => panic!("expected WindowEnd(0) for async GPU release"),
+        }
 
         drop(contexts);
-        let ended = responder.join().unwrap();
-        assert_eq!(ended, vec![(gpu0, 0)]);
+    }
+
+    #[test]
+    fn retain_with_requests_exact_calibrated_reclaim_on_oom_and_stops_when_exhausted() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (_reader, writer) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let gpu0 = [7u8; 16];
+        let calibrated_bytes = 640_u64 << 20;
+        let contexts = Contexts::new(
+            vec![GpuContext {
+                device: DeviceId(0),
+                uuid: gpu0,
+                total: 8 << 30,
+                context_bytes: calibrated_bytes,
+                read_only_registration: false,
+            }],
+            Reservations {
+                sender,
+                wake: Arc::new(writer),
+            },
+        )
+        .unwrap();
+
+        let responder = std::thread::spawn(move || {
+            let mut reclaim_requests = Vec::new();
+            let mut replies = VecDeque::from([Ok(calibrated_bytes), Ok(0)]);
+            while let Ok(msg) = receiver.recv() {
+                match msg {
+                    Reservation::WindowBegin { response, .. } => {
+                        let _ = response.send(Ok(()));
+                    }
+                    Reservation::WindowEnd { response, .. } => {
+                        if let Some(reply) = response {
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                    Reservation::RequestReclaim {
+                        gpu,
+                        bytes,
+                        response,
+                    } => {
+                        reclaim_requests.push((gpu, bytes));
+                        let _ = response.send(replies.pop_front().unwrap_or(Ok(0)));
+                    }
+                    Reservation::Quota { .. } => {}
+                }
+            }
+            reclaim_requests
+        });
+
+        let slot = Arc::clone(&contexts.slots[0]);
+        let attempts = AtomicUsize::new(0);
+        // Attempt 1 hits OOM -> reclaim frees `calibrated_bytes` -> attempt 2 succeeds.
+        let session = slot
+            .retain_with(|device, read_only_registration| {
+                if attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+                    return Err(("CUDA_ERROR_OUT_OF_MEMORY".to_owned(), true));
+                }
+                Ok((
+                    Arc::new(Session {
+                        device,
+                        read_only_registration,
+                        live: Mutex::new(None),
+                    }),
+                    calibrated_bytes,
+                    0,
+                    calibrated_bytes,
+                ))
+            })
+            .expect("second attempt after positive reclaim must succeed");
+        assert_eq!(session.device, DeviceId(0));
+        assert_eq!(attempts.load(Ordering::Acquire), 2);
+
+        // When reclaim returns `freed == 0` (exhausted), `retain_with` stops immediately instead of
+        // spinning or repeating arbitrary retries.
+        let exhausted_attempts = AtomicUsize::new(0);
+        let err = slot
+            .retain_with(|_, _| {
+                exhausted_attempts.fetch_add(1, Ordering::AcqRel);
+                Err(("CUDA_ERROR_OUT_OF_MEMORY".to_owned(), true))
+            })
+            .err()
+            .expect("OOM after exhausted reclaim must fail");
+        assert!(err.contains("CUDA_ERROR_OUT_OF_MEMORY"));
+        assert_eq!(exhausted_attempts.load(Ordering::Acquire), 1);
+
+        contexts.begin_shutdown();
+        drop(slot);
+        drop(contexts);
+        let requests = responder.join().unwrap();
+        assert_eq!(
+            requests,
+            vec![(gpu0, calibrated_bytes), (gpu0, calibrated_bytes)]
+        );
     }
 
     #[test]
@@ -989,12 +1215,14 @@ mod tests {
                         device: DeviceId(0),
                         uuid: gpu0,
                         total: 1 << 30,
+                        context_bytes: 512 << 20,
                         read_only_registration: false,
                     },
                     GpuContext {
                         device: DeviceId(1),
                         uuid: gpu1,
                         total: 1 << 30,
+                        context_bytes: 512 << 20,
                         read_only_registration: false,
                     },
                 ],

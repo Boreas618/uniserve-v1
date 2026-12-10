@@ -296,6 +296,11 @@ impl SwitchHostState {
             .map_or(0, |group| group.demand_bytes)
     }
 
+    #[cfg(test)]
+    pub(super) fn cancel_waiter_count(&self) -> usize {
+        self.cancel_waiters.len()
+    }
+
     /// Claims `regions` for a unified reclaim pass starting from `gpu`, or coalesces `gpu` into
     /// an already-active group owning any of `regions`.
     pub(super) fn claim_or_coalesce_group(

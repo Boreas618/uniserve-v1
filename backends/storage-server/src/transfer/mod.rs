@@ -428,6 +428,7 @@ fn reserved(gpus: &Gpus, calibration: &Calibration) -> Result<Vec<GpuContext>, E
                 device: gpu.device,
                 uuid: gpu.uuid,
                 total: nvml.memory_info(gpu.device)?.total,
+                context_bytes: context.bytes,
                 read_only_registration: gpu.read_only_registration,
             })
         })
@@ -693,6 +694,12 @@ impl Drop for Allocators {
 /// The holds one task takes, one per GPU, which its pieces share.
 type TaskHolds = HashMap<DeviceId, Hold>;
 
+/// Reply channel paired with an in-flight Storage Server reservation or reclaim RPC.
+enum ResponseSink {
+    Unit(mpsc::SyncSender<Result<(), String>>),
+    Freed(mpsc::SyncSender<Result<u64, String>>),
+}
+
 /// The Transfer Server's state on its main thread.
 struct TransferServer {
     /// Dropped first (and explicitly closed at the start of `TransferServer::drop`) so any
@@ -700,7 +707,7 @@ struct TransferServer {
     /// with `SendError`/`RecvError` before `threads`, `helpers`, and `contexts` join.
     reservations: Option<mpsc::Receiver<Reservation>>,
     /// Reservations placed whose respond to a thread waits for, by request.
-    responses: HashMap<u64, mpsc::SyncSender<Result<(), String>>>,
+    responses: HashMap<u64, ResponseSink>,
     gpus: Gpus,
     /// The host's calibration, which ranks the GPUs that may run a copy.
     calibration: Arc<Calibration>,
@@ -803,11 +810,12 @@ impl TransferServer {
                     outside_limit: None,
                     reservations: vec![(item, bytes)],
                 },
-                response,
+                response.map(ResponseSink::Unit),
             ),
-            Reservation::WindowBegin { gpu, response } => {
-                (Request::WindowBegin { gpu }, Some(response))
-            }
+            Reservation::WindowBegin { gpu, response } => (
+                Request::WindowBegin { gpu },
+                Some(ResponseSink::Unit(response)),
+            ),
             Reservation::WindowEnd {
                 gpu,
                 total,
@@ -821,7 +829,15 @@ impl TransferServer {
                     tag,
                     bytes,
                 },
+                response.map(ResponseSink::Unit),
+            ),
+            Reservation::RequestReclaim {
+                gpu,
+                bytes,
                 response,
+            } => (
+                Request::RequestReclaim { gpu, bytes },
+                Some(ResponseSink::Freed(response)),
             ),
         };
         let id = client.submit(&request, &[])?;
@@ -838,13 +854,25 @@ impl TransferServer {
     /// waits for it; an error to a report names a task the server no longer
     /// holds, which changes nothing here.
     fn collect(&mut self, client: &mut Client) {
-        self.responses.retain(|id, sender| match client.take(*id) {
+        self.responses.retain(|id, sink| match client.take(*id) {
             Some((response, _)) => {
-                let result = match response {
-                    Response::Error { message, .. } => Err(message),
-                    _ => Ok(()),
-                };
-                let _ = sender.send(result);
+                match sink {
+                    ResponseSink::Unit(sender) => {
+                        let result = match response {
+                            Response::Error { message, .. } => Err(message),
+                            _ => Ok(()),
+                        };
+                        let _ = sender.send(result);
+                    }
+                    ResponseSink::Freed(sender) => {
+                        let result = match response {
+                            Response::ReclaimSettled { freed } => Ok(freed),
+                            Response::Error { message, .. } => Err(message),
+                            _ => Ok(0),
+                        };
+                        let _ = sender.send(result);
+                    }
+                }
                 false
             }
             None => true,
