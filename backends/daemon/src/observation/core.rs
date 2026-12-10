@@ -638,6 +638,52 @@ impl RetiredTargets {
     }
 }
 
+/// Atomically published live target partitions together with cumulative counter totals folded
+/// from retired engine targets while at least one engine target remains live in the deployment.
+/// Bundling both in one [`ArcSwap`] ensures concurrent `/metrics` scrapes never observe a torn
+/// drop between removing a retiring target and publishing its cumulative counter total.
+#[derive(Clone, Default)]
+struct LiveSnapshot {
+    targets: BTreeMap<u64, Arc<TargetState>>,
+    /// Cumulative `Instrument::Counter` totals from retired engine targets, keyed by
+    /// `(metric_name, labels_without_epoch)` for O(1) Prometheus cardinality across arbitrarily
+    /// many epoch switches. Cleared once the final engine target retires so a stopped deployment
+    /// leaves no stale series in `/metrics`.
+    retired_counters: BTreeMap<(String, Labels), (u64, Bucket)>,
+}
+
+/// Removes the `"epoch"` label when folding a retired target's counters into
+/// [`LiveSnapshot::retired_counters`], keeping Prometheus cardinality bounded across epoch
+/// switches while letting live epochs continue reporting their own `epoch="..."` series.
+fn retired_counter_labels(labels: &Labels) -> Labels {
+    labels
+        .iter()
+        .filter(|(k, _)| k.as_str() != "epoch")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Folds `bucket` at `revision` into `retired_counters` under `(name, labels)`.
+fn fold_retired_counter(
+    retired_counters: &mut BTreeMap<(String, Labels), (u64, Bucket)>,
+    name: String,
+    labels: Labels,
+    revision: u64,
+    bucket: Bucket,
+) {
+    match retired_counters.entry((name, labels)) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert((revision, bucket));
+        }
+        std::collections::btree_map::Entry::Occupied(mut slot) => {
+            let (best_rev, acc) = slot.get_mut();
+            *best_rev = (*best_rev).max(revision);
+            acc.start = acc.start.max(bucket.start);
+            acc.value.fold(&bucket.value, Instrument::Counter);
+        }
+    }
+}
+
 /// Shared state of one observation store, independent of the read views and cursors that project
 /// it.
 pub(super) struct Core {
@@ -646,9 +692,10 @@ pub(super) struct Core {
     /// Declared metric instruments and export policies, read wait-free on every write and scrape.
     registry: ArcSwap<HashMap<String, MetricSpec>>,
     registry_lock: Mutex<()>,
-    /// Live telemetry partitions keyed by `target_id` (`0` = deployment root, `1..` = engine
-    /// targets), read wait-free on writes, `/metrics` scrapes, and `StatsLog` lines.
-    targets: ArcSwap<BTreeMap<u64, Arc<TargetState>>>,
+    /// Atomically published live telemetry partitions (`0` = deployment root, `1..` = engine
+    /// targets) plus cumulative retired counters while any engine target remains live, read
+    /// wait-free on writes, `/metrics` scrapes, and `StatsLog` lines.
+    snapshot: ArcSwap<LiveSnapshot>,
     /// Serializes target map updates and holds tombstones for retired `target_id`s.
     retired_targets: Mutex<RetiredTargets>,
     /// Highest configuration revision written (for `ExportPolicy::ActiveRevisionOnly`).
@@ -689,13 +736,17 @@ impl Core {
 
         let mut initial_targets = BTreeMap::new();
         initial_targets.insert(ROOT_TARGET, Arc::new(TargetState::default()));
+        let initial_snapshot = LiveSnapshot {
+            targets: initial_targets,
+            retired_counters: BTreeMap::new(),
+        };
 
         Ok(Self {
             clock,
             limits,
             registry: ArcSwap::from_pointee(HashMap::new()),
             registry_lock: Mutex::new(()),
-            targets: ArcSwap::from_pointee(initial_targets),
+            snapshot: ArcSwap::from_pointee(initial_snapshot),
             retired_targets: Mutex::new(RetiredTargets::default()),
             latest_revision: AtomicU64::new(0),
             enqueued_ops: AtomicU64::new(0),
@@ -796,11 +847,20 @@ impl Core {
         Ok(ExportPolicy::Standard)
     }
 
+    /// Registers an engine target partition up front so a predecessor retiring before this
+    /// successor emits its first metric still preserves cumulative counters in `/metrics`.
+    pub(super) fn register_target(&self, target_id: u64) {
+        if target_id == ROOT_TARGET {
+            return;
+        }
+        let _ = self.target_state(target_id);
+    }
+
     /// Resolves the live [`TargetState`] for `target_id`, returning `None` if `target_id` has
     /// already been retired so late reports can never recreate a retired target in `/metrics`.
     fn target_state(&self, target_id: u64) -> Option<Arc<TargetState>> {
-        let current = self.targets.load();
-        if let Some(state) = current.get(&target_id) {
+        let current = self.snapshot.load();
+        if let Some(state) = current.targets.get(&target_id) {
             return Some(Arc::clone(state));
         }
         drop(current);
@@ -812,21 +872,25 @@ impl Core {
         if retired.contains(target_id) {
             return None;
         }
-        let current = self.targets.load();
-        if let Some(state) = current.get(&target_id) {
+        let current = self.snapshot.load();
+        if let Some(state) = current.targets.get(&target_id) {
             return Some(Arc::clone(state));
         }
         let mut next = (**current).clone();
         let state = Arc::new(TargetState::default());
-        next.insert(target_id, Arc::clone(&state));
-        self.targets.store(Arc::new(next));
+        next.targets.insert(target_id, Arc::clone(&state));
+        self.snapshot.store(Arc::new(next));
         Some(state)
     }
 
-    /// Atomically removes an engine target partition in O(1) and tombstones `target_id` so late
-    /// writes can never resurrect it. All live series, attached `AtomicPage`s, and scheduler
-    /// occupancy of `target_id` leave `/metrics` and `StatsLog` immediately while historical
-    /// buckets in `stats::Table` stay intact.
+    /// Atomically removes an engine target partition and tombstones `target_id` so late writes
+    /// can never resurrect it. All gauges, histograms, attached `AtomicPage`s, and scheduler
+    /// occupancy of `target_id` leave `/metrics` and `StatsLog` immediately; while any other
+    /// engine target remains live, `target_id`'s exported `Instrument::Counter` totals (both
+    /// `TargetState::live` counters and `AtomicPage` `LIVE_COUNTERS`) fold atomically into
+    /// [`LiveSnapshot::retired_counters`] so deployment-wide `/metrics` counter sums stay
+    /// strictly monotonic across epoch switches and topology shrinks. Once the final engine
+    /// target retires, `retired_counters` clears so every series leaves `/metrics` cleanly.
     pub(super) fn retire_target(&self, target_id: u64) {
         if target_id == ROOT_TARGET {
             return;
@@ -836,13 +900,99 @@ impl Core {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         retired.insert(target_id);
-        let current = self.targets.load();
-        if !current.contains_key(&target_id) {
+        let current = self.snapshot.load();
+        let mut next = (**current).clone();
+        let removed = next.targets.remove(&target_id);
+        let has_live_engine = next.targets.keys().any(|&id| id != ROOT_TARGET);
+
+        if removed.is_none() {
+            if !has_live_engine && !current.retired_counters.is_empty() {
+                next.retired_counters.clear();
+                self.snapshot.store(Arc::new(next));
+            }
             return;
         }
-        let mut next = (**current).clone();
-        next.remove(&target_id);
-        self.targets.store(Arc::new(next));
+
+        if !has_live_engine {
+            next.retired_counters.clear();
+        } else if let Some(target) = removed {
+            let registry = self.registry.load();
+            let live = target.live.load();
+            let pages = target.pages.load();
+
+            for (name, metric) in &live.metrics {
+                if metric.instrument != Instrument::Counter {
+                    continue;
+                }
+                let policy = registry
+                    .get(name.as_str())
+                    .map_or(ExportPolicy::Standard, |spec| spec.export);
+                if policy == ExportPolicy::HistoryOnly {
+                    continue;
+                }
+                let live_backed = !pages.is_empty() && live_counter_index(name).is_some();
+                for (labels, revisions) in &metric.series {
+                    if live_backed
+                        && scheduler_epoch_key(labels).is_some_and(|key| pages.contains_key(&key))
+                    {
+                        continue;
+                    }
+                    let mut combined: Option<(u64, Bucket)> = None;
+                    for &(revision, ref series) in revisions {
+                        let Some(total) = series.read() else {
+                            continue;
+                        };
+                        match &mut combined {
+                            None => combined = Some((revision, total)),
+                            Some((best_rev, acc)) => {
+                                *best_rev = (*best_rev).max(revision);
+                                acc.start = acc.start.max(total.start);
+                                acc.value.fold(&total.value, Instrument::Counter);
+                            }
+                        }
+                    }
+                    if let Some((revision, bucket)) = combined {
+                        fold_retired_counter(
+                            &mut next.retired_counters,
+                            name.clone(),
+                            retired_counter_labels(labels),
+                            revision,
+                            bucket,
+                        );
+                    }
+                }
+            }
+
+            if !pages.is_empty() {
+                let now = nanos(self.now());
+                for (&(replica, scheduler, _epoch), binding) in pages.iter() {
+                    let labels: Labels = [
+                        ("replica".to_owned(), replica.to_string()),
+                        ("scheduler".to_owned(), scheduler.to_string()),
+                    ]
+                    .into();
+                    let rev = binding.revision.load(Ordering::Relaxed);
+                    for &(slot, name) in &LIVE_COUNTERS {
+                        let count = binding.page.load(slot, Ordering::Acquire);
+                        if count > 0 {
+                            let bucket = Bucket {
+                                start: now,
+                                value: Value::Number(count as f64),
+                                generation: 0,
+                            };
+                            fold_retired_counter(
+                                &mut next.retired_counters,
+                                name.to_owned(),
+                                labels.clone(),
+                                rev,
+                                bucket,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.snapshot.store(Arc::new(next));
     }
 
     fn apply_history_op(table: &mut stats::Table, op: HistoryOp) {
@@ -1211,13 +1361,13 @@ impl Core {
     /// Wait-free snapshot of active scheduler occupancy across all live targets for `StatsLog`:
     /// `(running_sum, waiting_sum, average_cache_usage)`.
     pub(super) fn scheduler_occupancy_summary(&self) -> (u64, u64, f64) {
-        let targets = self.targets.load();
+        let snapshot = self.snapshot.load();
         let mut running = 0_u64;
         let mut waiting = 0_u64;
         let mut usage_sum = 0.0_f64;
         let mut usage_count = 0_usize;
 
-        for target in targets.values() {
+        for target in snapshot.targets.values() {
             let schedulers = target.schedulers.load();
             let pages = target.pages.load();
             for (key, state) in schedulers.iter() {
@@ -1263,11 +1413,15 @@ impl Core {
         mut visit: impl FnMut(&str, Instrument, &Labels, u64, &Bucket, i64),
     ) {
         let registry = self.registry.load();
-        let targets = self.targets.load();
+        let snapshot = self.snapshot.load();
         let latest_revision = self.latest_revision.load(Ordering::Acquire);
         let fine_width = self.limits.fine_width;
+        let has_retired = !snapshot.retired_counters.is_empty();
+        // Track retired counter keys merged directly into a matching epoch-less live series so
+        // `/metrics` never emits duplicate identical label sets.
+        let mut merged_retired: BTreeSet<(String, Labels)> = BTreeSet::new();
 
-        for target in targets.values() {
+        for target in snapshot.targets.values() {
             let live = target.live.load();
             let pages = target.pages.load();
 
@@ -1320,7 +1474,23 @@ impl Core {
                             }
                         }
                     }
-                    if let Some((revision, bucket)) = combined {
+                    if let Some((mut revision, mut bucket)) = combined {
+                        if has_retired
+                            && instrument == Instrument::Counter
+                            && !labels.contains_key("epoch")
+                        {
+                            let key = (name.clone(), labels.clone());
+                            if let Some((retired_rev, retired_bucket)) =
+                                snapshot.retired_counters.get(&key)
+                                && merged_retired.insert(key)
+                            {
+                                revision = revision.max(*retired_rev);
+                                bucket.start = bucket.start.max(retired_bucket.start);
+                                bucket
+                                    .value
+                                    .fold(&retired_bucket.value, Instrument::Counter);
+                            }
+                        }
                         let end_ns = bucket.start.saturating_add(fine_width);
                         visit(name.as_str(), instrument, labels, revision, &bucket, end_ns);
                     }
@@ -1361,6 +1531,23 @@ impl Core {
                 }
             }
         }
+
+        for ((name, labels), (revision, bucket)) in &snapshot.retired_counters {
+            if !merged_retired.is_empty()
+                && merged_retired.contains(&(name.clone(), labels.clone()))
+            {
+                continue;
+            }
+            let end_ns = bucket.start.saturating_add(fine_width);
+            visit(
+                name.as_str(),
+                Instrument::Counter,
+                labels,
+                *revision,
+                bucket,
+                end_ns,
+            );
+        }
     }
 
     pub(super) fn append(&self, kind: Kind, labels: Labels, fields: Fields, revision: u64) -> u64 {
@@ -1378,8 +1565,8 @@ impl Core {
     }
 
     pub(super) fn expire(&self, name: &str, matches: impl Fn(&Labels) -> bool) {
-        let targets = self.targets.load();
-        for target in targets.values() {
+        let snapshot = self.snapshot.load();
+        for target in snapshot.targets.values() {
             let live = target.live.load();
             if let Some(metric) = live.metrics.get(name) {
                 for (labels, revisions) in &metric.series {
@@ -1392,7 +1579,7 @@ impl Core {
                 }
             }
         }
-        drop(targets);
+        drop(snapshot);
 
         let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
         self.drain_history_all(&mut table);
@@ -1400,8 +1587,8 @@ impl Core {
     }
 
     pub(super) fn mark_stale(&self, name: &str, before: i64, matches: impl Fn(&Labels) -> bool) {
-        let targets = self.targets.load();
-        for target in targets.values() {
+        let snapshot = self.snapshot.load();
+        for target in snapshot.targets.values() {
             let live = target.live.load();
             if let Some(metric) = live.metrics.get(name) {
                 for (labels, revisions) in &metric.series {
@@ -1414,7 +1601,7 @@ impl Core {
                 }
             }
         }
-        drop(targets);
+        drop(snapshot);
 
         let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
         self.drain_history_all(&mut table);
@@ -1429,8 +1616,8 @@ impl Core {
             (table.revision_totals(revision), table.latest_revision())
         };
 
-        let targets = self.targets.load();
-        for target in targets.values() {
+        let snapshot = self.snapshot.load();
+        for target in snapshot.targets.values() {
             let _guard = target
                 .live_insert_lock
                 .lock()

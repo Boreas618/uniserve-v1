@@ -848,3 +848,284 @@ fn atomic_scalar_seqlock_stays_consistent_under_concurrent_writes_expires_and_re
         .and_then(|r| r["value"].as_f64());
     assert_eq!(final_counter, Some(1000.0));
 }
+
+#[test]
+fn epoch_switch_and_topology_shrink_keep_prometheus_counters_strictly_monotonic() {
+    use proto::report::{BaseCacheStats, PrefixCacheStats, SchedulerStats, live};
+    use service::AtomicPage;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (store, clock) = store(Retention::default());
+    at(&clock, 10.0);
+    let recorder = record::Recorder::new(store.clone(), 1);
+
+    let sum_metric = |name: &str| -> f64 {
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+        rows.iter()
+            .filter(|row| row["name"] == name)
+            .filter_map(|row| row["value"].as_f64())
+            .sum()
+    };
+    let count_series = |name: &str| -> usize {
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+        rows.iter().filter(|row| row["name"] == name).count()
+    };
+
+    // Epoch 1 serves with both `AtomicPage` live counters and `LiveTable` counters + gauges.
+    let e1 = recorder.target();
+    let e1_at = record::Scheduler {
+        replica: 0,
+        scheduler: 0,
+        epoch: 1,
+    };
+    let e1_page = Arc::new(AtomicPage::create(live::SLOTS).unwrap());
+    e1_page.fetch_add(live::GENERATION_TOKENS, 863_295, Ordering::Release);
+    e1_page.fetch_add(live::PROMPT_TOKENS, 1_444_675, Ordering::Release);
+    e1_page.fetch_add(
+        live::SPEC_VERIFY_COMMITTED_TOKENS,
+        863_745,
+        Ordering::Release,
+    );
+    e1_page.fetch_add(
+        live::PREFIX_CACHE_QUERIED_TOKENS,
+        1_444_430,
+        Ordering::Release,
+    );
+    e1_page.store(live::NUM_RUNNING_REQS, 64, Ordering::Release);
+    e1.attach_live_page(
+        e1_at,
+        Arc::new(AtomicPage::open(&e1_page.descriptor().unwrap(), live::SLOTS).unwrap()),
+    );
+    e1.scheduler(
+        e1_at,
+        &SchedulerStats {
+            revision: 1,
+            num_running_reqs: 64,
+            batch_count: 6_987,
+            batch_tokens: 2_394_408,
+            imports: 12,
+            prefix_cache_stats: PrefixCacheStats {
+                base: BaseCacheStats {
+                    queries: 1_444_430,
+                    hits: 0,
+                    ..BaseCacheStats::default()
+                },
+                ..PrefixCacheStats::default()
+            },
+            ..SchedulerStats::default()
+        },
+    );
+
+    // Epoch 2 starts on the same replica before epoch 1 retires (overlapping E02 switch).
+    let e2 = recorder.target();
+    let e2_at = record::Scheduler {
+        replica: 0,
+        scheduler: 0,
+        epoch: 2,
+    };
+    let e2_page = Arc::new(AtomicPage::create(live::SLOTS).unwrap());
+    e2_page.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 1, Ordering::Release);
+    e2_page.fetch_add(
+        live::PREFIX_CACHE_QUERIED_TOKENS,
+        935_197,
+        Ordering::Release,
+    );
+    e2_page.store(live::NUM_RUNNING_REQS, 24, Ordering::Release);
+    e2.attach_live_page(
+        e2_at,
+        Arc::new(AtomicPage::open(&e2_page.descriptor().unwrap(), live::SLOTS).unwrap()),
+    );
+    e2.scheduler(
+        e2_at,
+        &SchedulerStats {
+            revision: 2,
+            num_running_reqs: 24,
+            batch_count: 2,
+            batch_tokens: 5,
+            imports: 64,
+            ..SchedulerStats::default()
+        },
+    );
+
+    // Concurrent `/metrics` scraper must NEVER observe a torn drop across `e1.retire()`.
+    let retired = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let scrape_store = store.clone();
+        let scrape_retired = Arc::clone(&retired);
+        let scraper = scope.spawn(move || {
+            let mut prev = [0.0_f64; 6];
+            let names = [
+                "hlse_spec_verify_committed_tokens_total",
+                "hlse_batches_total",
+                "hlse_batch_tokens_total",
+                "hlse_prefix_cache_queried_tokens_total",
+                "generation_tokens_total",
+                "prompt_tokens_total",
+            ];
+            let mut scrapes = 0_usize;
+            while !scrape_retired.load(Ordering::Acquire) || scrapes < 4 {
+                let rows: Vec<serde_json::Value> =
+                    serde_json::from_slice(&scrape_store.prometheus_snapshot_json()).unwrap();
+                for (idx, name) in names.iter().enumerate() {
+                    let sum: f64 = rows
+                        .iter()
+                        .filter(|row| row["name"] == *name)
+                        .filter_map(|row| row["value"].as_f64())
+                        .sum();
+                    assert!(
+                        sum >= prev[idx],
+                        "{name} regressed during retire: {sum} < {}",
+                        prev[idx]
+                    );
+                    prev[idx] = sum;
+                }
+                scrapes += 1;
+            }
+        });
+        e1.retire();
+        retired.store(true, Ordering::Release);
+        scraper.join().unwrap();
+    });
+
+    // Every cumulative counter preserves epoch 1 + epoch 2 totals while epoch 1's gauge is gone.
+    assert_eq!(
+        sum_metric("hlse_spec_verify_committed_tokens_total"),
+        863_746.0
+    );
+    assert_eq!(sum_metric("hlse_batches_total"), 6_989.0);
+    assert_eq!(sum_metric("hlse_batch_tokens_total"), 2_394_413.0);
+    assert_eq!(
+        sum_metric("hlse_prefix_cache_queried_tokens_total"),
+        2_379_627.0
+    );
+    assert_eq!(sum_metric("generation_tokens_total"), 863_295.0);
+    assert_eq!(sum_metric("prompt_tokens_total"), 1_444_675.0);
+    assert_eq!(sum_metric("num_requests_running"), 24.0);
+
+    // Additional epoch switches fold into the same epoch-stripped retired series (O(1) cardinality).
+    let e3 = recorder.target();
+    let e3_at = record::Scheduler {
+        replica: 0,
+        scheduler: 0,
+        epoch: 3,
+    };
+    e3.scheduler(
+        e3_at,
+        &SchedulerStats {
+            revision: 3,
+            num_running_reqs: 10,
+            batch_count: 11,
+            batch_tokens: 100,
+            ..SchedulerStats::default()
+        },
+    );
+    e2.retire();
+    assert_eq!(sum_metric("hlse_batches_total"), 7_000.0);
+    assert_eq!(sum_metric("hlse_batch_tokens_total"), 2_394_513.0);
+    assert_eq!(sum_metric("num_requests_running"), 10.0);
+    // Exactly 2 series for `hlse_batches_total`: 1 folded retired series + 1 live epoch 3 series.
+    assert_eq!(count_series("hlse_batches_total"), 2);
+
+    // Multi-replica topology shrink (`DP2 -> TP`): retiring replica 1 keeps its counters while
+    // dropping its gauge immediately.
+    let r1 = recorder.target();
+    r1.scheduler(
+        record::Scheduler {
+            replica: 1,
+            scheduler: 0,
+            epoch: 3,
+        },
+        &SchedulerStats {
+            revision: 3,
+            num_running_reqs: 5,
+            batch_count: 50,
+            ..SchedulerStats::default()
+        },
+    );
+    assert_eq!(sum_metric("hlse_batches_total"), 7_050.0);
+    assert_eq!(sum_metric("num_requests_running"), 15.0);
+    r1.retire();
+    assert_eq!(sum_metric("hlse_batches_total"), 7_050.0);
+    assert_eq!(sum_metric("num_requests_running"), 10.0);
+
+    // Once the final engine target retires, every counter and gauge leaves `/metrics` cleanly.
+    e3.retire();
+    assert_eq!(count_series("hlse_batches_total"), 0);
+    assert_eq!(count_series("hlse_spec_verify_committed_tokens_total"), 0);
+    assert_eq!(count_series("generation_tokens_total"), 0);
+    assert_eq!(count_series("num_requests_running"), 0);
+}
+
+#[test]
+fn dropped_unretired_target_clears_partition_and_allows_retired_counters_to_drain_on_shutdown() {
+    use proto::report::SchedulerStats;
+
+    let (store, clock) = store(Retention::default());
+    at(&clock, 20.0);
+    let recorder = record::Recorder::new(store.clone(), 1);
+
+    let sum_metric = |name: &str| -> f64 {
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+        rows.iter()
+            .filter(|row| row["name"] == name)
+            .filter_map(|row| row["value"].as_f64())
+            .sum()
+    };
+    let count_series = |name: &str| -> usize {
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+        rows.iter().filter(|row| row["name"] == name).count()
+    };
+
+    // Simulate a failed launch / `replica.engine == 0` sink that is allocated and dropped without
+    // ever emitting metrics or calling `retire()`.
+    let abandoned = recorder.target();
+    let e1 = recorder.target();
+    let e2 = recorder.target();
+    e1.scheduler(
+        record::Scheduler {
+            replica: 0,
+            scheduler: 0,
+            epoch: 1,
+        },
+        &SchedulerStats {
+            revision: 1,
+            num_running_reqs: 4,
+            batch_count: 15,
+            ..SchedulerStats::default()
+        },
+    );
+    e2.scheduler(
+        record::Scheduler {
+            replica: 0,
+            scheduler: 0,
+            epoch: 2,
+        },
+        &SchedulerStats {
+            revision: 2,
+            num_running_reqs: 2,
+            batch_count: 5,
+            ..SchedulerStats::default()
+        },
+    );
+
+    // Dropping `abandoned` without `retire()` must remove its partition via RAII `TargetGuard`.
+    drop(abandoned);
+    // Dropping `e1` without calling `retire()` must also fold its counters and drop its gauges.
+    drop(e1);
+    assert_eq!(sum_metric("hlse_batches_total"), 20.0);
+    assert_eq!(sum_metric("num_requests_running"), 2.0);
+
+    // Explicit `retire()` on the final live target clears all `retired_counters` completely
+    // (no phantom `abandoned` partition left pinning `has_live_engine`).
+    e2.retire();
+    assert_eq!(count_series("hlse_batches_total"), 0);
+    assert_eq!(count_series("num_requests_running"), 0);
+
+    // Dropping `e2` after explicit `retire()` is an idempotent no-op.
+    drop(e2);
+    assert_eq!(count_series("hlse_batches_total"), 0);
+}

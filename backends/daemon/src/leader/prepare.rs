@@ -744,7 +744,10 @@ mod tests {
         let running = "hlse_scheduler_running_requests";
         let admitted = "hlse_scheduler_admitted_requests_total";
         assert_eq!(exposed(&recorder, running), [("0".to_owned(), 3.0)]);
-        assert_eq!(exposed(&recorder, admitted), [("0".to_owned(), 2.0)]);
+        assert_eq!(
+            exposed(&recorder, admitted),
+            [("0".to_owned(), 2.0), ("1".to_owned(), 2.0)]
+        );
         // Replica 0's device tier and its empty host tier.
         assert_eq!(
             exposed(&recorder, "hlse_kv_cache_used_pages"),
@@ -752,7 +755,8 @@ mod tests {
         );
 
         // Overlapping relaunch on replica 1 (epoch 2 replaced by epoch 3): retiring epoch 2
-        // removes only epoch 2's live series while epoch 3 remains intact and SQL retains all 6.
+        // drops its gauges immediately while folding retired counters so `/metrics` totals stay
+        // strictly monotonic (epoch 1 + epoch 2 = 4.0 retired, epoch 3 = 2.0 live -> sum 6.0).
         let replaced = stats_sink(Arc::clone(&observer), recorder.clone(), 1);
         let relaunched = stats_sink(Arc::clone(&observer), recorder.clone(), 1);
         tick(3);
@@ -767,7 +771,11 @@ mod tests {
         );
         assert_eq!(
             exposed(&recorder, admitted),
-            [("0".to_owned(), 2.0), ("1".to_owned(), 2.0)]
+            [
+                ("0".to_owned(), 2.0),
+                ("1".to_owned(), 2.0),
+                ("1".to_owned(), 4.0),
+            ]
         );
         assert_eq!(
             recorder

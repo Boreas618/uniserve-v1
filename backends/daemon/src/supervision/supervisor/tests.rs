@@ -1372,3 +1372,116 @@ fn exited_draining_process_next_look_never_spins_at_zero() {
     let _ = exits_within(&mut supervisor, Duration::from_secs(5));
     assert!(reaped(pid));
 }
+
+/// Regression test: when a shared host process keeps `--host-control` open (because a sibling
+/// epoch is still `Running`) yet a stopped epoch never replies `EpochExited` within
+/// `TERMINATE_GRACE` (e.g. wedged CUDA context), the supervisor must quarantine the shared
+/// process (`shared = false`), escalate it to `Draining` (`SIGTERM` -> `SIGKILL`), route new
+/// launches to a fresh OS process, and settle the pending `Stop` cleanly before `STOP_BOUND`.
+#[test]
+fn wedged_stop_on_shared_process_escalates_quarantines_and_settles_before_stop_bound() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let build = supervisor.build.clone();
+    let (pid, _host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+
+    // Add a second live epoch on the same shared OS process (`has_live_work() == true`).
+    let process = supervisor.processes.values_mut().next().unwrap();
+    process.epochs.push(Epoch {
+        key: Key {
+            owner: Owner::Head,
+            asker: Asker::Updater,
+            group: "engine".to_owned(),
+            rank: 0,
+            generation: 2,
+        },
+        gpus: BTreeSet::new(),
+        state: EpochState::Running,
+    });
+
+    // Stopping epoch 1 sends `StopEpoch` over the open control channel without draining yet.
+    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(1)), 301);
+    {
+        let process = supervisor.processes.values().next().unwrap();
+        assert!(
+            process.draining.is_none(),
+            "shared process with live sibling must wait grace before terminating"
+        );
+    }
+    let look = supervisor
+        .next_look()
+        .expect("stopping epoch must schedule a TERMINATE_GRACE wakeup");
+    assert!(look <= TERMINATE_GRACE, "unexpected wakeup delay: {look:?}");
+
+    // Deterministically advance past `TERMINATE_GRACE` without sleeping.
+    {
+        let process = supervisor.processes.values_mut().next().unwrap();
+        let epoch1 = process
+            .epochs
+            .iter_mut()
+            .find(|epoch| epoch.key.generation == 1)
+            .expect("epoch 1 in Stopping");
+        let EpochState::Stopping { started, .. } = &mut epoch1.state else {
+            panic!("expected epoch 1 in Stopping");
+        };
+        *started = Instant::now()
+            .checked_sub(TERMINATE_GRACE)
+            .expect("monotonic clock has room for TERMINATE_GRACE");
+    }
+
+    let _ = supervisor.exits();
+    {
+        let old_proc = supervisor
+            .processes
+            .values()
+            .find(|p| p.child.id() == pid)
+            .expect("wedged process stays tracked until OS reap");
+        assert!(
+            !old_proc.shared,
+            "wedged shared process must be quarantined"
+        );
+        assert!(old_proc.control.is_none());
+        assert!(
+            old_proc.draining.as_ref().is_some_and(|d| d.sticky_fault),
+            "wedged stop must escalate into sticky-fault draining"
+        );
+    }
+
+    // Subsequent launches must NEVER land in the quarantined wedged process.
+    let next = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 302, &build_spawn(3, &build))
+        .unwrap();
+    let SpawnOutcome::Spawned(fresh_pid) = next else {
+        panic!("expected fresh OS process after wedged-stop quarantine, got {next:?}");
+    };
+    assert_ne!(fresh_pid, pid);
+
+    // The wedged process exits on SIGTERM/SIGKILL and settles Stop 301 cleanly with exited=[1].
+    let exits = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
+    assert!(
+        exits.iter().any(|(_, exit)| exit.generation == 1),
+        "wedged epoch 1 must report exit on reap: {exits:?}"
+    );
+    assert!(
+        exits.iter().any(|(_, exit)| exit.generation == 2),
+        "sibling epoch 2 must report exit on reap: {exits:?}"
+    );
+    let stopped = supervisor.stopped();
+    assert!(
+        stopped.iter().any(|(_, reply)| {
+            reply.id == 301
+                && reply.error.is_empty()
+                && matches!(
+                    reply.kind,
+                    Some(proto::process::reply::Kind::Stopped(ref s)) if s.exited == [1]
+                )
+        }),
+        "stop 301 must settle cleanly with exited=[1] before STOP_BOUND: {stopped:?}"
+    );
+    assert!(reaped(pid));
+
+    supervisor.terminate_all();
+    let _ = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
+    assert!(reaped(fresh_pid));
+}
