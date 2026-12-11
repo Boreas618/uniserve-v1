@@ -49,6 +49,8 @@ use hlse::request::Request;
 use hlse::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 use serde::{Deserialize, Serialize};
 
+use crate::roles::{self, Role, RoleSplit};
+
 /// The child path of the prefill groups' schedule in [`Division::role`].
 pub const PREFILL: &str = "schedule/prefill";
 
@@ -90,10 +92,7 @@ impl Division {
     ///
     /// Panics if `prefill_share` is non-finite or outside `[0.0, 1.0]`.
     pub fn role(prefill_share: f64) -> Self {
-        assert!(
-            prefill_share.is_finite() && (0.0..=1.0).contains(&prefill_share),
-            "Division::role prefill_share must be finite and within [0.0, 1.0], got {prefill_share}"
-        );
+        roles::assert_share("Division::role prefill_share", prefill_share);
         Self::Role {
             prefill: PREFILL.to_owned(),
             decode: DECODE.to_owned(),
@@ -156,10 +155,7 @@ impl Hierarchical {
     /// `prefill_share` (`[0.0, 1.0]`).
     pub fn new(division: Division) -> Self {
         if let Division::Role { prefill_share, .. } = &division {
-            assert!(
-                prefill_share.is_finite() && (0.0..=1.0).contains(prefill_share),
-                "Division::Role prefill_share must be finite and within [0.0, 1.0], got {prefill_share}"
-            );
+            roles::assert_share("Division::Role prefill_share", *prefill_share);
         }
         Self {
             division,
@@ -182,14 +178,9 @@ impl Hierarchical {
     /// The child that owns group `group` of `groups`, when the decision is divided in space.
     fn owner(&self, group: usize, groups: usize) -> usize {
         match self.division {
-            Division::Role { prefill_share, .. } => {
-                if groups < 2 {
-                    return 0;
-                }
-                let prefill =
-                    ((groups as f64 * prefill_share).round() as usize).clamp(1, groups - 1);
-                usize::from(group >= prefill)
-            }
+            Division::Role { prefill_share, .. } => RoleSplit::from_share(groups, prefill_share)
+                .owner(group)
+                .part(),
             Division::Tenant { .. } => group % self.children(),
         }
     }
@@ -197,7 +188,7 @@ impl Hierarchical {
     /// The part of `request`'s class, for its kind of request alone: its role or its tenant.
     fn kind(&self, request: &Request) -> usize {
         match &self.division {
-            Division::Role { .. } => usize::from(request.generated() > 0),
+            Division::Role { .. } => Role::of(request).part(),
             Division::Tenant { tenants, .. } => {
                 let key = request.extra(ISOLATION_KEY);
                 tenants
@@ -221,14 +212,17 @@ impl Hierarchical {
         match request.group() {
             // A running request is the child's of the group that holds it; one that generated its
             // first token on a prefill group migrates to decode.
-            Some(held) if held < groups => {
-                let owner = self.owner(held, groups);
-                let role = matches!(self.division, Division::Role { .. });
-                match role && owner == 0 && kind == 1 {
-                    true => Class::Migrate,
-                    false => Class::Part(owner),
+            Some(held) if held < groups => match self.division {
+                Division::Role { prefill_share, .. } => {
+                    let roles = RoleSplit::from_share(groups, prefill_share);
+                    if roles.migrates(held, Role::of(request)) {
+                        Class::Migrate
+                    } else {
+                        Class::Part(roles.owner(held).part())
+                    }
                 }
-            }
+                Division::Tenant { .. } => Class::Part(self.owner(held, groups)),
+            },
             Some(_) => Class::Waits,
             None => Class::Part(kind),
         }
@@ -354,7 +348,7 @@ impl Schedule for Hierarchical {
 
         // A migrating request joins the decode child's batch of the fewest requests, within the
         // tokens reserved for it.
-        if let Some(decode) = answer.get_mut(1) {
+        if let Some(decode) = answer.get_mut(Role::Decode.part()) {
             let mut left = reserved.tokens.min(reserved.requests);
             for (pick, _) in migrating {
                 let Some(batch) = decode.iter_mut().min_by_key(|batch| batch.work.len()) else {

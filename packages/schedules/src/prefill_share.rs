@@ -24,6 +24,7 @@ use hlse::request::Request;
 use hlse::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 
 use crate::class::{SchedClass, pick_class, preempt_class};
+use crate::roles::Role;
 
 /// Decodes first; prefill bounded to `share` of the step's tokens.
 #[derive(Clone, Copy, Debug)]
@@ -67,10 +68,9 @@ impl SchedClass for PrefillShare {
     fn rank_waiting(&self, _request: &Request) {}
 
     fn cap_running(&self, request: &Request, _budget: &Budget, allowed: u32) -> u32 {
-        if request.generated() > 0 {
-            allowed
-        } else {
-            allowed.min(self.remaining)
+        match Role::of(request) {
+            Role::Decode => allowed,
+            Role::Prefill => allowed.min(self.remaining),
         }
     }
 
@@ -79,13 +79,13 @@ impl SchedClass for PrefillShare {
     }
 
     fn on_scheduled(&mut self, request: &Request, tokens: NonZeroU32) {
-        if request.generated() == 0 {
+        if Role::of(request) == Role::Prefill {
             self.remaining = self.remaining.saturating_sub(tokens.get());
         }
     }
 
     fn victim_key(&self, request: &Request) -> bool {
-        request.generated() > 0
+        Role::of(request) == Role::Decode
     }
 }
 

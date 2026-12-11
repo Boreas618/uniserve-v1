@@ -23,7 +23,6 @@
 
 use std::cmp::Reverse;
 use std::num::NonZeroU32;
-use std::ops::Range;
 
 use hlse::decision::Candidates;
 use hlse::register;
@@ -33,6 +32,7 @@ use hlse::time::Instant;
 
 use crate::checkpoint::{self, checkpoint_state};
 use crate::phase::{self, Cadence, PhasePolicy, PhaseTurn};
+use crate::roles::{self, ContinuationFit, Role, RoleSplit};
 
 /// Prompts on the first groups, decodes on the others, split in proportion to queued token demand.
 pub struct DemandSplit {
@@ -65,10 +65,7 @@ impl DemandSplit {
             smoothing_seconds.is_finite() && smoothing_seconds >= 0.0,
             "DemandSplit smoothing_seconds must be finite and >= 0.0, got {smoothing_seconds}"
         );
-        assert!(
-            idle_prefill_share.is_finite() && (0.0..=1.0).contains(&idle_prefill_share),
-            "DemandSplit idle_prefill_share must be finite and within [0.0, 1.0], got {idle_prefill_share}"
-        );
+        roles::assert_share("DemandSplit idle_prefill_share", idle_prefill_share);
         Self {
             smoothing_seconds,
             idle_prefill_share,
@@ -84,10 +81,9 @@ impl DemandSplit {
         let (mut prefill, mut decode) = (0.0, 0.0);
         for request in requests.iter() {
             let pending = f64::from(request.pending());
-            if request.generated() == 0 {
-                prefill += pending;
-            } else {
-                decode += pending;
+            match Role::of(request) {
+                Role::Prefill => prefill += pending,
+                Role::Decode => decode += pending,
             }
         }
 
@@ -103,21 +99,20 @@ impl DemandSplit {
         self.at = Some(now);
     }
 
-    /// How many of `groups` groups prefill: in proportion to the demand, at least one of each
-    /// when there are two or more, every group when there is one.
-    fn prefill_groups(&self, groups: usize) -> usize {
-        if groups < 2 {
-            return groups;
-        }
-
+    /// Divides `groups` into prefill and decode roles in proportion to smoothed demand.
+    fn roles(&self, groups: usize) -> RoleSplit {
         let total = self.prefill + self.decode;
         let share = if total > 0.0 {
             self.prefill / total
         } else {
             self.idle_prefill_share
         };
+        RoleSplit::from_share(groups, share)
+    }
 
-        ((groups as f64 * share).round() as usize).clamp(1, groups - 1)
+    #[cfg(test)]
+    fn prefill_groups(&self, groups: usize) -> usize {
+        self.roles(groups).prefill_count()
     }
 }
 
@@ -135,17 +130,6 @@ impl PhasePolicy for DemandPhasePolicy<'_> {
             active_decodes,
             self.fallback_share,
         )
-    }
-
-    fn transfer_target(
-        &self,
-        step: &Packing<'_>,
-        decoders: Range<usize>,
-        prompt_busy: &[bool],
-    ) -> Option<usize> {
-        decoders
-            .filter(|&g| !prompt_busy[g])
-            .min_by_key(|&g| (step.load(g), Reverse(step.free(g)), g))
     }
 }
 
@@ -203,31 +187,18 @@ impl Schedule for DemandSplit {
 
         let chunk = schedule::chunk();
         let mut step = Packing::new(groups, &budget);
-        let count = step.groups().len();
-        // The first `split` groups, in the order they are lent, prefill.
-        let split = self.prefill_groups(count);
-        // With one group, it computes both phases.
-        let decoders = if split == count {
-            0..count
-        } else {
-            split..count
-        };
+        let roles = self.roles(step.groups().len());
 
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let fallback_share = if count >= 2 {
-            split as f64 / count as f64
-        } else {
-            self.idle_prefill_share
-        };
         let policy = DemandPhasePolicy {
             budget: &budget,
             chunk,
-            fallback_share,
+            fallback_share: roles.fallback_share(self.idle_prefill_share),
         };
         phase::schedule_running(
             running,
             &mut step,
-            decoders.clone(),
+            roles,
             chunk,
             &mut self.phase_turn,
             &policy,
@@ -236,32 +207,13 @@ impl Schedule for DemandSplit {
         // New prompts go to the prefill group with the most room and waiting continuations
         // (already-generated migrations) go directly to the least-loaded decode group with room,
         // first come, first served.
-        for (pick, request) in waiting.split() {
-            let Some(pending) = NonZeroU32::new(request.pending()) else {
-                continue;
-            };
-            if step.room().is_none() {
-                break;
-            }
-            let (index, wanted) = if request.generated() > 0 {
-                let Some(index) = decoders
-                    .clone()
-                    .filter(|&index| step.free(index) >= pending.get())
-                    .min_by_key(|&index| (step.load(index), Reverse(step.free(index)), index))
-                else {
-                    break;
-                };
-                (index, 1)
-            } else {
-                let Some(index) = step.worst_fit(0..split, pending.get()) else {
-                    break;
-                };
-                (index, pending.min(chunk).get())
-            };
-            if step.admit(index, pick, wanted, pending.get()).is_none() {
-                break;
-            }
-        }
+        roles.admit_waiting(
+            waiting,
+            &mut step,
+            chunk,
+            ContinuationFit::RequireFree,
+            |step, prefills, _, pending| step.worst_fit(prefills, pending.get()),
+        );
 
         step.finish()
     }
