@@ -125,17 +125,13 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
         false => 0,
     };
 
-    // The host tier's parts are made as the session opens, before the warm-up, whose graphs this
-    // process's ranks capture then, each holding its template and executable in host memory.
+    // The host tier's parts are sized from actual measured available host memory (or explicit
+    // `host_gib`), without guessed per-graph host-memory subtractions.
     let kv = &launch.engine_config.kv_cache;
     let host = if kv.host_tier && kv.prefix_caching {
         let available = platform::host::available_memory()
             .context("reading the host's available memory, which bounds the host tier")?;
-        let graphs: u64 = ranks
-            .iter()
-            .map(|rank| rank.model_runner.bucket_count())
-            .sum();
-        available.saturating_sub(graphs.saturating_mul(GRAPH_HOST_BYTES)) / HOST_SHARE
+        auto_host_budget(available)
     } else {
         0
     };
@@ -148,15 +144,17 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
     )
 }
 
-/// The host memory one captured graph holds at the most: the driver's template and executable of
-/// each of its segments and the base's launch table.
-const GRAPH_HOST_BYTES: u64 = 24 << 20;
-
-/// The share of the host memory available beside the graphs that a host tier sized by
-/// `host_ratio` takes at the most, as its inverse: a quarter. A target epoch of another layout
-/// states host regions of its own ([`host_kv`]) beside the serving epoch's, so through an update
-/// to another layout the host holds two tiers, together at most half of that memory.
+/// The share of available host memory that a host tier sized by `host_ratio` takes at the most,
+/// as its inverse: a quarter. A target epoch of another layout states host regions of its own
+/// ([`host_kv`]) beside the serving epoch's, so through an update to another layout the host
+/// holds two tiers, together at most half of currently available host memory.
 const HOST_SHARE: u64 = 4;
+
+/// Maximum host-tier byte budget derived from measured `available` host memory when explicit
+/// `kv_cache.host_gib` is unset.
+pub(crate) const fn auto_host_budget(available: u64) -> u64 {
+    available / HOST_SHARE
+}
 
 /// The layout of a text deployment's session ([`layout`]), for ranks of the deployment's one
 /// configuration whose caches are laid out as `cache` with `units` units, the padding unit
