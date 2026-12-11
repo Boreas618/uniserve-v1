@@ -70,17 +70,19 @@ fn arrive_salted(
 ) -> Vec<Output> {
     s.take(Input::Arrived(Arrival {
         request,
-        prompt: prompt.to_vec(),
         seed: 0,
         stop: stop(max_tokens),
-        home: 0,
-        inputs: Vec::new(),
-        salt: salt.to_vec(),
-        skip_reading_prefix_cache: false,
-        no_write: false,
+        context: NewRequest {
+            home: 0,
+            prompt: prompt.to_vec(),
+            inputs: Vec::new(),
+            salt: salt.to_vec(),
+            skip_reading_prefix_cache: false,
+            no_write: false,
+            chain: None,
+        },
         continues: false,
         import: None,
-        chain: None,
     }));
     settled(s)
 }
@@ -829,17 +831,19 @@ fn an_arrival_the_core_cannot_serve_is_refused() {
     ] {
         s.take(Input::Arrived(Arrival {
             request: RequestId(request),
-            prompt,
             seed: 0,
             stop: stop(8),
-            home,
-            inputs: Vec::new(),
-            salt: Vec::new(),
-            skip_reading_prefix_cache: false,
-            no_write: false,
+            context: NewRequest {
+                home: home as usize,
+                prompt,
+                inputs: Vec::new(),
+                salt: Vec::new(),
+                skip_reading_prefix_cache: false,
+                no_write: false,
+                chain: None,
+            },
             continues: false,
             import: None,
-            chain: None,
         }));
         let out = settled(&mut s);
         assert_eq!(
@@ -1110,17 +1114,19 @@ fn a_continuation_preempted_once_its_import_landed_resumes_and_completes() {
     // Request 8, the same prompt lent by another engine, maps [0, 4) and imports the rest.
     s.take(Input::Arrived(Arrival {
         request: RequestId(8),
-        prompt: vec![1, 2, 3, 4, 5],
         seed: 0,
         stop: stop(2),
-        home: 0,
-        inputs: Vec::new(),
-        salt: Vec::new(),
-        skip_reading_prefix_cache: false,
-        no_write: false,
+        context: NewRequest {
+            home: 0,
+            prompt: vec![1, 2, 3, 4, 5],
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: false,
+            no_write: false,
+            chain: None,
+        },
         continues: false,
         import: Some(5),
-        chain: None,
     }));
     let out = settled(&mut s);
     let import = out
@@ -1134,7 +1140,7 @@ fn a_continuation_preempted_once_its_import_landed_resumes_and_completes() {
     assert!(!s.preemptible().contains(&RequestId(8)));
 
     // The import lands with the token the lender sampled: the request can be preempted now.
-    s.take(import.imported(vec![20]));
+    s.take(import.imported(vec![20], Vec::new()));
     let stale = settled(&mut s);
     assert!(s.preemptible().contains(&RequestId(8)));
     s.take(Input::Preempt {
@@ -1330,17 +1336,19 @@ fn computed_on(
 ) -> Vec<Output> {
     s.take(Input::Arrived(Arrival {
         request,
-        prompt: prompt.to_vec(),
         seed: 0,
         stop: stop(8),
-        home,
-        inputs: Vec::new(),
-        salt: Vec::new(),
-        skip_reading_prefix_cache: false,
-        no_write: false,
+        context: NewRequest {
+            home: home as usize,
+            prompt: prompt.to_vec(),
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: false,
+            no_write: false,
+            chain: None,
+        },
         continues: false,
         import: None,
-        chain: None,
     }));
     let out = settled(s);
     let _ = answer_next(s, out, prompt.len() as u32);
@@ -1793,17 +1801,19 @@ fn a_request_that_writes_nothing_publishes_nothing() {
         .expect("valid parameters");
         s.take(Input::Arrived(Arrival {
             request: RequestId(7),
-            prompt: vec![1, 2, 3, 4, 5],
             seed: 0,
             stop: stop(4),
-            home: 0,
-            inputs: Vec::new(),
-            salt: Vec::new(),
-            skip_reading_prefix_cache: false,
-            no_write,
+            context: NewRequest {
+                home: 0,
+                prompt: vec![1, 2, 3, 4, 5],
+                inputs: Vec::new(),
+                salt: Vec::new(),
+                skip_reading_prefix_cache: false,
+                no_write,
+                chain: None,
+            },
             continues: false,
             import: None,
-            chain: None,
         }));
         let out = settled(&mut s);
         let _ = answer_next(&mut s, out, 5);
@@ -2211,7 +2221,6 @@ fn pending_import_order_and_admission_gate() {
 
     let a = Arrival {
         request: RequestId(10),
-        prompt: vec![1, 2, 3, 4, 5],
         seed: 0,
         stop: Stop {
             max_tokens: 4,
@@ -2219,18 +2228,20 @@ fn pending_import_order_and_admission_gate() {
             ignore_eos: true,
             eos: Vec::new(),
         },
-        home: 0,
-        inputs: Vec::new(),
-        salt: Vec::new(),
-        skip_reading_prefix_cache: true,
-        no_write: false,
+        context: NewRequest {
+            home: 0,
+            prompt: vec![1, 2, 3, 4, 5],
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: true,
+            no_write: false,
+            chain: None,
+        },
         continues: false,
         import: Some(4),
-        chain: None,
     };
     let b = Arrival {
         request: RequestId(11),
-        prompt: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
         seed: 0,
         stop: Stop {
             max_tokens: 4,
@@ -2238,14 +2249,17 @@ fn pending_import_order_and_admission_gate() {
             ignore_eos: true,
             eos: Vec::new(),
         },
-        home: 0,
-        inputs: Vec::new(),
-        salt: Vec::new(),
-        skip_reading_prefix_cache: true,
-        no_write: false,
+        context: NewRequest {
+            home: 0,
+            prompt: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: true,
+            no_write: false,
+            chain: None,
+        },
         continues: false,
         import: Some(12),
-        chain: None,
     };
     s.take(Input::Arrived(a));
     let _ = settled(&mut s);

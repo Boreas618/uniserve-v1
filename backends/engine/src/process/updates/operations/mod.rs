@@ -397,14 +397,14 @@ pub(crate) fn shrink_for_limits(
         )?;
         binding.place_peers(head, Some(&groups))?;
         if let Some(info) = dual_info
-            && let Some((_, _, free_u, _)) = binding.dual_pool_units(&groups, number)?
+            && let Some(pool) = binding.dual_pool_units_versioned(&groups, number)?
         {
             let rw_region = if unsegmented {
                 number
             } else {
                 info.peer_region
             };
-            let _ = inbox.send(Message::PoolFree(rw_region, free_u));
+            let _ = inbox.send(Message::PoolFree(rw_region, pool.free_units, pool.version));
         }
         withdrawn.context("withdrawing the KV cache's tail segments")?;
     }

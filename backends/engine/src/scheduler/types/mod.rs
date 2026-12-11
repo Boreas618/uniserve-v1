@@ -17,7 +17,7 @@ use proto::request::{Event, MigrationCause, RequestId};
 use storage::QueuePair;
 use storage::runtime::{self, GroupId, OwnerId};
 
-use crate::batch::{BatchId, Capacity, ScheduleOutput};
+use crate::batch::{BatchId, Capacity, ErrorCode, ScheduleOutput};
 
 /// The executor of a scheduler's worker groups, as the scheduler drives it: the seam between the
 /// scheduler, which decides through the core's machines what each batch computes and which pages
@@ -119,12 +119,72 @@ impl fmt::Display for Fault {
 
 impl std::error::Error for Fault {}
 
+/// Where a batch failure originated within a worker group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureSource {
+    /// A specific rank within the group (global rank index).
+    Rank(u32),
+    /// Joining outputs or requests across ranks of the group detected divergence, cancellation,
+    /// or partial execution across ranks.
+    GroupJoin,
+    /// Batch submission failed before reaching a specific rank (for example unknown group or
+    /// unserved function).
+    Dispatch,
+}
+
+impl fmt::Display for FailureSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rank(rank) => write!(formatter, "rank {rank}"),
+            Self::GroupJoin => formatter.write_str("group join"),
+            Self::Dispatch => formatter.write_str("dispatch"),
+        }
+    }
+}
+
+/// Structured failure of a submitted batch carrying its source, protocol [`ErrorCode`], and
+/// whether the worker group is unsafe to serve further batches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchFailure {
+    /// Where the failure originated (offending rank, cross-rank join, or dispatch).
+    pub source: FailureSource,
+    /// Protocol classification matching `CallOutput::error_code`.
+    pub code: ErrorCode,
+    /// Whether this failure leaves the worker group unsafe to continue serving.
+    ///
+    /// True for any fatal error class, cancellation, device/state/transport/invariant failure, or
+    /// partial group execution where some ranks succeeded while others failed; false only when the
+    /// entire group consistently voided the batch before execution with a recoverable refusal.
+    pub fatal: bool,
+    /// Human-readable diagnostic message.
+    pub message: String,
+}
+
+impl BatchFailure {
+    /// Whether this failure leaves the worker group unsafe to serve further work.
+    pub const fn is_fatal(&self) -> bool {
+        self.fatal || self.code.fatal()
+    }
+}
+
+impl fmt::Display for BatchFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "batch failed ({}, {}): {}",
+            self.source, self.code, self.message
+        )
+    }
+}
+
 /// The engine's error: what ends a scheduler, fails a batch or refuses an operation.
 #[derive(Debug)]
 pub enum Error {
     /// The schedule faulted.
     Schedule(Fault),
-    /// The executor failed a batch or its group.
+    /// A submitted batch failed with structured source, error class, and fatality.
+    Batch(BatchFailure),
+    /// The executor failed a map, stamp, or control-plane invariant.
     Executor(String),
     /// The buffer pool or the queue pair broke the interface, or responded to a request the
     /// scheduler chose from its own counts with a refusal.
@@ -133,10 +193,22 @@ pub enum Error {
     InvalidRequest(String),
 }
 
+impl Error {
+    /// Whether this error leaves the scheduler or worker group unsafe to continue serving.
+    pub fn is_fatal(&self) -> bool {
+        match self {
+            Self::Batch(failure) => failure.is_fatal(),
+            Self::Schedule(_) | Self::Executor(_) | Self::Storage(_) => true,
+            Self::InvalidRequest(_) => false,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Schedule(fault) => write!(formatter, "the schedule faulted: {fault}"),
+            Self::Batch(failure) => failure.fmt(formatter),
             Self::Executor(message) => write!(formatter, "an executor failed: {message}"),
             Self::Storage(message) => write!(formatter, "the buffer pool failed: {message}"),
             Self::InvalidRequest(message) => write!(formatter, "invalid request: {message}"),
@@ -277,7 +349,12 @@ pub enum Output {
     /// Requests the engine to expand dual-arena region `target` by at least `units` units from
     /// its shared physical pool (`map_free` while unmapped pool segments remain, or shrinking
     /// `donor` via `Message::Bound` and migrating segments `donor -> target` once full).
-    ExpandArena { target: u8, donor: u8, units: u32 },
+    ExpandArena {
+        target: u8,
+        donor: u8,
+        units: u32,
+        flight_id: ExpandFlightId,
+    },
     /// Step-coalesced device/host cache presence delta emitted while multi-scheduler cache
     /// reporting is enabled (`Message::SetCacheReporting(true)`).
     CacheDelta(proto::request::wire::CacheDelta),
@@ -292,6 +369,16 @@ pub enum Output {
     DrainFailed(String),
     /// The scheduler stopped.
     Failed(Error),
+}
+
+/// Monotonic flight identifier distinguishing each [`Output::ExpandArena`] issuance so stale
+/// out-of-order `CancelExpand` receipts cannot cancel a newer expansion flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExpandFlightId {
+    /// Flight issued by the verified `DualExpandPolicy` state machine.
+    Policy(u64),
+    /// Epoch-private `kv_rw` quota-growth flight issued while sibling `kv_ro` is shared.
+    PrivateQuota(u64),
 }
 
 /// What a kernel generation's graphs bound a scheduler's steps to (`Message::SetGraphs`): the

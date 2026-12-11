@@ -1486,7 +1486,7 @@ impl Contexts {
         let salt = new_req.salt;
         let skip_reading_prefix_cache = new_req.skip_reading_prefix_cache;
         let no_write = new_req.no_write;
-        let given = new_req.given;
+        let given = new_req.chain;
         let ghost tokens = prompt@;
         let ghost rows = inputs@;
         if home >= self.shared.len() {

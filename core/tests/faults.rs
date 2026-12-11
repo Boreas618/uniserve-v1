@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use hlse_core::connections::{Connections, Input as ConnInput, Output as ConnOutput, recorded};
-use hlse_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
+use hlse_core::contexts::{
+    ContextDecl, Contexts, Input as CtxInput, Kind, NewRequest, Output as CtxOutput,
+};
 use hlse_core::decision::{Candidates, Pick};
 use hlse_core::device_storage::{
     DeviceStorage, Done as DsDone, GetMode, Input as DsInput, Output as DsOutput, ProcIdentity,
@@ -293,7 +295,7 @@ fn fault_injection_preserves_contexts_requests_connections_and_executor() {
         1,
         Key([1; 32]),
     );
-    ctx.take(CtxInput::AddRequest {
+    ctx.take(CtxInput::AddRequest(NewRequest {
         home: 0,
         prompt: vec![1, 2, 3, 4],
         inputs: Vec::new(),
@@ -301,7 +303,7 @@ fn fault_injection_preserves_contexts_requests_connections_and_executor() {
         skip_reading_prefix_cache: false,
         no_write: false,
         chain: None,
-    });
+    }));
     ctx.take(CtxInput::Admit { request: 0 });
     ctx.take(CtxInput::Pick {
         request: 0,
@@ -319,6 +321,7 @@ fn fault_injection_preserves_contexts_requests_connections_and_executor() {
     ctx.take(CtxInput::Commit {
         request: 0,
         snapshots: vec![],
+        adopted: Vec::new(),
     });
     while ctx.next().is_some() {}
     // Start an uncommitted step, run it on the device, and inject a fault.
@@ -564,7 +567,6 @@ fn serve(s: &mut Serving, input: ServInput) -> Vec<ServOutput> {
 fn arrival(request: RequestId, prompt: &[u32]) -> ServInput {
     ServInput::Arrived(Arrival {
         request,
-        prompt: prompt.to_vec(),
         seed: 0,
         stop: Stop {
             max_tokens: 16,
@@ -572,14 +574,17 @@ fn arrival(request: RequestId, prompt: &[u32]) -> ServInput {
             eos: Vec::new(),
             ignore_eos: false,
         },
-        home: 0,
-        inputs: Vec::new(),
-        salt: Vec::new(),
-        skip_reading_prefix_cache: false,
-        no_write: false,
+        context: NewRequest {
+            home: 0,
+            prompt: prompt.to_vec(),
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: false,
+            no_write: false,
+            chain: None,
+        },
         continues: false,
         import: None,
-        chain: None,
     })
 }
 

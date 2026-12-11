@@ -40,9 +40,15 @@ pub(super) proof fn lemma_forwarded(pre: Contexts, post: Contexts, slot: usize, 
 
 /// `Commit` of a request whose oldest step ran: below the length limit the step lands, its
 /// committed positions and record becoming the request's; at the limit the request ends.
-pub(super) proof fn lemma_committed(pre: Contexts, post: Contexts, slot: usize, snapshots: Seq<usize>)
+pub(super) proof fn lemma_committed(
+    pre: Contexts,
+    post: Contexts,
+    slot: usize,
+    snapshots: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
-        spec_commit(pre, post, slot, snapshots),
+        spec_commit(pre, post, slot, snapshots, adopted),
     ensures
         post.reqs@.len() == pre.reqs@.len(),
         forall|s: int| 0 <= s < pre.reqs@.len() && s != slot ==> #[trigger] post.reqs@[s] == pre.reqs@[s],
@@ -723,7 +729,7 @@ impl Serving {
 
         // `Contexts`: the oldest step ran on the device and lands.
         let mut held: Vec<(usize, usize)> = Vec::new();
-        let landed = self.land_row((slot, request, group), rows - 1, &tokens, &mut held, Ghost(pre));
+        let landed = self.land_row((slot, request, group), rows - 1, &tokens, Vec::new(), &mut held, Ghost(pre));
         proof {
             lemma_same_answers(pre, *self, Seq::empty());
         }
@@ -797,6 +803,7 @@ impl Serving {
         target: (usize, RequestId, GroupId),
         rows: usize,
         tokens: &Vec<Token>,
+        adopted: Vec<CellRange>,
         dropped: &mut Vec<(usize, usize)>,
         Ghost(pre): Ghost<Serving>,
     ) -> (res: Option<(usize, usize, bool)>)
@@ -874,14 +881,15 @@ impl Serving {
             copy_vec(&self.snapshots)
         };
         let ghost snapped = snapshots@;
-        self.contexts.take(CtxInput::Commit { request: slot, snapshots });
+        let ghost adopted_view = adopted@;
+        self.contexts.take(CtxInput::Commit { request: slot, snapshots, adopted });
         let ghost landed_c = self.contexts;
         let drained = self.drain_contexts(request, slot, group, rows, &mut none);
         *dropped = drained.dropped;
         let ghost com = *self;
         proof {
             if !spec_stutter(fwd.contexts, landed_c) {
-                lemma_committed(fwd.contexts, landed_c, slot, snapped);
+                lemma_committed(fwd.contexts, landed_c, slot, snapped, adopted_view);
             }
             lemma_ctx_frame(fwd, com, slot as int, request);
             lemma_frame_trans(pre, fwd, com, slot as int, request);

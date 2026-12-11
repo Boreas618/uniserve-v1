@@ -764,15 +764,17 @@ impl EpochLoop {
         }
     }
 
-    /// Handles a scheduler's proactive `Output::ExpandArena { target, donor, units }` on the
-    /// operations thread (off the scheduler and worker step loops): maps parked free-pool segments
-    /// or migrates freed tail segments across the dual-arena frontier in one batched VMM call.
+    /// Handles a scheduler's proactive `Output::ExpandArena { target, donor, units, flight_id }`
+    /// on the operations thread (off the scheduler and worker step loops): maps parked free-pool
+    /// segments or migrates freed tail segments across the dual-arena frontier in one batched VMM
+    /// call.
     pub(in crate::process) fn expand_arena(
         &mut self,
         scheduler: usize,
         target: u8,
         donor: u8,
         units: u32,
+        flight_id: crate::scheduler::ExpandFlightId,
     ) {
         let Some((engine, head)) = self
             .engine
@@ -800,9 +802,12 @@ impl EpochLoop {
                     &head,
                     &binding,
                     reclaim_active,
-                    target,
-                    donor,
-                    units,
+                    epoch::ExpandRequest {
+                        target,
+                        donor,
+                        units,
+                        flight_id,
+                    },
                 )
             },
             move |result, proc: &mut EpochLoop| {
@@ -812,7 +817,7 @@ impl EpochLoop {
                             "partial VMM unmap divergence during dual-arena expansion \
                              (target={target}, donor={donor}): {error:#}"
                         );
-                        tracing::error!(scheduler, target, donor, units, %reason);
+                        tracing::error!(scheduler, target, donor, units, ?flight_id, %reason);
                         proc.fail(
                             reason.clone(),
                             lifecycle::fault(proto::process::FaultKind::Release, reason, None),
@@ -823,6 +828,7 @@ impl EpochLoop {
                             target,
                             donor,
                             units,
+                            ?flight_id,
                             error = %format!("{error:#}"),
                             "dual-arena expansion failed"
                         );

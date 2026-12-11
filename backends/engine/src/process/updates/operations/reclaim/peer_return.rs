@@ -25,15 +25,13 @@ pub(super) fn sync_dual_pool_capacity(
     candidate: &ReclaimCandidate,
     peer_region: u8,
 ) -> Result<()> {
-    if let Some((_, _, free_units, _)) =
-        binding.dual_pool_units(&candidate.groups, candidate.number)?
-    {
+    if let Some(pool) = binding.dual_pool_units_versioned(&candidate.groups, candidate.number)? {
         let rw_region = if candidate.unsegmented {
             candidate.number
         } else {
             peer_region
         };
-        let _ = inbox.send(Message::PoolFree(rw_region, free_units));
+        let _ = inbox.send(Message::PoolFree(rw_region, pool.free_units, pool.version));
     }
     Ok(())
 }

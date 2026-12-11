@@ -1054,6 +1054,9 @@ pub struct Worker {
     /// the group's [`Watermark`].
     group: GroupId,
     rank: usize,
+    /// Deployment-wide global rank ordinal attributed to failures from this worker (may differ
+    /// from local watermark index `rank` on multi-host peer processes).
+    global_rank: u32,
     /// The number of the generation the worker started serving: what warm-up captures.
     first: u64,
     /// What the capture thread made ready, which the worker thread states as it installs it.
@@ -1252,6 +1255,7 @@ impl Worker {
             slot_device: AtomicI32::new(device.map_or(rank as i32, |d| d.0)),
             group,
             rank,
+            global_rank: u32::try_from(rank).unwrap_or(u32::MAX),
             first,
             readiness,
             queue,
@@ -1262,6 +1266,14 @@ impl Worker {
             on_abort: Mutex::new(Vec::new()),
             thread: Some(thread),
         })
+    }
+
+    /// Sets this worker's deployment-wide global rank ordinal (distinct from its local
+    /// [`Watermark`] slot on multi-host peer processes).
+    #[must_use]
+    pub(crate) fn with_global_rank(mut self, global_rank: u32) -> Self {
+        self.global_rank = global_rank;
+        self
     }
 
     /// The CUDA device this worker issues on, if it has one.
@@ -1302,6 +1314,11 @@ impl Worker {
     /// The rank's place among those that report to the group's [`Watermark`].
     pub(crate) fn rank(&self) -> usize {
         self.rank
+    }
+
+    /// This worker's deployment-wide global rank ordinal for cross-host failure attribution.
+    pub(crate) fn global_rank(&self) -> u32 {
+        self.global_rank
     }
 
     /// Phase 1 of queue shutdown: rejects new submissions, cancels pending/parked jobs, and

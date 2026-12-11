@@ -17,7 +17,9 @@ use std::num::NonZeroU32;
 
 use hlse_core::Machine as _;
 use hlse_core::connections::{Connections, Input as ConnInput, recorded};
-use hlse_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
+use hlse_core::contexts::{
+    ContextDecl, Contexts, Input as CtxInput, Kind, NewRequest, Output as CtxOutput,
+};
 use hlse_core::decision::Candidates;
 use hlse_core::device_storage::{
     DeviceStorage, Done as DsDone, Input as DsInput, Output as DsOutput,
@@ -178,7 +180,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
     );
 
     let prompt = vec![1, 2, 3, 4, 5];
-    ctxs.take(CtxInput::AddRequest {
+    ctxs.take(CtxInput::AddRequest(NewRequest {
         home: 0,
         prompt: prompt.clone(),
         inputs: Vec::new(),
@@ -186,7 +188,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         skip_reading_prefix_cache: false,
         no_write: false,
         chain: None,
-    });
+    }));
     let ctx_req = match ctxs.next() {
         Some(CtxOutput::Added { request }) => request,
         other => panic!("expected Added, got {other:?}"),
@@ -238,6 +240,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
     ctxs.take(CtxInput::Commit {
         request: ctx_req,
         snapshots: Vec::new(),
+        adopted: Vec::new(),
     });
     reqs.take(ReqInput::RankFinish {
         request: RequestId(1),
@@ -289,6 +292,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
     ctxs.take(CtxInput::Commit {
         request: ctx_req,
         snapshots: Vec::new(),
+        adopted: Vec::new(),
     });
     reqs.take(ReqInput::RankFinish {
         request: RequestId(1),

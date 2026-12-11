@@ -602,11 +602,7 @@ impl Scheduler {
                                 .shared_entry(group_idx, &digest)
                                 .and_then(|shared| shared.id)
                                 == Some(block)
-                                && self
-                                    .handoff
-                                    .adopted_holders
-                                    .effective_holder_count(contexts, group_idx, &key)
-                                    == 0;
+                                && contexts.holder_count(group_idx, &digest) == 0;
                             if still_unheld {
                                 reclaims_batch.push(block);
                                 reclaim_budget -= 1;
@@ -647,11 +643,7 @@ impl Scheduler {
                             .shared_entry(group_idx, &digest)
                             .and_then(|shared| shared.id)
                             == Some(block)
-                            && self
-                                .handoff
-                                .adopted_holders
-                                .effective_holder_count(contexts, group_idx, &key)
-                                == 0
+                            && contexts.holder_count(group_idx, &digest) == 0
                             && !contexts.has_tier_block(&digest);
                         if !still_live_unheld {
                             continue;

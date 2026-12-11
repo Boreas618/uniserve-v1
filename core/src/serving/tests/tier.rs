@@ -156,17 +156,19 @@ fn serving_listed_budgeted_resumes_only_at_completion_and_handles_cancel() {
     // Trigger an initial List via Arrival::continues = true (asks pool for catalogue before admit).
     s.take(Input::Arrived(Arrival {
         request: RequestId(1),
-        prompt: prompt.to_vec(),
         seed: 0,
         stop: stop(2),
-        home: 0,
-        inputs: Vec::new(),
-        salt: Vec::new(),
-        skip_reading_prefix_cache: false,
-        no_write: false,
+        context: NewRequest {
+            home: 0,
+            prompt: prompt.to_vec(),
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: false,
+            no_write: false,
+            chain: None,
+        },
         continues: true,
         import: None,
-        chain: None,
     }));
     let list = settled(&mut s)
         .into_iter()
@@ -201,17 +203,19 @@ fn serving_listed_budgeted_resumes_only_at_completion_and_handles_cancel() {
     // Now test interleaved cancel while a second Listed is pending: no panic, no re-admit.
     s.take(Input::Arrived(Arrival {
         request: RequestId(2),
-        prompt: prompt.to_vec(),
         seed: 0,
         stop: stop(2),
-        home: 0,
-        inputs: Vec::new(),
-        salt: Vec::new(),
-        skip_reading_prefix_cache: false,
-        no_write: false,
+        context: NewRequest {
+            home: 0,
+            prompt: prompt.to_vec(),
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: false,
+            no_write: false,
+            chain: None,
+        },
         continues: true,
         import: None,
-        chain: None,
     }));
     let list2 = settled(&mut s)
         .into_iter()

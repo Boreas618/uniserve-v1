@@ -194,6 +194,10 @@ struct StorageClientInner {
     /// explicit `reserve_sanitizer` calls route over the exact same Storage Server connection
     /// (`WindowOwner`) as private VMM deltas and `MeasuredWindow` settlements.
     sanitizer_accounting: Mutex<BTreeMap<DeviceId, Weak<SanitizerAccounting>>>,
+    /// Monotonic version clock serializing dual-arena session-count observations
+    /// (`dual_region_states_versioned`) so concurrent RPC callers cannot stamp an older session
+    /// count with a newer mirror version.
+    dual_sessions_seq: Mutex<u64>,
 }
 
 /// Fast local bookkeeping held beside the full-duplex transport; NEVER locked across RPCs.
@@ -366,6 +370,7 @@ impl StorageClient {
                 buffers,
                 cancel: context.cancel,
                 sanitizer_accounting: Mutex::new(BTreeMap::new()),
+                dual_sessions_seq: Mutex::new(0),
             }),
         })
     }

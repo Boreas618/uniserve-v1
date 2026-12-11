@@ -16,7 +16,9 @@ use hlse_core::machine::{Machine, drain};
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 use hlse_core::requests::Stop;
 use hlse_core::scheduler::Budget;
-use hlse_core::serving::{Arrival, Input, Launch, Output, RowOutcome, Serving, ServingConfig};
+use hlse_core::serving::{
+    Arrival, Input, Launch, NewRequest, Output, RowOutcome, Serving, ServingConfig,
+};
 
 fn make_serving() -> Serving {
     let budget = Budget {
@@ -66,17 +68,19 @@ impl WaveRig {
             let group = idx as u32;
             rig.serving.take(Input::Arrived(Arrival {
                 request: rid,
-                prompt: vec![req as u32, req as u32 + 10, req as u32 + 20, req as u32 + 30],
                 seed: 0,
                 stop: stop_spec(),
-                home: group,
-                inputs: Vec::new(),
-                salt: Vec::new(),
-                skip_reading_prefix_cache: false,
-                no_write: false,
+                context: NewRequest {
+                    home: group as usize,
+                    prompt: vec![req as u32, req as u32 + 10, req as u32 + 20, req as u32 + 30],
+                    inputs: Vec::new(),
+                    salt: Vec::new(),
+                    skip_reading_prefix_cache: false,
+                    no_write: false,
+                    chain: None,
+                },
                 continues: false,
                 import: None,
-                chain: None,
             }));
             let out = drain(&mut rig.serving);
             rig.answer_next(out, 4);

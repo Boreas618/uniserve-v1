@@ -102,15 +102,25 @@ impl Machine for Contexts {
     /// changes nothing but the output queue).
     open spec fn spec_step(pre: Self, post: Self, input: Input) -> bool {
         spec_stutter(pre, post) || match input {
-            Input::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache, no_write, .. } =>
-                spec_add_request(pre, post, home, prompt@, inputs@, salt@, skip_reading_prefix_cache, no_write),
+            Input::AddRequest(req) => spec_add_request(
+                pre,
+                post,
+                req.home,
+                req.prompt@,
+                req.inputs@,
+                req.salt@,
+                req.skip_reading_prefix_cache,
+                req.no_write,
+            ),
             Input::Admit { request } => spec_admit(pre, post, request),
             Input::Pick { request, bound } => spec_pick(pre, post, request, bound),
             Input::Import { request, through } => spec_import(pre, post, request, through),
             Input::Placed { request, through } => spec_placed(pre, post, request, through),
             Input::Short { request } => spec_short(pre, post, request),
             Input::Forward { request, tokens } => spec_forward(pre, post, request, tokens@),
-            Input::Commit { request, snapshots } => spec_commit(pre, post, request, snapshots@),
+            Input::Commit { request, snapshots, adopted } => {
+                spec_commit(pre, post, request, snapshots@, adopted@)
+            },
             Input::Discard { request } => spec_discard(pre, post, request),
             Input::Withdraw { request } => spec_withdraw(pre, post, request),
             Input::KeepTail { request } => spec_keep_tail(pre, post, request),
@@ -136,23 +146,16 @@ impl Machine for Contexts {
     {
         let ghost input_spec = input;
         match input {
-            Input::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache, no_write, chain } =>
-                self.add_request(NewRequest {
-                    home,
-                    prompt,
-                    inputs,
-                    salt,
-                    skip_reading_prefix_cache,
-                    no_write,
-                    given: chain,
-                }),
+            Input::AddRequest(req) => self.add_request(req),
             Input::Admit { request } => self.admit(request),
             Input::Pick { request, bound } => self.pick(request, bound),
             Input::Import { request, through } => self.import(request, through),
             Input::Placed { request, through } => self.placed(request, through),
             Input::Short { request } => self.short(request),
             Input::Forward { request, tokens } => self.forward(request, tokens),
-            Input::Commit { request, snapshots } => self.commit(request, snapshots),
+            Input::Commit { request, snapshots, adopted } => {
+                self.commit(request, snapshots, adopted)
+            },
             Input::Discard { request } => self.discard(request),
             Input::Withdraw { request } => self.withdraw(request),
             Input::KeepTail { request } => self.keep_tail(request),

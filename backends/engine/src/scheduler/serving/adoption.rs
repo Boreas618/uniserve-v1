@@ -67,7 +67,7 @@ impl Scheduler {
                     .arenas
                     .region_sessions
                     .get(&in_place_arena)
-                    .is_some_and(|&sessions| sessions <= 1)
+                    .is_some_and(|&(sessions, _)| sessions <= 1)
                 {
                     return true;
                 }

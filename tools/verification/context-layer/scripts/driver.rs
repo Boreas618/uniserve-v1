@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hlse_core::contexts::{
-    BlockKey, Cell, ContextDecl, Contexts, Input, KeyForm, Kind, Output, RequestState, Token,
+    BlockKey, Cell, CellRange, ContextDecl, Contexts, Input, KeyForm, Kind, NewRequest, Output,
+    RequestState, Token,
 };
 use hlse_core::key::{Digest, Key, page_key};
 use hlse_core::machine::{Machine, drain};
@@ -496,11 +497,17 @@ impl Driver {
         }
     }
 
-    /// The expected outcome of TLA `Commit(r)`: the snapshots the TLA step took, the
-    /// `Committed` output, the keys of the cells it publishes, and whether a window dropped a
-    /// cell. Recomputes TLA's `Commit` over the pre-state and checks the table it gives against
-    /// the post-state's.
-    fn commit(&self, pre: &TState, post: &TState, r: usize, ctx: &str) -> (Vec<usize>, Output, Vec<(usize, usize, TKey)>, bool, bool, bool) {
+    /// The expected outcome of TLA `Commit(r)`: the snapshots and adopted duplicates the TLA step
+    /// took, the `Committed` output, the keys of the cells it publishes, and whether a window
+    /// dropped a cell. Recomputes TLA's `Commit` over the pre-state and checks the table it gives
+    /// against the post-state's.
+    fn commit(
+        &self,
+        pre: &TState,
+        post: &TState,
+        r: usize,
+        ctx: &str,
+    ) -> (Vec<usize>, Vec<CellRange>, Output, Vec<(usize, usize, TKey)>, bool, bool, bool) {
         let b = self.b as i64;
         let nc = self.decls.len();
         let ni = self.ni();
@@ -582,6 +589,34 @@ impl Driver {
             }
         }
 
+        // Duplicate filled blocks that TLA adopted onto the group's shared block in place.
+        let mut adopted: Vec<CellRange> = Vec::new();
+        let mut adopted_cells: BTreeSet<(usize, usize)> = BTreeSet::new();
+        if !done {
+            for c in 0..nc {
+                for k in 0..ni {
+                    if full(c, k) {
+                        let key = pub_key(c, k);
+                        if pre.has(g, &key) && post.tab[r][c][k] == TCell::Ref(key) {
+                            adopted_cells.insert((c, k));
+                            if let Some(last) = adopted.last_mut()
+                                && last.context == c
+                                && last.end == k
+                            {
+                                last.end = k + 1;
+                            } else {
+                                adopted.push(CellRange {
+                                    context: c,
+                                    start: k,
+                                    end: k + 1,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // The cells TLA gives the request when it does not end.
         let mut table: Vec<Vec<TCell>> = pre.tab[r].clone();
         for c in 0..nc {
@@ -590,7 +625,9 @@ impl Driver {
                     TCell::Ref(snap_key(c))
                 } else if append(c) && (dropped(c, k) || unheld(c, k)) {
                     TCell::None
-                } else if full(c, k) && !pre.has(g, &pub_key(c, k)) {
+                } else if full(c, k)
+                    && (!pre.has(g, &pub_key(c, k)) || adopted_cells.contains(&(c, k)))
+                {
                     TCell::Ref(pub_key(c, k))
                 } else {
                     cell(c, k).clone()
@@ -664,7 +701,7 @@ impl Driver {
             snaps.clone()
         };
         let drafts = boundary == 0 && (s.top / self.b) * self.b > s.base && (0..nc).any(|c| !append(c));
-        (listed, out, published, window, drafts, duplicated)
+        (listed, adopted, out, published, window, drafts, duplicated)
     }
 
     /// The reach of request `r` admitted at `e` in `pre`, from the group's shared keys: the
@@ -794,14 +831,23 @@ impl Driver {
             }
             "Commit" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
-                let (snapshots, want, keys, window, drafts, duplicated) = self.commit(pre, post, r, ctx);
+                let (snapshots, adopted, want, keys, window, drafts, duplicated) =
+                    self.commit(pre, post, r, ctx);
                 let snapped = matches!(&want, Output::Committed { published, .. }
                     if published.iter().any(|(c, _, _)| self.decls[*c].kind == Kind::Overwrite));
                 self.note("draftBoundary", drafts);
                 let s0 = &pre.steps[r][0];
                 self.note("rejected", s0.top > pre.rec[r].len() && s0.m < s0.top);
                 self.note("window", window);
-                let got = self.expect(Input::Commit { request: s, snapshots }, vec![want], ctx);
+                let got = self.expect(
+                    Input::Commit {
+                        request: s,
+                        snapshots,
+                        adopted,
+                    },
+                    vec![want],
+                    ctx,
+                );
                 let Output::Committed { published, released, dropped, done, .. } = &got[0] else { unreachable!() };
                 self.note("published", !published.is_empty());
                 self.note("deduplicated", duplicated);
@@ -901,7 +947,15 @@ impl Driver {
                     .find(|&i| self.m.requests()[i].state == RequestState::Free)
                     .unwrap_or_else(|| panic!("{ctx}: no free Rust slot"));
                 self.expect(
-                    Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache, no_write, chain: None },
+                    Input::AddRequest(NewRequest {
+                        home,
+                        prompt,
+                        inputs: Vec::new(),
+                        salt,
+                        skip_reading_prefix_cache,
+                        no_write,
+                        chain: None,
+                    }),
                     vec![Output::Added { request: s2 }],
                     ctx,
                 );
@@ -1060,7 +1114,15 @@ impl TraceReplay for ContextsReplay<'_> {
             let skip_reading_prefix_cache = d.skips[r];
             let no_write = d.no_writes[r];
             d.expect(
-                Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache, no_write, chain: None },
+                Input::AddRequest(NewRequest {
+                    home,
+                    prompt,
+                    inputs: Vec::new(),
+                    salt,
+                    skip_reading_prefix_cache,
+                    no_write,
+                    chain: None,
+                }),
                 vec![Output::Added { request: r }],
                 init_ctx,
             );

@@ -89,6 +89,7 @@ struct TraceState {
     pool: DualPool,
     policy: DualExpandPolicy,
     next_id: u64,
+    mirror_version: u64,
     cap: usize,
     ro_reclaimable: bool,
     resizing: bool,
@@ -130,6 +131,7 @@ impl TraceState {
             rw_mapped: rw_init * POLICY_SCALE,
             ro_mapped: POLICY_SCALE,
             pool_units: (1 + rw_init) * POLICY_SCALE,
+            quantum_units: 1,
         });
         let out = drain_policy(&mut policy);
         assert!(out.is_empty(), "RegisterPair unexpectedly emitted {out:?}");
@@ -138,6 +140,7 @@ impl TraceState {
             pool,
             policy,
             next_id,
+            mirror_version: 0,
             cap,
             ro_reclaimable: false,
             resizing: false,
@@ -149,6 +152,11 @@ impl TraceState {
             total_len_prev: 1 + rw_init,
             flight_active: None,
         }
+    }
+
+    fn next_version(&mut self) -> u64 {
+        self.mirror_version += 1;
+        self.mirror_version
     }
 
     fn sync_policy_geometry(&mut self) {
@@ -172,9 +180,11 @@ impl TraceState {
                 given_units: self.rw_len_prev * POLICY_SCALE,
             });
             let _ = drain_policy(&mut self.policy);
+            let version = self.next_version();
             self.policy.take(ExpandInput::SetPoolCapacity {
                 rw_arena: RW_ARENA,
                 pool_units: total_u,
+                version,
             });
             let _ = drain_policy(&mut self.policy);
             self.ro_len_prev = self.pool.ro_held() as u32;
@@ -272,7 +282,7 @@ fn check_state(
                     rule: ExpandRule::Draining
                 }]
             );
-        } else if !st.resizing && !st.bounded && st.policy.free_units(RW_ARENA) == 0 {
+        } else if !st.resizing && !st.bounded && st.policy.free_units(RW_ARENA) == Some(0) {
             if st.sessions > 1 && st.pool.ro_held() > 0 {
                 let mut probe = st.policy.clone();
                 probe.take(ExpandInput::RequestExpand {
@@ -480,9 +490,11 @@ fn main() {
                     "SetSessions" => {
                         let n: u32 = arg1.parse().expect("sessions");
                         st.sessions = n;
+                        let version = st.next_version();
                         st.policy.take(ExpandInput::SetSessions {
                             arena: RO_ARENA,
                             sessions: n,
+                            version,
                         });
                         assert!(drain_policy(&mut st.policy).is_empty());
                         if n > 1 {
@@ -584,9 +596,11 @@ fn main() {
                                 given_units: 0,
                             });
                             assert!(drain_policy(&mut st.policy).is_empty());
+                            let version = st.next_version();
                             st.policy.take(ExpandInput::SetPoolCapacity {
                                 rw_arena: RW_ARENA,
                                 pool_units: st.total_len_prev * POLICY_SCALE,
+                                version,
                             });
                             assert!(drain_policy(&mut st.policy).is_empty());
                         } else {

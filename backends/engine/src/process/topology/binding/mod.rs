@@ -89,6 +89,7 @@ mod models;
 mod segments;
 
 pub(crate) use self::experts::WeightsUpdated;
+pub(crate) use self::segments::DualPoolSnapshot;
 #[cfg(test)]
 pub(crate) use self::segments::compute_temporary_host_table_parts;
 
@@ -436,6 +437,11 @@ pub(crate) struct WeightBinding {
     /// portable mapping/registration per `(deployment, region, part)` and dead slots prune cleanly
     /// on [`Self::detach_temporary_host_parts`].
     switch_host_parts: Arc<crate::storage::pool::host_pages::HostParts>,
+    /// Strictly monotonic mirror-snapshot sequence serializing dual-arena pool observations and
+    /// VMM transitions (`dual_pool_units_versioned`, `map_free_segments_versioned`,
+    /// `migrate_dual_segments_versioned`) so out-of-order messages cannot overwrite newer
+    /// scheduler mirror state.
+    dual_mirror_seq: Mutex<u64>,
 }
 
 /// An expert redistribution between its pairing and its commit.
@@ -638,6 +644,7 @@ impl WeightBinding {
             ledger,
             switch_host_parts: crate::process::control::host::EpochContext::current()
                 .shared_host_parts(),
+            dual_mirror_seq: Mutex::new(0),
         }
     }
 
