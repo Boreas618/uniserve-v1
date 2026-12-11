@@ -17,9 +17,12 @@ pub(super) enum ReleasedItem {
 
 /// Already-unmapped physical handles detached from a [`super::DualMapping`].
 ///
-/// Calling [`Self::release`] runs `cuMemRelease` outside the mapping mutex so concurrent decode
-/// and transfer threads are never blocked on physical handle release. Dropping a non-empty batch
-/// without calling [`Self::release`] still releases every handle cleanly.
+/// Calling [`Self::release`] extracts uniquely owned physical handles in pure CPU code (dropping
+/// shared slab `Arc` clones immediately so `SlabPool` refcounts stay exact) and defers every
+/// `cuMemRelease` call asynchronously onto the `cuda-reclaim` background thread so calling and
+/// inference threads never invoke the CUDA driver during handle teardown. Dropping a non-empty
+/// batch without calling [`Self::release`] uses the same asynchronous deferral path so `Drop`
+/// never executes `cuMemRelease` on the calling thread.
 pub struct ReleasedSegments {
     pub(super) device: DeviceId,
     pub(super) unmap_result: Result<()>,
@@ -35,60 +38,88 @@ impl ReleasedSegments {
         }
     }
 
-    /// Runs `cuMemRelease` on every detached handle under `driver_gate::enter_driver_op` and drops
-    /// each private reservation strictly after its handle returns to the driver.
+    /// Extracts detached physical handles on the calling thread (zero CUDA driver calls) and
+    /// queues `cuMemRelease` + private-reservation teardown asynchronously onto `cuda-reclaim`.
+    ///
+    /// Returns the synchronous unmap status; any asynchronous `cuMemRelease` failure is recorded
+    /// explicitly in `reclaim` and surfaced by [`reclaim::flush`].
     pub fn release(mut self) -> Result<()> {
-        self.release_in_place()
+        self.defer_release()
     }
 
-    fn release_in_place(&mut self) -> Result<()> {
-        let mut result = std::mem::replace(&mut self.unmap_result, Ok(()));
+    fn defer_release(&mut self) -> Result<()> {
+        self.defer_release_with(|device, raw_handles, reservations| {
+            reclaim::defer(move || release_handles_on_reclaimer(device, raw_handles, reservations));
+        })
+    }
+
+    fn defer_release_with(
+        &mut self,
+        schedule: impl FnOnce(DeviceId, Vec<(u64, usize)>, Vec<crate::private::PrivateReservation>),
+    ) -> Result<()> {
+        let result = std::mem::replace(&mut self.unmap_result, Ok(()));
         let items = std::mem::take(&mut self.items);
         if items.is_empty() || reclaim::discarding() {
             return result;
         }
-        let driver = match driver() {
-            Ok(driver) => driver,
-            Err(error) => return result.and(Err(error)),
-        };
 
         let mut raw_handles: Vec<(u64, usize)> = Vec::with_capacity(items.len());
         let mut reservations = Vec::with_capacity(items.len());
         for item in items {
             extract_release_handles(item, &mut raw_handles, &mut reservations);
         }
+        if raw_handles.is_empty() {
+            drop(reservations);
+            return result;
+        }
 
-        let mut released_created = 0_usize;
-        for (raw, created_bytes) in raw_handles {
-            if reclaim::discarding() {
-                break;
-            }
-            let released = {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
-                // SAFETY: caller detached the sole remaining handle reference after all
-                // virtual mappings were unmapped.
-                driver.check(unsafe { driver.mem_release(raw) }, "cuMemRelease")
-            };
-            if released.is_ok() && created_bytes > 0 {
-                released_created = released_created.saturating_add(created_bytes);
-            }
-            result = result.and(released);
-        }
-        if released_created > 0 {
-            count_created(self.device, released_created, false);
-        }
-        // Drop reservations strictly after `cuMemRelease` completes and outside `driver_gate`
-        // so `Item::Private` lowers only once physical HBM has returned to the driver.
-        drop(reservations);
+        schedule(self.device, raw_handles, reservations);
         result
     }
 }
 
+/// Runs `cuMemRelease` on every uniquely owned detached handle on the `cuda-reclaim` thread under
+/// `driver_gate::enter_driver_op`, updates `created_bytes`, and drops private reservations
+/// strictly after physical HBM returns to the driver.
+fn release_handles_on_reclaimer(
+    device: DeviceId,
+    raw_handles: Vec<(u64, usize)>,
+    reservations: Vec<crate::private::PrivateReservation>,
+) -> Result<()> {
+    if raw_handles.is_empty() || reclaim::discarding() {
+        drop(reservations);
+        return Ok(());
+    }
+    let driver = driver()?;
+    let mut result = Ok(());
+    let mut released_created = 0_usize;
+    for (raw, created_bytes) in raw_handles {
+        if reclaim::discarding() {
+            break;
+        }
+        let released = {
+            let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+            // SAFETY: caller detached the sole remaining handle reference after all
+            // virtual mappings were unmapped.
+            driver.check(unsafe { driver.mem_release(raw) }, "cuMemRelease")
+        };
+        if released.is_ok() && created_bytes > 0 {
+            released_created = released_created.saturating_add(created_bytes);
+        }
+        result = result.and(released);
+    }
+    if released_created > 0 {
+        count_created(device, released_created, false);
+    }
+    // Drop reservations strictly after `cuMemRelease` completes and outside `driver_gate`
+    // so `Item::Private` lowers only once physical HBM has returned to the driver.
+    drop(reservations);
+    result
+}
+
 impl Drop for ReleasedSegments {
     fn drop(&mut self) {
-        if !self.items.is_empty() {
-            let _ = self.release_in_place();
-        }
+        let _ = self.defer_release();
     }
 }
 
@@ -217,5 +248,84 @@ mod tests {
             &mut reservations,
         );
         assert_eq!(raw_handles, vec![(0x1111, 0)]);
+    }
+
+    #[test]
+    fn shared_arc_release_skips_defer_and_unique_handle_defers_off_calling_thread() {
+        // Shared slab handle: `Arc::into_inner` yields `None`, so `defer_release_with` never
+        // schedules a background `cuMemRelease` and drops the mapping's `Arc` clone immediately.
+        // SAFETY: synthetic dummy handle used only to verify `Arc` refcount behavior without CUDA.
+        let shared = Arc::new(unsafe { OwnedAllocationHandle::from_raw(0x2222) });
+        let mut batch = ReleasedSegments {
+            device: DeviceId(0),
+            unmap_result: Ok(()),
+            items: vec![ReleasedItem::Dual {
+                backing: SegmentBacking::Owned(Arc::clone(&shared)),
+                reservation: None,
+            }],
+        };
+        let mut scheduled = false;
+        batch
+            .defer_release_with(|_, _, _| {
+                scheduled = true;
+            })
+            .unwrap();
+        assert!(
+            !scheduled,
+            "shared slab handles must not schedule cuMemRelease"
+        );
+        assert_eq!(Arc::strong_count(&shared), 1);
+        let _ = Arc::into_inner(shared).unwrap().into_raw();
+
+        // Unique handle: `defer_release_with` extracts the raw handle synchronously and hands it
+        // to the asynchronous reclaim scheduler without invoking any CUDA driver call inline.
+        // SAFETY: synthetic dummy handle passed to a test closure that never invokes CUDA.
+        let unique = Arc::new(unsafe { OwnedAllocationHandle::from_raw(0x3333) });
+        let mut batch = ReleasedSegments {
+            device: DeviceId(2),
+            unmap_result: Ok(()),
+            items: vec![ReleasedItem::Dual {
+                backing: SegmentBacking::Owned(unique),
+                reservation: None,
+            }],
+        };
+        let mut deferred: Option<(DeviceId, Vec<(u64, usize)>)> = None;
+        batch
+            .defer_release_with(|device, handles, _reservations| {
+                deferred = Some((device, handles));
+            })
+            .unwrap();
+        assert_eq!(deferred, Some((DeviceId(2), vec![(0x3333, 0)])));
+
+        // Verify `reclaim::defer` runs the scheduled release strictly on the background
+        // `cuda-reclaim` thread rather than on the calling thread.
+        let caller_tid = std::thread::current().id();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        // SAFETY: synthetic dummy handle inspected in a test closure without invoking CUDA.
+        let unique_async = Arc::new(unsafe { OwnedAllocationHandle::from_raw(0x4444) });
+        let mut async_batch = ReleasedSegments {
+            device: DeviceId(0),
+            unmap_result: Ok(()),
+            items: vec![ReleasedItem::Dual {
+                backing: SegmentBacking::Owned(unique_async),
+                reservation: None,
+            }],
+        };
+        async_batch
+            .defer_release_with(move |_device, handles, _reservations| {
+                reclaim::defer(move || {
+                    let _ = tx.send((std::thread::current().id(), handles));
+                    Ok(())
+                });
+            })
+            .unwrap();
+        let (worker_tid, handles) = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("deferred release must execute on background reclaimer thread");
+        assert_ne!(
+            worker_tid, caller_tid,
+            "physical handle release must execute off the calling/inference thread"
+        );
+        assert_eq!(handles, vec![(0x4444, 0)]);
     }
 }
