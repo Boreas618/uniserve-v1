@@ -268,6 +268,9 @@ pub struct Arrival {
 pub enum End {
     /// A committed token met one of the request's stop facts.
     Stopped,
+    /// A row completed the request without committing generated tokens (for example, the final
+    /// call of a media request, which produces an artifact rather than tokens).
+    Completed,
     /// The record reached the length limit.
     Length,
     /// The client cancelled the request.
@@ -301,6 +304,9 @@ pub enum RowOutcome {
     /// The row computed: the tokens it committed past the record (empty for a prompt chunk that
     /// ends before the prompt does), with the model's named outputs for them.
     Done { tokens: Vec<Token>, named: BTreeMap<String, Vec<u8>> },
+    /// The row completed the request without committing generated tokens (for example, the final
+    /// call of a media request, which produces an artifact rather than tokens).
+    Completed,
     /// The row failed; the request ends.
     Failed,
 }

@@ -175,10 +175,62 @@ def _eight_rank_layout(
     }
 
 
+def _split_four_rank_layout() -> tuple[list[int], dict[str, Any]]:
+    """Four-GPU single-group layout placing blocks on disjoint rank subsets:
+    TP2 text encoder on ranks 0-1, audio decoder on rank 0, temporal-unit
+    video decoder on ranks 2-3, and Ulysses-4 denoiser across all four ranks.
+    """  # noqa: D205
+    # Permute adjacent device pairs without splitting any pair so TP2 on
+    # ranks 0-1 stays within one peer-accessible pair.
+    return [2, 3, 0, 1], {
+        "transformer": {
+            "ranks": [0, 1, 2, 3],
+            "parallel_config": {
+                "sequence_parallel": {"kind": "ulysses", "ulysses_degree": 4}
+            },
+        },
+        "text_encoder": {
+            "ranks": [0, 1],
+            "parallel_config": {"tensor_parallel_size": 2},
+        },
+        "video_decoder": {
+            "ranks": [2, 3],
+            "parallel_config": {"distribution": "temporal_units"},
+        },
+        "audio_decoder": {"ranks": [0]},
+    }
+
+
+def _split_eight_rank_layout(
+    parallel_config: dict[str, Any],
+) -> tuple[list[int], dict[str, Any]]:
+    """Eight-GPU two-host single-group layout placing text encoder (TP4) and
+    audio decoder exclusively on host 0 (ranks 0-3), video decoder exclusively
+    on host 1 (ranks 4-7), and the denoiser across all eight ranks so prompt
+    features, audio PCM, and latents cross hosts inside the worker group.
+    """  # noqa: D205
+    return list(range(8)), {
+        "transformer": {
+            "ranks": EIGHT_RANK_DENOISER_RANKS,
+            "parallel_config": parallel_config,
+        },
+        "text_encoder": {
+            "ranks": [0, 1, 2, 3],
+            "parallel_config": {"tensor_parallel_size": 4},
+        },
+        "video_decoder": {
+            "ranks": [4, 5, 6, 7],
+            "parallel_config": {"distribution": "temporal_units"},
+        },
+        "audio_decoder": {"ranks": [0]},
+    }
+
+
 #: Every layout of one host's four GPUs, by name.
 ONE_HOST_LAYOUTS = {
     "local": _sequence_layout(1),
     "ulysses4": _sequence_layout(4),
+    "ulysses4-split": _split_four_rank_layout(),
     **{
         name: _four_rank_layout(config)
         for name, config in FOUR_RANK_PARALLEL_CONFIGS.items()
@@ -187,50 +239,43 @@ ONE_HOST_LAYOUTS = {
 
 #: Every layout of two hosts' four GPUs each, by name.
 TWO_HOST_LAYOUTS = {
-    name: _eight_rank_layout(config)
-    for name, config in EIGHT_RANK_PARALLEL_CONFIGS.items()
+    **{
+        name: _eight_rank_layout(config)
+        for name, config in EIGHT_RANK_PARALLEL_CONFIGS.items()
+    },
+    "tensor2_ulysses4-split": _split_eight_rank_layout(
+        EIGHT_RANK_PARALLEL_CONFIGS["tensor2_ulysses4"]
+    ),
 }
 
 
 def _workers(
     devices: list[int],
     blocks: dict[str, Any],
-    grouping: str,
     place: Callable[[int], str],
 ) -> list[dict[str, Any]]:
-    """The worker groups of a layout: its `blocks`, the blocks MiniMax-H3
-    declares, whose ranks reach `devices` by index, in one group (``whole``)
-    or a group per block (``split``), each group's ranks on the devices
-    `place` names.
+    """The single serving worker group of a layout: every block MiniMax-H3
+    declares, whose ranks reach `devices` by index on the devices `place`
+    names. Disjoint block ranks within the group transfer intermediate buffers
+    over the group communicator.
     """  # noqa: D205
-    blocks = dict(blocks)
-    groups = {
-        "whole": [tuple(blocks)],
-        "split": [(name,) for name in blocks],
-    }[grouping]
-    workers = []
-    for names in groups:
-        members = sorted(
-            {rank for name in names for rank in blocks[name]["ranks"]}
-        )
-        workers.append(
-            {
-                "id": names[0],
-                "ranks": [place(devices[rank]) for rank in members],
-                "queue_depth": 6,
-                "blocks": {
-                    name: {
-                        "ranks": [
-                            members.index(rank)
-                            for rank in blocks[name]["ranks"]
-                        ],
-                        **blocks[name].get("parallel_config", {}),
-                    }
-                    for name in names
-                },
-            }
-        )
-    return workers
+    members = sorted(
+        {rank for block in blocks.values() for rank in block["ranks"]}
+    )
+    return [
+        {
+            "id": "model",
+            "ranks": [place(devices[rank]) for rank in members],
+            "queue_depth": 6,
+            "blocks": {
+                name: {
+                    "ranks": [members.index(rank) for rank in block["ranks"]],
+                    **block.get("parallel_config", {}),
+                }
+                for name, block in blocks.items()
+            },
+        }
+    ]
 
 
 def _options(
@@ -351,24 +396,24 @@ def _exercise(
             )
 
 
-# A worker group per block carries every product edge between groups. The
-# Ulysses-4 deployment admits one request: the worker's two state slots
-# follow its queue depth, not the number of admitted requests, so one
-# admitted request still leaves two. The whole denoiser on one device is
+# Disjoint block placement (`ulysses4-split`) places the text encoder, audio
+# decoder, and video decoder on non-overlapping rank subsets inside one worker
+# group, exercising intra-group buffer transfers beside cancellation slot
+# reuse. The Ulysses-4 split deployment admits one request: the worker's two
+# state slots follow its queue depth, not the number of admitted requests, so
+# one admitted request still leaves two. The whole denoiser on one device is
 # served at the short shape alone: its long shape's activation working set
 # does not fit beside it on one device.
 @pytest.mark.gpus(HOST_GPUS)
 @pytest.mark.parametrize(
-    ("layout", "grouping", "max_running_requests", "shapes"),
+    ("layout", "max_running_requests", "shapes"),
     [
-        pytest.param("local", "whole", 2, (SHORT,), id="local-whole"),
+        pytest.param("local", 2, (SHORT,), id="local-whole"),
         *(
-            pytest.param(name, "whole", 2, (SHORT, LONG), id=f"{name}-whole")
+            pytest.param(name, 2, (SHORT, LONG), id=f"{name}-whole")
             for name in FOUR_RANK_PARALLEL_CONFIGS
         ),
-        pytest.param(
-            "ulysses4", "split", 1, (SHORT, LONG), id="ulysses4-split"
-        ),
+        pytest.param("ulysses4-split", 1, (SHORT, LONG), id="ulysses4-split"),
     ],
 )
 def test_block_bindings_release_cancelled_requests(
@@ -376,7 +421,6 @@ def test_block_bindings_release_cancelled_requests(
     repository: Path,
     tmp_path: Path,
     layout: str,
-    grouping: str,
     max_running_requests: int,
     shapes: tuple[tuple[int, int, int], ...],
 ) -> None:
@@ -384,7 +428,7 @@ def test_block_bindings_release_cancelled_requests(
     and serves again after more disconnected requests than its slots.
     """  # noqa: D205
     devices, blocks = ONE_HOST_LAYOUTS[layout]
-    workers = _workers(devices, blocks, grouping, lambda d: f"cuda:{d}")
+    workers = _workers(devices, blocks, lambda d: f"cuda:{d}")
     payloads = _payloads(shapes)
 
     with deployments.serve(
@@ -396,10 +440,13 @@ def test_block_bindings_release_cancelled_requests(
 
 @pytest.mark.gpus(HOST_GPUS)
 @pytest.mark.parametrize(
-    ("layout", "grouping"),
+    "layout",
     [
-        *((name, "whole") for name in EIGHT_RANK_PARALLEL_CONFIGS),
-        ("tensor2_ulysses4", "split"),
+        *(
+            pytest.param(name, id=f"{name}-whole")
+            for name in EIGHT_RANK_PARALLEL_CONFIGS
+        ),
+        pytest.param("tensor2_ulysses4-split", id="tensor2_ulysses4-split"),
     ],
 )
 def test_block_bindings_on_two_hosts_release_cancelled_requests(
@@ -408,17 +455,17 @@ def test_block_bindings_on_two_hosts_release_cancelled_requests(
     repository: Path,
     tmp_path: Path,
     layout: str,
-    grouping: str,
 ) -> None:
     """An eight-rank layout over two hosts of four GPUs serves complete media
     of each shape, and serves again after more disconnected requests than
     its slots.
 
-    Its worker groups lie on all eight devices, four on each host: a product
-    its ranks on one host write and its ranks on the other read is copied
-    between the hosts by the reading host's Storage Server. The second
-    host's daemon
-    joins this host's leader and runs the ranks placed on its devices.
+    Its worker group lies on all eight devices, four on each host: in the
+    disjoint `tensor2_ulysses4-split` layout, the text encoder and audio
+    decoder sit on this host while the video decoder sits on the peer, so
+    prompt features, audio PCM, and latents cross hosts over the group
+    communicator. The second host's daemon joins this host's leader and runs
+    the ranks placed on its devices.
     """  # noqa: D205
     shapes = (SHORT, LONG)
     devices, blocks = TWO_HOST_LAYOUTS[layout]
@@ -429,13 +476,9 @@ def test_block_bindings_on_two_hosts_release_cancelled_requests(
             return f"cuda:{device}"
         return f"{peer_host.name}/cuda:{device - HOST_GPUS}"
 
-    workers = _workers(devices, blocks, grouping, place)
+    workers = _workers(devices, blocks, place)
     payloads = _payloads(shapes)
 
-    # The reading host's Transfer Server reads each crossing product from
-    # the writing host's memory through NIXL: each host's Storage Server of a
-    # deployment over two hosts times those READs in its host's own
-    # calibration.
     with (
         deployments.serve(
             merged(_options(workers, 2, shapes), two_hosts(peer_host)),

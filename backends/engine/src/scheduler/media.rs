@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use hlse::request::Media;
 use proto::request::{
-    ArtifactEvent, CachePolicy, Event, FinishReason, GenerationRequest, MediaKind, MediaRequest,
+    ArtifactEvent, CachePolicy, Event, GenerationRequest, MediaKind, MediaRequest,
     MultimodalInputs, RejectionKind, RequestId, SamplingParams,
 };
 use storage::runtime::GroupId;
@@ -73,6 +73,20 @@ fn generation_view(request: &MediaRequest, calls: &[u32]) -> GenerationRequest {
         lend: None,
         extras: Default::default(),
     }
+}
+
+/// Outcome of landing one media call row in [`Scheduler::media_landed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MediaCallOutcome {
+    /// The row is not a media row (caller handles it as a token row).
+    NotMedia,
+    /// Intermediate media call succeeded; advance the request's call plan.
+    Continue,
+    /// Final media call succeeded and emitted its artifact; end the request cleanly without
+    /// committing generated tokens (`RowOutcome::Completed`).
+    Completed,
+    /// Final media call returned `CallStatus::Ok` without a media artifact; fail the request.
+    Failed,
 }
 
 impl Scheduler {
@@ -332,27 +346,31 @@ impl Scheduler {
 
     /// What a landed call of request `id`, the media row at `row` of `batch`, tells its client:
     /// its phase and the denoising steps landed, and after the request's last call the artifact
-    /// the call muxed, which then ends the request as completed. Nothing for a token request.
+    /// the call muxed, returning [`MediaCallOutcome::Completed`] so the serving machine ends the
+    /// request cleanly without generating tokens. If the last call succeeds without producing a
+    /// `media_output`, logs an error, records an `Event::Error` terminal, and returns
+    /// [`MediaCallOutcome::Failed`]. Returns [`MediaCallOutcome::NotMedia`] for a token request.
     pub(super) fn media_landed(
         &mut self,
         batch: &ScheduleOutput,
         row: usize,
         id: RequestId,
         call: &CallOutput,
-    ) {
+    ) -> MediaCallOutcome {
         let Some(media_row) = batch.media.get(row) else {
-            return;
+            return MediaCallOutcome::NotMedia;
         };
         let index = media_row.call as usize;
-        // A call of a request whose terminal was sent (a drain ended it while consecutive
-        // denoising steps were in flight) tells its client nothing more.
+        let is_last = media_row.call.saturating_add(1) == media_row.calls;
+        // A call of a request whose terminal was sent (a drain or cancellation ended it while
+        // consecutive denoising steps were in flight) tells its client nothing more.
         let Some(work) = self
             .requests
             .get_mut(&id)
             .filter(|entry| !entry.delivery.ended)
             .and_then(|entry| entry.media.as_deref_mut())
         else {
-            return;
+            return MediaCallOutcome::Continue;
         };
         let (phase, completed_steps) = work.land_call(index);
         let progress = Event::MediaProgress {
@@ -361,30 +379,55 @@ impl Scheduler {
         };
         self.send_event(id, progress);
 
-        let Some(output) = &call.media_output else {
-            return;
-        };
-        let media_kind = match output.content_type.split('/').next() {
-            Some("image") => MediaKind::Image,
-            Some("audio") => MediaKind::Audio,
-            _ => MediaKind::Video,
-        };
-        self.send_event(
-            id,
-            Event::Artifact(ArtifactEvent {
-                media_kind,
-                content_type: output.content_type.clone(),
-                media: Arc::<proto::MappedMedia>::clone(&output.media),
-            }),
-        );
-        if let Some(entry) = self.requests.get_mut(&id) {
-            entry.delivery.terminal = Some(Event::Finished {
-                reason: FinishReason::Completed,
-                stop_reason: None,
-                prompt_tokens: 0,
-                completion_tokens: 0,
-            });
+        if let Some(output) = &call.media_output {
+            let media_kind = match output.content_type.split('/').next() {
+                Some("image") => MediaKind::Image,
+                Some("audio") => MediaKind::Audio,
+                _ => MediaKind::Video,
+            };
+            self.send_event(
+                id,
+                Event::Artifact(ArtifactEvent {
+                    media_kind,
+                    content_type: output.content_type.clone(),
+                    media: Arc::<proto::MappedMedia>::clone(&output.media),
+                }),
+            );
+            return if is_last {
+                MediaCallOutcome::Completed
+            } else {
+                MediaCallOutcome::Continue
+            };
         }
+
+        if is_last {
+            let message = format!(
+                "final media call {}/{} (`{}`) of request {} in batch {} succeeded without \
+                 producing a media artifact",
+                media_row.call.saturating_add(1),
+                media_row.calls,
+                batch.function,
+                id.0,
+                batch.id.0
+            );
+            tracing::error!(
+                request = id.0,
+                batch = batch.id.0,
+                function = %batch.function,
+                call = media_row.call,
+                calls = media_row.calls,
+                "{message}"
+            );
+            if let Some(entry) = self.requests.get_mut(&id) {
+                entry
+                    .delivery
+                    .terminal
+                    .get_or_insert(Event::Error { message });
+            }
+            return MediaCallOutcome::Failed;
+        }
+
+        MediaCallOutcome::Continue
     }
 }
 
