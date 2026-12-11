@@ -15,18 +15,20 @@ fn stamp(seq: u64) -> Stamp {
     (OWNER.0, GROUP, seq)
 }
 
-fn demand(block: BlockId, arena: u32, bytes: u64, align: u64) -> Demand {
-    Demand {
+fn demand(block: BlockId, arena: u32, bytes: u64, align: u64) -> (BlockId, Demand) {
+    (
         block,
-        owner: OwnerId(block as u64),
-        context: 0,
-        position: 64,
-        arena,
-        bytes,
-        align,
-        optional: false,
-        copy_of: None,
-    }
+        Demand {
+            owner: OwnerId(block as u64),
+            context: 0,
+            position: 64,
+            arena,
+            bytes,
+            align,
+            optional: false,
+            copy_of: None,
+        },
+    )
 }
 
 fn ledger(device: u64, host: u64) -> Arenas {
@@ -76,7 +78,7 @@ fn hold_at(arenas: &Arenas, page: Page) -> Option<Hold> {
 fn place(
     arenas: &mut Arenas,
     seq: u64,
-    demands: Vec<Demand>,
+    demands: Vec<(BlockId, Demand)>,
     offsets: Vec<Option<u64>>,
 ) -> Vec<Output> {
     arenas.take(Input::Step {
@@ -87,7 +89,7 @@ fn place(
     let Some(Output::Allocate(question)) = arenas.next() else {
         panic!("a step's demands are asked");
     };
-    arenas.take(question.answer(offsets));
+    arenas.take(question.answer_ledger(offsets));
     drain(arenas)
 }
 
@@ -103,7 +105,7 @@ fn an_answer_or_a_report_the_ledger_did_not_ask_for_changes_nothing() {
         panic!("a step's demands are asked");
     };
     let asked = question.id();
-    arenas.take(question.answer(vec![Some(0)]));
+    arenas.take(question.answer_ledger(vec![Some(0)]));
     assert!(matches!(drain(&mut arenas)[..], [Output::Place(_)]));
     let before = held(&arenas);
 
@@ -197,11 +199,11 @@ fn bytes_a_page_left_wait_for_its_readers() {
     else {
         panic!("a required block without room asks for moves");
     };
-    arenas.take(question.answer(Vec::new()));
+    arenas.take(question.answer_ledger(Vec::new()));
     let Some(Output::Allocate(again)) = arenas.next() else {
         panic!("with nothing to move, the episode asks again");
     };
-    arenas.take(again.answer(vec![None]));
+    arenas.take(again.answer_ledger(vec![None]));
     assert!(matches!(drain(&mut arenas)[..], [Output::Shortage(_)]));
 
     // A batch before step 5 ends: still held. Step 5 ends: returned, and the allocator learns it.
@@ -270,7 +272,7 @@ fn a_move_repoints_its_block_only_when_it_ends_well() {
         panic!("a step's end asks for moves");
     };
     assert!(question.unplaced().is_empty());
-    arenas.take(question.answer(vec![(device, Location::Page(host))]));
+    arenas.take(question.answer_ledger(vec![(device, Location::Page(host))]));
     let Some(Output::Move(mv)) = arenas.next() else {
         panic!("an accepted move leaves as a move");
     };
@@ -279,13 +281,13 @@ fn a_move_repoints_its_block_only_when_it_ends_well() {
         [(OWNER, vec![device, host], true)]
     );
     // I3: the copy waits for every batch stated to write the owner's pages.
-    assert_eq!(mv.after(), [stamp(3)]);
+    assert_eq!(mv.stamps(), [stamp(3)]);
     assert_eq!(hold_at(&arenas, device), Some(Hold::Live(1)));
     assert!(matches!(hold_at(&arenas, host), Some(Hold::Moving { .. })));
 
     // It ends well: the block's page is the host's (unfixed now that it is live and not moving),
     // the device's waits for its readers.
-    arenas.take(mv.finished(true, vec![stamp(4)]));
+    arenas.take(mv.finished_ledger(true, vec![stamp(4)]));
     let outputs = drain(&mut arenas);
     assert!(
         matches!(&outputs[..], [Output::Repointed(moved), Output::Fixed(unfixed)]
@@ -319,7 +321,7 @@ fn a_move_repoints_its_block_only_when_it_ends_well() {
     else {
         panic!("a step's end asks for moves");
     };
-    arenas.take(question.answer(vec![(host, Location::Page(device))]));
+    arenas.take(question.answer_ledger(vec![(host, Location::Page(device))]));
     let Some(Output::Move(mv)) = arenas.next() else {
         panic!("an accepted move leaves as a move");
     };
@@ -327,7 +329,7 @@ fn a_move_repoints_its_block_only_when_it_ends_well() {
         fixity(&drain(&mut arenas)),
         [(OWNER, vec![host, device], true)]
     );
-    arenas.take(mv.finished(false, vec![stamp(5)]));
+    arenas.take(mv.finished_ledger(false, vec![stamp(5)]));
     let outputs = drain(&mut arenas);
     assert!(
         matches!(&outputs[..], [Output::Deallocate(freed), Output::Fixed(unfixed)]
@@ -396,18 +398,18 @@ impl FirstFit {
         *free = merged;
     }
 
-    fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
+    fn allocate(&mut self, demands: &[(BlockId, Demand)]) -> Vec<Option<u64>> {
         self.calls += 1;
         let offsets: Vec<Option<u64>> = demands
             .iter()
-            .map(|demand| self.take(demand.arena, demand.bytes, demand.align))
+            .map(|(_, demand)| self.take(demand.arena, demand.bytes, demand.align))
             .collect();
         if !self.errs || self.calls.is_multiple_of(2) {
             return offsets;
         }
         let mut last = None;
         let mut chosen = Vec::new();
-        for (index, (offset, demand)) in offsets.into_iter().zip(demands).enumerate() {
+        for (index, (offset, (_, demand))) in offsets.into_iter().zip(demands).enumerate() {
             match (offset, last) {
                 (Some(offset), Some(previous)) if index % 7 == 6 => {
                     self.give(Page {
@@ -495,9 +497,11 @@ fn replay(arenas: &mut Arenas, allocator: &mut FirstFit, requests: &[usize]) -> 
                 match output {
                     Output::Allocate(question) => {
                         let offsets = allocator.allocate(question.demands());
-                        events.push_back(question.answer(offsets));
+                        events.push_back(question.answer_ledger(offsets));
                     }
-                    Output::Migrate(question) => events.push_back(question.answer(Vec::new())),
+                    Output::Migrate(question) => {
+                        events.push_back(question.answer_ledger(Vec::new()))
+                    }
                     Output::Place(placed) => {
                         // The workers write the pages; each is its block's live page.
                         for page in placed.pages() {
@@ -529,11 +533,11 @@ fn replay(arenas: &mut Arenas, allocator: &mut FirstFit, requests: &[usize]) -> 
                     }
                     Output::Shortage(short) => {
                         // The blocks short are asked again at the next step.
-                        for unplaced in short.unplaced() {
-                            let request = owners[&unplaced.block];
+                        for (block, _) in short.unplaced() {
+                            let request = owners[block];
                             if let Some((_, run)) = running.iter_mut().find(|(r, _)| *r == request)
                             {
-                                if run.asked == Some(unplaced.block) {
+                                if run.asked == Some(*block) {
                                     run.asked = None;
                                 }
                             }
@@ -586,10 +590,12 @@ fn replay(arenas: &mut Arenas, allocator: &mut FirstFit, requests: &[usize]) -> 
                             allocator.give(*page);
                         }
                     }
-                    Output::Migrate(question) => events.push_back(question.answer(Vec::new())),
+                    Output::Migrate(question) => {
+                        events.push_back(question.answer_ledger(Vec::new()))
+                    }
                     Output::Allocate(question) => {
                         let offsets = allocator.allocate(question.demands());
-                        events.push_back(question.answer(offsets));
+                        events.push_back(question.answer_ledger(offsets));
                     }
                     Output::Refused(_) | Output::Unpublished(_) | Output::Fixed(_) => {}
                     other => panic!("{other:?} after a step's end"),
@@ -681,7 +687,7 @@ fn migrate_is_asked_for_the_pages_without_room_and_allocate_again_for_their_bloc
         offset: 8192,
         bytes: 8192,
     };
-    arenas.take(question.answer(vec![(source, Location::Page(to))]));
+    arenas.take(question.answer_ledger(vec![(source, Location::Page(to))]));
     let Some(Output::Move(moved)) = arenas.next() else {
         panic!("the move is accepted");
     };
@@ -689,7 +695,7 @@ fn migrate_is_asked_for_the_pages_without_room_and_allocate_again_for_their_bloc
         fixity(&drain(&mut arenas)),
         [(OWNER, vec![source, to], true)]
     );
-    arenas.take(moved.finished(true, vec![stamp(2)]));
+    arenas.take(moved.finished_ledger(true, vec![stamp(2)]));
     assert!(matches!(
         drain(&mut arenas)[..],
         [Output::Repointed(_), Output::Fixed(ref unfixed)]
@@ -801,7 +807,7 @@ fn moves_asked(arenas: &mut Arenas, client: ClientId, completed: u64) -> Migrate
 
 /// Answers `question` with the move of `PAGE` to `AWAY`; returns whether the move started.
 fn move_page(arenas: &mut Arenas, question: Migrate) -> bool {
-    arenas.take(question.answer(vec![(PAGE, Location::Page(AWAY))]));
+    arenas.take(question.answer_ledger(vec![(PAGE, Location::Page(AWAY))]));
     drain(arenas)
         .iter()
         .any(|output| matches!(output, Output::Move(moved) if moved.page() == PAGE))
@@ -857,7 +863,7 @@ fn a_move_of_a_block_fixed_after_the_question_is_dropped_without_a_refusal() {
         block: 1,
     });
     assert_eq!(fixity(&drain(&mut arenas)), [(OWNER, vec![PAGE], true)]);
-    arenas.take(question.answer(vec![(PAGE, Location::Page(AWAY))]));
+    arenas.take(question.answer_ledger(vec![(PAGE, Location::Page(AWAY))]));
     let outputs = drain(&mut arenas);
     assert!(
         !outputs
@@ -895,9 +901,9 @@ fn publish_relocates_pages_and_handles_full_evicted_priority_and_snapshot() {
         bytes: 4096,
     };
     let mut pub1 = demand(1, HOST, 4096, 4096);
-    pub1.copy_of = Some(Location::Page(src1));
+    pub1.1.copy_of = Some(Location::Page(src1));
     let mut pub2 = demand(2, HOST, 4096, 4096);
-    pub2.copy_of = Some(Location::Page(src2));
+    pub2.1.copy_of = Some(Location::Page(src2));
 
     // Publish 1 asks Allocate; while it is open, queue publish 2 AND a Step for block 3.
     // On the normal hot path, active Step demands (`pending`) take priority over `pending_publishes`.
@@ -913,7 +919,7 @@ fn publish_relocates_pages_and_handles_full_evicted_priority_and_snapshot() {
     arenas.take(Input::Publish {
         demands: vec![pub2],
     });
-    let image = arenas.stated(0).expect("outputs drained before snapshot");
+    let image = arenas.stated().expect("outputs drained before snapshot");
     let mut arenas = Arenas::restore(&image).expect("image with Publish restores");
     assert_eq!(arenas.outstanding().len(), 1);
 
@@ -926,7 +932,7 @@ fn publish_relocates_pages_and_handles_full_evicted_priority_and_snapshot() {
 
     // Answer publish 1 with a valid offset in HOST: Move starts, AND next question is Step 3
     // (NOT publish 2) because active Step demands preempt background publishes on the normal path.
-    arenas.take(q_pub1.answer(vec![Some(0)]));
+    arenas.take(q_pub1.answer_ledger(vec![Some(0)]));
     let mut outs = drain(&mut arenas).into_iter();
     let Some(Output::Move(mv1)) = outs.next() else {
         panic!("publish starts a move");
@@ -948,7 +954,7 @@ fn publish_relocates_pages_and_handles_full_evicted_priority_and_snapshot() {
     assert_eq!(q_step3.demands(), &[step3]);
 
     // Finish Step 3 -> now publish 2 is asked.
-    arenas.take(q_step3.answer(vec![Some(8192)]));
+    arenas.take(q_step3.answer_ledger(vec![Some(8192)]));
     let mut outs = drain(&mut arenas).into_iter();
     assert!(matches!(outs.next(), Some(Output::Place(_))));
     let Some(Output::Allocate(q_pub2)) = outs.next() else {
@@ -958,13 +964,13 @@ fn publish_relocates_pages_and_handles_full_evicted_priority_and_snapshot() {
 
     // Answer publish 2 with `None` (destination full): emits `Unpublished`, NOT `Shortage`, and
     // keeps `src2` live in DEVICE.
-    arenas.take(q_pub2.answer(vec![None]));
+    arenas.take(q_pub2.answer_ledger(vec![None]));
     let outs = drain(&mut arenas);
     assert!(matches!(&outs[..], [Output::Unpublished(u)] if u.demands() == [pub2]));
     assert_eq!(hold_at(&arenas, src2), Some(Hold::Live(2)));
 
     // Complete move 1: Repointed and Fixed(dst1, false) fire immediately, and source `src1` frees on Advance.
-    arenas.take(mv1.finished(true, vec![stamp(3)]));
+    arenas.take(mv1.finished_ledger(true, vec![stamp(3)]));
     assert!(matches!(
         drain(&mut arenas)[..],
         [Output::Repointed(_), Output::Fixed(ref unfixed)]
@@ -987,7 +993,7 @@ fn publish_relocates_pages_and_handles_full_evicted_priority_and_snapshot() {
         .into_iter()
         .find(|output| matches!(output, Output::Migrate(_)))
     {
-        arenas.take(q_mig.answer(Vec::new()));
+        arenas.take(q_mig.answer_ledger(Vec::new()));
         assert!(drain(&mut arenas).is_empty());
     }
 
@@ -1006,7 +1012,7 @@ fn publish_relocates_pages_and_handles_full_evicted_priority_and_snapshot() {
     });
     assert_eq!(fixity(&drain(&mut arenas)), [(OWNER, vec![src2], true)]);
     assert!(matches!(hold_at(&arenas, src2), Some(Hold::Retired { .. })));
-    arenas.take(q_pub2_evicted.answer(vec![Some(4096)]));
+    arenas.take(q_pub2_evicted.answer_ledger(vec![Some(4096)]));
     let outs = drain(&mut arenas);
     assert!(
         matches!(&outs[..], [Output::Deallocate(d)] if d.pages() == [Page { arena: HOST, offset: 4096, bytes: 4096 }]),
@@ -1022,7 +1028,7 @@ fn a_move_carried_across_lease_notifies_the_previous_mover_before_the_lessee() {
     // then Move finishes with a retirement waiting on OWNER's step 2.
     let mut arenas = placed_ledger();
     let question = moves_asked(&mut arenas, OWNER.0, 1);
-    arenas.take(question.answer(vec![(PAGE, Location::Page(AWAY))]));
+    arenas.take(question.answer_ledger(vec![(PAGE, Location::Page(AWAY))]));
     let Some(Output::Move(moved)) = arenas.next() else {
         panic!("move starts under OWNER");
     };
@@ -1038,12 +1044,12 @@ fn a_move_carried_across_lease_notifies_the_previous_mover_before_the_lessee() {
     let _ = drain(&mut arenas);
 
     // Move finishes under OWNER, retiring PAGE with `mover = Some(OWNER)`.
-    arenas.take(moved.finished(true, vec![stamp(2)]));
+    arenas.take(moved.finished_ledger(true, vec![stamp(2)]));
     let outs = drain(&mut arenas);
     assert!(outs.iter().any(|o| matches!(o, Output::Repointed(_))));
 
     // Snapshot / restore round-trip must preserve `Retirement.mover = Some(OWNER)`.
-    let image = arenas.stated(0).expect("outputs drained before snapshot");
+    let image = arenas.stated().expect("outputs drained before snapshot");
     let mut arenas = Arenas::restore(&image).expect("image with mover retirement restores");
 
     // Advance OWNER's group to 2: Deallocate for mover OWNER MUST precede Deallocate for lessee OTHER.
@@ -1070,11 +1076,11 @@ fn a_move_carried_across_lease_notifies_the_previous_mover_before_the_lessee() {
     // `mover = Some(OWNER)`, then Lease hands ownership to OTHER, then OWNER advances.
     let mut arenas = placed_ledger();
     let question = moves_asked(&mut arenas, OWNER.0, 1);
-    arenas.take(question.answer(vec![(PAGE, Location::Page(AWAY))]));
+    arenas.take(question.answer_ledger(vec![(PAGE, Location::Page(AWAY))]));
     let Some(Output::Move(moved)) = arenas.next() else {
         panic!("move starts under OWNER");
     };
-    arenas.take(moved.finished(true, vec![stamp(2)]));
+    arenas.take(moved.finished_ledger(true, vec![stamp(2)]));
     let _ = drain(&mut arenas);
     arenas.take(Input::Lease { lessee: OTHER });
     let _ = drain(&mut arenas);
@@ -1110,7 +1116,7 @@ fn late_retire_costs_no_refusal() {
         after: vec![stamp(2)],
     });
     assert_eq!(fixity(&drain(&mut arenas)), [(OWNER, vec![PAGE], true)]);
-    arenas.take(question.answer(vec![(PAGE, Location::Page(AWAY))]));
+    arenas.take(question.answer_ledger(vec![(PAGE, Location::Page(AWAY))]));
     let outs = drain(&mut arenas);
     assert!(
         !outs
@@ -1127,7 +1133,7 @@ fn late_retire_costs_no_refusal() {
 fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
     const MIB: u64 = 1 << 20;
     // Source ledger owns arena 2 (first_id = 1 << 48); destination ledger owns arena 0.
-    let mut rw = Arenas::new_with_first_id(OWNER, &vec![(2, Medium::Device, 4 * MIB)], 1u64 << 48)
+    let mut rw = Arenas::new_with_tag(OWNER, 1, &vec![(2, Medium::Device, 4 * MIB)], 1u64 << 48)
         .expect("mutable ledger");
     let mut ro = Arenas::new(OWNER, &vec![(0, Medium::Device, 4 * MIB)]).expect("shared ledger");
     assert_eq!(rw.first_arena(), Some(2));
@@ -1137,23 +1143,25 @@ fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
     rw.take(Input::Step {
         stamp: stamp(1),
         queue: OWNER,
-        demands: vec![Demand {
-            owner: OwnerId(1),
-            block: 1,
-            context: 0,
-            position: 0,
-            arena: 2,
-            bytes: MIB,
-            align: MIB,
-            optional: false,
-            copy_of: None,
-        }],
+        demands: vec![(
+            1,
+            Demand {
+                owner: OwnerId(1),
+                context: 0,
+                position: 0,
+                arena: 2,
+                bytes: MIB,
+                align: MIB,
+                optional: false,
+                copy_of: None,
+            },
+        )],
     });
     let Some(Output::Allocate(alloc_rw)) = drain(&mut rw).into_iter().next() else {
         panic!("expected rw Allocate");
     };
     assert!(alloc_rw.id() >= (1u64 << 48));
-    rw.take(alloc_rw.answer(vec![Some(0)]));
+    rw.take(alloc_rw.answer_ledger(vec![Some(0)]));
     let _ = drain(&mut rw);
 
     let src = Page {
@@ -1169,24 +1177,26 @@ fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
 
     // Submit cross-ledger external Publish into `ro` (source arena 2 is outside `ro`).
     ro.take(Input::Publish {
-        demands: vec![Demand {
-            owner: OwnerId(1),
-            block: 1,
-            context: 0,
-            position: 0,
-            arena: 0,
-            bytes: MIB,
-            align: MIB,
-            optional: false,
-            copy_of: Some(Location::Page(src)),
-        }],
+        demands: vec![(
+            1,
+            Demand {
+                owner: OwnerId(1),
+                context: 0,
+                position: 0,
+                arena: 0,
+                bytes: MIB,
+                align: MIB,
+                optional: false,
+                copy_of: Some(Location::Page(src)),
+            },
+        )],
     });
     assert!(ro.has_external_publish_for_page(src));
     assert!(ro.has_publish_demand_for_page(src));
     let Some(Output::Allocate(pub_q)) = drain(&mut ro).into_iter().next() else {
         panic!("expected ro Publish Allocate");
     };
-    ro.take(pub_q.answer(vec![Some(0)]));
+    ro.take(pub_q.answer_ledger(vec![Some(0)]));
     let Some(Output::Move(mv)) = drain(&mut ro).into_iter().next() else {
         panic!("expected external Move");
     };
@@ -1195,7 +1205,8 @@ fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
     assert!(!ro.has_publish_demand_for_page(src));
 
     // Snapshot & restore while external flight is in flight (tag = 0 / tag = 1).
-    let ro_snap = ro.stated(0).expect("ro snapshot");
+    let ro_snap = ro.stated().expect("ro snapshot");
+    assert_eq!(ro_snap.tag, 0);
     assert!(ro_snap.flights[0].external);
     let mut ro = Arenas::restore(&ro_snap).expect("restore ro with external flight");
     assert!(ro.has_flight_from(src));
@@ -1208,7 +1219,7 @@ fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
         after: vec![stamp(3)],
     });
     let _ = drain(&mut ro);
-    ro.take(mv.finished(true, vec![stamp(4)]));
+    ro.take(mv.finished_ledger(true, vec![stamp(4)]));
     let ended: Vec<_> = drain(&mut ro)
         .into_iter()
         .filter_map(|o| match o {
@@ -1229,17 +1240,19 @@ fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
 
     // Cancelled queued external publish drops cleanly without starting a flight.
     ro.take(Input::Publish {
-        demands: vec![Demand {
-            owner: OwnerId(1),
-            block: 2,
-            context: 0,
-            position: 0,
-            arena: 0,
-            bytes: MIB,
-            align: MIB,
-            optional: false,
-            copy_of: Some(Location::Page(src)),
-        }],
+        demands: vec![(
+            2,
+            Demand {
+                owner: OwnerId(1),
+                context: 0,
+                position: 0,
+                arena: 0,
+                bytes: MIB,
+                align: MIB,
+                optional: false,
+                copy_of: Some(Location::Page(src)),
+            },
+        )],
     });
     assert!(ro.has_publish_demand_for_page(src));
     let Some(Output::Allocate(cancel_q)) = drain(&mut ro).into_iter().next() else {
@@ -1248,7 +1261,7 @@ fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
     ro.cancel_external_publish(src);
     assert!(!ro.has_publish_demand_for_page(src));
     assert!(!ro.has_external_publish_for_page(src));
-    ro.take(cancel_q.answer(vec![Some(MIB)]));
+    ro.take(cancel_q.answer_ledger(vec![Some(MIB)]));
     let outs = drain(&mut ro);
     assert!(
         !outs.iter().any(|o| matches!(o, Output::Move(_))),
@@ -1309,7 +1322,7 @@ fn per_page_publish_pin_keeps_sibling_pages_in_shared_set_movable() {
     let Some(Output::Migrate(q_mig1)) = drain(&mut rw).into_iter().next() else {
         panic!("expected Migrate question after Advance");
     };
-    rw.take(q_mig1.answer(vec![(src_b, Location::Page(dst_b))]));
+    rw.take(q_mig1.answer_ledger(vec![(src_b, Location::Page(dst_b))]));
     let outs = drain(&mut rw);
     let mv_b = outs
         .into_iter()
@@ -1321,7 +1334,7 @@ fn per_page_publish_pin_keeps_sibling_pages_in_shared_set_movable() {
     assert_eq!(mv_b.page(), src_b);
     assert_eq!(mv_b.to(), Location::Page(dst_b));
     assert_eq!(rw.refusals(), 0);
-    rw.take(mv_b.finished(true, vec![stamp(2)]));
+    rw.take(mv_b.finished_ledger(true, vec![stamp(2)]));
     let _ = drain(&mut rw);
 
     // Proposing to move `src_a` while pinned before `Migrate` is refused; late-pinning `dst_b`
@@ -1342,7 +1355,7 @@ fn per_page_publish_pin_keeps_sibling_pages_in_shared_set_movable() {
         pages: vec![dst_b],
     });
     assert_eq!(fixity(&drain(&mut rw)), [(OWNER, vec![dst_b], true)]);
-    rw.take(q_mig2.answer(vec![
+    rw.take(q_mig2.answer_ledger(vec![
         (src_a, Location::Page(dst_a)),
         (
             dst_b,
@@ -1380,7 +1393,7 @@ fn per_page_publish_pin_keeps_sibling_pages_in_shared_set_movable() {
     else {
         panic!("expected third Migrate question");
     };
-    rw.take(q_mig3.answer(vec![(src_a, Location::Page(dst_a))]));
+    rw.take(q_mig3.answer_ledger(vec![(src_a, Location::Page(dst_a))]));
     let mv_a = drain(&mut rw)
         .into_iter()
         .find_map(|o| match o {
@@ -1407,28 +1420,32 @@ fn advance_during_publish_defers_migrate_ahead_of_pending_publishes() {
         offset: MIB,
         bytes: MIB,
     };
-    let pub1 = Demand {
-        owner: OwnerId(1),
-        block: 1,
-        context: 0,
-        position: 0,
-        arena: 0,
-        bytes: MIB,
-        align: MIB,
-        optional: false,
-        copy_of: Some(Location::Page(src1)),
-    };
-    let pub2 = Demand {
-        owner: OwnerId(1),
-        block: 2,
-        context: 0,
-        position: 1,
-        arena: 0,
-        bytes: MIB,
-        align: MIB,
-        optional: false,
-        copy_of: Some(Location::Page(src2)),
-    };
+    let pub1 = (
+        1,
+        Demand {
+            owner: OwnerId(1),
+            context: 0,
+            position: 0,
+            arena: 0,
+            bytes: MIB,
+            align: MIB,
+            optional: false,
+            copy_of: Some(Location::Page(src1)),
+        },
+    );
+    let pub2 = (
+        2,
+        Demand {
+            owner: OwnerId(1),
+            context: 0,
+            position: 1,
+            arena: 0,
+            bytes: MIB,
+            align: MIB,
+            optional: false,
+            copy_of: Some(Location::Page(src2)),
+        },
+    );
 
     // Open `Question::Publish` with `pub1` and queue `pub2` in `pending_publishes`.
     ro.take(Input::Publish {
@@ -1452,7 +1469,7 @@ fn advance_during_publish_defers_migrate_ahead_of_pending_publishes() {
     assert!(ro.has_pending_migrate());
 
     // Answering `pub1` must open `Output::Migrate` BEFORE draining queued `pub2` (`#1440` T3).
-    ro.take(q_pub1.answer(vec![Some(0)]));
+    ro.take(q_pub1.answer_ledger(vec![Some(0)]));
     let outs = drain(&mut ro);
     assert!(!ro.has_pending_migrate());
     assert!(
@@ -1468,7 +1485,7 @@ fn advance_during_publish_defers_migrate_ahead_of_pending_publishes() {
         .expect("deferred Migrate must preempt queued pending_publishes");
 
     // Answering `Migrate` then drains queued `pub2` with zero publish starvation.
-    ro.take(q_mig.answer(Vec::new()));
+    ro.take(q_mig.answer_ledger(Vec::new()));
     let q_pub2 = drain(&mut ro)
         .into_iter()
         .find_map(|o| match o {
@@ -1487,7 +1504,7 @@ fn mass_late_retire_and_bulk_leaf_drain_preserves_refusals_and_snapshot() {
     let total_bytes = (COUNT as u64 + 16) * PAGE_BYTES;
     let mut arenas = ledger(total_bytes, total_bytes);
 
-    let demands: Vec<Demand> = (1..=COUNT)
+    let demands: Vec<(BlockId, Demand)> = (1..=COUNT)
         .map(|b| demand(b, DEVICE, PAGE_BYTES, PAGE_BYTES))
         .collect();
     let offsets: Vec<Option<u64>> = (0..COUNT as u64).map(|i| Some(i * PAGE_BYTES)).collect();
@@ -1532,7 +1549,7 @@ fn mass_late_retire_and_bulk_leaf_drain_preserves_refusals_and_snapshot() {
     let _ = drain(&mut arenas);
 
     // Snapshot & restore while `late`, `late_retired` (4,094 pages), and `Question::Migrate` are live.
-    let snap = arenas.stated(0).expect("outputs drained before snapshot");
+    let snap = arenas.stated().expect("outputs drained before snapshot");
     assert_eq!(snap.late, vec![pinned_block]);
     assert_eq!(snap.late_retired.len(), COUNT - 2);
     assert!(
@@ -1589,7 +1606,7 @@ fn mass_late_retire_and_bulk_leaf_drain_preserves_refusals_and_snapshot() {
         }),
     ));
 
-    arenas.take(question.answer(proposed));
+    arenas.take(question.answer_ledger(proposed));
     let outs = drain(&mut arenas);
     let moves: Vec<&Move> = outs
         .iter()
@@ -1647,7 +1664,7 @@ fn many_simultaneous_flights_and_sparse_single_page_retirements_preserve_invaria
     let arena_bytes = (TOTAL_PAGES as u64 + 16) * PAGE_BYTES;
     let mut arenas = ledger(arena_bytes, arena_bytes);
 
-    let demands: Vec<Demand> = (1..=TOTAL_PAGES)
+    let demands: Vec<(BlockId, Demand)> = (1..=TOTAL_PAGES)
         .map(|b| demand(b, DEVICE, PAGE_BYTES, PAGE_BYTES))
         .collect();
     let offsets: Vec<Option<u64>> = (0..TOTAL_PAGES as u64)
@@ -1672,7 +1689,7 @@ fn many_simultaneous_flights_and_sparse_single_page_retirements_preserve_invaria
         };
         proposed.push((src, Location::Page(dst)));
     }
-    arenas.take(question.answer(proposed));
+    arenas.take(question.answer_ledger(proposed));
     let mut active: Vec<Move> = drain(&mut arenas)
         .into_iter()
         .filter_map(|o| match o {
@@ -1685,7 +1702,7 @@ fn many_simultaneous_flights_and_sparse_single_page_retirements_preserve_invaria
     assert_eq!(arenas.refusals(), 0);
 
     // Snapshot & restore with all 512 flights live.
-    let snap = arenas.stated(0).expect("outputs drained before snapshot");
+    let snap = arenas.stated().expect("outputs drained before snapshot");
     assert_eq!(snap.flights.len(), FLIGHT_COUNT);
     let mut arenas = Arenas::restore(&snap).expect("restore with 512 simultaneous flights");
     for mv in &active {
@@ -1710,7 +1727,7 @@ fn many_simultaneous_flights_and_sparse_single_page_retirements_preserve_invaria
         let src = mv.page();
         let to = mv.to();
         let ok = round % 4 != 3;
-        arenas.take(mv.finished(ok, vec![stamp(step)]));
+        arenas.take(mv.finished_ledger(ok, vec![stamp(step)]));
         let outs = drain(&mut arenas);
         assert!(!arenas.has_flight_from(src));
         if ok {
@@ -1740,7 +1757,7 @@ fn many_simultaneous_flights_and_sparse_single_page_retirements_preserve_invaria
                 .into_iter()
                 .find(|o| matches!(o, Output::Migrate(_)))
             {
-                arenas.take(q.answer(Vec::new()));
+                arenas.take(q.answer_ledger(Vec::new()));
                 let _ = drain(&mut arenas);
             }
             step += 1;

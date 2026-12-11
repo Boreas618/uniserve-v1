@@ -72,7 +72,9 @@ use crate::collections::{
     lemma_seq_sum_concat, lemma_seq_sum_push, lemma_seq_sum_remove, lemma_seq_sum_swap_remove,
     lemma_seq_sum_update, seq_sum,
 };
-use crate::storage::{Completion, Context, GroupId, Location, OwnerId, Page, RequestId, Stamps};
+use crate::storage::{
+    Completion, Context, Demand, GroupId, Location, OwnerId, Page, RequestId, Stamps,
+};
 
 use crate::machine::Machine;
 
@@ -159,7 +161,7 @@ pub(crate) struct UnpublishedItem {
     pub(crate) ledger: LedgerId,
     pub(crate) block: BlockId,
     pub(crate) page_index: usize,
-    pub(crate) demand: arena::Demand,
+    pub(crate) demand: (BlockId, Demand),
     /// Set when a retry or fresh publish was deferred solely because the source page was already
     /// compacting in `kv_rw`; once compaction repoints that page, publish resumes immediately.
     pub(crate) retry_pending: bool,
@@ -182,51 +184,19 @@ pub(crate) enum Effect {
         after: Vec<arena::Stamp>,
     },
     /// The page sets of `demands` found no room.
-    Short { demands: Vec<arena::Demand> },
+    Short { demands: Vec<(BlockId, Demand)> },
     /// Publish relocation demands that found no room in their destination arena and will be
     /// retried once the destination arena grows or frees pages.
-    Unpublished { ledger: LedgerId, demands: Vec<arena::Demand> },
+    Unpublished { ledger: LedgerId, demands: Vec<(BlockId, Demand)> },
     /// Arena regions that had pages freed (with total freed bytes per arena) so waiting publish
     /// relocations targeting them retry in bounded `O(k)` work (`#1433` A2).
     Freed { freed: Vec<(u8, u64)> },
 }
 
-/// The question `allocate`, put to a queue pair's allocator. Answering it consumes it
-/// ([`Allocate::answer`]).
-#[derive(Debug, PartialEq, Eq)]
-pub struct Allocate {
-    /// The ledger that asked: its name in the pool.
-    ledger: LedgerId,
-    /// Target arena identifying the asking ledger when a queue pair leases dual ledgers.
-    arena: Option<u32>,
-    question: arena::Allocate,
-}
-
-/// The question `migrate`, put to a queue pair's allocator. Answering it consumes it
-/// ([`Migrate::answer`]).
-#[derive(Debug, PartialEq, Eq)]
-pub struct Migrate {
-    /// The ledger that asked: its name in the pool.
-    ledger: LedgerId,
-    /// Target arena identifying the asking ledger when a queue pair leases dual ledgers.
-    arena: Option<u32>,
-    question: arena::Migrate,
-}
-
-/// A copy of a page to `to`, then the repointing of the tables that name it; reporting its end
-/// consumes it ([`Move::finished`]).
-#[derive(Debug, PartialEq, Eq)]
-pub struct Move {
-    /// The ledger whose move it is: its name in the pool, by which the move's end reaches it
-    /// whoever holds its lease by then.
-    ledger: LedgerId,
-    /// The ledger's move, which names the queue pair whose workers carry it out.
-    inner: arena::Move,
-}
-
 /// An allocator's answer or a move's end, made only by consuming the token it answers, for the
 /// queue pair whose ledger asked. `vacated` are the places a page passes through within one
-/// answer's moves ([`Migrate::answer`]): never written, they return to the allocator at once.
+/// answer's moves ([`arena::Migrate::answer`]): never written, they return to the allocator at
+/// once.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Reply {
     /// The ledger the answer is an input of.
@@ -452,7 +422,10 @@ impl Paging {
     pub(crate) open spec fn wf(&self) -> bool {
         &&& self.ledgers.wf()
         &&& forall|q: LedgerId|
-            #[trigger] self.ledgers.dom_spec().contains(q) ==> self.ledgers.map_view()[q].wf()
+            #[trigger] self.ledgers.dom_spec().contains(q) ==> {
+                &&& self.ledgers.map_view()[q].wf()
+                &&& self.ledgers.map_view()[q].spec_ledger() == q
+            }
         &&& super::dirty_ledgers_wf(self.dirty_ledgers)
         &&& self.placing.wf()
         &&& self.places.wf()
@@ -670,7 +643,10 @@ impl Paging {
             let _ = self.dirty_ledgers.remove(&queue);
         }
         proof {
-            assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
+            assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies {
+                &&& self.ledgers.map_view()[q].wf()
+                &&& self.ledgers.map_view()[q].spec_ledger() == q
+            } by {
                 if q != queue {
                     assert(old(self).ledgers.dom_spec().contains(q));
                 }
@@ -723,7 +699,10 @@ impl Paging {
         let first_arena = ledger.first_arena();
         let _ = self.ledgers.insert(queue, ledger);
         proof {
-            assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
+            assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies {
+                &&& self.ledgers.map_view()[q].wf()
+                &&& self.ledgers.map_view()[q].spec_ledger() == q
+            } by {
                 if q != queue {
                     assert(old(self).ledgers.dom_spec().contains(q));
                 }
@@ -861,7 +840,9 @@ impl BufferPool {
                         let post_map = self.paging.ledgers.map_view();
                         assert(post_map.dom() =~= pre_map.dom());
                         assert forall|q2: LedgerId| #[trigger] post_map.dom().contains(q2)
-                            implies post_map[q2].wf() && post_map[q2].view() == pre_map[q2].view() by {
+                            implies post_map[q2].wf()
+                                && post_map[q2].spec_ledger() == q2
+                                && post_map[q2].view() == pre_map[q2].view() by {
                             if q2 != q {
                                 assert(post_map[q2] == pre_map[q2]);
                             }
@@ -1170,7 +1151,9 @@ impl BufferPool {
                         let post_map = self.paging.ledgers.map_view();
                         assert(post_map.dom() =~= pre_map.dom());
                         assert forall|q2: LedgerId| #[trigger] post_map.dom().contains(q2)
-                            implies post_map[q2].wf() && post_map[q2].view() == pre_map[q2].view() by {
+                            implies post_map[q2].wf()
+                                && post_map[q2].spec_ledger() == q2
+                                && post_map[q2].view() == pre_map[q2].view() by {
                             if q2 != q {
                                 assert(post_map[q2] == pre_map[q2]);
                             }
@@ -1897,19 +1880,9 @@ impl BufferPool {
                         None => break,
                     };
                     match item {
-                        arena::Output::Allocate(q) => forward.push(Output::Allocate(Allocate {
-                            ledger: queue,
-                            arena: tag_arena,
-                            question: q,
-                        })),
-                        arena::Output::Migrate(q) => forward.push(Output::Migrate(Migrate {
-                            ledger: queue,
-                            arena: tag_arena,
-                            question: q,
-                        })),
-                        arena::Output::Move(m) => {
-                            forward.push(Output::Move(Move { ledger: queue, inner: m }))
-                        }
+                        arena::Output::Allocate(q) => forward.push(Output::Allocate(q.with_arena(tag_arena))),
+                        arena::Output::Migrate(q) => forward.push(Output::Migrate(q.with_arena(tag_arena))),
+                        arena::Output::Move(m) => forward.push(Output::Move(m)),
                         arena::Output::Deallocate(d) => {
                             let (pages, mover) = d.into_parts();
                             match mover {
@@ -1968,7 +1941,8 @@ impl BufferPool {
                             reveal(super::dirty_ledgers_wf);
                             assert forall|q2: LedgerId|
                                 #[trigger] self.paging.ledgers.dom_spec().contains(q2)
-                                implies self.paging.ledgers.map_view()[q2].wf() by {
+                                implies self.paging.ledgers.map_view()[q2].wf()
+                                    && self.paging.ledgers.map_view()[q2].spec_ledger() == q2 by {
                                 assert(pre_rm_ledgers.dom().contains(q2));
                             };
                             super::lemma_extents_unheld_sound_monotone_ledgers(
@@ -2032,17 +2006,9 @@ impl BufferPool {
                 None => break,
             };
             match item {
-                arena::Output::Allocate(q) => forward.push(Output::Allocate(Allocate {
-                    ledger: queue,
-                    arena: tag_arena,
-                    question: q,
-                })),
-                arena::Output::Migrate(q) => forward.push(Output::Migrate(Migrate {
-                    ledger: queue,
-                    arena: tag_arena,
-                    question: q,
-                })),
-                arena::Output::Move(m) => forward.push(Output::Move(Move { ledger: queue, inner: m })),
+                arena::Output::Allocate(q) => forward.push(Output::Allocate(q.with_arena(tag_arena))),
+                arena::Output::Migrate(q) => forward.push(Output::Migrate(q.with_arena(tag_arena))),
+                arena::Output::Move(m) => forward.push(Output::Move(m)),
                 arena::Output::Deallocate(d) => {
                     let (pages, mover) = d.into_parts();
                     match mover {
@@ -2804,7 +2770,10 @@ impl BufferPool {
         ledger.cancel_external_publish(page);
         let _ = self.paging.ledgers.insert(ro_ledger, ledger);
         proof {
-            assert forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q) implies self.paging.ledgers.map_view()[q].wf() by {
+            assert forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q) implies {
+                &&& self.paging.ledgers.map_view()[q].wf()
+                &&& self.paging.ledgers.map_view()[q].spec_ledger() == q
+            } by {
                 if q != ro_ledger {
                     assert(pre_ledgers.dom().contains(q));
                 }
@@ -3164,7 +3133,7 @@ impl BufferPool {
 
     /// The page sets of `demands` found no room: their blocks are given up, and their requests
     /// complete short.
-    fn short(&mut self, demands: Vec<arena::Demand>)
+    fn short(&mut self, demands: Vec<(BlockId, Demand)>)
         requires
             old(self).inv(),
         ensures
@@ -3211,8 +3180,8 @@ impl BufferPool {
         {
             // The demands of a set are listed one after another: the first of them gives it up.
             let ghost pre_rm = *self;
-            let demand_arena = demands[i].arena;
-            if let Some(placing) = self.placing_remove(demands[i].block as u64) {
+            let demand_arena = demands[i].1.arena;
+            if let Some(placing) = self.placing_remove(demands[i].0 as u64) {
                 let ghost after_rm = self._ghost_held@;
                 let ghost pre_gp = self._ghost_priv@;
                 let ghost pre_gc = self._ghost_commit@;
@@ -3896,7 +3865,7 @@ impl BufferPool {
             v = v + 1;
         }
 
-        let mut demands: Vec<arena::Demand> = Vec::new();
+        let mut demands: Vec<(BlockId, Demand)> = Vec::new();
         let mut i: usize = 0;
         while i < items.len()
             invariant
@@ -3980,7 +3949,7 @@ impl BufferPool {
         shapes: &Vec<Shape>,
         set: usize,
         reaches: &Vec<(u8, u32)>,
-        demands: &mut Vec<arena::Demand>,
+        demands: &mut Vec<(BlockId, Demand)>,
     ) -> (blocks: Vec<(BlockId, u8, u32, u32)>)
         requires
             old(self).inv(),
@@ -4080,7 +4049,7 @@ impl BufferPool {
         shape: &Shape,
         (set, through, position): (usize, u32, u32),
         valid: Validity,
-        demands: &mut Vec<arena::Demand>,
+        demands: &mut Vec<(BlockId, Demand)>,
         blocks: &mut Vec<(BlockId, u8, u32, u32)>,
     )
         requires
@@ -4162,17 +4131,19 @@ impl BufferPool {
                 0 <= k <= pages@.len(),
             decreases pages@.len() - k,
         {
-            demands.push(arena::Demand {
-                block: set,
-                owner,
-                context: class as u32,
-                position: through,
-                arena: shape.region as u32,
-                bytes: pages[k].0,
-                align: pages[k].1,
-                optional: false,
-                copy_of: None,
-            });
+            demands.push((
+                set,
+                Demand {
+                    owner,
+                    context: class as u32,
+                    position: through,
+                    arena: shape.region as u32,
+                    bytes: pages[k].0,
+                    align: pages[k].1,
+                    optional: false,
+                    copy_of: None,
+                },
+            ));
             k = k + 1;
         }
         let ghost pre_blocks = blocks@;
@@ -4771,8 +4742,8 @@ impl BufferPool {
             let key: UnpublishedKey = (bid, moved_indices[ui], dst_arena);
             if let Some(uidx) = self.paging.unpublished.find(&key) {
                 let mut item = *self.paging.unpublished.val_at(uidx);
-                item.demand.bytes = to_page.bytes;
-                item.demand.copy_of = Some(Location::Page(to_page));
+                item.demand.1.bytes = to_page.bytes;
+                item.demand.1.copy_of = Some(Location::Page(to_page));
                 self.paging.unpublished.set_val(uidx, item);
             }
             ui = ui + 1;
@@ -5186,7 +5157,7 @@ impl BufferPool {
         }
         let rw_lidx = self.paging.ledger_find(rw_ledger);
         let aligns = self.class_page_aligns(rw_region, class);
-        let mut demands: Vec<arena::Demand> = Vec::with_capacity(src_pages.len());
+        let mut demands: Vec<(BlockId, Demand)> = Vec::with_capacity(src_pages.len());
         let mut pin_pages: Vec<Page> = Vec::with_capacity(src_pages.len());
         let mut deferred: Vec<UnpublishedItem> = Vec::new();
         let mut i: usize = 0;
@@ -5204,17 +5175,19 @@ impl BufferPool {
         {
             let (k, p) = src_pages[i];
             let align = if k < aligns.len() && aligns[k] > 0 { aligns[k] } else { 1 };
-            let demand = arena::Demand {
-                block: set,
-                owner,
-                context: class as u32,
-                position: at,
-                arena: dst as u32,
-                bytes: p.bytes,
-                align,
-                optional: false,
-                copy_of: Some(Location::Page(p)),
-            };
+            let demand = (
+                set,
+                Demand {
+                    owner,
+                    context: class as u32,
+                    position: at,
+                    arena: dst as u32,
+                    bytes: p.bytes,
+                    align,
+                    optional: false,
+                    copy_of: Some(Location::Page(p)),
+                },
+            );
             proof {
                 self.paging.ledgers.lemma_map_view_at(ro_lidx as int);
             }
@@ -5282,7 +5255,7 @@ impl BufferPool {
             decreases deferred@.len() - di,
         {
             let item = deferred[di];
-            let key: UnpublishedKey = (item.block, item.page_index, item.demand.arena);
+            let key: UnpublishedKey = (item.block, item.page_index, item.demand.1.arena);
             self.paging.insert_unpublished(key, item);
             di = di + 1;
         }
@@ -5303,7 +5276,7 @@ impl BufferPool {
     /// automatically retry once that arena grows or frees pages. Unpins [`arena::PUBLISH_PIN`]
     /// on the source mutable ledger so parked blocks never pin `kv_rw` against compaction or
     /// segment donation while waiting for `kv_ro` to grow.
-    fn record_unpublished(&mut self, ro_ledger: LedgerId, demands: Vec<arena::Demand>)
+    fn record_unpublished(&mut self, ro_ledger: LedgerId, demands: Vec<(BlockId, Demand)>)
         requires
             old(self).inv(),
         ensures
@@ -5347,7 +5320,7 @@ impl BufferPool {
             decreases demands@.len() - i,
         {
             let d = demands[i];
-            if let Some(Location::Page(src)) = d.copy_of {
+            if let Some(Location::Page(src)) = d.1.copy_of {
                 let mut is_cross = false;
                 if src.arena <= 255 {
                     if let Some(rw_lidx) = self.arena_ledger(src.arena as u8) {
@@ -5357,7 +5330,7 @@ impl BufferPool {
                             || rw_ledger.1 != ro_ledger.1
                         {
                             is_cross = true;
-                            self.maybe_unpin_publish(rw_ledger, ro_ledger, d.block, src);
+                            self.maybe_unpin_publish(rw_ledger, ro_ledger, d.0, src);
                         }
                     }
                 }
@@ -5366,7 +5339,7 @@ impl BufferPool {
                     if bid < self.store.blocks.len() {
                         let found_info: Option<(usize, ClientId)> = match &self.store.blocks[bid] {
                             Some(block) if block.cached.is_some() => match &block.paged {
-                                Some(paged) if paged.set == d.block => {
+                                Some(paged) if paged.set == d.0 => {
                                     let mut found: Option<usize> = None;
                                     let mut k: usize = 0;
                                     while k < paged.pages.len()
@@ -5398,7 +5371,7 @@ impl BufferPool {
                                 true
                             };
                             if lessee_ok {
-                                let key: UnpublishedKey = (bid, page_index, d.arena);
+                                let key: UnpublishedKey = (bid, page_index, d.1.arena);
                                 if self.paging.unpublished.find(&key).is_none() {
                                     self.paging.insert_unpublished(
                                         key,
@@ -5475,7 +5448,7 @@ impl BufferPool {
         let mut deferred_keys: Vec<UnpublishedKey> = Vec::new();
         let mut deferred_seen: DenseMap<UnpublishedKey, u8> = DenseMap::new();
         let mut seen_src: DenseMap<(u32, u64), u8> = DenseMap::new();
-        let mut demands: Vec<arena::Demand> = Vec::new();
+        let mut demands: Vec<(BlockId, Demand)> = Vec::new();
         let mut pins: Vec<(LedgerId, usize, Page)> = Vec::new();
         let mut budget_used: u64 = 0;
         while !queue.is_empty()
@@ -5522,7 +5495,7 @@ impl BufferPool {
                 Some(it) => it,
                 None => continue,
             };
-            if item.demand.arena != target {
+            if item.demand.1.arena != target {
                 self.paging.insert_unpublished(key, item);
                 continue;
             }
@@ -5544,7 +5517,7 @@ impl BufferPool {
             let cur_src: Option<(LedgerId, Page)> = match &self.store.blocks[item.block] {
                 Some(block) if block.cached.is_some() => match &block.paged {
                     Some(paged)
-                        if paged.set == item.demand.block
+                        if paged.set == item.demand.0
                             && item.page_index < paged.pages.len() =>
                     {
                         match paged.pages[item.page_index] {
@@ -5614,11 +5587,11 @@ impl BufferPool {
                 }
                 let _ = seen_src.insert(src_key, 1u8);
                 if cross {
-                    pins.push((rw_ledger, item.demand.block, src));
+                    pins.push((rw_ledger, item.demand.0, src));
                 }
                 let mut demand = item.demand;
-                demand.bytes = src.bytes;
-                demand.copy_of = Some(Location::Page(src));
+                demand.1.bytes = src.bytes;
+                demand.1.copy_of = Some(Location::Page(src));
                 demands.push(demand);
                 budget_used = super::util::sat_add_u64(budget_used, src.bytes);
             }
@@ -6298,7 +6271,7 @@ impl BufferPool {
         let valid = Validity::In(self.lies_in(shape.region, self.memory(client, group)));
         let mut blocks: Vec<BlockId> = Vec::new();
         let mut listed: Vec<(BlockId, u8, u32, u32)> = Vec::new();
-        let mut demands: Vec<arena::Demand> = Vec::new();
+        let mut demands: Vec<(BlockId, Demand)> = Vec::new();
         let mut b: usize = 0;
         proof {
             assert forall|x: BlockId| #[trigger] held_at(old(self)._ghost_priv@, x)
@@ -6401,17 +6374,19 @@ impl BufferPool {
                     Some(places) if k < places.len() => Some(Location::Page(places[k])),
                     _ => None,
                 };
-                demands.push(arena::Demand {
-                    block: set,
-                    owner,
-                    context: class as u32,
-                    position: at,
-                    arena: shape.region as u32,
-                    bytes: shape.pages[k].0,
-                    align: shape.pages[k].1,
-                    optional: false,
-                    copy_of,
-                });
+                demands.push((
+                    set,
+                    Demand {
+                        owner,
+                        context: class as u32,
+                        position: at,
+                        arena: shape.region as u32,
+                        bytes: shape.pages[k].0,
+                        align: shape.pages[k].1,
+                        optional: false,
+                        copy_of,
+                    },
+                ));
                 k = k + 1;
             }
             blocks.push(bid);
@@ -7524,85 +7499,40 @@ pub(crate) fn composed(moves: Vec<(Page, Location)>) -> (res: (Vec<(Page, Locati
 
 } // verus!
 
-impl Allocate {
-    /// The queue pair whose allocator is asked.
-    pub fn owner(&self) -> QueueId {
-        self.question.owner()
-    }
-
-    /// The question's number, which the allocator's answer names.
-    pub fn id(&self) -> u64 {
-        self.question.id()
-    }
-
-    /// The pages asked, in order.
-    pub fn demands(&self) -> &[arena::Demand] {
-        self.question.demands()
-    }
-
-    /// Every place the queue pair's arenas hold, for an allocator instance that answers its first
-    /// question.
-    pub fn held(&self) -> Option<&[Page]> {
-        self.question.held()
-    }
-
-    /// Target arena identifying the asking ledger when a queue pair leases dual ledgers.
-    pub fn arena(&self) -> Option<u32> {
-        self.arena
-    }
-
+impl arena::Allocate {
     /// The question as its queue-pair completion states it.
     pub fn stated(&self) -> Completion {
         Completion::Upcall {
             question: self.id(),
             migrate: false,
-            demands: self.demands().iter().map(arena::Demand::stated).collect(),
+            demands: self.demands().iter().map(|(_, d)| *d).collect(),
             held: self.held().map(<[Page]>::to_vec),
-            arena: self.arena,
+            arena: self.arena(),
         }
     }
 
     /// The allocator's offsets for the demands, in order: answering consumes the question.
     pub fn answer(self, offsets: Vec<Option<u64>>) -> super::Input {
         let owner = self.owner();
+        let ledger = self.ledger;
         super::Input::Reply(Reply {
-            ledger: self.ledger,
+            ledger,
             owner,
-            input: self.question.answer(offsets),
+            input: self.answer_ledger(offsets),
             vacated: Vec::new(),
         })
     }
 }
 
-impl Migrate {
-    /// The queue pair whose allocator is asked.
-    pub fn owner(&self) -> QueueId {
-        self.question.owner()
-    }
-
-    /// The question's number, which the allocator's answer names.
-    pub fn id(&self) -> u64 {
-        self.question.id()
-    }
-
-    /// The pages `allocate` left without room; none when the allocator is asked at a step's end.
-    pub fn unplaced(&self) -> &[arena::Demand] {
-        self.question.unplaced()
-    }
-
-    /// Target arena identifying the asking ledger when a queue pair leases dual ledgers.
-    pub fn arena(&self) -> Option<u32> {
-        self.arena
-    }
-
+impl arena::Migrate {
     /// The question as its queue-pair completion states it.
     pub fn stated(&self) -> Completion {
         Completion::Upcall {
             question: self.id(),
             migrate: true,
-            demands: self.unplaced().iter().map(arena::Demand::stated).collect(),
+            demands: self.unplaced().iter().map(|(_, d)| *d).collect(),
             held: None,
-            arena: self.arena,
+            arena: self.arena(),
         }
     }
 
@@ -7610,43 +7540,22 @@ impl Migrate {
     /// question. The moves are composed before the ledger checks them ([`composed`]).
     pub fn answer(self, moves: Vec<(Page, Location)>) -> super::Input {
         let owner = self.owner();
+        let ledger = self.ledger;
         let (copies, vacated) = composed(moves);
         super::Input::Reply(Reply {
-            ledger: self.ledger,
+            ledger,
             owner,
-            input: self.question.answer(copies),
+            input: self.answer_ledger(copies),
             vacated,
         })
     }
 }
 
-impl Move {
-    /// The queue pair whose allocator named the move, the ledger's lessee then: its workers
-    /// carry the move out and report its end, whoever holds the lease since.
-    pub fn owner(&self) -> QueueId {
-        self.inner.owner()
-    }
-
-    /// The move's number, which its end names.
-    pub fn id(&self) -> u64 {
-        self.inner.id()
-    }
-
-    /// The page that moves.
-    pub fn page(&self) -> Page {
-        self.inner.page()
-    }
-
-    /// Where it goes.
-    pub fn to(&self) -> Location {
-        self.inner.to()
-    }
-
+impl arena::Move {
     /// The batches of the owner's session stated to write the page when the move was accepted:
     /// the copy starts after them.
     pub fn after(&self) -> Stamps {
-        self.inner
-            .after()
+        self.stamps()
             .iter()
             .filter(|stamp| stamp.0 == self.owner().0)
             .map(|stamp| (stamp.1, stamp.2))
@@ -7667,14 +7576,15 @@ impl Move {
     /// of the owner's session launched with the page's old place: reporting consumes the move.
     pub fn finished(self, ok: bool, after: Stamps) -> super::Input {
         let owner = self.owner();
+        let ledger = self.ledger;
         let after = after
             .into_iter()
             .map(|(group, sequence)| (owner.0, group, sequence))
             .collect();
         super::Input::Reply(Reply {
-            ledger: self.ledger,
+            ledger,
             owner,
-            input: self.inner.finished(ok, after),
+            input: self.finished_ledger(ok, after),
             vacated: Vec::new(),
         })
     }
@@ -7691,25 +7601,14 @@ impl BufferPool {
             for output in ledger.outstanding() {
                 match output {
                     arena::Output::Allocate(question) => {
-                        outstanding.push(Output::Allocate(Allocate {
-                            ledger: *name,
-                            arena: tag_arena,
-                            question,
-                        }));
+                        outstanding.push(Output::Allocate(question.with_arena(tag_arena)));
                     }
                     arena::Output::Migrate(question) => {
-                        outstanding.push(Output::Migrate(Migrate {
-                            ledger: *name,
-                            arena: tag_arena,
-                            question,
-                        }));
+                        outstanding.push(Output::Migrate(question.with_arena(tag_arena)));
                     }
                     // A move made before the lease passed is carried out by the workers of the
                     // lessee that named it, which the image states: its token goes back to them.
-                    arena::Output::Move(inner) => outstanding.push(Output::Move(Move {
-                        ledger: *name,
-                        inner,
-                    })),
+                    arena::Output::Move(inner) => outstanding.push(Output::Move(inner)),
                     _ => {}
                 }
             }

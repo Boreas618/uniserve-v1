@@ -748,7 +748,8 @@ pub(super) proof fn lemma_end_done(
         spec_take(pre, post, Input::Finished(f)),
 {
     assert(post.arenas == s1.arenas && post.retirements == s1.retirements && post.flights == s1.flights
-        && post.completed == pre.completed && post.writers == pre.writers && post.owner == pre.owner);
+        && post.completed == pre.completed && post.writers == pre.writers && post.owner == pre.owner
+        && post.tag == pre.tag);
     assert(super::seq_extends(s1.outputs, post.outputs));
     assert forall|i: int| 0 <= i < pre.outputs.len() implies #[trigger] post.outputs[i] == pre.outputs[i] by {
         assert(post.outputs[i] == s1.outputs[i]);
@@ -961,6 +962,7 @@ pub(super) proof fn lemma_end_state(
 /// A move's output, as `emitted_one` states it of the ledger `v` after the step.
 pub open spec fn move_out(pre: ArenasView, v: ArenasView, m: Move) -> bool {
     &&& pre.next_id <= m.spec_id()
+    &&& m.spec_ledger() == (pre.owner, pre.tag)
     &&& m.spec_after() == v.writers
     &&& exists|j: int|
         0 <= j < v.flights.len() && (#[trigger] v.flights[j]).id == m.spec_id() && v.flights[j].block == m.spec_block()
@@ -1084,8 +1086,8 @@ pub open spec fn move_step(
     })
     &&& c1.flights.last() == (Flight { id: fid, block, from: page, to, align, released: None, owner: c0.lessee, external })
     &&& match c1.outputs.last() {
-        Output::Move(m) => m.spec_id() == fid && m.spec_block() == block && m.spec_page() == page && m.spec_to() == to
-            && m.spec_after() == c0.writers && m.spec_owner() == c0.lessee,
+        Output::Move(m) => m.spec_id() == fid && m.spec_ledger() == (c0.owner, c0.tag) && m.spec_block() == block
+            && m.spec_page() == page && m.spec_to() == to && m.spec_after() == c0.writers && m.spec_owner() == c0.lessee,
         _ => false,
     }
     &&& c1.arenas.len() == c0.arenas.len()
@@ -1542,7 +1544,7 @@ pub(super) proof fn lemma_move_started(
 }
 
 /// The moves of an answered `migrate` question are a step of the ledger, and keep its invariant.
-pub(super) proof fn lemma_migrated_done(pre: ArenasView, c: ArenasView, s1: ArenasView, post: ArenasView, mig: Migrated, retry: Seq<Demand>)
+pub(super) proof fn lemma_migrated_done(pre: ArenasView, c: ArenasView, s1: ArenasView, post: ArenasView, mig: Migrated, retry: Seq<(BlockId, Demand)>)
     requires
         spec_inv(pre),
         match pre.question {
@@ -1566,6 +1568,7 @@ pub(super) proof fn lemma_migrated_done(pre: ArenasView, c: ArenasView, s1: Aren
         post.completed == s1.completed,
         post.writers == s1.writers,
         post.owner == s1.owner,
+        post.tag == s1.tag,
         post.lessee == s1.lessee,
         post.names == s1.names,
         post.page_pins == s1.page_pins,
@@ -2633,7 +2636,15 @@ impl Arenas {
                     let _prev = self.flights.insert(fid, fl);
                     let _ = self.all_flight_pages.insert(page_key(page), fid);
                     let after = copy_stamps(&self.writers);
-                    self.outputs.push_back(Output::Move(Move { id: fid, owner, block, page, to, after }));
+                    self.outputs.push_back(Output::Move(Move {
+                        id: fid,
+                        owner,
+                        ledger: (self.owner, self.tag),
+                        block,
+                        page,
+                        to,
+                        after,
+                    }));
                     accepted.push(fid);
                     let ghost c1 = self.view();
                     let ghost mf0 = move_fixed@;

@@ -45,10 +45,11 @@ use super::{
 
 /// The snapshot formats this build reads, of which it writes the newest.
 ///
-/// Format 19 replaces `Import::push` with `Import::follow` and adds `follows` and `peer_follows`
-/// for streaming KV follow, superseding format 18 so older binaries are refused during version
-/// negotiation rather than failing mid-deserialization.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(19, 19);
+/// Format 20 unifies arena ledger demands on [`crate::storage::Demand`] paired with their
+/// [`BlockId`] as `(BlockId, crate::storage::Demand)`, superseding format 19's flat 9-field
+/// `arena::Demand` encoding so older binaries are refused during version negotiation rather than
+/// failing mid-deserialization.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(20, 20);
 
 verus! {
 
@@ -1018,7 +1019,10 @@ fn ledgers_from_snapshot(
             Ok(map) => {
                 &&& map.wf()
                 &&& forall|q: LedgerId|
-                    #[trigger] map.dom_spec().contains(q) ==> map.map_view()[q].wf()
+                    #[trigger] map.dom_spec().contains(q) ==> {
+                        &&& map.map_view()[q].wf()
+                        &&& map.map_view()[q].spec_ledger() == q
+                    }
                 &&& forall|q: LedgerId, idx: u32, h: super::arena::Held|
                     map.dom_spec().contains(q) ==> !(#[trigger] map.map_view()[q].unheld_contains_spec(idx, h))
                 &&& ledgers_state(map.map_view()) == pairs_map(snapshot_ledgers_pairs(ledgers@))
@@ -1032,7 +1036,10 @@ fn ledgers_from_snapshot(
         invariant
             0 <= i <= ledgers@.len(),
             map.wf(),
-            forall|q: LedgerId| #[trigger] map.dom_spec().contains(q) ==> map.map_view()[q].wf(),
+            forall|q: LedgerId| #[trigger] map.dom_spec().contains(q) ==> {
+                &&& map.map_view()[q].wf()
+                &&& map.map_view()[q].spec_ledger() == q
+            },
             forall|q: LedgerId, idx: u32, h: super::arena::Held|
                 map.dom_spec().contains(q) ==> !(#[trigger] map.map_view()[q].unheld_contains_spec(idx, h)),
             ledgers_state(map.map_view())
@@ -1539,13 +1546,19 @@ fn restore_cross_ledger_publish_pins(ledgers: &mut DenseMap<LedgerId, Arenas>)
     requires
         old(ledgers).wf(),
         forall|q: LedgerId|
-            #[trigger] old(ledgers).dom_spec().contains(q) ==> old(ledgers).map_view()[q].wf(),
+            #[trigger] old(ledgers).dom_spec().contains(q) ==> {
+                &&& old(ledgers).map_view()[q].wf()
+                &&& old(ledgers).map_view()[q].spec_ledger() == q
+            },
         forall|q: LedgerId, idx: u32, h: super::arena::Held|
             old(ledgers).dom_spec().contains(q) ==> !(#[trigger] old(ledgers).map_view()[q].unheld_contains_spec(idx, h)),
     ensures
         final(ledgers).wf(),
         forall|q: LedgerId|
-            #[trigger] final(ledgers).dom_spec().contains(q) ==> final(ledgers).map_view()[q].wf(),
+            #[trigger] final(ledgers).dom_spec().contains(q) ==> {
+                &&& final(ledgers).map_view()[q].wf()
+                &&& final(ledgers).map_view()[q].spec_ledger() == q
+            },
         forall|q: LedgerId, idx: u32, h: super::arena::Held|
             final(ledgers).dom_spec().contains(q) ==> !(#[trigger] final(ledgers).map_view()[q].unheld_contains_spec(idx, h)),
         ledgers_state(final(ledgers).map_view()) == ledgers_state(old(ledgers).map_view()),
@@ -1558,7 +1571,10 @@ fn restore_cross_ledger_publish_pins(ledgers: &mut DenseMap<LedgerId, Arenas>)
         invariant
             ledgers.wf(),
             ledgers.map_view() == orig,
-            forall|q: LedgerId| #[trigger] ledgers.dom_spec().contains(q) ==> ledgers.map_view()[q].wf(),
+            forall|q: LedgerId| #[trigger] ledgers.dom_spec().contains(q) ==> {
+                &&& ledgers.map_view()[q].wf()
+                &&& ledgers.map_view()[q].spec_ledger() == q
+            },
             n == ledgers.keys_spec().len(),
             0 <= i <= n,
         decreases n - i,
@@ -1583,7 +1599,10 @@ fn restore_cross_ledger_publish_pins(ledgers: &mut DenseMap<LedgerId, Arenas>)
     while pi < pins.len()
         invariant
             ledgers.wf(),
-            forall|q: LedgerId| #[trigger] ledgers.dom_spec().contains(q) ==> ledgers.map_view()[q].wf(),
+            forall|q: LedgerId| #[trigger] ledgers.dom_spec().contains(q) ==> {
+                &&& ledgers.map_view()[q].wf()
+                &&& ledgers.map_view()[q].spec_ledger() == q
+            },
             forall|q: LedgerId, idx: u32, h: super::arena::Held|
                 ledgers.dom_spec().contains(q) ==> !(#[trigger] ledgers.map_view()[q].unheld_contains_spec(idx, h)),
             ledgers_state(ledgers.map_view()) == ledgers_state(orig),
@@ -1622,7 +1641,8 @@ fn restore_cross_ledger_publish_pins(ledgers: &mut DenseMap<LedgerId, Arenas>)
                 proof {
                     let post_map = ledgers.map_view();
                     assert forall|q: LedgerId| #[trigger] ledgers.dom_spec().contains(q)
-                        implies ledgers.map_view()[q].wf() by {
+                        implies ledgers.map_view()[q].wf()
+                            && ledgers.map_view()[q].spec_ledger() == q by {
                         if q != rw_key {
                             assert(pre_map.dom().contains(q));
                         }
@@ -2582,9 +2602,9 @@ impl BufferPool {
             return Err("maintenance work waits to finish".to_owned());
         }
         let mut ledgers = Vec::with_capacity(self.paging.ledgers.len());
-        for (name, ledger) in self.paging.ledgers.iter() {
+        for (_name, ledger) in self.paging.ledgers.iter() {
             let snap = ledger
-                .stated(name.1)
+                .stated()
                 .ok_or_else(|| "a ledger's outputs wait to be taken".to_owned())?;
             ledgers.push(snap);
         }

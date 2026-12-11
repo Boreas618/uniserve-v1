@@ -25,11 +25,12 @@ use crate::storage::{
     Completion, GroupId, HostAttachment, Lender, Open, OwnerId, Page, Request, RequestId, Segment,
 };
 
+use super::arena::{Allocate, Migrate, Move};
 #[cfg(verus_keep_ghost)]
 use super::bridge::{
     spec_kv_conserved, spec_p2_integrity_except_pins, spec_p2_pins_except_validity,
 };
-use super::pages::{Allocate, Migrate, Move, Reply};
+use super::pages::Reply;
 use super::spec::SpecPoolState;
 #[cfg(verus_keep_ghost)]
 use super::spec::{spec_p1_isolation, spec_p5_trial_visibility};
@@ -488,8 +489,8 @@ impl Machine for BufferPool {
     /// The step of the abstract machine ([`spec_take`]) over the pool's abstraction
     /// ([`BufferPool::view`]), between pools that hold the representation invariant.
     open spec fn spec_step(pre: Self, post: Self, input: Input) -> bool {
-        &&& pre.inv()
-        &&& post.inv()
+        &&& BufferPool::safe_inv(&pre)
+        &&& BufferPool::safe_inv(&post)
         &&& spec_take(pre.view(), post.view(), input)
     }
 

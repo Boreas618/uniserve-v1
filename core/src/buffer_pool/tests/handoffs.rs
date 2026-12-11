@@ -1335,7 +1335,7 @@ fn cross_session_import_deduplicates_shared_prefix_without_cache_pollution() {
             while let Some(out) = pool.next_asked() {
                 match out {
                     PoolOutput::Allocate(q) => {
-                        let arena = q.demands()[0].arena;
+                        let arena = q.demands()[0].1.arena;
                         let set = free.entry(arena).or_default();
                         let ans: Vec<Option<u64>> =
                             q.demands().iter().map(|_| set.pop_first()).collect();
@@ -1899,7 +1899,7 @@ fn same_representation_cross_session_import_mounts_private_for_commit_and_dual_p
         while let Some(out) = pool.next_asked() {
             match out {
                 PoolOutput::Allocate(q) => {
-                    let arena = q.demands()[0].arena;
+                    let arena = q.demands()[0].1.arena;
                     if Some(arena) == ro_arena {
                         *ro_allocs += q.demands().len();
                     }
@@ -2222,7 +2222,7 @@ fn shortage_reclaims_unheld_imported_sources_without_disturbing_live_owners_or_p
                     PoolOutput::Allocate(alloc) => {
                         let mut offsets = Vec::with_capacity(alloc.demands().len());
                         let mut all_ok = true;
-                        for d in alloc.demands() {
+                        for (_, d) in alloc.demands() {
                             if let Some(off) = free.get_mut(&d.arena).and_then(|s| s.pop_first()) {
                                 offsets.push((d.arena, off));
                             } else {
@@ -2635,7 +2635,7 @@ fn cross_repr_imported_prefix_commits_into_cache_and_publishes_to_dual_ro() {
         while let Some(out) = pool.next_asked() {
             match out {
                 PoolOutput::Allocate(q) => {
-                    let arena = q.demands()[0].arena;
+                    let arena = q.demands()[0].1.arena;
                     if Some(arena) == ro_watch {
                         *ro_allocs += q.demands().len();
                     }
@@ -3228,7 +3228,7 @@ fn set_target_converge_evicts_unheld_imported_sources_with_skip_pinned_leaves() 
             match out {
                 PoolOutput::Allocate(alloc) => {
                     let mut reply = Vec::with_capacity(alloc.demands().len());
-                    for d in alloc.demands() {
+                    for (_, d) in alloc.demands() {
                         reply.push(free.get_mut(&d.arena).and_then(|s| s.pop_first()));
                     }
                     crate::machine::Machine::take(pool, alloc.answer(reply));

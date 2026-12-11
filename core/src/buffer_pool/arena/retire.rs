@@ -1112,6 +1112,7 @@ pub(super) proof fn lemma_advance_emitted(
         advanced_outputs(pre, s1, due),
         pre.next_id <= s1.next_id,
         post.owner == pre.owner,
+        post.tag == pre.tag,
         !settled(s1) ==> s2 == s1,
         settled(s1) && s1.next_id < u64::MAX ==> asked_allocate(s1, s2, waiting_demands(s1.question), true)
             && s2.pending == s1.pending && s2.pending_publishes == s1.pending_publishes,
@@ -1203,7 +1204,8 @@ pub(super) proof fn lemma_advance_done(
 {
     // The questions leave the arenas, the retirements and the moves as `s1` holds them.
     assert(post.arenas == s1.arenas && post.retirements == s1.retirements && post.flights == s1.flights
-        && post.completed == s1.completed && post.writers == s1.writers && post.owner == s1.owner);
+        && post.completed == s1.completed && post.writers == s1.writers && post.owner == s1.owner
+        && post.tag == s1.tag);
     assert(super::seq_extends(s1.outputs, post.outputs));
     assert(s1.next_id <= post.next_id);
     assert(s1.flights == pre.flights);
@@ -2258,8 +2260,10 @@ impl Arenas {
         ensures
             final(self).wf(),
             final(self).view().owner == old(self).view().owner,
+            final(self).view().tag == old(self).view().tag,
             final(self).view().lessee == old(self).view().lessee,
             final(self).view().arenas.len() == old(self).view().arenas.len(),
+            final(self).spec_ledger() == old(self).spec_ledger(),
             unheld_monotone(*old(self), *final(self)),
     {
         if self.retirements.len() == 0 {
@@ -2320,6 +2324,7 @@ impl Arenas {
             assert(post.retirements == s1.retirements);
             assert(post.flights == pre.flights);
             assert(post.owner == pre.owner);
+            assert(post.tag == pre.tag);
             assert(post.lessee == pre.lessee);
             lemma_advance_wf(pre, s1, post, due@);
             lemma_advance_moves(pre, s1, post, due@);
