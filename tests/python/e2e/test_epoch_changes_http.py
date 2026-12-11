@@ -583,13 +583,18 @@ def _cache_bytes_of(
     )
 
 
-def _released(server: Server, epoch: int, previous: set[int]) -> None:
+def _released(
+    server: Server,
+    epoch: int,
+    previous: set[tuple[str | None, str | None, int]],
+) -> None:
     """Return once the quotas reserve the committed `epoch` alone and the
-    previous epoch's main processes `previous` ended.
+    previous epoch's engine launches `previous` ended.
 
-    The releases follow the commit's phase: the processes' exits are their
-    ``process`` events and the reservations' ends the quotas' gauges, which
-    are read every second.
+    The releases follow the commit's phase: each launch's end is its
+    ``process`` event (distinct per generation even when epochs share a
+    resident OS process) and the reservations' ends are the quotas' gauges,
+    which are read every second.
     """  # noqa: D205
     server.wait_until(
         lambda: all(
@@ -600,7 +605,7 @@ def _released(server: Server, epoch: int, previous: set[int]) -> None:
         "the quotas did not reserve the committed epoch alone",
     )
     server.wait_until(
-        lambda: not previous & updates.running_engine_pids(server),
+        lambda: not previous & updates.running_engine_launches(server),
         RELEASE_S,
         "an engine of the previous epoch outlived the commit",
     )
@@ -705,7 +710,7 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
 ):
     with _serve(deployments, _topology(topology), READ_TRIAL) as server:
         serving = _executing(server)
-        engines_before = updates.running_engine_pids(server)
+        engines_before = updates.running_engine_launches(server)
         # Every GPU's quota reserves the serving epoch alone, within its
         # limit: its weights, KV cache segments, graph pool and process.
         quotas = _quotas(server)
@@ -729,7 +734,7 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
             # with its processes and everything they hold: the weights and
             # the segments of the regions both name are reserved once, held
             # by both, and each epoch keeps its own process.
-            assert engines_before <= updates.running_engine_pids(server), (
+            assert engines_before <= updates.running_engine_launches(server), (
                 engines_before
             )
             quotas = _quotas(server, trial.began)
@@ -951,7 +956,7 @@ def test_a_change_of_layout_moves_device_memory_and_reaches_the_host_tier(
     """  # noqa: D205
     with _serve(deployments, READ_TRIAL) as server:
         serving = _executing(server)
-        engines_before = updates.running_engine_pids(server)
+        engines_before = updates.running_engine_launches(server)
         held = _cache_bytes_of(server, serving)
         response = _chat(server, CACHED_PROMPT)
         _, cached = _found(server, lambda: _chat(server, CACHED_PROMPT))
@@ -1068,7 +1073,7 @@ def _degree_changed(
     previous epoch's engines ended, the bytes each rank the leader states
     read from the checkpoint and those it derived, by rank.
     """  # noqa: D205
-    engines_before = updates.running_engine_pids(server)
+    engines_before = updates.running_engine_launches(server)
     streams = [Streaming(server)]
     streams[0].wait_for(EARLY_TOKENS)
     # The target derives its weights before its switch, which can take

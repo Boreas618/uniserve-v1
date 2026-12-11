@@ -60,6 +60,7 @@ use crate::storage::pool::local_copy::DeviceBufferRegistry;
 pub(crate) struct CancelSignal {
     cancelled: AtomicBool,
     wake_fd: Option<OwnedFd>,
+    service_cancel: Option<(service::Cancel, service::Cancellation)>,
     state: Mutex<bool>,
     condvar: Condvar,
 }
@@ -76,6 +77,7 @@ impl Default for CancelSignal {
         Self {
             cancelled: AtomicBool::new(false),
             wake_fd,
+            service_cancel: service::Cancel::new().ok(),
             state: Mutex::new(false),
             condvar: Condvar::new(),
         }
@@ -96,9 +98,11 @@ impl CancelSignal {
         }
         // SAFETY: `fd >= 0` is a newly created valid file descriptor owned exclusively here.
         let wake_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let service_cancel = service::Cancel::new().ok();
         Ok(Self {
             cancelled: AtomicBool::new(false),
             wake_fd: Some(wake_fd),
+            service_cancel,
             state: Mutex::new(false),
             condvar: Condvar::new(),
         })
@@ -115,9 +119,21 @@ impl CancelSignal {
         self.wake_fd.as_ref().map(OwnedFd::as_raw_fd)
     }
 
-    /// Triggers cancellation once, waking every `poll`/`wait_until` and `Condvar` waiter.
+    /// Cloneable [`service::Cancellation`] handle linked to this signal, so `builder::Jobs` and
+    /// `builder::child::Child` subprocesses cancel immediately when [`Self::trigger`] fires.
+    pub(crate) fn cancellation(&self) -> Option<service::Cancellation> {
+        self.service_cancel
+            .as_ref()
+            .map(|(_, cancellation)| cancellation.clone())
+    }
+
+    /// Triggers cancellation once, waking every `poll`/`wait_until`, `service::Cancellation`, and
+    /// `Condvar` waiter.
     pub(crate) fn trigger(&self) {
         if !self.cancelled.swap(true, Ordering::AcqRel) {
+            if let Some((cancel, _)) = &self.service_cancel {
+                cancel.cancel();
+            }
             if let Some(fd) = &self.wake_fd {
                 let one: u64 = 1;
                 // SAFETY: `fd` is a valid non-blocking eventfd owned by `self` and `&one` is an
