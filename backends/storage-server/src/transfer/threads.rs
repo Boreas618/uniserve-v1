@@ -71,7 +71,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::{
-    FabricExport, Link, LinkBandwidth, LinkEnd, LinkShare, Priority, TaskFailure, TaskStatus,
+    FabricExport, Link, LinkBandwidth, LinkEnd, LinkShare, Priority, Span, TaskFailure, TaskStatus,
     Throttle,
 };
 use hlse::kv::Transport;
@@ -85,7 +85,7 @@ use super::network::{Inbound, Lease, Network, Source};
 use super::storage::{Fabric, Mapping};
 use super::storage_name;
 use super::transport::{
-    ActiveTransfer, RegionHandle, RemoteHardware, RowTransfer, remote_path, select_remote_path,
+    ActiveTransfer, RegionHandle, RemoteHardware, descriptor_count, remote_path, select_remote_path,
 };
 
 /// What runs a copy thread's copies.
@@ -227,33 +227,6 @@ impl End {
     }
 }
 
-/// Bytes of one move still to copy, or one chunk of them.
-#[derive(Clone)]
-pub(super) struct Piece {
-    pub(super) task: u64,
-    pub(super) source: End,
-    pub(super) source_offset: u64,
-    pub(super) destination: End,
-    pub(super) destination_offset: u64,
-    /// The bytes of each row.
-    pub(super) bytes: u64,
-    /// Rows at the pitches, row `r` from `source_offset + r *
-    /// source_pitch` to `destination_offset + r * destination_pitch`; one
-    /// row is a plain copy.
-    pub(super) rows: u64,
-    pub(super) source_pitch: u64,
-    pub(super) destination_pitch: u64,
-    /// The round of its task the piece copies in ([`Threads::submit`]).
-    pub(super) round: u32,
-}
-
-impl Piece {
-    /// The bytes the piece copies.
-    fn copied(&self) -> u64 {
-        self.bytes * self.rows
-    }
-}
-
 /// Maximum wait time past a network chunk's expected arrival, so a wedged RDMA operation or hung
 /// peer cannot pin a copy thread forever: a chunk not seen to end by then is lost
 /// ([`Copied::Lost`]), and its regions stay held.
@@ -279,8 +252,8 @@ struct TaskState {
     /// Per-link bandwidth share caps in `[Throttle::FLOOR, 1.0]` for pre-copy tasks, combined with
     /// each link's serving-step feedback throttle (`min(throttle_share, cap)`).
     pre_copy: HashMap<Link, f64>,
-    /// The pieces of its rounds after the one queued, by round, and the priority they queue at.
-    later: BTreeMap<u32, Vec<(ThreadKey, Piece)>>,
+    /// The spans of its rounds after the one queued, by round, and the priority they queue at.
+    later: BTreeMap<u32, Vec<(ThreadKey, Span<End>)>>,
     priority: Priority,
     /// The timeline of its rounds, which its end reports beside a copy manifest's prediction.
     timeline: Timeline,
@@ -408,10 +381,10 @@ impl Budget {
     }
 }
 
-/// The pieces of one copy thread, by priority.
+/// The spans of one copy thread, by priority, each tagged with its task ID.
 #[derive(Default)]
 struct Queue {
-    levels: [VecDeque<Piece>; Priority::COUNT],
+    levels: [VecDeque<(u64, Span<End>)>; Priority::COUNT],
 }
 
 /// What the copy threads share with the main thread.
@@ -453,8 +426,8 @@ const MAX_NETWORK_BATCH_DESCRIPTORS: usize = 512;
 
 /// What a copy thread does next.
 enum Next {
-    /// Copy this batch of one or more chunks belonging to the same task.
-    Batch(Vec<Piece>),
+    /// Copy this batch of one or more chunks belonging to `task`.
+    Batch(u64, Vec<Span<End>>),
     /// Nothing is queued: complete the oldest batch in flight.
     Busy,
     /// Nothing is queued or in flight: the thread ends.
@@ -468,17 +441,12 @@ impl State {
     /// Always takes at least one chunk (splitting an oversized piece just as single-chunk dequeue
     /// does) and stops at task boundaries so per-task pacing caps, cancellation, and progress
     /// accounting remain exact.
-    fn take_batch(&mut self, thread: &ThreadKey, chunk: u64, max_pieces: usize) -> Vec<Piece> {
-        self.take_batch_from_highest(thread, chunk, max_pieces)
-            .unwrap_or_default()
-    }
-
-    fn take_batch_from_highest(
+    fn take_batch(
         &mut self,
         thread: &ThreadKey,
         chunk: u64,
         max_pieces: usize,
-    ) -> Option<Vec<Piece>> {
+    ) -> Option<(u64, Vec<Span<End>>)> {
         let max_pieces = max_pieces.max(1);
         let queue = self.queues.get_mut(thread)?;
         let level = queue.levels.iter_mut().find(|level| !level.is_empty())?;
@@ -489,11 +457,11 @@ impl State {
         let mut task_id: Option<u64> = None;
 
         while taken_batch.len() < max_pieces {
-            let Some(front) = level.front_mut() else {
+            let Some((front_task, front)) = level.front_mut() else {
                 break;
             };
             if let Some(expected_task) = task_id
-                && front.task != expected_task
+                && *front_task != expected_task
             {
                 break;
             }
@@ -507,6 +475,7 @@ impl State {
                 left
             };
 
+            let item_task = *front_task;
             let mut taken = front.clone();
             let whole = if front.rows > 1 {
                 // Rows at a pitch are taken whole, as many as fit the remaining budget, and at
@@ -526,7 +495,7 @@ impl State {
                 front.bytes == 0
             };
 
-            task_id.get_or_insert(taken.task);
+            task_id.get_or_insert(item_task);
             total_bytes = total_bytes.saturating_add(taken.copied());
             if whole {
                 level.pop_front();
@@ -539,39 +508,38 @@ impl State {
             }
         }
 
-        if let Some(task_id) = task_id
-            && let Some(task) = self.tasks.get_mut(&task_id)
-        {
+        let task_id = task_id?;
+        if let Some(task) = self.tasks.get_mut(&task_id) {
             task.pieces -= whole_taken;
             task.running += taken_batch.len();
             task.timeline.started(Instant::now());
         }
-        Some(taken_batch)
+        Some((task_id, taken_batch))
     }
 
-    /// Take every queued piece of `task` out of its queue. The caller drops
+    /// Take every queued span of `task` out of its queue. The caller drops
     /// them once it released the lock: the last holds of a GPU close its
     /// session as they drop.
-    fn dequeue(&mut self, task: u64) -> Vec<Piece> {
+    fn dequeue(&mut self, task: u64) -> Vec<Span<End>> {
         let mut dequeued = Vec::new();
         for queue in self.queues.values_mut() {
             for level in &mut queue.levels {
-                let (kept, removed) = std::mem::take(level)
+                let (kept, removed): (VecDeque<_>, VecDeque<_>) = std::mem::take(level)
                     .into_iter()
-                    .partition(|piece| piece.task != task);
+                    .partition(|(item_task, _)| *item_task != task);
                 *level = kept;
-                dequeued.extend::<VecDeque<Piece>>(removed);
+                dequeued.extend(removed.into_iter().map(|(_, span)| span));
             }
         }
         if let Some(state) = self.tasks.get_mut(&task) {
             state.pieces = 0;
             let later = std::mem::take(&mut state.later);
-            dequeued.extend(later.into_values().flatten().map(|(_, piece)| piece));
+            dequeued.extend(later.into_values().flatten().map(|(_, span)| span));
         }
         dequeued
     }
 
-    /// Queue the pieces of `task`'s next round on their copy threads, noting the threads that do
+    /// Queue the spans of `task`'s next round on their copy threads, noting the threads that do
     /// not run for the main thread to start; false when it has no round left.
     fn next_round(&mut self, task: u64) -> bool {
         let Some(state) = self.tasks.get_mut(&task) else {
@@ -583,11 +551,11 @@ impl State {
         state.pieces = pieces.len();
         state.timeline.queued(Instant::now());
         let level = state.priority.rank();
-        for (thread, piece) in pieces {
+        for (thread, span) in pieces {
             if self.running.insert(thread.clone()) {
                 self.starting.push(thread.clone());
             }
-            self.queues.entry(thread).or_default().levels[level].push_back(piece);
+            self.queues.entry(thread).or_default().levels[level].push_back((task, span));
         }
         true
     }
@@ -668,7 +636,7 @@ impl State {
         copied: Copied,
         now: Instant,
         progress: Duration,
-    ) -> (bool, Vec<Piece>) {
+    ) -> (bool, Vec<Span<End>>) {
         let (end, held) = match copied {
             Copied::Whole => (None, None),
             Copied::Failed(message) => (
@@ -829,9 +797,8 @@ impl Shared {
     /// after it starts a new thread.
     fn next_batch(&self, thread: &ThreadKey, chunk: u64, max_pieces: usize, busy: bool) -> Next {
         let mut state = self.lock();
-        let pieces = state.take_batch(thread, chunk, max_pieces);
-        if !pieces.is_empty() {
-            return Next::Batch(pieces);
+        if let Some((task, pieces)) = state.take_batch(thread, chunk, max_pieces) {
+            return Next::Batch(task, pieces);
         }
         if busy {
             return Next::Busy;
@@ -892,16 +859,16 @@ impl Shared {
         }
     }
 
-    /// `pieces`, a batch of chunks belonging to the same task, completed, failed or were lost; the
+    /// `pieces`, a batch of chunks belonging to `task`, completed, failed or were lost; the
     /// caller drops them after.
-    fn complete_batch(&self, pieces: &[Piece], copied: Copied) {
-        let Some(first) = pieces.first() else {
+    fn complete_batch(&self, task: u64, pieces: &[Span<End>], copied: Copied) {
+        if pieces.is_empty() {
             return;
-        };
-        let bytes: u64 = pieces.iter().map(Piece::copied).sum();
+        }
+        let bytes: u64 = pieces.iter().map(Span::copied).sum();
         let failed = !matches!(copied, Copied::Whole);
         let (reported, dequeued) = self.lock().complete_batch(
-            first.task,
+            task,
             pieces.len(),
             bytes,
             copied,
@@ -921,8 +888,8 @@ impl Shared {
     /// Fail every chunk queued for `thread` with `message`, until nothing is
     /// queued: the thread cannot copy. It ends when its queue is idle.
     fn refuse(&self, thread: &ThreadKey, message: &str) {
-        while let Next::Batch(pieces) = self.next_batch(thread, u64::MAX, 1, false) {
-            self.complete_batch(&pieces, Copied::Failed(message.to_owned()));
+        while let Next::Batch(task, pieces) = self.next_batch(thread, u64::MAX, 1, false) {
+            self.complete_batch(task, &pieces, Copied::Failed(message.to_owned()));
         }
     }
 }
@@ -990,7 +957,7 @@ impl CopyThreads {
         &mut self,
         task: u64,
         priority: Priority,
-        pieces: Vec<(ThreadKey, Piece)>,
+        pieces: Vec<ScheduledSpan>,
         pre_copy: Vec<LinkShare>,
     ) {
         self.reap_finished();
@@ -999,7 +966,7 @@ impl CopyThreads {
         let queued_pieces = pieces.len();
         let links = pieces
             .iter()
-            .map(|(thread, _)| thread.link.clone())
+            .map(|(thread, _, _)| thread.link.clone())
             .collect();
         let pre_copy: HashMap<Link, f64> = pre_copy
             .into_iter()
@@ -1008,9 +975,9 @@ impl CopyThreads {
                 (entry.link, share)
             })
             .collect();
-        let mut later: BTreeMap<u32, Vec<(ThreadKey, Piece)>> = BTreeMap::new();
-        for (thread, piece) in pieces {
-            later.entry(piece.round).or_default().push((thread, piece));
+        let mut later: BTreeMap<u32, Vec<(ThreadKey, Span<End>)>> = BTreeMap::new();
+        for (thread, round, span) in pieces {
+            later.entry(round).or_default().push((thread, span));
         }
         state.tasks.insert(
             task,
@@ -1231,13 +1198,13 @@ trait Copier {
     /// Maximum pieces coalesced into one submission and completion event.
     const MAX_BATCH_PIECES: usize = 1;
 
-    /// Submit `pieces`'s copies (always non-empty, all belonging to the same task); an error fails
+    /// Submit `pieces`'s copies (always non-empty, all belonging to `task`); an error fails
     /// the task, and no copy runs.
-    fn submit_batch(&mut self, pieces: &[Piece]) -> Result<Self::Flight, String>;
+    fn submit_batch(&mut self, task: u64, pieces: &[Span<End>]) -> Result<Self::Flight, String>;
 
-    /// Wait until `flight`, the copies of `pieces`, completed, whatever became of their task
+    /// Wait until `flight`, the copies of `pieces`, completed, whatever became of `task`
     /// meanwhile: returns how they came out.
-    fn complete_batch(&mut self, pieces: &[Piece], flight: Self::Flight) -> Copied;
+    fn complete_batch(&mut self, task: u64, pieces: &[Span<End>], flight: Self::Flight) -> Copied;
 }
 
 /// How a submitted chunk's copy came out, as its copier saw it.
@@ -1303,15 +1270,18 @@ impl Spent {
 fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cost, born: Instant) {
     let mut chunk = shared.chunk();
     let mut sizing = Sizing::of(cost, chunk, shared.page, C::ASYNCHRONOUS);
-    let mut flight: VecDeque<(Vec<Piece>, C::Flight)> = VecDeque::with_capacity(sizing.depth);
+    let mut flight: VecDeque<(u64, Vec<Span<End>>, C::Flight)> =
+        VecDeque::with_capacity(sizing.depth);
     let mut spent = Spent::default();
     let mut first: Option<Instant> = None;
     let complete =
-        |copier: &mut C, spent: &mut Spent, (pieces, submitted): (Vec<Piece>, C::Flight)| {
+        |copier: &mut C,
+         spent: &mut Spent,
+         (task, pieces, submitted): (u64, Vec<Span<End>>, C::Flight)| {
             let waiting = Instant::now();
-            let copied = copier.complete_batch(&pieces, submitted);
+            let copied = copier.complete_batch(task, &pieces, submitted);
             spent.completing += waiting.elapsed();
-            shared.complete_batch(&pieces, copied);
+            shared.complete_batch(task, &pieces, copied);
         };
     loop {
         // A chunk time the server changed sizes the next batch; batches in flight keep theirs.
@@ -1320,13 +1290,13 @@ fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cos
             chunk = paced;
             sizing = Sizing::of(cost, chunk, shared.page, C::ASYNCHRONOUS);
         }
-        let pieces = match shared.next_batch(
+        let (task, pieces) = match shared.next_batch(
             thread,
             sizing.bytes,
             C::MAX_BATCH_PIECES,
             !flight.is_empty(),
         ) {
-            Next::Batch(pieces) => pieces,
+            Next::Batch(task, pieces) => (task, pieces),
             Next::Busy => {
                 // Nothing is queued: the oldest batch in flight completes first.
                 if let Some(oldest) = flight.pop_front() {
@@ -1339,8 +1309,7 @@ fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cos
                 return;
             }
         };
-        let batch_bytes: u64 = pieces.iter().map(Piece::copied).sum();
-        let task = pieces[0].task;
+        let batch_bytes: u64 = pieces.iter().map(Span::copied).sum();
         let pacing = Instant::now();
         first.get_or_insert(pacing);
         let paced = shared.pace_batch(&thread.link, task, pieces.len(), batch_bytes, &sizing);
@@ -1349,17 +1318,17 @@ fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cos
             continue;
         }
         let submitting = Instant::now();
-        let submitted = copier.submit_batch(&pieces);
+        let submitted = copier.submit_batch(task, &pieces);
         spent.submitting += submitting.elapsed();
         match submitted {
             Ok(submitted) => {
                 spent.chunks += pieces.len() as u64;
                 spent.batches += 1;
                 spent.bytes += batch_bytes;
-                flight.push_back((pieces, submitted));
+                flight.push_back((task, pieces, submitted));
             }
             Err(message) => {
-                shared.complete_batch(&pieces, Copied::Failed(message));
+                shared.complete_batch(task, &pieces, Copied::Failed(message));
                 continue;
             }
         }
@@ -1460,11 +1429,11 @@ impl Copier for DeviceCopier {
     const ASYNCHRONOUS: bool = true;
     const MAX_BATCH_PIECES: usize = MAX_DEVICE_BATCH_PIECES;
 
-    fn submit_batch(&mut self, pieces: &[Piece]) -> Result<Event<Pending>, String> {
+    fn submit_batch(&mut self, _task: u64, pieces: &[Span<End>]) -> Result<Event<Pending>, String> {
         // Resolve every end's lease up front (caching per-segment `DeviceRange` across the batch)
         // so any mapping error fails cleanly before submitting CUDA work.
         let mut range_cache: HashMap<u64, DeviceRange> = HashMap::new();
-        let mut resolved: Vec<(platform::Lease, platform::Lease, &Piece)> =
+        let mut resolved: Vec<(platform::Lease, platform::Lease, &Span<End>)> =
             Vec::with_capacity(pieces.len());
         for piece in pieces {
             // Each end's lease spans the rows the piece copies: the last row starts `rows - 1`
@@ -1608,7 +1577,12 @@ impl Copier for DeviceCopier {
         }
     }
 
-    fn complete_batch(&mut self, _pieces: &[Piece], completion: Event<Pending>) -> Copied {
+    fn complete_batch(
+        &mut self,
+        _task: u64,
+        _pieces: &[Span<End>],
+        completion: Event<Pending>,
+    ) -> Copied {
         if let Err(error) = completion.wait() {
             fatal("waiting for a copy", &error);
         }
@@ -1624,7 +1598,7 @@ impl Copier for HostCopier {
 
     const ASYNCHRONOUS: bool = false;
 
-    fn submit_batch(&mut self, pieces: &[Piece]) -> Result<(), String> {
+    fn submit_batch(&mut self, _task: u64, pieces: &[Span<End>]) -> Result<(), String> {
         for piece in pieces {
             let row_bytes = usize::try_from(piece.bytes)
                 .map_err(|_| "a host copy row exceeds the address space".to_owned())?;
@@ -1650,12 +1624,12 @@ impl Copier for HostCopier {
         Ok(())
     }
 
-    fn complete_batch(&mut self, _pieces: &[Piece], (): ()) -> Copied {
+    fn complete_batch(&mut self, _task: u64, _pieces: &[Span<End>], (): ()) -> Copied {
         Copied::Whole
     }
 }
 
-type NetworkSubBatch = (String, Vec<(RegionHandle, Arc<Source>, RowTransfer)>);
+type NetworkSubBatch = (String, Vec<Span<Arc<Source>, RegionHandle>>);
 
 /// In-flight RDMA transfer(s) submitted for one [`NetworkCopier`] batch.
 struct NetworkFlight {
@@ -1688,7 +1662,7 @@ impl Copier for NetworkCopier<'_> {
     const ASYNCHRONOUS: bool = true;
     const MAX_BATCH_PIECES: usize = MAX_NETWORK_BATCH_PIECES;
 
-    fn submit_batch(&mut self, pieces: &[Piece]) -> Result<Self::Flight, String> {
+    fn submit_batch(&mut self, task: u64, pieces: &[Span<End>]) -> Result<Self::Flight, String> {
         let (disjoint, mut serialized) = prepare_network_sub_batches(self.network, pieces)?;
         let mut active = Vec::with_capacity(disjoint.len());
         let mut post_error = None;
@@ -1708,11 +1682,11 @@ impl Copier for NetworkCopier<'_> {
                 }
             }
         }
-        let batch_bytes: u64 = pieces.iter().map(Piece::copied).sum();
+        let batch_bytes: u64 = pieces.iter().map(Span::copied).sum();
         let seconds = batch_bytes as f64 / self.bandwidth;
         self.due = self.due.max(Instant::now()) + Duration::from_secs_f64(seconds);
         tracing::debug!(
-            task = pieces[0].task,
+            task,
             pieces = pieces.len(),
             batches = active.len() + serialized.len(),
             bytes = batch_bytes,
@@ -1726,8 +1700,12 @@ impl Copier for NetworkCopier<'_> {
         })
     }
 
-    fn complete_batch(&mut self, pieces: &[Piece], mut flight: Self::Flight) -> Copied {
-        let task = pieces[0].task;
+    fn complete_batch(
+        &mut self,
+        task: u64,
+        pieces: &[Span<End>],
+        mut flight: Self::Flight,
+    ) -> Copied {
         // Wait for every already-posted transfer. If any transfer fails, settle every remaining
         // in-flight transfer in `flight.active` before returning `Failed` so no RDMA operation can
         // outlive `pieces`'s buffers; any unsettled transfer escalates to `Copied::Lost`.
@@ -1808,12 +1786,12 @@ impl Copier for NetworkCopier<'_> {
 }
 
 fn post_sub_batch(network: &Network, sub: &NetworkSubBatch) -> Result<ActiveTransfer, String> {
-    let refs: Vec<(RegionHandle, &super::transport::RemoteTarget, RowTransfer)> = sub
+    let refs: Vec<Span<&super::transport::RemoteTarget, RegionHandle>> = sub
         .1
         .iter()
-        .map(|(local, remote, transfer)| (*local, &remote.reach, *transfer))
+        .map(|span| span.with_ends(&span.source.reach, span.destination))
         .collect();
-    network.post_batch(&sub.0, &refs)
+    network.post_reads(&sub.0, &refs)
 }
 
 /// Resolves local registrations (cached per `(transport, mapping_id)` across the batch) and
@@ -1821,7 +1799,7 @@ fn post_sub_batch(network: &Network, sub: &NetworkSubBatch) -> Result<ActiveTran
 /// sub-batches.
 fn prepare_network_sub_batches(
     network: &Network,
-    pieces: &[Piece],
+    pieces: &[Span<End>],
 ) -> Result<(Vec<NetworkSubBatch>, VecDeque<NetworkSubBatch>), String> {
     let mut reg_cache: HashMap<(Transport, u64), RegionHandle> = HashMap::new();
     let mut resolved = Vec::with_capacity(pieces.len());
@@ -1837,14 +1815,6 @@ fn prepare_network_sub_batches(
             .destination_offset
             .checked_add(span)
             .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
-        let transfer = RowTransfer {
-            local_offset: piece.destination_offset,
-            local_pitch: piece.destination_pitch,
-            remote_offset: piece.source_offset,
-            remote_pitch: piece.source_pitch,
-            row_bytes: piece.bytes,
-            rows: piece.rows,
-        };
         let dst_key = mapped.id();
         let dst_interval = (piece.destination_offset, dst_end);
         let transport = source.reach.transport();
@@ -1857,13 +1827,17 @@ fn prepare_network_sub_batches(
                 handle
             }
         };
-        resolved.push((local, Arc::clone(source), transfer, dst_key, dst_interval));
+        resolved.push((
+            piece.with_ends(Arc::clone(source), local),
+            dst_key,
+            dst_interval,
+        ));
     }
 
     Ok(partition_network_sub_batches(resolved))
 }
 
-type ResolvedNetworkItem = (RegionHandle, Arc<Source>, RowTransfer, u64, (u64, u64));
+type ResolvedNetworkItem = (Span<Arc<Source>, RegionHandle>, u64, (u64, u64));
 
 /// Partitions resolved RDMA items into disjoint batched sub-batches (bounded by
 /// [`MAX_NETWORK_BATCH_DESCRIPTORS`] and compatible remote target) plus sequential `serialized`
@@ -1877,8 +1851,8 @@ fn partition_network_sub_batches(
     let mut current_descs: usize = 0;
     let mut in_serialized = false;
 
-    for (local, remote, transfer, dst_key, dst_interval) in resolved {
-        let item_descs = transfer.descriptor_count();
+    for (span, dst_key, dst_interval) in resolved {
+        let item_descs = descriptor_count(&span);
         let overlaps_prior = dst_ranges
             .get(&dst_key)
             .is_some_and(|ranges| ranges.iter().any(|&d| intervals_overlap(dst_interval, d)));
@@ -1888,7 +1862,8 @@ fn partition_network_sub_batches(
             // piece is posted; move into sequential `serialized` sub-batches and reset trackers.
             in_serialized = true;
             dst_ranges.clear();
-            serialized.push_back((remote.endpoint.clone(), vec![(local, remote, transfer)]));
+            let endpoint = span.source.endpoint.clone();
+            serialized.push_back((endpoint, vec![span]));
             dst_ranges.entry(dst_key).or_default().push(dst_interval);
             current_descs = item_descs;
             continue;
@@ -1900,18 +1875,20 @@ fn partition_network_sub_batches(
             disjoint.last_mut()
         };
         let can_append = target_list.as_ref().is_some_and(|batch| {
-            batch.0 == remote.endpoint
-                && batch.1.first().is_some_and(|(_, first_remote, _)| {
-                    first_remote.reach.same_target(&remote.reach)
-                })
+            batch.0 == span.source.endpoint
+                && batch
+                    .1
+                    .first()
+                    .is_some_and(|first| first.source.reach.same_target(&span.source.reach))
                 && current_descs.saturating_add(item_descs) <= MAX_NETWORK_BATCH_DESCRIPTORS
         });
 
         if can_append && let Some(batch) = target_list {
-            batch.1.push((local, remote, transfer));
+            batch.1.push(span);
             current_descs = current_descs.saturating_add(item_descs);
         } else {
-            let new_batch = (remote.endpoint.clone(), vec![(local, remote, transfer)]);
+            let endpoint = span.source.endpoint.clone();
+            let new_batch = (endpoint, vec![span]);
             if in_serialized {
                 serialized.push_back(new_batch);
             } else {
@@ -2062,16 +2039,19 @@ fn coalesce_adjacent_inbound(moves: Vec<Inbound>, out: &mut Vec<Inbound>) {
     }
 }
 
-/// A task's pieces from other hosts, each on its copy thread, and the exposures
+/// A resolved transfer span paired with its copy thread and task round.
+pub(super) type ScheduledSpan = (ThreadKey, u32, Span<End>);
+
+/// A task's spans from other hosts, each on its copy thread and round, and the exposures
 /// it ends when it ends.
 pub(super) struct Sources {
-    pub(super) pieces: Vec<(ThreadKey, Piece)>,
+    pub(super) pieces: Vec<ScheduledSpan>,
     pub(super) leases: Vec<Lease>,
 }
 
 /// Exposes remote regions through `network`, checks each span against its exposed range,
 /// registers local allocations (or imports NVLink fabric handles when [`select_remote_path`]
-/// selects [`RemotePath::Fabric`]), and builds the pieces for task `task`. Releases any exposures
+/// selects [`RemotePath::Fabric`]), and builds the spans for task `task`. Releases any exposures
 /// acquired if preparing any move fails.
 pub(super) fn pieces(
     network: &Network,
@@ -2090,15 +2070,7 @@ pub(super) fn pieces(
     let (sources, leases) = network.expose_sources(&moves, cancelled)?;
     let expose_ms = exposing.elapsed().as_millis() as u64;
     let registering = Instant::now();
-    match build_pieces(
-        network,
-        calibration,
-        hardware,
-        task,
-        moves,
-        &sources,
-        cancelled,
-    ) {
+    match build_pieces(network, calibration, hardware, moves, &sources, cancelled) {
         Ok(pieces) => {
             tracing::info!(
                 task,
@@ -2121,11 +2093,10 @@ fn build_pieces(
     network: &Network,
     calibration: &Calibration,
     hardware: RemoteHardware,
-    task: u64,
     moves: Vec<Inbound>,
     sources: &super::network::ExposedSources,
     cancelled: &AtomicBool,
-) -> Result<Vec<(ThreadKey, Piece)>, (TaskFailure, String)> {
+) -> Result<Vec<ScheduledSpan>, (TaskFailure, String)> {
     let copy_err = |message: String| (TaskFailure::Copy, message);
     let mut pieces = Vec::with_capacity(moves.len());
     // Each fabric handle is imported once per task and GPU.
@@ -2155,8 +2126,8 @@ fn build_pieces(
             mapped: Arc::clone(&copy.local),
             hold: copy.hold.clone(),
         };
-        let read = Piece {
-            task,
+        let round = copy.round;
+        let read = Span {
             source: End::Remote(Arc::clone(source)),
             source_offset: remote_offset,
             destination: local,
@@ -2165,7 +2136,6 @@ fn build_pieces(
             rows: copy.rows,
             source_pitch: copy.remote_pitch,
             destination_pitch: copy.local_pitch,
-            round: copy.round,
         };
         let End::Given { mapped, hold } = &read.destination else {
             unreachable!("a READ's destination is this host's allocation");
@@ -2202,7 +2172,8 @@ fn build_pieces(
                         .ok_or_else(|| copy_err("a span's source offset overflows".into()))?;
                     pieces.push((
                         thread,
-                        Piece {
+                        round,
+                        Span {
                             source: import,
                             source_offset,
                             ..read
@@ -2239,6 +2210,7 @@ fn build_pieces(
                 runner: Runner::Network,
                 path: Some(fallback_path),
             },
+            round,
             read,
         ));
     }
@@ -2384,9 +2356,8 @@ mod tests {
         }
     }
 
-    fn test_piece(task: u64, bytes: u64, rows: u64, pitch: u64) -> Piece {
-        Piece {
-            task,
+    fn test_span(bytes: u64, rows: u64, pitch: u64) -> Span<End> {
+        Span {
             source: test_end(),
             source_offset: 0,
             destination: test_end(),
@@ -2395,7 +2366,6 @@ mod tests {
             rows,
             source_pitch: pitch,
             destination_pitch: pitch,
-            round: 0,
         }
     }
 
@@ -2451,7 +2421,7 @@ mod tests {
         thread: &ThreadKey,
         task: u64,
         priority: Priority,
-        pieces: Vec<Piece>,
+        pieces: Vec<Span<End>>,
     ) {
         let now = Instant::now();
         let count = pieces.len();
@@ -2475,8 +2445,8 @@ mod tests {
             },
         );
         let level = &mut state.queues.entry(thread.clone()).or_default().levels[priority.rank()];
-        for piece in pieces {
-            level.push_back(piece);
+        for span in pieces {
+            level.push_back((task, span));
         }
     }
 
@@ -2491,20 +2461,20 @@ mod tests {
             &thread,
             1,
             Priority::Request,
-            (0..5).map(|_| test_piece(1, 10_240, 1, 10_240)).collect(),
+            (0..5).map(|_| test_span(10_240, 1, 10_240)).collect(),
         );
         enqueue_task(
             &shared,
             &thread,
             2,
             Priority::Request,
-            (0..2).map(|_| test_piece(2, 10_240, 1, 10_240)).collect(),
+            (0..2).map(|_| test_span(10_240, 1, 10_240)).collect(),
         );
 
         // Max pieces = 3 caps the first batch at 3 pieces even though byte budget (1 MiB) fits all.
-        let batch1 = shared.lock().take_batch(&thread, 1 << 20, 3);
+        let (task1, batch1) = shared.lock().take_batch(&thread, 1 << 20, 3).unwrap();
+        assert_eq!(task1, 1);
         assert_eq!(batch1.len(), 3);
-        assert!(batch1.iter().all(|p| p.task == 1));
         {
             let state = shared.lock();
             assert_eq!(state.tasks[&1].pieces, 2);
@@ -2512,9 +2482,9 @@ mod tests {
         }
 
         // Next batch takes the remaining 2 pieces of task 1 and stops at the task 2 boundary.
-        let batch2 = shared.lock().take_batch(&thread, 1 << 20, 10);
+        let (task1b, batch2) = shared.lock().take_batch(&thread, 1 << 20, 10).unwrap();
+        assert_eq!(task1b, 1);
         assert_eq!(batch2.len(), 2);
-        assert!(batch2.iter().all(|p| p.task == 1));
         {
             let state = shared.lock();
             assert_eq!(state.tasks[&1].pieces, 0);
@@ -2522,7 +2492,7 @@ mod tests {
         }
 
         // Completing batch1 and abandoning batch2 settles task 1 cleanly.
-        shared.complete_batch(&batch1, Copied::Whole);
+        shared.complete_batch(task1, &batch1, Copied::Whole);
         let reported =
             shared
                 .lock()
@@ -2531,11 +2501,13 @@ mod tests {
         assert!(!shared.lock().tasks.contains_key(&1));
 
         // Task 2 now dequeues cleanly with a byte cap that splits its second piece.
-        let batch3 = shared.lock().take_batch(&thread, 15_360, 10);
+        let (task2, batch3) = shared.lock().take_batch(&thread, 15_360, 10).unwrap();
+        assert_eq!(task2, 2);
         assert_eq!(batch3.len(), 2);
         assert_eq!(batch3[0].bytes, 10_240);
         assert_eq!(batch3[1].bytes, 5_120);
-        let batch4 = shared.lock().take_batch(&thread, 15_360, 10);
+        let (task2b, batch4) = shared.lock().take_batch(&thread, 15_360, 10).unwrap();
+        assert_eq!(task2b, 2);
         assert_eq!(batch4.len(), 1);
         assert_eq!(batch4[0].bytes, 5_120);
         assert_eq!(batch4[0].source_offset, 5_120);
@@ -2573,12 +2545,17 @@ mod tests {
             const ASYNCHRONOUS: bool = true;
             const MAX_BATCH_PIECES: usize = MAX_DEVICE_BATCH_PIECES;
 
-            fn submit_batch(&mut self, pieces: &[Piece]) -> Result<usize, String> {
+            fn submit_batch(&mut self, _task: u64, pieces: &[Span<End>]) -> Result<usize, String> {
                 self.submitted_sizes.push(pieces.len());
                 Ok(pieces.len())
             }
 
-            fn complete_batch(&mut self, _pieces: &[Piece], _flight: usize) -> Copied {
+            fn complete_batch(
+                &mut self,
+                _task: u64,
+                _pieces: &[Span<End>],
+                _flight: usize,
+            ) -> Copied {
                 self.completed_batches += 1;
                 Copied::Whole
             }
@@ -2593,7 +2570,7 @@ mod tests {
             42,
             Priority::Request,
             (0..count)
-                .map(|_| test_piece(42, piece_bytes, 1, piece_bytes))
+                .map(|_| test_span(piece_bytes, 1, piece_bytes))
                 .collect(),
         );
 
@@ -2757,11 +2734,16 @@ mod tests {
             const ASYNCHRONOUS: bool = true;
             const MAX_BATCH_PIECES: usize = MAX_NETWORK_BATCH_PIECES;
 
-            fn submit_batch(&mut self, pieces: &[Piece]) -> Result<usize, String> {
+            fn submit_batch(&mut self, _task: u64, pieces: &[Span<End>]) -> Result<usize, String> {
                 self.batch_sizes.push(pieces.len());
                 Ok(pieces.len())
             }
-            fn complete_batch(&mut self, _pieces: &[Piece], _flight: usize) -> Copied {
+            fn complete_batch(
+                &mut self,
+                _task: u64,
+                _pieces: &[Span<End>],
+                _flight: usize,
+            ) -> Copied {
                 Copied::Whole
             }
         }
@@ -2774,7 +2756,7 @@ mod tests {
             7,
             Priority::Request,
             (0..409)
-                .map(|_| test_piece(7, piece_bytes, 1, piece_bytes))
+                .map(|_| test_span(piece_bytes, 1, piece_bytes))
                 .collect(),
         );
         // 50 GB/s RDMA link at 1 ms chunk -> ~50 MiB chunk budget (~290 pieces) capped by 256.
@@ -2825,15 +2807,15 @@ mod tests {
             .map(|i| {
                 let off = i * 8192;
                 (
-                    local_handle,
-                    Arc::clone(&source),
-                    RowTransfer {
-                        local_offset: off,
-                        local_pitch: 0,
-                        remote_offset: off,
-                        remote_pitch: 0,
-                        row_bytes: 4096,
+                    Span {
+                        source: Arc::clone(&source),
+                        source_offset: off,
+                        destination: local_handle,
+                        destination_offset: off,
+                        bytes: 4096,
                         rows: 1,
+                        source_pitch: 0,
+                        destination_pitch: 0,
                     },
                     1,
                     (off, off + 4096),
@@ -2849,30 +2831,30 @@ mod tests {
         // Add a non-contiguous 2D piece with 400 rows (200 + 400 = 600 > 512) -> splits disjoint.
         let wide_off = 200 * 8192;
         items.push((
-            local_handle,
-            Arc::clone(&source),
-            RowTransfer {
-                local_offset: wide_off,
-                local_pitch: 8192,
-                remote_offset: wide_off,
-                remote_pitch: 8192,
-                row_bytes: 4096,
+            Span {
+                source: Arc::clone(&source),
+                source_offset: wide_off,
+                destination: local_handle,
+                destination_offset: wide_off,
+                bytes: 4096,
                 rows: 400,
+                source_pitch: 8192,
+                destination_pitch: 8192,
             },
             1,
             (wide_off, wide_off + 400 * 8192),
         ));
         // Add a WAW-overlapping write into offset 0..4096 -> deferred into `serialized`.
         items.push((
-            local_handle,
-            source,
-            RowTransfer {
-                local_offset: 0,
-                local_pitch: 0,
-                remote_offset: 4096,
-                remote_pitch: 0,
-                row_bytes: 4096,
+            Span {
+                source,
+                source_offset: 4096,
+                destination: local_handle,
+                destination_offset: 0,
+                bytes: 4096,
                 rows: 1,
+                source_pitch: 0,
+                destination_pitch: 0,
             },
             1,
             (0, 4096),
@@ -3062,7 +3044,6 @@ mod tests {
             &network,
             &calibration,
             hardware,
-            1,
             moves,
             &sources,
             &cancelled,

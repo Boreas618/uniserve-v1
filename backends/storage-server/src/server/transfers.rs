@@ -88,7 +88,7 @@ use std::sync::Arc;
 
 use ::storage::protocol::{
     Allocation, Bandwidths, ContextBytes, ErrorKind, Event, Exposed, Extent, FabricExport, Link,
-    LinkDemand, LinkEnd, LinkShare, Move, Priority, Region, Registration, Response, Role, Rounds,
+    LinkDemand, LinkEnd, LinkShare, Priority, Region, Registration, Response, Role, Rounds,
     Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
 };
 
@@ -1290,7 +1290,7 @@ impl Server {
                     .or_insert(0);
                 *entry = entry.saturating_add(copied);
             }
-            moves.push(Move {
+            moves.push(Span {
                 source,
                 source_offset,
                 destination: destination.allocation.clone(),
@@ -1388,7 +1388,7 @@ impl Server {
             ..mapping(target, &to.record)
         };
         // One row of the whole storage; its pitches are unused.
-        let moves = vec![Move {
+        let moves = vec![Span {
             source: from.allocation.clone(),
             source_offset: 0,
             destination: to.allocation.clone(),
@@ -1485,7 +1485,7 @@ impl Server {
             writable,
         };
         let (from, to) = (mapping(source, false), mapping(target, true));
-        let moves = vec![Move {
+        let moves = vec![Span {
             source: from.allocation.clone(),
             source_offset: 0,
             destination: to.allocation.clone(),
@@ -1615,7 +1615,7 @@ impl Server {
         &mut self,
         transfer_server: ClientId,
         task: Task,
-        moves: Vec<Move>,
+        moves: Vec<Span<Allocation>>,
         rounds: Rounds,
         pre_copy: Vec<LinkShare>,
     ) -> u64 {

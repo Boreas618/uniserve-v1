@@ -106,11 +106,11 @@ impl ByteSpan {
 /// every expert's rows), which the Transfer Server runs as pitched copies.
 /// The spans of a task run in no fixed order, so no span writes bytes
 /// another span of the task reads or writes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Span {
-    pub source: Region,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span<S = Region, D = S> {
+    pub source: S,
     pub source_offset: u64,
-    pub destination: Region,
+    pub destination: D,
     pub destination_offset: u64,
     pub bytes: u64,
     pub rows: u64,
@@ -174,10 +174,39 @@ impl FromIterator<u32> for Rounds {
     }
 }
 
-impl Span {
+impl<S, D> Span<S, D> {
     /// The bytes the span copies: its rows' bytes.
     pub fn copied(&self) -> u64 {
         self.bytes.saturating_mul(self.rows)
+    }
+
+    /// Returns a span with the same offsets, row dimensions, and pitches over new endpoints.
+    pub fn with_ends<S2, D2>(&self, source: S2, destination: D2) -> Span<S2, D2> {
+        Span {
+            source,
+            source_offset: self.source_offset,
+            destination,
+            destination_offset: self.destination_offset,
+            bytes: self.bytes,
+            rows: self.rows,
+            source_pitch: self.source_pitch,
+            destination_pitch: self.destination_pitch,
+        }
+    }
+
+    /// Folds a 2D span whose rows are strictly contiguous on both sides
+    /// (`rows > 1 && source_pitch == bytes && destination_pitch == bytes`) into a single
+    /// contiguous row when `rows * bytes` does not overflow.
+    pub fn folded_rows(&self) -> (u64, u64) {
+        if self.rows > 1
+            && self.bytes > 0
+            && self.source_pitch == self.bytes
+            && self.destination_pitch == self.bytes
+            && let Some(total) = self.rows.checked_mul(self.bytes)
+        {
+            return (1, total);
+        }
+        (self.rows, self.bytes)
     }
 
     /// Contiguous bounding byte span touched on the source region (`None` on overflow).
@@ -382,22 +411,6 @@ pub enum Allocation {
         region: Box<Region>,
         transport: hlse::kv::Transport,
     },
-}
-
-/// One copy the server gives its Transfer Server: a [`Span`] with its
-/// regions resolved to allocations, and offsets from their first byte (from
-/// the region's first byte, for another host's region), with the span's
-/// rows and pitches.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Move {
-    pub source: Allocation,
-    pub source_offset: u64,
-    pub destination: Allocation,
-    pub destination_offset: u64,
-    pub bytes: u64,
-    pub rows: u64,
-    pub source_pitch: u64,
-    pub destination_pitch: u64,
 }
 
 /// A link's bandwidth as its host's calibration states it: a link within the
@@ -1071,7 +1084,7 @@ pub struct RetainedWeights {
 
 #[cfg(test)]
 mod tests {
-    use super::Rounds;
+    use super::{Allocation, Rounds, Span};
 
     /// Each span takes the round its index falls in; no index is one round; indices that do not
     /// increase strictly within the spans are refused.
@@ -1092,5 +1105,33 @@ mod tests {
         assert_eq!(kept, Rounds(vec![2, 5]));
         assert_eq!(kept.of(6).unwrap(), vec![0, 0, 1, 1, 1, 2]);
         assert_eq!([3, 3].into_iter().collect::<Rounds>(), Rounds::default());
+    }
+
+    /// Generic `Span<Allocation>` keeps identical MessagePack named-field wire encoding and
+    /// preserves row shape across endpoint rewrites and contiguous 2D folding.
+    #[test]
+    fn generic_span_preserves_wire_fields_and_folds_contiguous_rows() {
+        let span = Span {
+            source: Allocation::Storage { storage: 7 },
+            source_offset: 64,
+            destination: Allocation::Storage { storage: 9 },
+            destination_offset: 128,
+            bytes: 256,
+            rows: 4,
+            source_pitch: 256,
+            destination_pitch: 256,
+        };
+        let encoded = service::msgpack::encode(&span).unwrap();
+        let decoded: Span<Allocation> = service::msgpack::decode(&encoded).unwrap();
+        assert_eq!(decoded, span);
+        assert_eq!(span.folded_rows(), (1, 1024));
+
+        let strided = Span {
+            destination_pitch: 512,
+            ..span.with_ends(1u32, 2u64)
+        };
+        assert_eq!(strided.source, 1u32);
+        assert_eq!(strided.destination, 2u64);
+        assert_eq!(strided.folded_rows(), (4, 256));
     }
 }
