@@ -1,11 +1,10 @@
 use super::*;
-use crate::config::Config;
 
 /// A launch places the scheduler node's process on the engine host's devices, as the
 /// deployment's ranks name them, with the interfaces the leader states and none it does not.
 #[test]
 fn a_launch_places_the_process_on_the_engine_hosts_devices() {
-    let mut options = Config::default();
+    let mut options = crate::test_support::default_config();
     options.checkpoint.model = Some("model".to_owned());
     options.placement.hosts = vec!["host-0".to_owned()];
     options.placement.tensor_parallel_size = std::num::NonZeroUsize::new(2).unwrap();
@@ -38,7 +37,7 @@ fn a_launch_places_the_process_on_the_engine_hosts_devices() {
 /// host's first and holding rank 0, each with its own run of the group's ranks.
 #[test]
 fn a_group_over_two_hosts_is_one_process_per_host() {
-    let mut options = Config::default();
+    let mut options = crate::test_support::default_config();
     options.checkpoint.model = Some("model".to_owned());
     options.placement.hosts = vec!["host-0".to_owned()];
     options.placement.tensor_parallel_size = std::num::NonZeroUsize::new(4).unwrap();
@@ -92,7 +91,7 @@ fn group(
 fn two_host_launches(
     groups: Vec<proto::config::WorkerGroupConfig>,
 ) -> Vec<(String, u32, Vec<u32>, u32, bool, u64)> {
-    let mut options = Config::default();
+    let mut options = crate::test_support::default_config();
     options.checkpoint.model = Some("model".to_owned());
     options.placement.hosts = vec!["host-0".to_owned()];
     let mut config = crate::config::engine_config(&options).expect("the configuration resolves");
@@ -219,7 +218,7 @@ fn a_targets_launch_states_its_generation_and_whether_it_parks() {
         "model".into(),
     )
     .unwrap();
-    let mut options = Config::default();
+    let mut options = crate::test_support::default_config();
     options.checkpoint.model = Some("model".to_owned());
     options.checkpoint.served_model_name = Some("model".to_owned());
     options.placement.hosts = vec!["host-0".to_owned()];
@@ -269,7 +268,7 @@ fn every_replica_of_an_epoch_is_launched_in_its_number() {
         "model".into(),
     )
     .unwrap();
-    let mut options = Config::default();
+    let mut options = crate::test_support::default_config();
     options.checkpoint.model = Some("model".to_owned());
     options.checkpoint.served_model_name = Some("model".to_owned());
     options.placement.hosts = vec!["host-0".to_owned()];
@@ -388,7 +387,7 @@ fn cold_start_update_start_and_adopt_preserve_initial_live_atomic_pages() {
     engine_link.flush().unwrap();
 
     let mut links = vec![(reader, writer)];
-    let mut options = Config::default();
+    let mut options = crate::test_support::default_config();
     options.checkpoint.model = Some("model".to_owned());
     let launch = EngineArgs::new(crate::config::engine_config(&options).unwrap());
     let mut ready = await_started(&mut links, &mut controls, &[launch], false).unwrap();

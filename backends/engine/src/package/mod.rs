@@ -634,15 +634,9 @@ pub(crate) type Placement<'a> = (
 pub(crate) fn acceptance(
     speculative: &proto::config::SpeculativeConfig,
 ) -> hlse::progress::Acceptance {
-    use hlse::progress::Drafting;
-    use proto::config::DraftSampleMethod;
-
     hlse::progress::Acceptance {
         rule: speculative.rejection_sample_method,
-        drafting: match speculative.draft_sample_method {
-            DraftSampleMethod::Greedy => Drafting::Argmax,
-            DraftSampleMethod::Probabilistic => Drafting::Sampled,
-        },
+        drafting: speculative.draft_sample_method,
         rates: speculative.synthetic_conditional_rates(),
     }
 }

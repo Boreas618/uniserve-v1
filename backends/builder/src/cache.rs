@@ -100,8 +100,8 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] when the writable root cannot be created; [`Error::Seal`] when its key
-    /// cannot be made or read.
+    /// [`Error::Io`] when the writable root or its key cannot be created or read;
+    /// [`Error::Altered`] when the key file is malformed.
     pub fn new(read_only: Vec<PathBuf>, writable: PathBuf) -> Result<Self> {
         for directory in [&writable, &writable.join(LOCKS), &writable.join(LOGS)] {
             std::fs::create_dir_all(directory).map_err(|error| Error::io(directory, error))?;
@@ -155,8 +155,8 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// [`Error::Constants`] for a directory not named by a key; [`Error::Seal`] for a module
-    /// whose files are not its seal's.
+    /// [`Error::Constants`] for a directory not named by a key; [`Error::Unsealed`] or
+    /// [`Error::Altered`] for a module whose files are not its seal's.
     pub fn verify(directory: &Path) -> Result<()> {
         let name = directory
             .file_name()
@@ -353,7 +353,7 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// [`Error::Seal`] when `staged` holds anything but regular files and directories (a named
+    /// [`Error::Altered`] when `staged` holds anything but regular files and directories (a named
     /// pipe, a socket, a device, a symbolic link, a hard link); [`Error::Io`] when a file cannot
     /// be written, synced or renamed.
     pub fn publish(&self, key: &Key, staged: &Path, record: &Record) -> Result<PathBuf> {

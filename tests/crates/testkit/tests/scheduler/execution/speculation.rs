@@ -10,10 +10,10 @@
 use std::sync::Arc;
 
 use crossbeam_channel::bounded;
-use engine::batch::cache::ContextPolicy;
 use engine::batch::philox::DrawAddress;
 use engine::batch::{Numerics, ScheduleOutput};
 use engine::scheduler::Message;
+use hlse_core::contexts::ContextDecl;
 use proto::request::{Event, RequestId};
 use storage::key::Digest;
 use storage::runtime::{Completion, Request};
@@ -268,8 +268,8 @@ fn a_switch_of_draft_count_under_requests_steps_each_with_the_new_functions() {
 fn a_recurrent_verification_whose_drafts_are_rejected_commits_and_runs_on() {
     let mut harness = Deployment::tokens()
         .cache(&[
-            (ContextPolicy::append(), BLOCK),
-            (ContextPolicy::overwrite(), BLOCK),
+            (ContextDecl::append(), BLOCK),
+            (ContextDecl::overwrite(), BLOCK),
         ])
         .speculative(3)
         .verifying()
@@ -297,8 +297,8 @@ fn a_recurrent_verification_whose_drafts_are_rejected_commits_and_runs_on() {
 fn a_preemption_gives_back_the_checkpoints_a_rejected_verification_placed() {
     let mut harness = Deployment::tokens()
         .cache(&[
-            (ContextPolicy::append(), BLOCK),
-            (ContextPolicy::overwrite(), BLOCK),
+            (ContextDecl::append(), BLOCK),
+            (ContextDecl::overwrite(), BLOCK),
         ])
         .speculative(3)
         .verifying()

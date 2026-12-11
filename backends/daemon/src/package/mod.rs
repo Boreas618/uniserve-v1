@@ -621,12 +621,17 @@ mod tests {
     /// Writes a package named `name` into `directory`: its manifest with `options` as its
     /// metadata, an empty `main`, and the given extra files.
     fn write_package(directory: &Path, name: &str, options: &str, extra: &[(&str, &str)]) {
+        let share = if options.contains("model") && !options.contains("mem_fraction_static") {
+            "mem_fraction_static = 0.7\n"
+        } else {
+            ""
+        };
         std::fs::create_dir_all(directory.join("src")).unwrap();
         std::fs::write(
             directory.join(MANIFEST),
             format!(
                 "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-                 [package.metadata.hlse]\n{options}\n\n[workspace]\n"
+                 [package.metadata.hlse]\n{share}{options}\n\n[workspace]\n"
             ),
         )
         .unwrap();
@@ -790,7 +795,7 @@ mod tests {
         let manifest = |field: &str| {
             format!(
                 "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{field}\n\n\
-                 [package.metadata.hlse]\nmodel = \"m\"\n\n[workspace]\n"
+                 [package.metadata.hlse]\nmodel = \"m\"\nmem_fraction_static = 0.7\n\n[workspace]\n"
             )
         };
         for (field, source) in [
@@ -1057,7 +1062,7 @@ mod tests {
                 PathBuf::from(MANIFEST),
                 format!(
                     "[package]\nname = \"d\"\nversion = \"0.1.0\"\n\n\
-                     [package.metadata.hlse]\nmodel = \"m\"\n\n[dependencies]\n{dependencies}"
+                     [package.metadata.hlse]\nmodel = \"m\"\nmem_fraction_static = 0.7\n\n[dependencies]\n{dependencies}"
                 )
                 .into_bytes(),
             )])

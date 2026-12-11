@@ -103,7 +103,7 @@ fn a_video_deployment_needs_the_media_component() {
     std::fs::write(
         package.join("Cargo.toml"),
         manifest(&format!(
-            "model = {checkpoint:?}\n[admin_config]\nport = 0\n"
+            "model = {checkpoint:?}\nmem_fraction_static = 0.7\n[admin_config]\nport = 0\n"
         )),
     )
     .unwrap();

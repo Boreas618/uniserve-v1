@@ -99,7 +99,7 @@ fn awaiting_options() -> (String, u16) {
     let model = model.to_str().expect("a UTF-8 fixture path");
 
     let options = format!(
-        "model = {model:?}\nhosts = [\"{host}\", \"member.invalid\"]\n\
+        "model = {model:?}\nmem_fraction_static = 0.7\nhosts = [\"{host}\", \"member.invalid\"]\n\
          [admin_config]\nport = 0\njoin = {join}\n"
     );
     (options, join)

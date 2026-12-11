@@ -149,9 +149,14 @@ mod tests {
         engine_config, model, refuse_foreign_options, served_model_name, validate,
     };
 
-    /// `config.toml` text: a model, then `body`.
+    /// `config.toml` text: a model, an explicit `mem_fraction_static` unless `body` states one,
+    /// then `body`.
     fn package(body: &str) -> String {
-        format!("model = \"m\"\n{body}")
+        if body.contains("mem_fraction_static") {
+            format!("model = \"m\"\n{body}")
+        } else {
+            format!("model = \"m\"\nmem_fraction_static = 0.7\n{body}")
+        }
     }
 
     /// Parses and checks `text`, and resolves the engine configuration it states.
@@ -344,7 +349,7 @@ mod tests {
                 "unknown_field",
             ),
         ] {
-            let error = parse(&package(text)).unwrap_err();
+            let error = lowered(&package(text)).unwrap_err();
             assert!(format!("{error:#}").contains(named), "{text}: {error:#}");
         }
         let (config, engine) = lowered(&package(
@@ -459,16 +464,23 @@ mod tests {
         assert!(validate(&config, &stated).is_err());
     }
 
-    /// A package names its model; one without is refused.
+    /// A package names its model and static GPU memory share; omitting either is refused.
     #[test]
     fn a_package_names_its_model() {
         let (config, stated) = parse("").unwrap();
         let error = validate(&config, &stated).unwrap_err();
         assert!(error.to_string().contains("names no model"), "{error}");
-        let (config, engine) = lowered("model = \"org/model\"\n").unwrap();
+
+        let (missing_share, stated) = parse("model = \"org/model\"\n").unwrap();
+        let error = validate(&missing_share, &stated).unwrap_err();
+        assert!(error.to_string().contains("mem_fraction_static"), "{error}");
+
+        let (config, engine) =
+            lowered("model = \"org/model\"\nmem_fraction_static = 0.8\n").unwrap();
         assert_eq!(model(&config), "org/model");
         assert_eq!(served_model_name(&config), "org/model");
         assert_eq!(engine.model.model, "org/model");
+        assert_eq!(engine.mem_fraction_static, 0.8);
     }
 
     /// Without `worker_groups` each scheduler's group runs one block tensor-parallel over its

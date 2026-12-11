@@ -120,6 +120,7 @@ def test_the_chat_quickstart_serves(
         manifest.read_text()
         + "\n[package.metadata.hlse]\n"
         + f'model = "{CHECKPOINTS["qwen3"].model}"\n'
+        + "mem_fraction_static = 0.7\n"
         + 'admin_config = { host = "127.0.0.1", port = 0 }\n'
         + f"kv_cache_config = {{ host_gib = {HOST_CACHE_GIB} }}\n"
     )

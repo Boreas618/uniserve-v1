@@ -10,9 +10,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use engine::batch::cache::ContextPolicy;
 use engine::batch::{ScheduleOutput, StateCopy};
 use engine::scheduler::Message;
+use hlse_core::contexts::ContextDecl;
 use proto::report::StreamTime;
 use proto::request::{FinishReason, GenerationRequest, RequestId};
 use storage::Key;
@@ -21,10 +21,14 @@ use storage::runtime::{Cause, Completion, GroupId, Medium, OwnerId, Request};
 use crate::harness::{A, BLOCK, Deployment, Harness, prompt, row_positions, sharing, token};
 
 /// A sliding window of eight tokens, two blocks.
-const WINDOW: ContextPolicy = ContextPolicy::windowed(8);
+fn window() -> ContextDecl {
+    ContextDecl::windowed(8)
+}
 
 /// The model of a full-attention cache group (class 0) and a sliding window (class 1).
-const HYBRID: [(ContextPolicy, u32); 2] = [(ContextPolicy::append(), BLOCK), (WINDOW, BLOCK)];
+fn hybrid() -> [(ContextDecl, u32); 2] {
+    [(ContextDecl::append(), BLOCK), (window(), BLOCK)]
+}
 
 /// A prompt whose blocks outnumber the arena's units is rejected before it is scheduled when every
 /// block must be held at once (full attention), and is computed in chunks when a sliding window
@@ -43,7 +47,7 @@ fn a_prompt_longer_than_the_region_is_computed_in_chunks_when_a_window_bounds_it
     assert!(full.batches_of(refused).is_empty());
 
     let mut windowed = Deployment::tokens()
-        .cache(&[(WINDOW, BLOCK)])
+        .cache(&[(window(), BLOCK)])
         .kv_units(8)
         .chunk(8)
         .build();
@@ -94,7 +98,7 @@ fn launched(harness: &Harness, group: GroupId) -> Vec<ScheduleOutput> {
 /// the full-attention class gives up nothing before the request's last batch.
 #[test]
 fn a_sliding_window_gives_up_its_blocks_behind_the_window_and_never_one_a_later_call_reads() {
-    let mut harness = Deployment::tokens().cache(&HYBRID).build();
+    let mut harness = Deployment::tokens().cache(&hybrid()).build();
     let id = harness.submit(token(1, 6, 30));
     harness.settle(200);
     assert_eq!(harness.tokens(id).len(), 30);
@@ -153,8 +157,8 @@ fn a_sliding_window_gives_up_its_blocks_behind_the_window_and_never_one_a_later_
 #[test]
 fn a_long_prompt_of_a_recurrent_model_runs_holding_one_checkpoint_and_its_prefix_is_reused() {
     let recurrent = [
-        (ContextPolicy::append(), BLOCK),
-        (ContextPolicy::overwrite(), BLOCK),
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
     ];
     // A prompt of 32 blocks, computed in eight chunks of four blocks, in an arena of 40 units:
     // its 33 blocks with the live page, one held checkpoint and those of the two steps in
@@ -299,7 +303,7 @@ fn on_the_host(harness: &Harness) -> Vec<Key> {
 /// is offered twice, and every block offered reaches the host.
 #[test]
 fn full_attention_blocks_are_stored_and_windows_only_before_aligned_boundaries_each_once() {
-    let mut harness = Deployment::tokens().cache(&HYBRID).host(64).build();
+    let mut harness = Deployment::tokens().cache(&hybrid()).host(64).build();
     let id = harness.submit(token(1, 21, 20));
     harness.run_until(40, |harness| harness.tokens(id).len() >= 6);
     let (pause, _paused) = crossbeam_channel::bounded(1);
@@ -343,7 +347,7 @@ fn full_attention_blocks_are_stored_and_windows_only_before_aligned_boundaries_e
 /// those stores; a deployment without a host tier demotes nothing.
 #[test]
 fn a_demotion_stores_the_cached_blocks_the_host_lacks_before_it_replies() {
-    let mut harness = Deployment::tokens().cache(&HYBRID).host(64).build();
+    let mut harness = Deployment::tokens().cache(&hybrid()).host(64).build();
     let id = harness.submit(token(1, 21, 2));
     harness.settle(100);
     assert!(harness.terminal(id).is_some());
@@ -563,8 +567,8 @@ fn filled(kv: u32, tokens: u32, fills: u64) -> Harness {
 fn a_host_hit_of_several_contexts_counts_its_tokens_once() {
     let mut harness = Deployment::tokens()
         .cache(&[
-            (ContextPolicy::append(), BLOCK),
-            (ContextPolicy::append(), BLOCK),
+            (ContextDecl::append(), BLOCK),
+            (ContextDecl::append(), BLOCK),
         ])
         .host(64)
         .build();
@@ -594,7 +598,7 @@ fn hits(harness: &mut Harness) -> (u64, u64) {
     let reports = harness.reports();
     let stats = reports.iter().map(|report| &report.prefix_cache_stats);
     stats.fold((0, 0), |(hits, host), stats| {
-        (hits + stats.base.hits, host + stats.host_hits)
+        (hits + stats.hits, host + stats.host_hits)
     })
 }
 
@@ -763,8 +767,8 @@ fn a_map_of_several_runs_another_session_evicted_is_one_miss() {
     rolled_back_reader_loads_from_the_host(|| {
         Deployment::tokens()
             .cache(&[
-                (ContextPolicy::append(), BLOCK),
-                (ContextPolicy::append(), BLOCK),
+                (ContextDecl::append(), BLOCK),
+                (ContextDecl::append(), BLOCK),
             ])
             .host(64)
     });

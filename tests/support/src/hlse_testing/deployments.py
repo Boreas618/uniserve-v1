@@ -279,6 +279,8 @@ class Deployments:
         """  # noqa: D205
         del name
         stated = merged(config, self.run_config())
+        if "mem_fraction_static" not in stated:
+            stated["mem_fraction_static"] = 0.7
         cache = self.settings.compile_cache
         if cache is not None and "builder_config" not in stated:
             stated["builder_config"] = compile_roots(cache)

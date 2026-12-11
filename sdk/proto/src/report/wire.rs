@@ -5,8 +5,8 @@
 use crate::request::wire;
 
 use super::{
-    BaseCacheStats, BlockingCall, DomainSchedulerStats, ForwardStats, KernelLaunch, Pages,
-    PrefixCacheStats, Sample, SchedulerStats, StreamTime,
+    BlockingCall, ForwardStats, KernelLaunch, Pages, PrefixCacheStats, Sample, SchedulerStats,
+    StreamTime,
 };
 
 impl From<&SchedulerStats> for wire::SchedulerStats {
@@ -29,7 +29,7 @@ impl From<&SchedulerStats> for wire::SchedulerStats {
             batch_count: stats.batch_count,
             batch_tokens: stats.batch_tokens,
             numerical_faults: stats.numerical_faults,
-            domain_stats: stats.domain_stats.iter().map(Into::into).collect(),
+            domain_stats: stats.domain_stats.clone(),
             calls_without_blocks: stats.calls_without_blocks,
             imports: stats.imports,
             failed_imports: stats.failed_imports,
@@ -105,7 +105,7 @@ impl From<wire::SchedulerStats> for SchedulerStats {
             batch_count: stats.batch_count,
             batch_tokens: stats.batch_tokens,
             numerical_faults: stats.numerical_faults,
-            domain_stats: stats.domain_stats.into_iter().map(Into::into).collect(),
+            domain_stats: stats.domain_stats,
             calls_without_blocks: stats.calls_without_blocks,
             imports: stats.imports,
             failed_imports: stats.failed_imports,
@@ -141,9 +141,9 @@ impl From<wire::SchedulerStats> for SchedulerStats {
 impl From<&PrefixCacheStats> for wire::PrefixCacheStats {
     fn from(stats: &PrefixCacheStats) -> Self {
         Self {
-            requests: stats.base.requests,
-            queries: stats.base.queries,
-            hits: stats.base.hits,
+            requests: stats.requests,
+            queries: stats.queries,
+            hits: stats.hits,
             host_hits: stats.host_hits,
             preempted_requests: stats.preempted_requests,
             preempted_queries: stats.preempted_queries,
@@ -155,57 +155,13 @@ impl From<&PrefixCacheStats> for wire::PrefixCacheStats {
 impl From<wire::PrefixCacheStats> for PrefixCacheStats {
     fn from(stats: wire::PrefixCacheStats) -> Self {
         Self {
-            base: BaseCacheStats {
-                requests: stats.requests,
-                queries: stats.queries,
-                hits: stats.hits,
-            },
+            requests: stats.requests,
+            queries: stats.queries,
+            hits: stats.hits,
             host_hits: stats.host_hits,
             preempted_requests: stats.preempted_requests,
             preempted_queries: stats.preempted_queries,
             preempted_hits: stats.preempted_hits,
-        }
-    }
-}
-
-impl From<&DomainSchedulerStats> for wire::DomainSchedulerStats {
-    fn from(stats: &DomainSchedulerStats) -> Self {
-        Self {
-            domain: stats.domain.clone(),
-            active_credits: stats.active_credits,
-            peak_credits: stats.peak_credits,
-            launched_calls: stats.launched_calls,
-            completed_calls: stats.completed_calls,
-            predicated_calls: stats.predicated_calls,
-            error_calls: stats.error_calls,
-            backpressure_events: stats.backpressure_events,
-            reclaimed_credits: stats.reclaimed_credits,
-            completed_batches: stats.completed_batches,
-            queue_us: stats.queue_us,
-            launch_us: stats.launch_us,
-            device_us: stats.device_us,
-            completion_us: stats.completion_us,
-        }
-    }
-}
-
-impl From<wire::DomainSchedulerStats> for DomainSchedulerStats {
-    fn from(stats: wire::DomainSchedulerStats) -> Self {
-        Self {
-            domain: stats.domain,
-            active_credits: stats.active_credits,
-            peak_credits: stats.peak_credits,
-            launched_calls: stats.launched_calls,
-            completed_calls: stats.completed_calls,
-            predicated_calls: stats.predicated_calls,
-            error_calls: stats.error_calls,
-            backpressure_events: stats.backpressure_events,
-            reclaimed_credits: stats.reclaimed_credits,
-            completed_batches: stats.completed_batches,
-            queue_us: stats.queue_us,
-            launch_us: stats.launch_us,
-            device_us: stats.device_us,
-            completion_us: stats.completion_us,
         }
     }
 }
@@ -401,25 +357,23 @@ mod tests {
             num_running_reqs: 4,
             prefix_cache_usage: 0.25,
             prefix_cache_stats: PrefixCacheStats {
-                base: BaseCacheStats {
-                    requests: 2,
-                    queries: 100,
-                    hits: 60,
-                },
+                requests: 2,
+                queries: 100,
+                hits: 60,
                 host_hits: 20,
                 ..PrefixCacheStats::default()
             },
             worker_forward_stats: Some(forward),
             domain_stats: vec![
-                DomainSchedulerStats {
+                wire::DomainSchedulerStats {
                     domain: "prefill".to_owned(),
                     launched_calls: 3,
-                    ..DomainSchedulerStats::default()
+                    ..wire::DomainSchedulerStats::default()
                 },
-                DomainSchedulerStats {
+                wire::DomainSchedulerStats {
                     domain: "decode".to_owned(),
                     device_us: 11,
-                    ..DomainSchedulerStats::default()
+                    ..wire::DomainSchedulerStats::default()
                 },
             ],
             schedule_calls: 9,

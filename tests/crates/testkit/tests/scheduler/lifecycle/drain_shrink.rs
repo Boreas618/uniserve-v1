@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use engine::batch::ScheduleOutput;
-use engine::batch::cache::ContextPolicy;
 use engine::scheduler::{Message, Output};
+use hlse_core::contexts::ContextDecl;
 use proto::request::{Event, FinishReason, Lend, MigrationCause, RequestId};
 use storage::Key;
 use storage::runtime::{Completion, OwnerId, Request};
@@ -201,7 +201,7 @@ fn a_shrinking_drain_gives_memory_back_while_a_request_runs_and_keeps_what_it_ta
     // by its end.
     const WIDE_BLOCK: u32 = 16;
     let mut harness = Deployment::tokens()
-        .cache(&[(ContextPolicy::append(), WIDE_BLOCK)])
+        .cache(&[(ContextDecl::append(), WIDE_BLOCK)])
         .build();
     let kv = harness.region("kv-0");
     for id in 1..=3 {

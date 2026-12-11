@@ -563,8 +563,8 @@ fn stats_log_concurrent_usage_and_occupancy_retire_cleanly() {
                     prefix_cache_usage: 0.5,
                     ..SchedulerStats::default()
                 };
-                stats.prefix_cache_stats.base.queries = 100;
-                stats.prefix_cache_stats.base.hits = 75;
+                stats.prefix_cache_stats.queries = 100;
+                stats.prefix_cache_stats.hits = 75;
                 target.scheduler(
                     record::Scheduler {
                         replica: idx as u32,
@@ -851,7 +851,7 @@ fn atomic_scalar_seqlock_stays_consistent_under_concurrent_writes_expires_and_re
 
 #[test]
 fn epoch_switch_and_topology_shrink_keep_prometheus_counters_strictly_monotonic() {
-    use proto::report::{BaseCacheStats, PrefixCacheStats, SchedulerStats, live};
+    use proto::report::{PrefixCacheStats, SchedulerStats, live};
     use service::AtomicPage;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -907,11 +907,8 @@ fn epoch_switch_and_topology_shrink_keep_prometheus_counters_strictly_monotonic(
             batch_tokens: 2_394_408,
             imports: 12,
             prefix_cache_stats: PrefixCacheStats {
-                base: BaseCacheStats {
-                    queries: 1_444_430,
-                    hits: 0,
-                    ..BaseCacheStats::default()
-                },
+                queries: 1_444_430,
+                hits: 0,
                 ..PrefixCacheStats::default()
             },
             ..SchedulerStats::default()

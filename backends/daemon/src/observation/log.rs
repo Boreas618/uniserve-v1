@@ -60,9 +60,9 @@ impl StatsLog {
     /// partitions when draining the interval line.
     pub(crate) fn scheduler(&self, stats: &SchedulerStats) {
         self.prefix_cache_queries
-            .fetch_add(stats.prefix_cache_stats.base.queries, Ordering::Relaxed);
+            .fetch_add(stats.prefix_cache_stats.queries, Ordering::Relaxed);
         self.prefix_cache_hits
-            .fetch_add(stats.prefix_cache_stats.base.hits, Ordering::Relaxed);
+            .fetch_add(stats.prefix_cache_stats.hits, Ordering::Relaxed);
     }
 
     /// Resets the interval's delta sums so the next interval starts empty.

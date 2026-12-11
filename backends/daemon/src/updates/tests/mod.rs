@@ -11,7 +11,6 @@ use proto::process::{self, command};
 use proto::report::SchedulerStats;
 use testkit::process::Refusals;
 
-use crate::config::Config;
 use crate::epoch::{Epoch, EpochId, EpochRecord, Epochs};
 use crate::supervision::processes::Processes;
 use crate::test_support::{Engines, Seen};
@@ -71,7 +70,8 @@ impl Deployment {
         let updater = Updater::new(Arc::clone(&epochs), processes);
         let transitions = updater.transitions().expect("the log is read once");
 
-        let serving = Epoch::of(Config::default()).expect("the configuration resolves");
+        let serving =
+            Epoch::of(crate::test_support::default_config()).expect("the configuration resolves");
         let recorded = epochs.record(
             SERVING,
             EpochRecord {
@@ -415,7 +415,7 @@ fn scopes(ranks: std::ops::Range<u32>) -> Vec<process::Scope> {
 /// The launch file of the target engine `launch` on `host`, whose first rank
 /// is group rank `rank`: it starts parked, succeeding the serving epoch.
 fn target_launch(host: &str, rank: u32, launch: u64) -> proto::config::EngineArgs {
-    let options = Config::default();
+    let options = crate::test_support::default_config();
     let mut args = proto::config::EngineArgs::new(
         crate::config::engine_config(&options).expect("the configuration resolves"),
     );
@@ -1776,7 +1776,8 @@ fn switching_a_program_marks_stale_probed_gauges_while_keeping_counters_and_new_
     );
     let updater = Updater::new(Arc::clone(&epochs), processes).with_recorder(recorder.clone());
 
-    let serving = Epoch::of(Config::default()).expect("the configuration resolves");
+    let serving =
+        Epoch::of(crate::test_support::default_config()).expect("the configuration resolves");
     epochs.record(
         SERVING,
         EpochRecord {

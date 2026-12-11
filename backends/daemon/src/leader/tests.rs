@@ -304,7 +304,7 @@ fn rank_devices(ranks: std::ops::Range<u32>) -> Vec<String> {
 }
 
 fn deployment(tensor: usize, data: usize, experts: bool) -> proto::config::EngineConfig {
-    let mut options = crate::config::Config::default();
+    let mut options = crate::test_support::default_config();
     options.placement.tensor_parallel_size = std::num::NonZeroUsize::new(tensor).unwrap();
     options.placement.data_parallel_size = std::num::NonZeroUsize::new(data).unwrap();
     options.engine.moe.expert_parallel = experts;
@@ -334,7 +334,7 @@ fn independent_replicas_keep_their_assigned_tensor_parallel_ranks() {
 
 #[test]
 fn replicas_on_another_host_run_their_engine_there() {
-    let mut options = crate::config::Config::default();
+    let mut options = crate::test_support::default_config();
     options.placement.data_parallel_size = std::num::NonZeroUsize::new(4).unwrap();
     options.placement.hosts = vec!["host-1".to_owned()];
     options.placement.device.worker_hosts = vec!["host-2".to_owned()];

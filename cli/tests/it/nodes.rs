@@ -27,7 +27,7 @@ fn package(directory: &Path, hosts: &[&str], join: u16) -> PathBuf {
     std::fs::write(
         package.join("Cargo.toml"),
         crate::readiness::manifest(&format!(
-            "model = \"org/model\"\nhosts = {hosts:?}\n[admin_config]\njoin = {join}\n"
+            "model = \"org/model\"\nmem_fraction_static = 0.7\nhosts = {hosts:?}\n[admin_config]\njoin = {join}\n"
         )),
     )
     .unwrap();

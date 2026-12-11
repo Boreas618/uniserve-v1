@@ -596,7 +596,7 @@ fn page_size(capacity: &Capacity) -> u32 {
         .iter()
         .find(|(kind, _)| kind.required_rows())
         .or(groups.first())
-        .map_or(0, |&(_, block)| block)
+        .map_or(0, |(_, block)| *block)
 }
 
 /// Appends `values` to an optional column of `before` entries: the column stays empty while every

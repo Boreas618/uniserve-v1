@@ -1078,7 +1078,9 @@ mod tests {
     use super::*;
 
     fn package(text: &str) -> Package {
-        Package::of("qwen3", crate::config::parse(text).unwrap().0).unwrap()
+        let mut config = crate::config::parse(text).unwrap().0;
+        config.engine.mem_fraction_static.get_or_insert(0.7);
+        Package::of("qwen3", config).unwrap()
     }
 
     /// A revision becomes current only once it converged: before, `current` names the previous

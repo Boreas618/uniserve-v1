@@ -121,7 +121,7 @@ impl Module {
                     None
                 }
             },
-            Err(builder::seal::Refused::Unsealed(_)) => None,
+            Err(builder::Error::Unsealed(_)) => None,
             Err(refused) => {
                 tracing::warn!(
                     %refused,

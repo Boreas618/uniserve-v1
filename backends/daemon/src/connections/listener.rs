@@ -40,19 +40,10 @@ pub(crate) enum Listener {
 #[derive(Debug)]
 pub(crate) enum Owner {
     /// The socket's lock, held for the listener's life; dropping it removes the file.
-    Lock(LockedSocket),
+    Lock(SocketLock),
     /// The file this process renamed onto the path, held for its drop, which removes it while
     /// the path still names it.
     Renamed { _file: SocketFile },
-}
-
-/// A socket's ownership lock ([`service::host::SocketLock`]), which has no `Debug` of its own.
-pub(crate) struct LockedSocket(service::host::SocketLock);
-
-impl std::fmt::Debug for LockedSocket {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("LockedSocket")
-    }
 }
 
 /// How a checkpointed Unix listener owns its socket file.
@@ -133,7 +124,7 @@ impl Listener {
         listener.set_nonblocking(true)?;
         Ok(Self::Unix {
             listener: UnixListener::from_std(listener)?,
-            owner: Some(Owner::Lock(LockedSocket(lock))),
+            owner: Some(Owner::Lock(lock)),
         })
     }
 
@@ -213,7 +204,7 @@ impl Listener {
                 };
                 let fd = fds.push(listener.as_fd().try_clone_to_owned()?);
                 let unix_owner = match owner {
-                    Some(Owner::Lock(LockedSocket(lock))) => {
+                    Some(Owner::Lock(lock)) => {
                         let lock_fd = fds.push(lock.duplicate()?);
                         UnixListenerOwner::Lock(SocketLockSnapshot {
                             fd: lock_fd,
@@ -283,7 +274,7 @@ impl service::Checkpointable for Listener {
                 let lock = SocketLock::restore(lock_snap, fds, &())?;
                 Ok(Self::Unix {
                     listener: UnixListener::from_std(listener)?,
-                    owner: Some(Owner::Lock(LockedSocket(lock))),
+                    owner: Some(Owner::Lock(lock)),
                 })
             }
             None => {
