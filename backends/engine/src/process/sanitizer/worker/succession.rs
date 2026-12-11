@@ -81,13 +81,13 @@ impl Session {
     }
 
     /// Ensures `self.calibration` carries a real `B/2` self-calibration baseline (`rows > 0`,
-    /// finite) before publishing an `HSB1` reference, using the shared production selector
-    /// [`resolve_publish_baseline`].
+    /// finite) matching `self.plan.batch`'s digest before publishing an `HSB1` reference, using
+    /// the shared production selector [`resolve_publish_baseline`].
     pub(super) fn ensure_calibrated_for_publish(
         &mut self,
         peers: &Peers,
     ) -> std::result::Result<(), Failure> {
-        let published_existing = self.read_published_calibration(peers, false)?;
+        let published_existing = self.read_published_calibration(peers, true)?;
         let (baseline, _) = resolve_publish_baseline(self.calibration, published_existing, || {
             let _ = self.ensure_calibrated(peers)?;
             Ok(self.calibration)
