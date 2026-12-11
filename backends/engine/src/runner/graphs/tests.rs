@@ -348,7 +348,7 @@ fn generation_of(runner: &TinyRunner, number: u64) -> Arc<Generation> {
     let kernel = unlaunched_kernel();
 
     Arc::new(
-        crate::modules::kernels::generation(number).with_modules(modules(
+        crate::modules::kernels::meta_generation(number).with_modules(modules(
             &runner.graphs.keys(),
             None,
             &kernel,
@@ -426,7 +426,7 @@ fn captured_beside(
 fn captured() -> (TinyRunner, Arc<Generation>) {
     // The keys come from a profile run, which needs no kernel: the first runner states them and
     // the second serves a generation that holds them.
-    let profiled = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
+    let profiled = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
     profiled.graphs.profile_run(&profiled).unwrap();
     let serving = generation_of(&profiled, 1);
 
@@ -489,7 +489,7 @@ fn operators(table: &[ops::LaunchRecord]) -> Vec<&str> {
 
 #[test]
 fn a_profile_run_states_keys_the_region_and_the_input_copy_bytes() {
-    let runner = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
+    let runner = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
     runner.graphs.profile_run(&runner).unwrap();
 
     let large = Bucket::decode(ROWS as u32, true);
@@ -549,7 +549,10 @@ impl Writes {
     fn new(norms: usize) -> Self {
         Self {
             functions: vec!["decode".to_owned()],
-            graphs: Graphs::meta(Arc::new(crate::modules::kernels::generation(0)), 4 * 64 * 2),
+            graphs: Graphs::meta(
+                Arc::new(crate::modules::kernels::meta_generation(0)),
+                4 * 64 * 2,
+            ),
             weight: weight(0x4_0000, &[64]),
             norms,
         }
@@ -685,7 +688,7 @@ fn a_capture_records_the_profile_run_s_launches_and_the_forward_s_input_copies()
 
 #[test]
 fn a_capture_whose_launches_differ_from_the_profile_run_is_refused() {
-    let runner = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
+    let runner = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
     runner.graphs.profile_run(&runner).unwrap();
 
     // The forward the capture runs is not the one the profile run stated keys for.
@@ -989,7 +992,7 @@ fn expert_load() -> ops::moe::ExpertLoad {
 /// and the others none.
 #[test]
 fn a_generation_examines_a_bucket_under_the_expert_load_its_graph_counts() {
-    let profiled = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
+    let profiled = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
     profiled.graphs.profile_run(&profiled).unwrap();
     let serving = generation_of(&profiled, 1);
     let next = Arc::new(serving.next(2));
@@ -1100,7 +1103,7 @@ fn a_prepared_generation_is_rolled_back_without_touching_the_serving_one() {
 #[test]
 fn a_generation_missing_a_launched_kernel_is_refused() {
     let (runner, serving) = captured();
-    let next = Arc::new(crate::modules::kernels::generation(2));
+    let next = Arc::new(crate::modules::kernels::meta_generation(2));
     let buckets = runner
         .graphs
         .prepare(runner.buckets(), Arc::clone(&next))
@@ -1232,7 +1235,7 @@ fn a_generation_examines_the_most_replayed_bucket_first() {
 
 #[test]
 fn an_input_tensor_lies_inside_the_runner_s_input_block() {
-    let runner = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
+    let runner = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
 
     assert!(runner.graphs.input(IDS, ROWS, DType::U32).is_ok());
     // Unaligned, and past the block.
@@ -1311,7 +1314,7 @@ fn union_launch_barrier_keys_by_agreed_round_and_ignores_pre_agreement_batch_abo
 
     use super::LaunchBarrier;
 
-    let kernels = Arc::new(crate::modules::kernels::generation(1));
+    let kernels = Arc::new(crate::modules::kernels::meta_generation(1));
     let barrier = Arc::new(LaunchBarrier::new(2));
 
     // Dedicated attention rank (group 0) and dedicated expert rank (group 1) share one union
@@ -1396,7 +1399,7 @@ fn media_launch_barriers_align_lazy_instantiation_abort_before_replay_and_close_
 
     use super::LaunchBarrier;
 
-    let kernels = Arc::new(crate::modules::kernels::generation(1));
+    let kernels = Arc::new(crate::modules::kernels::meta_generation(1));
     let denoise = Arc::new(LaunchBarrier::new(2));
     let decode = Arc::new(LaunchBarrier::new(2));
 
@@ -1584,7 +1587,7 @@ fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
     assert_eq!(runner.graphs.needs_capture(&unused), None);
 
     // A generation genuinely missing a kernel launched by the current model is still refused.
-    let missing_gen = Arc::new(crate::modules::kernels::generation(next.number() + 1));
+    let missing_gen = Arc::new(crate::modules::kernels::meta_generation(next.number() + 1));
     renewed
         .graphs()
         .refresh_profile_if_stale(&*renewed, &unused, Some(&next), &missing_gen)
@@ -1683,7 +1686,7 @@ fn profiles_adopt_merges_partial_bucket_metadata_and_round_trips() {
 
 #[test]
 fn on_demand_install_enforces_deterministic_lru_bound_and_allows_reinstall() {
-    let mut profiled = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
+    let mut profiled = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
     profiled.buckets.push(Bucket::decode(1, true));
     profiled.graphs.profile_run(&profiled).unwrap();
     let kernels = generation_of(&profiled, 1);

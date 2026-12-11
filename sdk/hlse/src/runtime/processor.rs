@@ -431,33 +431,30 @@ pub trait Processing {
     fn dummy_requests(&self, processor: u64, served: &Served) -> Result<Vec<Media>>;
 }
 
+crate::interface::define_interface_methods! {
+    /// Wire interface name and compile-time method ordinals for [`Processor`] (`dyn Processing`).
+    pub mod methods {
+        name = "Processor";
+        OPEN => "open" (Access::Read),
+        RENDER => "render" (Access::Read),
+        PARSE => "parse" (Access::Read),
+        MUX => "mux" (Access::Read),
+        PROCESS => "process" (Access::Read),
+        CAPABILITIES => "capabilities" (Access::Read),
+        DUMMY_REQUESTS => "dummy_requests" (Access::Read),
+        DELIMITERS => "delimiters" (Access::Read),
+    }
+}
+
 impl Interface for dyn Processing {
-    const NAME: &'static str = "Processor";
-    const METHODS: &'static [&'static str] = &[
-        "open",
-        "render",
-        "parse",
-        "mux",
-        "process",
-        "capabilities",
-        "dummy_requests",
-        "delimiters",
-    ];
-    const ACCESS: &'static [interface::Access] = &[
-        interface::Access::Read,
-        interface::Access::Read,
-        interface::Access::Read,
-        interface::Access::Read,
-        interface::Access::Read,
-        interface::Access::Read,
-        interface::Access::Read,
-        interface::Access::Read,
-    ];
+    const NAME: &'static str = methods::NAME;
+    const METHODS: &'static [&'static str] = methods::METHODS;
+    const ACCESS: &'static [interface::Access] = methods::ACCESS;
 
     fn dispatch(processing: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
         match method {
             // open(checkpoint) -> the opened processor handle, owned by the implementation.
-            0 => {
+            methods::OPEN => {
                 let checkpoint: u32 = abi::decode(input)?;
                 let handle = processing.open(&Checkpoint::from_handle(checkpoint))?;
 
@@ -465,42 +462,42 @@ impl Interface for dyn Processing {
             }
 
             // render(processor, messages) -> the prompt, or why the conversation is refused.
-            1 => {
+            methods::RENDER => {
                 let (processor, messages): (u64, Messages) = abi::decode(input)?;
 
                 output(&processing.render(processor, &messages)?)
             }
 
             // parse(processor, completion) -> the message as JSON.
-            2 => {
+            methods::PARSE => {
                 let (processor, completion): (u64, Completion) = abi::decode(input)?;
 
                 output(&processing.parse(processor, &completion)?)
             }
 
             // mux(processor, decoded) -> how the base writes the container.
-            3 => {
+            methods::MUX => {
                 let (processor, decoded): (u64, Decoded) = abi::decode(input)?;
 
                 output(&processing.mux(processor, &decoded)?)
             }
 
             // process(processor, (video, served)) -> the media record, or why it is refused.
-            4 => {
+            methods::PROCESS => {
                 let (processor, (video, served)): (u64, (Video, Served)) = abi::decode(input)?;
 
                 output(&processing.process(processor, &video, &served)?)
             }
 
             // capabilities(processor, served) -> what the model generates, as JSON.
-            5 => {
+            methods::CAPABILITIES => {
                 let (processor, served): (u64, Served) = abi::decode(input)?;
 
                 output(&processing.capabilities(processor, &served)?)
             }
 
             // dummy_requests(processor, served) -> the records of the largest requests.
-            6 => {
+            methods::DUMMY_REQUESTS => {
                 let (processor, served): (u64, Served) = abi::decode(input)?;
 
                 output(&processing.dummy_requests(processor, &served)?)
@@ -508,7 +505,7 @@ impl Interface for dyn Processing {
 
             // delimiters(processor) -> the delimiter tokens `parse` reads. A module built before
             // the method answers this ordinal with `unknown`, which the base reads as none.
-            7 => {
+            methods::DELIMITERS => {
                 let (processor, ()): (u64, ()) = abi::decode(input)?;
 
                 output(&processing.delimiters(processor)?)
@@ -636,13 +633,16 @@ mod tests {
         let mut typed = Typed::<Placed>::new();
         let processing: &mut dyn Processing = &mut typed;
         let checkpoint = abi::encode(&0_u32).unwrap();
-        let opened = <dyn Processing as Interface>::dispatch(processing, 0, &checkpoint).unwrap();
+        let opened =
+            <dyn Processing as Interface>::dispatch(processing, methods::OPEN, &checkpoint)
+                .unwrap();
         let handle = abi::decode::<std::result::Result<u64, String>>(&opened)
             .unwrap()
             .unwrap();
 
         let input = abi::encode(&(handle, Messages::new(messages.to_vec()))).unwrap();
-        let reply = <dyn Processing as Interface>::dispatch(processing, 1, &input).unwrap();
+        let reply =
+            <dyn Processing as Interface>::dispatch(processing, methods::RENDER, &input).unwrap();
         abi::decode::<std::result::Result<std::result::Result<Prompt, Refusal>, String>>(&reply)
             .unwrap()
             .unwrap()
@@ -708,7 +708,9 @@ mod tests {
         let mut typed = Typed::<Optioned>::new();
         let processing: &mut dyn Processing = &mut typed;
         let checkpoint = abi::encode(&0_u32).unwrap();
-        let opened = <dyn Processing as Interface>::dispatch(processing, 0, &checkpoint).unwrap();
+        let opened =
+            <dyn Processing as Interface>::dispatch(processing, methods::OPEN, &checkpoint)
+                .unwrap();
         let handle = abi::decode::<std::result::Result<u64, String>>(&opened)
             .unwrap()
             .unwrap();
@@ -720,7 +722,9 @@ mod tests {
             ..Served::default()
         };
         let input = abi::encode(&(handle, served)).unwrap();
-        let reply = <dyn Processing as Interface>::dispatch(processing, 5, &input).unwrap();
+        let reply =
+            <dyn Processing as Interface>::dispatch(processing, methods::CAPABILITIES, &input)
+                .unwrap();
         let stated = abi::decode::<std::result::Result<Vec<u8>, String>>(&reply)
             .unwrap()
             .unwrap();
@@ -736,7 +740,7 @@ mod tests {
         let checkpoint = abi::encode(&0_u32).unwrap();
         let opened = <dyn Processing as Interface>::dispatch(
             &mut placed as &mut dyn Processing,
-            0,
+            methods::OPEN,
             &checkpoint,
         )
         .unwrap();
@@ -748,7 +752,7 @@ mod tests {
         let wrong_arch = abi::encode(&(handle, Served::default())).unwrap();
         let err = <dyn Processing as Interface>::dispatch(
             &mut optioned as &mut dyn Processing,
-            5,
+            methods::CAPABILITIES,
             &wrong_arch,
         )
         .expect_err("another architecture refuses the handle");
@@ -761,7 +765,7 @@ mod tests {
         let fabricated = abi::encode(&(u64::MAX, Served::default())).unwrap();
         let err = <dyn Processing as Interface>::dispatch(
             &mut optioned as &mut dyn Processing,
-            5,
+            methods::CAPABILITIES,
             &fabricated,
         )
         .expect_err("fabricated handle is refused");

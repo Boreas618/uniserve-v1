@@ -324,7 +324,12 @@ mod fast_exports {
         // SAFETY: `dispatch` and `entry` name a registered `Kernel<O>` trampoline in this module.
         let dispatch: crate::abi::Dispatch =
             unsafe { std::mem::transmute::<usize, crate::abi::Dispatch>(dispatch) };
-        collapse_unit_reply(dispatch(entry, 0, ptr as usize, len as usize))
+        collapse_unit_reply(dispatch(
+            entry,
+            crate::kernel::methods::LAUNCH,
+            ptr as usize,
+            len as usize,
+        ))
     }
 }
 
@@ -1352,6 +1357,102 @@ mod tests {
         assert_eq!(<dyn Io>::ACCEPT, 5);
         assert_eq!(<dyn Media>::DECODE_IMAGE, 0);
         assert_eq!(<dyn Media>::MUX_MP4, 7);
+
+        // Manually dispatched interfaces derive their wire names, method tables, and ordinals from
+        // the same `define_interface_methods!` source of truth.
+        assert_eq!(
+            <dyn crate::register::Architecture as Interface>::NAME,
+            crate::model::methods::NAME
+        );
+        assert_eq!(
+            <dyn crate::register::Architecture as Interface>::METHODS
+                [crate::model::methods::OPEN as usize],
+            "open"
+        );
+        assert_eq!(
+            <dyn crate::register::Architecture as Interface>::METHODS
+                [crate::model::methods::CONTEXTS as usize],
+            "contexts"
+        );
+        assert_eq!(
+            <dyn crate::register::Architecture as Interface>::METHODS
+                [crate::model::methods::NEXT as usize],
+            "next"
+        );
+        assert_eq!(
+            <dyn crate::register::Architecture as Interface>::METHODS
+                [crate::model::methods::FORWARD as usize],
+            "forward"
+        );
+        assert_eq!(
+            <dyn crate::register::Architecture as Interface>::METHODS
+                [crate::model::methods::COMPUTE_LOGITS as usize],
+            "compute_logits"
+        );
+        assert_eq!(
+            <dyn crate::register::Architecture as Interface>::METHODS
+                [crate::model::methods::BLOCKS as usize],
+            "blocks"
+        );
+        assert_eq!(
+            <dyn crate::register::Architecture as Interface>::METHODS
+                [crate::model::methods::WORKSPACE as usize],
+            "workspace"
+        );
+
+        assert_eq!(
+            <dyn crate::processor::Processing as Interface>::NAME,
+            crate::processor::methods::NAME
+        );
+        assert_eq!(
+            <dyn crate::processor::Processing as Interface>::METHODS
+                [crate::processor::methods::OPEN as usize],
+            "open"
+        );
+        assert_eq!(
+            <dyn crate::processor::Processing as Interface>::METHODS
+                [crate::processor::methods::DELIMITERS as usize],
+            "delimiters"
+        );
+
+        assert_eq!(
+            <dyn crate::kernel::Kernel<crate::primitives::Gemm> as Interface>::NAME,
+            crate::kernel::methods::NAME
+        );
+        assert_eq!(
+            <dyn crate::kernel::Kernel<crate::primitives::Gemm> as Interface>::METHODS
+                [crate::kernel::methods::LAUNCH as usize],
+            "launch"
+        );
+        assert_eq!(
+            <dyn crate::kernel::Kernel<crate::primitives::Gemm> as Interface>::METHODS
+                [crate::kernel::methods::LAUNCH_ARGUMENTS as usize],
+            "launch_arguments"
+        );
+        assert_eq!(
+            <dyn crate::kernel::Kernel<crate::primitives::Gemm> as Interface>::METHODS
+                [crate::kernel::methods::QUERY as usize],
+            "query"
+        );
+
+        assert_eq!(
+            <dyn crate::runner::Runner as Interface>::NAME,
+            crate::runner::methods::NAME
+        );
+        assert_eq!(
+            <dyn crate::runner::Runner as Interface>::METHODS
+                [crate::runner::methods::BUCKETS as usize],
+            "buckets"
+        );
+        assert_eq!(
+            <dyn crate::runner::Runner as Interface>::METHODS
+                [crate::runner::methods::WARM_UP as usize],
+            "warm_up"
+        );
+        assert_eq!(
+            <dyn crate::runner::Runner as Interface>::METHODS[crate::runner::methods::RUN as usize],
+            "run"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

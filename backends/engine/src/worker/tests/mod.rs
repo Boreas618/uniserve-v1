@@ -536,7 +536,7 @@ fn profiled_keys() -> std::collections::BTreeSet<ops::LaunchRecord> {
     let profiled = LoggingRunner::new(
         "profiled",
         "decode",
-        Arc::new(crate::modules::kernels::generation(0)),
+        Arc::new(crate::modules::kernels::meta_generation(0)),
         &Log::default(),
     );
     profiled.graphs.keys()
@@ -547,7 +547,7 @@ fn serving() -> Arc<Generation> {
     let kernel = unlaunched_kernel();
     let modules = crate::runner::graphs::tests::modules(&profiled_keys(), None, &kernel);
 
-    Arc::new(crate::modules::kernels::generation(1).with_modules(modules))
+    Arc::new(crate::modules::kernels::meta_generation(1).with_modules(modules))
 }
 
 /// The generation `number` after `serving` in which every module a call of `operator` reaches
@@ -1182,7 +1182,7 @@ fn a_switch_before_every_capture_was_installed_holds_the_buckets_still_captured(
     output_of(
         &worker
             .prepare(
-                Arc::new(crate::modules::kernels::generation(4)),
+                Arc::new(crate::modules::kernels::meta_generation(4)),
                 Change::Kernels,
             )
             .unwrap(),
@@ -1674,6 +1674,8 @@ fn model_prepare_reconciles_cold_bucket_captured_between_profile_and_prepare() {
     let loader = crate::package::loader(&checkpoint, &store).unwrap();
     let blocks =
         std::collections::BTreeMap::from([("block".to_owned(), hlse::mesh::DeviceMesh::WHOLE)]);
+    let scope = ops::SourceScope::new();
+    let _scope = scope.enter();
     let package_model = crate::package::load_with_format(
         (builtins, Some(&deployment)),
         "TestkitPlannedMedia",
@@ -1980,6 +1982,8 @@ fn unchanged_model_switch_preserves_unused_serving_graphs() {
     let loader = crate::package::loader(&checkpoint, &store).unwrap();
     let blocks =
         std::collections::BTreeMap::from([("block".to_owned(), hlse::mesh::DeviceMesh::WHOLE)]);
+    let scope = ops::SourceScope::new();
+    let _scope = scope.enter();
     let package_model = crate::package::load_with_format(
         (builtins, Some(&deployment)),
         "TestkitPlannedMedia",
@@ -3505,6 +3509,8 @@ fn change_model_with_empty_order_gates_switch_and_ready_on_preplan_tiers() {
     let loader = crate::package::loader(&checkpoint, &store).unwrap();
     let blocks =
         std::collections::BTreeMap::from([("block".to_owned(), hlse::mesh::DeviceMesh::WHOLE)]);
+    let scope = ops::SourceScope::new();
+    let _scope = scope.enter();
     let package_model = crate::package::load_with_format(
         (builtins, Some(&deployment)),
         "TestkitPlannedMedia",

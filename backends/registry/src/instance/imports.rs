@@ -274,9 +274,16 @@ fn launch_same_instance(
             exports
                 .memory
                 .write(&mut *caller, pointer as usize, input)?;
-            exports
-                .invoke
-                .call(&mut *caller, (entry.dispatch, entry.entry, 0, pointer, len))?
+            exports.invoke.call(
+                &mut *caller,
+                (
+                    entry.dispatch,
+                    entry.entry,
+                    hlse::kernel::methods::LAUNCH,
+                    pointer,
+                    len,
+                ),
+            )?
         };
         let (reply_ptr, reply_len) = abi::unpack(packed);
         let result = match memory_slice(exports.memory.data(&*caller), reply_ptr, reply_len)?
@@ -382,7 +389,13 @@ fn launch_cross_instance(
     };
 
     caller.data_mut().activate(entry.origin);
-    let reply = exchange_respond(&mut *caller, &exports, entry, 1, &input);
+    let reply = exchange_respond(
+        &mut *caller,
+        &exports,
+        entry,
+        hlse::kernel::methods::LAUNCH_ARGUMENTS,
+        &input,
+    );
 
     let made = reply.map(|reply| {
         let bytes = reply.map_err(|error| error.to_string())?;
@@ -521,9 +534,9 @@ fn compared_module(
                 observe(
                     caller.data_mut(),
                     &Span {
-                        interface: "Kernel".to_owned(),
+                        interface: hlse::kernel::methods::NAME.to_owned(),
                         key: key.to_owned(),
-                        method: 0,
+                        method: hlse::kernel::methods::LAUNCH,
                         module: true,
                         start,
                         end: Clock::now(),
@@ -809,7 +822,7 @@ fn call(
     let resolved = caller
         .data()
         .table
-        .resolve_with_path("Kernel", key)
+        .resolve_with_path(hlse::kernel::methods::NAME, key)
         .map(|(path, entry)| {
             let keep_path = needs_path || entry.origin == Origin::Deployment;
             (keep_path.then(|| path.to_owned()), *entry)
@@ -936,9 +949,9 @@ fn call(
 
     if let Some(start) = start {
         let span = Span {
-            interface: "Kernel".to_owned(),
+            interface: hlse::kernel::methods::NAME.to_owned(),
             key: path.unwrap_or_default(),
-            method: 0,
+            method: hlse::kernel::methods::LAUNCH,
             module,
             start,
             end: Clock::now(),

@@ -213,8 +213,7 @@ impl EpochLoop {
         now: Instant,
         in_flight: &mut Vec<Option<(Instant, Option<BatchId>)>>,
     ) {
-        self.requests
-            .reap_closed_front_finished(now, self.launch.engine_config.worker.join_timeout);
+        self.reap_closed_fronts(now);
         if self.lifecycle == Lifecycle::Starting
             && self
                 .telemetry
@@ -490,9 +489,6 @@ impl EpochLoop {
             return self.operated(front, id, Err(starting()));
         };
         let epoch = self.launch.epoch;
-        // A daemon of an interface before `proto::HANDLER_SPANS` decodes no span of the
-        // `handler` process: its pages leave them out.
-        let handler_spans = self.links.agreed.0 >= proto::HANDLER_SPANS;
         let pager = Arc::clone(&self.telemetry.span_pager);
         let page_bytes = proto::SPAN_PAGE_BYTES;
         self.dispatch(OperatedJob::new(
@@ -516,11 +512,7 @@ impl EpochLoop {
                                 let spans = processes
                                     .into_iter()
                                     .flatten()
-                                    .filter(|span| {
-                                        (handler_spans
-                                            || span.process != service::span::Process::Handler)
-                                            && span.end <= cutoff
-                                    })
+                                    .filter(|span| span.end <= cutoff)
                                     .collect();
                                 Ok(service::lock(&pager)
                                     .start_snapshot(spans, since, cutoff, page_bytes)?)
@@ -572,10 +564,8 @@ impl EpochLoop {
         }
         let operated = match reports {
             // A program's modules are named by their digests: no module's bytes share the link
-            // that carries the token events (`proto::MODULES_BY_DIGEST`).
-            Ok(Some(wire::operated::Reports::ProgramApplied(mut applied)))
-                if self.links.agreed.0 >= proto::MODULES_BY_DIGEST =>
-            {
+            // that carries the token events.
+            Ok(Some(wire::operated::Reports::ProgramApplied(mut applied))) => {
                 for module in applied
                     .builtins
                     .iter_mut()

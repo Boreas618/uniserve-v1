@@ -13,7 +13,7 @@ use crate::{EPOCH_TICK_MS, Error, Result};
 
 /// The interface of kernels, whose faults the registry takes down itself: a kernel runs inside
 /// another registration's call or the base's, neither of which can attribute its fault.
-pub(crate) const KERNEL: &str = "Kernel";
+pub(crate) const KERNEL: &str = hlse::kernel::methods::NAME;
 
 /// One registration of a wasm module: which module instance owns it, its implementation pointer
 /// in that instance's linear memory, and its dispatch function table index.
@@ -191,9 +191,6 @@ pub(crate) struct Host {
     pub(crate) wasm_remaining_ticks: Option<u64>,
     /// Engine epoch observed when control last entered wasm execution for the active call.
     pub(crate) wasm_entered_epoch: Option<u64>,
-    /// Nesting depth of active timed wasm invocations on this store (`> 0` holds one active slot
-    /// on the process-wide `hlse-epoch` ticker so it ticks only while timed calls run).
-    active_timed_depth: u32,
     /// The budget the active call was armed with, which a host object's delivery replenishes
     /// ([`replenish_budget`]); `None` before the first call.
     pub(crate) budget: Option<Budget>,
@@ -218,15 +215,6 @@ pub(crate) struct Host {
     /// Fuel consumed before in-call budget replenishments (`replenish_budget`) during the active
     /// invocation, added to the final remaining-fuel delta when the call returns.
     pub(crate) fuel_accumulated: u64,
-}
-
-impl Drop for Host {
-    fn drop(&mut self) {
-        if self.active_timed_depth > 0 {
-            self.active_timed_depth = 0;
-            crate::leave_timed_call();
-        }
-    }
 }
 
 impl Host {
@@ -345,7 +333,6 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<Host>>
         fault: None,
         wasm_remaining_ticks: None,
         wasm_entered_epoch: None,
-        active_timed_depth: 0,
         budget: None,
         limits: StoreLimitsBuilder::new()
             .memory_size(budget.memory)
@@ -382,8 +369,7 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<Host>>
     store.call_hook(|mut store, hook| {
         match hook {
             CallHook::CallingWasm | CallHook::ReturningFromHost => {
-                let calling_wasm = matches!(hook, CallHook::CallingWasm);
-                if calling_wasm {
+                if matches!(hook, CallHook::CallingWasm) {
                     CROSSINGS.set(CROSSINGS.get() + 1);
                 }
                 let state = store.data_mut();
@@ -392,18 +378,11 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<Host>>
                         state.fault = Some(Fault::EpochTimeout);
                         return Err(wasmtime::Error::msg(Fault::EpochTimeout.to_string()));
                     }
-                    if calling_wasm {
-                        if state.active_timed_depth == 0 {
-                            crate::enter_timed_call();
-                        }
-                        state.active_timed_depth = state.active_timed_depth.saturating_add(1);
-                    }
                     state.wasm_entered_epoch = Some(crate::current_epoch_acquire());
                 }
             }
             CallHook::CallingHost | CallHook::ReturningFromWasm => {
-                let returning_wasm = matches!(hook, CallHook::ReturningFromWasm);
-                if !returning_wasm {
+                if matches!(hook, CallHook::CallingHost) {
                     CROSSINGS.set(CROSSINGS.get() + 1);
                 }
                 let state = store.data_mut();
@@ -412,12 +391,6 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<Host>>
                 {
                     let elapsed = crate::current_epoch_acquire().saturating_sub(entered);
                     *remaining_ticks = remaining_ticks.saturating_sub(elapsed);
-                }
-                if returning_wasm && state.active_timed_depth > 0 {
-                    state.active_timed_depth -= 1;
-                    if state.active_timed_depth == 0 {
-                        crate::leave_timed_call();
-                    }
                 }
             }
         }

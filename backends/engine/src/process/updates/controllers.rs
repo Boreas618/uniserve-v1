@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use hlse::controller::{Event, TargetLost, Trial};
+use hlse::controller::{Controller, Event, TargetLost, Trial};
 use hlse::objects::{Metrics, Scheduler};
 use hlse::observation::{EventRow, Instrument, StatRow};
 use hlse::options::Options;
@@ -21,11 +21,6 @@ use registry::{Access, Budget, Module, Objects, PolicyKind, Registry};
 
 /// Interface name of deployment controllers.
 const INTERFACE: &str = PolicyKind::Controller.interface();
-
-/// Method indices of `#[interface] pub trait Controller` (`hlse::controller`).
-const PERIOD: u32 = 0;
-const TUNE: u32 = 1;
-const TARGET_LOST: u32 = 2;
 
 /// Aggregated statistics of one named time series visible to controllers during a `tune` call.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -302,10 +297,9 @@ pub(crate) enum Asked {
 impl Asked {
     /// Which controllers a call lending `context` asks: every one for an update's judgment and
     /// for a call that lends lifecycle events, so each controller observes each event once;
-    /// otherwise, when the daemon `answers` per controller (from `CONTROLLER_ANSWERS` on), the
-    /// ones due at the call's instant. A daemon of an earlier version asks every controller.
-    pub(crate) fn of(context: &ControllerContext, answers: bool) -> Self {
-        if answers && context.trial.is_none() && context.events.is_empty() {
+    /// otherwise the ones due at the call's instant.
+    pub(crate) fn of(context: &ControllerContext) -> Self {
+        if context.trial.is_none() && context.events.is_empty() {
             Self::Due(context.now_ns)
         } else {
             Self::Every
@@ -553,10 +547,12 @@ impl ControllerHost {
             {
                 continue;
             }
-            match self
-                .registry
-                .call::<_, Option<Options>>(INTERFACE, &key, TUNE, &(options,))
-            {
+            match self.registry.call::<_, Option<Options>>(
+                INTERFACE,
+                &key,
+                <dyn Controller>::TUNE,
+                &(options,),
+            ) {
                 Ok(proposed) => answers.push(Answer {
                     controller: key.clone(),
                     proposed,
@@ -591,10 +587,12 @@ impl ControllerHost {
     pub(crate) fn target_lost(&mut self) -> TargetLost {
         let mut relaunch = false;
         for key in self.registry.keys(INTERFACE) {
-            match self
-                .registry
-                .call::<_, Option<TargetLost>>(INTERFACE, &key, TARGET_LOST, &())
-            {
+            match self.registry.call::<_, Option<TargetLost>>(
+                INTERFACE,
+                &key,
+                <dyn Controller>::TARGET_LOST,
+                &(),
+            ) {
                 Ok(Some(TargetLost::Rollback)) => return TargetLost::Rollback,
                 Ok(Some(TargetLost::Relaunch)) => relaunch = true,
                 Ok(None) => {}
@@ -618,7 +616,7 @@ impl ControllerHost {
     fn period(&mut self, key: &str) -> u64 {
         match self
             .registry
-            .call::<_, Duration>(INTERFACE, key, PERIOD, &())
+            .call::<_, Duration>(INTERFACE, key, <dyn Controller>::PERIOD, &())
         {
             Ok(period) => u64::try_from(period.as_nanos())
                 .unwrap_or(u64::MAX)
@@ -888,7 +886,7 @@ mod tests {
         let options = sample_options(&[]);
         let start = 10_000_000_000;
         let first = periodic(start);
-        let first = host.tune(&options, first.clone(), Asked::of(&first, true));
+        let first = host.tune(&options, first.clone(), Asked::of(&first));
         assert_eq!(asked(&first), ["stepping", "trial"]);
 
         // No controller is due a millisecond later, yet two events reach every one.
@@ -897,7 +895,7 @@ mod tests {
             engine_event(start, 0, "failed"),
             engine_event(start + 1, 0, "starting"),
         ];
-        let tuned = host.tune(&options, lending.clone(), Asked::of(&lending, true));
+        let tuned = host.tune(&options, lending.clone(), Asked::of(&lending));
         assert_eq!(asked(&tuned), ["stepping", "trial"]);
         let mut stepped = options.clone();
         stepped.max_running_requests += 3;

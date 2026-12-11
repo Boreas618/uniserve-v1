@@ -30,7 +30,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use hlse::kernel::Query;
+use hlse::kernel::{Query, methods as kernel_methods};
 use registry::{Access, Argument, Budget, Module, Registry};
 use service::lock;
 
@@ -44,10 +44,6 @@ thread_local! {
     /// compared call) computes there.
     static CALLING: RefCell<Vec<*const Loaded>> = const { RefCell::new(Vec::new()) };
 }
-
-/// The kernel interface and its host-side static query method (`hlse::kernel::Kernel::query`).
-const KERNEL: &str = "Kernel";
-const QUERY_METHOD: u32 = 2;
 
 /// The kernels of a generation's modules, in the instance the base's calls resolve in
 /// ([`ops::Packages`]).
@@ -138,7 +134,11 @@ impl Kernels {
     /// `Q::NAME`, or the kernel's refusal.
     pub(crate) fn query<Q: Query>(&self, arguments: &Q::Args) -> Result<Q::Answer, String> {
         let mut loaded = lock(&self.loaded.0);
-        if loaded.registry.covering(KERNEL, Q::KERNEL).is_none() {
+        if loaded
+            .registry
+            .covering(kernel_methods::NAME, Q::KERNEL)
+            .is_none()
+        {
             return Err(format!(
                 "no package registers a kernel at `{}` or any path above it",
                 Q::KERNEL
@@ -147,7 +147,12 @@ impl Kernels {
         let encoded = hlse::abi::encode(arguments).map_err(|error| error.to_string())?;
         let raw = loaded
             .registry
-            .call::<_, Option<Vec<u8>>>(KERNEL, Q::KERNEL, QUERY_METHOD, &(Q::NAME, encoded))
+            .call::<_, Option<Vec<u8>>>(
+                kernel_methods::NAME,
+                Q::KERNEL,
+                kernel_methods::QUERY,
+                &(Q::NAME, encoded),
+            )
             .map_err(|error| error.to_string());
 
         // A deployment module that trapped is instantiated again, so the next call finds it whole.
@@ -300,7 +305,12 @@ pub(super) fn compute(
     let candidate = lent.and_then(|()| {
         let made = loaded
             .registry
-            .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &arguments)
+            .call::<_, Vec<u32>>(
+                kernel_methods::NAME,
+                key,
+                kernel_methods::LAUNCH_ARGUMENTS,
+                &arguments,
+            )
             .map_err(|error| error.to_string())?;
         match made.is_empty() {
             true => Ok(()),
@@ -343,7 +353,12 @@ pub(super) fn compute(
     let mut keep = KeepGuard(true);
     let reference = loaded
         .registry
-        .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &arguments)
+        .call::<_, Vec<u32>>(
+            kernel_methods::NAME,
+            key,
+            kernel_methods::LAUNCH_ARGUMENTS,
+            &arguments,
+        )
         .map(drop)
         .map_err(|error| error.to_string());
     keep.0 = false;
