@@ -3667,13 +3667,16 @@ impl BufferPool {
                 }
             } else if shared.len() > 0 {
                 if let Some(ledger) =
-                    super::arena::Arenas::new_with_first_id(queue, &shared, 0)
+                    super::arena::Arenas::new_with_tag(queue, LEDGER_SHARED, &shared, 0)
                 {
                     let key = (queue, LEDGER_SHARED);
                     let ghost before = self.paging.ledgers.map_view();
                     let _ = self.paging.ledgers.insert(key, ledger);
                     proof {
-                        assert forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q) implies self.paging.ledgers.map_view()[q].wf() by {
+                        assert forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q) implies {
+                            &&& self.paging.ledgers.map_view()[q].wf()
+                            &&& self.paging.ledgers.map_view()[q].spec_ledger() == q
+                        } by {
                             if q != key {
                                 assert(before.dom().contains(q));
                             }
@@ -3711,8 +3714,9 @@ impl BufferPool {
             // 2. Epoch-private dual-mutable (`kv_rw`) ledger (`LEDGER_MUTABLE`, IDs starting at
             //    `MUTABLE_LEDGER_FIRST_ID` so they never collide with `LEDGER_SHARED` IDs).
             if private_rw.len() > 0 {
-                if let Some(ledger) = super::arena::Arenas::new_with_first_id(
+                if let Some(ledger) = super::arena::Arenas::new_with_tag(
                     queue,
+                    LEDGER_MUTABLE,
                     &private_rw,
                     MUTABLE_LEDGER_FIRST_ID,
                 ) {
@@ -3720,7 +3724,10 @@ impl BufferPool {
                     let ghost before = self.paging.ledgers.map_view();
                     let _ = self.paging.ledgers.insert(key, ledger);
                     proof {
-                        assert forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q) implies self.paging.ledgers.map_view()[q].wf() by {
+                        assert forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q) implies {
+                            &&& self.paging.ledgers.map_view()[q].wf()
+                            &&& self.paging.ledgers.map_view()[q].spec_ledger() == q
+                        } by {
                             if q != key {
                                 assert(before.dom().contains(q));
                             }

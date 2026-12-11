@@ -1219,26 +1219,8 @@ impl BufferPool {
         let keep_trial = !empty && super::blocks::BlockStore::entry_has_trial_exec(&entry);
         let check_np = dev_at.is_none() || !self.store.paged(left);
         let reg = if check_np { self.store.region(left) } else { 0u8 };
-        let mut still_in_reg = false;
-        if check_np && !empty {
-            if let Some((hid, _, _)) = entry.host {
-                if self.store.region(hid) == reg {
-                    still_in_reg = true;
-                }
-            }
-            let mut di: usize = 0;
-            while !still_in_reg && di < entry.device.len()
-                invariant
-                    0 <= di <= entry.device@.len(),
-                decreases entry.device@.len() - di,
-            {
-                let dbid = entry.device[di].0;
-                if !self.store.paged(dbid) && self.store.region(dbid) == reg {
-                    still_in_reg = true;
-                }
-                di = di + 1;
-            }
-        }
+        let still_in_reg =
+            check_np && !empty && self.store.entry_has_non_paged_in_region(&entry, reg);
         let ghost new_entry = entry;
         self.store.cache.swap_val(cidx, &mut entry);
         let ghost mid_cache = self.store.cache.vals_spec();

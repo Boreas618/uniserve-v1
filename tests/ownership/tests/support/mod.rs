@@ -199,7 +199,7 @@ impl Pool {
     fn carry_out(&mut self, output: Output) {
         let input = match output {
             Output::Allocate(question) => {
-                let offsets = self.offsets(question.demands().iter().map(|demand| demand.block));
+                let offsets = self.offsets(question.demands().iter().map(|&(block, _)| block));
                 question.answer(offsets)
             }
             Output::Migrate(question) => question.answer(Vec::new()),

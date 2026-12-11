@@ -36,6 +36,8 @@ mod outbox;
 mod owners;
 mod pages;
 mod proofs;
+#[cfg(verus_keep_ghost)]
+pub mod refinement;
 mod region;
 mod sessions;
 mod settle;
@@ -48,8 +50,9 @@ mod types;
 mod util;
 mod workload;
 
+pub use arena::{Allocate, Migrate, Move};
 pub use machine::{Input, Output, PoolView, SpanEvent};
-pub use pages::{Allocate, Migrate, Move, Reply};
+pub use pages::Reply;
 
 use std::time::Duration;
 use vstd::prelude::*;

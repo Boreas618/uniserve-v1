@@ -120,6 +120,28 @@ impl BlockStore {
         false
     }
 
+    /// Whether `entry` still holds a host copy or non-paged device copy residing in region `reg`.
+    pub(crate) fn entry_has_non_paged_in_region(&self, entry: &Entry, reg: u8) -> bool {
+        if let Some((hid, _, _)) = entry.host {
+            if self.region(hid) == reg {
+                return true;
+            }
+        }
+        let mut di: usize = 0;
+        while di < entry.device.len()
+            invariant
+                0 <= di <= entry.device@.len(),
+            decreases entry.device@.len() - di,
+        {
+            let dbid = entry.device[di].0;
+            if !self.paged(dbid) && self.region(dbid) == reg {
+                return true;
+            }
+            di = di + 1;
+        }
+        false
+    }
+
     /// Records `key` under non-paged region `region` in [`Self::non_paged_keys`] in O(1).
     pub(crate) fn non_paged_add(&mut self, region: u8, key: Key)
         requires

@@ -15,6 +15,9 @@ use super::{extents, unheld_monotone};
 
 verus! {
 
+/// Ghost context carried into [`Arenas::finish_answered_publish`].
+type PublishContext = (Answered, Seq<(BlockId, Demand)>, ArenasView);
+
 /// The moves of an answered `publish` question are a step of the ledger, and keep its invariant.
 #[verifier::spinoff_prover]
 pub(super) proof fn lemma_answered_publish_done(
@@ -23,7 +26,7 @@ pub(super) proof fn lemma_answered_publish_done(
     s1: ArenasView,
     post: ArenasView,
     ans: Answered,
-    demands: Seq<Demand>,
+    demands: Seq<(BlockId, Demand)>,
     refused: u64,
 )
     requires
@@ -55,6 +58,7 @@ pub(super) proof fn lemma_answered_publish_done(
         post.completed == s1.completed,
         post.writers == s1.writers,
         post.owner == s1.owner,
+        post.tag == s1.tag,
         post.lessee == s1.lessee,
         post.names == s1.names,
         post.page_pins == s1.page_pins,
@@ -154,14 +158,14 @@ pub(super) proof fn lemma_answered_publish_done(
 
 impl Arenas {
     /// Checks whether `o` satisfies I1 for `d` against the arenas currently held.
-    pub(super) fn check_demand_offset(&self, d: Demand, o: u64) -> (ok: bool)
+    pub(super) fn check_demand_offset(&self, d: (BlockId, Demand), o: u64) -> (ok: bool)
         requires
             spec_arenas_wf(self.view()),
         ensures
             ok ==> !breaks(self.view(), d, Some(o)),
     {
         let ghost v = self.view();
-        let p = match position(&self.arenas, d.arena) {
+        let p = match position(&self.arenas, d.1.arena) {
             Some(p) => p,
             None => return false,
         };
@@ -170,17 +174,17 @@ impl Arenas {
             assert(arena_wf(v.arenas[p as int].held, v.arenas[p as int].bytes));
         }
         let bytes = self.arenas[p].bytes;
-        if d.bytes == 0 || d.align == 0 || d.bytes > bytes || o > bytes - d.bytes || o % d.align != 0 {
+        if d.1.bytes == 0 || d.1.align == 0 || d.1.bytes > bytes || o > bytes - d.1.bytes || o % d.1.align != 0 {
             return false;
         }
-        if !self.arenas[p].held.fits(o, d.bytes) {
+        if !self.arenas[p].held.fits(o, d.1.bytes) {
             return false;
         }
         proof {
-            let e = Held { offset: o, bytes: d.bytes, align: d.align, hold: Hold::Live(d.block) };
-            assert(at_arena(v, p as int, d.arena));
+            let e = Held { offset: o, bytes: d.1.bytes, align: d.1.align, hold: Hold::Live(d.0) };
+            assert(at_arena(v, p as int, d.1.arena));
             assert(within(e, v.arenas[p as int].bytes));
-            assert(free_in(v.arenas[p as int].held, o as int, d.bytes as int));
+            assert(free_in(v.arenas[p as int].held, o as int, d.1.bytes as int));
         }
         true
     }
@@ -233,7 +237,7 @@ impl Arenas {
 
     /// Adds `demands`'s `copy_of = Page(src)` entries into `self.publish_demand_counts` in
     /// O(demands.len()) without mutating `self.view()`.
-    pub(super) fn index_publish_demands(&mut self, demands: &Vec<Demand>, Ghost(base_q): Ghost<Question>, Ghost(base_pp): Ghost<Seq<Vec<Demand>>>)
+    pub(super) fn index_publish_demands(&mut self, demands: &Vec<(BlockId, Demand)>, Ghost(base_q): Ghost<Question>, Ghost(base_pp): Ghost<Seq<Vec<(BlockId, Demand)>>>)
         requires
             old(self).publish_demand_counts.wf(),
             spec_publish_index_wf(base_q, base_pp, old(self).publish_demand_counts.map_view()),
@@ -262,7 +266,7 @@ impl Arenas {
     {
         proof {
             reveal(spec_publish_index_wf);
-            assert(demands@.subrange(0, 0) =~= Seq::<Demand>::empty());
+            assert(demands@.subrange(0, 0) =~= Seq::<(BlockId, Demand)>::empty());
         }
         let mut i: usize = 0;
         while i < demands.len()
@@ -294,7 +298,7 @@ impl Arenas {
             let ghost prev_map = self.publish_demand_counts.map_view();
             let ghost prefix = demands@.subrange(0, i as int);
             let ghost next_prefix = demands@.subrange(0, i as int + 1);
-            if let Some(Location::Page(src)) = demands[i].copy_of {
+            if let Some(Location::Page(src)) = demands[i].1.copy_of {
                 let k = page_key(src);
                 match self.publish_demand_counts.find(&k) {
                     Some(idx) => {
@@ -322,7 +326,7 @@ impl Arenas {
                     &&& (self.publish_demand_counts.map_view().dom().contains(k) && self.publish_demand_counts.map_view()[k] < u64::MAX ==> self.publish_demand_counts.map_view()[k] as nat == c)
                     &&& (!self.publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
                 } by {
-                    let hit: nat = match demands@[i as int].copy_of {
+                    let hit: nat = match demands@[i as int].1.copy_of {
                         Some(Location::Page(p)) if spec_page_key(p) == k => 1,
                         _ => 0,
                     };
@@ -344,7 +348,7 @@ impl Arenas {
 
     /// Removes `demands`'s `copy_of = Page(src)` entries from `self.publish_demand_counts` in
     /// O(demands.len()) when closing `Question::Publish { demands, .. }`.
-    pub(super) fn unindex_publish_demands(&mut self, demands: &Vec<Demand>, Ghost(rem_pp): Ghost<Seq<Vec<Demand>>>)
+    pub(super) fn unindex_publish_demands(&mut self, demands: &Vec<(BlockId, Demand)>, Ghost(rem_pp): Ghost<Seq<Vec<(BlockId, Demand)>>>)
         requires
             old(self).publish_demand_counts.wf(),
             forall|k: (u32, u64, u64)| {
@@ -408,7 +412,7 @@ impl Arenas {
             let ghost prev_map = self.publish_demand_counts.map_view();
             let ghost full = demands@.subrange(0, i as int + 1);
             let ghost prefix = demands@.subrange(0, i as int);
-            if let Some(Location::Page(src)) = demands[i].copy_of {
+            if let Some(Location::Page(src)) = demands[i].1.copy_of {
                 let k = page_key(src);
                 if let Some(idx) = self.publish_demand_counts.find(&k) {
                     let cur = *self.publish_demand_counts.val_at(idx);
@@ -432,7 +436,7 @@ impl Arenas {
                     &&& (self.publish_demand_counts.map_view().dom().contains(k) && self.publish_demand_counts.map_view()[k] < u64::MAX ==> self.publish_demand_counts.map_view()[k] as nat == c)
                     &&& (!self.publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
                 } by {
-                    let hit: nat = match demands@[i as int].copy_of {
+                    let hit: nat = match demands@[i as int].1.copy_of {
                         Some(Location::Page(p)) if spec_page_key(p) == k => 1,
                         _ => 0,
                     };
@@ -447,7 +451,7 @@ impl Arenas {
             }
         }
         proof {
-            assert(demands@.subrange(0, 0) =~= Seq::<Demand>::empty());
+            assert(demands@.subrange(0, 0) =~= Seq::<(BlockId, Demand)>::empty());
             reveal(spec_publish_index_wf);
             assert forall|k: (u32, u64, u64)| {
                 let c = spec_question_page_count(Question::Idle, k) + spec_batches_page_count(rem_pp, k);
@@ -465,7 +469,7 @@ impl Arenas {
     /// Queues publish relocation demands: asked immediately if idle, otherwise behind active step
     /// demands.
     #[verifier::spinoff_prover]
-    pub(super) fn publish(&mut self, demands: Vec<Demand>)
+    pub(super) fn publish(&mut self, demands: Vec<(BlockId, Demand)>)
         requires
             old(self).wf(),
         ensures
@@ -720,7 +724,15 @@ impl Arenas {
             let _ = self.external_flight_pages.insert(src_key, 1u8);
         }
         let after = copy_stamps(&self.writers);
-        self.outputs.push_back(Output::Move(Move { id: fid, owner, block, page: src, to, after }));
+        self.outputs.push_back(Output::Move(Move {
+            id: fid,
+            owner,
+            ledger: (self.owner, self.tag),
+            block,
+            page: src,
+            to,
+            after,
+        }));
         let ghost c1 = self.view();
         let ghost mf0 = move_fixed@;
         if !external {
@@ -774,7 +786,7 @@ impl Arenas {
     }
 
     /// Shows that a demand offset accepted on `c0` also does not break `pre` while `migrating(pre, c0)`.
-    pub(super) proof fn lemma_demand_offset_no_break(pre: ArenasView, c0: ArenasView, d: Demand, o: u64)
+    pub(super) proof fn lemma_demand_offset_no_break(pre: ArenasView, c0: ArenasView, d: (BlockId, Demand), o: u64)
         requires
             migrating(pre, c0),
             !breaks(c0, d, Some(o)),
@@ -782,26 +794,26 @@ impl Arenas {
             !breaks(pre, d, Some(o)),
     {
         let a = choose|a: int| {
-            &&& #[trigger] at_arena(c0, a, d.arena)
-            &&& d.bytes > 0
+            &&& #[trigger] at_arena(c0, a, d.1.arena)
+            &&& d.1.bytes > 0
             &&& within(
-                Held { offset: o, bytes: d.bytes, align: d.align, hold: Hold::Live(d.block) },
+                Held { offset: o, bytes: d.1.bytes, align: d.1.align, hold: Hold::Live(d.0) },
                 c0.arenas[a].bytes,
             )
-            &&& free_in(c0.arenas[a].held, o as int, d.bytes as int)
+            &&& free_in(c0.arenas[a].held, o as int, d.1.bytes as int)
         };
-        assert(at_arena(pre, a, d.arena));
+        assert(at_arena(pre, a, d.1.arena));
         assert(pre.arenas[a].bytes == c0.arenas[a].bytes);
         assert forall|m: int| 0 <= m < pre.arenas[a].held.len() implies apart(
             #[trigger] pre.arenas[a].held[m],
             o as int,
-            d.bytes as int,
+            d.1.bytes as int,
         ) by {
             assert(pre.arenas[a].held.contains(pre.arenas[a].held[m]));
             assert(c0.arenas[a].held.contains(pre.arenas[a].held[m]));
             let r = choose|r: int|
                 0 <= r < c0.arenas[a].held.len() && c0.arenas[a].held[r] == pre.arenas[a].held[m];
-            assert(apart(c0.arenas[a].held[r], o as int, d.bytes as int));
+            assert(apart(c0.arenas[a].held[r], o as int, d.1.bytes as int));
         };
     }
 
@@ -811,7 +823,7 @@ impl Arenas {
         &mut self,
         move_fixed: Vec<Page>,
         dealloc_pages: Vec<Page>,
-        unplaced: Vec<Demand>,
+        unplaced: Vec<(BlockId, Demand)>,
         refused: u64,
     )
         requires
@@ -930,10 +942,10 @@ impl Arenas {
     #[verifier::spinoff_prover]
     pub(super) fn finish_answered_publish(
         &mut self,
-        Ghost(ctx): Ghost<(Answered, Seq<Demand>, ArenasView)>,
+        Ghost(ctx): Ghost<PublishContext>,
         move_fixed: Vec<Page>,
         candidates_dealloc: Vec<Page>,
-        unplaced: Vec<Demand>,
+        unplaced: Vec<(BlockId, Demand)>,
         refused: u64,
     )
         requires
@@ -1007,7 +1019,7 @@ impl Arenas {
     /// or fixed are returned via `Deallocate`; `None` demands leave their sources live and emit
     /// `Unpublished`.
     #[verifier::spinoff_prover]
-    pub(super) fn answered_publish(&mut self, ans: Answered, demands: Vec<Demand>, Ghost(pre): Ghost<ArenasView>)
+    pub(super) fn answered_publish(&mut self, ans: Answered, demands: Vec<(BlockId, Demand)>, Ghost(pre): Ghost<ArenasView>)
         requires
             spec_inv(pre),
             old(self).outputs.wf(),
@@ -1066,7 +1078,7 @@ impl Arenas {
         let mut refused: u64 = 0;
         let mut move_fixed: Vec<Page> = Vec::new();
         let mut candidates_dealloc: Vec<Page> = Vec::new();
-        let mut unplaced: Vec<Demand> = Vec::new();
+        let mut unplaced: Vec<(BlockId, Demand)> = Vec::new();
         let mut i: usize = 0;
         while i < demands.len()
             invariant
@@ -1100,13 +1112,13 @@ impl Arenas {
                     if !ok_i1 {
                         refused = if refused < u64::MAX { refused + 1 } else { refused };
                     } else {
-                        let dst = Page { arena: d.arena, offset: o, bytes: d.bytes };
+                        let dst = Page { arena: d.1.arena, offset: o, bytes: d.1.bytes };
                         let to = Location::Page(dst);
                         let mut started = false;
-                        if let Some(Location::Page(src)) = d.copy_of {
+                        if let Some(Location::Page(src)) = d.1.copy_of {
                             if self.next_id < u64::MAX {
                                 if let Some((block, align, qa)) = self.check_move(src, to) {
-                                    if block == d.block && !self.is_fixed(block) && !self.is_page_pinned(src) {
+                                    if block == d.0 && !self.is_fixed(block) && !self.is_page_pinned(src) {
                                         self.start_publish_move(
                                             (src, dst),
                                             (block, align),
@@ -1117,11 +1129,11 @@ impl Arenas {
                                         );
                                         started = true;
                                     }
-                                } else if let Some(qa) = self.check_external_publish(src, d, o) {
-                                    if !self.is_fixed(d.block) && !self.is_page_pinned(src) {
+                                } else if let Some(qa) = self.check_external_publish(src, d.1, o) {
+                                    if !self.is_fixed(d.0) && !self.is_page_pinned(src) {
                                         self.start_publish_move(
                                             (src, dst),
-                                            (d.block, d.align),
+                                            (d.0, d.1.align),
                                             qa,
                                             true,
                                             &mut move_fixed,
@@ -1134,7 +1146,7 @@ impl Arenas {
                         }
                         if !started {
                             candidates_dealloc.push(dst);
-                            if let Some(Location::Page(src)) = d.copy_of {
+                            if let Some(Location::Page(src)) = d.1.copy_of {
                                 if position(&self.arenas, src.arena).is_none()
                                     && self.flight_from(src).is_none()
                                 {
@@ -1208,10 +1220,12 @@ impl Arenas {
         ensures
             final(self).wf(),
             final(self).view().owner == old(self).view().owner,
+            final(self).view().tag == old(self).view().tag,
             final(self).view().lessee == old(self).view().lessee,
             final(self).view().arenas == old(self).view().arenas,
             final(self).view().flights == old(self).view().flights,
             final(self).view().retirements == old(self).view().retirements,
+            final(self).spec_ledger() == old(self).spec_ledger(),
             unheld_monotone(*old(self), *final(self)),
     {
         let k = page_key(page);
@@ -1231,23 +1245,23 @@ impl Arenas {
                         0 <= i <= demands@.len(),
                         k == spec_page_key(page),
                         demands@.len() == orig_ds.len(),
-                        forall|m: int| 0 <= m < i ==> match (#[trigger] demands@[m]).copy_of {
+                        forall|m: int| 0 <= m < i ==> match (#[trigger] demands@[m]).1.copy_of {
                             Some(Location::Page(p)) => spec_page_key(p) != k,
                             _ => true,
                         },
                         forall|m: int| 0 <= m < demands@.len() ==> (
                             demands@[m] == orig_ds[m] || (
-                                orig_ds[m].copy_of == Some(Location::Page(page))
-                                    && demands@[m].copy_of.is_none()
+                                orig_ds[m].1.copy_of == Some(Location::Page(page))
+                                    && demands@[m].1.copy_of.is_none()
                             )
                         ),
                         forall|m: int| i <= m < demands@.len() ==> demands@[m] == orig_ds[m],
                     decreases demands@.len() - i,
                 {
-                    if let Some(Location::Page(src)) = demands[i].copy_of {
+                    if let Some(Location::Page(src)) = demands[i].1.copy_of {
                         if page_eq(src, page) {
-                            let d = demands[i];
-                            demands.set(i, Demand { copy_of: None, ..d });
+                            let (blk, d) = demands[i];
+                            demands.set(i, (blk, Demand { copy_of: None, ..d }));
                         } else {
                             proof {
                                 if spec_page_key(src) == k {
@@ -1272,7 +1286,7 @@ impl Arenas {
         self.question = q;
         let n = self.pending_publishes.len();
         if n > 0 {
-            let mut rebuilt: FifoQueue<Vec<Demand>> = FifoQueue::new();
+            let mut rebuilt: FifoQueue<Vec<(BlockId, Demand)>> = FifoQueue::new();
             let mut idx: usize = 0;
             while idx < n
                 invariant
@@ -1300,23 +1314,23 @@ impl Arenas {
                             0 <= j <= batch@.len(),
                             k == spec_page_key(page),
                             batch@.len() == orig_b.len(),
-                            forall|m: int| 0 <= m < j ==> match (#[trigger] batch@[m]).copy_of {
+                            forall|m: int| 0 <= m < j ==> match (#[trigger] batch@[m]).1.copy_of {
                                 Some(Location::Page(p)) => spec_page_key(p) != k,
                                 _ => true,
                             },
                             forall|m: int| 0 <= m < batch@.len() ==> (
                                 batch@[m] == orig_b[m] || (
-                                    orig_b[m].copy_of == Some(Location::Page(page))
-                                        && batch@[m].copy_of.is_none()
+                                    orig_b[m].1.copy_of == Some(Location::Page(page))
+                                        && batch@[m].1.copy_of.is_none()
                                 )
                             ),
                             forall|m: int| j <= m < batch@.len() ==> batch@[m] == orig_b[m],
                         decreases batch@.len() - j,
                     {
-                        if let Some(Location::Page(src)) = batch[j].copy_of {
+                        if let Some(Location::Page(src)) = batch[j].1.copy_of {
                             if page_eq(src, page) {
-                                let d = batch[j];
-                                batch.set(j, Demand { copy_of: None, ..d });
+                                let (blk, d) = batch[j];
+                                batch.set(j, (blk, Demand { copy_of: None, ..d }));
                             } else {
                                 proof {
                                     if spec_page_key(src) == k {
@@ -1384,7 +1398,7 @@ impl Arenas {
                         if n == 0 {
                             assert(self.pending_publishes.view() =~= pre.pending_publishes);
                         } else {
-                            assert(pre.pending_publishes.subrange(n as int, n as int) =~= Seq::<Vec<Demand>>::empty());
+                            assert(pre.pending_publishes.subrange(n as int, n as int) =~= Seq::<Vec<(BlockId, Demand)>>::empty());
                         }
                     }
                 };
@@ -1395,9 +1409,9 @@ impl Arenas {
 }
 
 /// If no element of `ds` references page key `k`, then `spec_demands_page_count(ds, k) == 0`.
-proof fn lemma_demands_cleared_zero(ds: Seq<Demand>, k: (u32, u64, u64))
+proof fn lemma_demands_cleared_zero(ds: Seq<(BlockId, Demand)>, k: (u32, u64, u64))
     requires
-        forall|m: int| 0 <= m < ds.len() ==> match (#[trigger] ds[m]).copy_of {
+        forall|m: int| 0 <= m < ds.len() ==> match (#[trigger] ds[m]).1.copy_of {
             Some(Location::Page(p)) => spec_page_key(p) != k,
             _ => true,
         },
@@ -1408,7 +1422,7 @@ proof fn lemma_demands_cleared_zero(ds: Seq<Demand>, k: (u32, u64, u64))
     if ds.len() > 0 {
         let last = ds.len() - 1;
         assert(ds[last] == ds.last());
-        assert forall|m: int| 0 <= m < ds.drop_last().len() implies match (#[trigger] ds.drop_last()[m]).copy_of {
+        assert forall|m: int| 0 <= m < ds.drop_last().len() implies match (#[trigger] ds.drop_last()[m]).1.copy_of {
             Some(Location::Page(p)) => spec_page_key(p) != k,
             _ => true,
         } by {
@@ -1419,13 +1433,13 @@ proof fn lemma_demands_cleared_zero(ds: Seq<Demand>, k: (u32, u64, u64))
 }
 
 /// Clearing `copy_of` only on demands targeting `page` preserves counts for every other key `other`.
-proof fn lemma_demands_cleared_other(orig: Seq<Demand>, cleared: Seq<Demand>, page: Page, other: (u32, u64, u64))
+proof fn lemma_demands_cleared_other(orig: Seq<(BlockId, Demand)>, cleared: Seq<(BlockId, Demand)>, page: Page, other: (u32, u64, u64))
     requires
         orig.len() == cleared.len(),
         other != spec_page_key(page),
         forall|m: int| 0 <= m < orig.len() ==> (
             cleared[m] == orig[m] || (
-                orig[m].copy_of == Some(Location::Page(page)) && cleared[m].copy_of.is_none()
+                orig[m].1.copy_of == Some(Location::Page(page)) && cleared[m].1.copy_of.is_none()
             )
         ),
     ensures
@@ -1438,8 +1452,8 @@ proof fn lemma_demands_cleared_other(orig: Seq<Demand>, cleared: Seq<Demand>, pa
         assert(cleared[last] == cleared.last());
         assert forall|m: int| 0 <= m < orig.drop_last().len() implies (
             cleared.drop_last()[m] == orig.drop_last()[m] || (
-                orig.drop_last()[m].copy_of == Some(Location::Page(page))
-                    && cleared.drop_last()[m].copy_of.is_none()
+                orig.drop_last()[m].1.copy_of == Some(Location::Page(page))
+                    && cleared.drop_last()[m].1.copy_of.is_none()
             )
         ) by {
             assert(orig.drop_last()[m] == orig[m]);
@@ -1452,9 +1466,9 @@ proof fn lemma_demands_cleared_other(orig: Seq<Demand>, cleared: Seq<Demand>, pa
 /// Helper used by [`Arenas::restore`] to accumulate a demand slice into a fresh count map.
 pub(super) fn index_demands_into(
     counts: &mut DenseMap<(u32, u64, u64), u64>,
-    demands: &Vec<Demand>,
+    demands: &Vec<(BlockId, Demand)>,
     Ghost(base_q): Ghost<Question>,
-    Ghost(base_pp): Ghost<Seq<Vec<Demand>>>,
+    Ghost(base_pp): Ghost<Seq<Vec<(BlockId, Demand)>>>,
 )
     requires
         old(counts).wf(),
@@ -1472,7 +1486,7 @@ pub(super) fn index_demands_into(
 {
     proof {
         reveal(spec_publish_index_wf);
-        assert(demands@.subrange(0, 0) =~= Seq::<Demand>::empty());
+        assert(demands@.subrange(0, 0) =~= Seq::<(BlockId, Demand)>::empty());
     }
     let mut i: usize = 0;
     while i < demands.len()
@@ -1492,7 +1506,7 @@ pub(super) fn index_demands_into(
         let ghost prev_map = counts.map_view();
         let ghost prefix = demands@.subrange(0, i as int);
         let ghost next_prefix = demands@.subrange(0, i as int + 1);
-        if let Some(Location::Page(src)) = demands[i].copy_of {
+        if let Some(Location::Page(src)) = demands[i].1.copy_of {
             let k = page_key(src);
             match counts.find(&k) {
                 Some(idx) => {
@@ -1520,7 +1534,7 @@ pub(super) fn index_demands_into(
                 &&& (counts.map_view().dom().contains(k) && counts.map_view()[k] < u64::MAX ==> counts.map_view()[k] as nat == c)
                 &&& (!counts.map_view().dom().contains(k) ==> c == 0)
             } by {
-                let hit: nat = match demands@[i as int].copy_of {
+                let hit: nat = match demands@[i as int].1.copy_of {
                     Some(Location::Page(p)) if spec_page_key(p) == k => 1,
                     _ => 0,
                 };

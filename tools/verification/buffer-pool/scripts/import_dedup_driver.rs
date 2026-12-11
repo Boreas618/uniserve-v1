@@ -176,7 +176,7 @@ impl DedupRig {
         while let Some(out) = self.pool.next_asked() {
             match out {
                 Output::Allocate(q) => {
-                    let arena = q.demands()[0].arena;
+                    let arena = q.demands()[0].1.arena;
                     let free = self.free.entry(arena).or_default();
                     let answers: Vec<Option<u64>> =
                         q.demands().iter().map(|_| free.pop_first()).collect();
