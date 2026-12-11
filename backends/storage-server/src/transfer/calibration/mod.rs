@@ -148,7 +148,7 @@ pub struct LinkCost {
     pub cost: Cost,
 }
 
-pub use super::transport::RemotePath;
+pub use super::transport::{RemoteHardware, RemotePath};
 
 /// The cost of copies from another host into `destination`, this host's storage or one of its
 /// GPUs, along `path`.
@@ -227,16 +227,14 @@ impl Calibration {
         }
     }
 
-    /// The paths from other hosts a server serving with `settings` copies over, which its
-    /// record must time: NIXL READs for a deployment over several hosts (`peer_hosts`), whose
-    /// Transfer Servers read each other's storage (weights a target derives from another host's
-    /// GPUs, a handoff's pages); none for a deployment of one host.
-    pub fn required(settings: &::storage::ServerSettings) -> Vec<RemotePath> {
-        if settings.peer_hosts > 0 {
-            vec![RemotePath::Read]
-        } else {
-            Vec::new()
-        }
+    /// The paths from other hosts a server serving with `settings` on `hardware` copies over,
+    /// which its calibration record must time: derived from the exact same settings and hardware
+    /// rules that runtime copy path selection uses (`transport::required_remote_paths`).
+    pub fn required(
+        settings: &::storage::ServerSettings,
+        hardware: RemoteHardware,
+    ) -> Vec<RemotePath> {
+        super::transport::required_remote_paths(settings, hardware)
     }
 
     /// The host's own calibration, for a server whose settings name no record: the record at
@@ -281,10 +279,7 @@ impl Calibration {
                 "hlse-transfer-calibration-{}.json",
                 std::process::id()
             ));
-            let mut flags = Self::flags(None, required);
-            if !gpus {
-                flags.push("--host-only");
-            }
+            let flags = Self::flags(!gpus, None, required);
             return Self::bounded(&output, program, chunk, &flags);
         };
         if let Record::Current = Self::state(path, required)? {
@@ -310,7 +305,10 @@ impl Calibration {
             "the transfer calibration is absent, of another format or lacks a path from \
              another host: recording the host while its paths are quiet"
         );
-        let mut flags = Self::flags(stale.as_ref(), required);
+        // GPU host recording (`--when-quiet`) always measures GPUs (`host_only = false`) even if
+        // `stale` was previously recorded host-only: `--host-only` conflicts with `--when-quiet`
+        // and `--fabric`, and a GPU server upgrades the host's record to include GPUs.
+        let mut flags = Self::flags(false, stale.as_ref(), required);
         let reason = match Self::record(path, program, chunk, stale.as_ref(), &flags)? {
             quiet::Verdict::Recorded { copy_ms } => {
                 tracing::info!(
@@ -350,9 +348,7 @@ impl Calibration {
             // The driver shows the step no GPU although the server's devices name some: the host's
             // paths are host storage's alone.
             quiet::Verdict::NoGpu => {
-                if !flags.contains(&"--host-only") {
-                    flags.push("--host-only");
-                }
+                flags = Self::flags(true, stale.as_ref(), required);
                 "the calibration step is shown no GPU".to_owned()
             }
         };
@@ -460,22 +456,13 @@ impl Calibration {
                 output.display()
             ))
         };
-        let mut entry: Vec<std::ffi::OsString> = vec![
-            "calibrate".into(),
-            "--remote-only".into(),
-            "--output".into(),
-            output.as_os_str().to_owned(),
-            "--chunk-us".into(),
-            chunk.as_micros().max(1).to_string().into(),
-            "--sample-mib".into(),
-            BOUNDED_SAMPLE_MIB.to_string().into(),
-            "--samples".into(),
-            BOUNDED_SAMPLES.to_string().into(),
-        ];
-        entry.extend(Self::flags(None, paths).into_iter().map(Into::into));
-        if !gpus {
-            entry.push("--host-only".into());
+        if !gpus && paths.contains(&RemotePath::Fabric) {
+            return Err(failed(
+                "cannot probe fabric copies without visible GPUs".into(),
+            ));
         }
+        let flags = Self::flags(!gpus, None, paths);
+        let entry = Self::probe_args(output, chunk, &flags);
         let status = Self::step(program, &entry).map_err(failed)?;
         if !status.success() {
             return Err(failed(format!("the step ended with {status}")));
@@ -606,25 +593,7 @@ impl Calibration {
         let mut verdict = path.as_os_str().to_owned();
         verdict.push(format!(".verdict-{}", std::process::id()));
         let verdict = PathBuf::from(verdict);
-        let mut entry: Vec<std::ffi::OsString> = vec![
-            "calibrate".into(),
-            "--output".into(),
-            path.as_os_str().to_owned(),
-            "--chunk-us".into(),
-            chunk.as_micros().max(1).to_string().into(),
-            "--when-quiet".into(),
-            "--verdict".into(),
-            verdict.as_os_str().to_owned(),
-        ];
-        if let Some(stale) = stale {
-            entry.extend([
-                "--sample-mib".into(),
-                (stale.method.sample_bytes >> 20).max(1).to_string().into(),
-                "--samples".into(),
-                stale.method.samples.max(1).to_string().into(),
-            ]);
-        }
-        entry.extend(flags.iter().map(|flag| (*flag).into()));
+        let entry = Self::record_args(path, chunk, &verdict, stale, flags);
         let status = Self::step(program, &entry).map_err(failed)?;
         let document = std::fs::read(&verdict);
         let _ = std::fs::remove_file(&verdict);
@@ -657,6 +626,14 @@ impl Calibration {
             Record::Stale(stale) => stale,
             Record::Absent => return Err(failed("it does not exist".into())),
         };
+        let host_only = stale.gpus.is_empty();
+        if host_only && required.contains(&RemotePath::Fabric) {
+            return Err(failed(
+                "a host-only calibration record cannot measure fabric copies; recalibrate with \
+                 GPUs or point transfer_calibration to a GPU record"
+                    .into(),
+            ));
+        }
         tracing::warn!(
             path = %path.display(),
             format = ?stale.format,
@@ -664,22 +641,8 @@ impl Calibration {
             "the transfer calibration is of another format or lacks a path from another host: \
              measuring the host"
         );
-        let mut entry: Vec<std::ffi::OsString> = vec![
-            "calibrate".into(),
-            "--output".into(),
-            path.as_os_str().to_owned(),
-            "--chunk-us".into(),
-            chunk.as_micros().max(1).to_string().into(),
-            "--sample-mib".into(),
-            (stale.method.sample_bytes >> 20).max(1).to_string().into(),
-            "--samples".into(),
-            stale.method.samples.max(1).to_string().into(),
-        ];
-        entry.extend(
-            Self::flags(Some(&stale), required)
-                .iter()
-                .map(|flag| (*flag).into()),
-        );
+        let flags = Self::flags(host_only, Some(&stale), required);
+        let entry = Self::remeasure_args(path, chunk, &stale, &flags);
         let status = Self::step(program, &entry).map_err(failed)?;
         if !status.success() {
             return Err(failed(format!("the calibration step ended {status}")));
@@ -701,23 +664,114 @@ impl Calibration {
     /// The flags of the calibration step that time the paths a stale record timed beside the
     /// links within the host (host storage alone, READs, Transfer Engine READs, fabric copies)
     /// and the paths from other hosts in `required`.
-    fn flags(stale: Option<&Stale>, required: &[RemotePath]) -> Vec<&'static str> {
-        let times = |path: RemotePath| {
-            required.contains(&path) || stale.is_some_and(|stale| stale.paths.contains(&path))
+    ///
+    /// Enforces `calibrate`'s CLI mutual-exclusion invariants in one place:
+    /// - When `host_only` is `true`, emits `--host-only` and never emits `--fabric` (which
+    ///   conflicts with `--host-only` in [`measure::Arguments`]).
+    /// - When `host_only` is `false`, never emits `--host-only` (even when `stale` was recorded
+    ///   host-only), so GPU recordings (`--when-quiet`) and GPU fabric measurements never pass
+    ///   conflicting flags.
+    fn flags(host_only: bool, stale: Option<&Stale>, required: &[RemotePath]) -> Vec<&'static str> {
+        let mut flags = Vec::new();
+        let candidates: &[RemotePath] = if host_only {
+            flags.push("--host-only");
+            &[RemotePath::Read, RemotePath::Mooncake]
+        } else {
+            &[RemotePath::Read, RemotePath::Mooncake, RemotePath::Fabric]
         };
-        [
-            (
-                stale.is_some_and(|stale| stale.gpus.is_empty()),
-                "--host-only",
-            ),
-            (times(RemotePath::Read), "--reads"),
-            (times(RemotePath::Mooncake), "--mooncake-reads"),
-            (times(RemotePath::Fabric), "--fabric"),
-        ]
-        .into_iter()
-        .filter(|(stated, _)| *stated)
-        .map(|(_, flag)| flag)
-        .collect()
+        for &path in candidates {
+            if required.contains(&path) || stale.is_some_and(|stale| stale.paths.contains(&path)) {
+                flags.push(path.calibrate_flag());
+            }
+        }
+        flags
+    }
+
+    /// Builds the `storage-server calibrate` argument list for `--remote-only` probing.
+    fn probe_args(output: &Path, chunk: Duration, flags: &[&str]) -> Vec<std::ffi::OsString> {
+        let mut entry: Vec<std::ffi::OsString> = vec![
+            "calibrate".into(),
+            "--remote-only".into(),
+            "--output".into(),
+            output.as_os_str().to_owned(),
+            "--chunk-us".into(),
+            chunk.as_micros().max(1).to_string().into(),
+            "--sample-mib".into(),
+            BOUNDED_SAMPLE_MIB.to_string().into(),
+            "--samples".into(),
+            BOUNDED_SAMPLES.to_string().into(),
+        ];
+        entry.extend(flags.iter().map(|flag| (*flag).into()));
+        entry
+    }
+
+    /// Builds the `storage-server calibrate` argument list for `--when-quiet` host recording.
+    fn record_args(
+        path: &Path,
+        chunk: Duration,
+        verdict: &Path,
+        stale: Option<&Stale>,
+        flags: &[&str],
+    ) -> Vec<std::ffi::OsString> {
+        let mut entry: Vec<std::ffi::OsString> = vec![
+            "calibrate".into(),
+            "--output".into(),
+            path.as_os_str().to_owned(),
+            "--chunk-us".into(),
+            chunk.as_micros().max(1).to_string().into(),
+            "--when-quiet".into(),
+            "--verdict".into(),
+            verdict.as_os_str().to_owned(),
+        ];
+        if let Some(stale) = stale {
+            entry.extend([
+                "--sample-mib".into(),
+                (stale.method.sample_bytes >> 20).max(1).to_string().into(),
+                "--samples".into(),
+                stale.method.samples.max(1).to_string().into(),
+            ]);
+        }
+        entry.extend(flags.iter().map(|flag| (*flag).into()));
+        entry
+    }
+
+    /// Builds the `storage-server calibrate` argument list for remeasuring a named stale record.
+    fn remeasure_args(
+        path: &Path,
+        chunk: Duration,
+        stale: &Stale,
+        flags: &[&str],
+    ) -> Vec<std::ffi::OsString> {
+        let mut entry: Vec<std::ffi::OsString> = vec![
+            "calibrate".into(),
+            "--output".into(),
+            path.as_os_str().to_owned(),
+            "--chunk-us".into(),
+            chunk.as_micros().max(1).to_string().into(),
+            "--sample-mib".into(),
+            (stale.method.sample_bytes >> 20).max(1).to_string().into(),
+            "--samples".into(),
+            stale.method.samples.max(1).to_string().into(),
+        ];
+        entry.extend(flags.iter().map(|flag| (*flag).into()));
+        entry
+    }
+
+    /// Builds the `storage-server calibrate` argument list for bounded fallback calibration.
+    fn bounded_args(output: &Path, chunk: Duration, flags: &[&str]) -> Vec<std::ffi::OsString> {
+        let mut entry: Vec<std::ffi::OsString> = vec![
+            "calibrate".into(),
+            "--output".into(),
+            output.as_os_str().to_owned(),
+            "--chunk-us".into(),
+            chunk.as_micros().max(1).to_string().into(),
+            "--sample-mib".into(),
+            BOUNDED_SAMPLE_MIB.to_string().into(),
+            "--samples".into(),
+            BOUNDED_SAMPLES.to_string().into(),
+        ];
+        entry.extend(flags.iter().map(|flag| (*flag).into()));
+        entry
     }
 
     /// The host measured by `program`'s calibration step with bounded copies
@@ -740,18 +794,7 @@ impl Calibration {
                 output.display()
             ))
         };
-        let mut entry: Vec<std::ffi::OsString> = vec![
-            "calibrate".into(),
-            "--output".into(),
-            output.as_os_str().to_owned(),
-            "--chunk-us".into(),
-            chunk.as_micros().max(1).to_string().into(),
-            "--sample-mib".into(),
-            BOUNDED_SAMPLE_MIB.to_string().into(),
-            "--samples".into(),
-            BOUNDED_SAMPLES.to_string().into(),
-        ];
-        entry.extend(flags.iter().map(|flag| (*flag).into()));
+        let entry = Self::bounded_args(output, chunk, flags);
         let status = Self::step(program, &entry).map_err(failed)?;
         if !status.success() {
             return Err(failed(format!("the calibration step ended {status}")));
@@ -1821,5 +1864,290 @@ mod tests {
         let crawling = Sizing::of(cost(1000), Duration::from_millis(1), page, true);
         assert_eq!(crawling.bytes, page);
         assert_eq!(crawling.depth, 2);
+    }
+
+    #[derive(Debug, clap::Parser)]
+    struct CalibrateCli {
+        #[command(flatten)]
+        args: measure::Arguments,
+    }
+
+    fn parse_calibrate_args<I, T>(argv: I) -> measure::Arguments
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        use clap::Parser as _;
+        CalibrateCli::try_parse_from(argv)
+            .expect("generated calibrate CLI arguments must satisfy clap constraints")
+            .args
+    }
+
+    #[test]
+    fn required_and_flags_include_mooncake_and_fabric_from_settings_and_hardware() {
+        let settings = ::storage::ServerSettings {
+            peer_hosts: 1,
+            handoff_transports: vec![hlse::kv::Transport::Nixl, hlse::kv::Transport::Mooncake],
+            ..::storage::ServerSettings::default()
+        };
+
+        let no_fabric = RemoteHardware {
+            has_gpus: true,
+            fabric: false,
+        };
+        let req_no_fabric = Calibration::required(&settings, no_fabric);
+        assert_eq!(req_no_fabric, vec![RemotePath::Read, RemotePath::Mooncake]);
+        assert_eq!(
+            Calibration::flags(false, None, &req_no_fabric),
+            vec!["--reads", "--mooncake-reads"]
+        );
+
+        let with_fabric = RemoteHardware {
+            has_gpus: true,
+            fabric: true,
+        };
+        let req_with_fabric = Calibration::required(&settings, with_fabric);
+        assert_eq!(
+            req_with_fabric,
+            vec![RemotePath::Read, RemotePath::Mooncake, RemotePath::Fabric]
+        );
+        assert_eq!(
+            Calibration::flags(false, None, &req_with_fabric),
+            vec!["--reads", "--mooncake-reads", "--fabric"]
+        );
+        assert_eq!(
+            Calibration::flags(true, None, &req_with_fabric),
+            vec!["--host-only", "--reads", "--mooncake-reads"]
+        );
+    }
+
+    /// Every `(host_only, stale, required)` combination across `--when-quiet`, bounded,
+    /// `--remote-only`, and `remeasure` argument builders must parse cleanly through
+    /// `measure::Arguments` without triggering clap mutual-exclusion conflicts (`--host-only` vs
+    /// `--fabric` or `--when-quiet`).
+    #[test]
+    fn calibration_flag_combinations_satisfy_measure_cli_clap_constraints() {
+        let output = Path::new("/tmp/calibration.json");
+        let verdict = Path::new("/tmp/calibration.verdict");
+        let chunk = Duration::from_millis(1);
+        let stale_method = || StaleMethod {
+            sample_bytes: 64 << 20,
+            samples: 8,
+        };
+
+        let stales = [
+            None,
+            Some(Stale {
+                format: Some(3),
+                method: stale_method(),
+                gpus: Vec::new(),
+                paths: Vec::new(),
+            }),
+            Some(Stale {
+                format: Some(3),
+                method: stale_method(),
+                gpus: Vec::new(),
+                paths: vec![RemotePath::Read, RemotePath::Fabric],
+            }),
+            Some(Stale {
+                format: Some(3),
+                method: stale_method(),
+                gpus: vec!["GPU-07070707-0707-0707-0707-070707070707".into()],
+                paths: vec![RemotePath::Read, RemotePath::Mooncake, RemotePath::Fabric],
+            }),
+        ];
+        let required_sets: [&[RemotePath]; 4] = [
+            &[],
+            &[RemotePath::Read],
+            &[RemotePath::Read, RemotePath::Mooncake],
+            &[RemotePath::Read, RemotePath::Mooncake, RemotePath::Fabric],
+        ];
+
+        for stale in &stales {
+            for required in required_sets {
+                // GPU `--when-quiet` recording (`host_only = false`) must never emit
+                // `--host-only`, even when upgrading a stale host-only record.
+                let gpu_flags = Calibration::flags(false, stale.as_ref(), required);
+                let rec = parse_calibrate_args(Calibration::record_args(
+                    output,
+                    chunk,
+                    verdict,
+                    stale.as_ref(),
+                    &gpu_flags,
+                ));
+                assert!(rec.when_quiet);
+                assert!(!rec.host_only);
+                assert_eq!(
+                    rec.fabric,
+                    required.contains(&RemotePath::Fabric)
+                        || stale
+                            .as_ref()
+                            .is_some_and(|s| s.paths.contains(&RemotePath::Fabric))
+                );
+
+                // Bounded calibration in both GPU and host-only modes.
+                let bounded_gpu =
+                    parse_calibrate_args(Calibration::bounded_args(output, chunk, &gpu_flags));
+                assert!(!bounded_gpu.when_quiet);
+                assert!(!bounded_gpu.host_only);
+
+                let host_flags = Calibration::flags(true, stale.as_ref(), required);
+                let bounded_host =
+                    parse_calibrate_args(Calibration::bounded_args(output, chunk, &host_flags));
+                assert!(!bounded_host.when_quiet);
+                assert!(bounded_host.host_only);
+                assert!(!bounded_host.fabric);
+
+                // `--remote-only` probing in both GPU and host-only modes.
+                let probe_gpu_flags = Calibration::flags(false, None, required);
+                let probe_gpu =
+                    parse_calibrate_args(Calibration::probe_args(output, chunk, &probe_gpu_flags));
+                assert!(probe_gpu.remote_only);
+                assert!(!probe_gpu.host_only);
+                assert_eq!(probe_gpu.fabric, required.contains(&RemotePath::Fabric));
+
+                let probe_host_flags = Calibration::flags(true, None, required);
+                let probe_host =
+                    parse_calibrate_args(Calibration::probe_args(output, chunk, &probe_host_flags));
+                assert!(probe_host.remote_only);
+                assert!(probe_host.host_only);
+                assert!(!probe_host.fabric);
+
+                // Named-record remeasure for both GPU and host-only stale records.
+                if let Some(stale) = stale {
+                    let remeasure_flags =
+                        Calibration::flags(stale.gpus.is_empty(), Some(stale), required);
+                    let rem = parse_calibrate_args(Calibration::remeasure_args(
+                        output,
+                        chunk,
+                        stale,
+                        &remeasure_flags,
+                    ));
+                    assert!(!rem.when_quiet);
+                    assert_eq!(rem.host_only, stale.gpus.is_empty());
+                    if stale.gpus.is_empty() {
+                        assert!(!rem.fabric);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Upgrading a stale host-only record on a GPU server (`Calibration::host(..., gpus = true)`)
+    /// never emits `--host-only` alongside `--when-quiet` or `--fabric`, and when the step reports
+    /// `Verdict::NoGpu`, the bounded fallback drops `--fabric` and adds `--host-only` so both
+    /// subprocess invocations parse cleanly under `measure::Arguments`.
+    #[test]
+    fn host_on_stale_host_only_record_emits_clap_valid_args_across_no_gpu_fallback() {
+        let step = Step::new(&quiet::Verdict::NoGpu);
+        let record = step.directory.path().join("hlse/transfer-calibration.json");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let stale_host_only = serde_json::json!({
+            "format": 3,
+            "method": { "sample_bytes": 67108864u64, "samples": 8u32, "chunk_us": 1000u64 },
+            "gpus": [],
+            "links": [],
+            "ends": [],
+            "remote": []
+        });
+        std::fs::write(&record, stale_host_only.to_string()).unwrap();
+
+        let required = [RemotePath::Read, RemotePath::Mooncake, RemotePath::Fabric];
+        let result = Calibration::host(
+            Some(&record),
+            &step.program,
+            Duration::from_millis(1),
+            &required,
+            true,
+        )
+        .unwrap();
+        assert_eq!(result, bounded());
+
+        let runs = step.runs();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+
+        let quiet_args = parse_calibrate_args(runs[0].split_whitespace());
+        assert!(quiet_args.when_quiet);
+        assert!(!quiet_args.host_only);
+        assert!(quiet_args.reads);
+        assert!(quiet_args.mooncake_reads);
+        assert!(quiet_args.fabric);
+
+        let fallback_args = parse_calibrate_args(runs[1].split_whitespace());
+        assert!(!fallback_args.when_quiet);
+        assert!(fallback_args.host_only);
+        assert!(fallback_args.reads);
+        assert!(fallback_args.mooncake_reads);
+        assert!(!fallback_args.fabric);
+    }
+
+    /// Remeasuring a named stale host-only record fails explicitly when `RemotePath::Fabric` is
+    /// required (never emitting conflicting `--host-only --fabric`), and succeeds with clap-valid
+    /// host-only flags when only non-fabric remote paths are required. Likewise, host-only remote
+    /// probing fails fast if asked to probe `RemotePath::Fabric`.
+    #[test]
+    fn remeasure_and_probe_reject_fabric_when_host_only_and_accept_non_fabric() {
+        let step = Step::new(&quiet::Verdict::Recorded { copy_ms: 1 });
+        let record = step.directory.path().join("hlse/named-host-only.json");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let stale_host_only = serde_json::json!({
+            "format": 3,
+            "method": { "sample_bytes": 67108864u64, "samples": 8u32, "chunk_us": 1000u64 },
+            "gpus": [],
+            "links": [],
+            "ends": [],
+            "remote": []
+        });
+        std::fs::write(&record, stale_host_only.to_string()).unwrap();
+
+        // Named host-only record + Fabric required -> explicit error, zero subprocesses spawned.
+        let err = Calibration::current(
+            &record,
+            &step.program,
+            Duration::from_millis(1),
+            &[RemotePath::Read, RemotePath::Fabric],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("host-only") && err.contains("fabric"),
+            "unexpected error: {err}"
+        );
+        assert!(step.runs().is_empty(), "{:?}", step.runs());
+
+        // Host-only remote probe asked for Fabric -> explicit error, zero subprocesses spawned.
+        let probe_err = Calibration::resumed(
+            Some(&record),
+            &step.program,
+            Duration::from_millis(1),
+            &[RemotePath::Fabric],
+            previous(),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            probe_err.contains("fabric") && probe_err.contains("GPU"),
+            "unexpected error: {probe_err}"
+        );
+        assert!(step.runs().is_empty(), "{:?}", step.runs());
+
+        // Named host-only record + non-fabric paths -> spawns calibrate with valid host-only CLI.
+        let remeasured = Calibration::current(
+            &record,
+            &step.program,
+            Duration::from_millis(1),
+            &[RemotePath::Read, RemotePath::Mooncake],
+        )
+        .unwrap();
+        assert_eq!(remeasured, bounded());
+        let runs = step.runs();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let args = parse_calibrate_args(runs[0].split_whitespace());
+        assert!(args.host_only);
+        assert!(!args.when_quiet);
+        assert!(!args.fabric);
+        assert!(args.reads);
+        assert!(args.mooncake_reads);
     }
 }

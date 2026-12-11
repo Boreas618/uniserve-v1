@@ -174,11 +174,11 @@ fn an_engine_killed_while_it_serves_leaves_no_nccl_shared_memory_once_reaped() {
 /// An engine of the released Qwen3-30B-A3B at tensor degree 2 on GPUs 0 and 1 whose start fails
 /// once its tensor group's communicators formed leaves none of NCCL's shared memory once its
 /// daemon reaped it. Its checkpoint lacks a weight file its index names: each rank forms the
-/// group while it reads the checkpoint's headers beside it, and the read fails with the group
-/// formed. The communicators keep files linked in `/dev/shm`, the failed epoch ends the process
-/// without destroying them, and the daemon removes the files the process stated as the group
-/// formed, which no process maps once it is gone (`service::shm`, `docs/architecture.md`,
-/// the orderly close).
+/// group while it reads the checkpoint's headers beside it, states the linked `/dev/shm/nccl-*`
+/// files as soon as the communicators form (`service::shm`), and then fails the read with the
+/// group formed. A clean non-sticky startup unwind aborts its unshared communicators before exit
+/// (`RankGroupsGuard`), and the daemon's `service::shm::release` reclaims any stated file that
+/// remained linked and unmapped (`docs/architecture.md`, the orderly close).
 #[test]
 #[ignore = "[hw:gpu4] needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
 fn an_engine_whose_start_fails_after_its_group_formed_leaves_no_nccl_shared_memory_once_reaped() {
@@ -223,27 +223,56 @@ fn an_engine_whose_start_fails_after_its_group_formed_leaves_no_nccl_shared_memo
     let status = engine.exited(DEVICE_BOUND);
     assert_eq!(status.code(), Some(1), "the engine exited with {status}");
 
-    // A new file no process maps is the failed engine's: nothing but its daemon removes it.
-    let unmapped = || -> Vec<PathBuf> {
-        let mapped = nccl_files_mapped();
-        nccl_files()
-            .difference(&before)
-            .filter(|path| !mapped.contains(*path))
-            .cloned()
-            .collect()
-    };
-    let failed = unmapped();
+    // Confirm the tensor group genuinely formed and stated linked `/dev/shm/nccl-*` files before
+    // the missing-shard failure unwound, so this test cannot pass vacuously on an earlier failure.
+    let stated = stated_nccl_files(&engine.shared);
     assert!(
-        !failed.is_empty(),
-        "the failed start left no NCCL shared memory linked"
+        !stated.is_empty(),
+        "the failed start neither formed nor stated its tensor group's NCCL shared memory"
     );
 
+    // Reap as the daemon does: whether `RankGroupsGuard` already unlinked the communicators on
+    // non-sticky unwind or any stated file survived exit, zero stated or new unmapped `/dev/shm`
+    // files may remain afterwards.
     service::shm::release(&engine.shared);
-    let left: Vec<PathBuf> = failed.into_iter().filter(|path| path.exists()).collect();
+    let left_stated: Vec<&PathBuf> = stated.iter().filter(|path| path.exists()).collect();
     assert!(
-        left.is_empty(),
-        "the failed engine's daemon left NCCL's shared memory {left:?}"
+        left_stated.is_empty(),
+        "the failed engine's daemon left stated NCCL shared memory {left_stated:?}"
     );
+    let mapped = nccl_files_mapped();
+    let left_unmapped: Vec<PathBuf> = nccl_files()
+        .difference(&before)
+        .filter(|path| !mapped.contains(*path))
+        .cloned()
+        .collect();
+    assert!(
+        left_unmapped.is_empty(),
+        "the failed engine left unmapped NCCL shared memory {left_unmapped:?}"
+    );
+}
+
+/// Reads the `/dev/shm/nccl-*` paths an engine process stated in its inherited `service::shm`
+/// anonymous file before exiting.
+fn stated_nccl_files(shared: &std::os::fd::OwnedFd) -> Vec<PathBuf> {
+    use std::os::unix::fs::FileExt as _;
+
+    let file = std::fs::File::from(shared.try_clone().unwrap());
+    let mut bytes = vec![0_u8; service::shm::LIMIT];
+    let mut read = 0;
+    while read < bytes.len() {
+        let n = file.read_at(&mut bytes[read..], read as u64).unwrap();
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    String::from_utf8_lossy(&bytes[..read])
+        .lines()
+        .map(|line| line.trim_matches('\0').trim())
+        .filter(|line| line.starts_with("/dev/shm/nccl-"))
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// The launch of an engine serving the released Qwen3-30B-A3B with its attention group on GPU 0

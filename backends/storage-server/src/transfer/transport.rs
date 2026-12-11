@@ -31,6 +31,37 @@ pub enum RemotePath {
     Mooncake,
 }
 
+impl RemotePath {
+    /// The `storage-server calibrate` CLI flag that measures this remote path.
+    pub const fn calibrate_flag(self) -> &'static str {
+        match self {
+            Self::Fabric => "--fabric",
+            Self::Read => "--reads",
+            Self::Mooncake => "--mooncake-reads",
+        }
+    }
+}
+
+/// Hardware facts of this host that govern which cross-host [`RemotePath`]s are required during
+/// calibration and selected during transfers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemoteHardware {
+    /// Whether this host exposes at least one visible GPU to the Transfer Server.
+    pub has_gpus: bool,
+    /// Whether every visible GPU on this host supports NVLink fabric handles
+    /// (`CU_MEM_HANDLE_TYPE_FABRIC` with an active IMEX channel).
+    pub fabric: bool,
+}
+
+impl RemoteHardware {
+    /// Whether cross-host NIXL reads into GPU device storage on this host use
+    /// [`RemotePath::Fabric`]. Shared between [`required_remote_paths`] and
+    /// [`select_remote_path`].
+    pub const fn fabric_enabled(self) -> bool {
+        self.has_gpus && self.fabric
+    }
+}
+
 /// Whether a registered storage range resides in host DRAM or GPU VRAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemoryKind {
@@ -388,6 +419,59 @@ pub(crate) fn remote_path(transport: TransportKind) -> RemotePath {
     match transport {
         TransportKind::Nixl => nixl::Agent::REMOTE_PATH,
         TransportKind::Mooncake => mooncake::Engine::REMOTE_PATH,
+    }
+}
+
+/// Derives the complete set of [`RemotePath`]s that a deployment serving with `settings` on
+/// `hardware` copies over and therefore must calibrate.
+///
+/// Both calibration (`Calibration::required` / `Calibration::flags`) and runtime copy path
+/// selection ([`select_remote_path`]) derive from the same transport and [`RemoteHardware`] rules
+/// so every path a transfer can select is measured upfront.
+pub(crate) fn required_remote_paths(
+    settings: &::storage::ServerSettings,
+    hardware: RemoteHardware,
+) -> Vec<RemotePath> {
+    if settings.peer_hosts == 0 {
+        return Vec::new();
+    }
+    let mut paths = Vec::with_capacity(3);
+    // Cross-host weight derivation and peer migration always use NIXL READ.
+    paths.push(remote_path(TransportKind::Nixl));
+    for &transport in &settings.handoff_transports {
+        let path = remote_path(transport);
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    if hardware.fabric_enabled() {
+        paths.push(RemotePath::Fabric);
+    }
+    paths
+}
+
+/// Selects the [`RemotePath`] for a single concrete cross-host READ copy using the same transport
+/// and [`RemoteHardware`] rules as [`required_remote_paths`].
+///
+/// Selection depends strictly on transport, hardware capability, source handle presence,
+/// destination device kind, and peer IMEX reachability—never on whether calibration happens to
+/// hold a cost entry—so missing calibration data fails explicitly rather than silently degrading.
+pub(crate) fn select_remote_path(
+    transport: TransportKind,
+    hardware: RemoteHardware,
+    source_has_fabric: bool,
+    destination_is_device: bool,
+    peer_fabric_reachable: bool,
+) -> RemotePath {
+    if transport == TransportKind::Nixl
+        && hardware.fabric_enabled()
+        && source_has_fabric
+        && destination_is_device
+        && peer_fabric_reachable
+    {
+        RemotePath::Fabric
+    } else {
+        remote_path(transport)
     }
 }
 
@@ -964,6 +1048,88 @@ mod tests {
                     len: 4096,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn required_and_selected_remote_paths_agree_across_settings_and_hardware() {
+        let no_gpu = RemoteHardware {
+            has_gpus: false,
+            fabric: true,
+        };
+        let gpu_no_fabric = RemoteHardware {
+            has_gpus: true,
+            fabric: false,
+        };
+        let gpu_fabric = RemoteHardware {
+            has_gpus: true,
+            fabric: true,
+        };
+
+        // Single-host deployments require no remote path regardless of hardware or transports.
+        let single = ::storage::ServerSettings {
+            handoff_transports: vec![TransportKind::Nixl, TransportKind::Mooncake],
+            ..::storage::ServerSettings::default()
+        };
+        assert!(required_remote_paths(&single, gpu_fabric).is_empty());
+
+        // Multi-host NIXL without fabric: only `Read`.
+        let multi_nixl = ::storage::ServerSettings {
+            peer_hosts: 1,
+            ..::storage::ServerSettings::default()
+        };
+        assert_eq!(
+            required_remote_paths(&multi_nixl, gpu_no_fabric),
+            vec![RemotePath::Read]
+        );
+        assert_eq!(
+            select_remote_path(TransportKind::Nixl, gpu_no_fabric, true, true, true),
+            RemotePath::Read
+        );
+
+        // Multi-host NIXL with fabric-capable GPUs: `Read` + `Fabric`, and device reads with a
+        // fabric handle select `Fabric` (host reads stay on `Read`).
+        assert_eq!(
+            required_remote_paths(&multi_nixl, gpu_fabric),
+            vec![RemotePath::Read, RemotePath::Fabric]
+        );
+        assert_eq!(
+            select_remote_path(TransportKind::Nixl, gpu_fabric, true, true, true),
+            RemotePath::Fabric
+        );
+        assert_eq!(
+            select_remote_path(TransportKind::Nixl, gpu_fabric, true, false, true),
+            RemotePath::Read
+        );
+        // Host without GPUs never enables fabric even if `fabric` flag is set.
+        assert_eq!(
+            required_remote_paths(&multi_nixl, no_gpu),
+            vec![RemotePath::Read]
+        );
+        assert_eq!(
+            select_remote_path(TransportKind::Nixl, no_gpu, true, true, true),
+            RemotePath::Read
+        );
+
+        // Multi-host Mooncake handoffs require `Mooncake` alongside `Read` (and `Fabric` when
+        // GPUs support fabric), and Mooncake copies select `Mooncake` even when a fabric handle
+        // exists on the source.
+        let multi_mooncake = ::storage::ServerSettings {
+            peer_hosts: 2,
+            handoff_transports: vec![TransportKind::Mooncake],
+            ..::storage::ServerSettings::default()
+        };
+        assert_eq!(
+            required_remote_paths(&multi_mooncake, gpu_no_fabric),
+            vec![RemotePath::Read, RemotePath::Mooncake]
+        );
+        assert_eq!(
+            required_remote_paths(&multi_mooncake, gpu_fabric),
+            vec![RemotePath::Read, RemotePath::Mooncake, RemotePath::Fabric]
+        );
+        assert_eq!(
+            select_remote_path(TransportKind::Mooncake, gpu_fabric, true, true, true),
+            RemotePath::Mooncake
         );
     }
 }
