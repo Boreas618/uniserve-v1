@@ -48,7 +48,6 @@ use proto::process::{
 use service::{Connection, lock};
 
 use super::{Input, state_shared_memory};
-use crate::process::sanitizer::turnstile::TurnstileHub;
 use crate::storage::pool::local_copy::DeviceBufferRegistry;
 
 /// Single event-driven cancellation primitive shared by an epoch's control loop, peer liveness,
@@ -63,6 +62,7 @@ pub(crate) struct CancelSignal {
     service_cancel: Option<(service::Cancel, service::Cancellation)>,
     state: Mutex<bool>,
     condvar: Condvar,
+    listeners: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Default for CancelSignal {
@@ -80,6 +80,7 @@ impl Default for CancelSignal {
             service_cancel: service::Cancel::new().ok(),
             state: Mutex::new(false),
             condvar: Condvar::new(),
+            listeners: Mutex::new(Vec::new()),
         }
     }
 }
@@ -105,7 +106,37 @@ impl CancelSignal {
             service_cancel,
             state: Mutex::new(false),
             condvar: Condvar::new(),
+            listeners: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Registers a one-shot callback invoked immediately if already cancelled, or synchronously
+    /// when [`Self::trigger`] fires (for waking `crossbeam_channel::select!` waiters or linking
+    /// child cancellation tokens with zero polling).
+    pub(crate) fn on_cancel(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut listeners = lock(&self.listeners);
+        if self.cancelled.load(Ordering::Acquire) {
+            drop(listeners);
+            callback();
+        } else {
+            listeners.push(Box::new(callback));
+        }
+    }
+
+    /// Creates a child [`CancelSignal`] automatically triggered whenever `self` triggers.
+    pub(crate) fn child(&self) -> Arc<Self> {
+        let child = Arc::new(Self::default());
+        let linked = Arc::clone(&child);
+        self.on_cancel(move || linked.trigger());
+        child
+    }
+
+    /// Returns a `crossbeam_channel::Receiver<()>` that disconnects immediately when cancellation
+    /// fires, allowing `crossbeam_channel::select!` waiters to abort in microseconds.
+    pub(crate) fn channel(&self) -> crossbeam_channel::Receiver<()> {
+        let (tx, rx) = crossbeam_channel::bounded::<()>(0);
+        self.on_cancel(move || drop(tx));
+        rx
     }
 
     /// Whether cancellation has been triggered.
@@ -148,6 +179,10 @@ impl CancelSignal {
             }
             *lock(&self.state) = true;
             self.condvar.notify_all();
+            let callbacks = std::mem::take(&mut *lock(&self.listeners));
+            for callback in callbacks {
+                callback();
+            }
         }
     }
 
@@ -299,10 +334,10 @@ thread_local! {
 pub(crate) struct EpochContext {
     pub(crate) source_scope: Option<ops::SourceScope>,
     pub(crate) stream_scope: Option<platform::StreamScope>,
+    pub(crate) private_scope: Option<platform::private::PrivateScope>,
     pub(crate) runtime: Option<Arc<dyn DeviceRuntime>>,
     pub(crate) device_buffers: Option<Arc<DeviceBufferRegistry>>,
     pub(crate) active_epochs: Option<Arc<ActiveEpochs>>,
-    pub(crate) turnstiles: Option<Arc<TurnstileHub>>,
     pub(crate) epoch_key: Option<EpochKey>,
     pub(crate) cancel: Option<Arc<CancelSignal>>,
     /// Epoch-scoped strong references to opened [`weights::Checkpoint`] handles so sequential
@@ -312,11 +347,12 @@ pub(crate) struct EpochContext {
 }
 
 /// RAII guard restoring the calling thread's previous [`EpochContext`], [`ops::SourceScope`],
-/// and [`platform::StreamScope`] on drop.
+/// [`platform::StreamScope`], and [`platform::private::PrivateScope`] on drop.
 pub(crate) struct ContextGuard {
     previous: EpochContext,
     _source: Option<ops::ScopeGuard>,
     _stream: Option<platform::StreamScopeGuard>,
+    _private: Option<platform::private::PrivateScopeGuard>,
 }
 
 impl Drop for ContextGuard {
@@ -338,6 +374,9 @@ impl EpochContext {
         }
         if ctx.stream_scope.is_none() {
             ctx.stream_scope = platform::current_stream_scope();
+        }
+        if ctx.private_scope.is_none() {
+            ctx.private_scope = platform::private::current_scope();
         }
         ctx
     }
@@ -371,11 +410,16 @@ impl EpochContext {
     pub(crate) fn enter(&self) -> ContextGuard {
         let source_guard = self.source_scope.as_ref().map(ops::SourceScope::enter);
         let stream_guard = self.stream_scope.as_ref().map(platform::StreamScope::enter);
+        let private_guard = self
+            .private_scope
+            .as_ref()
+            .map(platform::private::PrivateScope::enter);
         let previous = CURRENT_CONTEXT.with(|cell| cell.replace(self.clone()));
         ContextGuard {
             previous,
             _source: source_guard,
             _stream: stream_guard,
+            _private: private_guard,
         }
     }
 
@@ -427,12 +471,6 @@ pub(crate) fn current_runtime() -> Option<Arc<dyn DeviceRuntime>> {
 /// thread's [`EpochContext`], if any.
 pub(crate) fn current_device_buffers() -> Option<Arc<DeviceBufferRegistry>> {
     CURRENT_CONTEXT.with(|cell| cell.borrow().device_buffers.clone())
-}
-
-/// Returns the resident [`Process`]'s shared [`TurnstileHub`] bound to the calling thread's
-/// [`EpochContext`], if any.
-pub(crate) fn current_turnstile_hub() -> Option<Arc<TurnstileHub>> {
-    CURRENT_CONTEXT.with(|cell| cell.borrow().turnstiles.clone())
 }
 
 /// Returns the active [`CancelSignal`] bound to the calling thread's [`EpochContext`], if any.
@@ -824,13 +862,11 @@ impl Process {
     {
         let device_buffers = Arc::new(DeviceBufferRegistry::new());
         let active_epochs = Arc::new(ActiveEpochs::default());
-        let turnstiles = Arc::new(TurnstileHub::default());
         let _runtime_scope = {
             let mut ctx = EpochContext::current();
             ctx.runtime = Some(Arc::clone(&runtime));
             ctx.device_buffers = Some(Arc::clone(&device_buffers));
             ctx.active_epochs = Some(Arc::clone(&active_epochs));
-            ctx.turnstiles = Some(Arc::clone(&turnstiles));
             ctx.enter()
         };
         let (events_tx, events_rx): (Sender<ProcessEvent>, Receiver<ProcessEvent>) =

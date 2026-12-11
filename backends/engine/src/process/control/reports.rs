@@ -664,21 +664,11 @@ impl EpochLoop {
         ));
     }
 
-    /// `HoldSanitizer`: pauses on-demand sanitizer launches while an epoch update prepares, or
-    /// releases the hold, delegating hold state to [`hlse_core::sanitizer::SanitizerMachine`].
-    /// Because the sanitizer launches on-demand with orderly userspace teardown (zero resident
-    /// idle GPU contexts), steady-state holds complete immediately with zero serving stall; any
-    /// in-flight verification drains through orderly teardown before returning.
+    /// `HoldSanitizer`: pauses on-demand sanitizer launches while an epoch update prepares,
+    /// triggers non-blocking steady-state async `GoldenRef` pre-publishing when `!hold.held`
+    /// carries real `replay_batches`, or releases an existing hold when `!hold.held` carries no
+    /// batches.
     pub(in crate::process) fn hold_sanitizer(&mut self, front: usize, hold: &wire::HoldSanitizer) {
-        if !hold.held {
-            if let Some(sanitizer) = &self.sanitizer.handle {
-                sanitizer.release_hold();
-            } else {
-                self.spawn_sanitizer();
-            }
-            return self.operated(front, hold.id, Ok(None));
-        }
-
         let id = hold.id;
         let replay_batches: Vec<proto::replay::ReplayBatch> = if hold.replay_batches.is_empty() {
             Vec::new()
@@ -696,16 +686,36 @@ impl EpochLoop {
                 }
             }
         };
+
+        if !hold.held {
+            if !replay_batches.is_empty() {
+                // Steady-state async `GoldenRef` pre-publishing (zero proto change): kick off
+                // non-blocking background pre-publish on least-priority streams and reply now.
+                if self.sanitizer.handle.is_none() {
+                    self.spawn_sanitizer();
+                }
+                if let Some(sanitizer) = &self.sanitizer.handle {
+                    sanitizer.pre_publish(replay_batches);
+                }
+                return self.operated(front, id, Ok(None));
+            }
+            if let Some(sanitizer) = &self.sanitizer.handle {
+                sanitizer.release_hold();
+            } else {
+                self.spawn_sanitizer();
+            }
+            return self.operated(front, id, Ok(None));
+        }
+
         let Some(sanitizer) = self.sanitizer.handle.clone() else {
-            return self.operated(front, hold.id, Ok(None));
+            return self.operated(front, id, Ok(None));
         };
-        let compile_timeout = self.launch.engine_config.builder.timeout;
         self.dispatch(OperatedJob::new(
             Lane::Detached("work"),
             front,
             id,
             move || {
-                sanitizer.hold(replay_batches, compile_timeout);
+                sanitizer.hold(replay_batches);
                 Ok(None)
             },
         ));

@@ -238,7 +238,7 @@ pub(crate) enum Backing<'a> {
     /// The engine's colocated sanitizer (`process::sanitizer`) over the node's Storage Server:
     /// each rank forms its communicators, profiles, resolves its kernels and opens its model as
     /// a serving rank does, but maps the weights the serving epoch retains read-only
-    /// (`WeightStore::new_readonly`), holds no share of the GPU's quota and divides nothing:
+    /// (`WeightStore::new_readonly_from`), holds no share of the GPU's quota and divides nothing:
     /// its cache is the `PoisonPool` units the replayed steps take. Each rank profiles its
     /// buckets as probe steps (`step::ModelRunner::shadow_forward`), whose logits projection the
     /// generation resolves too.
@@ -246,6 +246,11 @@ pub(crate) enum Backing<'a> {
         storage: &'a crate::storage::client::StorageLaunch,
         compiler: Option<&'a crate::modules::kernels::Compiler>,
         engine_id: u64,
+        memory_limit: u64,
+        /// Per-rank serving source GPUs whose retained Storage Server weights are mapped read-only
+        /// (empty when colocated on the serving GPUs; 1:1 with `model_runners` when offloaded onto
+        /// idle GPUs over P2P VMM).
+        weight_sources: &'a [DeviceId],
     },
     /// Nothing outside this process: each rank's model is loaded from the shard headers alone
     /// ([`weights::MetaWeights`]), its runner and owners hold no device, its tensor group
@@ -1214,10 +1219,14 @@ fn load_rank(
             (Some(client), private, context, replaces_local)
         }
         // A sanitizer rank reads what the serving epoch retains and books all its device storage
-        // under `StorageTag::Sanitizer` (outside the deployment quota, bounded by outside cap and
-        // whole-GPU room).
+        // inside its isolated `PrivateScope` under `StorageTag::Sanitizer` (outside the deployment
+        // quota, bounded by `memory_limit` and whole-GPU room), never colliding with live
+        // serving's `DeviceAccounting` or sampling live serving's driver footprint.
         Backing::Sanitizer {
-            storage, engine_id, ..
+            storage,
+            engine_id,
+            memory_limit,
+            ..
         } => {
             let client = StorageClient::connect_rank(
                 storage,
@@ -1227,14 +1236,9 @@ fn load_rank(
             )
             .context("connecting the sanitizer rank to the Storage Server")?;
             let private = client
-                .register_private_device(device, ::storage::StorageTag::Sanitizer)
-                .context("registering the sanitizer rank's private VMM and window hooks")?
+                .register_sanitizer_device(device, memory_limit)
+                .context("registering the sanitizer rank's isolated VMM and window hooks")?
                 .map(Arc::new);
-            platform::private::settle_initial_driver_bytes(
-                device,
-                platform::private::StorageTag::Sanitizer,
-            )
-            .context("settling initial sanitizer driver bytes on device")?;
             (Some(client), private, None, false)
         }
         Backing::Meta { .. } => (None, None, None, false),
@@ -1269,13 +1273,20 @@ fn load_rank(
                     Ok::<_, anyhow::Error>((planned, meta))
                 })
                 .context("starting the rank's meta load")?;
+            let least_priority = matches!(backing, Backing::Sanitizer { .. });
             let (group_idx, group_members) = match model_runner.parallel_groups()? {
                 Some(collective) => {
                     let idx = collective.member.map(|(index, _)| index);
                     let members = idx.and_then(|i| collective.groups.get(i).cloned());
-                    groups_guard.group =
-                        group_over(&host, device, &collective, client.is_some(), meet)
-                            .context("forming the worker group's communicator")?;
+                    groups_guard.group = group_over(
+                        &host,
+                        device,
+                        &collective,
+                        client.is_some(),
+                        meet,
+                        least_priority,
+                    )
+                    .context("forming the worker group's communicator")?;
                     (idx, members)
                 }
                 None => (None, None),
@@ -1294,13 +1305,20 @@ fn load_rank(
             for kind in model_runner.block_collectives()? {
                 let idx = kind.collective.member.map(|(index, _)| index);
                 let members = idx.and_then(|i| kind.collective.groups.get(i).cloned());
-                let formed = group_over(&host, device, &kind.collective, client.is_some(), None)
-                    .with_context(|| {
-                        format!(
-                            "forming the communicator of block `{}` along the {:?} axis",
-                            kind.block, kind.axis
-                        )
-                    })?;
+                let formed = group_over(
+                    &host,
+                    device,
+                    &kind.collective,
+                    client.is_some(),
+                    None,
+                    least_priority,
+                )
+                .with_context(|| {
+                    format!(
+                        "forming the communicator of block `{}` along the {:?} axis",
+                        kind.block, kind.axis
+                    )
+                })?;
                 let axis_slot = formed.map(|formed| {
                     let slot = groups_guard.block_axes.len();
                     groups_guard
@@ -1719,7 +1737,11 @@ fn load_rank(
             check_slot_alive()?;
             (storage, compiler)
         }
-        Backing::Sanitizer { compiler, .. } => {
+        Backing::Sanitizer {
+            compiler,
+            weight_sources,
+            ..
+        } => {
             let client = client.context("a sanitizer rank holds its Storage Server client")?;
             let module_keys = crate::modules::kernels::module_keys(&keys)?;
             // Compile and stage any missing sanitizer kernels on the host before entering the
@@ -1757,9 +1779,15 @@ fn load_rank(
                 crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules),
             );
 
-            // The weights the serving epoch retains are mapped read-only, and any other weight
-            // (one the model writes after its load) lies in this process's own memory.
-            let store = Arc::new(WeightStore::new_readonly(Arc::clone(&client), device)?);
+            // The weights the serving epoch retains are mapped read-only (over local HBM when
+            // colocated or P2P VMM when offloaded onto an idle GPU), and any other weight (one
+            // the model writes after its load) lies in this process's own memory.
+            let weight_source = weight_sources.get(host_share.0).copied().unwrap_or(device);
+            let store = Arc::new(WeightStore::new_readonly_from(
+                Arc::clone(&client),
+                device,
+                weight_source,
+            )?);
             let (model, _) =
                 load_model_weights(&model_runner, store.as_ref(), &experts, (device, &kernels))?;
             // The order is what the sanitizer gives back once a candidate of another model replaces
@@ -2451,7 +2479,12 @@ pub(crate) fn load_model_weights(
     Arc<crate::package::PackageModel>,
     BTreeSet<ops::LaunchRecord>,
 )> {
-    let stream = Stream::with_least_priority(device).context("creating weight-load stream")?;
+    let stream = if platform::private::current_scope().is_some() {
+        Stream::with_sanitizer_priority(device)
+    } else {
+        Stream::with_transfer_priority(device)
+    }
+    .context("creating weight-load stream")?;
     let context = ops::Context::new(
         device.0 as usize,
         stream.clone(),
@@ -2785,6 +2818,7 @@ pub(crate) fn group_over(
     collective: &Collective,
     communicates: bool,
     meet: Option<Meet>,
+    least_priority: bool,
 ) -> Result<Option<Arc<ops::Group>>> {
     let communicator = communicator_over(host, device, collective, communicates)?;
 
@@ -2796,7 +2830,11 @@ pub(crate) fn group_over(
             // fails or is killed from here on leaves none of them behind once its process is
             // reaped.
             crate::process::state_shared_memory();
-            let mut group = ops::Group::new(communicator)?;
+            let mut group = if least_priority {
+                ops::Group::with_least_priority(communicator)?
+            } else {
+                ops::Group::new(communicator)?
+            };
             if let Some(meet) = meet {
                 group = group.with_meet(meet);
             }

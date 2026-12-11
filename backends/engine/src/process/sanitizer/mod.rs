@@ -1,23 +1,28 @@
-//! The engine's colocated sanitizer: an on-demand, independent non-MPS child process that
-//! verifies candidate generations and successor epochs on real captured traffic from the pure
-//! host-RAM `ReplayBuffer` before anything reaches live serving.
+//! The engine's in-process full-SM least-priority sanitizer.
 //!
-//! ## Lifecycle & Zero Serving-Stall Guarantee
-//! - **On-demand launch**: Unlike the legacy resident shadow sandbox, the sanitizer does NOT
-//!   leave an idle GPU-context child process resident during steady-state serving. Cold starts
-//!   open admission immediately without synthetic warmup probes, and epoch switches (`HoldSanitizer`)
-//!   incur zero idle-context teardown stall.
-//! - **Pinned Gen 0 `GoldenRef`**: `spec.golden` stays pinned to the epoch's initial trusted
-//!   Gen 0 [`GraphOptions`] across all intermediate generation commits (zero-copy read-only
-//!   shared `WeightStore`, eliminating multi-generation cumulative drift). Only a new epoch
-//!   (weight/format/layout change) rebuilds `GoldenRef`.
-//! - **Strict real `ReplayBuffer` consumption**: Consumes ONLY real captured batches filtered by
-//!   `memory_limit` and `replay_tokens`. When empty, fails fast rather than running synthetic
-//!   fallback inputs.
-//! - **Orderly userspace teardown**: After every verification (or on `close`), sends
-//!   `Shutdown` and waits for orderly userspace destruction of runners, caches, NCCL/NVLS
-//!   communicators, deferred VMM unmaps, outside-quota ledger reservations, and CUDA primary
-//!   contexts (never `libc::_exit(0)` on normal shutdown).
+//! Verifies candidate generations and successor epochs directly inside `hlse engine` on real
+//! captured traffic from the pure host-RAM `ReplayBuffer` before anything reaches live serving:
+//!
+//! ## Architecture & Isolation Guarantees
+//! - **In-process full-SM `PrimaryContext` + 4-tier stream priorities**: Runs on the shared CUDA
+//!   `PrimaryContext` with full physical SMs (no Green Context SM reduction) using hardware
+//!   least-priority streams (`Stream::with_sanitizer_priority`) and least-priority NCCL
+//!   collectives (`ops::Group::with_least_priority`), yielding on-device compute scheduling to
+//!   live serving (`serving` / `side` streams) and transfers (`transfer` streams). When disjoint
+//!   healthy idle GPUs with P2P access exist on the host, automatically offloads onto them with
+//!   zero-copy read-only P2P weight mapping.
+//! - **Graphed replay & zero serving-stall teardown**: Captures decode and repeated replay
+//!   buckets into CUDA graphs launched under `GroupMode::GraphSubmit` (concurrent with live
+//!   serving `GraphSubmit`), isolates per-session streams (`StreamScope`), kernel sources
+//!   (`SourceScope`), and VMM/NVML accounting (`PrivateScope` -> `StorageTag::Sanitizer`), and
+//!   performs scoped orderly teardown without ever resetting live primary contexts.
+//! - **Steady-state async `GoldenRef` pre-publishing & isomorphic skip**: Pre-publishes Gen 0
+//!   `GoldenRef` + `B/2` self-calibration asynchronously when real traffic arrives so subsequent
+//!   `HoldSanitizer` returns immediately; cryptographically skips redundant GPU replay when
+//!   weights, format, parallel layout, kernels, and numerical options are identical.
+//! - **Full-chain cancellation & independent timeout**: Every wait and agreement obeys
+//!   [`CancelSignal`] (aborting in milliseconds on disconnect/discard/close) and is bounded
+//!   strictly by `sanitizer_config.timeout` (detached from `builder_config.timeout`).
 
 mod group;
 mod member;
@@ -28,7 +33,6 @@ mod published;
 pub(crate) mod replay;
 #[cfg(test)]
 mod tests;
-pub(crate) mod turnstile;
 pub(crate) mod worker;
 
 /// The launch generation the sanitizer's ranks connect to the Storage Server under: one no engine
@@ -36,87 +40,70 @@ pub(crate) mod worker;
 /// for a rank of the serving epoch.
 pub(super) const SANITIZER_ENGINE_ID: u64 = u64::MAX - 1;
 
-use std::collections::VecDeque;
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use hlse_core::Machine as _;
 use hlse_core::sanitizer::{RunKind, SanitizerInput, SanitizerMachine, SanitizerOutput, StartKind};
 use proto::config::{EngineArgs, GraphOptions};
 use serde::{Deserialize, Serialize};
-use service::shm::ChildSection;
 
+use crate::process::control::host::{CancelSignal, EpochContext};
 use crate::storage::client::StorageLaunch;
 
 pub(crate) use self::member::SanitizerMember;
 pub(crate) use self::numeric_gate::{GateMetrics, OperatorCheck, SanitizerSettings, Verdict};
 pub(crate) use self::replay::ReplayBatch;
-pub(crate) use self::worker::run_sanitizer_worker;
+
+use self::worker::{WorkerEvent, WorkerHandle};
 
 /// Merges the parent engine's already-loaded kernel module keys into `launch.module_keys` so the
-/// sanitizer child hits cached artifacts by record without regenerating requests.
+/// sanitizer hits cached artifacts by record without regenerating requests.
 pub(super) fn merge_loaded_module_keys(launch: &mut EngineArgs) {
     let loaded = crate::modules::kernels::loaded_keys();
     if !loaded.is_empty() {
-        let mut merged: std::collections::BTreeSet<String> =
-            std::mem::take(&mut launch.module_keys)
-                .into_iter()
-                .collect();
+        let mut merged: BTreeSet<String> = std::mem::take(&mut launch.module_keys)
+            .into_iter()
+            .collect();
         merged.extend(loaded);
         launch.module_keys = merged.into_iter().collect();
     }
 }
 
-/// Tail bytes of sanitizer stderr retained for diagnostics.
-const STDERR_TAIL: usize = 64 * 1024;
-
-/// Specification handed to a sanitizer worker process at spawn in a sealed memfd.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct SanitizerSpec {
-    launch: EngineArgs,
-    storage: StorageLaunch,
+/// In-memory specification handed to an in-process sanitizer worker thread.
+pub(super) struct SanitizerSpec {
+    pub(super) launch: EngineArgs,
+    pub(super) storage: StorageLaunch,
     /// Pinned Gen 0 `GoldenRef` graph options for this epoch (never mutated by intermediate
     /// commits).
-    golden: GraphOptions,
-    role: Role,
+    pub(super) golden: GraphOptions,
+    pub(super) role: Role,
     /// Real captured serving batches from `ReplayBuffer` (strictly non-empty; zero synthetic
     /// fallback).
-    batches: Vec<ReplayBatch>,
+    pub(super) batches: Vec<ReplayBatch>,
     /// Hard per-GPU byte cap enforced via the exact outside-quota ledger
     /// (`sanitizer_config.memory_limit`).
-    memory_limit: u64,
+    pub(super) memory_limit: u64,
     /// Effective token budget (`sanitizer_config.replay_tokens`).
-    replay_tokens: usize,
-    /// Pre-resolved `(Environment, Toolchain)` handed down from the parent engine's compiler so
-    /// the sanitizer child skips spawning Python `hlse-compile toolchain --json` on every launch.
-    pre_resolved_env: Option<(builder::Environment, builder::Toolchain)>,
-    /// Parent engine's cached local NVSwitch multicast probe result for `launch.devices`, if
-    /// already verified on this host, so the sanitizer child skips the throwaway
-    /// `cuMulticastCreate` + `cuMemRelease` probe.
-    multicast_probed: Option<bool>,
-    /// Inherited `memfd` descriptor of the host [`turnstile::TurnstileHub`] passive GPU idle gate
-    /// when this sanitizer shares physical GPUs with a resident `Process`.
-    #[serde(default)]
-    turnstile_fd: Option<i32>,
+    pub(super) replay_tokens: usize,
+    /// Pre-resolved `(Environment, Toolchain)` fallback when the process compiler is absent.
+    pub(super) pre_resolved_env: Option<(builder::Environment, builder::Toolchain)>,
 }
 
-/// Process role in a single-host or multi-host sanitizer group.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-enum Role {
+/// Role in a single-host or multi-host sanitizer group.
+pub(super) enum Role {
     Alone,
     Leader {
         instance: u64,
         members: usize,
-        link: i32,
-        ranks: i32,
+        link: Option<TcpListener>,
+        ranks: Option<TcpListener>,
         rendezvous: String,
     },
     Member {
@@ -150,9 +137,10 @@ pub(crate) trait MemberHosts: Send + Sync {
     fn end_members(&self, instance: u64);
 }
 
-/// Request sent from parent engine to sanitizer child process.
+/// Request sent from the leader engine to its in-process worker thread and relayed over TCP to
+/// multi-host peer sanitizer members.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-enum SanitizerRequest {
+pub(super) enum SanitizerRequest {
     /// Verify candidate `generation` (`stated`) against pinned Gen 0 `GoldenRef` (`golden`)
     /// using matched-sample `B/2` self-calibrated `NumericGate` with `tolerance` (`alpha`).
     Verify {
@@ -166,34 +154,8 @@ enum SanitizerRequest {
     Succeed { predecessor: u64, tolerance: f64 },
     /// Publish this epoch's Gen 0 `GoldenRef` reference on host storage for a successor epoch.
     PublishReference,
-    /// Report live per-rank progress across all hosts.
-    Diagnose,
-    /// Perform orderly userspace teardown and exit cleanly.
+    /// Perform orderly in-process teardown and exit cleanly.
     Shutdown,
-}
-
-/// Response frame sent from sanitizer child process to parent engine.
-#[derive(Debug, Serialize, Deserialize)]
-enum SanitizerFrame {
-    Loaded {
-        init_ms: u64,
-        ranks: usize,
-    },
-    Ready {
-        suite_ms: u64,
-    },
-    Executing,
-    Verified(Box<VerifyOutcome>),
-    Succeeded(Box<Succession>),
-    Ack,
-    Failed {
-        reason: String,
-        poisoned: bool,
-    },
-    Diagnosis {
-        standings: Vec<progress::Standing>,
-        silent: Vec<String>,
-    },
 }
 
 /// Result of verifying a candidate generation in the sanitizer.
@@ -228,443 +190,17 @@ pub(crate) enum Succession {
     Uncompared(String),
 }
 
-/// Synchronization gate guarding one sanitizer child's PID lifetime across concurrent `hold`/
-/// `close` kills, member orderly-exit waits, and final `child.wait()` reaping.
-///
-/// Both `kill_group` and `child.wait()` run under `reaped`, so `kill_group(-pid, ...)` can never
-/// target a PID after `wait()` has released it to the OS for reuse, and callers never hold
-/// `Sanitizer::core` during blocking signal delivery or `/proc` inspection.
-struct ChildGate {
-    pid: i32,
-    reaped: Mutex<bool>,
-    reaped_cv: Condvar,
-}
-
-impl ChildGate {
-    fn new(pid: i32) -> Self {
-        Self {
-            pid,
-            reaped: Mutex::new(false),
-            reaped_cv: Condvar::new(),
-        }
-    }
-
-    fn is_reaped(&self) -> bool {
-        *service::lock(&self.reaped)
-    }
-
-    fn kill_if_alive(&self, section: Option<&ChildSection>) {
-        let reaped = service::lock(&self.reaped);
-        if !*reaped {
-            kill_group(self.pid, section);
-        }
-    }
-
-    /// Runs `reap` (normally `child.wait()`) while holding `reaped` so no concurrent kill can
-    /// race OS PID reuse, marks the gate reaped, and wakes all waiters. Returns `None` if already
-    /// reaped.
-    fn reap_with<T>(&self, reap: impl FnOnce() -> T) -> Option<T> {
-        let mut reaped = service::lock(&self.reaped);
-        if *reaped {
-            return None;
-        }
-        let result = reap();
-        *reaped = true;
-        self.reaped_cv.notify_all();
-        Some(result)
-    }
-
-    /// Waits up to `timeout` for a background reaper thread to mark this child reaped; if
-    /// `timeout` expires first, kills the child's process group while still holding the lock so
-    /// the kill cannot race reaping or OS PID reuse.
-    fn wait_reaped_or_kill(&self, timeout: Duration, section: Option<&ChildSection>) {
-        let (reaped, _) = self
-            .reaped_cv
-            .wait_timeout_while(service::lock(&self.reaped), timeout, |done| !*done)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*reaped {
-            kill_group(self.pid, section);
-        }
-    }
-}
-
-/// Registration mode distinguishing the scheduler node's leader/standalone sanitizer child from a
-/// peer host's multi-host sanitizer member child in [`spawn_child`].
-enum ChildRegistration<'a> {
-    /// Leader or standalone child communicating with the parent engine over a Unix IPC socket pair
-    /// and optionally inheriting TCP listener file descriptors for peer members.
-    Leader { listeners: &'a [i32] },
-    /// Peer-host member child whose lifecycle is reaped asynchronously by a dedicated reaper
-    /// thread while sharing [`ChildGate`], turnstile registration, and `ChildSection` cleanup.
-    Member { instance: u64, leader_link: &'a str },
-}
-
-enum ChildHandle {
-    Leader {
-        child: Child,
-        ipc: UnixStream,
-        members: Option<(Arc<dyn MemberHosts>, u64)>,
-    },
-    Member {
-        instance: u64,
-        reaper: Option<std::thread::JoinHandle<()>>,
-    },
-}
-
-/// Non-blocking check whether child `pid` has exited while leaving its zombie unreaped (`WNOWAIT`)
-/// so its PID remains reserved until `ChildState::reap_locked` runs under [`ChildGate`].
-fn child_exited_nowait(pid: i32) -> bool {
-    if pid <= 0 {
-        return true;
-    }
-    loop {
-        // SAFETY: `siginfo_t` is a C POD struct valid when zero-initialized.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `pid` is this process's child; `waitid` writes only to `info`, and `WNOWAIT`
-        // keeps any exited child unreaped so its PID cannot be reused before `reap_locked`.
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if rc == 0 {
-            // SAFETY: `si_pid()` is populated when `waitid` succeeds; `0` means still running.
-            return unsafe { info.si_pid() != 0 };
-        }
-        match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::EINTR) => continue,
-            Some(libc::ECHILD) => return true,
-            _ => return false,
-        }
-    }
-}
-
-/// Lifecycle owner of one spawned sanitizer child process, shared between the scheduler node's
-/// leader/standalone child (`ChildHandle::Leader`) and a peer host's member child
-/// (`ChildHandle::Member`).
-struct ChildState {
-    handle: ChildHandle,
-    pid: i32,
-    gate: Arc<ChildGate>,
-    _lifeline: OwnedFd,
-    stderr: Arc<Mutex<VecDeque<u8>>>,
-    section: Option<Arc<ChildSection>>,
-    turnstile: Option<turnstile::RegisteredSession>,
-}
-
-impl ChildState {
-    /// Returns the sandbox instance number if this child is a peer-host member.
-    fn member_instance(&self) -> Option<u64> {
-        match &self.handle {
-            ChildHandle::Member { instance, .. } => Some(*instance),
-            ChildHandle::Leader { .. } => None,
-        }
-    }
-
-    fn set_members(&mut self, hosts: Arc<dyn MemberHosts>, instance: u64) {
-        if let ChildHandle::Leader { members, .. } = &mut self.handle {
-            *members = Some((hosts, instance));
-        }
-    }
-
-    fn send(&mut self, request: &SanitizerRequest) -> Result<()> {
-        match &mut self.handle {
-            ChildHandle::Leader { ipc, .. } => write_frame(ipc, request),
-            ChildHandle::Member { .. } => {
-                bail!("sanitizer member child holds no parent IPC socket")
-            }
-        }
-    }
-
-    fn recv(&mut self, timeout: Duration) -> Result<SanitizerFrame> {
-        match &mut self.handle {
-            ChildHandle::Leader { ipc, .. } => read_frame_within(ipc, timeout),
-            ChildHandle::Member { .. } => {
-                bail!("sanitizer member child holds no parent IPC socket")
-            }
-        }
-    }
-
-    /// Requests orderly userspace teardown and waits for clean exit up to `timeout` without
-    /// busy-spinning, escalating to `kill_group` under [`ChildGate`] only after `timeout` elapses.
-    ///
-    /// - Leader/standalone children receive `SanitizerRequest::Shutdown`, wait via `pidfd_open` +
-    ///   `poll_readable` (or `waitid(WEXITED | WNOWAIT)` + `Condvar` fallback), and reap inline.
-    /// - Member children wait via [`ChildGate::wait_reaped_or_kill`] on their background reaper
-    ///   thread's condvar notification and then join the reaper thread.
-    fn orderly_shutdown(&mut self, timeout: Duration) {
-        if let Some(turnstile) = &self.turnstile {
-            turnstile.revoke();
-        }
-        match &mut self.handle {
-            ChildHandle::Leader { ipc, .. } => {
-                let deadline = Instant::now() + timeout;
-                let _ = write_frame(ipc, &SanitizerRequest::Shutdown);
-                let left = deadline.saturating_duration_since(Instant::now());
-                if !left.is_zero() {
-                    let _ = read_frame_within::<SanitizerFrame>(ipc, left);
-                }
-                let _ = ipc.shutdown(std::net::Shutdown::Both);
-
-                if self.wait_exit_until(deadline) {
-                    self.reap_locked();
-                    return;
-                }
-                tracing::warn!(
-                    pid = self.pid,
-                    timeout_ms = timeout.as_millis() as u64,
-                    "sanitizer child did not finish orderly teardown within timeout; killing process group"
-                );
-                self.kill_and_reap();
-            }
-            ChildHandle::Member { reaper, .. } => {
-                self.gate
-                    .wait_reaped_or_kill(timeout, self.section.as_deref());
-                if let Some(reaper) = reaper.take() {
-                    let _ = reaper.join();
-                }
-            }
-        }
-    }
-
-    /// Waits for `self.pid` to reach exited state (leaving it unreaped via `WNOWAIT`) until
-    /// `deadline`. Returns `true` if the child exited before `deadline`.
-    fn wait_exit_until(&self, deadline: Instant) -> bool {
-        if child_exited_nowait(self.pid) {
-            return true;
-        }
-        if let Ok(pid) = u32::try_from(self.pid)
-            && let Ok(pidfd) = service::pidfd_open(pid)
-        {
-            loop {
-                if child_exited_nowait(self.pid) {
-                    return true;
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return child_exited_nowait(self.pid);
-                }
-                match service::poll_readable(pidfd.as_fd(), Some(left)) {
-                    Ok(true) => {
-                        if child_exited_nowait(self.pid) {
-                            return true;
-                        }
-                    }
-                    Ok(false) => return child_exited_nowait(self.pid),
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        }
-
-        // Event-driven fallback when `pidfd_open` is unavailable (e.g., seccomp `ENOSYS`/`EPERM`
-        // or `EMFILE`) or returned a non-EINTR poll error: block a scoped waiter thread on
-        // `waitid(WEXITED | WNOWAIT)` and wait on a `Condvar` until `deadline` so the full grace
-        // period is honored without sleeping or losing PID ownership.
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return child_exited_nowait(self.pid);
-        }
-        let pid = self.pid;
-        let state = Arc::new((Mutex::new(false), Condvar::new()));
-        let signal = Arc::clone(&state);
-        let Ok(waiter) = std::thread::Builder::new()
-            .name("sanitizer-exit-wait".to_owned())
-            .spawn(move || {
-                loop {
-                    // SAFETY: `siginfo_t` is a C POD struct valid when zero-initialized.
-                    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                    // SAFETY: `pid` is this process's unreaped child; `WNOWAIT` preserves the
-                    // zombie so `reap_locked` keeps exclusive PID ownership.
-                    let rc = unsafe {
-                        libc::waitid(
-                            libc::P_PID,
-                            pid as libc::id_t,
-                            &mut info,
-                            libc::WEXITED | libc::WNOWAIT,
-                        )
-                    };
-                    if rc == 0
-                        || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
-                    {
-                        break;
-                    }
-                }
-                let (lock, cv) = &*signal;
-                *service::lock(lock) = true;
-                cv.notify_all();
-            })
-        else {
-            return child_exited_nowait(self.pid);
-        };
-
-        let (lock, cv) = &*state;
-        let exited = {
-            let mut done = service::lock(lock);
-            while !*done {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let (next, _) = cv
-                    .wait_timeout(done, remaining)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                done = next;
-            }
-            *done
-        };
-        if exited {
-            let _ = waiter.join();
-            return true;
-        }
-        // Grace period elapsed: kill the unreaped group first so the waiter's `waitid` wakes
-        // immediately, then join before returning `false` so `orderly_shutdown` logs and reaps.
-        self.gate.kill_if_alive(self.section.as_deref());
-        let _ = waiter.join();
-        false
-    }
-
-    fn kill_and_reap(&mut self) {
-        if let Some(turnstile) = &self.turnstile {
-            turnstile.revoke();
-        }
-        self.gate.kill_if_alive(self.section.as_deref());
-        match &mut self.handle {
-            ChildHandle::Leader { .. } => self.reap_locked(),
-            ChildHandle::Member { reaper, .. } => {
-                if let Some(reaper) = reaper.take() {
-                    let _ = reaper.join();
-                }
-            }
-        }
-    }
-
-    /// Reaps a leader child while holding [`ChildGate::reaped`] so no concurrent `hold`/`close`
-    /// thread can race `kill_group` against OS PID reuse, then cleans up shared memory and peers.
-    fn reap_locked(&mut self) {
-        let reaped_now = match &mut self.handle {
-            ChildHandle::Leader { child, .. } => self
-                .gate
-                .reap_with(|| {
-                    let _ = child.wait();
-                })
-                .is_some(),
-            ChildHandle::Member { reaper, .. } => {
-                if let Some(reaper) = reaper.take() {
-                    let _ = reaper.join();
-                }
-                return;
-            }
-        };
-        if reaped_now && let Some(section) = &self.section {
-            let removed = section.release();
-            if !removed.is_empty() {
-                tracing::info!(
-                    pid = self.pid,
-                    files = removed.len(),
-                    "removed residual NCCL shared memory left by sanitizer"
-                );
-            }
-        }
-        if let ChildHandle::Leader { members, .. } = &mut self.handle
-            && let Some((hosts, instance)) = members.take()
-        {
-            hosts.end_members(instance);
-        }
-    }
-
-    fn diagnosis(&mut self, error: &anyhow::Error, timeout: Duration) -> String {
-        if error.downcast_ref::<Silent>().is_none() {
-            return String::new();
-        }
-        let threads = thread_states(self.pid);
-        let ranks = match self.standings(timeout) {
-            Ok((standings, silent)) => standings
-                .iter()
-                .map(|standing| format!("\n  {standing}"))
-                .chain(
-                    silent
-                        .iter()
-                        .map(|host| format!("\n  the process on {host}: no answer")),
-                )
-                .collect::<String>(),
-            Err(error) => format!("\n  no answer: {error:#}"),
-        };
-        format!("\n--- sanitizer ranks ---{ranks}{threads}")
-    }
-
-    fn standings(&mut self, timeout: Duration) -> Result<(Vec<progress::Standing>, Vec<String>)> {
-        self.send(&SanitizerRequest::Diagnose)?;
-        let deadline = Instant::now() + timeout;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(Silent(timeout).into());
-            }
-            match self.recv(left)? {
-                SanitizerFrame::Diagnosis { standings, silent } => return Ok((standings, silent)),
-                late => tracing::info!(frame = ?late, "late frame from sanitizer during Diagnose"),
-            }
-        }
-    }
-
-    fn stderr_tail(&self) -> String {
-        let held = service::lock(&self.stderr);
-        let bytes: Vec<u8> = held.iter().copied().collect();
-        let text = String::from_utf8_lossy(&bytes);
-        let text = text.trim();
-        if text.is_empty() {
-            return String::new();
-        }
-        let tail: String = text
-            .chars()
-            .rev()
-            .take(1500)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        format!("\n--- sanitizer stderr ---\n{tail}")
-    }
-}
-
-impl Drop for ChildState {
-    fn drop(&mut self) {
-        let needs_cleanup = !self.gate.is_reaped()
-            || matches!(
-                &self.handle,
-                ChildHandle::Member {
-                    reaper: Some(_),
-                    ..
-                }
-            )
-            || matches!(
-                &self.handle,
-                ChildHandle::Leader {
-                    members: Some(_),
-                    ..
-                }
-            );
-        if needs_cleanup {
-            self.kill_and_reap();
-        }
-    }
-}
-
-/// Engine-owned wrapper around the Verus-verified [`SanitizerMachine`] plus the [`ChildGate`] of
-/// any currently live sanitizer child process (used solely for race-free emergency `kill_group` on
-/// hold/close timeout) and the two-phase `closing` fence preventing racing spawns from installing
-/// orphan children.
 struct SanitizerState {
     machine: SanitizerMachine,
-    active_child: Option<Arc<ChildGate>>,
+    active_kind: Option<RunKind>,
+    active_cancel: Option<Arc<CancelSignal>>,
+    active_generation: Option<u64>,
+    pre_publishing: bool,
+    cancel_non_publish: bool,
     closing: bool,
 }
 
-/// Engine-side on-demand handle to the colocated sanitizer.
+/// Engine-side handle to the in-process full-SM least-priority sanitizer.
 ///
 /// Keeps Gen 0 `golden` pinned for the entire epoch (never mutated on intermediate commits),
 /// delegates all lifecycle, concurrency, hold, and promotion gating to [`SanitizerMachine`], and
@@ -675,20 +211,22 @@ pub(crate) struct Sanitizer {
     /// Pinned Gen 0 `GoldenRef` options for this epoch (immutable across intermediate commits).
     golden: GraphOptions,
     settings: Mutex<SanitizerSettings>,
-    program: PathBuf,
-    section: Option<Arc<ChildSection>>,
     core: Mutex<SanitizerState>,
     changed: Condvar,
-    /// Serializes child spawn/teardown so at most one OS child executes at a time.
+    /// Serializes in-process sanitizer sessions so at most one worker runs at a time.
     run_lock: Mutex<()>,
     members: Option<Arc<dyn MemberHosts>>,
     instances: AtomicU64,
-    /// Most recent real `ReplayBatch` snapshot delivered by the daemon leader, retained so a
-    /// same-epoch `ApplyProgram -> Prepare` escalation never stalls waiting on an empty batch list.
+    /// Most recent real `ReplayBatch` snapshot delivered by the daemon leader.
     last_batches: Mutex<Vec<ReplayBatch>>,
-    /// Process-owned GPU gang-window turnstile hub captured at construction so child spawns always
-    /// bind the host's turnstile regardless of which control or job thread triggers the spawn.
-    turnstiles: Option<Arc<turnstile::TurnstileHub>>,
+    /// Non-zero `options_digest` values already verified in this epoch (Gen 0 plus admitted
+    /// generations) for zero-GPU Tier 1 isomorphic skip-reverification.
+    verified_option_digests: Mutex<BTreeSet<[u8; 32]>>,
+    /// Optional parent epoch [`CancelSignal`] captured at construction so epoch shutdown /
+    /// disconnect cascades automatically into every in-process sanitizer run.
+    epoch_cancel: Option<Arc<CancelSignal>>,
+    /// Background steady-state async `GoldenRef` pre-publisher thread handle (joined on `close`).
+    pre_publish_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Sanitizer {
@@ -700,11 +238,8 @@ impl Sanitizer {
             && !launch.engine_config.parallel.worker_groups.is_empty()
     }
 
-    /// Creates an on-demand sanitizer handle with pinned Gen 0 `golden` options for a serving
-    /// engine (cold start or post-start handle).
-    ///
-    /// Does NOT spawn any child process or open any CUDA context at startup (zero idle HBM,
-    /// zero `HoldSanitizer` teardown stall on epoch switches).
+    /// Creates an on-demand in-process sanitizer handle with pinned Gen 0 `golden` options for a
+    /// serving engine (cold start or post-start handle).
     pub(crate) fn spawn(
         launch: EngineArgs,
         storage: StorageLaunch,
@@ -750,16 +285,23 @@ impl Sanitizer {
         settings: SanitizerSettings,
         machine: SanitizerMachine,
     ) -> Arc<Self> {
+        let mut verified_option_digests = BTreeSet::new();
+        let golden_digest = published::options_digest_of(&worker::judged(&golden));
+        if golden_digest != [0; 32] {
+            verified_option_digests.insert(golden_digest);
+        }
         Arc::new(Self {
             launch: Mutex::new(launch),
             storage,
             golden,
             settings: Mutex::new(settings),
-            program: PathBuf::from("/proc/self/exe"),
-            section: ChildSection::of_this_process().map(Arc::new),
             core: Mutex::new(SanitizerState {
                 machine,
-                active_child: None,
+                active_kind: None,
+                active_cancel: None,
+                active_generation: None,
+                pre_publishing: false,
+                cancel_non_publish: false,
                 closing: false,
             }),
             changed: Condvar::new(),
@@ -767,17 +309,19 @@ impl Sanitizer {
             members,
             instances: AtomicU64::new(0),
             last_batches: Mutex::new(Vec::new()),
-            turnstiles: crate::process::control::host::current_turnstile_hub(),
+            verified_option_digests: Mutex::new(verified_option_digests),
+            epoch_cancel: EpochContext::current().cancel,
+            pre_publish_thread: Mutex::new(None),
         })
     }
 
-    /// Orderly teardown and control-reply bound derived from typed engine configuration.
-    fn shutdown_timeout(&self) -> Duration {
-        let join_timeout = service::lock(&self.launch)
-            .engine_config
-            .worker
-            .join_timeout;
-        self.settings().timeout.min(join_timeout)
+    /// Creates a per-run [`CancelSignal`] linked as a child of the epoch's [`CancelSignal`]
+    /// (when present) so epoch teardown or engine disconnect cancels the run immediately.
+    fn make_run_cancel(&self) -> Arc<CancelSignal> {
+        match &self.epoch_cancel {
+            Some(parent) => parent.child(),
+            None => Arc::new(CancelSignal::default()),
+        }
     }
 
     /// First rank this engine serves on the current host, matching the
@@ -808,20 +352,32 @@ impl Sanitizer {
     /// Requests authorization from [`SanitizerMachine`] to start the overlapped early epoch
     /// sanitizer (`BeginEarlySanitizer`).
     pub(crate) fn begin_early(&self) -> Result<()> {
-        let outputs = self.step(SanitizerInput::BeginEarlySanitizer);
+        let mut state = service::lock(&self.core);
+        state.machine.take(SanitizerInput::BeginEarlySanitizer);
+        let outputs = hlse_core::machine::drain(&mut state.machine);
         match outputs.as_slice() {
-            [SanitizerOutput::EarlyStarted] => Ok(()),
+            [SanitizerOutput::EarlyStarted] => {
+                state.active_kind = Some(RunKind::Succeed);
+                self.changed.notify_all();
+                Ok(())
+            }
             [SanitizerOutput::Refused(reason)] => {
+                self.changed.notify_all();
                 bail!("SanitizerMachine refused early sanitizer start: {reason:?}")
             }
-            other => bail!("unexpected SanitizerMachine output on BeginEarlySanitizer: {other:?}"),
+            other => {
+                self.changed.notify_all();
+                bail!("unexpected SanitizerMachine output on BeginEarlySanitizer: {other:?}")
+            }
         }
     }
 
     /// Records that the overlapped early epoch sanitizer completed orderly teardown.
     pub(crate) fn finish_early(&self, passed: bool, published: bool) {
         let mut state = service::lock(&self.core);
-        state.active_child = None;
+        state.active_kind = None;
+        state.active_cancel = None;
+        state.active_generation = None;
         state
             .machine
             .take(SanitizerInput::FinishEarlySanitizer { passed, published });
@@ -829,7 +385,7 @@ impl Sanitizer {
         self.changed.notify_all();
     }
 
-    /// Checks with [`SanitizerMachine`] that no early sanitizer child is live before
+    /// Checks with [`SanitizerMachine`] that no early sanitizer session is live before
     /// `epoch::settle_warm`.
     pub(crate) fn begin_settle_warm(&self) -> Result<()> {
         let outputs = self.step(SanitizerInput::BeginSettleWarm);
@@ -854,46 +410,154 @@ impl Sanitizer {
         }
     }
 
-    /// Holds the sanitizer paused (`HoldSanitizer { held: true }`): publishes Gen 0 `GoldenRef`
-    /// once on `replay_batches` if not yet published, transitions [`SanitizerMachine`] into
-    /// `Held`, and waits for any active child to finish orderly teardown.
-    pub(crate) fn hold(
-        self: &Arc<Self>,
-        replay_batches: Vec<ReplayBatch>,
-        compile_timeout: Duration,
-    ) {
+    /// Triggers non-blocking steady-state asynchronous Gen 0 `GoldenRef` pre-publishing on real
+    /// `ReplayBuffer` traffic so subsequent hot-update `HoldSanitizer` returns immediately with
+    /// zero GPU wait.
+    ///
+    /// No-op when disabled, already published, already pre-publishing, held, closing, or `batches`
+    /// is empty.
+    pub(crate) fn pre_publish(self: &Arc<Self>, batches: Vec<ReplayBatch>) {
+        if batches.is_empty() || self.has_published() {
+            return;
+        }
+        let settings = self.settings();
+        if !settings.enabled || settings.validate().is_err() {
+            return;
+        }
+        {
+            let mut last = service::lock(&self.last_batches);
+            if last.is_empty() {
+                *last = batches.clone();
+            }
+        }
+        {
+            let mut state = service::lock(&self.core);
+            if state.closing
+                || state.pre_publishing
+                || state.machine.is_closed()
+                || state.machine.is_held()
+                || state.machine.child_live()
+                || state.machine.has_published()
+            {
+                return;
+            }
+            state.pre_publishing = true;
+        }
+
+        // Reap any previously finished background pre-publish handle before spawning.
+        if let Some(prev) = service::lock(&self.pre_publish_thread).take() {
+            let _ = prev.join();
+        }
+
+        let sanitizer = Arc::clone(self);
+        let slot_ctx = EpochContext::current();
+        match std::thread::Builder::new()
+            .name("sanitizer-prepublish".to_owned())
+            .spawn(move || {
+                struct ClearPrePublishing<'a>(&'a Sanitizer);
+                impl Drop for ClearPrePublishing<'_> {
+                    fn drop(&mut self) {
+                        service::lock(&self.0.core).pre_publishing = false;
+                        self.0.changed.notify_all();
+                    }
+                }
+                let _clear = ClearPrePublishing(&sanitizer);
+                let _ctx = slot_ctx.enter();
+                // Non-blocking `try_lock(&run_lock)`: if another sanitizer run (`verify`/`succeed`/
+                // `hold`) already owns `run_lock`, exit immediately and clear `pre_publishing` so
+                // a concurrent `hold()` never blocks behind an in-flight verification.
+                if let Err(error) = sanitizer.publish_reference_inner(batches, true) {
+                    tracing::info!(
+                        error = %format!("{error:#}"),
+                        "steady-state async GoldenRef pre-publish skipped or failed"
+                    );
+                }
+            }) {
+            Ok(handle) => {
+                *service::lock(&self.pre_publish_thread) = Some(handle);
+            }
+            Err(error) => {
+                service::lock(&self.core).pre_publishing = false;
+                self.changed.notify_all();
+                tracing::warn!(%error, "spawning steady-state GoldenRef pre-publisher failed");
+            }
+        }
+    }
+
+    /// Holds the sanitizer paused (`HoldSanitizer { held: true }`): immediately cancels any active
+    /// non-`Publish` run (`Verify` or `Succeed`), awaits any in-flight steady-state async
+    /// pre-publish, publishes Gen 0 `GoldenRef` once on `replay_batches` only if not yet published
+    /// (instant `< 1 ms` when already pre-published), transitions [`SanitizerMachine`] into
+    /// `Held`, and cancels/drains any other active run immediately.
+    pub(crate) fn hold(self: &Arc<Self>, replay_batches: Vec<ReplayBatch>) {
+        struct HoldCancelGuard<'a>(&'a Sanitizer);
+        impl Drop for HoldCancelGuard<'_> {
+            fn drop(&mut self) {
+                let mut state = service::lock(&self.0.core);
+                state.cancel_non_publish = false;
+                self.0.changed.notify_all();
+            }
+        }
+        let _hold_cancel = HoldCancelGuard(self);
+        let wait_bound = self.settings().timeout;
+
+        // Cancel any active non-Publish run immediately BEFORE waiting on `pre_publishing` or
+        // acquiring `run_lock` for `publish_reference`, so `hold()` never stalls behind `verify`
+        // or `succeed`.
+        let non_publish_cancel = {
+            let mut state = service::lock(&self.core);
+            state.cancel_non_publish = true;
+            if state
+                .active_kind
+                .is_some_and(|kind| kind != RunKind::Publish)
+            {
+                state.active_cancel.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(cancel) = non_publish_cancel {
+            cancel.trigger();
+        }
+
+        // Reuse any in-flight steady-state async pre-publish instead of aborting and redoing it.
+        // Because `pre_publish` uses `try_lock(&self.run_lock)`, it clears `pre_publishing`
+        // immediately whenever another run holds `run_lock`.
+        {
+            let state = service::lock(&self.core);
+            if state.pre_publishing {
+                let _ = self
+                    .changed
+                    .wait_timeout_while(state, wait_bound, |s| s.pre_publishing && !s.closing);
+            }
+        }
         if !replay_batches.is_empty()
             && !self.has_published()
-            && let Err(error) = self.publish_reference(replay_batches, compile_timeout)
+            && let Err(error) = self.publish_reference(replay_batches)
         {
             tracing::warn!(
                 error = %format!("{error:#}"),
                 "predecessor sanitizer did not publish Gen 0 GoldenRef before epoch switch"
             );
         }
-        let shutdown_timeout = self.shutdown_timeout();
-        let kill_gate = {
+        let cancel_to_trigger = {
             let mut state = service::lock(&self.core);
             state.machine.take(SanitizerInput::RequestHold);
             let outputs = hlse_core::machine::drain(&mut state.machine);
-            let gate = if outputs.contains(&SanitizerOutput::HoldWaitActiveRun) {
-                let (state, _) = self
-                    .changed
-                    .wait_timeout_while(state, shutdown_timeout, |s| s.machine.child_live())
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.machine.child_live() {
-                    state.active_child.clone()
-                } else {
-                    None
-                }
+            let cancel = if outputs.contains(&SanitizerOutput::HoldWaitActiveRun) {
+                state.active_cancel.clone()
             } else {
                 None
             };
             self.changed.notify_all();
-            gate
+            cancel
         };
-        if let Some(gate) = kill_gate {
-            gate.kill_if_alive(self.section.as_deref());
+        if let Some(cancel) = cancel_to_trigger {
+            cancel.trigger();
+            let state = service::lock(&self.core);
+            let _ = self
+                .changed
+                .wait_timeout_while(state, wait_bound, |s| s.machine.child_live());
         }
     }
 
@@ -912,10 +576,8 @@ impl Sanitizer {
         *service::lock(&self.settings) = settings;
     }
 
-    /// Synchronizes the full tuned [`proto::config::EngineConfig`] (including
-    /// `scheduler.chunked_prefill_size`, `max_num_batched_tokens`, `worker`, and `sanitizer`)
-    /// from the control thread so subsequent sanitizer spawns never drift back to cold-start
-    /// config snapshots.
+    /// Synchronizes the full tuned [`proto::config::EngineConfig`] from the control thread so
+    /// subsequent sanitizer runs never drift back to cold-start config snapshots.
     pub(crate) fn apply_engine_config(&self, config: &proto::config::EngineConfig) {
         service::lock(&self.launch).engine_config = config.clone();
         *service::lock(&self.settings) = SanitizerSettings::from_config(config.sanitizer);
@@ -927,18 +589,11 @@ impl Sanitizer {
         service::lock(&self.launch).engine_config.clone()
     }
 
-    /// Builds a [`SanitizerSpec`] with the parent engine's already-loaded module keys (so cache
-    /// lookup hits `by_record` without regenerating requests) and pre-resolved builder
-    /// `(Environment, Toolchain)`.
+    /// Builds an in-memory [`SanitizerSpec`] carrying the parent engine's already-loaded module
+    /// keys and pre-resolved compiler environment.
     fn build_spec(&self, settings: &SanitizerSettings, batches: Vec<ReplayBatch>) -> SanitizerSpec {
         let mut launch = service::lock(&self.launch).clone();
         merge_loaded_module_keys(&mut launch);
-        let devices: Vec<platform::DeviceId> = launch
-            .devices
-            .iter()
-            .filter_map(|&d| i32::try_from(d).ok().map(platform::DeviceId))
-            .collect();
-        let multicast_probed = platform::Communicator::local_multicast_probed(&devices);
         SanitizerSpec {
             launch,
             storage: self.storage.clone(),
@@ -948,8 +603,6 @@ impl Sanitizer {
             memory_limit: settings.memory_limit,
             replay_tokens: settings.replay_tokens,
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
-            multicast_probed,
-            turnstile_fd: None,
         }
     }
 
@@ -959,44 +612,44 @@ impl Sanitizer {
         self.golden.clone()
     }
 
-    /// Closes the handle.
-    ///
-    /// Sets `closing = true` immediately under `self.core` so any concurrent `launch_and_ready`
-    /// spawn aborts and reaps its child instead of installing an orphan; after awaiting orderly
-    /// teardown up to [`Self::shutdown_timeout`], drops `self.core` before issuing any fallback
-    /// [`ChildGate::kill_if_alive`] so blocking signal/`/proc` inspection never holds `self.core`
-    /// and can never race with final `child.wait()` reaping.
+    /// Closes the handle, cancelling any active in-process sanitizer run or steady-state
+    /// pre-publisher immediately and waiting cleanly for scoped teardown to complete.
     pub(crate) fn close(&self) {
-        let shutdown_timeout = self.shutdown_timeout();
-        let kill_gate = {
+        let wait_bound = self.settings().timeout;
+        let cancel_to_trigger = {
             let mut state = service::lock(&self.core);
             state.closing = true;
+            let cancel = state.active_cancel.clone();
             self.changed.notify_all();
-            if state.machine.child_live() {
-                let (mut waited, _) = self
-                    .changed
-                    .wait_timeout_while(state, shutdown_timeout, |s| s.machine.child_live())
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let gate = if waited.machine.child_live() {
-                    waited.active_child.take()
-                } else {
-                    waited.active_child = None;
-                    None
-                };
-                waited.machine.take(SanitizerInput::Close);
-                let _ = hlse_core::machine::drain(&mut waited.machine);
-                self.changed.notify_all();
-                gate
-            } else {
-                state.active_child = None;
-                state.machine.take(SanitizerInput::Close);
-                let _ = hlse_core::machine::drain(&mut state.machine);
-                self.changed.notify_all();
-                None
-            }
+            cancel
         };
-        if let Some(gate) = kill_gate {
-            gate.kill_if_alive(self.section.as_deref());
+        if let Some(cancel) = cancel_to_trigger {
+            cancel.trigger();
+        }
+        {
+            let mut state = service::lock(&self.core);
+            if state.machine.child_live() || state.pre_publishing {
+                let (waited, _) = self
+                    .changed
+                    .wait_timeout_while(state, wait_bound, |s| {
+                        s.machine.child_live() || s.pre_publishing
+                    })
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state = waited;
+            }
+            state.active_kind = None;
+            state.active_cancel = None;
+            state.active_generation = None;
+            state.cancel_non_publish = false;
+            state.machine.take(SanitizerInput::Close);
+            let _ = hlse_core::machine::drain(&mut state.machine);
+            self.changed.notify_all();
+        }
+        let handle = service::lock(&self.pre_publish_thread).take();
+        if let Some(handle) = handle
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
         }
     }
 
@@ -1006,14 +659,37 @@ impl Sanitizer {
         service::lock(&self.core).machine.has_published()
     }
 
+    /// Marks this handle as already published (used in pure-CPU behavioral tests exercising
+    /// steady-state pre-publish fast paths).
+    #[cfg(test)]
+    pub(crate) fn mark_published_for_test(&self) {
+        let _ = self.step(SanitizerInput::BeginRun {
+            kind: RunKind::Publish,
+            generation: 0,
+        });
+        self.complete_run(true, true, false);
+    }
+
     fn acquire_run(&self, kind: RunKind, generation: u64) -> Result<()> {
-        let outputs = self.step(SanitizerInput::BeginRun { kind, generation });
+        let mut state = service::lock(&self.core);
+        state
+            .machine
+            .take(SanitizerInput::BeginRun { kind, generation });
+        let outputs = hlse_core::machine::drain(&mut state.machine);
         match outputs.as_slice() {
-            [SanitizerOutput::RunStarted { .. }] => Ok(()),
+            [SanitizerOutput::RunStarted { .. }] => {
+                state.active_kind = Some(kind);
+                self.changed.notify_all();
+                Ok(())
+            }
             [SanitizerOutput::Refused(reason)] => {
+                self.changed.notify_all();
                 bail!("the sanitizer cannot start {kind:?}: {reason:?}")
             }
-            other => bail!("unexpected SanitizerMachine output on BeginRun: {other:?}"),
+            other => {
+                self.changed.notify_all();
+                bail!("unexpected SanitizerMachine output on BeginRun: {other:?}")
+            }
         }
     }
 
@@ -1022,7 +698,9 @@ impl Sanitizer {
             self.finish_early(passed, published);
         } else {
             let mut state = service::lock(&self.core);
-            state.active_child = None;
+            state.active_kind = None;
+            state.active_cancel = None;
+            state.active_generation = None;
             state
                 .machine
                 .take(SanitizerInput::FinishRun { passed, published });
@@ -1032,12 +710,16 @@ impl Sanitizer {
     }
 
     /// Runs an on-demand Gen 0 `GoldenRef` publish pass on real `ReplayBuffer` batches (followed
-    /// immediately by orderly userspace teardown) if this epoch has not yet published a reference
-    /// for cross-epoch comparison. No-op in < 1 us if already published.
-    pub(crate) fn publish_reference(
+    /// immediately by orderly in-process teardown) if this epoch has not yet published a reference
+    /// for cross-epoch comparison. No-op in `< 1 us` if already published.
+    pub(crate) fn publish_reference(self: &Arc<Self>, batches: Vec<ReplayBatch>) -> Result<()> {
+        self.publish_reference_inner(batches, false)
+    }
+
+    fn publish_reference_inner(
         self: &Arc<Self>,
         batches: Vec<ReplayBatch>,
-        compile_timeout: Duration,
+        non_blocking: bool,
     ) -> Result<()> {
         if self.has_published() || batches.is_empty() {
             return Ok(());
@@ -1049,7 +731,15 @@ impl Sanitizer {
         if let Err(reason) = settings.validate() {
             bail!("{reason}");
         }
-        let _run_guard = service::lock(&self.run_lock);
+        let _run_guard = if non_blocking {
+            match self.run_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            }
+        } else {
+            service::lock(&self.run_lock)
+        };
         if self.has_published() {
             return Ok(());
         }
@@ -1061,50 +751,43 @@ impl Sanitizer {
         }
         self.acquire_run(RunKind::Publish, 0)?;
         let spec = self.build_spec(&settings, batches);
-        let forward_timeout = settings.timeout;
-        let setup_timeout = compile_timeout.max(forward_timeout);
-        let mut child = match self.launch_and_ready(&spec, setup_timeout, forward_timeout) {
-            Ok(child) => child,
+        let timeout = settings.timeout;
+        let worker = match self.launch_and_ready(spec, timeout, None) {
+            Ok(worker) => worker,
             Err(error) => {
                 self.complete_run(false, false, false);
                 return Err(error);
             }
         };
         let published = (|| -> Result<()> {
-            child
-                .send(&SanitizerRequest::PublishReference)
-                .with_context(|| {
-                    format!(
-                        "asking sanitizer to publish Gen 0 GoldenRef reference{}",
-                        child.stderr_tail()
-                    )
-                })?;
-            match child.recv(forward_timeout)? {
-                SanitizerFrame::Ack => Ok(()),
-                SanitizerFrame::Failed { reason, .. } => bail!(
-                    "sanitizer failed to publish Gen 0 GoldenRef reference: {reason}{}",
-                    child.stderr_tail()
-                ),
+            worker
+                .send(SanitizerRequest::PublishReference)
+                .context("asking in-process sanitizer to publish Gen 0 GoldenRef reference")?;
+            match worker.recv(timeout)? {
+                WorkerEvent::Ack => Ok(()),
+                WorkerEvent::Failed { reason, .. } => {
+                    bail!("sanitizer failed to publish Gen 0 GoldenRef reference: {reason}")
+                }
                 other => bail!("sanitizer answered PublishReference with {other:?}"),
             }
         })();
-        self.teardown_child(child, published.is_err());
+        self.teardown_worker(worker, published.is_err());
         self.complete_run(published.is_ok(), published.is_ok(), false);
         published
     }
 
     /// Runs an on-demand sanitizer verification of candidate `generation` (`stated`) against
-    /// pinned Gen 0 `GoldenRef` using ONLY real captured traffic from `ReplayBuffer` (`batches`
-    /// delivered by the daemon leader, or waiting on `self.replay` if empty — never synthetic).
+    /// pinned Gen 0 `GoldenRef` using ONLY real captured traffic from `ReplayBuffer`.
     ///
-    /// Performs orderly userspace teardown of the sanitizer child process before returning so no
-    /// idle GPU contexts remain resident afterward.
+    /// Uses Tier 1 cryptographic option/source digest skip when the candidate is identical to an
+    /// already-verified generation in this epoch, and otherwise runs full in-process least-priority
+    /// graphed `NumericGate` verification bounded strictly by `sanitizer_config.timeout` +
+    /// [`CancelSignal`].
     pub(crate) fn verify(
         self: &Arc<Self>,
         generation: u64,
         stated: GraphOptions,
         batches: Vec<ReplayBatch>,
-        compile_timeout: Duration,
     ) -> Result<VerifyOutcome> {
         let settings = self.settings();
         if !settings.enabled {
@@ -1128,12 +811,6 @@ impl Sanitizer {
         let _run_guard = service::lock(&self.run_lock);
         self.acquire_run(RunKind::Verify, generation)?;
 
-        // Consume ONLY real captured batches delivered by the daemon leader (or this epoch's
-        // already-published pinned Gen 0 `GoldenRef` batch so every hop in the same epoch is
-        // judged against the identical baseline without sampling drift). Retain the latest leader
-        // snapshot so a same-epoch `ApplyProgram -> Prepare` escalation still has real batches
-        // available; fail fast if zero real batches exist (never synthesize fallback tokens or
-        // stall waiting on a placeholder source).
         let pinned_batch = if self.has_published() {
             match published::Publisher::new(self.storage.clone(), self.baseline_rank())
                 .read(self.storage.epoch)
@@ -1141,12 +818,11 @@ impl Sanitizer {
                 Ok(Some(published)) => Some(published.batch),
                 Ok(None) => None,
                 Err(error) => {
-                    tracing::warn!(
-                        epoch = self.storage.epoch,
-                        error = %format!("{error:#}"),
-                        "sanitizer could not read its own published Gen 0 reference before verify"
-                    );
-                    None
+                    self.complete_run(false, false, false);
+                    return Err(error.context(format!(
+                        "reading epoch {}'s published Gen 0 reference before verify failed",
+                        self.storage.epoch
+                    )));
                 }
             }
         } else {
@@ -1171,13 +847,36 @@ impl Sanitizer {
             );
         }
 
-        let spec = self.build_spec(&settings, batches);
+        // Tier 1 zero-GPU isomorphic skip: when the candidate's numerical options, Wasm module
+        // digests, and kernel source digests match an already-verified fingerprint in this epoch,
+        // skip spawning a GPU session completely (`< 1 ms`).
+        let stated_opt_digest = published::options_digest_of(&worker::judged(&stated));
+        if stated_opt_digest != [0; 32]
+            && service::lock(&self.verified_option_digests).contains(&stated_opt_digest)
+        {
+            tracing::info!(
+                generation,
+                "sanitizer skipped GPU session for cryptographically isomorphic same-epoch candidate"
+            );
+            let already_published = self.has_published();
+            self.complete_run(true, already_published, false);
+            return Ok(VerifyOutcome {
+                metrics: GateMetrics::default(),
+                operator: None,
+                verdict: Verdict::Admitted,
+                chosen: Vec::new(),
+                candidates: Vec::new(),
+                baseline_chosen: Vec::new(),
+                baseline_candidates: Vec::new(),
+                forward_ms: 0,
+                opens: 0,
+            });
+        }
 
-        let forward_timeout = settings.timeout;
-        let setup_timeout = compile_timeout.max(forward_timeout);
-        let diagnose_timeout = self.shutdown_timeout();
-        let mut child = match self.launch_and_ready(&spec, setup_timeout, forward_timeout) {
-            Ok(child) => child,
+        let spec = self.build_spec(&settings, batches);
+        let timeout = settings.timeout;
+        let worker = match self.launch_and_ready(spec, timeout, Some(generation)) {
+            Ok(worker) => worker,
             Err(error) => {
                 self.complete_run(false, false, false);
                 return Err(error);
@@ -1191,84 +890,72 @@ impl Sanitizer {
                 golden: Box::new(self.golden.clone()),
                 tolerance: settings.tolerance,
             };
-            child.send(&request).with_context(|| {
-                format!(
-                    "asking sanitizer to verify generation {generation}{}",
-                    child.stderr_tail()
-                )
-            })?;
+            worker
+                .send(request)
+                .with_context(|| format!("asking sanitizer to verify generation {generation}"))?;
 
-            let first = child.recv(setup_timeout).map_err(|error| {
+            let first = worker.recv(timeout).map_err(|error| {
                 anyhow!(
-                    "sanitizer did not compile and load generation {generation}: {error:#}{}{}",
-                    child.diagnosis(&error, diagnose_timeout),
-                    child.stderr_tail()
+                    "sanitizer did not compile and load generation {generation}: {error:#}{}",
+                    worker.diagnosis(&error)
                 )
             })?;
             let last = match first {
-                SanitizerFrame::Executing => child.recv(forward_timeout).map_err(|error| {
+                WorkerEvent::Executing => worker.recv(timeout).map_err(|error| {
                     anyhow!(
-                        "sanitizer replay of generation {generation} did not end: \
-                             {error:#}{}{}",
-                        child.diagnosis(&error, diagnose_timeout),
-                        child.stderr_tail()
+                        "sanitizer replay of generation {generation} did not end: {error:#}{}",
+                        worker.diagnosis(&error)
                     )
                 })?,
                 other => other,
             };
             match last {
-                SanitizerFrame::Verified(outcome) => Ok(*outcome),
-                SanitizerFrame::Failed {
+                WorkerEvent::Verified(outcome) => Ok(*outcome),
+                WorkerEvent::Failed {
                     reason,
                     poisoned: true,
+                    ..
                 } => Err(anyhow!(
-                    "sanitizer faulted on generation {generation}: {reason}{}",
-                    child.stderr_tail()
+                    "sanitizer faulted on generation {generation}: {reason}"
                 )),
-                SanitizerFrame::Failed {
+                WorkerEvent::Failed {
                     reason,
                     poisoned: false,
+                    cancelled: true,
+                } => Err(anyhow!(
+                    "sanitizer verification of generation {generation} cancelled: {reason}"
+                )),
+                WorkerEvent::Failed {
+                    reason,
+                    poisoned: false,
+                    cancelled: false,
                 } => Err(Refused(reason).into()),
                 other => bail!("sanitizer answered verification with {other:?}"),
             }
         })();
 
-        // Always tear down the on-demand sanitizer cleanly in userspace right after verification
-        // so zero idle CUDA contexts stay resident during live serving.
-        self.teardown_child(child, result.is_err());
+        self.teardown_worker(worker, result.is_err());
         let admitted = matches!(&result, Ok(out) if matches!(out.verdict, Verdict::Admitted));
+        if admitted && stated_opt_digest != [0; 32] {
+            service::lock(&self.verified_option_digests).insert(stated_opt_digest);
+        }
         self.complete_run(admitted, result.is_ok(), false);
         result
     }
 
     /// Runs an on-demand cross-epoch sanitizer comparison against epoch `predecessor`'s published
-    /// Gen 0 `GoldenRef` reference on real `ReplayBuffer` traffic, followed by orderly userspace
-    /// teardown.
-    pub(crate) fn succeed(
-        self: &Arc<Self>,
-        predecessor: u64,
-        compile_timeout: Duration,
-    ) -> Result<Succession> {
-        self.succeed_inner(predecessor, compile_timeout, false)
+    /// Gen 0 `GoldenRef` reference on real `ReplayBuffer` traffic.
+    pub(crate) fn succeed(self: &Arc<Self>, predecessor: u64) -> Result<Succession> {
+        self.succeed_inner(predecessor, false)
     }
 
     /// Runs the overlapped early cross-epoch sanitizer comparison after [`Self::begin_early`]
-    /// already acquired the [`SanitizerMachine`] run slot, completing [`Self::finish_early`] on
-    /// orderly teardown.
-    pub(crate) fn succeed_early(
-        self: &Arc<Self>,
-        predecessor: u64,
-        compile_timeout: Duration,
-    ) -> Result<Succession> {
-        self.succeed_inner(predecessor, compile_timeout, true)
+    /// already acquired the [`SanitizerMachine`] run slot.
+    pub(crate) fn succeed_early(self: &Arc<Self>, predecessor: u64) -> Result<Succession> {
+        self.succeed_inner(predecessor, true)
     }
 
-    fn succeed_inner(
-        self: &Arc<Self>,
-        predecessor: u64,
-        compile_timeout: Duration,
-        early: bool,
-    ) -> Result<Succession> {
+    fn succeed_inner(self: &Arc<Self>, predecessor: u64, early: bool) -> Result<Succession> {
         let settings = self.settings();
         if !settings.enabled {
             if early {
@@ -1290,22 +977,70 @@ impl Sanitizer {
             self.acquire_run(RunKind::Succeed, 0)?;
         }
 
-        // Prefer the exact real `ReplayBatch` published by `predecessor`'s `GoldenRef` on this
-        // host so `batch_digest` matches verbatim with zero waiting; otherwise fall back to any
-        // cached real batches from the leader (never synthesizing tokens).
-        let batches = match published::Publisher::new(self.storage.clone(), self.baseline_rank())
-            .read(predecessor)
-        {
-            Ok(Some(published)) => vec![published.batch],
-            Ok(None) => service::lock(&self.last_batches).clone(),
+        let mut publisher = published::Publisher::new(self.storage.clone(), self.baseline_rank());
+        let pred_published = match publisher.read(predecessor) {
+            Ok(found) => found,
             Err(error) => {
-                tracing::warn!(
-                    predecessor,
-                    error = %format!("{error:#}"),
-                    "sanitizer could not read predecessor's published Gen 0 reference"
-                );
-                service::lock(&self.last_batches).clone()
+                // Storage/I/O read error reading predecessor's GoldenRef MUST fail the update,
+                // never downgrade to `Succession::Uncompared`.
+                self.complete_run(false, false, early);
+                return Err(error.context(format!(
+                    "reading epoch {predecessor}'s published Gen 0 reference failed"
+                )));
             }
+        };
+
+        // Tier 1 zero-GPU cross-epoch isomorphic skip on single-host epochs: when canonical
+        // checkpoint, weight identity (`base`, `lora_path`, `locks`, `root`, `load.format`,
+        // `dtype`), numerical execution config (`executable`, `max_model_len`, `kv_cache`, `moe`,
+        // `builder`, `device`), parallel layout, active compiler/target/device `Build`, and
+        // numerical graph/module/kernel-source options match predecessor's already-calibrated
+        // `GoldenRef`, carry forward the calibrated `GoldenRef` directly to this epoch and return
+        // `Admitted` in `< 5 ms` with zero GPU replay. Falls through to Tier 2 whenever any
+        // digest (including `own_build_digest`) is unavailable or differs.
+        if self.members.is_none()
+            && let Some(read_pub) = &pred_published
+        {
+            let own_build_digest = crate::modules::kernels::compiler()
+                .map(|compiler| published::build_digest_of(compiler.build()))
+                .unwrap_or([0; 32]);
+            let tier1_match = {
+                let launch = service::lock(&self.launch);
+                published::is_tier1_isomorphic(
+                    &launch.engine_config,
+                    &worker::judged(&self.golden),
+                    own_build_digest,
+                    read_pub,
+                )
+            };
+            if tier1_match {
+                if let Err(error) = publisher.publish(
+                    &read_pub.identity,
+                    &read_pub.batch,
+                    &read_pub.outputs,
+                    &read_pub.calibration,
+                ) {
+                    self.complete_run(false, false, early);
+                    return Err(error.context(format!(
+                        "carrying forward predecessor epoch {predecessor}'s GoldenRef failed"
+                    )));
+                }
+                tracing::info!(
+                    predecessor,
+                    "sanitizer skipped cross-epoch GPU session for cryptographically isomorphic epoch"
+                );
+                self.complete_run(true, true, early);
+                return Ok(Succession::Judged {
+                    metrics: Box::new(GateMetrics::default()),
+                    verdict: Verdict::Admitted,
+                    reordered: None,
+                });
+            }
+        }
+
+        let batches = match pred_published {
+            Some(published) => vec![published.batch],
+            None => service::lock(&self.last_batches).clone(),
         };
         if batches.is_empty() {
             self.complete_run(true, false, early);
@@ -1316,11 +1051,9 @@ impl Sanitizer {
         }
 
         let spec = self.build_spec(&settings, batches);
-        let forward_timeout = settings.timeout;
-        let setup_timeout = compile_timeout.max(forward_timeout);
-        let diagnose_timeout = self.shutdown_timeout();
-        let mut child = match self.launch_and_ready(&spec, setup_timeout, forward_timeout) {
-            Ok(child) => child,
+        let timeout = settings.timeout;
+        let worker = match self.launch_and_ready(spec, timeout, None) {
+            Ok(worker) => worker,
             Err(error) => {
                 self.complete_run(false, false, early);
                 return Err(error);
@@ -1332,30 +1065,25 @@ impl Sanitizer {
                 predecessor,
                 tolerance: settings.tolerance,
             };
-            child.send(&request).with_context(|| {
-                format!(
-                    "asking sanitizer to compare against epoch {predecessor}{}",
-                    child.stderr_tail()
-                )
+            worker.send(request).with_context(|| {
+                format!("asking sanitizer to compare against epoch {predecessor}")
             })?;
-            let answer = child.recv(forward_timeout).map_err(|error| {
+            let answer = worker.recv(timeout).map_err(|error| {
                 anyhow!(
-                    "sanitizer comparison against epoch {predecessor} did not end: {error:#}{}{}",
-                    child.diagnosis(&error, diagnose_timeout),
-                    child.stderr_tail()
+                    "sanitizer comparison against epoch {predecessor} did not end: {error:#}{}",
+                    worker.diagnosis(&error)
                 )
             })?;
             match answer {
-                SanitizerFrame::Succeeded(succession) => Ok(*succession),
-                SanitizerFrame::Failed { reason, .. } => Err(anyhow!(
-                    "sanitizer failed to compare against epoch {predecessor}: {reason}{}",
-                    child.stderr_tail()
+                WorkerEvent::Succeeded(succession) => Ok(*succession),
+                WorkerEvent::Failed { reason, .. } => Err(anyhow!(
+                    "sanitizer failed to compare against epoch {predecessor}: {reason}"
                 )),
                 other => bail!("sanitizer answered cross-epoch comparison with {other:?}"),
             }
         })();
 
-        self.teardown_child(child, result.is_err());
+        self.teardown_worker(worker, result.is_err());
         let passed = matches!(
             &result,
             Ok(Succession::Uncompared(_))
@@ -1368,71 +1096,103 @@ impl Sanitizer {
         result
     }
 
-    /// Spawns the on-demand sanitizer child process (and multi-host members), waits for `Loaded`
-    /// and `Ready` (with live `Diagnose` available on ANY timeout!), and registers the active pid.
+    /// Spawns the on-demand in-process sanitizer worker (and multi-host members), waits for
+    /// `Loaded` and `Ready`, and registers its [`CancelSignal`] for immediate abort on
+    /// hold/discard/close.
     fn launch_and_ready(
         &self,
-        spec: &SanitizerSpec,
-        setup_timeout: Duration,
-        ready_timeout: Duration,
-    ) -> Result<ChildState> {
+        spec: SanitizerSpec,
+        timeout: Duration,
+        generation: Option<u64>,
+    ) -> Result<WorkerHandle> {
         {
             let state = service::lock(&self.core);
             if state.closing || state.machine.is_closed() {
                 bail!("the sanitizer closed before starting");
             }
+            if state.cancel_non_publish
+                && state
+                    .active_kind
+                    .is_some_and(|kind| kind != RunKind::Publish)
+            {
+                bail!("the sanitizer was held before starting");
+            }
         }
-        let mut child = self.spawn_child(spec)?;
+        let cancel = self.make_run_cancel();
         {
             let mut state = service::lock(&self.core);
             if state.closing || state.machine.is_closed() {
-                drop(state);
-                child.kill_and_reap();
                 bail!("the sanitizer closed while starting");
             }
-            state.active_child = Some(Arc::clone(&child.gate));
+            if state.cancel_non_publish
+                && state
+                    .active_kind
+                    .is_some_and(|kind| kind != RunKind::Publish)
+            {
+                bail!("the sanitizer was held while starting");
+            }
+            state.active_cancel = Some(Arc::clone(&cancel));
+            state.active_generation = generation;
             self.changed.notify_all();
         }
+        let worker = match self.spawn_worker(spec, Arc::clone(&cancel)) {
+            Ok(worker) => worker,
+            Err(error) => {
+                let mut state = service::lock(&self.core);
+                state.active_cancel = None;
+                state.active_generation = None;
+                self.changed.notify_all();
+                return Err(error);
+            }
+        };
 
-        let diagnose_timeout = self.shutdown_timeout();
         let ready = (|| -> Result<()> {
-            let (init_ms, ranks) = wait_loaded(&mut child, setup_timeout, diagnose_timeout)?;
-            let suite_ms = wait_ready(&mut child, ready_timeout, diagnose_timeout)?;
+            let (init_ms, ranks) = wait_loaded(&worker, timeout)?;
+            let suite_ms = wait_ready(&worker, timeout)?;
             tracing::info!(
-                pid = child.pid,
                 init_ms,
                 ranks,
                 suite_ms,
-                "on-demand sanitizer computed pinned Gen 0 GoldenRef"
+                "in-process sanitizer computed pinned Gen 0 GoldenRef"
             );
             Ok(())
         })();
 
         if let Err(error) = ready {
-            self.teardown_child(child, true);
+            self.teardown_worker(worker, true);
             return Err(error);
         }
-        Ok(child)
+        Ok(worker)
     }
 
-    fn teardown_child(&self, mut child: ChildState, failed: bool) {
-        if failed {
-            child.kill_and_reap();
-        } else {
-            child.orderly_shutdown(self.shutdown_timeout());
-        }
-        service::lock(&self.core).active_child = None;
+    fn teardown_worker(&self, mut worker: WorkerHandle, cancel_now: bool) {
+        worker.shutdown(cancel_now);
+        let mut state = service::lock(&self.core);
+        state.active_cancel = None;
+        state.active_generation = None;
+        self.changed.notify_all();
     }
 
     /// Committing generation `generation` keeps pinned Gen 0 `golden` unchanged (eliminating
     /// multi-generation cumulative drift) and unblocks any waiting verification.
     pub(crate) fn commit(self: &Arc<Self>, generation: u64, _options: GraphOptions) {
-        // Intentionally do NOT overwrite `self.golden`: Gen 0 stays pinned for the entire epoch.
         self.settled(generation);
     }
 
-    /// Discards `generation` and unblocks any waiting verification.
+    /// Discards `generation`, cancels any active verification targeting `generation` immediately,
+    /// and unblocks any waiting verification.
     pub(crate) fn discard(self: &Arc<Self>, generation: u64) {
+        let cancel = {
+            let state = service::lock(&self.core);
+            if state.active_generation == Some(generation) {
+                state.active_cancel.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(cancel) = cancel {
+            cancel.trigger();
+        }
         self.settled(generation);
     }
 
@@ -1454,38 +1214,32 @@ impl Sanitizer {
         }
     }
 
-    fn spawn_child(&self, spec: &SanitizerSpec) -> Result<ChildState> {
-        let turnstiles = self
-            .turnstiles
-            .clone()
-            .or_else(crate::process::control::host::current_turnstile_hub);
+    fn spawn_worker(
+        &self,
+        mut spec: SanitizerSpec,
+        cancel: Arc<CancelSignal>,
+    ) -> Result<WorkerHandle> {
         let Some(hosts) = &self.members else {
-            let spec = SanitizerSpec {
-                role: Role::Alone,
-                ..spec.clone()
-            };
-            return spawn_child(
-                &spec,
-                &self.program,
-                self.section.as_ref(),
-                turnstiles.as_ref(),
-                ChildRegistration::Leader { listeners: &[] },
-            );
+            spec.role = Role::Alone;
+            return worker::spawn_in_process_leader(spec, cancel);
         };
-        let world = spec
-            .launch
-            .world
-            .as_ref()
-            .context("a multi-host sanitizer serves an engine of no world")?;
-        let (host, _) = world
-            .store
-            .rsplit_once(':')
-            .with_context(|| format!("the epoch's rendezvous {} names no host", world.store))?;
+        let (host, peer_count) = {
+            let world = spec
+                .launch
+                .world
+                .as_ref()
+                .context("a multi-host sanitizer serves an engine of no world")?;
+            let (host, _) = world
+                .store
+                .rsplit_once(':')
+                .with_context(|| format!("the epoch's rendezvous {} names no host", world.store))?;
+            (host.to_owned(), world.peers)
+        };
         let bind = || {
-            std::net::TcpListener::bind((host.trim_start_matches('[').trim_end_matches(']'), 0))
+            TcpListener::bind((host.trim_start_matches('[').trim_end_matches(']'), 0))
                 .with_context(|| format!("binding a listener of the sanitizer at {host}"))
         };
-        let endpoint = |listener: &std::net::TcpListener| -> Result<String> {
+        let endpoint = |listener: &TcpListener| -> Result<String> {
             Ok(format!("{host}:{}", listener.local_addr()?.port()))
         };
         let (link, ranks) = (bind()?, bind()?);
@@ -1500,40 +1254,27 @@ impl Sanitizer {
             memory_limit: spec.memory_limit,
             replay_tokens: spec.replay_tokens,
         };
-        let leader = SanitizerSpec {
-            role: Role::Leader {
-                instance,
-                members: world.peers as usize,
-                link: link.as_raw_fd(),
-                ranks: ranks.as_raw_fd(),
-                rendezvous: start.rendezvous.clone(),
-            },
-            ..spec.clone()
+        spec.role = Role::Leader {
+            instance,
+            members: peer_count as usize,
+            link: Some(link),
+            ranks: Some(ranks),
+            rendezvous: start.rendezvous.clone(),
         };
-        let listeners = [link.as_raw_fd(), ranks.as_raw_fd()];
-        let mut child = spawn_child(
-            &leader,
-            &self.program,
-            self.section.as_ref(),
-            turnstiles.as_ref(),
-            ChildRegistration::Leader {
-                listeners: &listeners,
-            },
-        )?;
-        drop((link, ranks));
-        child.set_members(Arc::clone(hosts), instance);
+        let mut handle = worker::spawn_in_process_leader(spec, cancel)?;
+        handle.set_members(Arc::clone(hosts), instance);
         if let Err(error) = hosts.start_members(&start) {
-            child.kill_and_reap();
+            handle.shutdown(true);
             return Err(error.context("starting the sanitizer's members on the peers' hosts"));
         }
         tracing::info!(
             instance,
-            members = world.peers,
+            members = peer_count,
             link = start.link,
             rendezvous = start.rendezvous,
-            "started multi-host sanitizer members"
+            "started multi-host in-process sanitizer members"
         );
-        Ok(child)
+        Ok(handle)
     }
 }
 
@@ -1554,338 +1295,35 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-fn kill_group(pid: i32, section: Option<&ChildSection>) {
-    if pid <= 0 {
-        return;
-    }
-    // SAFETY: `pid` leads the sanitizer's unreaped process group.
-    unsafe { libc::kill(-pid, libc::SIGSTOP) };
-    if let Some(section) = section
-        && let Err(error) = section.state_held_by(pid)
-    {
-        tracing::warn!(pid, %error, "NCCL files held by sanitizer were not stated");
-    }
-    // SAFETY: as above.
-    unsafe { libc::kill(-pid, libc::SIGKILL) };
-}
-
-fn wait_loaded(
-    child: &mut ChildState,
-    timeout: Duration,
-    diagnose_timeout: Duration,
-) -> Result<(u64, usize)> {
-    match child.recv(timeout) {
-        Ok(SanitizerFrame::Loaded { init_ms, ranks }) => Ok((init_ms, ranks)),
-        Ok(SanitizerFrame::Failed { reason, .. }) => bail!(
-            "the sanitizer did not start: {reason}{}",
-            child.stderr_tail()
-        ),
-        Ok(other) => bail!("the sanitizer started with unexpected frame {other:?}"),
+fn wait_loaded(worker: &WorkerHandle, timeout: Duration) -> Result<(u64, usize)> {
+    match worker.recv(timeout) {
+        Ok(WorkerEvent::Loaded { init_ms, ranks }) => Ok((init_ms, ranks)),
+        Ok(WorkerEvent::Failed { reason, .. }) => {
+            bail!("the sanitizer did not start: {reason}")
+        }
+        Ok(other) => bail!("the sanitizer started with unexpected event {other:?}"),
         Err(error) => bail!(
-            "the sanitizer was not set up: {error:#}{}{}",
-            child.diagnosis(&error, diagnose_timeout),
-            child.stderr_tail()
+            "the sanitizer was not set up: {error:#}{}",
+            worker.diagnosis(&error)
         ),
     }
 }
 
-fn wait_ready(
-    child: &mut ChildState,
-    timeout: Duration,
-    diagnose_timeout: Duration,
-) -> Result<u64> {
-    match child.recv(timeout) {
-        Ok(SanitizerFrame::Ready { suite_ms }) => Ok(suite_ms),
-        Ok(SanitizerFrame::Failed { reason, .. }) => bail!(
-            "the sanitizer's GoldenRef calibration failed: {reason}{}",
-            child.stderr_tail()
-        ),
+fn wait_ready(worker: &WorkerHandle, timeout: Duration) -> Result<u64> {
+    match worker.recv(timeout) {
+        Ok(WorkerEvent::Ready { suite_ms }) => Ok(suite_ms),
+        Ok(WorkerEvent::Failed { reason, .. }) => {
+            bail!("the sanitizer's GoldenRef calibration failed: {reason}")
+        }
         Ok(other) => bail!("the sanitizer answered GoldenRef calibration with {other:?}"),
         Err(error) => bail!(
-            "the sanitizer did not finish GoldenRef calibration: {error:#}{}{}",
-            child.diagnosis(&error, diagnose_timeout),
-            child.stderr_tail()
+            "the sanitizer did not finish GoldenRef calibration: {error:#}{}",
+            worker.diagnosis(&error)
         ),
     }
 }
 
-/// Spawns the background reaper thread for a peer-host sanitizer member child.
-///
-/// Waits with `waitid(WEXITED | WNOWAIT)` outside [`ChildGate`] so the child keeps its PID as a
-/// zombie until [`ChildGate::reap_with`] runs `child.wait()` under the anti-PID-reuse lock, then
-/// releases `section` NCCL shared memory files. If thread creation fails, kills and synchronously
-/// reaps the child under `gate` so no zombie leaks.
-fn spawn_member_reaper(
-    mut child: Child,
-    pid: i32,
-    instance: u64,
-    gate: Arc<ChildGate>,
-    section: Option<Arc<ChildSection>>,
-) -> Result<std::thread::JoinHandle<()>> {
-    let reaping_gate = Arc::clone(&gate);
-    let reaping_section = section.clone();
-    let reaper = std::thread::Builder::new()
-        .name("sanitizer-member-reaper".to_owned())
-        .spawn(move || {
-            loop {
-                // SAFETY: `siginfo_t` is a C POD struct valid when zero-initialized.
-                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                // SAFETY: `pid` is this process's child, not reaped yet; `WNOWAIT` keeps the
-                // zombie holding its PID until `gate.reap_with` runs under the lock.
-                let rc = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        pid as libc::id_t,
-                        &mut info,
-                        libc::WEXITED | libc::WNOWAIT,
-                    )
-                };
-                if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break;
-                }
-            }
-            let status = reaping_gate.reap_with(|| child.wait());
-            if let Some(section) = &reaping_section {
-                section.release();
-            }
-            tracing::info!(
-                instance,
-                pid,
-                status = ?status.map(|res| res.map(|st| st.to_string())),
-                "the sanitizer member on this host ended"
-            );
-        });
-    match reaper {
-        Ok(reaper) => Ok(reaper),
-        Err(error) => {
-            gate.kill_if_alive(section.as_deref());
-            let _ = gate.reap_with(|| {
-                // SAFETY: `pid` is this process's unreaped child; wait synchronously to avoid
-                // leaving a zombie when the reaper thread could not be spawned.
-                while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-                {
-                }
-            });
-            if let Some(section) = &section {
-                section.release();
-            }
-            Err(error).context("starting the sanitizer member's reaper")
-        }
-    }
-}
-
-/// Spawns one sanitizer child process (either [`ChildRegistration::Leader`] on the scheduler node
-/// or [`ChildRegistration::Member`] on a peer host) with shared turnstile registration, lifeline,
-/// anti-PID-reuse [`ChildGate`], orderly shutdown, and reaping.
-fn spawn_child(
-    spec: &SanitizerSpec,
-    program: &Path,
-    section: Option<&Arc<ChildSection>>,
-    turnstiles: Option<&Arc<turnstile::TurnstileHub>>,
-    registration: ChildRegistration<'_>,
-) -> Result<ChildState> {
-    let mut spec = spec.clone();
-    let mut inherited = match registration {
-        ChildRegistration::Leader { listeners } => listeners.to_vec(),
-        ChildRegistration::Member { .. } => Vec::new(),
-    };
-    let device_uuids = turnstile::resolve_device_uuids(&spec.launch.devices);
-    let registered_turnstile = if !device_uuids.is_empty()
-        && let Some(hub) = turnstiles
-    {
-        let registered = hub.register_session(device_uuids)?;
-        let fd = registered.raw_fd();
-        spec.turnstile_fd = Some(fd);
-        inherited.push(fd);
-        Some(registered)
-    } else {
-        None
-    };
-
-    match registration {
-        ChildRegistration::Leader { .. } => {
-            let (ipc, theirs) = UnixStream::pair().context("making the sanitizer's socket pair")?;
-            let process = spawn_process(
-                &spec,
-                program,
-                section,
-                Some(theirs.as_raw_fd()),
-                &inherited,
-            )?;
-            drop(theirs);
-            let gate = Arc::new(ChildGate::new(process.pid));
-            Ok(ChildState {
-                handle: ChildHandle::Leader {
-                    child: process.child,
-                    ipc,
-                    members: None,
-                },
-                pid: process.pid,
-                gate,
-                _lifeline: process.lifeline,
-                stderr: process.stderr,
-                section: section.cloned(),
-                turnstile: registered_turnstile,
-            })
-        }
-        ChildRegistration::Member {
-            instance,
-            leader_link,
-        } => {
-            let process = spawn_process(&spec, program, section, None, &inherited)?;
-            let pid = process.pid;
-            let gate = Arc::new(ChildGate::new(pid));
-            let reaper = spawn_member_reaper(
-                process.child,
-                pid,
-                instance,
-                Arc::clone(&gate),
-                section.cloned(),
-            )?;
-            tracing::info!(
-                instance,
-                pid,
-                leader = leader_link,
-                "started the sanitizer member on this host"
-            );
-            Ok(ChildState {
-                handle: ChildHandle::Member {
-                    instance,
-                    reaper: Some(reaper),
-                },
-                pid,
-                gate,
-                _lifeline: process.lifeline,
-                stderr: process.stderr,
-                section: section.cloned(),
-                turnstile: registered_turnstile,
-            })
-        }
-    }
-}
-
-struct Spawned {
-    child: Child,
-    pid: i32,
-    lifeline: OwnedFd,
-    stderr: Arc<Mutex<VecDeque<u8>>>,
-}
-
-fn spawn_process(
-    spec: &SanitizerSpec,
-    program: &Path,
-    section: Option<&Arc<ChildSection>>,
-    ipc: Option<i32>,
-    inherited: &[i32],
-) -> Result<Spawned> {
-    let encoded = service::msgpack::encode(spec).context("encoding the sanitizer specification")?;
-    let spec_file = sealed_file(&encoded).context("writing the sanitizer specification")?;
-
-    let service::Lifeline {
-        read: lifeline_read,
-        write: lifeline_write,
-    } = service::Lifeline::new().context("making the sanitizer's lifeline")?;
-
-    let mut kept = vec![spec_file.as_raw_fd(), lifeline_read.as_raw_fd()];
-    kept.extend(ipc);
-    kept.extend_from_slice(inherited);
-    let mut command = Command::new(program);
-    if let Some(section) = section {
-        section.inherit(&mut command);
-    }
-    command
-        .arg("engine")
-        .arg("--sanitizer")
-        .arg(spec_file.as_raw_fd().to_string());
-    if let Some(ipc) = ipc {
-        command.arg("--sanitizer-ipc").arg(ipc.to_string());
-    }
-    command
-        .arg("--lifeline")
-        .arg(lifeline_read.as_raw_fd().to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    // Cap the sanitizer child's NCCL internal ring/NVLS footprint so it stays well within
-    // `sanitizer_config.memory_limit` and uses at most 2 SMs for collectives under non-MPS
-    // colocation (preventing preemption spikes against live serving). `Communicator::symmetric()`
-    // uses CUDA driver `cuMulticastCreate` directly, independent of `NCCL_NVLS_ENABLE`.
-    for (key, value) in [
-        ("NCCL_NVLS_ENABLE", "0"),
-        ("NCCL_MAX_NCHANNELS", "2"),
-        ("NCCL_MIN_NCHANNELS", "1"),
-        ("NCCL_BUFFSIZE", "1048576"),
-    ] {
-        if std::env::var_os(key).is_none() {
-            command.env(key, value);
-        }
-    }
-    // Sanitizer executes pure eager replay (no CUDA graph capture). Explicitly override the parent
-    // engine's inherited `CUDA_MODULE_LOADING=EAGER` so `cublasLtCreate` does not eagerly blast
-    // hundreds of megabytes of unused GEMM cubins across colocated live serving GPUs.
-    command.env("CUDA_MODULE_LOADING", "LAZY");
-    // SAFETY: calls only async-signal-safe `setpgid` and `fcntl`.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            for &descriptor in &kept {
-                let flags = libc::fcntl(descriptor, libc::F_GETFD);
-                if flags < 0
-                    || libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
-    let mut child = command.spawn().context("spawning the sanitizer")?;
-    let pid = i32::try_from(child.id()).unwrap_or(0);
-    drop((spec_file, lifeline_read));
-
-    let stderr = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL)));
-    if let Some(mut pipe) = child.stderr.take() {
-        let kept = Arc::clone(&stderr);
-        let reader = std::thread::Builder::new()
-            .name("sanitizer-stderr".to_owned())
-            .spawn(move || {
-                let mut buffer = [0_u8; 4096];
-                while let Ok(read) = pipe.read(&mut buffer) {
-                    if read == 0 {
-                        break;
-                    }
-                    let _ = std::io::stderr().write_all(&buffer[..read]);
-                    let mut held = service::lock(&kept);
-                    for &byte in &buffer[..read] {
-                        if held.len() >= STDERR_TAIL {
-                            held.pop_front();
-                        }
-                        held.push_back(byte);
-                    }
-                }
-            });
-        if let Err(error) = reader {
-            tracing::warn!(%error, "the sanitizer's stderr reader did not start");
-        }
-    }
-
-    tracing::info!(pid, "started on-demand sanitizer process");
-    Ok(Spawned {
-        child,
-        pid,
-        lifeline: lifeline_write,
-        stderr,
-    })
-}
-
-fn sealed_file(bytes: &[u8]) -> Result<OwnedFd> {
-    service::sealed_memfd(c"hlse-sanitizer-spec", bytes).context("creating sealed sanitizer spec")
-}
-
-fn write_frame<T: Serialize>(stream: &mut impl Write, value: &T) -> Result<()> {
+pub(super) fn write_frame<T: Serialize>(stream: &mut impl Write, value: &T) -> Result<()> {
     let payload = service::msgpack::encode(value).context("encoding a sanitizer frame")?;
     let length = u32::try_from(payload.len()).context("a sanitizer frame past 4 GiB")?;
     stream.write_all(&length.to_le_bytes())?;
@@ -1894,7 +1332,7 @@ fn write_frame<T: Serialize>(stream: &mut impl Write, value: &T) -> Result<()> {
     Ok(())
 }
 
-fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -> Result<T> {
+pub(super) fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -> Result<T> {
     let mut header = [0_u8; 4];
     stream.read_exact(&mut header)?;
     let length = u32::from_le_bytes(header) as usize;
@@ -1904,69 +1342,4 @@ fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -> Result<T>
     let mut payload = vec![0_u8; length];
     stream.read_exact(&mut payload)?;
     service::msgpack::decode(&payload).context("decoding a sanitizer frame")
-}
-
-fn read_frame_within<T: for<'de> Deserialize<'de>>(
-    stream: &mut UnixStream,
-    timeout: Duration,
-) -> Result<T> {
-    stream.set_read_timeout(Some(timeout))?;
-    let read = read_frame(stream);
-    let _ = stream.set_read_timeout(None);
-    read.map_err(|error| {
-        let kind = error
-            .downcast_ref::<std::io::Error>()
-            .map(std::io::Error::kind);
-        match kind {
-            Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                Silent(timeout).into()
-            }
-            _ => error,
-        }
-    })
-}
-
-#[derive(Debug)]
-struct Silent(Duration);
-
-impl std::fmt::Display for Silent {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "no frame within {}s", self.0.as_secs())
-    }
-}
-
-impl std::error::Error for Silent {}
-
-fn thread_states(pid: i32) -> String {
-    let task = PathBuf::from(format!("/proc/{pid}/task"));
-    let Ok(entries) = std::fs::read_dir(&task) else {
-        return String::new();
-    };
-    let read = |tid: &std::ffi::OsStr, file: &str| {
-        std::fs::read_to_string(task.join(tid).join(file))
-            .map(|text| text.trim().to_owned())
-            .unwrap_or_default()
-    };
-    let mut alike: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    for entry in entries.flatten() {
-        let tid = entry.file_name();
-        let stat = read(&tid, "stat");
-        let state = stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .unwrap_or("?")
-            .to_owned();
-        let line = format!(
-            "{} {state} wchan={} syscall={}",
-            read(&tid, "comm"),
-            read(&tid, "wchan"),
-            read(&tid, "syscall"),
-        );
-        *alike.entry(line).or_default() += 1;
-    }
-    let lines: String = alike
-        .into_iter()
-        .map(|(line, count)| format!("\n  {count} x {line}"))
-        .collect();
-    format!("\n--- sanitizer threads ---{lines}")
 }

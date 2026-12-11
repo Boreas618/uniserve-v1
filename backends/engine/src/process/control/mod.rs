@@ -1823,6 +1823,7 @@ mod tests {
                 l_inf: 0.551205,
                 l1_mean: 0.131677,
                 rows: 136,
+                expected_rows: 136,
                 flips: 8,
                 draft_mismatches: 16,
                 diverged_rows: 0,

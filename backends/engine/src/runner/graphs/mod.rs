@@ -473,6 +473,16 @@ enum AlignKey {
     Union,
 }
 
+/// Cached captured CUDA graph for one `(bucket, generation)` sanitizer probe step
+/// (`ModelRunner::shadow_forward`), replayed on the sanitizer's least-priority primary-context
+/// stream without per-step kernel launch overhead.
+struct ShadowGraph {
+    executable: Executable,
+    copies: Copies,
+    kernels: Arc<Generation>,
+    outputs: Option<(Tensor, Tensor)>,
+}
+
 /// The captured graphs of one runner, the context its forwards compute under, and the
 /// generations of kernels they launch.
 pub struct Graphs {
@@ -504,6 +514,9 @@ pub struct Graphs {
     /// eager run that read from it. Completed buffers are recycled or dropped directly back to
     /// the pinned slab pool in O(1) without blocking or calling `cuMemFreeHost`.
     eager_staging: RefCell<VecDeque<(Arc<platform::PinnedBuffer>, Event<Pending>)>>,
+    /// Cached sanitizer CUDA graphs keyed by `(bucket, generation_number)` for graphed replay on
+    /// the sanitizer's least-priority primary-context stream.
+    shadow_graphs: RefCell<std::collections::HashMap<(Bucket, u64), ShadowGraph>>,
     /// The device arena the forwards address by index, whose held extent each launch leases
     /// until the device ran it ([`Graphs::launch_leases`]); `None` for graphs lent no arena.
     arena: RefCell<Option<crate::storage::pool::Extent>>,
@@ -549,6 +562,7 @@ impl Graphs {
             launch_barrier: RefCell::new(None),
             extra_launch_barriers: RefCell::new(Vec::new()),
             eager_staging: RefCell::new(VecDeque::new()),
+            shadow_graphs: RefCell::new(std::collections::HashMap::new()),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
         }
@@ -633,6 +647,7 @@ impl Graphs {
             launch_barrier: RefCell::new(None),
             extra_launch_barriers: RefCell::new(Vec::new()),
             eager_staging: RefCell::new(VecDeque::new()),
+            shadow_graphs: RefCell::new(std::collections::HashMap::new()),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         })
@@ -687,6 +702,7 @@ impl Graphs {
             launch_barrier: RefCell::new(None),
             extra_launch_barriers: RefCell::new(Vec::new()),
             eager_staging: RefCell::new(VecDeque::new()),
+            shadow_graphs: RefCell::new(std::collections::HashMap::new()),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
         };
@@ -749,6 +765,7 @@ impl Graphs {
             launch_barrier: RefCell::new(None),
             extra_launch_barriers: RefCell::new(Vec::new()),
             eager_staging: RefCell::new(VecDeque::new()),
+            shadow_graphs: RefCell::new(std::collections::HashMap::new()),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
@@ -868,6 +885,7 @@ impl Graphs {
             launch_barrier: RefCell::new(None),
             extra_launch_barriers: RefCell::new(Vec::new()),
             eager_staging: RefCell::new(VecDeque::new()),
+            shadow_graphs: RefCell::new(std::collections::HashMap::new()),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
@@ -1025,6 +1043,7 @@ impl Graphs {
             // Graphs of a shape stage through a buffer of their own, made when they first
             // stage, rather than the serving graphs' buffer a serving call may be using.
             eager_staging: RefCell::new(VecDeque::new()),
+            shadow_graphs: RefCell::new(std::collections::HashMap::new()),
             arena: RefCell::new(self.arena.borrow().clone()),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
@@ -2293,15 +2312,200 @@ impl Graphs {
         Ok(value)
     }
 
+    /// Captures and instantiates a sanitizer CUDA graph for `(bucket, kernels.number())` on this
+    /// runner's least-priority primary-context stream using `fill` (typically idle inputs) and
+    /// `capture_fn` (`ModelRunner::shadow_forward`), caching the executable for repeated
+    /// [`Self::run_shadow_graphed`] replays.
+    ///
+    /// # Errors
+    ///
+    /// When these graphs hold no device, capture is refused by a kernel or backend, or graph
+    /// instantiation fails. Callers treat capture refusal as a clean fallback to
+    /// [`Self::run_shadow_eager`].
+    pub(crate) fn capture_shadow_bucket(
+        &self,
+        runner: &dyn Forward,
+        bucket: &Bucket,
+        kernels: Arc<Generation>,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+        capture_fn: impl FnOnce() -> Result<Option<(Tensor, Tensor)>>,
+    ) -> Result<()> {
+        let key = (bucket.clone(), kernels.number());
+        if self.shadow_graphs.borrow().contains_key(&key) {
+            return Ok(());
+        }
+        let cuda = self.cuda()?;
+        let slot = self.fill_slot(fill)?;
+        let serving = Arc::clone(&self.state.borrow().serving);
+        let load = cuda.launching.expert_load();
+        cuda.launching.set_expert_load(None);
+        cuda.launching.set_kernels(Arc::clone(&kernels));
+        self.lend_values(&cuda.launching, slot)?;
+        cuda.launching.reset();
+        cuda.launching.record_launches();
+
+        let backend = backend(&cuda.stream)?;
+        let captured = computing(Some(&cuda.launching), runner.packages(), || {
+            capture::capture(&*backend, capture_fn)
+        });
+        let (table, _, _) = shadowed(cuda.launching.take_launches());
+        let copies = cuda.launching.take_input_copies();
+        cuda.launching.set_kernels(serving);
+        cuda.launching.set_expert_load(load);
+        let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
+        let (recording, outputs) = captured?;
+        released?;
+
+        let mut executable = Executable::new(recording, kernels_of(&kernels, &table)?);
+        let _ = executable.refresh()?;
+        self.shadow_graphs.borrow_mut().insert(
+            key,
+            ShadowGraph {
+                executable,
+                copies,
+                kernels,
+                outputs,
+            },
+        );
+        Ok(())
+    }
+
+    /// Returns whether a captured sanitizer CUDA graph is cached for `(bucket, generation)`.
+    pub(crate) fn has_shadow_graph(&self, bucket: &Bucket, generation: u64) -> bool {
+        self.shadow_graphs
+            .borrow()
+            .contains_key(&(bucket.clone(), generation))
+    }
+
+    /// Releases all cached sanitizer CUDA graphs so graph executables and their held kernel images
+    /// drop promptly before teardown or generation discard.
+    pub(crate) fn clear_shadow_graphs(&self) {
+        self.shadow_graphs.borrow_mut().clear();
+    }
+
+    /// Evicts cached sanitizer CUDA graphs belonging to `generation` while keeping pinned Gen 0
+    /// `GoldenRef` graphs intact.
+    pub(crate) fn evict_shadow_generation(&self, generation: u64) {
+        self.shadow_graphs
+            .borrow_mut()
+            .retain(|(_, gen_id), _| *gen_id != generation);
+    }
+
+    /// Replays a cached sanitizer CUDA graph for `(bucket, kernels.number())` over the inputs
+    /// written by `fill`, invoking `enter_submit` only across `cuGraphLaunch` (so multi-rank
+    /// sanitizer sessions share one `GroupMode::GraphSubmit` hold concurrent with live serving's
+    /// `GraphSubmit`), then invokes `read_outputs` on the cached output tensors, synchronizes the
+    /// sanitizer stream once, and checks sticky device errors.
+    pub(crate) fn run_shadow_graphed<T, G>(
+        &self,
+        runner: &dyn Forward,
+        (bucket, kernels): (&Bucket, Arc<Generation>),
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+        prepare_forward: impl FnOnce() -> Result<()>,
+        enter_submit: impl FnOnce() -> Result<G>,
+        read_outputs: impl FnOnce(Option<&(Tensor, Tensor)>, &Stream) -> Result<T>,
+    ) -> Result<T> {
+        let cuda = self.cuda()?;
+        let key = (bucket.clone(), kernels.number());
+
+        let (needs_refresh, copies, graph_kernels) = {
+            let graphs = self.shadow_graphs.borrow();
+            let graph = graphs.get(&key).ok_or_else(|| {
+                Error::Invariant(format!(
+                    "bucket {bucket} generation {} has no cached sanitizer graph",
+                    key.1
+                ))
+            })?;
+            (
+                graph.executable.needs_refresh(),
+                graph.copies.clone(),
+                Arc::clone(&graph.kernels),
+            )
+        };
+        if needs_refresh {
+            let mut graphs = self.shadow_graphs.borrow_mut();
+            if let Some(graph) = graphs.get_mut(&key) {
+                let _ = graph.executable.refresh()?;
+            }
+        }
+
+        let slot = self.fill_slot(fill)?;
+        if !copies.is_empty() {
+            self.preparing.set_kernels(Arc::clone(&graph_kernels));
+            self.lend_values(&self.preparing, slot)?;
+            self.preparing.reset();
+            self.preparing.record_launches();
+            let forward = computing(Some(&self.preparing), runner.packages(), prepare_forward);
+            let _ = self.preparing.take_launches();
+            let prepared = self.preparing.take_input_copies();
+            forward?;
+            check_prepared_copies(bucket, &prepared, &copies)?;
+        }
+
+        let backend = backend(&cuda.stream)?;
+        let _copied = self.with_buffer(|buffer| {
+            buffer.issue(
+                slot,
+                &cuda.stream,
+                self.inputs_at().as_ref(),
+                self.inputs,
+                &copies,
+            )
+        })?;
+        self.lend_values(&cuda.launching, slot)?;
+
+        let serving = Arc::clone(&self.state.borrow().serving);
+        let load = cuda.launching.expert_load();
+        cuda.launching.set_expert_load(None);
+        cuda.launching.set_kernels(graph_kernels);
+        cuda.launching.reset();
+        let held = self.launch_leases(cuda)?;
+
+        let launch_result = {
+            let _submit = enter_submit()?;
+            let graphs = self.shadow_graphs.borrow();
+            let graph = graphs.get(&key).ok_or_else(|| {
+                Error::Invariant(format!(
+                    "bucket {bucket} generation {} disappeared before sanitizer graph launch",
+                    key.1
+                ))
+            })?;
+            computing(Some(&cuda.launching), runner.packages(), || {
+                graph.executable.launch(&*backend)
+            })
+        };
+        drop(held);
+
+        let read_result = launch_result.and_then(|()| {
+            let graphs = self.shadow_graphs.borrow();
+            let outputs = graphs.get(&key).and_then(|graph| graph.outputs.as_ref());
+            computing(Some(&cuda.launching), runner.packages(), || {
+                read_outputs(outputs, &cuda.stream)
+            })
+        });
+        cuda.launching.set_kernels(serving);
+        cuda.launching.set_expert_load(load);
+
+        let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
+        cuda.traced_forward()?;
+        let recorded = cuda.done.record(&cuda.stream);
+        let synced = cuda.stream.synchronize();
+        let value = read_result?;
+        released?;
+        recorded?;
+        synced?;
+        check_sticky(&cuda.stream)?;
+        Ok(value)
+    }
+
     /// Runs `bucket` eagerly once under `kernels`, over the inputs `fill` writes, in the
-    /// resident shadow sandbox (`process::shadow`): `run` issues the step's forward under the
-    /// launching context, on the runner's stream, with every kernel issued back to back as a
-    /// replay issues them, and reads what it needs of the outputs. The stream is synchronized
-    /// once behind it and the device's sticky error checked, so a kernel that faulted fails the
-    /// run instead of a later one. `watch` is the forward's profiler, which follows the modules
-    /// it enters and the calls it launches for the sandbox's diagnosis of a rank that stalls.
-    /// The context's kernels are the serving generation's again afterwards, and it holds no
-    /// profiler.
+    /// in-process sanitizer (`process::sanitizer`): `run` issues the step's forward under the
+    /// launching context, on the runner's least-priority stream, and reads what it needs of the
+    /// outputs. The stream is synchronized once behind it and the device's sticky error checked, so
+    /// a kernel that faulted fails the run instead of a later one. `watch` is the forward's
+    /// profiler, which follows the modules it enters and the calls it launches for diagnosis of a
+    /// rank that stalls. The context's kernels are the serving generation's again afterwards, and
+    /// it holds no profiler.
     ///
     /// # Errors
     ///
@@ -2328,9 +2532,9 @@ impl Graphs {
     /// of `changed` computed by both sides on the same inputs ([`ops::comparison`]): the
     /// candidate under `candidate` writes shadow outputs carved from `comparison`'s region, the
     /// reference under `serving` writes the tensors themselves, and `judge`'s `difference`
-    /// kernel measures each pair. The resident shadow sandbox runs it on the probe step whose
-    /// logits left its strict tolerance, to name the operator that diverged. Returns the calls
-    /// compared, the largest difference among them and the function that differed most.
+    /// kernel measures each pair. The sanitizer runs it only offline after a `NumericGate` refusal,
+    /// to name the operator that diverged. Returns the calls compared, the largest difference
+    /// among them and the function that differed most.
     ///
     /// # Errors
     ///
@@ -2338,9 +2542,9 @@ impl Graphs {
     /// device's fault.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the comparison's sides, generations and inputs are each the caller's"
+        reason = "the comparison's sides, generations, gate entry, and inputs are each the caller's"
     )]
-    pub(crate) fn run_shadow_diagnostic(
+    pub(crate) fn run_shadow_diagnostic<G>(
         &self,
         runner: &dyn Forward,
         bucket: &Bucket,
@@ -2349,13 +2553,17 @@ impl Graphs {
         changed: &[String],
         comparison: &Arc<std::sync::Mutex<ops::Comparison>>,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
+        enter_eager: impl FnOnce() -> Result<G>,
     ) -> Result<ops::Compared> {
         ops::comparison::lock(comparison).begin(changed.to_vec(), serving, judge);
         self.run_shadow_step(runner, bucket, candidate, fill, |cuda| {
             cuda.launching.set_comparison(Some(Arc::clone(comparison)));
-            let outputs = computing(Some(&cuda.launching), runner.packages(), || {
-                runner.forward(bucket)
-            });
+            let outputs = {
+                let _eager = enter_eager()?;
+                computing(Some(&cuda.launching), runner.packages(), || {
+                    runner.forward(bucket)
+                })
+            };
             cuda.launching.set_comparison(None);
             outputs.and_then(|_| Ok(ops::comparison::lock(comparison).finish(&cuda.stream)?))
         })

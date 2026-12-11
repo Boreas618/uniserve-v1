@@ -2,11 +2,10 @@
 //! `B/2 + B/2` self-calibrated `NumericGate`, exact outside-quota memory ledger, and on-demand
 //! orderly teardown protocol.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
-use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -14,28 +13,30 @@ use proto::config::GraphOptions;
 use proto::request::StandbyStorage;
 use tensor::DType;
 
+use crate::process::control::host::CancelSignal;
 use crate::storage::context::{ContextLayout, StateField};
 use crate::storage::pool::CacheLayout;
 
 use super::group::{Leader, Lost, Member, Peers};
 use super::numeric_gate::{
-    CATASTROPHIC_JS_CAP, DEFAULT_TOLERANCE, EPS_MIN_NATS, GateMetrics, SanitizerSettings, Verdict,
-    evaluate_gate, row_jsd,
+    CATASTROPHIC_JS_CAP, CalibrationBaseline, DEFAULT_TOLERANCE, EPS_MIN_NATS, GateMetrics,
+    GateTally, SanitizerSettings, Verdict, evaluate_gate, row_jsd,
 };
 use super::poison::{
     POISON_BYTES, POISON_WORD, PoisonTampering, build_poison_layout, verify_poison_slice,
 };
 use super::progress::Progress;
-use super::published::Identity;
+use super::published::{Identity, kernel_digest_of, options_digest_of};
 use super::replay::{
     BatchLimits, CalibratedPlan, FOLLOWUP_DECODE_STEPS, ReplayBatch, ReplayFilter, ReplayKind,
-    ReplayPlan, ReplayRing, ReplayRow, ReplayShape, StepOutputs, batch_digest, candidate_buckets,
-    is_verbatim_row_prefix, select_fitting_batch, shrink_prefix_caps, shrink_row_counts,
-    trim_row_to_cap,
+    ReplayPlan, ReplayRing, ReplayRow, ReplayShape, StepOutputs, SuiteOutputs, batch_digest,
+    candidate_buckets, is_verbatim_row_prefix, select_fitting_batch, shrink_prefix_caps,
+    shrink_row_counts, trim_row_to_cap,
 };
 use super::worker::{
-    ReplaySide, merge_calibration_baselines, resolve_publish_calibration,
-    run_calibrated_verification, run_lazy_calibrated_verification,
+    HostGpuCandidate, PlacementPlan, ReplaySide, calibrate_from_halves, choose_sanitizer_devices,
+    evaluate_candidate_tally, merge_calibration_baselines, project_forced_for_half,
+    reserve_outside, resolve_publish_baseline, run_replay_steps,
 };
 use super::*;
 
@@ -279,6 +280,51 @@ impl ReplaySide for SimulatedModel {
     }
 }
 
+/// Drives `GoldenRef`'s `B/2 + B/2` self-calibration through the real production helpers
+/// ([`project_forced_for_half`], [`run_replay_steps`], and [`calibrate_from_halves`]).
+fn drive_b2_calibration<G: ReplaySide>(
+    golden: &mut G,
+    golden_full: Option<&SuiteOutputs>,
+    plan: &CalibratedPlan,
+) -> Result<CalibrationBaseline> {
+    let mut halves = Vec::with_capacity(plan.halves.len());
+    for half in &plan.halves {
+        let forced = golden_full.map(|full| project_forced_for_half(&plan.full, half, full));
+        halves.push(run_replay_steps(golden, half, forced.as_ref())?);
+    }
+    Ok(calibrate_from_halves(plan, &[golden_full], &[halves]).into_calibration())
+}
+
+/// Drives candidate verification strictly through production [`run_replay_steps`], [`GateTally`],
+/// and [`evaluate_candidate_tally`] (no duplicated `#[cfg(test)]` verification pipeline).
+fn drive_candidate_verification<G: ReplaySide, C: ReplaySide>(
+    golden: &mut G,
+    candidate: &mut C,
+    plan: &CalibratedPlan,
+    tolerance: f64,
+) -> Result<(GateMetrics, Verdict, bool)> {
+    let golden_full = run_replay_steps(golden, &plan.full, None)?;
+    let cand_full = run_replay_steps(candidate, &plan.full, golden_full.as_ref())?;
+    let mut tally = GateTally::of(&plan.full, &[golden_full.as_ref()], &[cand_full]);
+    tally.record_poison(candidate.verify_poison()?);
+    evaluate_candidate_tally(tally, tolerance, || {
+        drive_b2_calibration(golden, golden_full.as_ref(), plan)
+    })
+}
+
+/// Drives `GoldenRef` publish calibration strictly through production [`resolve_publish_baseline`].
+fn drive_publish_calibration<G: ReplaySide>(
+    golden: &mut G,
+    golden_full: Option<&SuiteOutputs>,
+    plan: &CalibratedPlan,
+    in_session: CalibrationBaseline,
+    published_existing: Option<CalibrationBaseline>,
+) -> Result<(CalibrationBaseline, bool)> {
+    resolve_publish_baseline(in_session, published_existing, || {
+        drive_b2_calibration(golden, golden_full, plan)
+    })
+}
+
 // =========================================================================
 // 1. ReplayBuffer & Real-Traffic Plan Construction
 // =========================================================================
@@ -461,8 +507,9 @@ fn oob_write_to_bystander_poison_block_is_refused_with_exact_offset() {
     let mut candidate = golden.clone();
     candidate.oob_tamper = true;
 
-    let (metrics, verdict) =
-        run_calibrated_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE).unwrap();
+    let (metrics, verdict, _) =
+        drive_candidate_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE)
+            .unwrap();
     assert!(metrics.d_max < 1e-12);
     assert_eq!(metrics.poison_tampered_bytes, 2);
     let tampering = metrics
@@ -488,8 +535,9 @@ fn uninitialized_poison_nan_read_is_refused_by_finite_logits_gate() {
     let mut candidate = SimulatedModel::new(16);
     candidate.read_poison_nan = true;
 
-    let (metrics, verdict) =
-        run_calibrated_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE).unwrap();
+    let (metrics, verdict, _) =
+        drive_candidate_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE)
+            .unwrap();
     assert!(metrics.non_finite_rows > 0);
     assert!(
         matches!(verdict, Verdict::Refused(ref reason) if reason.contains("non-finite")),
@@ -515,8 +563,9 @@ fn batch_cross_talk_is_caught_by_self_calibrated_numeric_gate() {
     let mut candidate = golden.clone();
     candidate.cross_talk = 0.8;
 
-    let (metrics, verdict) =
-        run_calibrated_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE).unwrap();
+    let (metrics, verdict, _) =
+        drive_candidate_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE)
+            .unwrap();
     assert!(metrics.eps_nat_max > 0.0);
     assert!(metrics.d_max > metrics.max_bound);
     assert!(
@@ -541,8 +590,8 @@ fn ten_generation_cumulative_drift_is_caught_against_pinned_gen0() {
         let mut candidate = golden.clone();
         candidate.drift_logit = 0.045 * (generation as f32);
 
-        let (metrics, verdict) =
-            run_calibrated_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE)
+        let (metrics, verdict, _) =
+            drive_candidate_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE)
                 .unwrap();
 
         if matches!(verdict, Verdict::Refused(_)) {
@@ -582,8 +631,9 @@ fn order_and_fusion_equivalence_passes_within_self_calibrated_bound() {
     let mut candidate = golden.clone();
     candidate.drift_logit = 0.015;
 
-    let (metrics, verdict) =
-        run_calibrated_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE).unwrap();
+    let (metrics, verdict, _) =
+        drive_candidate_verification(&mut golden, &mut candidate, &plan, DEFAULT_TOLERANCE)
+            .unwrap();
     assert!(
         metrics.d_max > 0.0,
         "fusion perturbation should be non-zero"
@@ -987,7 +1037,7 @@ fn verify_fails_fast_when_no_real_batches_exist_and_close_fences_spawn() {
     // Empty batches fail fast instead of blocking for `sanitizer.timeout`.
     let began = Instant::now();
     let err = sandbox
-        .verify(1, gen0.clone(), Vec::new(), Duration::from_secs(10))
+        .verify(1, gen0.clone(), Vec::new())
         .expect_err("empty batches must fail fast");
     assert!(
         err.to_string().contains("zero real batches"),
@@ -998,11 +1048,11 @@ fn verify_fails_fast_when_no_real_batches_exist_and_close_fences_spawn() {
         "empty-batch refusal must not wait on a placeholder timeout"
     );
 
-    // Once `close()` sets the closing fence, a racing spawn is refused before spawning a child.
+    // Once `close()` sets the closing fence, a racing spawn is refused before spawning a worker.
     sandbox.close();
     assert!(service::lock(&sandbox.core).closing);
     let err = sandbox
-        .verify(2, gen0, Vec::new(), Duration::from_secs(1))
+        .verify(2, gen0, Vec::new())
         .expect_err("closed sanitizer must refuse new verification runs");
     assert!(
         err.to_string().contains("cannot start"),
@@ -1029,6 +1079,8 @@ fn cross_host_group_relays_shutdown_cleanly_without_triggering_abrupt_lost() {
     let progress = Arc::new(Progress::default());
     let progress_member = Arc::clone(&progress);
     let endpoint_member = endpoint.clone();
+    let member_cancel = Arc::new(CancelSignal::default());
+    let leader_cancel = Arc::new(CancelSignal::default());
     let member_thread = std::thread::spawn(move || {
         let (member, requests) = Member::connect(
             &endpoint_member,
@@ -1036,9 +1088,10 @@ fn cross_host_group_relays_shutdown_cleanly_without_triggering_abrupt_lost() {
             Instant::now() + Duration::from_secs(5),
             &progress_member,
             &member_lost,
+            &member_cancel,
         )
         .expect("member connects to leader");
-        let peers = Peers::Member(member);
+        let peers = Peers::member(member, Arc::clone(&member_cancel));
         // Collective agreement across leader + member.
         let sum = peers
             .agree(4_usize, |parts| parts.into_iter().sum::<usize>())
@@ -1055,10 +1108,11 @@ fn cross_host_group_relays_shutdown_cleanly_without_triggering_abrupt_lost() {
             (1, 1),
             Instant::now() + Duration::from_secs(5),
             &leader_lost,
+            &leader_cancel,
         )
         .expect("leader accepts member"),
     );
-    let peers = Peers::Leader(Arc::clone(&leader));
+    let peers = Peers::leader(Arc::clone(&leader), Arc::clone(&leader_cancel));
     let sum = peers
         .agree(4_usize, |parts| parts.into_iter().sum::<usize>())
         .unwrap();
@@ -1080,6 +1134,11 @@ fn published_identity_detects_checkpoint_format_batch_and_layout_changes() {
         format: "auto:BF16".to_owned(),
         batch_digest: [1; 32],
         layout: "tp4".to_owned(),
+        weights_digest: [5; 32],
+        config_digest: [6; 32],
+        build_digest: [7; 32],
+        kernel_digest: [11; 32],
+        options_digest: [22; 32],
     };
     assert!(base.uncompared(&base, 1).is_none());
     assert!(base.reordered(&base, 1).is_none());
@@ -1113,109 +1172,6 @@ fn published_identity_detects_checkpoint_format_batch_and_layout_changes() {
 }
 
 #[test]
-fn ipc_protocol_frame_roundtrip_handles_diagnose_verify_and_orderly_shutdown() {
-    let (mut parent, mut child) = UnixStream::pair().unwrap();
-    let seen_shutdown = Arc::new(AtomicBool::new(false));
-    let seen_diagnose = Arc::new(AtomicUsize::new(0));
-
-    let shutdown_flag = Arc::clone(&seen_shutdown);
-    let diag_count = Arc::clone(&seen_diagnose);
-    let worker = std::thread::spawn(move || {
-        write_frame(
-            &mut child,
-            &SanitizerFrame::Loaded {
-                init_ms: 5,
-                ranks: 2,
-            },
-        )
-        .unwrap();
-        write_frame(&mut child, &SanitizerFrame::Ready { suite_ms: 12 }).unwrap();
-        loop {
-            match read_frame::<SanitizerRequest>(&mut child).unwrap() {
-                SanitizerRequest::Diagnose => {
-                    diag_count.fetch_add(1, Ordering::SeqCst);
-                    write_frame(
-                        &mut child,
-                        &SanitizerFrame::Diagnosis {
-                            standings: Vec::new(),
-                            silent: Vec::new(),
-                        },
-                    )
-                    .unwrap();
-                }
-                SanitizerRequest::Verify { .. } => {
-                    write_frame(&mut child, &SanitizerFrame::Executing).unwrap();
-                    write_frame(
-                        &mut child,
-                        &SanitizerFrame::Verified(Box::new(VerifyOutcome {
-                            metrics: GateMetrics::default(),
-                            operator: None,
-                            verdict: Verdict::Admitted,
-                            chosen: vec![1, 2],
-                            candidates: vec![vec![1], vec![2]],
-                            baseline_chosen: vec![1, 2],
-                            baseline_candidates: vec![vec![1], vec![2]],
-                            forward_ms: 4,
-                            opens: 1,
-                        })),
-                    )
-                    .unwrap();
-                }
-                SanitizerRequest::Shutdown => {
-                    shutdown_flag.store(true, Ordering::SeqCst);
-                    write_frame(&mut child, &SanitizerFrame::Ack).unwrap();
-                    break;
-                }
-                other => panic!("unexpected request: {other:?}"),
-            }
-        }
-    });
-
-    assert!(matches!(
-        read_frame_within::<SanitizerFrame>(&mut parent, Duration::from_secs(2)).unwrap(),
-        SanitizerFrame::Loaded { ranks: 2, .. }
-    ));
-    assert!(matches!(
-        read_frame_within::<SanitizerFrame>(&mut parent, Duration::from_secs(2)).unwrap(),
-        SanitizerFrame::Ready { .. }
-    ));
-
-    write_frame(&mut parent, &SanitizerRequest::Diagnose).unwrap();
-    assert!(matches!(
-        read_frame_within::<SanitizerFrame>(&mut parent, Duration::from_secs(2)).unwrap(),
-        SanitizerFrame::Diagnosis { .. }
-    ));
-
-    write_frame(
-        &mut parent,
-        &SanitizerRequest::Verify {
-            generation: 2,
-            stated: Box::new(default_graph_options()),
-            golden: Box::new(default_graph_options()),
-            tolerance: DEFAULT_TOLERANCE,
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        read_frame_within::<SanitizerFrame>(&mut parent, Duration::from_secs(2)).unwrap(),
-        SanitizerFrame::Executing
-    ));
-    assert!(matches!(
-        read_frame_within::<SanitizerFrame>(&mut parent, Duration::from_secs(2)).unwrap(),
-        SanitizerFrame::Verified(outcome) if outcome.verdict == Verdict::Admitted
-    ));
-
-    write_frame(&mut parent, &SanitizerRequest::Shutdown).unwrap();
-    assert!(matches!(
-        read_frame_within::<SanitizerFrame>(&mut parent, Duration::from_secs(2)).unwrap(),
-        SanitizerFrame::Ack
-    ));
-    worker.join().unwrap();
-    assert!(seen_shutdown.load(Ordering::SeqCst));
-    assert_eq!(seen_diagnose.load(Ordering::SeqCst), 1);
-}
-
-#[test]
 fn compact_binary_reference_round_trips_and_rejects_corrupt_frames() {
     use super::numeric_gate::CalibrationBaseline;
     use super::published::{decode_published, encode_published};
@@ -1227,6 +1183,11 @@ fn compact_binary_reference_round_trips_and_rejects_corrupt_frames() {
         format: "auto:BFloat16".into(),
         batch_digest: [7; 32],
         layout: "Model [text tp4 pp1 Local None]".into(),
+        weights_digest: [1; 32],
+        config_digest: [2; 32],
+        build_digest: [5; 32],
+        kernel_digest: [3; 32],
+        options_digest: [4; 32],
     };
     let calibration = CalibrationBaseline {
         eps_nat_max: 0.004982,
@@ -1309,6 +1270,11 @@ fn same_logits_epoch_chain_preserves_each_epochs_reference_after_retirement() {
         format: "auto:BFloat16".into(),
         batch_digest: [3; 32],
         layout: "Model [text tp4 pp1 Local None]".into(),
+        weights_digest: [0; 32],
+        config_digest: [0; 32],
+        build_digest: [0; 32],
+        kernel_digest: [0; 32],
+        options_digest: [0; 32],
     };
     let calibration = CalibrationBaseline {
         eps_nat_max: 0.002,
@@ -1395,6 +1361,11 @@ fn multi_replica_same_and_cross_epoch_reads_preserve_published_reference() {
         format: "auto:BFloat16".into(),
         batch_digest: [9; 32],
         layout: "Model [model tp2 pp1 Local None]".into(),
+        weights_digest: [0; 32],
+        config_digest: [0; 32],
+        build_digest: [0; 32],
+        kernel_digest: [0; 32],
+        options_digest: [0; 32],
     };
     let calibration = CalibrationBaseline {
         eps_nat_max: 0.004,
@@ -1670,7 +1641,7 @@ fn lazy_b2_skips_only_on_exact_zero_match_and_runs_full_calibration_on_divergenc
     golden.batch_jitter = 0.03;
     let mut identical = golden.clone();
     let (metrics, verdict, ran) =
-        run_lazy_calibrated_verification(&mut golden, &mut identical, &plan, DEFAULT_TOLERANCE)
+        drive_candidate_verification(&mut golden, &mut identical, &plan, DEFAULT_TOLERANCE)
             .unwrap();
     assert!(!ran, "exact zero match must skip redundant B/2 passes");
     assert_eq!(verdict, Verdict::Admitted);
@@ -1685,8 +1656,7 @@ fn lazy_b2_skips_only_on_exact_zero_match_and_runs_full_calibration_on_divergenc
     let mut oob = golden_oob.clone();
     oob.oob_tamper = true;
     let (metrics, verdict, _) =
-        run_lazy_calibrated_verification(&mut golden_oob, &mut oob, &plan, DEFAULT_TOLERANCE)
-            .unwrap();
+        drive_candidate_verification(&mut golden_oob, &mut oob, &plan, DEFAULT_TOLERANCE).unwrap();
     assert!(
         matches!(verdict, Verdict::Refused(_)),
         "PoisonPool tampering must be refused even when logits match bitwise"
@@ -1700,7 +1670,7 @@ fn lazy_b2_skips_only_on_exact_zero_match_and_runs_full_calibration_on_divergenc
     let mut benign = golden_ok.clone();
     benign.drift_logit = 0.05;
     let (metrics_ok, verdict_ok, ran_ok) =
-        run_lazy_calibrated_verification(&mut golden_ok, &mut benign, &plan, DEFAULT_TOLERANCE)
+        drive_candidate_verification(&mut golden_ok, &mut benign, &plan, DEFAULT_TOLERANCE)
             .unwrap();
     assert!(ran_ok, "non-zero d_max must trigger full B/2 calibration");
     assert!(metrics_ok.d_max > 0.0);
@@ -1712,7 +1682,7 @@ fn lazy_b2_skips_only_on_exact_zero_match_and_runs_full_calibration_on_divergenc
     let mut broken = golden_bad.clone();
     broken.drift_logit = 0.60;
     let (metrics_bad, verdict_bad, ran_bad) =
-        run_lazy_calibrated_verification(&mut golden_bad, &mut broken, &plan, DEFAULT_TOLERANCE)
+        drive_candidate_verification(&mut golden_bad, &mut broken, &plan, DEFAULT_TOLERANCE)
             .unwrap();
     assert!(ran_bad, "diverging candidate must run full B/2 calibration");
     assert!(metrics_bad.d_max > metrics_bad.max_bound);
@@ -1991,7 +1961,7 @@ fn publish_calibration_never_emits_zero_baseline_and_reuses_existing_calibrated_
     // 1. Regression for Defect H-1 (`Uncompared` rebuild / `PublishReference` / Gen 0 `exact_zero`
     //    with no prior calibrated publication): must run `B/2` self-calibration before publishing
     //    so `HSB1` never records `rows == 0` (`eps_nat_max = 0.0, eps_nat_mean = 0.0`).
-    let (calibrated, ran) = resolve_publish_calibration(
+    let (calibrated, ran) = drive_publish_calibration(
         &mut golden,
         golden_full.as_ref(),
         &plan,
@@ -2010,12 +1980,12 @@ fn publish_calibration_never_emits_zero_baseline_and_reuses_existing_calibrated_
     // 2. When an in-session baseline or matching published epoch baseline already has `rows > 0`,
     //    reuse it without running redundant `B/2` passes.
     let (reused_in_session, ran_in_session) =
-        resolve_publish_calibration(&mut golden, golden_full.as_ref(), &plan, calibrated, None)
+        drive_publish_calibration(&mut golden, golden_full.as_ref(), &plan, calibrated, None)
             .unwrap();
     assert!(!ran_in_session);
     assert_eq!(reused_in_session, calibrated);
 
-    let (reused_published, ran_published) = resolve_publish_calibration(
+    let (reused_published, ran_published) = drive_publish_calibration(
         &mut golden,
         golden_full.as_ref(),
         &plan,
@@ -2058,6 +2028,7 @@ fn publish_calibration_never_emits_zero_baseline_and_reuses_existing_calibrated_
             l_inf: 0.0,
             l1_mean: 0.0,
             rows: cal.rows,
+            expected_rows: cal.rows,
             flips: 0,
             draft_mismatches: 0,
             diverged_rows: 0,
@@ -2951,6 +2922,11 @@ fn published_layout_distinguishes_expert_parallel_and_expert_union_topologies() 
             format: "auto:BF16".to_owned(),
             batch_digest: [7; 32],
             layout: super::published::layout(&cfg),
+            weights_digest: [0; 32],
+            config_digest: [0; 32],
+            build_digest: [0; 32],
+            kernel_digest: [0; 32],
+            options_digest: [0; 32],
         }
     };
 
@@ -2996,148 +2972,211 @@ fn published_layout_distinguishes_expert_parallel_and_expert_union_topologies() 
 }
 
 #[test]
-fn child_gate_blocks_post_reap_kill_and_orderly_shutdown_reaps_cleanly() {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::process::CommandExt as _;
-    use std::process::{Command, Stdio};
+fn idle_gpu_offload_selects_disjoint_free_gpus_and_falls_back_to_colocated_when_scarce() {
+    let limit = 2u64 << 30;
+    let gpus = vec![
+        HostGpuCandidate {
+            index: 0,
+            free_bytes: 120 << 30,
+            active_processes: 1,
+        },
+        HostGpuCandidate {
+            index: 1,
+            free_bytes: 120 << 30,
+            active_processes: 1,
+        },
+        HostGpuCandidate {
+            index: 2,
+            free_bytes: 180 << 30,
+            active_processes: 0,
+        },
+        HostGpuCandidate {
+            index: 3,
+            free_bytes: 180 << 30,
+            active_processes: 0,
+        },
+    ];
 
-    let spawn_state = |script: &str, piped_stdin: bool| {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(script)
-            .stdin(if piped_stdin {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the test child in its own
-        // process group so `kill_group(-pid, ...)` cannot affect the test runner.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+    // TP2 serving on [0, 1] with idle [2, 3] meeting `memory_limit` offloads cleanly to [2, 3].
+    assert_eq!(
+        choose_sanitizer_devices(&[0, 1], &gpus, limit),
+        PlacementPlan {
+            devices: vec![2, 3],
+            offloaded: true,
         }
-        let child = cmd.spawn().expect("spawn test child");
-        let pid = child.id() as i32;
-        let (ipc, _peer) = UnixStream::pair().unwrap();
-        let (life, _life_peer) = UnixStream::pair().unwrap();
-        let gate = Arc::new(super::ChildGate::new(pid));
-        let state = super::ChildState {
-            handle: super::ChildHandle::Leader {
-                child,
-                ipc,
-                members: None,
-            },
-            pid,
-            gate: Arc::clone(&gate),
-            _lifeline: OwnedFd::from(life),
-            stderr: Arc::new(Mutex::new(std::collections::VecDeque::new())),
-            section: None,
-            turnstile: None,
-        };
-        (state, gate)
-    };
+    );
 
-    // 1. A child that exits cleanly finishes orderly_shutdown promptly and marks the gate reaped,
-    // after which `kill_if_alive` is a strict no-op (preventing PID-reuse kills).
-    let (mut quick, quick_gate) = spawn_state("exit 0", false);
-    quick.orderly_shutdown(Duration::from_secs(2));
-    assert!(quick_gate.is_reaped());
-    assert!(super::child_exited_nowait(quick.pid));
-    quick_gate.kill_if_alive(None);
+    // TP4 serving on [0, 1, 2, 3] has zero disjoint idle GPUs -> stays colocated in-process.
+    assert_eq!(
+        choose_sanitizer_devices(&[0, 1, 2, 3], &gpus, limit),
+        PlacementPlan {
+            devices: vec![0, 1, 2, 3],
+            offloaded: false,
+        }
+    );
 
-    // 2. An unresponsive child blocked on an open stdin pipe that ignores SIGTERM is escalated and
-    // reaped once the timeout elapses, leaving the gate marked reaped and zero zombie behind.
-    let (mut stuck, stuck_gate) = spawn_state("trap '' TERM; exec cat", true);
-    stuck.orderly_shutdown(Duration::from_millis(50));
-    assert!(stuck_gate.is_reaped());
-    assert!(super::child_exited_nowait(stuck.pid));
-    stuck_gate.kill_if_alive(None);
+    // Busy or VRAM-tight idle GPU is rejected; stays colocated rather than risking OOM.
+    let tight = vec![
+        HostGpuCandidate {
+            index: 0,
+            free_bytes: 120 << 30,
+            active_processes: 1,
+        },
+        HostGpuCandidate {
+            index: 1,
+            free_bytes: limit - 1,
+            active_processes: 0,
+        },
+        HostGpuCandidate {
+            index: 2,
+            free_bytes: 180 << 30,
+            active_processes: 1,
+        },
+    ];
+    assert_eq!(
+        choose_sanitizer_devices(&[0], &tight, limit),
+        PlacementPlan {
+            devices: vec![0],
+            offloaded: false,
+        }
+    );
 }
 
-/// Consolidation 4 (`HANDOFF.md:611`):
-/// Peer-host sanitizer members share `ChildState` and `ChildGate` (`ChildHandle::Member`):
-/// - A member child that exits cleanly is reaped by the shared background reaper thread, marks
-///   `ChildGate` reaped, and wakes `orderly_shutdown` via condvar without escalating to kill.
-/// - An unresponsive member child ignoring SIGTERM escalates through `ChildGate::wait_reaped_or_kill`
-///   once the timeout elapses, is reaped cleanly with zero zombie, and blocks post-reap kills.
-/// - Dropping a live member `ChildState` without explicit shutdown still kills and reaps cleanly.
 #[test]
-fn member_child_state_reaps_cleanly_on_exit_and_escalates_on_timeout() {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::process::CommandExt as _;
-    use std::process::{Command, Stdio};
+fn isomorphic_fingerprints_skip_identical_updates_and_never_skip_divergent_or_zero_digests() {
+    let mut entries_a = BTreeSet::new();
+    entries_a.insert("launch:rmsnorm:k1".to_owned());
+    entries_a.insert("module:abc".to_owned());
+    let mut entries_b = entries_a.clone();
+    entries_b.insert("module:def".to_owned());
 
-    let spawn_member = |instance: u64, script: &str, piped_stdin: bool| {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(script)
-            .stdin(if piped_stdin {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the test child in its own
-        // process group so `kill_group(-pid, ...)` cannot affect the test runner.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = cmd.spawn().expect("spawn test member child");
-        let pid = child.id() as i32;
-        let (life, _life_peer) = UnixStream::pair().unwrap();
-        let gate = Arc::new(super::ChildGate::new(pid));
-        let reaper = super::spawn_member_reaper(child, pid, instance, Arc::clone(&gate), None)
-            .expect("spawn member reaper");
-        let state = super::ChildState {
-            handle: super::ChildHandle::Member {
-                instance,
-                reaper: Some(reaper),
-            },
-            pid,
-            gate: Arc::clone(&gate),
-            _lifeline: OwnedFd::from(life),
-            stderr: Arc::new(Mutex::new(std::collections::VecDeque::new())),
-            section: None,
-            turnstile: None,
-        };
-        (state, gate)
+    let k_a = kernel_digest_of(&entries_a);
+    let k_b = kernel_digest_of(&entries_b);
+    assert_ne!(k_a, [0; 32]);
+    assert_ne!(k_a, k_b);
+    assert_eq!(kernel_digest_of(&BTreeSet::new()), [0; 32]);
+
+    // Bare unpopulated GraphOptions produce [0; 32] (never skip verification).
+    let mut bare = default_graph_options();
+    bare.builtins.digest.clear();
+    bare.builtins.kernels.clear();
+    bare.package = None;
+    assert_eq!(options_digest_of(&bare), [0; 32]);
+
+    // Populated builtins digest changes when code/drafting changes, ignores cuda_graph/max_logprobs.
+    let mut gen0 = default_graph_options();
+    gen0.builtins.digest = "a".repeat(64);
+    gen0.max_logprobs = 4;
+    let mut runtime_only = gen0.clone();
+    runtime_only.max_logprobs = 16;
+    assert_eq!(options_digest_of(&gen0), options_digest_of(&runtime_only));
+
+    let mut kernel_edited = gen0.clone();
+    kernel_edited
+        .builtins
+        .kernels
+        .entry("hlse".to_owned())
+        .or_default()
+        .insert("rmsnorm.cu".to_owned(), "b".repeat(64));
+    assert_ne!(options_digest_of(&gen0), options_digest_of(&kernel_edited));
+
+    let base = Identity {
+        checkpoint: "/models/qwen36".to_owned(),
+        format: "auto:BF16".to_owned(),
+        batch_digest: [1; 32],
+        layout: "tp4".to_owned(),
+        weights_digest: [8; 32],
+        config_digest: [9; 32],
+        build_digest: [10; 32],
+        kernel_digest: k_a,
+        options_digest: options_digest_of(&gen0),
     };
+    assert!(base.isomorphic_to(&base));
+    assert!(!base.isomorphic_to(&Identity {
+        layout: "tp8".to_owned(),
+        ..base.clone()
+    }));
+    assert!(!base.isomorphic_to(&Identity {
+        kernel_digest: k_b,
+        ..base.clone()
+    }));
+    assert!(!base.isomorphic_to(&Identity {
+        kernel_digest: [0; 32],
+        ..base.clone()
+    }));
+    assert!(!base.isomorphic_to(&Identity {
+        options_digest: [0; 32],
+        ..base.clone()
+    }));
 
-    // 1. Clean exit wakes `orderly_shutdown` via condvar and marks the shared `ChildGate` reaped.
-    let (mut quick, quick_gate) = spawn_member(7, "exit 0", false);
-    assert_eq!(quick.member_instance(), Some(7));
-    quick.orderly_shutdown(Duration::from_secs(2));
-    assert!(quick_gate.is_reaped());
-    assert!(super::child_exited_nowait(quick.pid));
-    quick_gate.kill_if_alive(None);
+    // End-to-end Tier 1 same-epoch isomorphic skip on `Sanitizer::verify` returns `Admitted` in
+    // `< 5 ms` with zero GPU session spawn when only non-numerical options changed.
+    let launch = testkit::serving::launch();
+    let storage = StorageLaunch {
+        socket: "/tmp/unused-iso-test.sock".to_owned(),
+        deployment: "iso-test".to_owned(),
+        claim: [0; 16],
+        tcp: None,
+        peers: Vec::new(),
+        epoch: 1,
+        standby: false,
+        standby_storage: StandbyStorage::Auto,
+    };
+    let sanitizer = Sanitizer::spawn(launch, storage, gen0.clone(), None);
+    let batch = sample_multi_row_batch(1, 2);
+    let began = Instant::now();
+    let outcome = sanitizer
+        .verify(1, runtime_only, vec![batch])
+        .expect("isomorphic same-epoch update skips GPU replay cleanly");
+    assert_eq!(outcome.verdict, Verdict::Admitted);
+    assert_eq!(outcome.forward_ms, 0);
+    assert!(
+        began.elapsed() < Duration::from_millis(50),
+        "isomorphic skip must complete immediately, took {:?}",
+        began.elapsed()
+    );
+}
 
-    // 2. Unresponsive member ignoring SIGTERM escalates on timeout and reaps without zombie.
-    let (mut stuck, stuck_gate) = spawn_member(8, "trap '' TERM; exec cat", true);
-    assert_eq!(stuck.member_instance(), Some(8));
-    stuck.orderly_shutdown(Duration::from_millis(50));
-    assert!(stuck_gate.is_reaped());
-    assert!(super::child_exited_nowait(stuck.pid));
-    stuck_gate.kill_if_alive(None);
+#[test]
+fn pre_published_sanitizer_hold_returns_immediately_and_reserve_outside_fast_fails_over_limit() {
+    let launch = testkit::serving::launch();
+    let storage = StorageLaunch {
+        socket: "/tmp/unused-prepub-test.sock".to_owned(),
+        deployment: "prepub-test".to_owned(),
+        claim: [0; 16],
+        tcp: None,
+        peers: Vec::new(),
+        epoch: 1,
+        standby: false,
+        standby_storage: StandbyStorage::Auto,
+    };
+    let gen0 = default_graph_options();
+    let sanitizer = Sanitizer::spawn(launch, storage, gen0, None);
+    sanitizer.mark_published_for_test();
+    assert!(sanitizer.has_published());
 
-    // 3. Dropping a live member `ChildState` tears it down and reaps cleanly via `Drop`.
-    let (dropped, dropped_gate) = spawn_member(9, "trap '' TERM; exec cat", true);
-    let dropped_pid = dropped.pid;
-    drop(dropped);
-    assert!(dropped_gate.is_reaped());
-    assert!(super::child_exited_nowait(dropped_pid));
-    dropped_gate.kill_if_alive(None);
+    // Once steady-state pre-publish completed, `hold()` skips GPU publishing and completes in < 5ms.
+    let batch = sample_multi_row_batch(7, 2);
+    let began = Instant::now();
+    sanitizer.hold(vec![batch]);
+    assert!(
+        began.elapsed() < Duration::from_millis(50),
+        "hold() after steady-state GoldenRef pre-publish must return immediately, took {:?}",
+        began.elapsed()
+    );
+    sanitizer.release_hold();
+
+    // `#2036` root fix: requesting `bytes > memory_limit` fails fast locally before any Storage
+    // Server RPC or admission wait queue.
+    let limit = 2u64 << 30;
+    let err = reserve_outside(None, platform::DeviceId(0), limit + 1, limit)
+        .expect_err("over-limit reservation must fail fast");
+    assert!(
+        err.to_string().contains("exceeds configured"),
+        "unexpected error: {err:#}"
+    );
+    reserve_outside(None, platform::DeviceId(0), limit, limit)
+        .expect("exact-limit reservation succeeds");
 }
 
 /// Cross-epoch replay comparing a predecessor captured at `chunked_prefill_size = 1024`
@@ -3459,4 +3498,461 @@ fn sanitizer_and_member_specs_adopt_tuned_chunked_prefill_size() {
         member.launch_config().scheduler.chunked_prefill_size,
         NonZeroUsize::new(512)
     );
+}
+
+#[test]
+fn storage_read_error_fails_golden_ref_instead_of_downgrading_to_uncompared() {
+    // 1. Corrupt or truncated `HSB1` payloads must error explicitly.
+    assert!(published::decode_published(b"HSB1\x01\x00").is_err());
+    assert!(published::decode_published(b"BAD!payload").is_err());
+
+    // 2. Storage/I/O error reading a predecessor's `GoldenRef` in `Sanitizer::succeed` MUST fail
+    //    the update (`Err`), never downgrade to `Ok(Succession::Uncompared(..))`.
+    let launch = testkit::serving::launch();
+    let storage = crate::storage::client::StorageLaunch {
+        socket: "/tmp/hlse-nonexistent-sanitizer-storage-test.sock".to_owned(),
+        deployment: launch.deployment.clone(),
+        claim: [0; 16],
+        tcp: None,
+        peers: Vec::new(),
+        epoch: launch.epoch + 1,
+        standby: false,
+        standby_storage: StandbyStorage::Auto,
+    };
+    let sanitizer = Sanitizer::for_start(
+        launch.clone(),
+        storage,
+        default_graph_options(),
+        None,
+        StartKind::EpochTarget {
+            early_eligible: false,
+            comparison_required: true,
+        },
+    );
+    sanitizer.weights_published();
+    let err = sanitizer
+        .succeed(launch.epoch)
+        .expect_err("storage I/O failure reading predecessor GoldenRef must fail succeed()");
+    assert!(
+        format!("{err:#}").contains("published Gen 0 reference"),
+        "expected published Gen 0 reference read error, got: {err:#}"
+    );
+}
+
+#[test]
+fn incomplete_replay_coverage_and_zero_row_calibration_are_refused() {
+    let shape = test_shape(4);
+    let batch = sample_multi_row_batch(1080, 4);
+    let plan = CalibratedPlan::build(&batch, &shape, 16).unwrap();
+
+    let mut golden = SimulatedModel::new(16);
+    let ref_out = run_replay_steps(&mut golden, &plan.full, None)
+        .unwrap()
+        .expect("golden replay outputs");
+    let valid_cal = CalibrationBaseline {
+        eps_nat_max: 0.01,
+        eps_nat_mean: 0.005,
+        rows: 16,
+        non_finite_rows: 0,
+    };
+
+    // 1. Missing candidate output on one rank `(Some, None)` MUST NOT admit on the remaining rank.
+    let missing_rank = GateTally::of_refs(
+        &plan.full,
+        &[Some(&ref_out), Some(&ref_out)],
+        &[Some(&ref_out), None],
+    );
+    assert!(missing_rank.suite_mismatch);
+    assert!(!missing_rank.is_exact_zero_match(false));
+    let missing_metrics = missing_rank.into_metrics(valid_cal, DEFAULT_TOLERANCE);
+    assert!(missing_metrics.d_max.is_nan());
+    assert!(matches!(
+        evaluate_gate(&missing_metrics, DEFAULT_TOLERANCE),
+        Verdict::Refused(_)
+    ));
+
+    // 2. Rank-count mismatch (`2` vs `1`) must be marked `suite_mismatch` and refused.
+    let rank_mismatch = GateTally::of_refs(
+        &plan.full,
+        &[Some(&ref_out), Some(&ref_out)],
+        &[Some(&ref_out)],
+    );
+    assert!(rank_mismatch.suite_mismatch);
+    let mismatch_metrics = rank_mismatch.into_metrics(valid_cal, DEFAULT_TOLERANCE);
+    assert!(matches!(
+        evaluate_gate(&mismatch_metrics, DEFAULT_TOLERANCE),
+        Verdict::Refused(_)
+    ));
+
+    // 3. Truncated scored step rows (`next.rows < expected_rows`) must fail coverage and refuse.
+    let mut truncated_cand = ref_out.clone();
+    if let Some(step) = truncated_cand.steps.iter_mut().find(|step| step.scored) {
+        step.rows = step.rows.saturating_sub(1);
+        step.chosen.pop();
+        step.logits.truncate(step.rows * 16);
+    }
+    let truncated_tally =
+        GateTally::of_refs(&plan.full, &[Some(&ref_out)], &[Some(&truncated_cand)]);
+    assert!(truncated_tally.suite_mismatch);
+    assert!(!truncated_tally.is_exact_zero_match(false));
+    let truncated_metrics = truncated_tally.into_metrics(valid_cal, DEFAULT_TOLERANCE);
+    assert!(truncated_metrics.d_max.is_nan());
+    assert!(matches!(
+        evaluate_gate(&truncated_metrics, DEFAULT_TOLERANCE),
+        Verdict::Refused(_)
+    ));
+
+    // 4. Zero-row and incomplete calibrations MUST produce `NaN` (never `0.0` noise), survive
+    //    `merge_calibration_baselines`, and be refused by `evaluate_gate`.
+    let zero_cal = GateTally::default().into_calibration();
+    assert_eq!(zero_cal.rows, 0);
+    assert!(zero_cal.eps_nat_max.is_nan());
+    assert!(zero_cal.eps_nat_mean.is_nan());
+
+    let merged_with_nan = merge_calibration_baselines([valid_cal, zero_cal]);
+    assert!(merged_with_nan.eps_nat_max.is_nan());
+    assert!(merged_with_nan.eps_nat_mean.is_nan());
+
+    let exact_tally = GateTally::of_refs(&plan.full, &[Some(&ref_out)], &[Some(&ref_out)]);
+    let bad_cal_metrics = exact_tally.into_metrics(merged_with_nan, DEFAULT_TOLERANCE);
+    assert!(matches!(
+        evaluate_gate(&bad_cal_metrics, DEFAULT_TOLERANCE),
+        Verdict::Refused(ref reason) if reason.contains("self-calibration")
+    ));
+}
+
+/// Verifies P0-4: cross-epoch isomorphic skip (Tier 1 & Tier 2) rejects EVERY weight- and
+/// numerical-config change (`lora_path`, `base`, `locks`, `kv_cache.{dtype,dtypes,block_size}`,
+/// `max_model_len`, `moe.{beside_rows,expert_order}`, `executable`, `builder.read_only_roots`,
+/// `build_digest`), fails closed on `Some(empty_package)` alongside populated `builtins`, and
+/// normalizes checkpoint paths identically across Tier 1 and `Identity`.
+#[test]
+fn cross_epoch_isomorphic_skip_rejects_every_weight_numerical_config_package_and_build_change() {
+    use std::num::{NonZeroU32, NonZeroUsize};
+
+    use proto::config::{ContextKind, Package};
+    use proto::request::PrefixCacheDtype;
+
+    use super::numeric_gate::CalibrationBaseline;
+    use super::published::{
+        Published, build_digest_of, checkpoint_of, config_digest_of, format_of,
+        is_tier1_isomorphic, layout, weights_digest_of,
+    };
+    use super::replay::{StepOutputs, SuiteOutputs, batch_digest};
+
+    let mut cfg = testkit::serving::launch().engine_config;
+    cfg.executable = "hlse-engine-build-v1".to_owned();
+    cfg.model.model = "/models/qwen36".to_owned();
+    cfg.model.max_model_len = 8192;
+
+    let mut golden = default_graph_options();
+    golden.builtins.digest = "a".repeat(64);
+    golden.package = None;
+
+    // 1. Fail-closed `options_digest_of` when `package` is `Some(empty_pkg)` alongside populated
+    //    `builtins`: MUST return `[0; 32]`, NEVER skip verification!
+    let mut with_empty_pkg = golden.clone();
+    with_empty_pkg.package = Some(Package::default());
+    assert_eq!(
+        options_digest_of(&with_empty_pkg),
+        [0; 32],
+        "Some(empty_package) alongside populated builtins must fail closed with [0; 32]"
+    );
+
+    // Populated `package` alongside populated `builtins` produces a distinct non-zero digest.
+    let mut with_pop_pkg = golden.clone();
+    with_pop_pkg.package = Some(Package {
+        directory: "/pkg".to_owned(),
+        digest: "c".repeat(64),
+        kernels: Default::default(),
+    });
+    assert_ne!(options_digest_of(&with_pop_pkg), [0; 32]);
+    assert_ne!(options_digest_of(&with_pop_pkg), options_digest_of(&golden));
+
+    let build = builder::Build::new("toolchain-v1", "sm_100a", "NVIDIA GB200");
+    let build_digest = build_digest_of(&build);
+    assert_ne!(build_digest, [0; 32]);
+    assert_eq!(
+        build_digest_of(&builder::Build::new("", "sm_100a", "NVIDIA GB200")),
+        [0; 32]
+    );
+
+    let batch = sample_multi_row_batch(77, 2);
+    let make_identity =
+        |c: &proto::config::EngineConfig, g: &GraphOptions, bd: [u8; 32]| Identity {
+            checkpoint: checkpoint_of(c),
+            format: format_of(c),
+            batch_digest: batch_digest(&batch),
+            layout: layout(c),
+            weights_digest: weights_digest_of(c),
+            config_digest: config_digest_of(c),
+            build_digest: bd,
+            kernel_digest: [0x42; 32],
+            options_digest: options_digest_of(g),
+        };
+
+    let base_id = make_identity(&cfg, &golden, build_digest);
+    let pred = Published {
+        identity: base_id.clone(),
+        batch: batch.clone(),
+        outputs: SuiteOutputs {
+            steps: vec![StepOutputs {
+                rows: 2,
+                chosen: vec![1, 2],
+                logits: vec![0.1, 0.2],
+                futures: Vec::new(),
+                lengths: Vec::new(),
+                scored: true,
+            }],
+        },
+        calibration: CalibrationBaseline {
+            eps_nat_max: 0.004,
+            eps_nat_mean: 0.001,
+            rows: 8,
+            non_finite_rows: 0,
+        },
+    };
+
+    // Identical config (plus pure capacity / runtime-only knob changes and lexically equivalent
+    // checkpoint path `"/models/qwen36/./"`) MUST pass BOTH Tier 1 and Tier 2.
+    assert!(is_tier1_isomorphic(&cfg, &golden, build_digest, &pred));
+    assert!(base_id.isomorphic_to(&pred.identity));
+
+    let mut capacity_and_path_norm = cfg.clone();
+    capacity_and_path_norm.model.model = "/models/qwen36/./".to_owned();
+    capacity_and_path_norm.mem_fraction_static = 0.72;
+    capacity_and_path_norm.max_running_requests = NonZeroUsize::new(64).unwrap();
+    let mut runtime_golden = golden.clone();
+    runtime_golden.max_logprobs = 12;
+    assert!(is_tier1_isomorphic(
+        &capacity_and_path_norm,
+        &runtime_golden,
+        build_digest,
+        &pred
+    ));
+
+    // Weight-determining changes MUST break BOTH isomorphic skip AND `Identity::uncompared` /
+    // `same_weights` so `GoldenRef` is rebuilt instead of cross-compared or skipped!
+    let mut lora_changed = cfg.clone();
+    lora_changed.model.lora_path = Some("/adapters/student-v2".to_owned());
+    let lora_id = make_identity(&lora_changed, &golden, build_digest);
+    assert!(!is_tier1_isomorphic(
+        &lora_changed,
+        &golden,
+        build_digest,
+        &pred
+    ));
+    assert!(!lora_id.isomorphic_to(&base_id));
+    assert!(!lora_id.same_weights(&base_id));
+    assert!(lora_id.uncompared(&base_id, 1).is_some());
+
+    let mut base_changed = cfg.clone();
+    base_changed.model.base = Some("/models/base-v2".to_owned());
+    let base_mod_id = make_identity(&base_changed, &golden, build_digest);
+    assert!(!is_tier1_isomorphic(
+        &base_changed,
+        &golden,
+        build_digest,
+        &pred
+    ));
+    assert!(!base_mod_id.isomorphic_to(&base_id));
+    assert!(!base_mod_id.same_weights(&base_id));
+    assert!(base_mod_id.uncompared(&base_id, 1).is_some());
+
+    let mut locks_changed = cfg.clone();
+    locks_changed.model.locks.model = Some("hf://org/model@commit-2".to_owned());
+    let locks_id = make_identity(&locks_changed, &golden, build_digest);
+    assert!(!is_tier1_isomorphic(
+        &locks_changed,
+        &golden,
+        build_digest,
+        &pred
+    ));
+    assert!(!locks_id.isomorphic_to(&base_id));
+    assert!(!locks_id.same_weights(&base_id));
+    assert!(locks_id.uncompared(&base_id, 1).is_some());
+
+    // Every numerical-execution config field change MUST break BOTH Tier 1 and Tier 2!
+    type ConfigMutator = fn(&mut proto::config::EngineConfig);
+    let numerical_mutations: [(&str, ConfigMutator); 8] = [
+        ("kv_cache.dtype", |c| {
+            c.kv_cache.dtype = Some(PrefixCacheDtype::Float8E4m3Fn);
+        }),
+        ("kv_cache.dtypes", |c| {
+            c.kv_cache
+                .dtypes
+                .insert(ContextKind::SlidingWindow, PrefixCacheDtype::BFloat16);
+        }),
+        ("kv_cache.block_size", |c| {
+            c.kv_cache.block_size = Some(NonZeroU32::new(32).unwrap());
+        }),
+        ("model.max_model_len", |c| {
+            c.model.max_model_len = 16384;
+        }),
+        ("moe.beside_rows", |c| {
+            c.moe.beside_rows = NonZeroU32::new(512).unwrap();
+        }),
+        ("moe.expert_order", |c| {
+            c.moe
+                .expert_order
+                .insert("layers.0.mlp".to_owned(), vec![1, 0]);
+        }),
+        ("executable", |c| {
+            c.executable = "hlse-engine-build-v2".to_owned();
+        }),
+        ("builder.read_only_roots", |c| {
+            c.builder.read_only_roots.push("/opt/prebuilt-v2".into());
+        }),
+    ];
+    for (field, mutate) in numerical_mutations {
+        let mut mutated = cfg.clone();
+        mutate(&mut mutated);
+        let mutated_id = make_identity(&mutated, &golden, build_digest);
+        assert!(
+            !is_tier1_isomorphic(&mutated, &golden, build_digest, &pred),
+            "Tier 1 must reject changed `{field}`"
+        );
+        assert!(
+            !mutated_id.isomorphic_to(&base_id),
+            "Tier 2 must reject changed `{field}`"
+        );
+    }
+
+    // Missing or divergent `build_digest` MUST fail closed at Tier 1 and Tier 2.
+    let other_build_digest = build_digest_of(&builder::Build::new(
+        "toolchain-v2",
+        "sm_100a",
+        "NVIDIA GB200",
+    ));
+    assert!(!is_tier1_isomorphic(&cfg, &golden, [0; 32], &pred));
+    assert!(!is_tier1_isomorphic(
+        &cfg,
+        &golden,
+        other_build_digest,
+        &pred
+    ));
+    assert!(!make_identity(&cfg, &golden, other_build_digest).isomorphic_to(&base_id));
+
+    // `Some(empty_pkg)` MUST fail closed at Tier 1.
+    assert!(!is_tier1_isomorphic(
+        &cfg,
+        &with_empty_pkg,
+        build_digest,
+        &pred
+    ));
+}
+
+/// Verifies P1-2: `hold()` NEVER stalls for `timeout` when `pre_publish()` runs concurrently with
+/// an active `verify()` holding `run_lock` (both when `pre_publish()` spawns before `acquire_run`
+/// and hits `run_lock.try_lock()`, and when `hold()` runs while an active `Verify` holds
+/// `run_lock` and `pre_publishing` is in flight).
+#[test]
+fn hold_never_stalls_behind_pre_publish_blocked_on_active_run_lock() {
+    use std::sync::mpsc;
+
+    use hlse_core::sanitizer::RunKind;
+
+    use crate::process::control::host::CancelSignal;
+
+    let mut launch = testkit::serving::launch();
+    launch.engine_config.sanitizer.timeout = Duration::from_secs(30);
+    let storage = StorageLaunch {
+        socket: "/tmp/unused-hold-race-test.sock".to_owned(),
+        deployment: "hold-race-test".to_owned(),
+        claim: [0; 16],
+        tcp: None,
+        peers: Vec::new(),
+        epoch: 1,
+        standby: false,
+        standby_storage: StandbyStorage::Auto,
+    };
+    let sanitizer = Sanitizer::spawn(launch, storage, default_graph_options(), None);
+    let batch = sample_multi_row_batch(900, 2);
+
+    let verify_cancel = Arc::new(CancelSignal::default());
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (proceed_tx, proceed_rx) = mpsc::channel();
+    let (active_tx, active_rx) = mpsc::channel();
+    let verify_san = Arc::clone(&sanitizer);
+    let verify_cancel_bg = Arc::clone(&verify_cancel);
+    let verify_thread = std::thread::spawn(move || {
+        let _run_guard = service::lock(&verify_san.run_lock);
+        locked_tx.send(()).unwrap();
+        // Hold `run_lock` while `pre_publish` spawns before `acquire_run` sets `child_live`.
+        proceed_rx.recv().unwrap();
+        verify_san.acquire_run(RunKind::Verify, 1).unwrap();
+        {
+            let mut state = service::lock(&verify_san.core);
+            state.active_cancel = Some(Arc::clone(&verify_cancel_bg));
+            verify_san.changed.notify_all();
+        }
+        active_tx.send(()).unwrap();
+        // Stay blocked holding `run_lock` until `hold()` triggers `verify_cancel_bg`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !verify_cancel_bg.is_cancelled() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        verify_san.complete_run(false, false, false);
+        verify_cancel_bg.is_cancelled()
+    });
+
+    locked_rx.recv().unwrap();
+    // 1. Trigger `pre_publish` while `run_lock` is held and `child_live == false`: background
+    //    `pre_publish` MUST exit immediately on `run_lock.try_lock()` and clear `pre_publishing`
+    //    without blocking behind `verify_thread`!
+    let prepub_began = Instant::now();
+    sanitizer.pre_publish(vec![batch]);
+    {
+        let state = service::lock(&sanitizer.core);
+        let (waited, _) = sanitizer
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(2), |s| s.pre_publishing)
+            .unwrap();
+        assert!(
+            !waited.pre_publishing,
+            "pre_publish must clear pre_publishing immediately when run_lock is busy"
+        );
+    }
+    assert!(
+        prepub_began.elapsed() < Duration::from_millis(500),
+        "pre_publish blocked on run_lock for {:?}",
+        prepub_began.elapsed()
+    );
+
+    // 2. Now let `verify_thread` enter active `Verify`, then simulate `hold()` racing with an
+    //    in-flight `pre_publishing` flag that clears only once `verify_thread` is cancelled:
+    //    `hold()` MUST trigger `verify_cancel` BEFORE awaiting `pre_publishing` and return fast.
+    proceed_tx.send(()).unwrap();
+    active_rx.recv().unwrap();
+
+    let clear_san = Arc::clone(&sanitizer);
+    let clear_cancel = Arc::clone(&verify_cancel);
+    {
+        service::lock(&sanitizer.core).pre_publishing = true;
+    }
+    let clear_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !clear_cancel.is_cancelled() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        service::lock(&clear_san.core).pre_publishing = false;
+        clear_san.changed.notify_all();
+    });
+
+    let began = Instant::now();
+    sanitizer.hold(Vec::new());
+    let elapsed = began.elapsed();
+    let was_cancelled = verify_thread.join().unwrap();
+    clear_thread.join().unwrap();
+
+    assert!(
+        was_cancelled,
+        "hold() must cancel active Verify BEFORE awaiting pre_publishing"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "hold() must return promptly instead of stalling on 30s timeout, took {elapsed:?}"
+    );
+    assert!(service::lock(&sanitizer.core).machine.is_held());
+    sanitizer.close();
 }

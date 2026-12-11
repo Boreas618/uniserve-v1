@@ -11,41 +11,41 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use platform::DeviceId;
 use proto::config::GraphOptions;
 
+use crate::process::control::host::CancelSignal;
 use crate::process::topology::ranks::{Backing, LoadedRank, ModelRunner, load_ranks};
 use crate::process::updates::generation::same_modules;
-use crate::runner::buckets::{Bucket, Buckets, rank_sharded_order};
-use crate::runner::{Forward, Runner};
+use crate::runner::buckets::{Bucket, Buckets};
 use crate::storage::pool::{CacheLayout, KvStorage};
 
 use super::super::group::Peers;
-use super::super::numeric_gate::{
-    CalibrationBaseline, GateMetrics, GateTally, Verdict, agreement, evaluate_gate,
-};
+use super::super::numeric_gate::{CalibrationBaseline, GateMetrics, GateTally, Verdict, agreement};
 use super::super::poison::{PoisonTampering, build_poison_layout};
 use super::super::progress::Progress;
-use super::super::published::{Identity, Publisher};
+use super::super::published::{
+    Identity, Publisher, build_digest_of, checkpoint_of, config_digest_of, format_of,
+    kernel_digest_of, options_digest_of, weights_digest_of,
+};
 use super::super::replay::{
     BatchLimits, CalibratedPlan, ReplayShape, SuiteOutputs, batch_digest, candidate_buckets,
     select_fitting_batch,
 };
-use super::super::turnstile::TurnstileClient;
-use super::super::{SanitizerFrame, SanitizerSpec, VerifyOutcome};
+use super::super::{SanitizerSpec, VerifyOutcome};
 use super::candidate::{
     Build, Candidate, StagedCandidate, build_remodeled_candidates, build_replaced_candidates,
-    compare_operators_offline, judged, release_candidates, same_model_options,
+    compare_operators_offline, golden_kernel_entries, judged, release_candidates,
+    same_model_options,
 };
-use super::ipc::{Built, Failure, SanitizerIpc, meeting};
 use super::memory::{
-    measure_nvml, observed_open_overhead, reserve_outside, sanitizer_diagnostic_bytes,
-    sanitizer_fixed_bytes, sanitizer_non_arena_bytes, sanitizer_region_bytes, settle_nvml_outside,
-    settle_sanitizer_device, settle_sanitizer_devices, vmm_granularity,
+    discover_sanitizer_placement, measure_sanitizer_bytes, observed_open_overhead, reserve_outside,
+    sanitizer_diagnostic_bytes, sanitizer_fixed_bytes, sanitizer_non_arena_bytes,
+    sanitizer_region_bytes, settle_nvml_outside, settle_sanitizer_device, settle_sanitizer_devices,
 };
 use super::modules::{discover_open_keys, load_golden_modules, preload_open_key_modules};
 use super::rank::{
-    GoldenRank, init_golden_ranks, open_sanitizer_ranks, reclaim_oversized_ranks, spawn_rank,
-    teardown_ranks,
+    GoldenRank, init_golden_ranks, open_sanitizer_ranks, reclaim_oversized_ranks, teardown_ranks,
 };
-use super::replay::{ReplayRun, run_replay_suites};
+use super::replay::{ReplayRun, evaluate_candidate_tally, run_replay_suites};
+use super::{Built, Failure, meeting};
 
 /// Sanitizer worker session holding pinned Gen 0 `GoldenRef`, the active real [`CalibratedPlan`],
 /// the matched-sample `B/2 + B/2` [`CalibrationBaseline`], and the configured `memory_limit`
@@ -53,6 +53,7 @@ use super::replay::{ReplayRun, run_replay_suites};
 pub(super) struct Session {
     pub(super) compiler: Arc<crate::modules::kernels::Compiler>,
     pub(super) memory_limit: u64,
+    pub(super) offloaded: bool,
     pub(super) ranks: Vec<GoldenRank>,
     pub(super) plan: CalibratedPlan,
     pub(super) shape: ReplayShape,
@@ -63,19 +64,22 @@ pub(super) struct Session {
     pub(super) identity: Identity,
     pub(super) publisher: Publisher,
     pub(super) golden_full_elapsed: Duration,
-    pub(super) turnstile: Option<Arc<TurnstileClient>>,
-    pub(super) step_timeout: Duration,
+    /// `(kernel_digest, options_digest)` pairs already verified in this epoch (Gen 0 plus every
+    /// admitted candidate generation) for cryptographic isomorphic skip-reverification.
+    pub(super) verified_fingerprints: BTreeSet<([u8; 32], [u8; 32])>,
 }
 
 impl Session {
     /// Loads pinned Gen 0 `GoldenRef` over zero-copy RO shared weights and builds the real
     /// [`CalibratedPlan`] + `PoisonPool` arena within `spec.memory_limit`.
     pub(super) fn load(
-        spec: &SanitizerSpec,
+        spec: &mut SanitizerSpec,
         progress: &Progress,
         peers: &Peers,
-        turnstile: Option<Arc<TurnstileClient>>,
     ) -> Result<Self> {
+        peers
+            .check_cancelled()
+            .map_err(|failure| anyhow!(failure.reason))?;
         if spec.batches.is_empty() {
             bail!(
                 "sanitizer started with zero real ReplayBuffer batches (synthetic fallback is \
@@ -83,34 +87,59 @@ impl Session {
             );
         }
 
-        let launch = prepare_golden_launch(spec);
-        crate::modules::kernels::serve(&launch)?;
-
-        let pre_resolved_env = spec.pre_resolved_env.clone();
-        let environment = if pre_resolved_env.is_some() {
-            None
+        let mut launch = prepare_golden_launch(spec);
+        let serving_devices: Vec<DeviceId> = launch
+            .devices
+            .iter()
+            .filter_map(|&ord| i32::try_from(ord).ok().map(DeviceId))
+            .collect();
+        let placement = discover_sanitizer_placement(&launch.devices, spec.memory_limit);
+        let offloaded = placement.offloaded;
+        let weight_sources: Vec<DeviceId> = if offloaded {
+            tracing::info!(
+                serving = ?launch.devices,
+                offload = ?placement.devices,
+                "sanitizer offloaded onto idle GPUs with zero-copy P2P read-only weight mapping"
+            );
+            launch.devices = placement.devices;
+            serving_devices
         } else {
-            Some(
-                crate::modules::kernels::Syncing::spawn()
-                    .context("spawning the sanitizer builder environment's sync")?,
-            )
+            Vec::new()
         };
 
-        let model_runner = ModelRunner::of(&launch, None)?;
+        crate::modules::kernels::serve(&launch)?;
         let (_preloaded_contexts, preloaded_devices) = retain_primary_contexts(&launch)?;
 
-        let compiler = crate::modules::kernels::start(&launch, false, || match pre_resolved_env {
-            Some((env, mut toolchain)) => {
-                toolchain.rebuild_identities();
-                Ok((env, toolchain))
+        let compiler = match crate::modules::kernels::share_compiler_in_scope() {
+            Some(compiler) => compiler,
+            None => {
+                let pre_resolved_env = spec.pre_resolved_env.clone();
+                let environment = if pre_resolved_env.is_some() {
+                    None
+                } else {
+                    Some(
+                        crate::modules::kernels::Syncing::spawn()
+                            .context("spawning the sanitizer builder environment's sync")?,
+                    )
+                };
+                crate::modules::kernels::start(&launch, false, || match pre_resolved_env {
+                    Some((env, mut toolchain)) => {
+                        toolchain.rebuild_identities();
+                        Ok((env, toolchain))
+                    }
+                    None => match environment {
+                        Some(syncing) => syncing.wait(),
+                        None => crate::modules::kernels::environment(),
+                    },
+                })?
+                .context("the sanitizer computes on devices and compiles their modules")?
             }
-            None => match environment {
-                Some(syncing) => syncing.wait(),
-                None => crate::modules::kernels::environment(),
-            },
-        })?
-        .context("the sanitizer computes on devices and compiles their modules")?;
+        };
 
+        peers
+            .check_cancelled()
+            .map_err(|failure| anyhow!(failure.reason))?;
+        let model_runner = ModelRunner::of(&launch, None)?;
         let raw_ranks = model_runner.ranks()?;
         if raw_ranks.is_empty() {
             bail!("the sanitizer's launch places no rank on this host");
@@ -123,8 +152,14 @@ impl Session {
             .map(|rank| rank.with_slots(slots + 1).with_buckets(served.clone()))
             .collect();
 
-        let mut loaded =
-            load_golden_ranks(spec, &launch, &compiler, model_runners, &preloaded_devices)?;
+        let mut loaded = load_golden_ranks(
+            spec,
+            &launch,
+            &compiler,
+            model_runners,
+            &preloaded_devices,
+            &weight_sources,
+        )?;
         let loaded_devices: Vec<DeviceId> = loaded
             .iter()
             .filter_map(|rank| rank.model_runner.device())
@@ -132,7 +167,7 @@ impl Session {
         settle_sanitizer_devices(&loaded_devices);
 
         let memory_limit = spec.memory_limit;
-        let baselines = measure_post_warmup_baselines(&loaded, memory_limit)?;
+        let baselines = measure_post_warmup_baselines(&loaded, memory_limit, offloaded)?;
 
         let vocabulary = loaded[0].text()?.model.vocabulary();
         let shape = ReplayShape {
@@ -146,31 +181,46 @@ impl Session {
             .unwrap_or_default();
         let publisher = Publisher::new(spec.storage.clone(), first_rank);
 
-        let step_timeout = spec.launch.engine_config.sanitizer.timeout;
-        let turnstile_arg = turnstile.as_deref().map(|client| (client, step_timeout));
         let (ranks, plan, golden_full_elapsed) = size_and_warm_golden(
             spec,
             baselines,
             &mut loaded,
             (&shape, page),
+            offloaded,
             progress,
             peers,
-            turnstile_arg,
         )?;
 
+        let local_kernel_entries = golden_kernel_entries(&ranks);
+        let agreed_kernel_entries = peers
+            .agree(local_kernel_entries, |parts| {
+                parts.into_iter().flatten().collect::<BTreeSet<String>>()
+            })
+            .map_err(|failure| anyhow!(failure.reason))?;
+        let kernel_digest = kernel_digest_of(&agreed_kernel_entries);
+        let options_digest = options_digest_of(&judged(&spec.golden));
+
+        let config = &launch.engine_config;
         let identity = Identity {
-            checkpoint: loaded[0].model_runner.checkpoint().display().to_string(),
-            format: format!(
-                "{}:{:?}",
-                launch.engine_config.load.format, launch.engine_config.model.dtype
-            ),
+            checkpoint: checkpoint_of(config),
+            format: format_of(config),
             batch_digest: batch_digest(&plan.batch),
-            layout: super::super::published::layout(&launch.engine_config),
+            layout: super::super::published::layout(config),
+            weights_digest: weights_digest_of(config),
+            config_digest: config_digest_of(config),
+            build_digest: build_digest_of(compiler.build()),
+            kernel_digest,
+            options_digest,
         };
+        let mut verified_fingerprints = BTreeSet::new();
+        if kernel_digest != [0; 32] && options_digest != [0; 32] {
+            verified_fingerprints.insert((kernel_digest, options_digest));
+        }
 
         Ok(Self {
             compiler,
             memory_limit,
+            offloaded,
             ranks,
             plan,
             shape,
@@ -181,8 +231,7 @@ impl Session {
             identity,
             publisher,
             golden_full_elapsed,
-            turnstile,
-            step_timeout,
+            verified_fingerprints,
         })
     }
 
@@ -198,17 +247,23 @@ impl Session {
     /// `GoldenRef` (`golden`) using `PoisonPool` (`0x7FC0_0000`) and matched-sample `B/2`
     /// self-calibrated [`evaluate_gate`].
     ///
-    /// Per-operator `compare_operators` runs ONLY offline after a `NumericGate` refusal.
+    /// When the candidate resolves to a `(kernel_digest, options_digest)` already verified in this
+    /// epoch (cryptographically identical weights, layout, kernels, and numerical options), skips
+    /// redundant GPU replay while still preserving full `NumericGate` verification on every actual
+    /// kernel/option change. Per-operator `compare_operators` runs ONLY offline after a refusal.
     pub(super) fn verify(
         &mut self,
         generation: u64,
         (stated, golden): (&GraphOptions, &GraphOptions),
         tolerance: f64,
-        (peers, engine): (&Peers, &SanitizerIpc),
+        peers: &Peers,
+        on_executing: impl FnOnce() -> Result<()>,
     ) -> std::result::Result<VerifyOutcome, Failure> {
+        peers.check_cancelled()?;
         let verify_began = Instant::now();
         let (stated, golden) = (&judged(stated), &judged(golden));
-        let built = self.build(generation, (stated, golden));
+        let cancel = peers.cancel_signal();
+        let built = self.build(generation, (stated, golden), cancel);
         let build_ms = verify_began.elapsed().as_millis() as u64;
 
         let local = match &built {
@@ -240,13 +295,60 @@ impl Session {
                     reason,
                     poisoned,
                     agreed: true,
+                    cancelled: cancel.is_cancelled(),
                 });
             }
             (Err(failure), Ok(_)) => return Err(failure),
         };
 
-        engine
-            .send(&SanitizerFrame::Executing)
+        // Compute canonical candidate fingerprint across all ranks and hosts for isomorphic
+        // skip-reverification (weights/format/layout are invariant within one epoch).
+        let local_cand_entries: BTreeSet<String> = build
+            .candidates
+            .iter()
+            .flat_map(|c| c.kernel_entries.iter().cloned())
+            .collect();
+        let agreed_cand_entries = peers.agree(local_cand_entries, |parts| {
+            parts.into_iter().flatten().collect::<BTreeSet<String>>()
+        })?;
+        let cand_kernel_digest = kernel_digest_of(&agreed_cand_entries);
+        let cand_options_digest = options_digest_of(stated);
+        let local_isomorphic = cand_kernel_digest != [0; 32]
+            && cand_options_digest != [0; 32]
+            && self
+                .verified_fingerprints
+                .contains(&(cand_kernel_digest, cand_options_digest));
+        let isomorphic = peers.agree(local_isomorphic, |parts| parts.into_iter().all(|v| v))?;
+        if isomorphic {
+            self.give_back(build.candidates)?;
+            self.publish(peers)?;
+            let local_base = self
+                .ranks
+                .iter()
+                .find_map(|rank| rank.golden_outputs.as_ref())
+                .map(|suite| agreement(std::iter::once(suite)));
+            let (baseline_chosen, baseline_candidates) = peers.agree(local_base, |parts| {
+                parts.into_iter().flatten().next().unwrap_or_default()
+            })?;
+            tracing::info!(
+                generation,
+                build_ms,
+                "sanitizer skipped redundant GPU replay for isomorphic candidate generation"
+            );
+            return Ok(VerifyOutcome {
+                metrics: GateMetrics::default(),
+                operator: None,
+                verdict: Verdict::Admitted,
+                chosen: baseline_chosen.clone(),
+                candidates: baseline_candidates.clone(),
+                baseline_chosen,
+                baseline_candidates,
+                forward_ms: 0,
+                opens: decided.opens,
+            });
+        }
+
+        on_executing()
             .map_err(|error| Failure::poisoned(format!("telling the engine: {error:#}")))?;
         let began = Instant::now();
         self.staged = Some(StagedCandidate {
@@ -256,8 +358,14 @@ impl Session {
             worst: None,
         });
 
-        let metrics = self.compare_staged(tolerance, peers)?;
-        let verdict = evaluate_gate(&metrics, tolerance);
+        let (metrics, verdict) = self.compare_staged(tolerance, peers)?;
+        if matches!(verdict, Verdict::Admitted)
+            && cand_kernel_digest != [0; 32]
+            && cand_options_digest != [0; 32]
+        {
+            self.verified_fingerprints
+                .insert((cand_kernel_digest, cand_options_digest));
+        }
 
         // Demoted per-operator diagnostic: runs ONLY offline after a NumericGate refusal (and
         // never when admitted, so cross-operator fusions like Qwen3.6 `route_lin` pass naturally).
@@ -267,10 +375,6 @@ impl Session {
             && decided.changed
         {
             if let Some(mut staged) = self.staged.take() {
-                let turnstile = self
-                    .turnstile
-                    .as_deref()
-                    .map(|client| (client, self.step_timeout));
                 let diag = compare_operators_offline(
                     &mut self.ranks,
                     &self.compiler,
@@ -278,7 +382,6 @@ impl Session {
                     &mut staged,
                     self.memory_limit,
                     peers,
-                    turnstile,
                 );
                 self.staged = Some(staged);
                 diag?
@@ -342,6 +445,7 @@ impl Session {
         &mut self,
         generation: u64,
         (stated, golden): (&GraphOptions, &GraphOptions),
+        cancel: &CancelSignal,
     ) -> std::result::Result<Build, Failure> {
         self.discard_staged()?;
         let sources = Arc::new(
@@ -358,7 +462,8 @@ impl Session {
                 &self.compiler,
                 generation,
                 &sources,
-                self.memory_limit,
+                (self.memory_limit, self.offloaded),
+                cancel,
             )?,
             false => build_remodeled_candidates(
                 &mut self.ranks,
@@ -366,7 +471,8 @@ impl Session {
                 &self.plan.full.buckets,
                 generation,
                 (&sources, stated),
-                self.memory_limit,
+                (self.memory_limit, self.offloaded),
+                cancel,
             )?,
         };
         Ok(Build { candidates })
@@ -379,7 +485,7 @@ impl Session {
             candidates,
             true,
             "release_candidate_activation_region",
-            self.memory_limit,
+            (self.memory_limit, self.offloaded),
         )
     }
 
@@ -391,7 +497,7 @@ impl Session {
                 staged.candidates,
                 false,
                 "discard_staged_activation_region",
-                self.memory_limit,
+                (self.memory_limit, self.offloaded),
             )?;
         }
         Ok(())
@@ -401,24 +507,10 @@ impl Session {
         &mut self,
         tolerance: f64,
         peers: &Peers,
-    ) -> std::result::Result<GateMetrics, Failure> {
+    ) -> std::result::Result<(GateMetrics, Verdict), Failure> {
         let Some(mut staged) = self.staged.take() else {
             return Err(Failure::clean("no candidate is staged"));
         };
-        let turnstile = self
-            .turnstile
-            .as_deref()
-            .map(|client| (client, self.step_timeout));
-        // Pre-plan all candidate replay buckets (cubin lazy-load, cuBLASLt heuristic/plan
-        // selection, attention runner init) on each rank's least-priority planning stream outside
-        // the replay GPU step, passively gating every bucket's GPU plan kernels behind
-        // `TurnstileClient::wait_idle` so non-MPS plan work never collides with live serving.
-        preplan_candidate_ranks(
-            &mut self.ranks,
-            &mut staged.candidates,
-            &self.plan.full.buckets,
-            turnstile,
-        );
         let suite_began = Instant::now();
         let results = run_replay_suites(
             &mut self.ranks,
@@ -429,10 +521,15 @@ impl Session {
                 phase: "candidate_full",
                 verify_poison: true,
             },
-            turnstile,
             peers,
         )
-        .map_err(|error| Failure::poisoned(format!("{error:#}")));
+        .map_err(|error| {
+            if peers.cancel_signal().is_cancelled() {
+                Failure::cancelled(format!("{error:#}"))
+            } else {
+                Failure::poisoned(format!("{error:#}"))
+            }
+        });
         let suite_ms = suite_began.elapsed().as_millis() as u64;
         let results = match results {
             Ok(results) => results,
@@ -476,31 +573,27 @@ impl Session {
         };
         let tally_ms = tally_began.elapsed().as_millis() as u64;
 
-        // Mathematically equivalent lazy `B/2` self-calibration: when every hard gate passed and
-        // every scored row matched with exact zero divergence (`d_max == 0.0`, `d_mean == 0.0`,
-        // `flips == 0`), `0.0 <= tolerance * max(eps_nat, 1e-4)` holds for every `eps_nat >= 0`.
-        // Whenever any divergence or gate fault exists, run full `B/2` self-calibration on pinned
-        // Gen 0 `GoldenRef` and apply exact `tolerance`.
-        let exact_zero = agreed_tally.is_exact_zero_match(false);
-        let calibration_ms = if exact_zero {
-            0
-        } else {
-            match self.ensure_calibrated(peers) {
-                Ok(elapsed) => elapsed.as_millis() as u64,
+        let mut calibration_ms = 0_u64;
+        let (metrics, verdict, calibration_ran) =
+            match evaluate_candidate_tally(agreed_tally, tolerance, || {
+                let elapsed = self.ensure_calibrated(peers)?;
+                calibration_ms = elapsed.as_millis() as u64;
+                Ok(self.calibration)
+            }) {
+                Ok(outcome) => outcome,
                 Err(failure) => {
                     self.staged = Some(staged);
                     return Err(failure);
                 }
-            }
-        };
-        let metrics = agreed_tally.into_metrics(self.calibration, tolerance);
+            };
         tracing::info!(
             generation = staged.generation,
             suite_ms,
             tally_ms,
             calibration_ms,
-            calibration_skipped = exact_zero,
+            calibration_skipped = !calibration_ran,
             rows = metrics.rows,
+            expected_rows = metrics.expected_rows,
             d_max = metrics.d_max,
             eps_nat_max = metrics.eps_nat_max,
             "sanitizer compared candidate replay against pinned Gen 0 GoldenRef"
@@ -511,40 +604,53 @@ impl Session {
             .as_ref()
             .map(|(index, _, js)| (*index, *js));
         self.staged = Some(staged);
-        Ok(metrics)
+        Ok((metrics, verdict))
     }
 
-    /// Performs orderly userspace teardown of every rank's GPU resources so the NVIDIA driver
-    /// does not perform a blocking bulk process-exit teardown of CUDA contexts, NVLS
-    /// communicators, and imported VMM mappings while live serving runs.
+    /// Performs orderly in-process teardown of every rank's sanitizer GPU resources inside the
+    /// sanitizer's isolated [`platform::StreamScope`] and [`platform::private::PrivateScope`]
+    /// without touching live serving's primary contexts, streams, or VMM pools.
     ///
     /// When `poisoned` is true (a rank suffered a sticky hardware GPU fault), skips collective
     /// `ncclCommDestroy` so teardown cannot hang on a faulted context, while still releasing
     /// outside-quota ledger reservations cleanly.
     pub(super) fn teardown(mut self, poisoned: bool) {
         let began = Instant::now();
+        let devices: Vec<DeviceId> = self.ranks.iter().map(|rank| rank.device).collect();
         let _ = self.discard_staged();
         let ranks = std::mem::take(&mut self.ranks);
-        teardown_ranks(ranks, self.memory_limit, poisoned);
+        let private_guards = teardown_ranks(ranks, self.memory_limit, poisoned);
 
         let _ = self.compiler.release_unused_images();
         let _ = crate::modules::release_unused_modules();
         if !poisoned {
-            // Execute all queued VMM unmaps cleanly in userspace BEFORE primary context reset.
+            // Quiesce ONLY the sanitizer's isolated `StreamScope` and flush deferred VMM unmaps;
+            // never call `reclaim::begin_discard()` or `PrimaryContext::reset_all()` in-process!
+            for &device in &devices {
+                if let Err(error) = platform::quiesce(device) {
+                    tracing::warn!(
+                        device = device.0,
+                        %error,
+                        "sanitizer scoped stream quiesce failed during teardown"
+                    );
+                }
+            }
             if let Err(error) = platform::reclaim::flush() {
                 tracing::warn!(%error, "sanitizer reclaim flush failed during orderly teardown");
             }
-            platform::reclaim::begin_discard();
-            // SAFETY: all rank threads have joined, all streams synchronized, all runners/stores/
-            // communicators dropped, and all deferred unmaps flushed.
-            if let Err(error) = unsafe { platform::PrimaryContext::reset_all() } {
-                tracing::warn!(%error, "sanitizer primary context reset failed during teardown");
+            if let Some(scope) = platform::private::current_scope() {
+                for device in devices {
+                    scope.reset_driver_bytes(device);
+                }
             }
         }
+        // Detach isolated `PrivateScope` accounting hooks LAST, after every GPU resource, stream
+        // quiesce, and deferred VMM unmap flush has completed.
+        drop(private_guards);
         tracing::info!(
             poisoned,
             elapsed_ms = began.elapsed().as_millis() as u64,
-            "sanitizer completed orderly userspace teardown"
+            "in-process sanitizer completed orderly teardown"
         );
     }
 }
@@ -557,8 +663,13 @@ impl Drop for Session {
         self.staged = None;
         let ranks = std::mem::take(&mut self.ranks);
         if !ranks.is_empty() {
-            teardown_ranks(ranks, self.memory_limit, false);
+            let devices: Vec<DeviceId> = ranks.iter().map(|rank| rank.device).collect();
+            let private_guards = teardown_ranks(ranks, self.memory_limit, false);
+            for device in devices {
+                let _ = platform::quiesce(device);
+            }
             let _ = platform::reclaim::flush();
+            drop(private_guards);
         }
     }
 }
@@ -610,18 +721,20 @@ impl<T, F: FnOnce(Vec<T>)> Drop for TeardownGuard<T, F> {
 }
 
 /// Sizes the sanitizer `PoisonPool` within `spec.memory_limit`, opens ranks, runs the Gen 0
-/// `golden_full` pass, and reclaims/retries with exact measured NVML baselines if first-forward
-/// driver initialization exceeds `spec.memory_limit`.
+/// `golden_full` pass, and reclaims/retries with exact measured baselines if first-forward
+/// driver initialization exceeds `spec.memory_limit` (failing fast without waiting on Storage
+/// Server if even the minimum shape exceeds `spec.memory_limit`).
 fn size_and_warm_golden(
     spec: &SanitizerSpec,
     mut baselines: Vec<u64>,
     loaded: &mut [LoadedRank],
     (shape, page): (&ReplayShape, u32),
+    offloaded: bool,
     progress: &Progress,
     peers: &Peers,
-    turnstile: Option<(&TurnstileClient, Duration)>,
 ) -> Result<(Vec<GoldenRank>, CalibratedPlan, Duration)> {
     let memory_limit = spec.memory_limit;
+    let cancel = peers.cancel_signal();
     // When comparing against a predecessor epoch's published `GoldenRef`, prefer narrowing
     // verbatim row counts (`0..k`, matching `is_verbatim_row_prefix`) over prefix trimming,
     // which alters prompt tokens and forces `Uncompared("rebuilding GoldenRef")`.
@@ -642,6 +755,9 @@ fn size_and_warm_golden(
         .collect();
 
     loop {
+        peers
+            .check_cancelled()
+            .map_err(|failure| anyhow!(failure.reason))?;
         let agreed_avail =
             agreed_avail_bytes(memory_limit, &baselines, &measured_open_overheads, peers)?;
         let non_arena_for_plan = |selected_slots: u32, selected_buckets: &[Bucket]| -> u64 {
@@ -683,7 +799,8 @@ fn size_and_warm_golden(
             poison_layout.total_bytes,
             &plan.all_buckets,
             &baselines,
-            memory_limit,
+            (memory_limit, offloaded),
+            cancel,
         )?;
 
         tracing::info!(
@@ -705,19 +822,15 @@ fn size_and_warm_golden(
         let mut ranks = TeardownGuard::new(
             init_golden_ranks(loaded, memories, watches, &plan.full.pages, arena_budget)?,
             move |ranks| {
-                teardown_ranks(ranks, memory_limit, false);
+                let private_guards = teardown_ranks(ranks, memory_limit, false);
                 let _ = platform::reclaim::flush();
+                drop(private_guards);
             },
         );
 
-        // Pre-plan all unique replay buckets (`full` + `halves`) on each rank's least-priority
-        // planning stream outside the replay GPU step, passively gating every bucket's GPU plan
-        // kernels behind `TurnstileClient::wait_idle` so non-MPS cubin loading and cuBLASLt
-        // `fastest()` benchmarking never run while live serving is active on the same GPUs.
-        preplan_golden_ranks(&mut ranks, &plan.all_buckets, memory_limit, turnstile);
-
-        // Execute `golden_full` to warm first-launch driver handles, check bystander `PoisonPool`
-        // integrity on the Gen 0 baseline, and verify exact post-forward NVML storage stays
+        // Execute `golden_full` (graphed on decode/repeated buckets over least-priority full-SM
+        // primary-context streams) to warm first-launch driver handles, check bystander
+        // `PoisonPool` integrity on the Gen 0 baseline, and verify exact sanitizer memory stays
         // strictly within `memory_limit`.
         let full_began = Instant::now();
         let full_outputs = run_replay_suites(
@@ -729,7 +842,6 @@ fn size_and_warm_golden(
                 phase: "golden_full",
                 verify_poison: true,
             },
-            turnstile,
             peers,
         )?;
         let full_elapsed = full_began.elapsed();
@@ -737,7 +849,7 @@ fn size_and_warm_golden(
         let mut local_measured: Vec<(DeviceId, Option<u64>)> = Vec::with_capacity(ranks.len());
         let mut local_over: Option<u64> = None;
         for (rank, loaded_rank) in ranks.iter().zip(loaded.iter()) {
-            let measured = measure_nvml(rank.device, "after_golden_full")?;
+            let measured = measure_sanitizer_bytes(rank.device, offloaded, "after_golden_full")?;
             let rank_diag = sanitizer_diagnostic_bytes(loaded_rank, &plan.full.buckets)?;
             if let Some(bytes) = measured {
                 let peak_with_diag = bytes.saturating_add(rank_diag);
@@ -752,7 +864,7 @@ fn size_and_warm_golden(
             .agree(local_over, |parts| parts.into_iter().flatten().max())
             .map_err(|failure| anyhow!(failure.reason))?;
 
-        if let Some(peak_nvml) = any_over {
+        if let Some(peak_measured) = any_over {
             let prev_rows = plan.batch.rows.len();
             let prev_tokens = plan.batch.total_tokens();
             let prev_arena = poison_layout.total_bytes;
@@ -763,15 +875,15 @@ fn size_and_warm_golden(
                     prev_rows,
                     prev_tokens,
                     prev_arena,
-                    peak_nvml,
+                    peak_measured,
                     limit = memory_limit,
-                    "first-forward NVML plus exact offline diagnostic scratch exceeded sanitizer_config.memory_limit; reclaiming PoisonPool/runner and retrying with exact measured baseline"
+                    "first-forward sanitizer storage plus exact offline diagnostic scratch exceeded sanitizer_config.memory_limit; reclaiming PoisonPool/runner and retrying with exact measured baseline"
                 );
                 reclaim_oversized_ranks(ranks.take(), loaded, &meta_caches, &base_model_runners);
                 platform::reclaim::flush()
                     .context("flushing reclaimed sanitizer PoisonPool/runner allocations")?;
                 remeasure_after_reclaim(
-                    memory_limit,
+                    (memory_limit, offloaded),
                     &mut baselines,
                     &mut measured_open_overheads,
                     loaded,
@@ -798,20 +910,27 @@ fn size_and_warm_golden(
                     max_tokens_cap = next_tokens;
                     continue;
                 }
-                for (rank, &(_, measured)) in loaded.iter().zip(&local_measured) {
-                    if let Some(bytes) = measured {
-                        let device = rank
-                            .model_runner
-                            .device()
-                            .context("a sanitizer rank serves no device")?;
-                        reserve_outside(rank.client.as_deref(), device, bytes, memory_limit)?;
+                // Release `Item::Sanitizer` cleanly to 0 and fail fast instead of sending an
+                // unsatisfiable `bytes > memory_limit` reservation into Storage Server (`#2036`).
+                for rank in loaded.iter() {
+                    if let Some(device) = rank.model_runner.device() {
+                        let _ = reserve_outside(rank.client.as_deref(), device, 0, memory_limit);
                     }
                 }
                 bail!(
                     "sanitizer exceeded sanitizer_config.memory_limit ({memory_limit} bytes; \
-                     peak {peak_nvml}) even at minimum row count and compact PoisonPool guards"
+                     peak {peak_measured}) even at minimum row count and compact PoisonPool guards"
                 );
             }
+            for rank in loaded.iter() {
+                if let Some(device) = rank.model_runner.device() {
+                    let _ = reserve_outside(rank.client.as_deref(), device, 0, memory_limit);
+                }
+            }
+            bail!(
+                "sanitizer exceeded sanitizer_config.memory_limit ({memory_limit} bytes; \
+                 peak {peak_measured}) at minimum shape"
+            );
         }
 
         let devices: Vec<DeviceId> = local_measured.iter().map(|&(device, _)| device).collect();
@@ -851,7 +970,7 @@ fn agreed_avail_bytes(
 }
 
 fn remeasure_after_reclaim(
-    memory_limit: u64,
+    (memory_limit, offloaded): (u64, bool),
     baselines: &mut [u64],
     measured_open_overheads: &mut [u64],
     loaded: &[LoadedRank],
@@ -872,6 +991,7 @@ fn remeasure_after_reclaim(
         let post_reclaim = settle_nvml_outside(
             rank.client.as_deref(),
             device,
+            offloaded,
             "after_reclaim_driver_warmup",
             memory_limit,
         )?;
@@ -889,7 +1009,7 @@ fn remeasure_after_reclaim(
         }
         tracing::info!(
             device = device.0,
-            post_reclaim_nvml = ?post_reclaim,
+            post_reclaim_bytes = ?post_reclaim,
             observed_open_overhead = *overhead_slot,
             available = memory_limit.saturating_sub(baseline_slot.saturating_add(*overhead_slot)),
             limit = memory_limit,
@@ -1057,236 +1177,6 @@ fn bounded_replay_prefill_chunk<'a>(
         .max(1)
 }
 
-/// Pre-plans all `buckets` on each `GoldenRank` in parallel on a least-priority stream outside the
-/// replay GPU step, passively waiting for idle GPUs via `TurnstileClient::wait_idle` before each
-/// bucket's GPU plan kernels so non-MPS cubin loading and cuBLASLt `fastest()` benchmarking never
-/// collide with active live serving. Skips gracefully when `memory_limit` leaves insufficient room
-/// for the planning region or when the idle gate is revoked/timed out.
-fn preplan_golden_ranks(
-    ranks: &mut [GoldenRank],
-    buckets: &[Bucket],
-    memory_limit: u64,
-    turnstile: Option<(&TurnstileClient, Duration)>,
-) {
-    if ranks.is_empty() || buckets.is_empty() {
-        return;
-    }
-    let began = Instant::now();
-    let rank_count = ranks.len();
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = ranks
-            .iter_mut()
-            .enumerate()
-            .map(|(index, rank)| {
-                spawn_rank(scope, index, move || {
-                    let graphs = Forward::graphs(&rank.runner);
-                    let peak = graphs.planning_peak(buckets);
-                    if peak == 0 {
-                        return;
-                    }
-                    let Ok(granularity) = vmm_granularity(rank.device) else {
-                        return;
-                    };
-                    let planning_bytes = (peak as usize)
-                        .max(1)
-                        .next_multiple_of(granularity.max(1))
-                        as u64;
-                    let current = rank
-                        .client
-                        .as_deref()
-                        .and_then(|c| c.sanitizer_usage(rank.device).ok())
-                        .or_else(|| measure_nvml(rank.device, "preplan_golden_check").ok().flatten())
-                        .unwrap_or(0);
-                    let needed = current.saturating_add(planning_bytes);
-                    if needed > memory_limit {
-                        tracing::info!(
-                            rank = index,
-                            device = rank.device.0,
-                            current,
-                            planning_bytes,
-                            memory_limit,
-                            "skipping sanitizer pre-plan: memory_limit too tight for planning region"
-                        );
-                        return;
-                    }
-                    if let Err(error) =
-                        reserve_outside(rank.client.as_deref(), rank.device, needed, memory_limit)
-                    {
-                        tracing::info!(
-                            rank = index,
-                            device = rank.device.0,
-                            error = %format!("{error:#}"),
-                            "skipping sanitizer pre-plan: outside reservation declined"
-                        );
-                        return;
-                    }
-                    rank.watch.phase("pre-planning replay shapes");
-                    let planning = match graphs.planning(buckets) {
-                        Ok(planning) => planning,
-                        Err(error) => {
-                            tracing::info!(
-                                rank = index,
-                                device = rank.device.0,
-                                error = %format!("{error:#}"),
-                                "skipping sanitizer pre-plan: planning graphs failed"
-                            );
-                            let _ = reserve_outside(
-                                rank.client.as_deref(),
-                                rank.device,
-                                current,
-                                memory_limit,
-                            );
-                            return;
-                        }
-                    };
-                    let capturer = match Runner::capturer(&rank.runner, planning) {
-                        Ok(capturer) => capturer,
-                        Err(error) => {
-                            tracing::info!(
-                                rank = index,
-                                device = rank.device.0,
-                                error = %format!("{error:#}"),
-                                "skipping sanitizer pre-plan: capturer init failed"
-                            );
-                            let _ = reserve_outside(
-                                rank.client.as_deref(),
-                                rank.device,
-                                current,
-                                memory_limit,
-                            );
-                            return;
-                        }
-                    };
-                    let ordered = rank_sharded_order(buckets, index, rank_count);
-                    let mut planned_runs = 0u64;
-                    for bucket in &ordered {
-                        if let Some((client, timeout)) = turnstile
-                            && let Err(error) = client.wait_idle(timeout)
-                        {
-                            tracing::info!(
-                                rank = index,
-                                device = rank.device.0,
-                                %bucket,
-                                error = %format!("{error:#}"),
-                                "stopping sanitizer GoldenRef pre-plan: idle gate did not clear"
-                            );
-                            break;
-                        }
-                        match capturer
-                            .graphs()
-                            .plan(capturer.as_ref(), bucket, &rank.kernels)
-                        {
-                            Ok(cost) => {
-                                planned_runs = planned_runs.saturating_add(cost.planned.runs);
-                            }
-                            Err(error) => {
-                                tracing::info!(
-                                    rank = index,
-                                    device = rank.device.0,
-                                    %bucket,
-                                    error = %format!("{error:#}"),
-                                    "sanitizer pre-plan skipped bucket"
-                                );
-                            }
-                        }
-                    }
-                    tracing::info!(
-                        rank = index,
-                        device = rank.device.0,
-                        buckets = ordered.len(),
-                        planned_runs,
-                        elapsed_ms = began.elapsed().as_millis() as u64,
-                        "sanitizer completed pre-plan for GoldenRef buckets"
-                    );
-                })
-            })
-            .collect();
-        for handle in handles.into_iter().flatten() {
-            let _ = handle.join();
-        }
-    });
-}
-
-/// Pre-plans `buckets` for a staged candidate generation's kernels outside the replay GPU step,
-/// passively waiting for idle GPUs via `TurnstileClient::wait_idle` before each bucket's GPU plan
-/// kernels while strictly reusing each rank's already-allocated `PlanningRegion` (zero new GPU
-/// memory allocation).
-fn preplan_candidate_ranks(
-    ranks: &mut [GoldenRank],
-    candidates: &mut [Candidate],
-    buckets: &[Bucket],
-    turnstile: Option<(&TurnstileClient, Duration)>,
-) {
-    if ranks.is_empty() || candidates.is_empty() || buckets.is_empty() {
-        return;
-    }
-    let began = Instant::now();
-    let rank_count = ranks.len();
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = ranks
-            .iter_mut()
-            .zip(candidates.iter_mut())
-            .enumerate()
-            .map(|(index, (rank, candidate))| {
-                spawn_rank(scope, index, move || {
-                    let runner = match &candidate.replacement {
-                        Some((_, cand_runner, _, _)) => cand_runner,
-                        None => &rank.runner,
-                    };
-                    let graphs = Forward::graphs(runner);
-                    let peak = graphs.planning_peak(buckets);
-                    // Only reuse an already-allocated `PlanningRegion` so candidate pre-plan
-                    // allocates zero extra device memory against `memory_limit`.
-                    if peak == 0 || graphs.planning_bytes() < peak {
-                        return;
-                    }
-                    rank.watch.phase("pre-planning candidate shapes");
-                    let Ok(planning) = graphs.planning(buckets) else {
-                        return;
-                    };
-                    let Ok(capturer) = Runner::capturer(runner, planning) else {
-                        return;
-                    };
-                    let ordered = rank_sharded_order(buckets, index, rank_count);
-                    let mut planned_runs = 0u64;
-                    for bucket in &ordered {
-                        if let Some((client, timeout)) = turnstile
-                            && let Err(error) = client.wait_idle(timeout)
-                        {
-                            tracing::info!(
-                                rank = index,
-                                device = rank.device.0,
-                                %bucket,
-                                error = %format!("{error:#}"),
-                                "stopping sanitizer candidate pre-plan: idle gate did not clear"
-                            );
-                            break;
-                        }
-                        if let Ok(cost) =
-                            capturer
-                                .graphs()
-                                .plan(capturer.as_ref(), bucket, &candidate.kernels)
-                        {
-                            planned_runs = planned_runs.saturating_add(cost.planned.runs);
-                        }
-                    }
-                    tracing::info!(
-                        rank = index,
-                        device = rank.device.0,
-                        buckets = ordered.len(),
-                        planned_runs,
-                        elapsed_ms = began.elapsed().as_millis() as u64,
-                        "sanitizer completed pre-plan for candidate buckets"
-                    );
-                })
-            })
-            .collect();
-        for handle in handles.into_iter().flatten() {
-            let _ = handle.join();
-        }
-    });
-}
-
 fn build_shape_and_buckets(
     spec: &SanitizerSpec,
     model_runner: &ModelRunner,
@@ -1341,13 +1231,15 @@ fn build_shape_and_buckets(
 }
 
 fn load_golden_ranks(
-    spec: &SanitizerSpec,
+    spec: &mut SanitizerSpec,
     launch: &proto::config::EngineArgs,
     compiler: &crate::modules::kernels::Compiler,
     model_runners: Vec<ModelRunner>,
     preloaded_devices: &[DeviceId],
+    weight_sources: &[DeviceId],
 ) -> Result<Vec<LoadedRank>> {
     let open_keys = discover_open_keys(&model_runners);
+    let rank_meeting = meeting(spec)?;
     if open_keys.as_ref().is_some_and(BTreeSet::is_empty) {
         let mut loaded = load_ranks(
             model_runners,
@@ -1355,9 +1247,11 @@ fn load_golden_ranks(
                 storage: &spec.storage,
                 compiler: None,
                 engine_id: super::super::SANITIZER_ENGINE_ID,
+                memory_limit: spec.memory_limit,
+                weight_sources,
             },
             launch,
-            meeting(spec)?,
+            rank_meeting,
         )?;
         load_golden_modules(compiler, &mut loaded)?;
         Ok(loaded)
@@ -1375,18 +1269,24 @@ fn load_golden_ranks(
                 storage: &spec.storage,
                 compiler: Some(compiler),
                 engine_id: super::super::SANITIZER_ENGINE_ID,
+                memory_limit: spec.memory_limit,
+                weight_sources,
             },
             launch,
-            meeting(spec)?,
+            rank_meeting,
         )?;
         // Drop any pre-loaded image not retained by `Backing::Sanitizer`'s `rank.kernels`
-        // before measuring exact post-warmup NVML baseline and sizing `PoisonPool`.
+        // before measuring exact post-warmup baseline and sizing `PoisonPool`.
         let _ = compiler.release_unused_images();
         Ok(loaded)
     }
 }
 
-fn measure_post_warmup_baselines(loaded: &[LoadedRank], memory_limit: u64) -> Result<Vec<u64>> {
+fn measure_post_warmup_baselines(
+    loaded: &[LoadedRank],
+    memory_limit: u64,
+    offloaded: bool,
+) -> Result<Vec<u64>> {
     let mut baselines: Vec<u64> = Vec::with_capacity(loaded.len());
     for rank in loaded {
         let device = rank
@@ -1396,6 +1296,7 @@ fn measure_post_warmup_baselines(loaded: &[LoadedRank], memory_limit: u64) -> Re
         let measured = settle_nvml_outside(
             rank.client.as_deref(),
             device,
+            offloaded,
             "load_golden_ref",
             memory_limit,
         )?;
@@ -1403,7 +1304,7 @@ fn measure_post_warmup_baselines(loaded: &[LoadedRank], memory_limit: u64) -> Re
         baselines.push(baseline);
         tracing::info!(
             device = device.0,
-            post_warmup_nvml = ?measured,
+            post_warmup_bytes = ?measured,
             available = memory_limit.saturating_sub(baseline),
             limit = memory_limit,
             "sanitizer measured exact post-warmup GPU baseline before PoisonPool sizing"

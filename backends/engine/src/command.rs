@@ -15,13 +15,6 @@
 //! A node's daemon describes an epoch update's target on its host from the same image, as
 //! `hlse engine --describe`, its input on standard input and its result on standard output
 //! (`crate::describe`).
-//!
-//! An engine starts its colocated sanitizer from the same image, as
-//! `hlse engine --sanitizer FD [--sanitizer-ipc FD] --lifeline FD` (`crate::process::sanitizer`):
-//! the spec descriptor holds the sanitizer's launch, the IPC descriptor is its end of a socket
-//! pair with the engine, and the lifeline the read end of a pipe whose write end the engine holds.
-//! A peer engine starts its member of a sanitizer whose ranks span hosts the same way, with no
-//! IPC descriptor: the member speaks with its leader alone.
 
 use anyhow::{Context as _, Result};
 use service::{exit_reason, logging};
@@ -31,17 +24,13 @@ use service::{exit_reason, logging};
 pub struct Args {
     /// The descriptor of the launch the daemon passed (`proto::LAUNCH_OPTION`): a sealed file
     /// that holds this process's `proto::config::EngineArgs`.
-    #[arg(
-        long,
-        value_name = "FD",
-        required_unless_present_any = ["sanitizer", "describe"]
-    )]
+    #[arg(long, value_name = "FD", required_unless_present = "describe")]
     pub launch: Option<i32>,
     /// Describe an epoch update's target on this host instead of serving it: read the
     /// description's input (`proto::config::Describing`, JSON) on standard input, write what
     /// placing the host's ranks on its GPUs costs (`proto::config::Description`, JSON) on
     /// standard output, and end (`process::Describe`).
-    #[arg(long, hide = true, conflicts_with_all = ["launch", "sanitizer"])]
+    #[arg(long, hide = true, conflicts_with = "launch")]
     pub describe: bool,
     /// The descriptor of the lifeline the supervising daemon passed (`proto::LIFELINE_OPTION`):
     /// the read end of a pipe whose write end the daemon holds. The process ends once the pipe
@@ -53,15 +42,6 @@ pub struct Args {
     /// `hlse engine` process (`ToHost` / `FromHost`).
     #[arg(long, value_name = "FD", hide = true)]
     pub host_control: Option<i32>,
-    /// The descriptor of the specification of a colocated sanitizer the engine starts
-    /// (`crate::process::sanitizer`): a sealed file holding the sanitizer's launch. The process
-    /// is then the sanitizer, not an engine.
-    #[arg(long, value_name = "FD", hide = true)]
-    pub sanitizer: Option<i32>,
-    /// The descriptor of the sanitizer's end of its socket pair with the engine that started it;
-    /// none for the member of a sanitizer across hosts, which speaks with its leader alone.
-    #[arg(long, value_name = "FD", hide = true, requires = "sanitizer")]
-    pub sanitizer_ipc: Option<i32>,
 }
 
 /// Serves the engine process `args` describes, logging at `levels`, until its daemon commands it
@@ -72,8 +52,8 @@ pub struct Args {
 /// its communicators keep. The error the process ends with is stated as its exit reason, which
 /// its daemon's exit report carries: much of the start (the launch, the families) fails before
 /// the process dials its daemon or starts its log. Supervising spawners set `CUDA_MODULE_LOADING`
-/// (`EAGER` via [`proto::ENGINE_RUNTIME_ENV`] for serving engines, `LAZY` for colocated sanitizers)
-/// before exec so this binary never mutates process environment variables at runtime.
+/// (`EAGER` via [`proto::ENGINE_RUNTIME_ENV`] for serving engines) before exec so this binary
+/// never mutates process environment variables at runtime.
 ///
 /// # Errors
 ///
@@ -81,13 +61,6 @@ pub struct Args {
 /// ([`crate::run`]).
 pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
     platform::set_slow_op_sink(service::warn_slow_op);
-    // A sanitizer is the engine's child, not its daemon's: the exit reason is the engine's to
-    // state, and the sanitizer states its NCCL files in the section of the engine's shared memory
-    // file the engine lent it.
-    if let Some(spec) = args.sanitizer {
-        service::shm::take();
-        return sanitizer(spec, args.sanitizer_ipc, args.lifeline, levels);
-    }
     if args.describe {
         return describe(levels);
     }
@@ -169,28 +142,6 @@ fn describe(levels: &logging::Levels) -> Result<()> {
     serde_json::to_writer(std::io::stdout().lock(), &description)
         .context("writing the description")?;
     Ok(())
-}
-
-/// The colocated sanitizer an engine started (`crate::process::sanitizer`), over the
-/// specification at `spec` and its end of the socket pair at `ipc` (none for a member of a
-/// sanitizer across hosts), until its verification completes or the engine shuts it down.
-///
-/// # Errors
-///
-/// When the specification cannot be read or the sanitizer cannot start.
-fn sanitizer(
-    spec: i32,
-    ipc: Option<i32>,
-    lifeline: Option<i32>,
-    levels: &logging::Levels,
-) -> Result<()> {
-    let lifeline = lifeline.map(take_lifeline).transpose()?;
-    follow_lifeline(lifeline)?;
-    service::raise_descriptor_limit().context("raising the descriptor limit")?;
-    logging::init("Sanitizer", levels, logging::Output::Stderr);
-    exit_reason::report_panics();
-    crate::heap::start_for_workers(std::num::NonZeroUsize::MIN);
-    crate::process::run_sanitizer_worker(spec, ipc)
 }
 
 /// The launch the daemon passed at the inherited descriptor `descriptor`, read whole; the
