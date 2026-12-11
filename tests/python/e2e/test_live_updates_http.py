@@ -1351,11 +1351,11 @@ def test_a_trial_rolls_back_once_its_failed_requests_pass_the_registered_rate(
     request at a time (``server_config.max_concurrent_requests``). While an
     epoch update is on trial, a count holds that request and the requests
     sent beside it are shed with ``503``: every request that ended on trial
-    failed. The trial controller reads the trial's requests, which the base
-    publishes as the deployment's series, and rolls the update back: the
-    update fails with the kind ``decision``, naming the controller, the
-    count goes on whole on the previous epoch, and the previous epoch
-    answers as it did before the update.
+    failed. The controller uses the cumulative counts of failed and ended
+    requests since the trial began to decide whether to roll back. The
+    update fails with the kind ``decision`` and names the controller. The
+    count continues uninterrupted on the previous epoch, which answers
+    requests as it did before the update.
     """  # noqa: D205
     name = "qwen3-live-threshold"
     options = merged(

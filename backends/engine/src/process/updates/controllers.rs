@@ -860,6 +860,8 @@ mod tests {
                 kept: kept.clone(),
                 since: Instant::from_nanos(0),
                 phase,
+                requests_ended: 0,
+                requests_failed: 0,
             }),
             now_ns,
             series: series
