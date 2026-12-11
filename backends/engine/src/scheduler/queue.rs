@@ -675,6 +675,15 @@ impl Pair {
         self.held[lane_index(Lane::Cold)].push(request);
     }
 
+    /// Maximum keys per `Request::Evict` so its `Completion::Evicted` response fits comfortably
+    /// within a quarter of the hot queue ring, derived from `storage::runtime::wire`.
+    pub(super) fn max_evict_keys(&self) -> usize {
+        let bound = self.ring_on(Lane::Hot) / 4;
+        let overhead =
+            runtime::wire::framed_record_bytes(usize::MAX, runtime::wire::max_evicted_payload(0));
+        (bound.saturating_sub(overhead) / runtime::wire::KEY_BYTES).max(1)
+    }
+
     /// Submits `keys` for eviction in as few `Request::Evict` batches as the hot ring allows
     /// (each response at most a quarter of the hot ring, matching [`Pair::submit_grows`]).
     /// Keeps each chunk behind any pending stamps/grows via [`Pair::submit`] on [`Lane::Hot`] so
@@ -683,10 +692,7 @@ impl Pair {
         if keys.is_empty() {
             return;
         }
-        let bound = self.ring_on(Lane::Hot) / 4;
-        let overhead =
-            runtime::wire::framed_record_bytes(usize::MAX, runtime::wire::max_evicted_payload(0));
-        let max_keys = (bound.saturating_sub(overhead) / runtime::wire::KEY_BYTES).max(1);
+        let max_keys = self.max_evict_keys();
         if keys.len() <= max_keys {
             self.submit(runtime::Request::Evict { keys });
             return;

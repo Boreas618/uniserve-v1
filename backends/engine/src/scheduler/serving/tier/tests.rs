@@ -477,14 +477,17 @@ fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
         ],
     );
 
-    // Queue 2 class-0 stores: `gpu_a` submits immediately, `gpu_b` stays queued in `pending_stores`.
+    // Queue 2 class-0 stores: `gpu_a` submits immediately, `gpu_b` stays queued behind
+    // `copy_budget`.
     let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
     sched.apply(Message::DemoteUnheld(0, 0, demote_tx));
     sched.pair.post().unwrap();
     let reqs_before_detach = drain_requests(&mut pool);
     assert!(
-        sched.tier.pending_stores.contains_key(&(GroupId(0), 0)),
-        "second class-0 store should remain queued behind copy_budget"
+        !reqs_before_detach
+            .iter()
+            .any(|(_, r)| matches!(r, PoolRequest::Store { keys, .. } if keys.contains(&gpu_b))),
+        "second class-0 store should remain queued behind copy_budget: {reqs_before_detach:?}"
     );
 
     // Detach only class 0 while `gpu_a`'s `Request::Store` is still in flight:
@@ -2289,11 +2292,23 @@ fn store_shortage_fast_circuits_only_the_failing_group_bucket() {
             _ => None,
         })
         .expect("group 0 submitted first store");
-    assert!(sched.tier.pending_stores.contains_key(&(g0, 0)));
-    assert!(sched.tier.pending_stores.contains_key(&(g1, 0)));
+    let g1_store_id = submitted
+        .iter()
+        .find_map(|(id, r)| match r {
+            PoolRequest::Store { group, keys, .. } if *group == g1 && keys == &[g1_a] => Some(*id),
+            _ => None,
+        })
+        .expect("group 1 submitted first store");
+    assert!(
+        !submitted.iter().any(|(_, r)| matches!(
+            r,
+            PoolRequest::Store { keys, .. } if keys.contains(&g0_b) || keys.contains(&g1_b)
+        )),
+        "second block of each group must remain queued behind copy_budget: {submitted:?}"
+    );
 
-    // Fail group 0's store with `Shortage`: ONLY `(g0, 0)` pending queue (`g0_b`) is aborted;
-    // `(g1, 0)` pending queue (`g1_b`) MUST stay intact!
+    // Fail group 0's store with `Shortage`: ONLY `(g0, 0)` queued demote (`g0_b`) is fast-circuited
+    // to `Evict`; `(g1, 0)` queued demote (`g1_b`) MUST stay intact and submit once `g1_a` finishes!
     push_completion(
         &mut pool,
         g0_store_id,
@@ -2317,15 +2332,21 @@ fn store_shortage_fast_circuits_only_the_failing_group_bucket() {
         !evicted.contains(&g1_b),
         "group 0 shortage must never abort group 1's queued stores: {evicted:?}"
     );
-    assert!(!sched.tier.pending_stores.contains_key(&(g0, 0)));
-    assert_eq!(
-        sched
-            .tier
-            .pending_stores
-            .get(&(g1, 0))
-            .map(|q| q.front().copied()),
-        Some(Some(g1_b)),
-        "group 1's queued store must remain queued after group 0 fails"
+
+    // Complete group 1's first store and verify `g1_b` advances as a host-tier `Store`.
+    push_completion(
+        &mut pool,
+        g1_store_id,
+        Completion::Stored { keys: vec![g1_a] },
+    );
+    sched.step();
+    let g1_wave2 = drain_requests(&mut pool);
+    assert!(
+        g1_wave2.iter().any(|(_, r)| matches!(
+            r,
+            PoolRequest::Store { group, keys, .. } if *group == g1 && keys == &[g1_b]
+        )),
+        "group 1's queued store must advance after group 0 fails and g1_a completes: {g1_wave2:?}"
     );
 }
 
@@ -2777,4 +2798,79 @@ fn demote_unheld_joining_other_region_write_through_store_preserves_other_region
             "demoting_unheld must drain cleanly (succeed={succeed})"
         );
     }
+}
+
+#[test]
+fn message_kind_name_and_incremental_demote_unheld_wave_pacing() {
+    let (tx, _rx) = crossbeam_channel::bounded(1);
+    assert_eq!(Message::DemoteUnheld(0, 0, tx).kind_name(), "DemoteUnheld");
+    let (tx, _rx) = crossbeam_channel::bounded(1);
+    assert_eq!(
+        Message::AttachHost(vec![0], None, tx).kind_name(),
+        "AttachHost"
+    );
+    let (tx, _rx) = crossbeam_channel::bounded(1);
+    assert_eq!(Message::DetachHost(vec![0], tx).kind_name(), "DetachHost");
+    assert_eq!(Message::Relist.kind_name(), "Relist");
+    assert_eq!(Message::Shutdown.kind_name(), "Shutdown");
+
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
+    custom_tuning.copy_budget = Some(16 * PAGE);
+    sched.policy.tuning.store(Arc::new(custom_tuning));
+    sched.policy.budget.copy_budget = 16 * PAGE;
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    let keys: Vec<Key> = (1..=64u32)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            raw[31] = 0xD7;
+            Key(raw)
+        })
+        .collect();
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        keys.iter().map(|&k| (k, 0, 16, 0, 1, 0)).collect(),
+    );
+
+    let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(0, 0, demote_tx));
+    sched.pair.post().unwrap();
+
+    // Only one `copy_budget` wave (16 blocks) is active after `apply()`, and the scheduler reports
+    // no ready busy-spin while that wave fills `copy_budget`.
+    assert!(
+        !sched.has_ready_demote_unheld(),
+        "scheduler must not busy-spin while the active copy_budget wave is in flight"
+    );
+
+    let mut waves = Vec::new();
+    let mut stored = 0usize;
+    for _ in 0..16 {
+        let reqs = drain_requests(&mut pool);
+        for (id, req) in reqs {
+            if let PoolRequest::Store { keys: batch, .. } = req {
+                waves.push(batch.len());
+                stored += batch.len();
+                push_completion(&mut pool, id, Completion::Stored { keys: batch });
+            }
+        }
+        sched.step();
+        if let Ok(done) = demote_rx.try_recv() {
+            assert_eq!(done.blocks, 64);
+            assert_eq!(stored, 64);
+            assert_eq!(waves, vec![16, 16, 16, 16]);
+            return;
+        }
+    }
+    panic!("incremental DemoteUnheld did not settle across 4 waves (stored={stored})");
 }
