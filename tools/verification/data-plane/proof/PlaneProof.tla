@@ -140,131 +140,107 @@ LEMMA PrefillHeld ==
 
 LEMMA DecodeHeld ==
   ASSUME IndInv, NEW q \in Requests, Active(q), NEW i \in ItemsOf(q), df[q][i] # NONE
-  PROVE  /\ HasPages(q)
-         /\ df[q][i] \in Frames /\ FrameReplica[df[q][i]] = rd[q]
+  PROVE  /\ df[q][i] \in Frames /\ FrameReplica[df[q][i]] = rd[q]
          /\ owner[df[q][i]] = q \/ q \in pins[df[q][i]]
          /\ via[q][i] # "hit" => owner[df[q][i]] = q
-  <1>1. i \in Items
-    BY DEF ItemsOf, Items, FullNames
-  <1>2. HasPages(q)
-    BY <1>1 DEF IndInv, DecodeInv, DecodeOf
-  <1> QED
-    BY <1>2 DEF IndInv, DecodeInv, DecodeOf
+  BY DEF IndInv, DecodeInv, DecodeOf
 
 (* The pages of a request end distinct prefixes.                           *)
 LEMMA PrefixDistinct ==
   \A q \in Requests : \A i, j \in Full[q] : i # j => Prefix[q][i] # Prefix[q][j]
   BY Assumptions DEF Sizes
 
-(* The clause on a request's decode in five parts, so that a step can show *)
+(* The clause on a request's decode in four parts, so that a step can show *)
 (* each part apart.                                                         *)
 DA(x) ==
-    HasPages(x) =>
-        /\ phase[x] # "new"
-        /\ \A i \in Items : i \notin ItemsOf(x) => fill[x][i] = NONE /\ via[x][i] = NONE
-        /\ \A i \in ItemsOf(x) : fill[x][i] # NONE /\ df[x][i] \in Frames
-DB(x) == ~HasPages(x) => \A i \in Items : df[x][i] = NONE /\ via[x][i] = NONE
+    /\ \A i \in Items : i \notin ItemsOf(x) => fill[x][i] = NONE /\ via[x][i] = NONE /\ df[x][i] = NONE
+    /\ \A i \in ItemsOf(x) :
+          /\ (fill[x][i] = NONE) <=> (df[x][i] = NONE)
+          /\ fill[x][i] = NONE => via[x][i] = NONE
+          /\ fill[x][i] # NONE => phase[x] # "new" /\ df[x][i] \in Frames
 DC(x) ==
-    HasPages(x) /\ Active(x) =>
-        /\ \A i \in ItemsOf(x) :
+    Active(x) =>
+        /\ \A i \in ItemsOf(x) : df[x][i] # NONE =>
               /\ FrameReplica[df[x][i]] = rd[x]
               /\ via[x][i] = "hit" =>
                     i \in Full[x] /\ fill[x][i] = "ok"
                     /\ fkey[df[x][i]] = ItemKey(x, i) /\ x \in pins[df[x][i]]
               /\ via[x][i] # "hit" => owner[df[x][i]] = x
-        /\ \A i, j \in ItemsOf(x) : i # j => df[x][i] # df[x][j]
+        /\ \A i, j \in ItemsOf(x) :
+              i # j /\ df[x][i] # NONE /\ df[x][j] # NONE => df[x][i] # df[x][j]
 DD(x) ==
     /\ phase[x] = "routed" =>
-          /\ \A i \in Items : fill[x][i] \in {NONE, "ok", "wait"} /\ via[x][i] \in {NONE, "hit"}
-          /\ \A i \in Items : fill[x][i] = "ok" <=> via[x][i] = "hit"
-    /\ phase[x] \in {"handoff", "decode"} => HasPages(x)
+          /\ \A i \in Items : fill[x][i] \in {NONE, "ok", "wait"} /\ via[x][i] \in {NONE, "hit", "follow"}
+          /\ \A i \in Items : fill[x][i] = "ok" <=> via[x][i] \in {"hit", "follow"}
+          /\ (\E i \in ItemsOf(x) : via[x][i] = "hit" \/ fill[x][i] = "wait") => ReservedPages(x)
+    /\ phase[x] \in {"handoff", "decode"} => ReservedPages(x)
     /\ phase[x] = "decode" => \A i \in ItemsOf(x) : Delivered(x, i)
 DE(x) ==
     \A i \in ItemsOf(x) :
-        /\ via[x][i] \in {"push", "read"} => ps[x] = ds[x]
-        /\ via[x][i] \in {"pull_host", "pull_store"} => i \in Full[x]
-        /\ phase[x] = "handoff" /\ via[x][i] = "push" /\ fill[x][i] = "wait" => pstate[x] = "computed"
+        /\ via[x][i] \in {"read", "follow"} => ps[x] = ds[x]
+        /\ via[x][i] \in {"pull_host", "pull_store", "follow"} => i \in Full[x]
 
-LEMMA DecodeSplit == \A x : DecodeOf(x) <=> DA(x) /\ DB(x) /\ DC(x) /\ DD(x) /\ DE(x)
-  BY DEF DecodeOf, DA, DB, DC, DD, DE
+LEMMA DecodeSplit == \A x : DecodeOf(x) <=> DA(x) /\ DC(x) /\ DD(x) /\ DE(x)
+  BY DEF DecodeOf, DA, DC, DD, DE
 
-LEMMA DecodeSplitNext == \A x : DecodeOf(x)' <=> DA(x)' /\ DB(x)' /\ DC(x)' /\ DD(x)' /\ DE(x)'
-  BY DEF DecodeOf, DA, DB, DC, DD, DE
+LEMMA DecodeSplitNext == \A x : DecodeOf(x)' <=> DA(x)' /\ DC(x)' /\ DD(x)' /\ DE(x)'
+  BY DEF DecodeOf, DA, DC, DD, DE
 
 (* A request's clause on its decode holds after a step that leaves its      *)
-(* route, items and fills alone, the keys and owners of the pages it holds  *)
-(* and its pins on them, and keeps the prefill computed while a push it     *)
-(* chose waits.                                                             *)
-LEMMA DecodeKeptBy ==
+(* route, items and fills alone, and the keys, owners and pins of the pages *)
+(* it holds.                                                                *)
+LEMMA DecodeKept ==
   ASSUME NEW x \in Requests, DecodeOf(x),
          phase'[x] = phase[x], rd'[x] = rd[x], ps'[x] = ps[x], ds'[x] = ds[x],
          fill'[x] = fill[x], via'[x] = via[x], df'[x] = df[x],
-         \A i \in ItemsOf(x) : phase[x] = "handoff" /\ via[x][i] = "push" /\ fill[x][i] = "wait"
-                                => pstate'[x] = "computed",
-         HasPages(x) /\ Active(x) =>
-            \A i \in ItemsOf(x) :
+         Active(x) =>
+            \A i \in ItemsOf(x) : df[x][i] # NONE =>
                 /\ fkey'[df[x][i]] = fkey[df[x][i]]
                 /\ owner'[df[x][i]] = owner[df[x][i]]
                 /\ x \in pins[df[x][i]] => x \in pins'[df[x][i]]
   PROVE  DecodeOf(x)'
-  <1>1. HasPages(x)' = HasPages(x) /\ Active(x)' = Active(x)
-    BY DEF HasPages, Active
+  <1>1. ReservedPages(x)' = ReservedPages(x) /\ Active(x)' = Active(x)
+    BY DEF ReservedPages, Active
   <1>2. \A i : ItemKey(x, i)' = ItemKey(x, i) /\ Delivered(x, i)' = Delivered(x, i)
     BY DEF ItemKey, Delivered
-  <1>3. DA(x) /\ DB(x) /\ DC(x) /\ DD(x) /\ DE(x)
+  <1>3. DA(x) /\ DC(x) /\ DD(x) /\ DE(x)
     BY DecodeSplit
-  <1>4. DA(x)' /\ DB(x)'
-    BY <1>1, <1>3 DEF DA, DB
+  <1>4. DA(x)'
+    BY <1>3 DEF DA
   <1>5. DC(x)'
-    <2> SUFFICES ASSUME HasPages(x)', Active(x)'
-                 PROVE  /\ \A i \in ItemsOf(x) :
+    <2> SUFFICES ASSUME Active(x)'
+                 PROVE  /\ \A i \in ItemsOf(x) : df'[x][i] # NONE =>
                               /\ FrameReplica[df'[x][i]] = rd'[x]
                               /\ via'[x][i] = "hit" =>
                                     i \in Full[x] /\ fill'[x][i] = "ok"
                                     /\ fkey'[df'[x][i]] = ItemKey(x, i)' /\ x \in pins'[df'[x][i]]
                               /\ via'[x][i] # "hit" => owner'[df'[x][i]] = x
-                        /\ \A i, j \in ItemsOf(x) : i # j => df'[x][i] # df'[x][j]
+                        /\ \A i, j \in ItemsOf(x) :
+                              i # j /\ df'[x][i] # NONE /\ df'[x][j] # NONE => df'[x][i] # df'[x][j]
       BY DEF DC
-    <2>1. HasPages(x) /\ Active(x)
+    <2>1. Active(x)
       BY <1>1
-    <2>2. \A i \in ItemsOf(x) :
+    <2>2. \A i \in ItemsOf(x) : df[x][i] # NONE =>
             /\ FrameReplica[df[x][i]] = rd[x]
             /\ via[x][i] = "hit" =>
                   i \in Full[x] /\ fill[x][i] = "ok"
                   /\ fkey[df[x][i]] = ItemKey(x, i) /\ x \in pins[df[x][i]]
             /\ via[x][i] # "hit" => owner[df[x][i]] = x
       BY <2>1, <1>3 DEF DC
-    <2>3. \A i, j \in ItemsOf(x) : i # j => df[x][i] # df[x][j]
+    <2>3. \A i, j \in ItemsOf(x) :
+            i # j /\ df[x][i] # NONE /\ df[x][j] # NONE => df[x][i] # df[x][j]
       BY <2>1, <1>3 DEF DC
-    <2>4. \A i \in ItemsOf(x) : /\ fkey'[df[x][i]] = fkey[df[x][i]]
-                                /\ owner'[df[x][i]] = owner[df[x][i]]
-                                /\ x \in pins[df[x][i]] => x \in pins'[df[x][i]]
+    <2>4. \A i \in ItemsOf(x) : df[x][i] # NONE =>
+            /\ fkey'[df[x][i]] = fkey[df[x][i]]
+            /\ owner'[df[x][i]] = owner[df[x][i]]
+            /\ x \in pins[df[x][i]] => x \in pins'[df[x][i]]
       BY <2>1
     <2> QED
       BY <2>2, <2>3, <2>4, <1>2
-  <1>6. DD(x)'
-    BY <1>1, <1>2, <1>3 DEF DD
-  <1>7. DE(x)'
-    BY <1>3 DEF DE
+  <1>6. DD(x)' /\ DE(x)'
+    BY <1>1, <1>2, <1>3 DEF DD, DE
   <1> QED
-    BY <1>4, <1>5, <1>6, <1>7, DecodeSplitNext
-
-LEMMA DecodeKept ==
-  ASSUME NEW x \in Requests, DecodeOf(x),
-         phase'[x] = phase[x], rd'[x] = rd[x], ps'[x] = ps[x], ds'[x] = ds[x],
-         fill'[x] = fill[x], via'[x] = via[x], df'[x] = df[x],
-         pstate[x] = "computed" => pstate'[x] = "computed",
-         HasPages(x) /\ Active(x) =>
-            \A i \in ItemsOf(x) :
-                /\ fkey'[df[x][i]] = fkey[df[x][i]]
-                /\ owner'[df[x][i]] = owner[df[x][i]]
-                /\ x \in pins[df[x][i]] => x \in pins'[df[x][i]]
-  PROVE  DecodeOf(x)'
-  <1>1. \A i \in ItemsOf(x) : phase[x] = "handoff" /\ via[x][i] = "push" /\ fill[x][i] = "wait"
-                                => pstate'[x] = "computed"
-    BY DEF DecodeOf
-  <1> QED
-    BY <1>1, DecodeKeptBy
+    BY <1>4, <1>5, <1>6, DecodeSplitNext
 
 -----------------------------------------------------------------------------
 (* What a free device page is not: a page of a request's prefill or decode  *)
@@ -313,19 +289,19 @@ LEMMA PrefillKept ==
   BY DEF PrefillInv, PrefillOf, Holds
 
 LEMMA DecodeKeptAll ==
-  ASSUME DecodeInv, UNCHANGED <<fill, via, df, phase, rd, fkey, pins, owner, ds, ps, pstate>>
+  ASSUME DecodeInv, UNCHANGED <<fill, via, df, phase, rd, fkey, pins, owner, ds, ps>>
   PROVE  DecodeInv'
-  BY DEF DecodeInv, DecodeOf, HasPages, Active, ItemKey, Delivered
+  BY DEF DecodeInv, DecodeOf, ReservedPages, Active, ItemKey, Delivered
 
 LEMMA CopyKept ==
-  ASSUME CopyInv, UNCHANGED <<xfers, phase, fill, df, via, pf, pstate, ds, hkey>>
+  ASSUME CopyInv, UNCHANGED <<xfers, phase, fill, df, via, pf, ds, hkey>>
   PROVE  CopyInv'
   BY DEF CopyInv, CopyOk, ItemKey, Lay
 
 LEMMA OwnKept ==
-  ASSUME OwnInv, UNCHANGED <<owner, pstate, pf, fill, phase, df, via>>
+  ASSUME OwnInv, UNCHANGED <<owner, pstate, pf, phase, df, via>>
   PROVE  OwnInv'
-  BY DEF OwnInv, HasPages, Active
+  BY DEF OwnInv, Active
 
 LEMMA LeaseKept ==
   ASSUME LeaseInv, UNCHANGED <<lease, pstate, pf>>
@@ -401,16 +377,16 @@ THEOREM InitInv == Init => IndInv
 <1>3. DecodeInv
   <2>1. \A q \in Requests : ItemsOf(q) \subseteq Items
     BY DEF ItemsOf, Items, FullNames
-  <2>2. \A q \in Requests : ~HasPages(q) /\ phase[q] = "new"
-    BY DEF HasPages
+  <2>2. \A q \in Requests : phase[q] = "new" /\ ~Active(q)
+    BY DEF Active
   <2>3. \A q \in Requests : \A i \in Items : df[q][i] = NONE /\ via[q][i] = NONE /\ fill[q][i] = NONE
     OBVIOUS
   <2>4. \A q \in Requests : DecodeOf(q)
     <3> SUFFICES ASSUME NEW q \in Requests PROVE DecodeOf(q)
       OBVIOUS
-    <3>1. ~HasPages(q) /\ phase[q] = "new" /\ \A i \in Items : df[q][i] = NONE /\ via[q][i] = NONE
+    <3>1. phase[q] = "new" /\ ~Active(q) /\ \A i \in Items : df[q][i] = NONE /\ via[q][i] = NONE /\ fill[q][i] = NONE
       BY <2>2, <2>3
-    <3>2. \A i \in ItemsOf(q) : via[q][i] = NONE
+    <3>2. \A i \in ItemsOf(q) : df[q][i] = NONE /\ via[q][i] = NONE /\ fill[q][i] = NONE
       BY <3>1, <2>1
     <3> QED
       BY <3>1, <3>2 DEF DecodeOf
@@ -431,18 +407,18 @@ THEOREM InvSafe == IndInv => Safety
 <1> USE Assumptions DEF Design, Sizes
 <1>1. Faithful /\ Filled /\ Resharded
   BY DEF IndInv
-<1>5. Reserved /\ UnkeyedPushed
+<1>5. Reserved /\ UnkeyedDirect
   <2> SUFFICES ASSUME NEW t \in xfers
                PROVE  owner[t.dst] = t.q /\ FrameReplica[t.dst] = rd[t.q]
                       /\ (t.kind = "get" => t.i \in Full[t.q])
-    BY DEF Reserved, UnkeyedPushed
+    BY DEF Reserved, UnkeyedDirect
   <2>1. CopyOk(t)
     BY DEF IndInv, CopyInv
   <2>2. t.q \in Requests /\ t.i \in ItemsOf(t.q) /\ Active(t.q) /\ t.dst = df[t.q][t.i]
-        /\ via[t.q][t.i] \in {"push", "read", "pull_host", "pull_store"}
+        /\ via[t.q][t.i] \in {"read", "pull_host", "pull_store"}
     BY <2>1 DEF CopyOk, Active
   <2>3. df[t.q][t.i] # NONE
-    BY <2>1 DEF IndInv, DecodeInv, DecodeOf, CopyOk, HasPages
+    BY <2>1 DEF IndInv, DecodeInv, DecodeOf, CopyOk, NONE
   <2>4. owner[t.dst] = t.q /\ FrameReplica[t.dst] = rd[t.q]
     BY <2>2, <2>3, DecodeHeld
   <2>5. t.kind = "get" => t.i \in Full[t.q]
@@ -457,30 +433,20 @@ THEOREM InvSafe == IndInv => Safety
           \A i \in ItemsOf(q) : pf[q][i] # NONE => owner[pf[q][i]] = q \/ q \in pins[pf[q][i]]
     BY PrefillHeld
   <2>3. \A t \in xfers : t.held =>
-          CASE t.kind = "push" -> owner[t.src] = t.q \/ t.q \in pins[t.src]
-            [] t.src = STORE -> TRUE
+          CASE t.src = STORE -> TRUE
             [] OTHER -> hkey[t.src] = t.k
     <3> SUFFICES ASSUME NEW t \in xfers, t.held
-                 PROVE  CASE t.kind = "push" -> owner[t.src] = t.q \/ t.q \in pins[t.src]
-                           [] t.src = STORE -> TRUE
+                 PROVE  CASE t.src = STORE -> TRUE
                            [] OTHER -> hkey[t.src] = t.k
       OBVIOUS
     <3>1. CopyOk(t)
       BY DEF IndInv, CopyInv
-    <3>2. CASE t.kind = "push"
-      <4>1. t.q \in Requests /\ t.i \in ItemsOf(t.q) /\ t.src = pf[t.q][t.i] /\ pstate[t.q] = "computed"
-        BY <3>1, <3>2 DEF CopyOk
-      <4> QED
-        BY <3>2, <4>1, PrefillHeld
-    <3>3. CASE t.kind = "read"
-      BY <3>1, <3>3 DEF CopyOk
-    <3>4. CASE t.kind = "get"
-      <4>1. t.src = STORE \/ (t.src \in Slots /\ hkey[t.src] = t.k)
-        BY <3>1, <3>4 DEF CopyOk
-      <4> QED
-        BY <3>4, <4>1
+    <3>2. t.kind = "get"
+      BY <3>1 DEF CopyOk
+    <3>3. t.src = STORE \/ (t.src \in Slots /\ hkey[t.src] = t.k)
+      BY <3>1, <3>2 DEF CopyOk
     <3> QED
-      BY <3>1, <3>2, <3>3, <3>4 DEF CopyOk
+      BY <3>3
   <2>4. \A m \in moves : m.held =>
           CASE m.from = "device" -> fkey[m.src] = m.k
             [] m.from = "host" -> hkey[m.src] = m.k

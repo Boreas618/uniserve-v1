@@ -376,11 +376,6 @@ impl Server {
                 self.send_events();
                 StepQueue::Stopped
             }
-            Ok(Handling::Landing(exposure)) => {
-                self.begin_landing(id, request_id, exposure);
-                self.send_events();
-                StepQueue::Stopped
-            }
             Ok(Handling::Held) => {
                 // Multiplexed connections (`Transfer`, `Head`, `Worker`) tag each RPC with its own
                 // `request_id`: never head-of-line block their queue when one request suspends in
@@ -650,6 +645,17 @@ impl Server {
                     ));
                 }
                 self.local_copy_done(id, *number, *ok, *fallback)
+            }
+            Request::SetLocalCopy { enabled } => {
+                if !local || epoch == 0 {
+                    return Err(invalid(
+                        "set_local_copy must be requested by a local engine head (epoch > 0)",
+                    ));
+                }
+                if let Some(client) = self.connections.clients.get_mut(&id) {
+                    client.local_copy_enabled = *enabled;
+                }
+                Ok(Handling::ok(Response::LocalCopyNoted))
             }
             Request::ExpirePending {
                 deployment: target_deployment,
@@ -977,12 +983,11 @@ impl Server {
                 deployment,
                 ranges,
                 transport,
-                write,
             } => {
                 Self::peer_of(role, deployment)?;
-                self.expose(id, deployment, ranges, *transport, *write)
+                self.expose(id, deployment, ranges, *transport)
             }
-            Request::Unexpose { exposure, land } => Ok(self.unexpose(id, *exposure, *land)),
+            Request::Unexpose { exposure } => Ok(self.unexpose(id, *exposure)),
             Request::Borrow {
                 deployment,
                 session,
@@ -991,6 +996,15 @@ impl Server {
                 Self::peer_of(role, deployment)?;
                 self.sessions
                     .borrow_lend(id, deployment, (*session, *owner))
+            }
+            Request::Follow {
+                deployment,
+                session,
+                owner,
+            } => {
+                Self::peer_of(role, deployment)?;
+                self.sessions
+                    .follow_lend(id, deployment, (*session, *owner))
             }
             Request::Return {
                 deployment,

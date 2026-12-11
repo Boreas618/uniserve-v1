@@ -83,3 +83,29 @@ def test_a_hybrid_model_is_transferred_between_tensor_parallel_degrees(
         **handoffs.schedule(repository),
     ) as server:
         handoffs.assert_transferred_without_prompt(server, reference)
+
+
+@pytest.mark.parametrize(("prefill", "decode"), [(1, 2), (2, 1)])
+def test_streaming_kv_follow_reshards_multi_chunk_hybrid_prompt(
+    repository: Path,
+    deployments: Deployments,
+    reference: handoffs.Ranked,
+    prefill: int,
+    decode: int,
+):
+    """Multi-chunk hybrid prefill streams committed attention KV blocks across
+    TP degrees while keeping recurrent/overwritten state for the final handoff,
+    matching the undivided reference without recomputing prompt tokens on
+    decode.
+    """  # noqa: D205
+    with deployments.serve(
+        merged(
+            handoffs.HYBRID_OPTIONS,
+            {"chunked_prefill_size": 256},
+            _degrees(prefill, decode),
+        ),
+        name=f"hybrid-follow-tp{prefill}-tp{decode}",
+        calibration=deployments.calibration(),
+        **handoffs.schedule(repository),
+    ) as server:
+        handoffs.assert_transferred_without_prompt(server, reference)

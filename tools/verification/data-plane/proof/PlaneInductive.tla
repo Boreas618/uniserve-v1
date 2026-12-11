@@ -40,11 +40,8 @@ Sizes ==
 -----------------------------------------------------------------------------
 (* The request's items and its route.                                       *)
 Fills == {NONE, "ok", "wait", "moving", "miss", "redone"}
-Ways == {NONE, "hit", "compute", "push", "read", "pull_host", "pull_store"}
+Ways == {NONE, "hit", "follow", "compute", "read", "pull_host", "pull_store"}
 Phases == {"new", "routed", "handoff", "decode", "done"}
-
-(* Whether the decode has reserved request q's pages.                       *)
-HasPages(q) == \E i \in Items : fill[q][i] # NONE
 
 TypeInv ==
     /\ DOMAIN content = Frames /\ \A f \in Frames : DOMAIN content[f] = Ranks
@@ -92,34 +89,34 @@ PrefillOf(q, i) ==
 
 PrefillInv == \A q \in Requests : pstate[q] = "computed" => \A i \in ItemsOf(q) : PrefillOf(q, i)
 
-(* The decode's pages once reserved: each item's page on the decode's       *)
-(* replica, a hit cached under the item's key and pinned, every other      *)
-(* private to the request, all distinct; the fill and the way of each item  *)
-(* agree with the phase.                                                    *)
+(* The decode's pages (from streaming follow or final reservation): each    *)
+(* item with a page lies on the decode's replica, a hit cached under its    *)
+(* key and pinned, every other private to the request, all distinct; the    *)
+(* fill and the way of each item agree with the phase.                      *)
 DecodeOf(q) ==
-    /\ HasPages(q) =>
-          /\ phase[q] # "new"
-          /\ \A i \in Items : i \notin ItemsOf(q) => fill[q][i] = NONE /\ via[q][i] = NONE
-          /\ \A i \in ItemsOf(q) : fill[q][i] # NONE /\ df[q][i] \in Frames
-    /\ ~HasPages(q) => \A i \in Items : df[q][i] = NONE /\ via[q][i] = NONE
-    /\ HasPages(q) /\ Active(q) =>
-          /\ \A i \in ItemsOf(q) :
+    /\ \A i \in Items : i \notin ItemsOf(q) => fill[q][i] = NONE /\ via[q][i] = NONE /\ df[q][i] = NONE
+    /\ \A i \in ItemsOf(q) :
+          /\ (fill[q][i] = NONE) <=> (df[q][i] = NONE)
+          /\ fill[q][i] = NONE => via[q][i] = NONE
+          /\ fill[q][i] # NONE => phase[q] # "new" /\ df[q][i] \in Frames
+    /\ Active(q) =>
+          /\ \A i \in ItemsOf(q) : df[q][i] # NONE =>
                 /\ FrameReplica[df[q][i]] = rd[q]
                 /\ via[q][i] = "hit" =>
                       i \in Full[q] /\ fill[q][i] = "ok"
                       /\ fkey[df[q][i]] = ItemKey(q, i) /\ q \in pins[df[q][i]]
                 /\ via[q][i] # "hit" => owner[df[q][i]] = q
-          /\ \A i, j \in ItemsOf(q) : i # j => df[q][i] # df[q][j]
+          /\ \A i, j \in ItemsOf(q) :
+                i # j /\ df[q][i] # NONE /\ df[q][j] # NONE => df[q][i] # df[q][j]
     /\ phase[q] = "routed" =>
-          /\ \A i \in Items : fill[q][i] \in {NONE, "ok", "wait"} /\ via[q][i] \in {NONE, "hit"}
-          /\ \A i \in Items : fill[q][i] = "ok" <=> via[q][i] = "hit"
-    /\ phase[q] \in {"handoff", "decode"} => HasPages(q)
+          /\ \A i \in Items : fill[q][i] \in {NONE, "ok", "wait"} /\ via[q][i] \in {NONE, "hit", "follow"}
+          /\ \A i \in Items : fill[q][i] = "ok" <=> via[q][i] \in {"hit", "follow"}
+          /\ (\E i \in ItemsOf(q) : via[q][i] = "hit" \/ fill[q][i] = "wait") => ReservedPages(q)
+    /\ phase[q] \in {"handoff", "decode"} => ReservedPages(q)
     /\ phase[q] = "decode" => \A i \in ItemsOf(q) : Delivered(q, i)
     /\ \A i \in ItemsOf(q) :
-          /\ via[q][i] \in {"push", "read"} => ps[q] = ds[q]
-          /\ via[q][i] \in {"pull_host", "pull_store"} => i \in Full[q]
-          /\ phase[q] = "handoff" /\ via[q][i] = "push" /\ fill[q][i] = "wait" =>
-                pstate[q] = "computed"
+          /\ via[q][i] \in {"read", "follow"} => ps[q] = ds[q]
+          /\ via[q][i] \in {"pull_host", "pull_store", "follow"} => i \in Full[q]
 
 DecodeInv == \A q \in Requests : DecodeOf(q)
 
@@ -128,18 +125,17 @@ DecodeInv == \A q \in Requests : DecodeOf(q)
 (* decode's page; an item moving has its copy.                              *)
 CopyOk(t) ==
     /\ t = Copy(t.kind, t.q, t.i, t.src, t.dst, t.k, t.l, t.held, t.left)
-    /\ t.kind \in {"push", "read", "get"}
+    /\ t.kind \in {"read", "get"}
     /\ t.q \in Requests
     /\ t.i \in ItemsOf(t.q)
     /\ phase[t.q] = "handoff"
     /\ fill[t.q][t.i] = "moving"
     /\ t.dst = df[t.q][t.i]
-    /\ t.kind \in {"push", "read"} =>
-          /\ via[t.q][t.i] = t.kind
+    /\ t.kind = "read" =>
+          /\ via[t.q][t.i] = "read"
           /\ t.src = pf[t.q][t.i]
-          /\ t.held = (t.kind = "push")
+          /\ ~t.held
           /\ t.left \subseteq Ranks
-    /\ t.kind = "push" => pstate[t.q] = "computed"
     /\ t.kind = "get" =>
           /\ via[t.q][t.i] \in {"pull_host", "pull_store"}
           /\ t.held
@@ -162,7 +158,7 @@ OwnInv ==
         /\ owner[f] \in Requests
         /\ \E i \in ItemsOf(owner[f]) :
               \/ pstate[owner[f]] = "computed" /\ i \in Unkeyed /\ pf[owner[f]][i] = f
-              \/ HasPages(owner[f]) /\ Active(owner[f]) /\ df[owner[f]][i] = f /\ via[owner[f]][i] # "hit"
+              \/ Active(owner[f]) /\ df[owner[f]][i] = f /\ via[owner[f]][i] # "hit"
 
 (* A lease is the prefill's, on one of its pages, while it holds them.      *)
 LeaseInv ==

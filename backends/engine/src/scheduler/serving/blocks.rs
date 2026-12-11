@@ -1307,20 +1307,6 @@ impl Scheduler {
             self.adopt_in_place(owner, &lend, import);
             return;
         }
-        // The pages are read over the first transport the session's Storage Server crosses
-        // hosts by; a server that states none imports nothing, and the request computes its
-        // prompt here.
-        let Some(&transport) = self.handoff.transports.first() else {
-            tracing::warn!(
-                request = id.0,
-                "the Storage Server states no handoff transport: the request computes its \
-                 prompt here"
-            );
-            self.count_import(None);
-            self.release_adopted(owner);
-            self.take(import.failed());
-            return;
-        };
         let (base, top) = import.positions();
         let block = self.arenas.block_size.max(1);
         // The imported step's commit snapshots the state at the last block boundary below `top`,
@@ -1343,12 +1329,27 @@ impl Scheduler {
             let end = u32::try_from(top.div_ceil(block)).unwrap_or(u32::MAX);
             tables.extend(super::precopy::lacking(held, class, first, end));
         }
-        // Every position is the owner's already: nothing moves, and the step lands as imported, as a
-        // copy that landed does ([`Scheduler::complete_import`]).
-        if tables.is_empty() {
-            self.complete_import(owner, import, &[], None);
-            return;
-        }
+        // The pages are read over the first transport the session's Storage Server crosses
+        // hosts by; a server that states none imports nothing when bytes must copy, and the
+        // request computes its prompt here. When `tables` is empty (every prompt block was already
+        // streamed or adopted), submit the zero-page `Request::Import` anyway so the Storage
+        // Server explicitly returns the standing lend (same-host `give_back` or cross-host
+        // `Request::Return`) instead of leaking the prefill owner until lease expiry.
+        let transport = match self.handoff.transports.first().copied() {
+            Some(transport) => transport,
+            None if tables.is_empty() => runtime::TransportCode(0),
+            None => {
+                tracing::warn!(
+                    request = id.0,
+                    "the Storage Server states no handoff transport: the request computes its \
+                     prompt here"
+                );
+                self.count_import(None);
+                self.release_adopted(owner);
+                self.take(import.failed());
+                return;
+            }
+        };
         // Every lend names the Storage Server of its lender's host when that server listens at a
         // TCP endpoint. A lend that names this scheduler's own server lies in the pool this
         // import is submitted to, which reaches it by its session and owner alone: the import
@@ -1385,7 +1386,7 @@ impl Scheduler {
                 owner: OwnerId(lend.owner),
             },
             // The importer's host reads the lent pages (a device copy on one host).
-            push: false,
+            follow: false,
             transport,
             trace,
         };
@@ -1695,8 +1696,14 @@ impl Scheduler {
             } else {
                 true
             };
-            let never =
-                !self.numbered_holds(index, top, writes) || self.lifecycle.draining.is_some();
+            let has_needs = self
+                .handoff
+                .imports
+                .get(&owner)
+                .and_then(PendingImport::transfer)
+                .is_some_and(|transfer| !transfer.needs.is_empty());
+            let never = (has_needs && !self.numbered_holds(index, top, writes))
+                || self.lifecycle.draining.is_some();
             if never {
                 if is_move {
                     tracing::warn!(
@@ -1961,6 +1968,9 @@ impl Scheduler {
             Some((is_move, req_id, index, needs))
         });
         if let Some((is_move, req_id, index, needs)) = info {
+            // Abandon speculative streaming followers on this group FIRST so follow holders never
+            // starve real handoffs or group moves.
+            self.abandon_followers_on_group(index);
             let in_flight = self.in_flight_import_needs();
             self.expand_for_import_shortage(&needs, &in_flight);
             if !is_move {
@@ -2096,7 +2106,11 @@ impl Scheduler {
             return;
         }
 
-        let new_owner = self.alloc_owner();
+        // Keep `MoveStage::Lending` keyed under `from` and defer `alloc_owner()` until
+        // `move_lent()` is actually ready to submit `Request::Attach` on the target group.
+        // Allocating the destination `OwnerId` before `Request::Lend` completes lets a concurrent
+        // arrival advance `BufferPool::numbers` past it and causes `Attach` to be refused with
+        // `Cause::Owner`.
         if let Some(entry) = self.requests.get_mut(&id) {
             entry.begin_group_move();
         }
@@ -2109,9 +2123,9 @@ impl Scheduler {
             after: Vec::new(),
         });
         self.handoff.imports.insert(
-            new_owner,
+            from,
             PendingImport {
-                owner: new_owner,
+                owner: from,
                 home: to,
                 lender: Some((self.handoff.session, from)),
                 held: BlockRanges::default(),
@@ -2169,24 +2183,20 @@ impl Scheduler {
         let found = self
             .handoff
             .imports
-            .iter()
-            .find_map(|(&new, entry)| match &entry.phase {
+            .get(&from)
+            .and_then(|entry| match &entry.phase {
                 ImportPhase::Moving {
                     migrate,
                     from_home,
                     tables,
                     stage: MoveStage::Lending,
                     ..
-                } if entry.lender == Some((self.handoff.session, from)) => Some((
-                    new,
-                    entry.home,
-                    *from_home,
-                    tables.clone(),
-                    migrate.request(),
-                )),
+                } if entry.lender == Some((self.handoff.session, from)) => {
+                    Some((entry.home, *from_home, tables.clone(), migrate.request()))
+                }
                 _ => None,
             });
-        let Some((new, to, from_home, tables, request)) = found else {
+        let Some((to, from_home, tables, request)) = found else {
             return;
         };
         let Some(&transport) = self.handoff.transports.first() else {
@@ -2196,7 +2206,7 @@ impl Scheduler {
                 "the Storage Server states no transport: cross-group move failed"
             );
             self.fail_group_move(
-                new,
+                from,
                 "the buffer pool states no transport to copy the request's positions to another \
                  group"
                     .to_owned(),
@@ -2206,7 +2216,7 @@ impl Scheduler {
         let Some(to_group) = self.groups.get(to).map(|group| group.id()) else {
             self.pair.lent(from);
             self.fail_group_move(
-                new,
+                from,
                 "the target worker group is no longer available for cross-group move".to_owned(),
             );
             return;
@@ -2216,32 +2226,86 @@ impl Scheduler {
         // The old owner, now lent, holds its slot row on `from_home` until the import lands (or
         // an explicit `Detach` cleans it up on failure or cancellation).
         self.exec.detaching.insert(from, from_home);
-        self.groups[to].held += 1;
-        self.pair.submit(runtime::Request::Attach {
-            owner: new,
-            group: to_group,
-        });
+        // If an intra-group streaming follower on target group `to` already followed `from` and
+        // finished (its follow was closed by `Lend`), adopt its already-attached owner and omit
+        // every block it already holds from the final move `Import`.
+        let adopted_follower = self
+            .handoff
+            .follower_owner_for(None, self.handoff.session, from.0)
+            .and_then(|follower_owner| {
+                let entry = self.handoff.imports.get(&follower_owner)?;
+                let usable = entry.home == to && !entry.is_follow_active();
+                if usable {
+                    self.handoff.imports.remove(&follower_owner)
+                } else {
+                    self.release_holder(follower_owner);
+                    None
+                }
+            });
+
+        let Some(mut moving_entry) = self.handoff.imports.remove(&from) else {
+            return;
+        };
+        let (owner, mut move_tables) = if let Some(follower) = adopted_follower {
+            let mut trimmed = Vec::new();
+            for &(class, at, count) in &tables {
+                if self.arenas.overwritten.contains(&class) {
+                    trimmed.push((class, at, count));
+                } else {
+                    trimmed.extend(super::precopy::lacking(
+                        Some(&follower.held),
+                        class,
+                        at,
+                        at.saturating_add(count),
+                    ));
+                }
+            }
+            // Re-key the `ImportPhase::Moving` entry from `from` to the adopted `follower.owner`
+            // (which is already attached and counted in `self.groups[to].held`).
+            moving_entry.owner = follower.owner;
+            moving_entry.held = follower.held;
+            self.handoff.imports.insert(follower.owner, moving_entry);
+            (follower.owner, trimmed)
+        } else {
+            // Allocate `new_owner` strictly right before submitting `Request::Attach` so the
+            // buffer pool sees strictly monotonic owner IDs even when another request attached
+            // while `Request::Lend` was in flight.
+            let new_owner = self.alloc_owner();
+            self.groups[to].held += 1;
+            self.pair.submit(runtime::Request::Attach {
+                owner: new_owner,
+                group: to_group,
+            });
+            moving_entry.owner = new_owner;
+            self.handoff.imports.insert(new_owner, moving_entry);
+            (new_owner, tables)
+        };
+
         let id = request;
-        self.set_entry_owner(id, new, to_group);
+        self.set_entry_owner(id, owner, to_group);
         self.requests.homes.insert(id, to);
         if let Some(entry) = self.requests.get_mut(&id) {
             entry.apply_group_move_owner();
         }
+        // Even when `move_tables` is empty (every block was already streamed by the intra-group
+        // follower), submit the zero-page `Request::Import` through `MoveStage::Importing` so
+        // `BufferPool::import` explicitly returns `from`'s lend (`give_back`) and
+        // `Completion::Imported` advances cleanly through `move_imported`.
         let trace = self.requests.get(&id).map_or(0, |entry| entry.input.trace);
-        let needs = self.import_needs(to, &tables);
+        let needs = self.import_needs(to, &move_tables);
         let import_req = runtime::Request::Import {
-            owner: new,
-            tables,
+            owner,
+            tables: std::mem::take(&mut move_tables),
             lender: runtime::Lender {
                 endpoint: None,
                 session: self.handoff.session,
                 owner: from,
             },
-            push: false,
+            follow: false,
             transport,
             trace,
         };
-        if let Some(entry) = self.handoff.imports.get_mut(&new)
+        if let Some(entry) = self.handoff.imports.get_mut(&owner)
             && let ImportPhase::Moving { stage, .. } = &mut entry.phase
         {
             *stage = MoveStage::Importing(ImportTransfer {
@@ -2438,6 +2502,7 @@ impl Scheduler {
             let _ = self.cleanup_request_import(id, Some(new_owner));
         }
         self.wake_short_imports();
+        self.admit();
         true
     }
 

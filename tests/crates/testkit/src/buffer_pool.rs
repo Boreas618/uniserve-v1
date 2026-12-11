@@ -1212,7 +1212,7 @@ mod tests {
                 session,
                 owner: OwnerId(1),
             },
-            push: false,
+            follow: false,
             transport: storage::runtime::transport_code(hlse::kv::Transport::Nixl),
             trace: 0,
         };
@@ -1244,7 +1244,7 @@ mod tests {
                 session: 1,
                 owner: OwnerId(1),
             },
-            push: true,
+            follow: false,
             transport: storage::runtime::transport_code(hlse::kv::Transport::Nixl),
             trace: 0,
         };

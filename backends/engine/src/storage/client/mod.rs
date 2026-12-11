@@ -414,6 +414,28 @@ impl StorageClient {
         }
     }
 
+    /// Advertises whether this local engine head currently runs an active [`Event::LocalCopy`]
+    /// watcher loop (`Request::SetLocalCopy`).
+    pub(crate) fn set_local_copy(&self, enabled: bool) -> Result<()> {
+        let version = self.inner.transport.version();
+        if version < storage::protocol::LOCAL_COPY_OPT_IN_VERSION {
+            return Ok(());
+        }
+        match self
+            .inner
+            .transport
+            .request(&Request::SetLocalCopy { enabled })
+            .map_err(|error| storage_error("setting local copy subscription", error))?
+            .0
+        {
+            Response::LocalCopyNoted => Ok(()),
+            other => Err(storage_error(
+                "setting local copy subscription",
+                unexpected_response("set_local_copy", &other),
+            )),
+        }
+    }
+
     /// The group name of this rank's scope, when this is a rank connection.
     pub(crate) fn scope_group(&self) -> Option<String> {
         self.inner.scope.as_ref().map(|scope| scope.group.clone())

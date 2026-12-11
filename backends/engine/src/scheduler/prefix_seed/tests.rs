@@ -2527,10 +2527,10 @@ fn prefix_seed_deducts_precopy_demand_zero_copy_pins_and_falls_back_on_short_pin
         "PrecopyDemand must deduct all 4 seeded prefix blocks per class and report only 2 tail blocks"
     );
 
-    // Phase 4: `Message::Precopy` — Round 0 submits zero-copy `Request::Pin` for `[0..4)` and
-    // `Request::Import` ONLY for `[4..6)`. Simulate class 0 Pin returning short (only 2 of 4 blocks)
-    // so Round 1 must fall back to `Request::Import` for `(class 0, at 2, count 2)` without
-    // retrying `Pin` or falsely stagnating.
+    // Phase 4: `Message::Precopy` lists `Owners` ONCE, submits zero-copy `Request::Pin` for
+    // `[0..4)` and `Request::Import { follow: true }` ONLY for `[4..6)`. Simulate class 0 Pin
+    // returning short (only 2 of 4 blocks) so the evicted `[2..4)` falls back directly to a
+    // streaming `Request::Import { follow: true }` without polling `Owners` again or retrying `Pin`.
     let (precopy_tx, precopy_rx) = crossbeam_channel::bounded(1);
     target.apply(Message::Precopy(precopy_tx));
     target.step();
@@ -2577,12 +2577,27 @@ fn prefix_seed_deducts_precopy_demand_zero_copy_pins_and_falls_back_on_short_pin
                         },
                     );
                 }
-                PoolRequest::Import { tables, .. } => {
+                PoolRequest::Import { tables, follow, .. } => {
+                    assert!(follow, "Precopy must use streaming follow: true");
+                    // Mock BufferPool delivers the predecessor's currently committed blocks
+                    // (`0..6`) intersecting `tables` with `done: false` so the open-ended follow
+                    // stays alive until `Lend`.
+                    let blocks: Vec<(u8, u32)> = tables
+                        .iter()
+                        .flat_map(|&(c, at, n)| {
+                            let end = at.saturating_add(n).min(6);
+                            (at..end).map(move |pos| (c, pos))
+                        })
+                        .collect();
                     import_calls.push(tables);
                     push_completion(
                         &mut target_pool,
                         id,
-                        Completion::Imported { pages: Vec::new() },
+                        Completion::Followed {
+                            blocks,
+                            pages: Vec::new(),
+                            done: false,
+                        },
                     );
                 }
                 other => panic!("unexpected precopy request: {other:?}"),
@@ -2591,9 +2606,9 @@ fn prefix_seed_deducts_precopy_demand_zero_copy_pins_and_falls_back_on_short_pin
         target.step();
     }
 
-    assert!(
-        owners_rounds >= 3,
-        "expected Round 0 (pin+tail), Round 1 (fallback import of short-pinned [2..4)), Round 2 (converged), got {owners_rounds}"
+    assert_eq!(
+        owners_rounds, 1,
+        "streaming precopy must list Request::Owners exactly once (no polling loop)"
     );
     assert_eq!(
         pin_calls,
@@ -2602,8 +2617,8 @@ fn prefix_seed_deducts_precopy_demand_zero_copy_pins_and_falls_back_on_short_pin
     );
     assert_eq!(
         import_calls,
-        vec![vec![(0, 4, 2), (2, 4, 2)], vec![(0, 2, 2)]],
-        "Round 0 must import ONLY unseeded tails [4..6), and Round 1 must import evicted [2..4)"
+        vec![vec![(0, 2, u32::MAX - 2), (2, 4, u32::MAX - 4)]],
+        "short-pinned tail [2..4) and unseeded open-ended tail [4..u32::MAX) must coalesce into ONE open-ended follow"
     );
     let holder_owner = target
         .handoff
@@ -2614,16 +2629,15 @@ fn prefix_seed_deducts_precopy_demand_zero_copy_pins_and_falls_back_on_short_pin
     assert!(holder.held.lacking(2, 0, 6).is_empty());
     assert!(
         !target.has_seeded_owners(),
-        "passive seeded owner index must be cleared once precopy converges"
+        "passive seeded owner index must be cleared once precopy catches up"
     );
 }
 
-/// PD S7 regression: when an unseeded target runs `seed_only` on Round 0 (copying 1 owner to warm
-/// session-scoped `imported_sources`) and the remaining owners grow concurrently before Round 1 so
-/// total `residue_blocks` increases (`12 -> 16`), Round 1 MUST NOT falsely abort as stagnated — it
-/// must import all remaining owners and converge cleanly.
+/// Streaming pre-copy lists `Owners` once, launches one `Request::Import { follow: true }` per
+/// listed predecessor owner, replies ready once initial targets land, and keeps any still-open
+/// follow streaming newly committed blocks into the holder until `done: true`.
 #[test]
-fn precopy_seed_only_round_zero_does_not_falsely_stagnate_on_concurrent_growth() {
+fn streaming_precopy_lists_owners_once_and_continues_streaming_new_commits() {
     let (mut target, mut target_pool, _) = hybrid_scheduler(2, 20, 0xB2, 0x55, 1, false, true);
     finish_initial_list(&mut target, &mut target_pool, Vec::new());
     assert!(!target.has_seeded_owners());
@@ -2633,12 +2647,11 @@ fn precopy_seed_only_round_zero_does_not_falsely_stagnate_on_concurrent_growth()
     target.step();
 
     let mut tslot = 1u32;
-    let mut owners_round = 0usize;
-    let mut imported_per_round: Vec<usize> = Vec::new();
-    let mut round_imports = 0usize;
+    let mut owners_rounds = 0usize;
+    let mut follow_ids: Vec<(storage::runtime::RequestId, OwnerId)> = Vec::new();
     let mut done = false;
 
-    for _ in 0..32 {
+    for _ in 0..16 {
         let reqs = drain_requests(&mut target_pool);
         if reqs.is_empty() {
             if precopy_rx.try_recv().is_ok() {
@@ -2651,38 +2664,52 @@ fn precopy_seed_only_round_zero_does_not_falsely_stagnate_on_concurrent_growth()
         for (id, req) in reqs {
             match req {
                 PoolRequest::Owners => {
-                    if owners_round > 0 {
-                        imported_per_round.push(round_imports);
-                        round_imports = 0;
-                    }
-                    let runs = if owners_round == 0 {
-                        // Round 0: 3 owners × 4 blocks = 12 residue blocks.
-                        vec![
-                            (10u32, OwnerId(10), 0u8, 0u32, 4u32),
-                            (10u32, OwnerId(20), 0u8, 0u32, 4u32),
-                            (10u32, OwnerId(30), 0u8, 0u32, 4u32),
-                        ]
-                    } else {
-                        // Round 1+: owners 20 and 30 grew to 8 blocks each (`residue = 16 > 12`!).
-                        vec![
-                            (10u32, OwnerId(10), 0u8, 0u32, 4u32),
-                            (10u32, OwnerId(20), 0u8, 0u32, 8u32),
-                            (10u32, OwnerId(30), 0u8, 0u32, 8u32),
-                        ]
-                    };
-                    owners_round += 1;
-                    push_completion(&mut target_pool, id, Completion::Owners { runs });
+                    owners_rounds += 1;
+                    push_completion(
+                        &mut target_pool,
+                        id,
+                        Completion::Owners {
+                            runs: vec![
+                                (10u32, OwnerId(10), 0u8, 0u32, 4u32),
+                                (10u32, OwnerId(20), 0u8, 0u32, 4u32),
+                                (10u32, OwnerId(30), 0u8, 0u32, 4u32),
+                            ],
+                        },
+                    );
                 }
                 PoolRequest::Attach { .. } => {
                     push_completion(&mut target_pool, id, Completion::Attached { slot: tslot });
                     tslot += 1;
                 }
-                PoolRequest::Import { .. } => {
-                    round_imports += 1;
+                PoolRequest::Import {
+                    owner,
+                    tables,
+                    follow,
+                    ..
+                } => {
+                    assert!(follow, "Precopy must submit follow: true");
+                    assert_eq!(
+                        tables,
+                        vec![(0, 0, u32::MAX), (2, 0, u32::MAX)],
+                        "Precopy follow must stay open-ended (`u32::MAX`) across all appended classes (skipping overwritten class 1) so post-Owners commits stream until Lend"
+                    );
+                    let blocks: Vec<(u8, u32)> = tables
+                        .iter()
+                        .flat_map(|&(c, at, n)| {
+                            let end = at.saturating_add(n).min(4);
+                            (at..end).map(move |pos| (c, pos))
+                        })
+                        .collect();
+                    follow_ids.push((id, owner));
+                    // Deliver initial committed blocks with `done: false` (follow stays open!).
                     push_completion(
                         &mut target_pool,
                         id,
-                        Completion::Imported { pages: Vec::new() },
+                        Completion::Followed {
+                            blocks,
+                            pages: Vec::new(),
+                            done: false,
+                        },
                     );
                 }
                 other => panic!("unexpected precopy request: {other:?}"),
@@ -2691,31 +2718,41 @@ fn precopy_seed_only_round_zero_does_not_falsely_stagnate_on_concurrent_growth()
         target.step();
     }
 
-    assert!(done, "precopy must converge and reply");
-    assert_eq!(
-        imported_per_round,
-        vec![1, 2],
-        "Round 0 must seed 1 owner and Round 1 must NOT falsely stagnate, importing the other 2 owners"
+    assert!(
+        done,
+        "precopy must reply ready as soon as initial targets land"
     );
-    let holders: usize = target
+    assert_eq!(owners_rounds, 1, "must list Owners exactly once");
+    assert_eq!(follow_ids.len(), 3);
+
+    // While switch/drain proceeds, the open follow streams additional newly committed blocks
+    // (positions 4..6) into owner 20's holder with zero extra `Owners` polling, then closes.
+    let (fid, _) = follow_ids
+        .iter()
+        .copied()
+        .find(|(_, o)| target.handoff.imports[o].lender == Some((10, OwnerId(20))))
+        .expect("follow for owner 20");
+    push_completion(
+        &mut target_pool,
+        fid,
+        Completion::Followed {
+            blocks: vec![(0, 4), (0, 5)],
+            pages: Vec::new(),
+            done: true,
+        },
+    );
+    target.step();
+    let holder_20 = target
         .handoff
-        .imports
-        .values()
-        .filter(|entry| entry.is_precopy())
-        .count();
-    assert_eq!(holders, 3);
-    for (lent, end) in [(10u64, 4u32), (20u64, 8u32), (30u64, 8u32)] {
-        let holder_owner = target
-            .handoff
-            .holder_owner_for(10, lent)
-            .expect("pre-copy holder recorded in unified imports table");
-        assert!(
-            target.handoff.imports[&holder_owner]
-                .held
-                .lacking(0, 0, end)
-                .is_empty()
-        );
-    }
+        .holder_owner_for(10, 20)
+        .expect("holder for owner 20");
+    assert!(
+        target.handoff.imports[&holder_20]
+            .held
+            .lacking(0, 0, 6)
+            .is_empty()
+    );
+    assert!(!target.handoff.imports[&holder_20].is_follow_active());
 }
 
 /// Multi-DP predecessor deduplication: when 2 sibling predecessor schedulers pin the identical

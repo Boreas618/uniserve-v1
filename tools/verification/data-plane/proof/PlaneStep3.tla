@@ -24,12 +24,12 @@ THEOREM StepFinish ==
         /\ pins' = [f \in Frames |-> IF FrameReplica[f] = r THEN pins[f] \ {q} ELSE pins[f]]
         /\ phase' = [phase EXCEPT ![q] = "done"]
         /\ UNCHANGED <<content, lease, hkey, hcontent, store, dir, seen, role, seed, switches>>
-        /\ UNCHANGED <<rp, rd, ps, ds, pstate, pf, df, via, fill, xfers, moves, nmoves, misread>>
+        /\ UNCHANGED <<rp, rd, ps, ds, pstate, pf, df, via, fill, noFollow, xfers, moves, nmoves, misread>>
     BY DEF Finish, tiers, known, env, flight
   <1>2. /\ \A f : f \in mine <=> f \in Frames /\ FrameReplica[f] = r /\ owner[f] = q
         /\ \A f : f \in publish <=> f \in mine /\ item(f) \in Full[q] /\ Cached(r, ItemKey(q, item(f))) = {}
     BY DEF mine, publish, FramesOf
-  <1>3. /\ Active(q) /\ HasPages(q) /\ \A i \in ItemsOf(q) : Delivered(q, i)
+  <1>3. /\ Active(q) /\ ReservedPages(q) /\ \A i \in ItemsOf(q) : Delivered(q, i)
         /\ r \in Replicas /\ r # rp[q] /\ ds[q] \in Seeds
     BY <1>1 DEF IndInv, DecodeInv, DecodeOf, RouteInv, RouteOf, Active, r
   <1>4. ItemsOf(q) \subseteq Items /\ ItemsOf(q) = Full[q] \cup Unkeyed /\ Full[q] \cap Unkeyed = {}
@@ -42,7 +42,7 @@ THEOREM StepFinish ==
       BY <1>2
     <2>2. \E i \in ItemsOf(q) :
             \/ pstate[q] = "computed" /\ i \in Unkeyed /\ pf[q][i] = f
-            \/ HasPages(q) /\ Active(q) /\ df[q][i] = f /\ via[q][i] # "hit"
+            \/ Active(q) /\ df[q][i] = f /\ via[q][i] # "hit"
       BY <2>1 DEF IndInv, OwnInv, NONE
     <2>3. \A i \in ItemsOf(q) : pstate[q] = "computed" => FrameReplica[pf[q][i]] = rp[q]
       BY DEF IndInv, PrefillInv, PrefillOf
@@ -150,9 +150,9 @@ THEOREM StepFinish ==
     <2>1. DecodeOf(x)
       BY DEF IndInv, DecodeInv
     <2>2. CASE x # q
-      <3>1. HasPages(x) /\ Active(x) => \A i \in ItemsOf(x) :
+      <3>1. Active(x) => \A i \in ItemsOf(x) : df[x][i] # NONE =>
               /\ df[x][i] \in Frames /\ df[x][i] \notin mine /\ df[x][i] \notin publish
-        <4> SUFFICES ASSUME HasPages(x), Active(x), NEW i \in ItemsOf(x)
+        <4> SUFFICES ASSUME Active(x), NEW i \in ItemsOf(x), df[x][i] # NONE
                      PROVE  df[x][i] \in Frames /\ df[x][i] \notin mine
           BY <1>2
         <4>1. df[x][i] \in Frames /\ (owner[df[x][i]] = x \/ (x \in pins[df[x][i]] /\ fkey[df[x][i]] # NoKey))
@@ -162,14 +162,14 @@ THEOREM StepFinish ==
       <3> QED
         BY <2>1, <2>2, <3>1, <1>1, <1>8, <1>9, DecodeKept
     <2>3. CASE x = q
-      <3>1. DA(q) /\ DB(q) /\ DC(q) /\ DD(q) /\ DE(q)
+      <3>1. DA(q) /\ DC(q) /\ DD(q) /\ DE(q)
         BY <2>1, <2>3, DecodeSplit
       <3>2. ~Active(q)' /\ phase'[q] = "done"
         BY <1>1 DEF Active
-      <3>3. HasPages(q)' = HasPages(q)
-        BY <1>1 DEF HasPages
-      <3>4. DA(q)' /\ DB(q)' /\ DC(q)' /\ DD(q)' /\ DE(q)'
-        BY <3>1, <3>2, <3>3, <1>1 DEF DA, DB, DC, DD, DE
+      <3>3. ReservedPages(q)' = ReservedPages(q)
+        BY <1>1 DEF ReservedPages
+      <3>4. DA(q)' /\ DC(q)' /\ DD(q)' /\ DE(q)'
+        BY <3>1, <3>2, <3>3, <1>1 DEF DA, DC, DD, DE
       <3> QED
         BY <2>3, <3>4, DecodeSplitNext
     <2> QED
@@ -192,18 +192,18 @@ THEOREM StepFinish ==
                  PROVE  /\ owner'[f] \in Requests
                         /\ \E i \in ItemsOf(owner'[f]) :
                               \/ pstate[owner'[f]] = "computed" /\ i \in Unkeyed /\ pf[owner'[f]][i] = f
-                              \/ HasPages(owner'[f]) /\ phase'[owner'[f]] \in {"routed", "handoff", "decode"}
+                              \/ phase'[owner'[f]] \in {"routed", "handoff", "decode"}
                                  /\ df[owner'[f]][i] = f /\ via[owner'[f]][i] # "hit"
-      BY <1>1 DEF OwnInv, HasPages, Active
+      BY <1>1 DEF OwnInv, Active
     <2>1. f \notin mine /\ owner'[f] = owner[f]
       BY <1>1, <1>2 DEF NONE
     <2>2. owner[f] \in Requests /\ \E i \in ItemsOf(owner[f]) :
             \/ pstate[owner[f]] = "computed" /\ i \in Unkeyed /\ pf[owner[f]][i] = f
-            \/ HasPages(owner[f]) /\ Active(owner[f]) /\ df[owner[f]][i] = f /\ via[owner[f]][i] # "hit"
+            \/ Active(owner[f]) /\ df[owner[f]][i] = f /\ via[owner[f]][i] # "hit"
       BY <2>1 DEF IndInv, OwnInv
     <2>3. CASE owner[f] = q
       <3>1. \A i \in ItemsOf(q) : df[q][i] = f => FrameReplica[f] = r
-        BY <1>3 DEF IndInv, DecodeInv, DecodeOf
+        BY <1>3 DEF IndInv, DecodeInv, DecodeOf, NONE
       <3>2. FrameReplica[f] # r
         BY <2>1, <2>3, <1>2
       <3> QED
@@ -321,19 +321,15 @@ THEOREM StepRelease ==
   <1> USE <1>0 DEF TypeInv
   <1> DEFINE r == rp[q]
   <1>1. /\ pstate[q] = "computed"
-        /\ ~Pushing(q)
         /\ \A f \in Frames : q \notin lease[f]
         /\ owner' = [f \in Frames |-> IF owner[f] = q /\ FrameReplica[f] = r THEN NONE ELSE owner[f]]
         /\ pins' = [f \in Frames |-> IF FrameReplica[f] = r THEN pins[f] \ {q} ELSE pins[f]]
         /\ pstate' = [pstate EXCEPT ![q] = "released"]
         /\ UNCHANGED <<content, fkey, lease, hkey, hcontent, store, dir, seen, role, seed, switches>>
-        /\ UNCHANGED <<phase, rp, rd, ps, ds, pf, df, via, fill, xfers, moves, nmoves, misread>>
+        /\ UNCHANGED <<phase, rp, rd, ps, ds, pf, df, via, fill, noFollow, xfers, moves, nmoves, misread>>
     BY DEF Release, tiers, known, env, flight, r
   <1>2. r \in Replicas /\ rd[q] # r /\ rd[q] \in Replicas
     BY <1>1 DEF IndInv, RouteInv, RouteOf, r
-  <1>3. /\ \A t \in xfers : ~(t.kind = "push" /\ t.q = q)
-        /\ \A i \in ItemsOf(q) : ~(phase[q] = "handoff" /\ via[q][i] = "push" /\ fill[q][i] = "wait")
-    BY <1>1 DEF Pushing
   <1>4. \A f \in Frames : /\ owner'[f] # NONE => owner'[f] = owner[f]
                           /\ owner[f] # q => owner'[f] = owner[f]
                           /\ FrameReplica[f] # r => owner'[f] = owner[f] /\ pins'[f] = pins[f]
@@ -375,11 +371,11 @@ THEOREM StepRelease ==
       BY DEF DecodeInv
     <2>1. DecodeOf(x)
       BY DEF IndInv, DecodeInv
-    <2>2. HasPages(x) /\ Active(x) => \A i \in ItemsOf(x) :
+    <2>2. Active(x) => \A i \in ItemsOf(x) : df[x][i] # NONE =>
             /\ fkey[df[x][i]] = fkey[df[x][i]]
             /\ owner'[df[x][i]] = owner[df[x][i]]
             /\ x \in pins[df[x][i]] => x \in pins'[df[x][i]]
-      <3> SUFFICES ASSUME HasPages(x), Active(x), NEW i \in ItemsOf(x)
+      <3> SUFFICES ASSUME Active(x), NEW i \in ItemsOf(x), df[x][i] # NONE
                    PROVE  /\ owner'[df[x][i]] = owner[df[x][i]]
                           /\ x \in pins[df[x][i]] => x \in pins'[df[x][i]]
         OBVIOUS
@@ -395,41 +391,23 @@ THEOREM StepRelease ==
           BY <3>1, <3>3, <4>1, <1>4 DEF IndInv, KeyInv, NONE
       <3> QED
         BY <3>2, <3>3
-    <2>3. \A i \in ItemsOf(x) : phase[x] = "handoff" /\ via[x][i] = "push" /\ fill[x][i] = "wait"
-                               => pstate'[x] = "computed"
-      <3>1. CASE x = q
-        BY <3>1, <1>3
-      <3>2. CASE x # q
-        BY <3>2, <2>1, <1>5 DEF DecodeOf
-      <3> QED
-        BY <3>1, <3>2
     <2> QED
-      BY <2>1, <2>2, <2>3, <1>1, DecodeKeptBy
+      BY <2>1, <2>2, <1>1, DecodeKept
   <1>10. CopyInv'
-    <2>1. \A t \in xfers : CopyOk(t)'
-      <3> SUFFICES ASSUME NEW t \in xfers PROVE CopyOk(t)'
-        OBVIOUS
-      <3>1. CopyOk(t)
-        BY DEF IndInv, CopyInv
-      <3>2. t.kind = "push" => t.q # q
-        BY <1>3
-      <3> QED
-        BY <3>1, <3>2, <1>1, <1>5 DEF CopyOk, ItemKey, Lay
-    <2> QED
-      BY <2>1, <1>1 DEF IndInv, CopyInv
+    BY <1>1, CopyKept DEF IndInv
   <1>11. OwnInv'
     <2> SUFFICES ASSUME NEW f \in Frames, owner'[f] # NONE
                  PROVE  /\ owner'[f] \in Requests
                         /\ \E i \in ItemsOf(owner'[f]) :
                               \/ pstate'[owner'[f]] = "computed" /\ i \in Unkeyed /\ pf[owner'[f]][i] = f
-                              \/ HasPages(owner'[f]) /\ Active(owner'[f]) /\ df[owner'[f]][i] = f
+                              \/ Active(owner'[f]) /\ df[owner'[f]][i] = f
                                  /\ via[owner'[f]][i] # "hit"
-      BY <1>1 DEF OwnInv, HasPages, Active
+      BY <1>1 DEF OwnInv, Active
     <2>1. owner'[f] = owner[f] /\ ~(owner[f] = q /\ FrameReplica[f] = r)
       BY <1>1, <1>4
     <2>2. owner[f] \in Requests /\ \E i \in ItemsOf(owner[f]) :
             \/ pstate[owner[f]] = "computed" /\ i \in Unkeyed /\ pf[owner[f]][i] = f
-            \/ HasPages(owner[f]) /\ Active(owner[f]) /\ df[owner[f]][i] = f /\ via[owner[f]][i] # "hit"
+            \/ Active(owner[f]) /\ df[owner[f]][i] = f /\ via[owner[f]][i] # "hit"
       BY <2>1 DEF IndInv, OwnInv
     <2>3. CASE owner[f] = q
       <3>1. \A i \in ItemsOf(q) : FrameReplica[pf[q][i]] = r
@@ -476,7 +454,7 @@ THEOREM StepAbort ==
         /\ pins' = [f \in Frames |-> IF FrameReplica[f] = r THEN pins[f] \ {q} ELSE pins[f]]
         /\ phase' = [phase EXCEPT ![q] = "done"]
         /\ UNCHANGED <<content, fkey, lease, hkey, hcontent, store, dir, seen, role, seed, switches>>
-        /\ UNCHANGED <<rp, rd, ps, ds, pstate, pf, df, via, fill, xfers, moves, nmoves, misread>>
+        /\ UNCHANGED <<rp, rd, ps, ds, pstate, pf, df, via, fill, noFollow, xfers, moves, nmoves, misread>>
     BY DEF Abort, tiers, known, env, flight, r
   <1>2. r \in Replicas /\ rp[q] # r
     BY <1>1 DEF IndInv, RouteInv, RouteOf, r
@@ -522,10 +500,10 @@ THEOREM StepAbort ==
     <2>1. DecodeOf(x)
       BY DEF IndInv, DecodeInv
     <2>2. CASE x # q
-      <3>1. HasPages(x) /\ Active(x) => \A i \in ItemsOf(x) :
+      <3>1. Active(x) => \A i \in ItemsOf(x) : df[x][i] # NONE =>
               /\ owner'[df[x][i]] = owner[df[x][i]]
               /\ x \in pins[df[x][i]] => x \in pins'[df[x][i]]
-        <4> SUFFICES ASSUME HasPages(x), Active(x), NEW i \in ItemsOf(x)
+        <4> SUFFICES ASSUME Active(x), NEW i \in ItemsOf(x), df[x][i] # NONE
                      PROVE  /\ owner'[df[x][i]] = owner[df[x][i]]
                             /\ x \in pins[df[x][i]] => x \in pins'[df[x][i]]
           OBVIOUS
@@ -536,12 +514,12 @@ THEOREM StepAbort ==
       <3> QED
         BY <2>1, <2>2, <3>1, <1>1, <1>4, DecodeKept
     <2>3. CASE x = q
-      <3>1. DA(q) /\ DB(q) /\ DC(q) /\ DD(q) /\ DE(q)
+      <3>1. DA(q) /\ DC(q) /\ DD(q) /\ DE(q)
         BY <2>1, <2>3, DecodeSplit
-      <3>2. ~Active(q)' /\ phase'[q] = "done" /\ HasPages(q)' = HasPages(q)
-        BY <1>1 DEF Active, HasPages
-      <3>3. DA(q)' /\ DB(q)' /\ DC(q)' /\ DD(q)' /\ DE(q)'
-        BY <3>1, <3>2, <1>1 DEF DA, DB, DC, DD, DE
+      <3>2. ~Active(q)' /\ phase'[q] = "done" /\ ReservedPages(q)' = ReservedPages(q)
+        BY <1>1 DEF Active, ReservedPages
+      <3>3. DA(q)' /\ DC(q)' /\ DD(q)' /\ DE(q)'
+        BY <3>1, <3>2, <1>1 DEF DA, DC, DD, DE
       <3> QED
         BY <2>3, <3>3, DecodeSplitNext
     <2> QED
@@ -559,18 +537,18 @@ THEOREM StepAbort ==
                  PROVE  /\ owner'[f] \in Requests
                         /\ \E i \in ItemsOf(owner'[f]) :
                               \/ pstate[owner'[f]] = "computed" /\ i \in Unkeyed /\ pf[owner'[f]][i] = f
-                              \/ HasPages(owner'[f]) /\ phase'[owner'[f]] \in {"routed", "handoff", "decode"}
+                              \/ phase'[owner'[f]] \in {"routed", "handoff", "decode"}
                                  /\ df[owner'[f]][i] = f /\ via[owner'[f]][i] # "hit"
-      BY <1>1 DEF OwnInv, HasPages, Active
+      BY <1>1 DEF OwnInv, Active
     <2>1. owner'[f] = owner[f] /\ ~(owner[f] = q /\ FrameReplica[f] = r)
       BY <1>1, <1>3
     <2>2. owner[f] \in Requests /\ \E i \in ItemsOf(owner[f]) :
             \/ pstate[owner[f]] = "computed" /\ i \in Unkeyed /\ pf[owner[f]][i] = f
-            \/ HasPages(owner[f]) /\ Active(owner[f]) /\ df[owner[f]][i] = f /\ via[owner[f]][i] # "hit"
+            \/ Active(owner[f]) /\ df[owner[f]][i] = f /\ via[owner[f]][i] # "hit"
       BY <2>1 DEF IndInv, OwnInv
     <2>3. CASE owner[f] = q
-      <3>1. \A i \in ItemsOf(q) : HasPages(q) /\ Active(q) => FrameReplica[df[q][i]] = r
-        BY DEF IndInv, DecodeInv, DecodeOf, r
+      <3>1. \A i \in ItemsOf(q) : Active(q) /\ df[q][i] = f => FrameReplica[f] = r
+        BY DEF IndInv, DecodeInv, DecodeOf, r, NONE
       <3> QED
         BY <2>1, <2>2, <2>3, <3>1 DEF Active
     <2>4. CASE owner[f] # q

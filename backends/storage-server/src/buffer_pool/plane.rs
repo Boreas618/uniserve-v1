@@ -67,7 +67,7 @@ fn plane_view(pool: &BufferPool) -> BTreeMap<&'static str, BTreeMap<String, Stri
         let text = json!({
             "o": import.owner,
             "lender": [import.endpoint, import.session, import.lender_owner],
-            "push": import.push,
+            "follow": import.follow,
             "trace": import.trace,
             "c": copy_vals,
         });
@@ -168,7 +168,7 @@ fn fields(input: &Input) -> Option<Value> {
             owner: o,
             tables,
             lender,
-            push,
+            follow,
             trace,
             ..
         } => json!({
@@ -176,7 +176,7 @@ fn fields(input: &Input) -> Option<Value> {
             "o": owner(o.0),
             "tables": tables,
             "lender": [lender.endpoint, lender.session, lender.owner.0],
-            "push": push,
+            "follow": follow,
             "trace": trace,
         }),
         _ => return None,

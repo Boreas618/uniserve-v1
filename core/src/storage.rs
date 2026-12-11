@@ -351,22 +351,18 @@ impl Versions {
     }
 }
 
-/// The versions of the buffer-pool runtime interface this build speaks: 16 through 20
-/// (17 adds [`Completion::Fixed`] via [`FIXED_SINCE`]; 18 adds `Request::Take` /
-/// `Completion::Taken`; 19 adds temporary switch host attach/detach; 20 adds arena-tagged
-/// [`Completion::Upcall`] via [`ARENA_UPCALL_SINCE`]).
-/// An engine of this build opens its session in 20 alone; the pool also takes sessions of 16
-/// through 19 opened before the Storage Server passed itself on, writing no `Fixed` to 16,
-/// writing `Taken` only in reply to `Take`, and stripping `arena` on `Upcall` below 20.
+/// The versions of the buffer-pool runtime interface this build speaks: 21 alone
+/// (21 replaces `Request::Import::push` with `follow: bool` and adds `Completion::Followed` for
+/// streaming block-by-block follow transfers).
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
-        VERSIONS.spec_oldest() == 16,
-        VERSIONS.spec_newest() == 20,
+        VERSIONS.spec_oldest() == 21,
+        VERSIONS.spec_newest() == 21,
 {
     Versions {
-        oldest: 16,
-        newest: 20,
+        oldest: 21,
+        newest: 21,
     }
 }
 
@@ -902,7 +898,7 @@ pub enum Request {
         owner: OwnerId,
         tables: Vec<(u8, u32, u32)>,
         lender: Lender,
-        push: bool,
+        follow: bool,
         transport: TransportCode,
         trace: u64,
     },
@@ -1109,6 +1105,15 @@ pub enum Completion {
     Taken {
         blocks: Vec<Vec<Page>>,
     },
+    /// Incremental or final response to a streaming follow `Request::Import { follow: true, .. }`:
+    /// `blocks` lists each `(class, position)` landed in this batch in exact correspondence with
+    /// `pages` (mounted into the follower owner's table); `done` is `true` once the follow has
+    /// ended (all requested positions landed, lender lent/detached, or target space ran short).
+    Followed {
+        blocks: Vec<(u8, u32)>,
+        pages: Vec<Page>,
+        done: bool,
+    },
 }
 
 /// One deployment's buffer pool listing.
@@ -1253,7 +1258,7 @@ impl Request {
                 endpoint,
                 session,
                 lender_owner,
-                push,
+                follow,
                 transport,
                 trace,
             } => {
@@ -1272,7 +1277,7 @@ impl Request {
                         session,
                         owner: lender_owner,
                     },
-                    push,
+                    follow,
                     transport,
                     trace,
                 }

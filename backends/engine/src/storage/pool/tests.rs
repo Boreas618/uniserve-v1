@@ -709,7 +709,7 @@ fn dual_arena_sync_host_accepts_imported_blocks_moved_to_immutable_and_direct_ro
             session: 42,
             owner: OwnerId(owner),
         },
-        push: false,
+        follow: false,
         transport: TransportCode(0),
         trace: 0,
     };

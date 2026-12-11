@@ -1,9 +1,9 @@
 ------------------------------ MODULE PlaneStep5 ------------------------------
 (***************************************************************************)
 (* The inductive step of IndInv for a handoff's copies in flight: a        *)
-(* rank's spans (Span, the head-range resharding), the end of a push       *)
-(* (FinishPush), a read's acknowledgement (Ack), a transport's failure     *)
-(* (Fail) and the end of a get (FinishGet).                                *)
+(* rank's spans (Span, the head-range resharding), a read's                *)
+(* acknowledgement (Ack), a transport's failure (Fail) and the end of a    *)
+(* get (FinishGet).                                                         *)
 (***************************************************************************)
 EXTENDS PlaneProof
 
@@ -15,7 +15,7 @@ USE Assumptions DEF Design, Sizes
 LEMMA DstFrame ==
   ASSUME IndInv, NEW t \in xfers
   PROVE  /\ t.q \in Requests /\ t.i \in ItemsOf(t.q) /\ t.i \in Items
-         /\ phase[t.q] = "handoff" /\ HasPages(t.q) /\ Active(t.q)
+         /\ phase[t.q] = "handoff" /\ ReservedPages(t.q) /\ Active(t.q)
          /\ fill[t.q][t.i] = "moving" /\ via[t.q][t.i] # "hit"
          /\ t.dst = df[t.q][t.i] /\ t.dst \in Frames
          /\ owner[t.dst] = t.q /\ fkey[t.dst] = NoKey /\ FrameReplica[t.dst] = rd[t.q]
@@ -30,12 +30,12 @@ LEMMA DstFrame ==
   <1>1. CopyOk(t)
     BY DEF IndInv, CopyInv
   <1>2. /\ t.q \in Requests /\ t.i \in ItemsOf(t.q) /\ t.i \in Items
-        /\ phase[t.q] = "handoff" /\ Active(t.q) /\ HasPages(t.q)
+        /\ phase[t.q] = "handoff" /\ Active(t.q) /\ ReservedPages(t.q)
         /\ fill[t.q][t.i] = "moving" /\ t.dst = df[t.q][t.i]
-        /\ via[t.q][t.i] \in {"push", "read", "pull_host", "pull_store"}
+        /\ via[t.q][t.i] \in {"read", "pull_host", "pull_store"}
     BY <1>1 DEF CopyOk, Active, ItemsOf, Items, FullNames, IndInv, DecodeInv, DecodeOf
   <1>3. t.dst \in Frames /\ owner[t.dst] = t.q /\ FrameReplica[t.dst] = rd[t.q]
-    BY <1>2 DEF IndInv, DecodeInv, DecodeOf
+    BY <1>2 DEF IndInv, DecodeInv, DecodeOf, NONE
   <1>4. fkey[t.dst] = NoKey
     BY <1>2, <1>3 DEF IndInv, KeyInv, NONE
   <1>5. \A x \in Requests : pstate[x] = "computed" => \A j \in ItemsOf(x) : pf[x][j] # t.dst
@@ -66,7 +66,7 @@ LEMMA DstFrame ==
     <2>3. x = t.q /\ j # t.i
       BY <2>1, <2>2, <1>3, <1>4
     <2> QED
-      BY <2>3, <1>2 DEF IndInv, DecodeInv, DecodeOf
+      BY <2>3, <1>2, <1>3 DEF IndInv, DecodeInv, DecodeOf, NONE
   <1>7. \A t2 \in xfers : t2 # t => t2.dst # t.dst
     <2> SUFFICES ASSUME NEW t2 \in xfers, t2 # t, t2.dst = t.dst PROVE FALSE
       OBVIOUS
@@ -97,7 +97,7 @@ LEMMA EndCopy ==
          \A f \in Frames : content'[f] = [j \in Ranks |-> content'[f][j]],
          lease' \in [Frames -> SUBSET Requests], \A f \in Frames : lease'[f] \subseteq lease[f],
          UNCHANGED <<fkey, owner, pins, hkey, hcontent, store, dir, seen, role, seed, switches>>,
-         UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, moves, nmoves, misread>>
+         UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, noFollow, moves, nmoves, misread>>
   PROVE  IndInv'
   <1>0. TypeInv
     BY DEF IndInv
@@ -105,7 +105,7 @@ LEMMA EndCopy ==
   <1> DEFINE q == t.q
              i == t.i
   <1>1. /\ q \in Requests /\ i \in ItemsOf(q) /\ i \in Items
-        /\ phase[q] = "handoff" /\ HasPages(q) /\ Active(q)
+        /\ phase[q] = "handoff" /\ ReservedPages(q) /\ Active(q)
         /\ fill[q][i] = "moving" /\ via[q][i] # "hit"
         /\ t.dst = df[q][i] /\ t.dst \in Frames /\ fkey[t.dst] = NoKey
         /\ \A x \in Requests : pstate[x] = "computed" => \A j \in ItemsOf(x) : pf[x][j] # t.dst
@@ -116,8 +116,8 @@ LEMMA EndCopy ==
   <1>2. fill'[q][i] = v
         /\ \A x \in Requests, j \in Items : (x # q \/ j # i) => fill'[x][j] = fill[x][j]
     BY <1>1
-  <1>3. \A x \in Requests : HasPages(x)' = HasPages(x) /\ Active(x)' = Active(x)
-    BY <1>1, <1>2 DEF HasPages, Active, NONE
+  <1>3. \A x \in Requests : ReservedPages(x)' = ReservedPages(x) /\ Active(x)' = Active(x)
+    BY <1>1, <1>2 DEF ReservedPages, Active, NONE, ItemsOf, Items, FullNames
   <1>4. \A t2 \in xfers : t2 # t => ~(t2.q = q /\ t2.i = i)
     BY DEF IndInv, CopyInv
   <1>5. TypeInv'
@@ -140,7 +140,7 @@ LEMMA EndCopy ==
       <3> QED
         BY <2>1, <3>1, DecodeKept
     <2>3. CASE x = q
-      <3>1. DA(q) /\ DB(q) /\ DC(q) /\ DD(q) /\ DE(q)
+      <3>1. DA(q) /\ DC(q) /\ DD(q) /\ DE(q)
         BY <2>1, <2>3, DecodeSplit
       <3>2. \A j \in Items : /\ fill'[q][j] # NONE <=> fill[q][j] # NONE
                              /\ via[q][j] = "hit" => (fill'[q][j] = "ok" <=> fill[q][j] = "ok")
@@ -149,8 +149,8 @@ LEMMA EndCopy ==
         BY <1>1, <1>2 DEF NONE, Delivered
       <3>3. \A j : ItemKey(q, j)' = ItemKey(q, j)
         BY DEF ItemKey
-      <3>4. DA(q)' /\ DB(q)' /\ DC(q)' /\ DD(q)' /\ DE(q)'
-        BY <3>1, <3>2, <3>3, <1>3, <1>1 DEF DA, DB, DC, DD, DE, ItemsOf, Items, FullNames
+      <3>4. DA(q)' /\ DC(q)' /\ DD(q)' /\ DE(q)'
+        BY <3>1, <3>2, <3>3, <1>3, <1>1 DEF DA, DC, DD, DE, ItemsOf, Items, FullNames
       <3> QED
         BY <2>3, <3>4, DecodeSplitNext
     <2> QED
@@ -203,14 +203,14 @@ LEMMA EndCopy ==
       <3>2. df[x][j] # t.dst
         BY <2>2, <3>1, <1>1
       <3>3. df[x][j] \in Frames
-        BY <3>1 DEF IndInv, DecodeInv, DecodeOf, Delivered, HasPages, NONE
+        BY <3>1 DEF IndInv, DecodeInv, DecodeOf, Delivered, NONE
       <3> QED
         BY <3>1, <3>2, <3>3, <1>1 DEF IndInv, Filled, Holds
     <2> QED
       BY <2>1, <2>2
   <1>14. Resharded'
-    <2> SUFFICES ASSUME NEW t2 \in xfers, t2 # t, t2.kind \in {"push", "read"},
-                        t2.kind = "push" \/ t2.q \in lease'[t2.src], NEW j \in Ranks \ t2.left
+    <2> SUFFICES ASSUME NEW t2 \in xfers, t2 # t, t2.kind = "read",
+                        t2.q \in lease'[t2.src], NEW j \in Ranks \ t2.left
                  PROVE  content'[t2.dst][j] = Slice(Want(t2.q, t2.i, ps[t2.q]), Part[Lay(t2.dst)][j])
       BY DEF Resharded
     <2>1. t2.dst # t.dst /\ t2.dst \in Frames
@@ -225,11 +225,11 @@ LEMMA EndCopy ==
     BY <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14 DEF IndInv
 
 -----------------------------------------------------------------------------
-(* A push's or a read's destination ranks all written hold the content its *)
-(* source names, which for its request is what the decode needs.           *)
+(* A read's destination ranks all written hold the content its source       *)
+(* names, which for its request is what the decode needs.                   *)
 LEMMA Written ==
-  ASSUME IndInv, NEW t \in xfers, t.kind \in {"push", "read"}, t.left = {},
-         t.kind = "push" \/ t.q \in lease[t.src]
+  ASSUME IndInv, NEW t \in xfers, t.kind = "read", t.left = {},
+         t.q \in lease[t.src]
   PROVE  content[t.dst] = PageOf(Want(t.q, t.i, ds[t.q]), Lay(t.dst))
   <1>1. \A j \in Ranks : content[t.dst][j] = Slice(Want(t.q, t.i, ps[t.q]), Part[Lay(t.dst)][j])
     BY DEF IndInv, Resharded
@@ -250,24 +250,6 @@ LEMMA Written ==
     BY <1>3, <1>4, <1>5 DEF PageOf
 
 -----------------------------------------------------------------------------
-THEOREM StepFinishPush ==
-  ASSUME IndInv, NEW t \in xfers, FinishPush(t)
-  PROVE  IndInv'
-  <1>1. /\ t.kind = "push" /\ t.left = {} /\ xfers' = xfers \ {t}
-        /\ phase[t.q] = "handoff"
-        /\ fill' = [fill EXCEPT ![t.q][t.i] = "ok"]
-        /\ UNCHANGED <<content, fkey, owner, pins, lease, hkey, hcontent, store, dir, seen, role, seed, switches>>
-        /\ UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, moves, nmoves, misread>>
-    BY DstFrame DEF FinishPush, device, tiers, known, env
-  <1>2. content[t.dst] = PageOf(Want(t.q, t.i, ds[t.q]), Lay(t.dst))
-    BY <1>1, Written
-  <1>3. DOMAIN content = Frames /\ (\A f \in Frames : DOMAIN content[f] = Ranks)
-        /\ (\A f \in Frames : content[f] = [j \in Ranks |-> content[f][j]])
-        /\ lease \in [Frames -> SUBSET Requests]
-    BY DEF IndInv, TypeInv
-  <1> QED
-    BY <1>1, <1>2, <1>3, EndCopy
-
 THEOREM StepAck ==
   ASSUME IndInv, NEW t \in xfers, Ack(t)
   PROVE  IndInv'
@@ -279,7 +261,7 @@ THEOREM StepAck ==
         /\ fill' = [fill EXCEPT ![t.q][t.i] = v]
         /\ lease' = [lease EXCEPT ![t.src] = @ \ {t.q}]
         /\ UNCHANGED <<content, fkey, owner, pins, hkey, hcontent, store, dir, seen, role, seed, switches>>
-        /\ UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, moves, nmoves, misread>>
+        /\ UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, noFollow, moves, nmoves, misread>>
     BY DstFrame DEF Ack, tiers, known, env, Design
   <1>2. v = "ok" => content[t.dst] = PageOf(Want(t.q, t.i, ds[t.q]), Lay(t.dst))
     BY <1>1, Written
@@ -296,13 +278,13 @@ THEOREM StepAck ==
 THEOREM StepFail ==
   ASSUME IndInv, NEW t \in xfers, Fail(t)
   PROVE  IndInv'
-  <1>0. t.kind \in {"push", "read"} /\ t.src \in Frames
+  <1>0. t.kind = "read" /\ t.src \in Frames
     BY DstFrame DEF Fail, IndInv, CopyInv, CopyOk, RouteInv, RouteOf
   <1>1. /\ xfers' = xfers \ {t}
         /\ fill' = [fill EXCEPT ![t.q][t.i] = "miss"]
-        /\ lease' = IF t.kind = "read" THEN [lease EXCEPT ![t.src] = @ \ {t.q}] ELSE lease
+        /\ lease' = [lease EXCEPT ![t.src] = @ \ {t.q}]
         /\ UNCHANGED <<content, fkey, owner, pins, hkey, hcontent, store, dir, seen, role, seed, switches>>
-        /\ UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, moves, nmoves, misread>>
+        /\ UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, noFollow, moves, nmoves, misread>>
     BY DstFrame DEF Fail, tiers, known, env
   <1>2. DOMAIN content = Frames /\ (\A f \in Frames : DOMAIN content[f] = Ranks)
         /\ (\A f \in Frames : content[f] = [j \in Ranks |-> content[f][j]])
@@ -324,7 +306,7 @@ THEOREM StepFinishGet ==
         /\ fill' = [fill EXCEPT ![t.q][t.i] = IF got THEN "ok" ELSE "miss"]
         /\ xfers' = xfers \ {t}
         /\ UNCHANGED <<fkey, owner, pins, lease, hkey, hcontent, store, dir, seen, role, seed, switches>>
-        /\ UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, moves, nmoves, misread>>
+        /\ UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, noFollow, moves, nmoves, misread>>
     BY DstFrame DEF FinishGet, tiers, known, env
   <1>2. /\ t.q \in Requests /\ t.i \in Full[t.q] /\ t.k = ItemKey(t.q, t.i) /\ t.dst \in Frames
         /\ \/ t.src = STORE /\ t.l = Lay(t.dst)
@@ -381,8 +363,8 @@ THEOREM StepFinishGet ==
     BY <1>1, <1>5, <1>6, EndCopy
 
 -----------------------------------------------------------------------------
-(* A rank of a push's or a read's destination is written from the source's *)
-(* ranks that hold its heads.                                               *)
+(* A rank of a read's destination is written from the source's ranks that   *)
+(* hold its heads.                                                          *)
 THEOREM StepSpan ==
   ASSUME IndInv, NEW t \in xfers, NEW j \in Ranks, Span(t, j)
   PROVE  IndInv'
@@ -391,11 +373,11 @@ THEOREM StepSpan ==
   <1> USE <1>0 DEF TypeInv
   <1> DEFINE H == Part[Lay(t.dst)][j]
              t1 == [t EXCEPT !.left = @ \ {j}]
-  <1>1. /\ t.kind \in {"push", "read"} /\ j \in t.left
+  <1>1. /\ t.kind = "read" /\ j \in t.left
         /\ content' = [content EXCEPT ![t.dst][j] = Gather(t.src, H)]
         /\ xfers' = (xfers \ {t}) \cup {t1}
         /\ UNCHANGED <<fkey, owner, pins, lease, hkey, hcontent, store, dir, seen, role, seed, switches>>
-        /\ UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, fill, moves, nmoves, misread>>
+        /\ UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, fill, noFollow, moves, nmoves, misread>>
     BY DEF Span, tiers, known, env, reqs
   <1>2. /\ t.q \in Requests /\ t.i \in ItemsOf(t.q) /\ t.i \in Items
         /\ t.dst \in Frames /\ fkey[t.dst] = NoKey
@@ -407,7 +389,7 @@ THEOREM StepSpan ==
   <1>3. CopyOk(t)
     BY DEF IndInv, CopyInv
   <1>4. /\ t = Copy(t.kind, t.q, t.i, t.src, t.dst, t.k, t.l, t.held, t.left)
-        /\ t.src = pf[t.q][t.i] /\ t.held = (t.kind = "push") /\ t.left \subseteq Ranks
+        /\ t.src = pf[t.q][t.i] /\ ~t.held /\ t.left \subseteq Ranks
         /\ t.src \in Frames
     BY <1>1, <1>3 DEF CopyOk, IndInv, RouteInv, RouteOf
   <1>5. /\ t1 = Copy(t.kind, t.q, t.i, t.src, t.dst, t.k, t.l, t.held, t.left \ {j})
@@ -422,7 +404,7 @@ THEOREM StepSpan ==
   <1>7. TypeInv'
     BY <1>1, <1>6
   <1>8. RouteInv' /\ OwnInv' /\ LeaseInv' /\ MoveInv' /\ Faithful'
-    BY <1>1 DEF IndInv, RouteInv, RouteOf, OwnInv, HasPages, Active, LeaseInv, MoveInv, Hosted, Faithful
+    BY <1>1 DEF IndInv, RouteInv, RouteOf, OwnInv, Active, LeaseInv, MoveInv, Hosted, Faithful
   <1>9. PrefillInv'
     BY <1>1, <1>2, <1>6 DEF IndInv, PrefillInv, PrefillOf, Holds
   <1>10. DecodeInv'
@@ -483,26 +465,21 @@ THEOREM StepSpan ==
     <2>1. ~(x = t.q /\ i = t.i)
       BY DstFrame DEF Delivered
     <2>2. df[x][i] # t.dst /\ df[x][i] \in Frames
-      BY <2>1, <1>2 DEF IndInv, DecodeInv, DecodeOf, Delivered, HasPages, NONE, ItemsOf, Items, FullNames
+      BY <2>1, <1>2 DEF IndInv, DecodeInv, DecodeOf, Delivered, NONE, ItemsOf, Items, FullNames
     <2> QED
       BY <2>2, <1>6 DEF IndInv, Filled, Holds
   <1>14. Resharded'
-    <2> SUFFICES ASSUME NEW t2 \in xfers', t2.kind \in {"push", "read"},
-                        t2.kind = "push" \/ t2.q \in lease[t2.src], NEW r \in Ranks \ t2.left
+    <2> SUFFICES ASSUME NEW t2 \in xfers', t2.kind = "read",
+                        t2.q \in lease[t2.src], NEW r \in Ranks \ t2.left
                  PROVE  content'[t2.dst][r] = Slice(Want(t2.q, t2.i, ps[t2.q]), Part[Lay(t2.dst)][r])
       BY <1>1 DEF Resharded
     <2>1. CASE t2 = t1
-      <3>1. t.kind = "push" \/ t.q \in lease[t.src]
+      <3>1. t.q \in lease[t.src]
         BY <2>1, <1>5
-      (* The source holds what the request needs while it is held for the copy. *)
+      (* The source holds what the request needs while its lease holds.      *)
       <3>2. Holds(t.src, Want(t.q, t.i, ps[t.q]))
         <4>1. pstate[t.q] = "computed"
-          <5>1. CASE t.kind = "push"
-            BY <5>1, <1>3 DEF CopyOk
-          <5>2. CASE t.q \in lease[t.src]
-            BY <5>2, <1>4 DEF IndInv, LeaseInv
-          <5> QED
-            BY <3>1, <5>1, <5>2
+          BY <3>1, <1>4 DEF IndInv, LeaseInv
         <4> QED
           BY <4>1, <1>2, <1>4 DEF IndInv, PrefillInv, PrefillOf
       <3>3. H \subseteq Heads

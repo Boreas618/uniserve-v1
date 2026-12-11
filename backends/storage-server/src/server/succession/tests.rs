@@ -801,3 +801,400 @@ fn a_ledger_change_during_precopy_resyncs_before_the_boundary() {
     control.stop();
     assert!(!thread.join().unwrap().0);
 }
+
+/// Regression for `#2082` Defect 5 (lender-side switchover): a live Storage Server switchover
+/// must preserve `Sessions::peer_follow_borrows` in `succession::State` so that when a peer
+/// returns its follow borrow after switchover, the successor releases ONLY the follow borrow
+/// without calling `give_back` on the lender's standing final `Lend`.
+#[test]
+fn lender_switchover_preserves_peer_follow_borrows_release_safety() {
+    let secret = PeerSecret([0x5A; 32]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.sock");
+    let (listener, lock) = bound(&path);
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut server = server_on(listener);
+    let tcp_ep = server.listen_tcp(tcp).unwrap();
+    let tcp_addr = match tcp_ep {
+        ::service::Endpoint::Tcp { host, port } => format!("{host}:{port}"),
+        other => panic!("expected TCP endpoint, got {other:?}"),
+    };
+    let control = Arc::new(Control::new().unwrap());
+    let thread = running(server, Arc::clone(&control), lock);
+
+    // Claim + open session + configure peer secret.
+    let mut daemon = ::storage::Client::connect(
+        &path,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let claim = daemon
+        .claim(Claimant::Head, 0, Vec::new(), Vec::new())
+        .unwrap();
+    daemon.admit_peers(secret).unwrap();
+    let mut engine = ::storage::Client::connect(
+        &path,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let region = |name: &str, units| ::storage::runtime::Region {
+        name: name.into(),
+        tier: Medium::Device,
+        space: name.into(),
+        unit_bytes: 64,
+        part_bytes: 64,
+        reserved: 0,
+        units,
+        limit: units + 1,
+        segments: Vec::new(),
+        memory: String::new(),
+    };
+    let open = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 0,
+        trial: false,
+        regions: vec![region("units", 4), region("rows", 2)],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0; 32],
+            encoding: [0; 32],
+            context: Some(::storage::runtime::Context::Appended { positions: 64 }),
+            pages: vec![(64, 64)],
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: GroupId(0),
+            memory: "gpu0".into(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+    let (opened, descriptors) = engine.open_pool(open).unwrap();
+    let mut pair =
+        ::storage::QueuePair::open(descriptors.into_iter().next().unwrap(), true).unwrap();
+
+    // Attach owner 1, grow 2 blocks, commit block 0.
+    submit(
+        &mut pair,
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    assert_eq!(
+        completion(&mut pair),
+        (RequestId(1), Completion::Attached { slot: 0 })
+    );
+    submit(
+        &mut pair,
+        2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 128)])],
+        },
+    );
+    let (number, upcall) = completion(&mut pair);
+    assert_eq!(number, RequestId(0));
+    let Completion::Upcall {
+        question,
+        migrate: false,
+        demands,
+        ..
+    } = upcall
+    else {
+        panic!("expected Upcall for 2-block Grow, got {upcall:?}");
+    };
+    assert_eq!(demands.len(), 2);
+    submit(
+        &mut pair,
+        3,
+        Request::Reply {
+            question,
+            offsets: vec![Some(0), Some(64)],
+            moves: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        completion(&mut pair),
+        (RequestId(2), Completion::Place { .. })
+    ));
+    submit(
+        &mut pair,
+        4,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: Key([0x41; 32]),
+            tokens: 64,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(completion(&mut pair), (RequestId(4), Completion::Committed));
+
+    // Peer opens `Request::Follow` BEFORE switchover.
+    let mut follower = ::storage::Client::connect_peer(&tcp_addr, "model", &secret).unwrap();
+    let followed = follower.follow("model".into(), opened.session, 1).unwrap();
+    assert_eq!(followed.pages.len(), 1);
+
+    // Perform live switchover while the peer follow connection is open!
+    let (thread, control, _) = handed(thread, &control);
+
+    // After switchover, prefill lends owner 1 with infinite lease -> peer receives FollowEnded.
+    submit(
+        &mut pair,
+        5,
+        Request::Lend {
+            owner: OwnerId(1),
+            lease: u64::MAX,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(completion(&mut pair), (RequestId(5), Completion::Done));
+
+    // Peer returns its follow borrow AFTER switchover: because `peer_follow_borrows` survived
+    // switchover, the successor MUST NOT call `give_back` on the standing final `Lend`!
+    follower
+        .give_back("model".into(), opened.session, 1)
+        .unwrap();
+    follower.close().unwrap();
+
+    // A fresh peer `Request::Borrow` MUST still see the standing final `Lend` with both blocks!
+    let mut final_borrower = ::storage::Client::connect_peer(&tcp_addr, "model", &secret).unwrap();
+    let final_lent = final_borrower
+        .borrow("model".into(), opened.session, 1)
+        .expect("lender's final Lend must still stand after peer follow Return post-switchover");
+    assert_eq!(final_lent.pages.len(), 2);
+    final_borrower
+        .give_back("model".into(), opened.session, 1)
+        .unwrap();
+    final_borrower.close().unwrap();
+    assert_eq!(
+        completion(&mut pair),
+        (RequestId(0), Completion::Returned { owner: OwnerId(1) })
+    );
+
+    control.stop();
+    assert!(!thread.join().unwrap().0);
+}
+
+/// Regression for `#2082` Defect 5 (receiver-side switchover): a live Storage Server switchover
+/// on a receiver with an active cross-host `FollowRemote` (`follow_at` helper thread) must
+/// gracefully drain the remote follow (delivering `Completion::Followed { done: true }` to the
+/// engine queue pair and stopping `follow_at` so the lender borrow returns) instead of hanging or
+/// leaving an orphaned remote `Follow` entry in the successor's `BufferPool`.
+#[test]
+fn receiver_switchover_drains_remote_follows_cleanly() {
+    let secret = PeerSecret([0x5B; 32]);
+    let dir = tempfile::tempdir().unwrap();
+
+    // Lender server with TCP listener and a live running owner 1.
+    let lender_sock = dir.path().join("lender.sock");
+    let (l_listener, l_lock) = bound(&lender_sock);
+    let l_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut l_server = server_on(l_listener);
+    let l_tcp_addr = match l_server.listen_tcp(l_tcp).unwrap() {
+        ::service::Endpoint::Tcp { host, port } => format!("{host}:{port}"),
+        other => panic!("expected TCP endpoint, got {other:?}"),
+    };
+    let l_control = Arc::new(Control::new().unwrap());
+    let l_thread = running(l_server, Arc::clone(&l_control), l_lock);
+
+    let mut l_daemon = ::storage::Client::connect(
+        &lender_sock,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let l_claim = l_daemon
+        .claim(Claimant::Head, 0, Vec::new(), Vec::new())
+        .unwrap();
+    l_daemon.admit_peers(secret).unwrap();
+    let mut l_engine = ::storage::Client::connect(
+        &lender_sock,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: Some(l_claim),
+        },
+    )
+    .unwrap();
+    let make_open = || {
+        let region = |name: &str, units| ::storage::runtime::Region {
+            name: name.into(),
+            tier: Medium::Device,
+            space: name.into(),
+            unit_bytes: 64,
+            part_bytes: 64,
+            reserved: 0,
+            units,
+            limit: units + 1,
+            segments: Vec::new(),
+            memory: String::new(),
+        };
+        Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 0,
+            trial: false,
+            regions: vec![region("units", 4), region("rows", 2)],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(::storage::runtime::Context::Appended { positions: 64 }),
+                pages: vec![(64, 64)],
+            }],
+            trajectory: 0,
+            groups: vec![Group {
+                id: GroupId(0),
+                memory: "gpu0".into(),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        }
+    };
+    let (l_opened, l_descs) = l_engine.open_pool(make_open()).unwrap();
+    let mut l_pair = ::storage::QueuePair::open(l_descs.into_iter().next().unwrap(), true).unwrap();
+    submit(
+        &mut l_pair,
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    assert_eq!(
+        completion(&mut l_pair),
+        (RequestId(1), Completion::Attached { slot: 0 })
+    );
+
+    // Receiver server opens a session, attaches owner 2, and starts a remote streaming follow.
+    let recv_sock = dir.path().join("receiver.sock");
+    let (r_listener, r_lock) = bound(&recv_sock);
+    let r_server = server_on(r_listener);
+    let r_control = Arc::new(Control::new().unwrap());
+    let r_thread = running(r_server, Arc::clone(&r_control), r_lock);
+
+    let mut r_daemon = ::storage::Client::connect(
+        &recv_sock,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let r_claim = r_daemon
+        .claim(Claimant::Head, 0, Vec::new(), Vec::new())
+        .unwrap();
+    r_daemon.admit_peers(secret).unwrap();
+    let mut r_engine = ::storage::Client::connect(
+        &recv_sock,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: Some(r_claim),
+        },
+    )
+    .unwrap();
+    let (_r_opened, r_descs) = r_engine.open_pool(make_open()).unwrap();
+    let mut r_pair = ::storage::QueuePair::open(r_descs.into_iter().next().unwrap(), true).unwrap();
+    submit(
+        &mut r_pair,
+        1,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    assert_eq!(
+        completion(&mut r_pair),
+        (RequestId(1), Completion::Attached { slot: 0 })
+    );
+    submit(
+        &mut r_pair,
+        2,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(0, 0, 2)],
+            lender: ::storage::runtime::Lender {
+                endpoint: Some(l_tcp_addr),
+                session: l_opened.session,
+                owner: OwnerId(1),
+            },
+            follow: true,
+            transport: ::storage::runtime::TransportCode(0),
+            trace: 0,
+        },
+    );
+
+    // Barrier through the same FIFO queue pair so `Request::Import { follow: true }` has
+    // deterministically been registered in `BufferPool` before live switchover begins.
+    submit(
+        &mut r_pair,
+        3,
+        Request::Attach {
+            owner: OwnerId(3),
+            group: GroupId(0),
+        },
+    );
+    assert_eq!(
+        completion(&mut r_pair),
+        (RequestId(3), Completion::Attached { slot: 1 })
+    );
+
+    // Trigger live switchover on the receiver: it MUST drain the remote follow, emit
+    // `Followed { done: true }`, and converge cleanly without hanging or orphaning the follow
+    // in the successor!
+    let (r_thread, r_control, _) = handed(r_thread, &r_control);
+    let (req_id, comp) = completion(&mut r_pair);
+    assert_eq!(req_id, RequestId(2));
+    assert!(
+        matches!(comp, Completion::Followed { done: true, .. }),
+        "receiver switchover must terminate active remote follow cleanly with Followed(done=true), got {comp:?}"
+    );
+    // Owner 2 must detach cleanly on the successor with zero orphaned remote follow state.
+    submit(
+        &mut r_pair,
+        4,
+        Request::Detach {
+            owner: OwnerId(2),
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(completion(&mut r_pair), (RequestId(4), Completion::Done));
+
+    r_control.stop();
+    assert!(!r_thread.join().unwrap().0);
+    l_control.stop();
+    assert!(!l_thread.join().unwrap().0);
+}

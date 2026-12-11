@@ -257,6 +257,14 @@ pub enum Output {
     /// one batch's output produced together, once all of its calls are applied ([`Scheduler`]'s
     /// `update`), and any other event as it happens.
     Events(Vec<(RequestId, Event)>),
+    /// A prefill request's owner has been attached to the BufferPool (`Completion::Attached`),
+    /// guaranteeing `(session, owner)` is live in `workload.owners` so a decode replica can open
+    /// a streaming KV follow without racing `Attach`.
+    FollowReady {
+        request: RequestId,
+        session: u32,
+        owner: storage::runtime::OwnerId,
+    },
     /// The statistics of the last second.
     Stats(SchedulerStats),
     /// The serving schedule faulted, with this fault, and the schedule it replaced serves again, or

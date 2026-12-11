@@ -641,6 +641,7 @@ fn paged_fixture() -> Fixture {
         pending: Vec::new(),
         free_pages: [(u32::from(UNITS), (1..=4).map(|page| page * PAGE).collect())].into(),
         groups: BTreeMap::new(),
+        follow_outputs: Vec::new(),
     }
 }
 
@@ -1738,6 +1739,7 @@ fn a_listing_states_a_group_numbered_past_eight() {
         pending: Vec::new(),
         free_pages: [(u32::from(UNITS), (1..=4).map(|page| page * PAGE).collect())].into(),
         groups: BTreeMap::new(),
+        follow_outputs: Vec::new(),
     };
     let ninth = GroupId(8);
     fixture.attach(1, ninth);
@@ -1764,6 +1766,7 @@ fn a_session_states_groups_numbered_below_the_bits_of_a_set() {
         pending: Vec::new(),
         free_pages: [(u32::from(UNITS), (1..=4).map(|page| page * PAGE).collect())].into(),
         groups: BTreeMap::new(),
+        follow_outputs: Vec::new(),
     };
     let last = GroupId(GROUPS - 1);
     fixture.attach(1, last);
@@ -1982,6 +1985,7 @@ fn attach_and_detach_host_region_shares_copies_across_sessions_and_retires_on_la
         pending: Vec::new(),
         free_pages: [(u32::from(UNITS), (1..=4).map(|page| page * PAGE).collect())].into(),
         groups: BTreeMap::new(),
+        follow_outputs: Vec::new(),
     };
     fixture.cached(1, 42);
 
@@ -6161,7 +6165,7 @@ fn dual_arena_same_layout_owners_partitions_published_ro_from_private_rw() {
                     session: EPOCH1,
                     owner: OwnerId(1),
                 },
-                push: false,
+                follow: false,
                 transport: crate::storage::TransportCode(0),
                 trace: 0,
             },
@@ -6361,8 +6365,8 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     const STATE: u8 = 2;
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(18, 18),
-        "snapshot format must be v18 (Region.target_units + single-source pin reconstruction)"
+        crate::storage::Versions::new(19, 19),
+        "snapshot format must be v19 (streaming follow + Import.follow)"
     );
 
     let mut layout = paged_layout(vec![stated(

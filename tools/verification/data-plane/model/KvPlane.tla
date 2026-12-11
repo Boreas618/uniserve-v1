@@ -4,9 +4,9 @@
 (* addressed by content key on three tiers (the replicas' device memory,   *)
 (* each node's host tier, Mooncake Store), the cluster directory that      *)
 (* summarises what each node holds and may lag it, the prefill-to-decode   *)
-(* handoff by its three paths (push into pages the decode reserved, read   *)
-(* of the prefill's device pages under a lease, pull by key from the host  *)
-(* tier or the store), the head-range resharding of a push or a read       *)
+(* handoff by its paths (streaming follow and direct read of the           *)
+(* prefill's device pages under a lease, pull by key from the host tier    *)
+(* or the store), the head-range resharding of a follow or a read          *)
 (* between replicas of two tensor-parallel layouts, the tiering moves a KV *)
 (* program decides from the directory, and the configuration's            *)
 (* convergence as the environment: role switches and epoch switches of     *)
@@ -147,9 +147,11 @@ VARIABLES
     via,      \* [Requests -> [Items -> Ways]]: how each item reaches the decode
     \* @type: Str -> (Str -> Str);
     fill,     \* [Requests -> [Items -> Fills]]: whether the decode's page holds it yet
+    \* @type: Str -> Bool;
+    noFollow, \* [Requests -> BOOLEAN]: whether streaming follow was abandoned for the request
     \* Copies in flight.
     \* @type: Set($copy);
-    xfers,    \* the handoff's copies: pushes, reads and gets
+    xfers,    \* the handoff's copies: reads and gets
     \* @type: Set($move);
     moves,    \* the tiering moves
     \* @type: Int;
@@ -162,7 +164,7 @@ device == <<content, fkey, owner, pins, lease>>
 tiers == <<hkey, hcontent, store>>
 known == <<dir, seen>>
 env == <<role, seed, switches>>
-reqs == <<phase, rp, rd, ps, ds, pstate, pf, df, via, fill>>
+reqs == <<phase, rp, rd, ps, ds, pstate, pf, df, via, fill, noFollow>>
 flight == <<xfers, moves, nmoves>>
 vars == <<device, tiers, known, env, reqs, flight, misread>>
 
@@ -242,11 +244,11 @@ Objects(k, l) ==
 
 (* What copies in flight hold: the sources their holders keep for them and  *)
 (* the destinations they write. A read's source is held by its lease, not   *)
-(* here. The hazards StaleAddress and UnreservedPush leave out what their   *)
-(* copies would have held.                                                  *)
+(* here. The hazard StaleAddress leaves out what its copies would have      *)
+(* held.                                                                    *)
 Held ==
     {t.src : t \in {x \in xfers : x.held}} \cup
-    {t.dst : t \in {x \in xfers : x.kind # "push" \/ "UnreservedPush" \notin Hazards}} \cup
+    {t.dst : t \in xfers} \cup
     {m.src : m \in {x \in moves : x.held}} \cup {m.dst : m \in moves}
 
 (* A lease keeps a page for its reader; EarlyRelease releases without it.  *)
@@ -301,6 +303,7 @@ Init ==
     /\ df = [q \in Requests |-> [i \in Items |-> NONE]]
     /\ via = [q \in Requests |-> [i \in Items |-> NONE]]
     /\ fill = [q \in Requests |-> [i \in Items |-> NONE]]
+    /\ noFollow = [q \in Requests |-> FALSE]
     /\ xfers = {}
     /\ moves = {}
     /\ nmoves = 0
@@ -322,7 +325,7 @@ Route(q) ==
         /\ ps' = [ps EXCEPT ![q] = seed[p]]
         /\ ds' = [ds EXCEPT ![q] = seed[d]]
     /\ phase' = [phase EXCEPT ![q] = "routed"]
-    /\ UNCHANGED <<device, tiers, known, env, pstate, pf, df, via, fill, flight, misread>>
+    /\ UNCHANGED <<device, tiers, known, env, pstate, pf, df, via, fill, noFollow, flight, misread>>
 
 (* The prefill computes the prompt: a full page its device cache holds     *)
 (* under the page's key is reused (a read: what it holds must be what the  *)
@@ -357,61 +360,113 @@ Compute(q) ==
                                 {[q |-> q, i |-> i, at |-> "prefill"] :
                                     i \in {j \in hit : ~Holds(at(j), Want(q, j, s))}}
     /\ pstate' = [pstate EXCEPT ![q] = "computed"]
-    /\ UNCHANGED <<lease, tiers, known, env, phase, rp, rd, ps, ds, df, via, fill, flight>>
+    /\ UNCHANGED <<lease, tiers, known, env, phase, rp, rd, ps, ds, df, via, fill, noFollow, flight>>
 
-(* The decode reserves a page for every item its device cache does not     *)
-(* hold under the item's key, and for each it holds either pins the cached  *)
-(* page or reserves a page of its own: the code imports every lent page     *)
-(* (`Kv::handoff_requests`), one its cache holds into a private page whose  *)
-(* commit leaves the cached page the key's (R4) and which is freed at the   *)
-(* request's end, a copy wasted and no fault. A reserved page holds         *)
-(* whatever it held before until the handoff fills it. The decode           *)
-(* reserves only once the prefill has computed: the continuation that       *)
-(* reserves is submitted with the prefill's lend, which is made once the    *)
-(* prompt is computed, and its import takes its pages all at once or none   *)
-(* (`Request::Import`). The hazard ReserveFirst reserves before.           *)
+(* Head-range resharding (`backends/storage-server/src/server/sessions/`   *)
+(* `handoff.rs`): a read or follow writes each rank of the destination by   *)
+(* spans of its own, the rank's heads each read from a rank of the source   *)
+(* that holds it, so the ranks of the decode's layout together come to hold *)
+(* what the source's ranks hold, whatever the two layouts (T4). Gathered    *)
+(* from ranks that hold slices of different contents, a rank holds a torn   *)
+(* slice. The hazard SameRank copies the source's rank of the same index    *)
+(* whole, as a copy that ignores the layouts would.                         *)
+Gather(f, H) ==
+    LET from == {j \in Ranks : Part[Lay(f)][j] \cap H # {}}
+        c == content[f][CHOOSE j \in from : TRUE].c
+    IN IF from # {} /\ \A j \in from : content[f][j] = Slice(c, Part[Lay(f)][j])
+       THEN Slice(c, H) ELSE Slice(Torn, H)
+
+(* Whether every item of request q already has a decode page (either from   *)
+(* streaming follow or from the final reservation).                         *)
+ReservedPages(q) == \A i \in ItemsOf(q) : fill[q][i] # NONE
+
+(* Streaming KV follow: while request q is routed and the prefill holds its *)
+(* computed pages under the same seed, the decode pulls a full page one     *)
+(* block at a time into a free decode frame before the final Reserve.       *)
+EarlyTransfer(q, i) ==
+    /\ phase[q] = "routed"
+    /\ pstate[q] = "computed"
+    /\ ~noFollow[q]
+    /\ ps[q] = ds[q]
+    /\ i \in Full[q]
+    /\ df[q][i] = NONE
+    /\ ~\E j \in ItemsOf(q) : via[q][j] = "hit" \/ fill[q][j] = "wait"
+    /\ LET r == rd[q]
+           src == pf[q][i]
+       IN \E f \in FreeFrames(r) :
+            /\ content' = [content EXCEPT ![f] =
+                             [j \in Ranks |-> IF "SameRank" \in Hazards THEN content[src][j]
+                                              ELSE Gather(src, Part[Lay(f)][j])]]
+            /\ owner' = [owner EXCEPT ![f] = q]
+            /\ df' = [df EXCEPT ![q][i] = f]
+            /\ via' = [via EXCEPT ![q][i] = "follow"]
+            /\ fill' = [fill EXCEPT ![q][i] = "ok"]
+    /\ UNCHANGED <<fkey, pins, lease, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf,
+                   noFollow, flight, misread>>
+
+(* Follow shortage / abandonment: when device space is tight before the     *)
+(* final Reserve, the decode frees the pages acquired by streaming follow   *)
+(* and marks the request non-refollowable so room is returned and progress  *)
+(* falls back to the final Reserve + handoff without oscillation.           *)
+Abandon(q) ==
+    /\ phase[q] = "routed"
+    /\ \E i \in Full[q] : via[q][i] = "follow"
+    /\ ~\E i \in ItemsOf(q) : via[q][i] = "hit" \/ fill[q][i] = "wait"
+    /\ LET r == rd[q]
+       IN /\ owner' = [f \in Frames |-> IF owner[f] = q /\ FrameReplica[f] = r THEN NONE ELSE owner[f]]
+          /\ df' = [df EXCEPT ![q] = [i \in Items |-> NONE]]
+          /\ via' = [via EXCEPT ![q] = [i \in Items |-> NONE]]
+          /\ fill' = [fill EXCEPT ![q] = [i \in Items |-> NONE]]
+          /\ noFollow' = [noFollow EXCEPT ![q] = TRUE]
+    /\ UNCHANGED <<content, fkey, pins, lease, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf,
+                   flight, misread>>
+
+(* The decode reserves a page for every remaining item not already followed *)
+(* and not pinned from its device cache. A reserved page holds whatever it  *)
+(* held before until the handoff fills it. The decode reserves only once    *)
+(* the prefill has computed; the hazard ReserveFirst reserves before.       *)
 Reserve(q) ==
     /\ phase[q] = "routed"
     /\ pstate[q] # "none" \/ "ReserveFirst" \in Hazards
-    /\ \A i \in Items : fill[q][i] = NONE
+    /\ ~\E i \in ItemsOf(q) : via[q][i] = "hit" \/ fill[q][i] = "wait"
+    /\ ~ReservedPages(q)
     /\ LET r == rd[q]
            s == ds[q]
-           held == {i \in Full[q] : Cached(r, Key(s, Prefix[q][i])) # {}}
+           done == {i \in Full[q] : via[q][i] = "follow"}
+           rest == ItemsOf(q) \ done
+           held == {i \in Full[q] \ done : Cached(r, Key(s, Prefix[q][i])) # {}}
            at(i) == CHOOSE f \in Cached(r, Key(s, Prefix[q][i])) : TRUE
        IN \E hit \in Pinned(q, held), a \in Assignments :
-            /\ Distinct(a, ItemsOf(q) \ hit, FreeFrames(r))
-            /\ LET need == ItemsOf(q) \ hit
+            /\ Distinct(a, rest \ hit, FreeFrames(r))
+            /\ LET need == rest \ hit
                    new == {a[i] : i \in need}
                    reused == {at(i) : i \in hit}
                IN /\ df' = [df EXCEPT ![q] = [i \in Items |->
-                                IF i \in hit THEN at(i) ELSE IF i \in need THEN a[i] ELSE NONE]]
+                                IF i \in done THEN df[q][i]
+                                ELSE IF i \in hit THEN at(i)
+                                ELSE IF i \in need THEN a[i] ELSE NONE]]
                   /\ owner' = [f \in Frames |-> IF f \in new THEN q ELSE owner[f]]
                   /\ pins' = [f \in Frames |-> IF f \in reused THEN pins[f] \cup {q} ELSE pins[f]]
                   /\ fill' = [fill EXCEPT ![q] = [i \in Items |->
-                                IF i \in hit THEN "ok" ELSE IF i \in need THEN "wait" ELSE NONE]]
+                                IF i \in done THEN "ok"
+                                ELSE IF i \in hit THEN "ok"
+                                ELSE IF i \in need THEN "wait" ELSE NONE]]
                   /\ via' = [via EXCEPT ![q] = [i \in Items |->
-                                IF i \in hit THEN "hit" ELSE NONE]]
+                                IF i \in done THEN "follow"
+                                ELSE IF i \in hit THEN "hit" ELSE NONE]]
     /\ UNCHANGED <<content, fkey, lease, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf,
-                   flight, misread>>
+                   noFollow, flight, misread>>
 
 (* The KV program's handoff hook, on the decode side's Storage Server,     *)
-(* chooses how the full pages reach the decode, from the directory's       *)
-(* account of what the decode's node and the store hold: a pull from a     *)
-(* tier only when that account holds every page still to come (the        *)
-(* server's refusal). The unkeyed items are pushed or read, or computed by *)
-(* the decode: they have no key to pull by. A hybrid model's live state is *)
-(* computed by the decode today (`kv::Kv::handoff` returns no handoff for a *)
-(* model that keeps a recurrent state: the decode computes the prompt past *)
-(* what it pulled), and pushed or read as a snapshot that travels with the *)
-(* handoff in the design. A handoff names the root of the prefill's pages; *)
-(* when the decode's seed differs (an epoch switch between the two         *)
-(* replicas' convergences), the decode refuses the prefill's pages and     *)
-(* computes them itself, while a pull, by keys of its own seed, stays; so  *)
-(* it does when the prefill's lease passed before the handoff (`Release`): *)
-(* the import finds no standing lend. A page to be read is leased by the   *)
-(* prefill.                                                                 *)
-Paths == {"push", "read", "pull_host", "pull_store"}
-TailPaths == IF "KeyedTail" \in Hazards THEN Paths \cup {"compute"} ELSE {"push", "read", "compute"}
+(* chooses how the remaining full pages reach the decode, from the         *)
+(* directory's account of what the decode's node and the store hold: a     *)
+(* pull from a tier only when that account holds every page still to come. *)
+(* The unkeyed items are read directly or computed by the decode: they     *)
+(* have no key to pull by. When the decode's seed differs or the prefill's *)
+(* lease passed before the handoff (`Release`), the decode refuses a       *)
+(* direct read and computes the item itself.                                *)
+Paths == {"read", "pull_host", "pull_store"}
+TailPaths == IF "KeyedTail" \in Hazards THEN Paths \cup {"compute"} ELSE {"read", "compute"}
 
 Found(q, path) ==
     \A i \in Full[q] :
@@ -424,13 +479,13 @@ Found(q, path) ==
 Choose(q) ==
     /\ phase[q] = "routed"
     /\ pstate[q] # "none"
-    /\ \E i \in Items : fill[q][i] # NONE
+    /\ ReservedPages(q)
     /\ \E full \in Paths, tail \in TailPaths :
         /\ Found(q, full)
         /\ LET refused == (ps[q] # ds[q] /\ "SeedBlind" \notin Hazards) \/ pstate[q] = "released"
                path(i) == IF i \in Full[q] THEN full ELSE tail
                way(i) == IF fill[q][i] # "wait" THEN via[q][i]
-                         ELSE IF refused /\ path(i) \in {"push", "read"} THEN "compute"
+                         ELSE IF refused /\ path(i) = "read" THEN "compute"
                          ELSE path(i)
                leased == {pf[q][i] : i \in {j \in ItemsOf(q) : fill[q][j] = "wait" /\ way(j) = "read"}}
            IN /\ via' = [via EXCEPT ![q] = [i \in Items |-> IF i \in ItemsOf(q) THEN way(i) ELSE NONE]]
@@ -440,28 +495,15 @@ Choose(q) ==
               /\ lease' = [f \in Frames |-> IF f \in leased THEN lease[f] \cup {q} ELSE lease[f]]
     /\ phase' = [phase EXCEPT ![q] = "handoff"]
     /\ UNCHANGED <<content, fkey, owner, pins, tiers, known, env, rp, rd, ps, ds, pstate, pf, df,
-                   flight, misread>>
+                   noFollow, flight, misread>>
 
 (* A copy of the handoff: its kind, request and item, source and           *)
 (* destination, the key and the store object's layout of a get, whether its *)
-(* holder keeps the source for it, and the destination ranks a push or a    *)
-(* read has still to write.                                                 *)
+(* holder keeps the source for it, and the destination ranks a read has    *)
+(* still to write.                                                          *)
 Copy(kind, q, i, src, dst, k, l, held, left) ==
     [kind |-> kind, q |-> q, i |-> i, src |-> src, dst |-> dst, k |-> k, l |-> l,
      held |-> held, left |-> left]
-
-(* Push: the prefill writes its page into the page the decode reserved,    *)
-(* which the decode keeps until the push ends (it frees a reserved page    *)
-(* only with no copy writing it, `Abort`); the prefill keeps its page      *)
-(* until the push ends (`Release`).                                        *)
-StartPush(q, i) ==
-    /\ phase[q] = "handoff"
-    /\ via[q][i] = "push"
-    /\ fill[q][i] = "wait"
-    /\ xfers' = xfers \cup {Copy("push", q, i, pf[q][i], df[q][i], NoKey, NONE, TRUE, Ranks)}
-    /\ fill' = [fill EXCEPT ![q][i] = "moving"]
-    /\ UNCHANGED <<device, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf, df, via, moves,
-                   nmoves, misread>>
 
 (* Direct read: the decode reads the prefill's leased page into its own.   *)
 (* Its acknowledgement tells the prefill the read is done and learns       *)
@@ -476,45 +518,18 @@ StartRead(q, i) ==
     /\ fill[q][i] = "wait"
     /\ xfers' = xfers \cup {Copy("read", q, i, pf[q][i], df[q][i], NoKey, NONE, FALSE, Ranks)}
     /\ fill' = [fill EXCEPT ![q][i] = "moving"]
-    /\ UNCHANGED <<device, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf, df, via, moves,
-                   nmoves, misread>>
-
-(* Head-range resharding (`backends/storage-server/src/server/sessions/`   *)
-(* `handoff.rs`): a push                                                    *)
-(* or a read writes each rank of the destination by spans of its own, the  *)
-(* rank's heads each read from a rank of the source that holds it, so the  *)
-(* ranks of the decode's layout together come to hold what the source's    *)
-(* ranks hold, whatever the two layouts (T4). A rank's spans are one step:  *)
-(* each span copies its source's bytes at some moment before the copy's     *)
-(* end and the ranks' spans end in any order (T1). Gathered from ranks that *)
-(* hold slices of different contents, a rank holds a torn slice. The        *)
-(* hazard SameRank copies the source's rank of the same index whole, as a  *)
-(* copy that ignores the layouts would.                                     *)
-Gather(f, H) ==
-    LET from == {j \in Ranks : Part[Lay(f)][j] \cap H # {}}
-        c == content[f][CHOOSE j \in from : TRUE].c
-    IN IF from # {} /\ \A j \in from : content[f][j] = Slice(c, Part[Lay(f)][j])
-       THEN Slice(c, H) ELSE Slice(Torn, H)
+    /\ UNCHANGED <<device, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf, df, via, noFollow,
+                   moves, nmoves, misread>>
 
 Span(t, j) ==
     /\ t \in xfers
-    /\ t.kind \in {"push", "read"}
+    /\ t.kind = "read"
     /\ j \in t.left
     /\ content' = [content EXCEPT ![t.dst][j] =
                      IF "SameRank" \in Hazards THEN content[t.src][j]
                      ELSE Gather(t.src, Part[Lay(t.dst)][j])]
     /\ xfers' = (xfers \ {t}) \cup {[t EXCEPT !.left = @ \ {j}]}
     /\ UNCHANGED <<fkey, owner, pins, lease, tiers, known, env, reqs, moves, nmoves, misread>>
-
-(* A push ends once every destination rank is written (T2).                 *)
-FinishPush(t) ==
-    /\ t \in xfers
-    /\ t.kind = "push"
-    /\ t.left = {}
-    /\ xfers' = xfers \ {t}
-    /\ fill' = IF phase[t.q] = "handoff" THEN [fill EXCEPT ![t.q][t.i] = "ok"] ELSE fill
-    /\ UNCHANGED <<device, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf, df,
-                   via, moves, nmoves, misread>>
 
 Ack(t) ==
     /\ t \in xfers
@@ -526,20 +541,19 @@ Ack(t) ==
     /\ lease' = [lease EXCEPT ![t.src] = @ \ {t.q}]
     /\ xfers' = xfers \ {t}
     /\ UNCHANGED <<content, fkey, owner, pins, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf,
-                   df, via, moves, nmoves, misread>>
+                   df, via, noFollow, moves, nmoves, misread>>
 
-(* A transport fails a push or a read at any time, after any of its spans:  *)
-(* the copy ends failed, a read's acknowledgement ends its lease, and the   *)
-(* decode computes the item into the page the copy may have partly written *)
-(* (T3: a failure is reported as one, never as a completion).               *)
+(* A transport fails a read at any time, after any of its spans: the copy  *)
+(* ends failed, its acknowledgement ends its lease, and the decode         *)
+(* computes the item into the page the copy may have partly written (T3).  *)
 Fail(t) ==
     /\ t \in xfers
-    /\ t.kind \in {"push", "read"}
+    /\ t.kind = "read"
     /\ fill' = IF phase[t.q] = "handoff" THEN [fill EXCEPT ![t.q][t.i] = "miss"] ELSE fill
-    /\ lease' = IF t.kind = "read" THEN [lease EXCEPT ![t.src] = @ \ {t.q}] ELSE lease
+    /\ lease' = [lease EXCEPT ![t.src] = @ \ {t.q}]
     /\ xfers' = xfers \ {t}
     /\ UNCHANGED <<content, fkey, owner, pins, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf,
-                   df, via, moves, nmoves, misread>>
+                   df, via, noFollow, moves, nmoves, misread>>
 
 (* Pull: the decode asks a tier for the item's key. The host tier of its    *)
 (* node answers from its own index, in the regions of the decode's layout:  *)
@@ -566,8 +580,8 @@ StartGet(q, i) ==
           ELSE \E src \in sources :
                  /\ xfers' = xfers \cup {Copy("get", q, i, src[1], df[q][i], k, src[2], src[3], {})}
                  /\ fill' = [fill EXCEPT ![q][i] = "moving"]
-    /\ UNCHANGED <<device, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf, df, via, moves,
-                   nmoves, misread>>
+    /\ UNCHANGED <<device, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf, df, via, noFollow,
+                   moves, nmoves, misread>>
 
 FinishGet(t) ==
     /\ t \in xfers
@@ -579,7 +593,7 @@ FinishGet(t) ==
                      THEN [fill EXCEPT ![t.q][t.i] = IF got THEN "ok" ELSE "miss"] ELSE fill
     /\ xfers' = xfers \ {t}
     /\ UNCHANGED <<fkey, owner, pins, lease, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf,
-                   df, via, moves, nmoves, misread>>
+                   df, via, noFollow, moves, nmoves, misread>>
 
 (* An item no path delivered is computed by the decode: the reuse lost.     *)
 Recompute(q, i) ==
@@ -588,7 +602,7 @@ Recompute(q, i) ==
     /\ content' = [content EXCEPT ![df[q][i]] = PageOf(Want(q, i, ds[q]), Lay(df[q][i]))]
     /\ fill' = [fill EXCEPT ![q][i] = "redone"]
     /\ UNCHANGED <<fkey, owner, pins, lease, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf,
-                   df, via, flight, misread>>
+                   df, via, noFollow, flight, misread>>
 
 (* The decode starts once every item is in its pages: it reads them all.    *)
 Delivered(q, i) == fill[q][i] \in {"ok", "redone"}
@@ -601,7 +615,8 @@ Decode(q) ==
     /\ misread' = misread \cup
                   {[q |-> q, i |-> i, at |-> "decode"] :
                       i \in {j \in ItemsOf(q) : ~Holds(df[q][j], Want(q, j, ds[q]))}}
-    /\ UNCHANGED <<device, tiers, known, env, rp, rd, ps, ds, pstate, pf, df, via, fill, flight>>
+    /\ UNCHANGED <<device, tiers, known, env, rp, rd, ps, ds, pstate, pf, df, via, fill, noFollow,
+                   flight>>
 
 (* The request ends: its decode's full pages are cached under their keys   *)
 (* where the device cache lacks them, its other pages freed.               *)
@@ -616,35 +631,25 @@ Finish(q) ==
           /\ pins' = [f \in Frames |-> IF FrameReplica[f] = r THEN pins[f] \ {q} ELSE pins[f]]
     /\ phase' = [phase EXCEPT ![q] = "done"]
     /\ UNCHANGED <<content, lease, tiers, known, env, rp, rd, ps, ds, pstate, pf, df, via, fill,
-                   flight, misread>>
+                   noFollow, flight, misread>>
 
-(* The prefill releases its pages once every push the handoff chose has    *)
-(* ended (the request ended, or each pushed item is delivered or refused)  *)
-(* and no lease holds them: a read's acknowledgement or the lease's expiry *)
-(* ends a lease. The prefill holds its pages under the lend's lease, on    *)
-(* every path (`Request::Lend`): the lease passes at any time, the clock   *)
-(* abstracted, so the prefill may release before the handoff is chosen,    *)
-(* and the decode then computes what a push or a read would have carried.  *)
-(* A copy already started keeps what it reads until it ends (R9). In the   *)
-(* code the handoff's choice and the start of its copies are one import,   *)
-(* so a push chosen and not yet started holds the pages here as a started  *)
-(* one does. EarlyRelease releases with leases held; UnleasedHold holds    *)
-(* the pages until the handoff is chosen, with no lease.                   *)
-Pushing(q) ==
-    \/ \E t \in xfers : t.kind = "push" /\ t.q = q
-    \/ phase[q] = "handoff" /\ \E i \in ItemsOf(q) : via[q][i] = "push" /\ fill[q][i] = "wait"
-
+(* The prefill releases its pages once no lease holds them: a read's       *)
+(* acknowledgement or the lease's expiry ends a lease. The prefill holds   *)
+(* its pages under the lend's lease (`Request::Lend`): the lease passes at *)
+(* any time, the clock abstracted, so the prefill may release before the   *)
+(* handoff is chosen, and the decode then computes what a read would have  *)
+(* carried. EarlyRelease releases with leases held; UnleasedHold holds the *)
+(* pages until the handoff is chosen, with no lease.                       *)
 Release(q) ==
     /\ pstate[q] = "computed"
     /\ phase[q] \in {"handoff", "decode", "done"} \/ "UnleasedHold" \notin Hazards
-    /\ ~Pushing(q)
     /\ "EarlyRelease" \in Hazards \/ \A f \in Frames : q \notin lease[f]
     /\ LET r == rp[q]
        IN /\ owner' = [f \in Frames |-> IF owner[f] = q /\ FrameReplica[f] = r THEN NONE ELSE owner[f]]
           /\ pins' = [f \in Frames |-> IF FrameReplica[f] = r THEN pins[f] \ {q} ELSE pins[f]]
     /\ pstate' = [pstate EXCEPT ![q] = "released"]
     /\ UNCHANGED <<content, fkey, lease, tiers, known, env, phase, rp, rd, ps, ds, pf, df, via, fill,
-                   flight, misread>>
+                   noFollow, flight, misread>>
 
 (* A lease expires at any time: the prefill's clock, abstracted.           *)
 Expire(q, f) ==
@@ -654,16 +659,16 @@ Expire(q, f) ==
 
 (* A request ends before it decodes: cancelled, or migrated, which starts  *)
 (* it anew as another request. The decode frees its pages once no copy     *)
-(* writes them; UnreservedPush frees them with pushes in flight.            *)
+(* writes them.                                                            *)
 Abort(q) ==
     /\ phase[q] \in {"routed", "handoff"}
-    /\ \A t \in xfers : t.q = q => (t.kind = "push" /\ "UnreservedPush" \in Hazards)
+    /\ \A t \in xfers : t.q # q
     /\ LET r == rd[q]
        IN /\ owner' = [f \in Frames |-> IF owner[f] = q /\ FrameReplica[f] = r THEN NONE ELSE owner[f]]
           /\ pins' = [f \in Frames |-> IF FrameReplica[f] = r THEN pins[f] \ {q} ELSE pins[f]]
     /\ phase' = [phase EXCEPT ![q] = "done"]
     /\ UNCHANGED <<content, fkey, lease, tiers, known, env, rp, rd, ps, ds, pstate, pf, df, via, fill,
-                   flight, misread>>
+                   noFollow, flight, misread>>
 
 -----------------------------------------------------------------------------
 (* The tiering hook's moves: a page copied from a device to its node's host *)
@@ -833,14 +838,13 @@ Environment ==
 
 Plane ==
     \/ \E q \in Requests :
-        \/ Route(q) \/ Compute(q) \/ Reserve(q) \/ Choose(q) \/ Decode(q) \/ Finish(q)
+        \/ Route(q) \/ Compute(q) \/ Abandon(q) \/ Reserve(q) \/ Choose(q) \/ Decode(q) \/ Finish(q)
         \/ Release(q) \/ Abort(q)
-        \/ \E i \in ItemsOf(q) : StartPush(q, i)
+        \/ \E i \in Full[q] : EarlyTransfer(q, i)
         \/ \E i \in ItemsOf(q) : StartRead(q, i)
         \/ \E i \in ItemsOf(q) : StartGet(q, i)
         \/ \E i \in ItemsOf(q) : Recompute(q, i)
     \/ \E t \in xfers : \E j \in Ranks : Span(t, j)
-    \/ \E t \in xfers : FinishPush(t)
     \/ \E t \in xfers : Ack(t)
     \/ \E t \in xfers : Fail(t)
     \/ \E t \in xfers : FinishGet(t)
@@ -877,4 +881,5 @@ TypeOK ==
     /\ seed \in [Replicas -> Seeds]
     /\ phase \in [Requests -> {"new", "routed", "handoff", "decode", "done"}]
     /\ pstate \in [Requests -> {"none", "computed", "released"}]
+    /\ noFollow \in [Requests -> BOOLEAN]
 =============================================================================

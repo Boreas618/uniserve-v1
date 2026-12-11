@@ -181,11 +181,15 @@ impl BufferPool {
                 0 <= i <= self.workload.copies.keys_spec().len(),
             decreases self.workload.copies.keys_spec().len() - i,
         {
-            if lists_task(beside, *self.workload.copies.key_at(i)) {
+            let task = *self.workload.copies.key_at(i);
+            if lists_task(beside, task) {
                 i = i + 1;
                 continue;
             }
             let list = self.workload.copies.val_at(i);
+            if list.len() == 0 && self.handoffs.imports_find(task).is_some() {
+                return true;
+            }
             let mut j: usize = 0;
             while j < list.len()
                 invariant
@@ -2053,6 +2057,9 @@ impl BufferPool {
         }
         self.sweep();
         self.settle();
+        if self.handoffs.follows_find(task).is_some() {
+            self.advance_follow(task);
+        }
     }
 
     /// Tells the buffer pool the time. A task past its deadline is told to stop.

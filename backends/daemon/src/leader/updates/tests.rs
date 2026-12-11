@@ -930,6 +930,9 @@ fn draining_engine(
                 request: id.0,
                 scheduler: 0,
                 engine_request: id.0,
+                session: None,
+                owner: None,
+                endpoint: None,
             };
             send(&mut link, from_engine::Kind::Accepted(accepted));
             let mut events = vec![scheduled()];
@@ -1020,6 +1023,9 @@ fn target_engine(
                     request: id.0,
                     scheduler: 0,
                     engine_request: id.0,
+                    session: None,
+                    owner: None,
+                    endpoint: None,
                 }),
             );
             let already = request.generated_token_ids.len();
@@ -2039,6 +2045,9 @@ fn spawn_swap_replica_with(
                             request: local.0,
                             scheduler: 0,
                             engine_request: engine_id,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
                         };
                         if let Some((arrived, release)) = options.submit_gate.take() {
                             let tx = reply_tx.clone();

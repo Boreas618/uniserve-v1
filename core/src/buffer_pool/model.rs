@@ -351,6 +351,7 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             owner,
             tables,
             lender,
+            follow,
             ..
         } => {
             let class = tables
@@ -369,11 +370,19 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             } else {
                 "-".to_owned()
             };
-            format!(
-                "import o={} class={class} ps={} lender={lent}",
-                owned(owner),
-                positions.join(",")
-            )
+            if *follow {
+                format!(
+                    "follow o={} class={class} ps={} lender={lent}",
+                    owned(owner),
+                    positions.join(",")
+                )
+            } else {
+                format!(
+                    "import o={} class={class} ps={} lender={lent}",
+                    owned(owner),
+                    positions.join(",")
+                )
+            }
         }
         Request::Evict { keys: named } => format!("evict ks={}", keys(named)),
         Request::List => "list".into(),
@@ -1056,7 +1065,7 @@ pub struct PlaneImport {
     pub endpoint: Option<String>,
     pub session: u32,
     pub lender_owner: u64,
-    pub push: bool,
+    pub follow: bool,
     pub trace: Option<u64>,
     pub copies: Vec<PlaneImportCopy>,
 }
@@ -1265,7 +1274,7 @@ impl BufferPool {
                 endpoint: importing.lender.endpoint.clone(),
                 session: importing.lender.session,
                 lender_owner: importing.lender.owner.0,
-                push: importing.push,
+                follow: importing.follow,
                 trace: self.handoffs.traces_get((queue, request)),
                 copies,
             });

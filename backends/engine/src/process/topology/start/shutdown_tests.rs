@@ -281,6 +281,7 @@ fn build_engine(
             max_running_requests: config.scheduler.max_batch.get(),
             served: Arc::new(Generations::new(FIRST_GENERATION, FIRST_GENERATION)),
             numerics: Numerics(storage::Key([0_u8; 32])),
+            storage_endpoint: None,
         },
         execution: ExecutionPlane {
             workers,

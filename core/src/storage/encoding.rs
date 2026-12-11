@@ -457,7 +457,7 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
                 + seq![group.0]
                 + spec_encode_stamps(after@)
         }
-        Request::Import { owner, tables, lender, push, transport, trace } => {
+        Request::Import { owner, tables, lender, follow, transport, trace } => {
             let endpoint_bytes = match lender.endpoint {
                 Some(s) => Some(encode_utf8(s@)),
                 None => None,
@@ -468,7 +468,7 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
                 + spec_encode_opt_bytes(endpoint_bytes)
                 + spec_u32_to_le_bytes(lender.session)
                 + spec_u64_to_le_bytes(lender.owner.0)
-                + seq![if push { 1u8 } else { 0u8 }]
+                + seq![if follow { 1u8 } else { 0u8 }]
                 + seq![transport.0]
                 + spec_u64_to_le_bytes(trace)
         }
@@ -586,6 +586,12 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
         Completion::Taken { blocks } => {
             seq![31u8] + spec_u32_to_le_bytes(blocks@.len() as u32) + spec_blocks_body(blocks@)
         }
+        Completion::Followed { blocks, pages, done } => {
+            seq![33u8]
+                + spec_encode_reaches(blocks@)
+                + spec_encode_pages(pages@)
+                + seq![if done { 1u8 } else { 0u8 }]
+        }
     }
 }
 
@@ -679,6 +685,9 @@ pub open spec fn spec_completion_wire_valid(comp: Completion) -> bool {
         | Completion::Replicated { pages }
         | Completion::Freed { pages }
         | Completion::Fixed { pages, .. } => pages@.len() <= u32::MAX,
+        Completion::Followed { blocks, pages, .. } => {
+            blocks@.len() <= u32::MAX && pages@.len() <= u32::MAX
+        }
         Completion::Listing { keys } => keys@.len() <= u32::MAX,
         Completion::Upcall { demands, held, .. } => {
             &&& demands@.len() <= u32::MAX

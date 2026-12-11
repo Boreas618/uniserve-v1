@@ -213,7 +213,7 @@ fn an_import_spans_its_handoff_with_the_bytes_it_writes() {
         owner: OwnerId(2),
         tables: vec![(KV, 0, 2)],
         lender: lender(SERVING, 1),
-        push: false,
+        follow: false,
         transport: crate::storage::TransportCode(0),
         trace: TRACE,
     };
@@ -274,7 +274,7 @@ fn an_import_without_a_standing_lend_or_of_taken_positions_changes_nothing() {
                 session: SERVING,
                 owner: OwnerId(1),
             },
-            push: true,
+            follow: false,
             transport: crate::storage::TransportCode(0),
             trace: 0,
         },
@@ -348,7 +348,7 @@ fn an_import_reads_a_running_owner_s_shared_blocks_while_it_runs_on() {
         owner: OwnerId(5),
         tables: vec![(KV, 1, 1)],
         lender: lender(SERVING, 2),
-        push: false,
+        follow: false,
         transport: crate::storage::TransportCode(0),
         trace: 0,
     };
@@ -361,7 +361,7 @@ fn an_import_reads_a_running_owner_s_shared_blocks_while_it_runs_on() {
         owner: OwnerId(5),
         tables: vec![(KV, 0, 1)],
         lender: lender(SERVING, 2),
-        push: false,
+        follow: false,
         transport: crate::storage::TransportCode(0),
         trace: 0,
     };
@@ -497,7 +497,7 @@ fn an_import_reads_a_running_owner_s_duplicate_committed_block() {
         owner: OwnerId(5),
         tables: vec![(KV, 0, 1)],
         lender: lender(SERVING, 2),
-        push: false,
+        follow: false,
         transport: crate::storage::TransportCode(0),
         trace: 0,
     };
@@ -830,7 +830,7 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
             owner: OwnerId(2),
             tables: vec![(KV, 0, 1)],
             lender: lender(from, 1),
-            push: true,
+            follow: false,
             transport: crate::storage::TransportCode(0),
             trace: 0,
         }
@@ -1504,7 +1504,7 @@ fn cross_session_import_deduplicates_shared_prefix_without_cache_pollution() {
                 session: 1,
                 owner: OwnerId(1),
             },
-            push: false,
+            follow: false,
             transport: TransportCode(0),
             trace: 0,
         },
@@ -1534,7 +1534,7 @@ fn cross_session_import_deduplicates_shared_prefix_without_cache_pollution() {
                 session: 1,
                 owner: OwnerId(1),
             },
-            push: false,
+            follow: false,
             transport: TransportCode(0),
             trace: 0,
         },
@@ -1565,7 +1565,7 @@ fn cross_session_import_deduplicates_shared_prefix_without_cache_pollution() {
                 session: 1,
                 owner: OwnerId(1),
             },
-            push: false,
+            follow: false,
             transport: TransportCode(0),
             trace: 0,
         },
@@ -1607,7 +1607,7 @@ fn cross_session_import_deduplicates_shared_prefix_without_cache_pollution() {
                 session: 1,
                 owner: OwnerId(1),
             },
-            push: false,
+            follow: false,
             transport: TransportCode(0),
             trace: 0,
         },
@@ -1693,7 +1693,7 @@ fn cross_session_import_deduplicates_shared_prefix_without_cache_pollution() {
                 session: 1,
                 owner: OwnerId(2),
             },
-            push: false,
+            follow: false,
             transport: TransportCode(0),
             trace: 0,
         },
@@ -1736,7 +1736,7 @@ fn cross_session_import_deduplicates_shared_prefix_without_cache_pollution() {
                 session: 2,
                 owner: OwnerId(10),
             },
-            push: false,
+            follow: false,
             transport: TransportCode(0),
             trace: 0,
         },
@@ -1761,7 +1761,7 @@ fn cross_session_import_deduplicates_shared_prefix_without_cache_pollution() {
                 session: 2,
                 owner: OwnerId(10),
             },
-            push: false,
+            follow: false,
             transport: TransportCode(0),
             trace: 0,
         },
@@ -2074,7 +2074,7 @@ fn same_representation_cross_session_import_mounts_private_for_commit_and_dual_p
                     session: 1,
                     owner: OwnerId(prefill_ow),
                 },
-                push: false,
+                follow: false,
                 transport: TransportCode(0),
                 trace: 0,
             },
@@ -2359,7 +2359,7 @@ fn shortage_reclaims_unheld_imported_sources_without_disturbing_live_owners_or_p
                     session: 1,
                     owner: OwnerId(1),
                 },
-                push: false,
+                follow: false,
                 transport: TransportCode(0),
                 trace: 0,
             },
@@ -2412,7 +2412,7 @@ fn shortage_reclaims_unheld_imported_sources_without_disturbing_live_owners_or_p
                 session: 1,
                 owner: OwnerId(1),
             },
-            push: false,
+            follow: false,
             transport: TransportCode(0),
             trace: 0,
         },
@@ -2762,7 +2762,7 @@ fn cross_repr_imported_prefix_commits_into_cache_and_publishes_to_dual_ro() {
             owner: OwnerId(10),
             tables: vec![(0, 0, 2), (1, 2, 1)],
             lender: lender(1, 1),
-            push: false,
+            follow: false,
             transport: TransportCode(0),
             trace: 0,
         },
@@ -2795,7 +2795,7 @@ fn cross_repr_imported_prefix_commits_into_cache_and_publishes_to_dual_ro() {
             owner: OwnerId(11),
             tables: vec![(0, 0, 2), (1, 2, 1)],
             lender: lender(1, 1),
-            push: false,
+            follow: false,
             transport: TransportCode(0),
             trace: 0,
         },
@@ -2876,7 +2876,7 @@ fn cross_repr_imported_prefix_commits_into_cache_and_publishes_to_dual_ro() {
             owner: OwnerId(13),
             tables: vec![(0, 0, 1), (0, 2, 1)],
             lender: lender(1, 1),
-            push: false,
+            follow: false,
             transport: TransportCode(0),
             trace: 0,
         },
@@ -3080,7 +3080,7 @@ fn cross_repr_imported_prefix_commits_into_cache_and_publishes_to_dual_ro() {
             owner: OwnerId(30),
             tables: vec![(0, 0, 1)],
             lender: lender(1, 1),
-            push: false,
+            follow: false,
             transport: TransportCode(0),
             trace: 0,
         },
@@ -3344,7 +3344,7 @@ fn set_target_converge_evicts_unheld_imported_sources_with_skip_pinned_leaves() 
                     session: 1,
                     owner: OwnerId(1),
                 },
-                push: false,
+                follow: false,
                 transport: TransportCode(0),
                 trace: 0,
             },
@@ -3396,4 +3396,687 @@ fn set_target_converge_evicts_unheld_imported_sources_with_skip_pinned_leaves() 
     assert_eq!(pool.imported_sources_for(2), 1);
     assert_eq!(pool.running_reach(kv2_u8), 2 * PAGE);
     assert!(pool.check().is_ok());
+}
+
+#[test]
+fn streaming_follow_copies_committed_blocks_as_lender_commits_and_leaves_only_tail_at_lend() {
+    let mut fixture = Fixture::built(PART, PART, 8, 2);
+    fixture.attach(1, PREFILL);
+    fixture.attach(2, DECODE);
+    assert!(matches!(
+        fixture.ask(Request::Grow {
+            group: PREFILL,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 3)])],
+        }),
+        Some(Completion::Place { .. })
+    ));
+
+    // Start streaming follow before any block is committed: zero tasks start and zero blocks
+    // are allocated on the follower.
+    let before_follow = fixture.free(UNITS);
+    let follow_id = fixture.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, 0, 3)],
+            lender: lender(SERVING, 1),
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(drain_started(&mut fixture.pool).is_empty());
+    assert_eq!(fixture.free(UNITS), before_follow);
+    fixture.checked();
+
+    // Commit position 0: follow launches batch 1 (follow=true, lent=false) for pos 0 only.
+    let c0 = fixture.submit(
+        QUEUE,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(101),
+            tokens: 16,
+            after: vec![(PREFILL, 1)],
+        },
+    );
+    fixture.advance(PREFILL, 1);
+    assert_eq!(fixture.response(c0), Some(Completion::Committed));
+    assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, follow_id)]);
+    let work1 = fixture
+        .pool
+        .import_work((QUEUE, follow_id))
+        .expect("batch 1 work");
+    assert!(work1.follow);
+    assert!(!work1.lent);
+    assert_eq!(work1.pages.len(), 1);
+    assert_eq!((work1.pages[0].0, work1.pages[0].1), (KV, 0));
+
+    fixture.pool.ended((QUEUE, follow_id), true);
+    fixture.checked();
+    let comp1 = fixture.response(follow_id).expect("batch 1 completion");
+    match comp1 {
+        Completion::Followed {
+            blocks,
+            pages,
+            done,
+        } => {
+            assert_eq!(blocks, vec![(KV, 0)]);
+            assert_eq!(pages.len(), 1);
+            assert!(!done);
+        }
+        other => panic!("expected Followed(done=false), got {other:?}"),
+    }
+
+    // Commit position 1 -> launches batch 2. While batch 2 is in-flight, lender lends.
+    let c1 = fixture.submit(
+        QUEUE,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 1,
+            key: key(102),
+            tokens: 16,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(fixture.response(c1), Some(Completion::Committed));
+    assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, follow_id)]);
+    let work2 = fixture
+        .pool
+        .import_work((QUEUE, follow_id))
+        .expect("batch 2 work");
+    assert_eq!(work2.pages.len(), 1);
+    assert_eq!((work2.pages[0].0, work2.pages[0].1), (KV, 1));
+
+    assert_eq!(
+        fixture.ask(Request::Lend {
+            owner: OwnerId(1),
+            lease: 1_000,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+    // Batch 2 ends after lend -> emits Followed(done=true).
+    fixture.pool.ended((QUEUE, follow_id), true);
+    fixture.checked();
+    let comp2 = fixture.response(follow_id).expect("batch 2 completion");
+    match comp2 {
+        Completion::Followed {
+            blocks,
+            pages,
+            done,
+        } => {
+            assert_eq!(blocks, vec![(KV, 1)]);
+            assert_eq!(pages.len(), 1);
+            assert!(done);
+        }
+        other => panic!("expected Followed(done=true), got {other:?}"),
+    }
+
+    // Final Import only transfers the uncommitted tail position 2!
+    let final_id = fixture.submit(QUEUE, import(2, 2, 1, 1));
+    assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, final_id)]);
+    let final_work = fixture
+        .pool
+        .import_work((QUEUE, final_id))
+        .expect("final import work");
+    assert!(!final_work.follow);
+    assert!(final_work.lent);
+    assert_eq!(final_work.pages.len(), 1);
+    assert_eq!((final_work.pages[0].0, final_work.pages[0].1), (KV, 2));
+    fixture.pool.ended((QUEUE, final_id), true);
+    assert!(matches!(
+        fixture.response(final_id),
+        Some(Completion::Imported { pages }) if pages.len() == 1
+    ));
+    fixture.checked();
+}
+
+#[test]
+fn streaming_follow_abandons_cleanly_on_shortage_without_starving_real_requests() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    fixture.attach(2, DECODE);
+    fixture.attach(3, DECODE);
+
+    // Grow 2 blocks on lender (pos 0, 1) and fill UNITS so only 1 unit remains free.
+    assert!(matches!(
+        fixture.ask(Request::Grow {
+            group: PREFILL,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 2)])],
+        }),
+        Some(Completion::Place { .. })
+    ));
+    let rem = fixture.free(UNITS);
+    assert!(rem > 1);
+    assert!(matches!(
+        fixture.ask(Request::Grow {
+            group: DECODE,
+            stamp: 1,
+            items: vec![(OwnerId(3), vec![(KV, rem - 1)])],
+        }),
+        Some(Completion::Place { .. })
+    ));
+    assert_eq!(fixture.free(UNITS), 1);
+
+    // Commit both positions on lender; then start follow requesting both (needs 2 units > 1 free).
+    for (at, k) in [(0, 201), (1, 202)] {
+        assert_eq!(
+            fixture.ask(Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at,
+                key: key(k),
+                tokens: 16,
+                after: Vec::new(),
+            }),
+            Some(Completion::Committed)
+        );
+    }
+    let follow_id = fixture.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, 0, 2)],
+            lender: lender(SERVING, 1),
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(drain_started(&mut fixture.pool).is_empty());
+    assert!(matches!(
+        fixture.response(follow_id),
+        Some(Completion::Shortage {
+            owner: Some(OwnerId(2)),
+            ..
+        })
+    ));
+    // Follow consumed zero units; a real request can allocate the remaining unit.
+    assert_eq!(fixture.free(UNITS), 1);
+    assert!(matches!(
+        fixture.ask(Request::Grow {
+            group: DECODE,
+            stamp: 2,
+            items: vec![(OwnerId(3), vec![(KV, rem)])],
+        }),
+        Some(Completion::Place { .. })
+    ));
+    assert_eq!(fixture.free(UNITS), 0);
+    fixture.checked();
+}
+
+#[test]
+fn streaming_follow_detach_cancels_and_leaves_zero_block_references() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    fixture.attach(2, DECODE);
+    assert!(matches!(
+        fixture.ask(Request::Grow {
+            group: PREFILL,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 2)])],
+        }),
+        Some(Completion::Place { .. })
+    ));
+
+    // Case 1: detach follower while idle (no committed blocks yet).
+    let idle_follow = fixture.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, 0, 2)],
+            lender: lender(SERVING, 1),
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
+    assert_eq!(
+        fixture.response(idle_follow),
+        Some(Completion::Followed {
+            blocks: Vec::new(),
+            pages: Vec::new(),
+            done: true,
+        })
+    );
+    fixture.checked();
+
+    // Case 2: detach follower while a follow batch is in-flight.
+    fixture.attach(4, DECODE);
+    assert_eq!(
+        fixture.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(211),
+            tokens: 16,
+            after: Vec::new(),
+        }),
+        Some(Completion::Committed)
+    );
+    let active_follow = fixture.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(4),
+            tables: vec![(KV, 0, 2)],
+            lender: lender(SERVING, 1),
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, active_follow)]);
+    assert_eq!(fixture.detach(4, Vec::new()), Some(Completion::Done));
+    assert_eq!(drain_stopped(&mut fixture.pool), [(QUEUE, active_follow)]);
+    fixture.pool.ended((QUEUE, active_follow), true);
+    assert_eq!(
+        fixture.response(active_follow),
+        Some(Completion::Followed {
+            blocks: Vec::new(),
+            pages: Vec::new(),
+            done: true,
+        })
+    );
+    fixture.checked();
+}
+
+#[test]
+fn cross_host_streaming_follow_single_borrow_pushes_batches_and_releases_once() {
+    use crate::buffer_pool::{Input, Output};
+    use crate::machine::Machine;
+
+    // Lender host pool: prefill owner 1 grows 2 blocks and commits pos 0.
+    let mut lender_fx = Fixture::new();
+    lender_fx.attach(1, PREFILL);
+    assert!(matches!(
+        lender_fx.ask(Request::Grow {
+            group: PREFILL,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 2)])],
+        }),
+        Some(Completion::Place { .. })
+    ));
+    assert_eq!(
+        lender_fx.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(221),
+            tokens: 16,
+            after: Vec::new(),
+        }),
+        Some(Completion::Committed)
+    );
+
+    // Single borrow_follow returns pos 0.
+    let initial = lender_fx
+        .pool
+        .borrow_follow(7, SERVING, OwnerId(1))
+        .expect("borrow_follow succeeds");
+    assert_eq!(initial.1.len(), 1);
+    assert_eq!((initial.1[0].0, initial.1[0].1), (KV, 0));
+
+    // Commit pos 1 -> lender emits Output::FollowBatch extending the same borrow.
+    assert_eq!(
+        lender_fx.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 1,
+            key: key(222),
+            tokens: 16,
+            after: Vec::new(),
+        }),
+        Some(Completion::Committed)
+    );
+    let batch_out = lender_fx
+        .follow_outputs
+        .drain(..)
+        .next()
+        .expect("FollowBatch output");
+    match batch_out {
+        Output::FollowBatch {
+            peer,
+            client,
+            owner,
+            blocks,
+        } => {
+            assert_eq!((peer, client, owner), (7, SERVING, OwnerId(1)));
+            assert_eq!(blocks.len(), 1);
+            assert_eq!((blocks[0].0, blocks[0].1), (KV, 1));
+        }
+        other => panic!("expected Output::FollowBatch, got {other:?}"),
+    }
+
+    // Lender lends -> emits Output::FollowEnded, borrow stays held until single release_borrows.
+    assert_eq!(
+        lender_fx.ask(Request::Lend {
+            owner: OwnerId(1),
+            lease: 1_000,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+    assert_eq!(
+        lender_fx.follow_outputs.drain(..).next(),
+        Some(Output::FollowEnded {
+            peer: 7,
+            client: SERVING,
+            owner: OwnerId(1),
+        })
+    );
+    assert!(lender_fx.pool.release_borrows(7, (SERVING, OwnerId(1))));
+    assert!(!lender_fx.pool.release_borrows(7, (SERVING, OwnerId(1))));
+    lender_fx.checked();
+
+    // Receiver host pool: Request::Import(follow=true, remote) -> FollowRemote -> FollowBatch ->
+    // StartTask -> Ended -> Followed(done=false) -> FollowEnded -> Followed(done=true) + StopFollowRemote.
+    let mut recv_fx = Fixture::new();
+    recv_fx.attach(2, DECODE);
+    let follow_id = recv_fx.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, 0, 2)],
+            lender: Lender {
+                endpoint: Some("prefill-host:9000".into()),
+                session: SERVING,
+                owner: OwnerId(1),
+            },
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(matches!(
+        recv_fx.follow_outputs.drain(..).next(),
+        Some(Output::FollowRemote {
+            queue,
+            request,
+            ..
+        }) if queue == QUEUE && request == follow_id
+    ));
+    Machine::take(
+        &mut recv_fx.pool,
+        Input::FollowBatch {
+            queue: QUEUE,
+            request: follow_id,
+            positions: vec![(KV, 0)],
+        },
+    );
+    recv_fx.carry_out();
+    assert_eq!(drain_started(&mut recv_fx.pool), [(QUEUE, follow_id)]);
+    recv_fx.pool.ended((QUEUE, follow_id), true);
+    assert!(matches!(
+        recv_fx.response(follow_id),
+        Some(Completion::Followed { blocks, pages, done: false }) if blocks == vec![(KV, 0)] && pages.len() == 1
+    ));
+    Machine::take(
+        &mut recv_fx.pool,
+        Input::FollowEnded {
+            queue: QUEUE,
+            request: follow_id,
+        },
+    );
+    recv_fx.carry_out();
+    assert_eq!(
+        recv_fx.response(follow_id),
+        Some(Completion::Followed {
+            blocks: Vec::new(),
+            pages: Vec::new(),
+            done: true,
+        })
+    );
+    assert_eq!(
+        recv_fx.follow_outputs.drain(..).next(),
+        Some(Output::StopFollowRemote {
+            queue: QUEUE,
+            request: follow_id,
+        })
+    );
+    recv_fx.checked();
+}
+
+#[test]
+fn streaming_follow_open_ended_range_streams_initial_and_subsequent_commits_until_lend() {
+    let mut fx = Fixture::new();
+    fx.attach(1, PREFILL);
+    fx.attach(2, DECODE);
+    // `Fixture::new()` has 4 KV pages total (2 for lender + 2 for follower).
+    assert!(matches!(
+        fx.ask(Request::Grow {
+            group: PREFILL,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 2)])],
+        }),
+        Some(Completion::Place { .. })
+    ));
+    // Predecessor already committed block 0 before config-switch pre-copy starts.
+    assert_eq!(
+        fx.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(231),
+            tokens: 16,
+            after: Vec::new(),
+        }),
+        Some(Completion::Committed)
+    );
+
+    // Open-ended follow `(KV, 0, u32::MAX)` must run in O(|committed|), copy initial block 0
+    // with `done: false`, stay open for subsequent commit 1, and close only on `Lend`.
+    let follow_id = fx.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, 0, u32::MAX)],
+            lender: Lender {
+                endpoint: None,
+                session: SERVING,
+                owner: OwnerId(1),
+            },
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(drain_started(&mut fx.pool), [(QUEUE, follow_id)]);
+    fx.pool.ended((QUEUE, follow_id), true);
+    assert!(matches!(
+        fx.response(follow_id),
+        Some(Completion::Followed { blocks, pages, done: false })
+            if blocks == vec![(KV, 0)] && pages.len() == 1
+    ));
+
+    // Predecessor commits block 1 after initial precopy caught up.
+    assert_eq!(
+        fx.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 1,
+            key: key(232),
+            tokens: 16,
+            after: Vec::new(),
+        }),
+        Some(Completion::Committed)
+    );
+    assert_eq!(drain_started(&mut fx.pool), [(QUEUE, follow_id)]);
+    fx.pool.ended((QUEUE, follow_id), true);
+    assert!(matches!(
+        fx.response(follow_id),
+        Some(Completion::Followed { blocks, pages, done: false })
+            if blocks == vec![(KV, 1)] && pages.len() == 1
+    ));
+
+    // Only `Lend` closes the open-ended follow with `done: true`.
+    assert_eq!(
+        fx.ask(Request::Lend {
+            owner: OwnerId(1),
+            lease: 1_000,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+    assert_eq!(
+        fx.response(follow_id),
+        Some(Completion::Followed {
+            blocks: Vec::new(),
+            pages: Vec::new(),
+            done: true,
+        })
+    );
+    fx.checked();
+}
+
+/// Zero-page same-host `Request::Import { tables: [], follow: false }` (for example after
+/// streaming follow already copied every block of a block-aligned prompt) must immediately return
+/// the standing lend (`give_back`), emit `Completion::Returned` to the lender, and reclaim the
+/// lender owner even with an infinite lease (`u64::MAX`).
+#[test]
+fn zero_page_same_host_import_immediately_returns_standing_lend() {
+    let mut fx = Fixture::new();
+    fx.attach(1, PREFILL);
+    fx.attach(2, DECODE);
+    assert!(matches!(
+        fx.ask(Request::Grow {
+            group: PREFILL,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 2)])],
+        }),
+        Some(Completion::Place { .. })
+    ));
+    for (at, k) in [(0, 241), (1, 242)] {
+        assert_eq!(
+            fx.ask(Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at,
+                key: key(k),
+                tokens: 16,
+                after: Vec::new(),
+            }),
+            Some(Completion::Committed)
+        );
+    }
+    let follow_id = fx.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, 0, 2)],
+            lender: lender(SERVING, 1),
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(drain_started(&mut fx.pool), [(QUEUE, follow_id)]);
+    fx.pool.ended((QUEUE, follow_id), true);
+    assert!(matches!(
+        fx.response(follow_id),
+        Some(Completion::Followed { blocks, done: true, .. }) if blocks == vec![(KV, 0), (KV, 1)]
+    ));
+
+    // Prefill lends with infinite lease (`u64::MAX`).
+    assert_eq!(
+        fx.ask(Request::Lend {
+            owner: OwnerId(1),
+            lease: u64::MAX,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+
+    // Zero-page final import must return `Imported { pages: [] }` and release the standing lend
+    // immediately (`Completion::Returned { owner: OwnerId(1) }`).
+    let final_id = fx.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: Vec::new(),
+            lender: lender(SERVING, 1),
+            follow: false,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(drain_started(&mut fx.pool).is_empty());
+    let mut saw_returned = false;
+    let mut saw_imported = false;
+    while let Some((_, id, comp)) = fx.pool.next_completion() {
+        match (id, comp) {
+            (RequestId(0), Completion::Returned { owner: OwnerId(1) }) => {
+                saw_returned = true;
+            }
+            (id, Completion::Imported { pages }) if id == final_id && pages.is_empty() => {
+                saw_imported = true;
+            }
+            other => panic!("unexpected completion: {other:?}"),
+        }
+    }
+    assert!(
+        saw_returned,
+        "zero-page same-host Import must immediately give_back the standing lend"
+    );
+    assert!(saw_imported, "zero-page same-host Import must succeed");
+    assert!(
+        !fx.pool.give_back(SERVING, OwnerId(1)),
+        "standing lend must already be cleared after zero-page Import"
+    );
+    fx.checked();
+}
+
+/// Zero-page cross-host `Request::Import { tables: [], follow: false }` must emit a remote
+/// `ImportWork` task (with `pages: []`, `lent: true`, `follow: false`), keep `pool.tasks()` active
+/// until the remote return finishes, and complete with `Completion::Imported { pages: [] }`.
+#[test]
+fn zero_page_cross_host_import_emits_return_task_and_completes_cleanly() {
+    let mut fx = Fixture::new();
+    fx.attach(2, DECODE);
+    let final_id = fx.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: Vec::new(),
+            lender: Lender {
+                endpoint: Some("10.0.0.9:9000".to_owned()),
+                session: 42,
+                owner: OwnerId(7),
+            },
+            follow: false,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(drain_started(&mut fx.pool), [(QUEUE, final_id)]);
+    assert!(
+        fx.pool.tasks(&[]),
+        "in-flight zero-page cross-host lend return must block quiescence until ended"
+    );
+    let work = fx
+        .pool
+        .import_work((QUEUE, final_id))
+        .expect("import_work must exist for zero-page remote return");
+    assert!(!work.follow);
+    assert!(work.lent);
+    assert!(work.pages.is_empty());
+    assert_eq!(work.lender.endpoint.as_deref(), Some("10.0.0.9:9000"));
+    assert_eq!(work.lender.session, 42);
+    assert_eq!(work.lender.owner, OwnerId(7));
+
+    fx.pool.ended((QUEUE, final_id), true);
+    assert_eq!(
+        fx.response(final_id),
+        Some(Completion::Imported { pages: Vec::new() })
+    );
+    assert!(
+        !fx.pool.tasks(&[]),
+        "pool must be quiescent once zero-page remote return ends"
+    );
+    fx.checked();
 }

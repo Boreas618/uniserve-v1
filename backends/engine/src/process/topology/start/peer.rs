@@ -268,6 +268,7 @@ pub(super) fn start_peer(
             max_running_requests: launch.engine_config.max_running_requests.get(),
             served: Arc::new(Generations::new(FIRST_GENERATION, FIRST_GENERATION)),
             numerics,
+            storage_endpoint: None,
         },
         execution: ExecutionPlane {
             workers,
