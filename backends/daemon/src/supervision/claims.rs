@@ -723,6 +723,11 @@ impl ClaimHolder {
         self.claim.as_ref().map(|(client, _)| client.version())
     }
 
+    /// Whether this node already holds an open deployment claim connection at its Storage Server.
+    pub(crate) fn has_claim(&self) -> bool {
+        self.claim.is_some()
+    }
+
     /// The claim this node holds of `deployment`.
     fn held(&mut self, deployment: &str) -> anyhow::Result<&mut storage::ClaimClient> {
         self.claim
@@ -887,38 +892,65 @@ impl ClaimHolder {
         Ok(expired)
     }
 
-    /// The epochs currently retaining device storage on this node's Storage Server, used to verify
-    /// reconstructed GPU retention when adopting from an older daemon image. Returns an empty set
-    /// when no Storage Server is running, and `None` when the server cannot be queried.
-    pub(crate) fn retained_device_epochs(&mut self) -> Option<std::collections::BTreeSet<u64>> {
+    /// Authoritative claims and device storage retained on this node's Storage Server for this
+    /// deployment, used to reconcile [`super::gpus::Gpus`] retention against the server so epochs
+    /// or scopes dropped by the server do not pin GPUs. Returns an empty snapshot when no Storage
+    /// Server is running (and none is starting), and `None` while the server is starting or when
+    /// it cannot be queried.
+    pub(crate) fn retained_storage(&mut self) -> Option<super::gpus::StorageRetention> {
+        if self.starting.is_some() {
+            return None;
+        }
         if self.storage.is_none() {
-            return Some(std::collections::BTreeSet::new());
+            return Some(super::gpus::StorageRetention::default());
         }
         let socket = match self.socket() {
             Ok(socket) => socket,
             Err(error) => {
-                tracing::warn!(%error, "could not locate Storage Server socket while reconstructing GPU retention");
+                tracing::warn!(%error, "could not locate Storage Server socket while reconciling GPU retention");
                 return None;
             }
         };
         let mut operator = match storage::Client::connect(&socket, storage::Role::Operator) {
             Ok(client) => client,
             Err(error) => {
-                tracing::warn!(%error, "could not connect to Storage Server while reconstructing GPU retention");
+                tracing::warn!(%error, "could not connect to Storage Server while reconciling GPU retention");
                 return None;
             }
         };
         match operator.list() {
-            Ok(listing) => Some(
-                listing
-                    .device_bytes
-                    .into_iter()
-                    .filter(|entry| entry.scope.deployment == self.deployment)
-                    .map(|entry| entry.epoch)
-                    .collect(),
-            ),
+            Ok(listing) => {
+                let mut retention = super::gpus::StorageRetention::default();
+                for deployment in listing.deployments {
+                    if deployment.deployment != self.deployment {
+                        continue;
+                    }
+                    for entry in deployment.claimed {
+                        retention.claimed.insert((
+                            entry.epoch,
+                            entry.claimant,
+                            hlse_core::updater::Scope {
+                                group: entry.scope.group,
+                                rank: entry.scope.rank,
+                            },
+                        ));
+                    }
+                }
+                for entry in listing.device_bytes {
+                    if entry.scope.deployment == self.deployment {
+                        retention.device_scopes.insert((
+                            entry.epoch,
+                            hlse_core::updater::Scope {
+                                group: entry.scope.group,
+                                rank: entry.scope.rank,
+                            },
+                        ));
+                    }
+                }
+                Some(retention)
+            }
             Err(error) => {
-                tracing::warn!(%error, "could not list Storage Server while reconstructing GPU retention");
+                tracing::warn!(%error, "could not list Storage Server while reconciling GPU retention");
                 None
             }
         }

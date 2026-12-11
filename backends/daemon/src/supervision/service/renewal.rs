@@ -30,12 +30,9 @@ use crate::supervision::lease::{Lease, monotonic_ns};
 /// processes at its first round, as it does for a lease that ran out while it waited.
 pub(super) fn beating<T: Send>(
     leader: &mut Connection,
-    lease: &mut Option<Lease>,
+    lease: &mut Lease,
     work: impl FnOnce() -> T + Send,
 ) -> T {
-    let Some(lease) = lease else {
-        return work();
-    };
     let mut failed = false;
     alongside(work, || {
         if failed {
@@ -181,7 +178,7 @@ mod tests {
         let (mut leader_end, member_end) = linked();
         let mut member_end = member_end;
         let term = Duration::from_millis(600);
-        let mut lease = Some(Lease::new(term, monotonic_ns()));
+        let mut lease = Lease::new(term, monotonic_ns());
         let (stop, stopped) = mpsc::channel::<()>();
 
         leader_end
@@ -223,7 +220,6 @@ mod tests {
         let renewed = leader.join().unwrap();
 
         assert!(renewed >= 3, "the member beat through the work: {renewed}");
-        let lease = lease.unwrap();
         assert!(!lease.expired(monotonic_ns()), "the lease holds: {lease:?}");
         let first: ToMember = member_end.recv(WAIT).unwrap().unwrap();
         assert!(

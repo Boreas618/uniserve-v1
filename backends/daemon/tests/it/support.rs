@@ -277,8 +277,10 @@ pub(crate) fn sleeper(host: &str, group: &str, rank: u32, generation: u64) -> Sp
 /// The arguments of a stand-in engine of model `model`: a default deployment's engine
 /// configuration naming `model`.
 pub(crate) fn engine_args(model: &str) -> proto::config::EngineArgs {
-    let mut config = daemon::config::engine_config(&daemon::config::Config::default())
-        .expect("the default configuration resolves");
+    let mut base = daemon::config::Config::default();
+    base.engine.mem_fraction_static = Some(0.7);
+    let mut config =
+        daemon::config::engine_config(&base).expect("the default configuration resolves");
     model.clone_into(&mut config.model.model);
     proto::config::EngineArgs::new(config)
 }

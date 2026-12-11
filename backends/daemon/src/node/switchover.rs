@@ -15,14 +15,14 @@ use crate::observation::record::Recorder;
 use crate::updates::Updater;
 use crate::updates::observe::{Observer, span as observe_span};
 
-/// The checkpoint/switchover formats this build writes and reads. Format 6 carries CRIU-style
-/// [`service::Checkpointable`] snapshots with explicit [`service::FdTable`] descriptor slot
-/// indices, unified [`service::HandoverReply`] responses, unified [`JobSnapshot`] job media
-/// (`Descriptor` for in-place succession, `Bytes` for cross-host leader switchover), and
-/// daemon-owned [`proto::config::PolicyState`] soft states across all `hlse::Checkpointable`
-/// policy interfaces under a supervisor shell (`service::shell`). A daemon of an earlier format
-/// cannot cross directly into this format: a node enters format 6 by a fresh start.
-pub(crate) const FORMATS: service::Versions = service::Versions::new(6, 6);
+/// The checkpoint/switchover formats this build writes and reads. Format 7 requires explicit GPU
+/// retention records (`GpusSnapshot::retention`), required member node leases (removing the
+/// lease-less member compatibility branch), explicit `PreviousSnapshot` rollback build tags,
+/// direct `Stopping` serialization, canonical `storage::Claimant` and `hlse_core::updater::Scope`
+/// types, and typed `proto::process::RetireReason` drain state on process snapshots. A daemon of
+/// format 6 or earlier cannot cross directly into this format: a node enters format 7 by a fresh
+/// start.
+pub(crate) const FORMATS: service::Versions = service::Versions::new(7, 7);
 
 /// Wire payload sent from the old leader to the target member during a planned leader switchover
 /// (`Leadership.tla`, `Handover.tla`).

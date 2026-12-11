@@ -21,7 +21,8 @@
 mod process;
 
 use proto::process::{
-    Exit, FromHost, Reserve, Reserved, Spawn, Spawned, ToHost, from_host, reply, to_host,
+    Exit, FromHost, Reserve, Reserved, RetireReason, Spawn, Spawned, ToHost, from_host, reply,
+    to_host,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
@@ -35,7 +36,8 @@ use ::service::shell::{self, Command};
 
 pub(crate) use self::process::SpawnOutcome;
 use self::process::{
-    Draining, Epoch, EpochSnapshot, EpochState, Process, ProcessSnapshot, inherit_host_control,
+    Draining, DrainingSnapshot, Epoch, EpochSnapshot, EpochState, Process, ProcessSnapshot,
+    inherit_host_control,
 };
 pub(crate) use crate::config::TERMINATE_GRACE;
 
@@ -44,48 +46,26 @@ pub(crate) use crate::config::TERMINATE_GRACE;
 /// grace window for `SIGTERM` plus headroom for `SIGKILL` and session cleanup.
 pub(crate) const STOP_BOUND: Duration = Duration::from_secs(TERMINATE_GRACE.as_secs() * 3);
 
-/// Whom a request of the process interface is served for (`proto::process::Owner`): the engine
-/// of a number, which owns the processes it starts and claims as itself, or the deployment's head
-/// (the updater and the daemon's own clients of the socket), which owns the engines it launches
-/// and claims on the epoch's behalf.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub(crate) enum Owner {
-    Engine(u64),
-    Head,
-}
-
-impl Owner {
-    /// The claimant a claim served for this owner is made as.
-    pub(crate) fn claimant(self) -> storage::Claimant {
-        match self {
-            Self::Engine(engine) => storage::Claimant::Engine(engine),
-            Self::Head => storage::Claimant::Head,
-        }
+/// Encodes a [`storage::Claimant`] as a wire [`proto::process::Owner`].
+pub(crate) fn owner_to_wire(claimant: storage::Claimant) -> proto::process::Owner {
+    use proto::process::owner::Owner as Wire;
+    proto::process::Owner {
+        owner: Some(match claimant {
+            storage::Claimant::Engine(engine) => Wire::Engine(engine),
+            storage::Claimant::Head => Wire::Head(proto::process::Head {}),
+        }),
     }
 }
 
-impl From<Owner> for proto::process::Owner {
-    fn from(owner: Owner) -> Self {
-        use proto::process::owner::Owner as Wire;
-        Self {
-            owner: Some(match owner {
-                Owner::Engine(engine) => Wire::Engine(engine),
-                Owner::Head => Wire::Head(proto::process::Head {}),
-            }),
-        }
-    }
-}
-
-impl TryFrom<Option<proto::process::Owner>> for Owner {
-    type Error = String;
-
-    fn try_from(owner: Option<proto::process::Owner>) -> Result<Self, String> {
-        use proto::process::owner::Owner as Wire;
-        match owner.and_then(|owner| owner.owner) {
-            Some(Wire::Engine(engine)) => Ok(Self::Engine(engine)),
-            Some(Wire::Head(_)) => Ok(Self::Head),
-            None => Err("a forwarded request states no owner".to_owned()),
-        }
+/// Decodes a wire [`proto::process::Owner`] into a [`storage::Claimant`].
+pub(crate) fn claimant_from_wire(
+    owner: Option<proto::process::Owner>,
+) -> Result<storage::Claimant, String> {
+    use proto::process::owner::Owner as Wire;
+    match owner.and_then(|owner| owner.owner) {
+        Some(Wire::Engine(engine)) => Ok(storage::Claimant::Engine(engine)),
+        Some(Wire::Head(_)) => Ok(storage::Claimant::Head),
+        None => Err("a forwarded request states no owner".to_owned()),
     }
 }
 
@@ -113,11 +93,11 @@ impl Asker {
     }
 }
 
-/// Identity of a supervised logical epoch: the owner it was started for, who asked for it, its
+/// Identity of a supervised logical epoch: the claimant it was started for, who asked for it, its
 /// worker group, its rank, and the launch generation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct Key {
-    owner: Owner,
+    owner: storage::Claimant,
     asker: Asker,
     group: String,
     rank: u32,
@@ -126,29 +106,55 @@ struct Key {
 
 impl Key {
     /// Evidence that the OS process hosting this key exited and was reaped (`waitid`).
-    fn process_reaped(self, host: &str, status: ExitStatus, reason: String) -> (Asker, Reaped) {
-        self.make_reaped(host, status.to_string(), reason, ExitKind::ProcessReaped)
+    fn process_reaped(
+        self,
+        host: &str,
+        status: ExitStatus,
+        reason: String,
+        retire_reason: RetireReason,
+    ) -> (Asker, Reaped) {
+        self.make_reaped(
+            host,
+            status.to_string(),
+            reason,
+            ExitKind::ProcessReaped,
+            retire_reason,
+        )
     }
 
     /// Evidence that an epoch whose OS process was just reaped previously reported exit code
     /// `code` via `FromHost::EpochExited`.
-    fn process_reaped_code(self, host: &str, code: i32, reason: String) -> (Asker, Reaped) {
+    fn process_reaped_code(
+        self,
+        host: &str,
+        code: i32,
+        reason: String,
+        retire_reason: RetireReason,
+    ) -> (Asker, Reaped) {
         self.make_reaped(
             host,
             format!("exit status: {code}"),
             reason,
             ExitKind::ProcessReaped,
+            retire_reason,
         )
     }
 
     /// Evidence that a logical epoch inside a still-running shared OS process ended via
     /// `FromHost::EpochExited` while sibling epochs continue running in that process.
-    fn epoch_exited(self, host: &str, code: i32, reason: String) -> (Asker, Reaped) {
+    fn epoch_exited(
+        self,
+        host: &str,
+        code: i32,
+        reason: String,
+        retire_reason: RetireReason,
+    ) -> (Asker, Reaped) {
         self.make_reaped(
             host,
             format!("exit status: {code}"),
             reason,
             ExitKind::EpochExited,
+            retire_reason,
         )
     }
 
@@ -158,6 +164,7 @@ impl Key {
         status: String,
         reason: String,
         kind: ExitKind,
+        retire_reason: RetireReason,
     ) -> (Asker, Reaped) {
         let Self {
             asker,
@@ -173,6 +180,7 @@ impl Key {
             generation,
             status,
             reason,
+            retire_reason: retire_reason as i32,
         };
         (asker, Reaped { exit, kind })
     }
@@ -227,6 +235,11 @@ impl Reaped {
         self.kind
     }
 
+    /// Typed cause of this epoch or host-process retirement.
+    pub fn retire_reason(&self) -> RetireReason {
+        self.exit.retire_reason()
+    }
+
     /// The exit report, for its wire.
     pub(crate) fn into_exit(self) -> Exit {
         self.exit
@@ -252,7 +265,7 @@ impl Reaped {
 
 /// A listening socket held for a group until a process inherits it.
 struct Reservation {
-    owner: Owner,
+    owner: storage::Claimant,
     group: String,
     listener: TcpListener,
 }
@@ -262,10 +275,8 @@ struct Reservation {
 /// matching binary instead of this daemon's own image.
 #[derive(Debug)]
 pub(crate) struct PreviousImage {
-    /// The `builder::sysroot::engine_build()` identity of `image`, stated by the checkpoint or
-    /// inferred from adopted launches; `None` only when a member daemon handed over its image
-    /// without recording a build tag.
-    pub(crate) build: Option<String>,
+    /// The `builder::sysroot::engine_build()` identity of `image`.
+    pub(crate) build: String,
     pub(crate) image: OwnedFd,
     pub(crate) sysroot: Option<builder::sysroot::Named>,
 }
@@ -274,7 +285,7 @@ impl PreviousImage {
     /// Wraps `image` for this daemon's own build (`builder::sysroot::engine_build()`).
     pub(crate) fn current(image: OwnedFd) -> Self {
         Self {
-            build: Some(builder::sysroot::engine_build()),
+            build: builder::sysroot::engine_build(),
             image,
             sysroot: None,
         }
@@ -342,12 +353,18 @@ pub(crate) struct Supervisor {
 
 /// A stop not replied to yet: its asker and request, the epochs it ended that have not ended yet,
 /// the launch generations of those that have, and when it replies regardless.
-struct Stopping {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Stopping {
     asker: Asker,
     request: u64,
     keys: Vec<Key>,
     exited: Vec<u64>,
+    #[serde(skip, default = "default_stop_deadline")]
     deadline: Instant,
+}
+
+fn default_stop_deadline() -> Instant {
+    Instant::now() + STOP_BOUND
 }
 
 impl Supervisor {
@@ -432,56 +449,25 @@ impl Supervisor {
         }
     }
 
-    /// Whether any held GPU came from an older daemon image without a retention record.
-    pub(crate) fn has_unaccounted_gpus(&self) -> bool {
-        self.gpus.has_unaccounted()
+    /// Whether any held GPU is no longer used by any supervised process and is pinned solely by
+    /// [`super::gpus::Retention`].
+    pub(crate) fn has_idle_retained_gpus(&self) -> bool {
+        let running: BTreeSet<u32> = self.processes.values().flat_map(Process::gpus).collect();
+        self.gpus.has_idle_retained(&running)
     }
 
-    /// Reconstructs per-epoch GPU sets and epoch retention records from `launches` after adopting
-    /// from an older image that predates per-GPU release.
-    pub(crate) fn reconstruct_adopted(
-        &mut self,
-        launches: &[proto::config::EngineArgs],
-        retained_epochs: Option<&BTreeSet<u64>>,
-    ) {
-        if !self.gpus.has_unaccounted() {
-            return;
+    /// Reconciles local GPU retention records against the node Storage Server's authoritative
+    /// retained claims and device storage, releasing any GPU that neither a supervised process
+    /// nor the server still keeps.
+    pub(crate) fn reconcile_retention(&mut self, retained: &super::gpus::StorageRetention) {
+        let running_epochs: BTreeSet<u64> = self
+            .processes
+            .values()
+            .flat_map(|process| process.epochs.iter().map(|epoch| epoch.epoch))
+            .collect();
+        if self.gpus.reconcile(retained, &running_epochs) {
+            self.release_unused_gpus();
         }
-        let mut placements = Vec::new();
-        for launch in launches {
-            let local_epoch = self.processes.values().any(|process| {
-                process
-                    .epochs
-                    .iter()
-                    .any(|epoch| epoch.key.generation == launch.engine)
-            });
-            if !local_epoch && launch.host != self.host {
-                continue;
-            }
-            let Ok(placement) = Placement::of(launch) else {
-                continue;
-            };
-            let gpu_set: BTreeSet<u32> = placement.gpus.iter().copied().collect();
-            for process in self.processes.values_mut() {
-                for epoch in &mut process.epochs {
-                    if epoch.key.generation == launch.engine {
-                        epoch.gpus = gpu_set.clone();
-                    }
-                }
-            }
-            placements.push((
-                placement.epoch,
-                storage::Claimant::Head,
-                placement.ranks.clone(),
-            ));
-            placements.push((
-                placement.epoch,
-                storage::Claimant::Engine(launch.engine),
-                placement.ranks,
-            ));
-        }
-        self.gpus.reconstruct(placements, retained_epochs);
-        self.release_unused_gpus();
     }
 
     /// Decides whether an engine launch requesting `requested_build` runs from this daemon's own
@@ -491,10 +477,7 @@ impl Supervisor {
             return Ok(false);
         }
         if let Some(previous) = &self.previous
-            && previous
-                .build
-                .as_deref()
-                .is_none_or(|build| build == requested_build)
+            && previous.build == requested_build
         {
             return Ok(true);
         }
@@ -517,8 +500,16 @@ impl Supervisor {
         claimant: storage::Claimant,
         claim: &proto::process::Claim,
     ) {
-        let scopes: Vec<super::gpus::Scope> = claim.scopes.iter().map(Into::into).collect();
-        let release: Vec<super::gpus::Scope> = claim.release.iter().map(Into::into).collect();
+        let scopes: Vec<hlse_core::updater::Scope> = claim
+            .scopes
+            .iter()
+            .map(super::processes::scope_to_core)
+            .collect();
+        let release: Vec<hlse_core::updater::Scope> = claim
+            .release
+            .iter()
+            .map(super::processes::scope_to_core)
+            .collect();
         self.gpus.claimed(super::gpus::StorageClaim {
             claimant,
             epoch: claim.epoch,
@@ -530,7 +521,7 @@ impl Supervisor {
     }
 
     /// Validates that every reservation named in `spawn.inherit` is held by `(owner, spawn.group)`.
-    fn check_reservations(&self, owner: Owner, spawn: &Spawn) -> Result<(), String> {
+    fn check_reservations(&self, owner: storage::Claimant, spawn: &Spawn) -> Result<(), String> {
         if let Some(reservation) = spawn.inherit.iter().find(|reservation| {
             !self
                 .reservations
@@ -562,7 +553,7 @@ impl Supervisor {
     /// always start in a dedicated OS [`Process`] with no `--host-control` channel.
     pub(crate) fn spawn_or_defer(
         &mut self,
-        owner: Owner,
+        owner: storage::Claimant,
         asker: Asker,
         request_id: u64,
         spawn: &Spawn,
@@ -613,6 +604,7 @@ impl Supervisor {
                         rank: spawn.rank,
                         generation: spawn.generation,
                     },
+                    epoch: placement.epoch,
                     gpus: BTreeSet::new(),
                     state: EpochState::Spawning {
                         request_id,
@@ -730,6 +722,7 @@ impl Supervisor {
             if let Some(process) = self.processes.get_mut(&process_id) {
                 process.epochs.push(Epoch {
                     key,
+                    epoch: placement.epoch,
                     gpus,
                     state: EpochState::Spawning {
                         request_id: client_request_id,
@@ -824,6 +817,7 @@ impl Supervisor {
                 draining: None,
                 epochs: vec![Epoch {
                     key,
+                    epoch: placement.epoch,
                     gpus,
                     state: EpochState::Running,
                 }],
@@ -865,7 +859,7 @@ impl Supervisor {
                 signal_session(process.child.id(), libc::SIGKILL);
                 process.control = None;
                 process.shared = false;
-                process.draining = Some(Draining::killed(false, false));
+                process.draining = Some(Draining::killed(false, RetireReason::Stopped));
             }
         }
     }
@@ -902,7 +896,7 @@ impl Supervisor {
                 None,
                 program,
                 previous.sysroot.clone(),
-                previous.build.clone().unwrap_or_default(),
+                previous.build.clone(),
             )
         } else {
             let file = std::fs::File::open(&self.image)
@@ -972,7 +966,7 @@ impl Supervisor {
     /// Binds a listening socket for `owner`'s group and holds it until a spawn inherits it.
     pub(crate) fn reserve(
         &mut self,
-        owner: Owner,
+        owner: storage::Claimant,
         reserve: &Reserve,
         address: Option<IpAddr>,
     ) -> Result<Reserved, String> {
@@ -1014,7 +1008,7 @@ impl Supervisor {
     /// request `request` of `asker` asked.
     pub(crate) fn stop(
         &mut self,
-        owner: Owner,
+        owner: storage::Claimant,
         asker: Asker,
         (group, generation): (&str, Option<u64>),
         request: u64,
@@ -1114,7 +1108,7 @@ impl Supervisor {
                 && process.epochs.iter().any(Epoch::is_stopping)
                 && process.draining.is_none()
             {
-                process.draining = Some(Draining::terminating(now, false));
+                process.draining = Some(Draining::terminating(now, RetireReason::Stopped));
             }
         }
         let mut retries = Vec::new();
@@ -1140,7 +1134,7 @@ impl Supervisor {
     /// Ends what a closed connection leaves: every epoch it asked for, and when it was `engine`'s
     /// process link, every epoch and reservation owned by `engine`.
     pub(crate) fn release(&mut self, connection: u64, engine: Option<u64>) {
-        let owner = engine.map(Owner::Engine);
+        let owner = engine.map(storage::Claimant::Engine);
         let now = Instant::now();
         let mut broken_controls = Vec::new();
         for (&process_id, process) in &mut self.processes {
@@ -1200,7 +1194,7 @@ impl Supervisor {
                 && process.epochs.iter().any(Epoch::is_stopping)
                 && process.draining.is_none()
             {
-                process.draining = Some(Draining::terminating(now, false));
+                process.draining = Some(Draining::terminating(now, RetireReason::Stopped));
             }
         }
         let mut retries = Vec::new();
@@ -1235,7 +1229,7 @@ impl Supervisor {
             }
             if process.draining.is_none() {
                 signal_session(process.child.id(), libc::SIGTERM);
-                process.draining = Some(Draining::terminating(now, false));
+                process.draining = Some(Draining::terminating(now, RetireReason::Stopped));
             }
         }
         self.reservations.clear();
@@ -1317,7 +1311,7 @@ impl Supervisor {
                 if process.control.is_none() {
                     signal_session(process.child.id(), libc::SIGTERM);
                 }
-                process.draining = Some(Draining::terminating(now, false));
+                process.draining = Some(Draining::terminating(now, RetireReason::Stopped));
             }
         }
 
@@ -1347,9 +1341,12 @@ impl Supervisor {
                 process.control = None;
                 process.shared = false;
                 late_retries.extend(extract_spawning_epochs(process));
-                let sticky = process.draining.as_ref().is_some_and(|d| d.sticky_fault);
+                let retire_reason = process
+                    .draining
+                    .as_ref()
+                    .map_or(RetireReason::ProcessExited, |d| d.reason);
                 signal_session(process.child.id(), libc::SIGKILL);
-                process.draining = Some(Draining::killed(true, sticky));
+                process.draining = Some(Draining::killed(true, retire_reason));
             }
 
             let Some(process) = self.processes.get_mut(&process_id) else {
@@ -1441,23 +1438,21 @@ impl Supervisor {
                     "removed the NCCL shared memory a process left"
                 );
             }
-            let sticky_reason = if process.draining.as_ref().is_some_and(|d| d.sticky_fault) {
-                Some(
-                    process
-                        .epochs
-                        .iter()
-                        .find_map(|epoch| match &epoch.state {
-                            EpochState::Stopping {
-                                reported_exit: Some((_, reason)),
-                                ..
-                            } if !reason.is_empty() => Some(reason.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| "host exited on sticky GPU fault".to_owned()),
-                )
-            } else {
-                None
-            };
+            let drain_reason = process
+                .draining
+                .as_ref()
+                .map_or(RetireReason::ProcessExited, |d| d.reason);
+            let sticky_detail = (drain_reason == RetireReason::StickyGpuFault)
+                .then(|| {
+                    process.epochs.iter().find_map(|epoch| match &epoch.state {
+                        EpochState::Stopping {
+                            reported_exit: Some((_, reason)),
+                            ..
+                        } if !reason.is_empty() => Some(reason.clone()),
+                        _ => None,
+                    })
+                })
+                .flatten();
             for epoch in process.epochs {
                 match epoch.state {
                     EpochState::Stopping {
@@ -1466,6 +1461,14 @@ impl Supervisor {
                         reported_exit,
                         ..
                     } => {
+                        let retire_reason = match drain_reason {
+                            RetireReason::StickyGpuFault | RetireReason::ControlChannelBroken => {
+                                drain_reason
+                            }
+                            _ if reason.is_some() => RetireReason::Stopped,
+                            _ if reported_exit.is_some() => RetireReason::EpochExited,
+                            other => other,
+                        };
                         let (reaped_code, final_reason) = match reported_exit {
                             Some((code, slot_reason)) => {
                                 (Some(code), reason.unwrap_or(slot_reason))
@@ -1478,17 +1481,24 @@ impl Supervisor {
                             rank = epoch.key.rank,
                             generation = epoch.key.generation,
                             %status,
+                            ?retire_reason,
                             reason = %final_reason,
                             "a process ended"
                         );
                         self.mark_stopped_key(&epoch.key);
                         let (_, reaped) = match reaped_code {
-                            Some(code) => {
-                                epoch
-                                    .key
-                                    .process_reaped_code(&self.host, code, final_reason)
-                            }
-                            None => epoch.key.process_reaped(&self.host, status, final_reason),
+                            Some(code) => epoch.key.process_reaped_code(
+                                &self.host,
+                                code,
+                                final_reason,
+                                retire_reason,
+                            ),
+                            None => epoch.key.process_reaped(
+                                &self.host,
+                                status,
+                                final_reason,
+                                retire_reason,
+                            ),
                         };
                         reported.push((report, reaped));
                     }
@@ -1496,7 +1506,7 @@ impl Supervisor {
                         let epoch_reason = if !os_reason.is_empty() {
                             os_reason.clone()
                         } else {
-                            sticky_reason.clone().unwrap_or_default()
+                            sticky_detail.clone().unwrap_or_default()
                         };
                         tracing::info!(
                             owner = ?epoch.key.owner,
@@ -1504,12 +1514,17 @@ impl Supervisor {
                             rank = epoch.key.rank,
                             generation = epoch.key.generation,
                             %status,
+                            retire_reason = ?drain_reason,
                             reason = %epoch_reason,
                             "a hosted epoch ended with its process"
                         );
                         self.mark_stopped_key(&epoch.key);
-                        let (asker, reaped) =
-                            epoch.key.process_reaped(&self.host, status, epoch_reason);
+                        let (asker, reaped) = epoch.key.process_reaped(
+                            &self.host,
+                            status,
+                            epoch_reason,
+                            drain_reason,
+                        );
                         reported.push((asker, reaped));
                     }
                     EpochState::Spawning { .. } => {}
@@ -1609,6 +1624,7 @@ impl Supervisor {
                     });
                     let Some(Epoch {
                         key,
+                        epoch: storage_epoch,
                         gpus,
                         state:
                             EpochState::Spawning {
@@ -1636,6 +1652,7 @@ impl Supervisor {
                                 process.send_stop_epoch(key.generation, &reason);
                                 process.epochs.push(Epoch {
                                     key,
+                                    epoch: storage_epoch,
                                     gpus,
                                     state: EpochState::Stopping {
                                         report,
@@ -1645,7 +1662,8 @@ impl Supervisor {
                                     },
                                 });
                                 if !process.has_live_work() && process.draining.is_none() {
-                                    process.draining = Some(Draining::terminating(now, false));
+                                    process.draining =
+                                        Some(Draining::terminating(now, RetireReason::Stopped));
                                 }
                             }
                         } else {
@@ -1657,6 +1675,7 @@ impl Supervisor {
                                 let asker = key.asker;
                                 process.epochs.push(Epoch {
                                     key,
+                                    epoch: storage_epoch,
                                     gpus,
                                     state: EpochState::Running,
                                 });
@@ -1684,7 +1703,10 @@ impl Supervisor {
                             process.control = None;
                             process.shared = false;
                             if !process.has_live_work() && process.draining.is_none() {
-                                process.draining = Some(Draining::terminating(now, false));
+                                process.draining = Some(Draining::terminating(
+                                    now,
+                                    RetireReason::ControlChannelBroken,
+                                ));
                             }
                         }
                         retry_spawns.push(RetrySpawn {
@@ -1701,8 +1723,11 @@ impl Supervisor {
                     if let Some(process) = self.processes.get_mut(&process_id) {
                         if exited.sticky_fault {
                             retry_spawns.extend(extract_queued_spawns(process));
-                            if process.draining.is_none() {
-                                process.draining = Some(Draining::terminating(now, true));
+                            if let Some(draining) = process.draining.as_mut() {
+                                draining.reason = RetireReason::StickyGpuFault;
+                            } else {
+                                process.draining =
+                                    Some(Draining::terminating(now, RetireReason::StickyGpuFault));
                             }
                         }
                         if let Some(pos) = process.epochs.iter().position(|epoch| {
@@ -1719,15 +1744,19 @@ impl Supervisor {
                             // is reaped so GPUs and NCCL SHM are fully released before relaunch.
                             if !exited.sticky_fault && has_other_live {
                                 let epoch = process.epochs.swap_remove(pos);
-                                let (report, reason) = match epoch.state {
-                                    EpochState::Stopping { report, reason, .. } => {
-                                        (report, reason.unwrap_or_else(|| exited.reason.clone()))
-                                    }
-                                    EpochState::Running | EpochState::Spawning { .. } => {
-                                        (epoch.key.asker, exited.reason.clone())
-                                    }
+                                let (report, reason, retire_reason) = match epoch.state {
+                                    EpochState::Stopping { report, reason, .. } => (
+                                        report,
+                                        reason.unwrap_or_else(|| exited.reason.clone()),
+                                        RetireReason::Stopped,
+                                    ),
+                                    EpochState::Running | EpochState::Spawning { .. } => (
+                                        epoch.key.asker,
+                                        exited.reason.clone(),
+                                        RetireReason::EpochExited,
+                                    ),
                                 };
-                                settled_now = Some((epoch.key, report, reason));
+                                settled_now = Some((epoch.key, report, reason, retire_reason));
                             } else if is_running {
                                 let report = process.epochs[pos].key.asker;
                                 process.epochs[pos].state = EpochState::Stopping {
@@ -1745,11 +1774,25 @@ impl Supervisor {
                             }
                         }
                         if !process.has_live_work() && process.draining.is_none() {
-                            process.draining =
-                                Some(Draining::terminating(now, exited.sticky_fault));
+                            let retire_reason = if exited.sticky_fault {
+                                RetireReason::StickyGpuFault
+                            } else if process.epochs.iter().any(|epoch| {
+                                matches!(
+                                    epoch.state,
+                                    EpochState::Stopping {
+                                        reason: Some(_),
+                                        ..
+                                    }
+                                )
+                            }) {
+                                RetireReason::Stopped
+                            } else {
+                                RetireReason::EpochExited
+                            };
+                            process.draining = Some(Draining::terminating(now, retire_reason));
                         }
                     }
-                    if let Some((key, report_asker, reason)) = settled_now {
+                    if let Some((key, report_asker, reason, retire_reason)) = settled_now {
                         *gpus_changed = true;
                         tracing::info!(
                             process_id,
@@ -1757,12 +1800,13 @@ impl Supervisor {
                             rank = key.rank,
                             generation = key.generation,
                             code = exited.code,
-                            sticky_fault = exited.sticky_fault,
+                            ?retire_reason,
                             %reason,
                             "a hosted epoch exited"
                         );
                         self.mark_stopped_key(&key);
-                        let (_, reaped) = key.epoch_exited(&self.host, exited.code, reason);
+                        let (_, reaped) =
+                            key.epoch_exited(&self.host, exited.code, reason, retire_reason);
                         reported.push((report_asker, reaped));
                     }
                 }
@@ -1876,9 +1920,12 @@ impl Supervisor {
             {
                 // With `--host-control` gone, stopping/orphaned epochs can only settle when the
                 // OS process exits; signal `SIGTERM` immediately rather than waiting out
-                // `STOP_BOUND`.
+                // `STOP_BOUND`. Record `ControlChannelBroken` — never `StickyGpuFault`.
                 signal_session(process.child.id(), libc::SIGTERM);
-                process.draining = Some(Draining::terminating(now, false));
+                process.draining = Some(Draining::terminating(
+                    now,
+                    RetireReason::ControlChannelBroken,
+                ));
             }
         }
         self.spawned_replies.extend(orphaned_replies);
@@ -2282,16 +2329,7 @@ impl Supervisor {
             })
             .collect();
         self.reservations.clear();
-        let stopping = self
-            .stopping
-            .drain(..)
-            .map(|stopping| StoppingSnapshot {
-                asker: stopping.asker,
-                request: stopping.request,
-                keys: stopping.keys,
-                exited: stopping.exited,
-            })
-            .collect();
+        let stopping = std::mem::take(&mut self.stopping);
         Ok(SupervisorSnapshot {
             gpus,
             processes,
@@ -2352,20 +2390,22 @@ impl ::service::Checkpointable for Supervisor {
                 .control
                 .map(|conn| ::service::Connection::restore(conn, fds, &()))
                 .transpose()?;
-            let draining = proc_snap.draining.map(|(killed, sticky_fault)| {
-                if control.is_none() {
-                    let signal = if killed { libc::SIGKILL } else { libc::SIGTERM };
-                    signal_session(child.id(), signal);
-                }
-                Draining {
-                    terminated: Some(now),
-                    killed,
-                    exited: false,
-                    sticky_fault,
-                    session_wait: Vec::new(),
-                    session_retry_at: None,
-                }
-            });
+            let draining = proc_snap
+                .draining
+                .map(|DrainingSnapshot { killed, reason }| {
+                    if control.is_none() {
+                        let signal = if killed { libc::SIGKILL } else { libc::SIGTERM };
+                        signal_session(child.id(), signal);
+                    }
+                    Draining {
+                        terminated: Some(now),
+                        killed,
+                        exited: false,
+                        reason,
+                        session_wait: Vec::new(),
+                        session_retry_at: None,
+                    }
+                });
             let epochs: Vec<Epoch> = proc_snap
                 .epochs
                 .into_iter()
@@ -2381,6 +2421,7 @@ impl ::service::Checkpointable for Supervisor {
                     };
                     Epoch {
                         key: epoch_snap.key,
+                        epoch: epoch_snap.epoch,
                         gpus: epoch_snap.gpus,
                         state,
                     }
@@ -2392,7 +2433,7 @@ impl ::service::Checkpointable for Supervisor {
                         if control.is_none() {
                             signal_session(child.id(), libc::SIGTERM);
                         }
-                        Draining::terminating(now, false)
+                        Draining::terminating(now, RetireReason::Stopped)
                     },
                 )
             });
@@ -2423,17 +2464,10 @@ impl ::service::Checkpointable for Supervisor {
                 },
             );
         }
-        supervisor.stopping = snap
-            .stopping
-            .into_iter()
-            .map(|stopping| Stopping {
-                asker: stopping.asker,
-                request: stopping.request,
-                keys: stopping.keys,
-                exited: stopping.exited,
-                deadline: now + STOP_BOUND,
-            })
-            .collect();
+        supervisor.stopping = snap.stopping;
+        for stopping in &mut supervisor.stopping {
+            stopping.deadline = now + STOP_BOUND;
+        }
         tracing::info!(
             processes = supervisor.processes.len(),
             "a supervisor restored the processes the previous daemon supervised"
@@ -2462,12 +2496,10 @@ pub(crate) struct LiveProcess {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SupervisorSnapshot {
     pub(crate) gpus: super::gpus::GpusSnapshot,
-    #[serde(default)]
     pub(crate) processes: Vec<ProcessSnapshot>,
     pub(crate) reservations: Vec<ReservationSnapshot>,
     pub(crate) next_reservation: u64,
-    #[serde(default)]
-    pub(crate) stopping: Vec<StoppingSnapshot>,
+    pub(crate) stopping: Vec<Stopping>,
 }
 
 impl SupervisorSnapshot {
@@ -2487,20 +2519,11 @@ impl SupervisorSnapshot {
     }
 }
 
-/// A stop not replied to yet, captured in [`SupervisorSnapshot`].
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct StoppingSnapshot {
-    asker: Asker,
-    request: u64,
-    keys: Vec<Key>,
-    exited: Vec<u64>,
-}
-
 /// One checkpointed socket reservation referencing its TCP listener descriptor in `FdTable`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ReservationSnapshot {
     pub(crate) id: u64,
-    pub(crate) owner: Owner,
+    pub(crate) owner: storage::Claimant,
     pub(crate) group: String,
     pub(crate) fd: usize,
 }
@@ -2533,7 +2556,7 @@ pub(crate) struct Child {
 struct Placement {
     epoch: u64,
     gpus: Vec<u32>,
-    ranks: Vec<(super::gpus::Scope, u32)>,
+    ranks: Vec<(hlse_core::updater::Scope, u32)>,
 }
 
 impl Placement {
@@ -2550,7 +2573,10 @@ impl Placement {
             let Some(ordinal) = ordinal.filter(|ordinal| launch.devices.contains(ordinal)) else {
                 continue;
             };
-            ranks.push(((&scope).into(), super::gpus::physical(ordinal)?));
+            ranks.push((
+                super::processes::scope_to_core(&scope),
+                super::gpus::physical(ordinal)?,
+            ));
         }
         Ok(Self {
             epoch: launch.epoch,

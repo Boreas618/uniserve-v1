@@ -252,18 +252,17 @@ pub(crate) struct MemberExecContext {
 pub(crate) struct Previous {
     image: OwnedFd,
     sysroot: Option<Named>,
-    build: Option<String>,
+    build: String,
     within: supervision::Within,
 }
 
 impl Previous {
-    /// The image `image`, which served with the sysroot its environment stated as `sysroot`
-    /// (`None` for an image that handed over none), engine build `build` (when stated by the
-    /// handoff or inferred from adopted launches), and speaks the engine interface's `versions`.
+    /// The image `image`, which served with the sysroot its environment stated as `sysroot`,
+    /// engine build `build`, and speaks the engine interface's `versions`.
     pub(crate) fn new(
         image: OwnedFd,
         sysroot: Option<Named>,
-        build: Option<String>,
+        build: String,
         versions: service::Versions,
         window: &supervision::VersionWindow,
     ) -> Self {
@@ -335,6 +334,15 @@ pub(crate) struct MemberProposal {
     host: String,
 }
 
+/// Checkpointed rollback executable descriptor, sysroot, and build identity bundled together so
+/// no retained previous image can ever omit its build tag.
+#[derive(Debug, Serialize, Deserialize)]
+struct PreviousSnapshot {
+    image: usize,
+    sysroot: Named,
+    build: String,
+}
+
 /// What a member daemon checkpoints for its successor at its boundary, beside the descriptors
 /// indexed in the boundary's [`FdTable`].
 #[derive(Debug, Serialize, Deserialize)]
@@ -350,13 +358,7 @@ struct MemberCheckpoint {
     service: ServiceSnapshot,
     command: ListenerSnapshot,
     exec_id: u64,
-    previous: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sysroot: Option<Named>,
-    /// The `builder::sysroot::engine_build()` identity of the `previous` executable, carried so
-    /// the resumed member supervisor matches adopted old-epoch relaunches to that image.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_build: Option<String>,
+    previous: Option<PreviousSnapshot>,
 }
 
 /// What a leader daemon checkpoints for its successor at its boundary, beside the descriptors
@@ -418,15 +420,9 @@ struct SupervisionState {
     service: ServiceSnapshot,
     /// Outer [`FdTable`] slot indices belonging to `service`'s inner [`FdTable`].
     service_fds: Vec<usize>,
-    previous: Option<usize>,
-    /// What the environment of this daemon's image states of the sysroot, which a successor of
-    /// that image again restores.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sysroot: Option<Named>,
-    /// The `builder::sysroot::engine_build()` identity of the `previous` executable, carried so
-    /// the resumed leader supervisor matches adopted old-epoch relaunches to that image.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_build: Option<String>,
+    /// Retained previous daemon image, sysroot, and build identity for rollback and old-epoch
+    /// relaunches.
+    previous: Option<PreviousSnapshot>,
 }
 
 /// Client/admin/command listeners, live OS connections, active streams, and retained job records.
@@ -820,10 +816,11 @@ pub(crate) async fn exec(
             }
         };
         let commanded = commanded.map(|fd| fds.push(fd));
-        let (previous, previous_sysroot, previous_build) = match previous {
-            Some(prev) => (Some(fds.push(prev.image)), prev.sysroot, prev.build),
-            None => (None, None, None),
-        };
+        let previous = previous.map(|prev| PreviousSnapshot {
+            image: fds.push(prev.image),
+            sysroot: prev.sysroot.unwrap_or(own_sysroot),
+            build: prev.build,
+        });
         let checkpoint = LeaderCheckpoint {
             identity: DeploymentIdentity {
                 stated: stated.paths(),
@@ -848,8 +845,6 @@ pub(crate) async fn exec(
                 service,
                 service_fds,
                 previous,
-                sysroot: Some(previous_sysroot.unwrap_or(own_sysroot)),
-                previous_build,
             },
             ingress: IngressState {
                 listener: client_listener,
@@ -1169,21 +1164,21 @@ pub(crate) fn exec_member(
             error,
         }))
     };
-    let (previous, previous_sysroot, previous_build) = match previous {
+    let previous = match previous {
         Some(supervision::PreviousImage {
             image: fd,
             sysroot: Some(saved),
             build,
-        }) => (Some(fd), Some(saved), build),
+        }) => Some((fd, saved, build)),
         Some(supervision::PreviousImage {
             image: fd,
             sysroot: None,
             build,
         }) => match Named::of_process() {
-            Ok(saved) => (Some(fd), Some(saved), build),
+            Ok(saved) => Some((fd, saved, build)),
             Err(error) => return failed(state, command, error),
         },
-        None => (None, None, None),
+        None => None,
     };
     let config_printed = match crate::config::printed(&config) {
         Ok(printed) => printed,
@@ -1254,7 +1249,11 @@ pub(crate) fn exec_member(
             }));
         }
     };
-    let previous = previous.map(|fd| fds.push(fd));
+    let previous = previous.map(|(fd, sysroot, build)| PreviousSnapshot {
+        image: fds.push(fd),
+        sysroot,
+        build,
+    });
     let checkpoint = MemberCheckpoint {
         deployment,
         host: identity.host.clone(),
@@ -1268,8 +1267,6 @@ pub(crate) fn exec_member(
         command: command_snapshot,
         exec_id,
         previous,
-        sysroot: previous_sysroot,
-        previous_build,
     };
     let stopped = std::time::Instant::now();
     let crossed = service::msgpack::encode(&checkpoint)
@@ -1527,8 +1524,6 @@ fn restore_member(
         command,
         exec_id,
         previous,
-        sysroot,
-        previous_build,
     } = checkpoint;
     let join = predecessor.require(
         join.map(|endpoint| {
@@ -1548,9 +1543,10 @@ fn restore_member(
     let window = supervision::VersionWindow::new();
     let previous = predecessor.require(
         previous
-            .map(|slot| {
-                fds.take(slot)
-                    .map(|image| Previous::new(image, sysroot, previous_build, versions, &window))
+            .map(|prev| {
+                fds.take(prev.image).map(|image| {
+                    Previous::new(image, Some(prev.sysroot), prev.build, versions, &window)
+                })
             })
             .transpose(),
     );
@@ -1732,7 +1728,6 @@ struct RestoredSupervision {
 /// snapshot and descriptor slot indices alongside it.
 fn restore_previous_image(
     supervision: SupervisionState,
-    replicas: &[ReplicaSnapshot],
     versions: service::Versions,
     next: &Next,
     window: &supervision::VersionWindow,
@@ -1741,25 +1736,18 @@ fn restore_previous_image(
     let SupervisionState {
         service,
         service_fds,
-        previous: previous_slot,
-        sysroot,
-        previous_build,
+        previous: previous_snap,
     } = supervision;
-    // An older daemon image that predates `previous_build` still records each replica's engine
-    // build in `served.engine_config.executable`; infer the previous build from adopted replicas
-    // when omitted so the supervisor strictly matches old-epoch restarts to the previous image.
-    let current_build = builder::sysroot::engine_build();
-    let previous_build =
-        previous_build.or_else(|| inferred_previous_build(replicas, &current_build));
     // The image whose daemon passed the deployment on is held while a change it was passed on
     // for may still roll back to it; one passed on to serve is not.
-    let previous = previous_slot
-        .map(|slot| fds.take(slot))
+    let previous = previous_snap
+        .map(|prev| -> anyhow::Result<Option<Previous>> {
+            let image = fds.take(prev.image)?;
+            Ok((*next != Next::Serve)
+                .then(|| Previous::new(image, Some(prev.sysroot), prev.build, versions, window)))
+        })
         .transpose()?
-        .and_then(|image| {
-            (*next != Next::Serve)
-                .then(|| Previous::new(image, sysroot, previous_build, versions, window))
-        });
+        .flatten();
     let supervisor_previous = previous
         .as_ref()
         .map(Previous::clone_backup)
@@ -1883,7 +1871,6 @@ async fn restore(
         supervisor_previous,
     } = predecessor.require(restore_previous_image(
         supervision,
-        &replicas,
         versions,
         &next,
         &window,
@@ -1947,11 +1934,6 @@ async fn restore(
         elapsed_ms = elapsed_ms(),
         "this process goes on with the listeners and the engines' links"
     );
-    let adopted_launches: Vec<proto::config::EngineArgs> = replicas
-        .iter()
-        .filter(|(replica, _)| replica.engine != 0)
-        .map(|(replica, _)| replica.served.clone())
-        .collect();
     let (storage, highest_epoch) = resolve_storage_and_epoch(storage, &deployment, highest_epoch);
     let revisions = predecessor.require(
         crate::package::revision::directory(&deployment)
@@ -1979,7 +1961,6 @@ async fn restore(
             },
             config.service.admin.node_lease,
             network,
-            adopted_launches,
         )
         .context("restoring the node's daemon service"),
     );
@@ -2134,16 +2115,6 @@ fn restore_controls(
             Ok((replica, WorldControls { head, peers }))
         })
         .collect()
-}
-
-/// Infers the previous daemon's engine build from adopted replicas when resuming a checkpoint
-/// written by an older daemon that did not record `previous_build`.
-fn inferred_previous_build(replicas: &[ReplicaSnapshot], current_build: &str) -> Option<String> {
-    replicas
-        .iter()
-        .map(|replica| replica.served.engine_config.executable.as_str())
-        .find(|build| !build.is_empty() && *build != current_build)
-        .map(str::to_owned)
 }
 
 /// Rewrites a single-node launch's recorded host identity (`host`, `engine_host`, and matching

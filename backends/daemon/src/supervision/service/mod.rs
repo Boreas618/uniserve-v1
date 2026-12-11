@@ -56,7 +56,8 @@ use service::{Checkpointable as _, Connection, FdTable, Listener, ListenerSnapsh
 use crate::supervision::claims::{self, ClaimHolder};
 use crate::supervision::lease::Lease;
 use crate::supervision::supervisor::{
-    Asker, LiveProcess, Owner, PreviousImage, Reaped, SpawnOutcome, Supervisor, SupervisorSnapshot,
+    Asker, LiveProcess, PreviousImage, Reaped, SpawnOutcome, Supervisor, SupervisorSnapshot,
+    claimant_from_wire, owner_to_wire,
 };
 use crate::supervision::{Greeting, Start};
 
@@ -66,7 +67,7 @@ mod renewal;
 
 pub(crate) use checkpoint::{Ended, LocalSnapshot, Passed, Refused, ServiceSnapshot, restore};
 use leader::Held;
-pub(crate) use leader::serve_leader;
+pub(crate) use leader::{LeaderStart, serve_leader};
 
 /// What the service thread reads its stop from, and the waker every other thread fires once it
 /// passed the thread work.
@@ -106,7 +107,7 @@ pub(crate) struct Local {
     /// with whom it is served for, who asked and its request's id: they are made once the server
     /// serves, or refused with why it did not start ([`Local::settled`]). Empty but while the
     /// server starts, which no handover to the daemon's successor passes ([`ClaimHolder::handoff`]).
-    awaiting: Vec<(Owner, Asker, u64, process::Claim)>,
+    awaiting: Vec<(storage::Claimant, Asker, u64, process::Claim)>,
     /// Path to the node GPU registration lock file (`gpus::node()` in production; isolated per
     /// daemon in tests).
     gpus_path: std::path::PathBuf,
@@ -179,26 +180,41 @@ impl Local {
     }
 
     /// Restores [`Local`] from [`LocalSnapshot`] and `fds`, with `storage`, the storage server
-    /// switched over before the boundary.
+    /// switched over before the boundary, and reconciles GPU retention against the server.
     fn restore_from(
         host: String,
         snap: LocalSnapshot,
         fds: &mut FdTable,
-        adopted_launches: &[proto::config::EngineArgs],
         storage: Option<storage_server::Storage>,
         previous: Option<PreviousImage>,
         window: super::VersionWindow,
     ) -> anyhow::Result<Self> {
-        let mut supervisor = Supervisor::restore(snap.processes, fds, &host)?
+        let supervisor = Supervisor::restore(snap.processes, fds, &host)?
             .with_previous(previous)
             .with_window(window);
-        let mut claims =
+        let claims =
             ClaimHolder::restore_with_storage(snap.claims, fds, host, snap.address, storage)?;
-        if supervisor.has_unaccounted_gpus() {
-            let retained = claims.retained_device_epochs();
-            supervisor.reconstruct_adopted(adopted_launches, retained.as_ref());
+        let mut local = Self::new(supervisor, claims, snap.address);
+        local.reconcile_retention();
+        Ok(local)
+    }
+
+    /// Reconciles local GPU retention entries against this node's Storage Server so epochs or
+    /// scopes the server no longer retains do not keep GPUs pinned.
+    pub(super) fn reconcile_retention(&mut self) {
+        if let Some(retained) = self.claims.retained_storage() {
+            self.supervisor.reconcile_retention(&retained);
         }
-        Ok(Self::new(supervisor, claims, snap.address))
+    }
+
+    /// Polls supervised exits and reconciles GPU retention against the Storage Server whenever an
+    /// exit leaves GPUs pinned solely by retention.
+    pub(super) fn exits(&mut self) -> Vec<(Asker, Reaped)> {
+        let exits = self.supervisor.exits();
+        if !exits.is_empty() && self.supervisor.has_idle_retained_gpus() {
+            self.reconcile_retention();
+        }
+        exits
     }
 
     /// Replies to one request for this node, served for `owner` as `asker` asked: a launch's exit
@@ -207,7 +223,12 @@ impl Local {
     /// `None` for a stop, which is replied to once the processes it ended were reaped: its reply
     /// then comes from [`Supervisor::stopped`]. `None` too for a claim while this node's Storage
     /// Server starts: its reply then comes from [`Local::settled`].
-    fn reply(&mut self, owner: Owner, asker: Asker, request: &Request) -> Option<Reply> {
+    fn reply(
+        &mut self,
+        owner: storage::Claimant,
+        asker: Asker,
+        request: &Request,
+    ) -> Option<Reply> {
         let mut reply = Reply {
             id: request.id,
             ..Reply::default()
@@ -235,7 +256,7 @@ impl Local {
                 // it, when the request states one: the asking connection may be the deployment's
                 // own client, and it may be re-established between the reservation and the
                 // launch without changing whose socket it is.
-                let owner = reserve.engine.map_or(owner, Owner::Engine);
+                let owner = reserve.engine.map_or(owner, storage::Claimant::Engine);
                 match self.supervisor.reserve(owner, reserve, self.address) {
                     Ok(reserved) => reply.kind = Some(reply::Kind::Reserved(reserved)),
                     Err(error) => reply.error = error,
@@ -430,17 +451,22 @@ impl Local {
 
     /// Makes `claim`, which [`ClaimHolder::admit`] admitted, for `owner` at this node's serving
     /// Storage Server, stating the outcome in `reply`.
-    fn claim(&mut self, owner: Owner, claim: &process::Claim, reply: &mut Reply) {
-        match self.claims.claim(owner.claimant(), claim) {
+    fn claim(&mut self, owner: storage::Claimant, claim: &process::Claim, reply: &mut Reply) {
+        let opening_claim = !self.claims.has_claim();
+        match self.claims.claim(owner, claim) {
             Ok(claimed) => {
-                // What the claim retired or stopped naming keeps no GPU of the deployment from
-                // here on. A claim that failed records nothing, so whatever the server ended
-                // before its failure keeps its GPUs held until a later claim or the daemon's
-                // stop: held longer, never shared.
-                self.supervisor.storage_claimed(owner.claimant(), claim);
+                self.supervisor.storage_claimed(owner, claim);
+                if opening_claim || self.supervisor.has_idle_retained_gpus() {
+                    self.reconcile_retention();
+                }
                 reply.kind = Some(reply::Kind::Claimed(claimed));
             }
-            Err(error) => reply.error = format!("{error:#}"),
+            Err(error) => {
+                // Reconcile against the server after a failed claim in case an earlier step
+                // mutated or retired epochs before the failure.
+                self.reconcile_retention();
+                reply.error = format!("{error:#}");
+            }
         }
     }
 
@@ -501,9 +527,8 @@ pub(crate) struct Membership {
     /// [`InDoubt`] names it: they become in doubt when the member is lost.
     pub(crate) started: Vec<InDoubt>,
     /// The term of the lease the member runs its processes under (`admin_config.node_lease`,
-    /// [`super::lease`]); `None` for a member whose join agreed on a version before
-    /// `proto::LEASES`, which holds none.
-    pub(crate) lease: Option<std::time::Duration>,
+    /// [`super::lease`]).
+    pub(crate) lease: std::time::Duration,
     /// When the leader last heard the member's heartbeat, or its join (`CLOCK_MONOTONIC`, in
     /// nanoseconds): its lease's expiry runs from here once it is lost.
     pub(crate) heard: u64,
@@ -702,15 +727,17 @@ impl Joins {
                 });
             // Every admitted member speaks `ENGINE_INTERFACE` (>= `LEADER_EXEC`) and runs under a
             // lease from its join on.
-            let lease = agreed.is_ok().then_some(self.lease);
+            let lease_ms = if agreed.is_ok() {
+                u64::try_from(self.lease.as_millis()).unwrap_or(u64::MAX)
+            } else {
+                0
+            };
             let welcome = Welcome {
                 build: proto::BUILD.to_owned(),
                 refusal: agreed.err(),
                 nodes: Vec::new(),
                 version: agreed.unwrap_or_default(),
-                lease_ms: lease.map_or(0, |lease| {
-                    u64::try_from(lease.as_millis()).unwrap_or(u64::MAX)
-                }),
+                lease_ms,
                 handover_status: None,
             };
             let sent = connection.deliver(&welcome).is_ok();
@@ -720,7 +747,7 @@ impl Joins {
                     member.handover_taken,
                     member.handover_refused,
                 ));
-                tracing::info!(node_rank = member.node_rank, host = %member.host, address = %member.address, version, ?lease, "a node joined");
+                tracing::info!(node_rank = member.node_rank, host = %member.host, address = %member.address, version, lease = ?self.lease, "a node joined");
                 joined.push(Membership {
                     node_rank: member.node_rank,
                     host: member.host,
@@ -729,7 +756,7 @@ impl Joins {
                     connection,
                     forwarded: Vec::new(),
                     started: Vec::new(),
-                    lease,
+                    lease: self.lease,
                     heard: super::lease::monotonic_ns(),
                     held: 0,
                     rejoin_switchover,
@@ -776,10 +803,10 @@ pub(crate) enum Role {
 impl Role {
     /// Whom this connection's requests are served for: the engine whose link it is, and the
     /// deployment's head for a client.
-    fn owner(self) -> Owner {
+    fn owner(self) -> storage::Claimant {
         match self {
-            Self::Process(engine) | Self::Requests(engine) => Owner::Engine(engine),
-            Self::Greeting | Self::Client => Owner::Head,
+            Self::Process(engine) | Self::Requests(engine) => storage::Claimant::Engine(engine),
+            Self::Greeting | Self::Client => storage::Claimant::Head,
         }
     }
 
@@ -1083,7 +1110,7 @@ pub(crate) struct MemberState {
     pub(crate) local: Local,
     pub(crate) leader: Connection,
     pub(crate) version: u32,
-    pub(crate) lease: Option<Lease>,
+    pub(crate) lease: Lease,
 }
 
 /// Failure returned by [`MemberState::checkpoint`], carrying `state` intact when nothing was
@@ -1185,7 +1212,7 @@ impl MemberState {
                 local,
             } => {
                 let leader = Connection::restore(leader, fds, &())?;
-                let local = Local::restore_from(host, *local, fds, &[], storage, previous, window)?;
+                let local = Local::restore_from(host, *local, fds, storage, previous, window)?;
                 Ok(Self {
                     local,
                     leader,
@@ -1223,7 +1250,7 @@ pub(crate) struct IncomingSwitchover {
     pub(crate) local: Local,
     pub(crate) leader: Connection,
     pub(crate) version: u32,
-    pub(crate) lease: Option<Lease>,
+    pub(crate) lease: Lease,
 }
 
 /// The versions a node's connections agreed on, which the service publishes every round: a hot
@@ -1251,6 +1278,9 @@ pub(crate) struct LeaderService {
     /// Where other nodes join the running deployment, when it names the
     /// leader's address.
     joins: Option<Joins>,
+    /// The lease term granted to joining members (`admin_config.node_lease`), preserved across
+    /// checkpoints even while `joins` is `None`.
+    node_lease: std::time::Duration,
     members: Vec<Membership>,
     nodes: Vec<Node>,
     /// Every connection of the process socket, by the identity the service gave it when it
@@ -1277,7 +1307,7 @@ pub(crate) struct LeaderService {
     /// directory ([`LeaderService::directs`]), each with whom it is served for and who asked,
     /// awaiting the server's start, in arrival order. Empty but while the server starts, which no
     /// exec of the daemon passes.
-    directing: Vec<(Owner, Asker, Request)>,
+    directing: Vec<(storage::Claimant, Asker, Request)>,
     updater: Updater,
     /// Active planned leader switchover, if one is in progress.
     switchover: Option<ActiveSwitchover>,
@@ -1357,7 +1387,7 @@ pub(crate) fn serve_member(
     mut local: Local,
     mut leader: Connection,
     mut version: u32,
-    mut lease: Option<Lease>,
+    mut lease: Lease,
     stop: &mut Stop,
 ) -> anyhow::Result<Ended> {
     // Reassembled planned leader switchover payload: `(revision, total_bytes, buffer)`.
@@ -1426,7 +1456,7 @@ pub(crate) fn serve_member(
                         })),
                 })) => {
                     let asker = Asker::of_wire(connection);
-                    let reply = match Owner::try_from(owner) {
+                    let reply = match claimant_from_wire(owner) {
                         // A preparation is responded to once it ends, below; a claim while
                         // this node's Storage Server starts, once the start ended.
                         Ok(owner) => local.reply(owner, asker, &request),
@@ -1449,9 +1479,7 @@ pub(crate) fn serve_member(
                 Ok(Some(ToMember {
                     kind: Some(to_member::Kind::Renewal(Renewal { sequence })),
                 })) => {
-                    if let Some(lease) = &mut lease {
-                        lease.renewed(sequence);
-                    }
+                    lease.renewed(sequence);
                 }
                 // The leader executes its next image, which renews nothing until it serves: the
                 // lease holds through the exec's deadline, and the lease's check below ends this
@@ -1459,17 +1487,15 @@ pub(crate) fn serve_member(
                 Ok(Some(ToMember {
                     kind: Some(to_member::Kind::LeaderExec(LeaderExec { deadline_ms })),
                 })) => {
-                    if let Some(lease) = &mut lease {
-                        lease.hold(
-                            super::lease::monotonic_ns(),
-                            std::time::Duration::from_millis(deadline_ms),
-                        );
-                        tracing::info!(
-                            deadline_ms,
-                            "the leader executes its next image; this node holds its lease \
-                             through the exec"
-                        );
-                    }
+                    lease.hold(
+                        super::lease::monotonic_ns(),
+                        std::time::Duration::from_millis(deadline_ms),
+                    );
+                    tracing::info!(
+                        deadline_ms,
+                        "the leader executes its next image; this node holds its lease \
+                         through the exec"
+                    );
                 }
                 Ok(Some(ToMember {
                     kind: Some(to_member::Kind::HandoverPart(part)),
@@ -1647,7 +1673,7 @@ pub(crate) fn serve_member(
         }
         // This node's exits, then the stops they ended, which the leader replies to once every
         // node replied.
-        for (asker, reaped) in local.supervisor.exits() {
+        for (asker, reaped) in local.exits() {
             leader.deliver(&FromMember {
                 kind: Some(from_member::Kind::Exited(Exited {
                     connection: asker.wire(),
@@ -1675,24 +1701,22 @@ pub(crate) fn serve_member(
         // The lease: a member whose lease ran out ends every process it runs, since the leader
         // takes them as ended from the lease's expiry on; otherwise a heartbeat that is due goes.
         let mut wake = local.supervisor.next_look();
-        if let Some(lease) = &mut lease {
-            let now = super::lease::monotonic_ns();
-            if lease.expired(now) {
-                tracing::warn!(
-                    "the leader renewed no heartbeat of this node within its lease; ending this \
-                     node's processes"
-                );
-                local.supervisor.terminate_all();
-                return Ok(Ended::Stopped);
-            }
-            if let Some(sequence) = lease.beat(now) {
-                leader.deliver(&FromMember {
-                    kind: Some(from_member::Kind::Heartbeat(Heartbeat { sequence })),
-                })?;
-            }
-            let due = lease.wait(now);
-            wake = Some(wake.map_or(due, |look| look.min(due)));
+        let now = super::lease::monotonic_ns();
+        if lease.expired(now) {
+            tracing::warn!(
+                "the leader renewed no heartbeat of this node within its lease; ending this \
+                 node's processes"
+            );
+            local.supervisor.terminate_all();
+            return Ok(Ended::Stopped);
         }
+        if let Some(sequence) = lease.beat(now) {
+            leader.deliver(&FromMember {
+                kind: Some(from_member::Kind::Heartbeat(Heartbeat { sequence })),
+            })?;
+        }
+        let due = lease.wait(now);
+        wake = Some(wake.map_or(due, |look| look.min(due)));
         // The leader's bytes or close, a process's exit, a stop, the time to look at the
         // sessions that are ending again, or the lease's next heartbeat or end end the wait.
         let mut descriptors = leader.poll_fds().to_vec();

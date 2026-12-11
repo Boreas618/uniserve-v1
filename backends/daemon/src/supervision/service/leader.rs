@@ -2,21 +2,33 @@
 
 use super::*;
 
+/// Initial state handed to [`serve_leader`].
+pub(crate) struct LeaderStart {
+    pub(crate) host: String,
+    pub(crate) local: Local,
+    pub(crate) listener: Listener,
+    pub(crate) joins: Option<Joins>,
+    pub(crate) node_lease: std::time::Duration,
+    pub(crate) members: Vec<Membership>,
+    pub(crate) updater: Updater,
+}
+
 /// Runs the leader's service until `stop`: engines connect on `listener`, `members` joined
 /// before, and other nodes may join at `joins`. Returns what it served when `stop` asks for an
 /// exec's handoff, and `None` once it stopped.
-pub(crate) fn serve_leader(
-    host: &str,
-    local: Local,
-    listener: Listener,
-    joins: Option<Joins>,
-    members: Vec<Membership>,
-    updater: Updater,
-    stop: &mut Stop,
-) -> anyhow::Result<Ended> {
+pub(crate) fn serve_leader(start: LeaderStart, stop: &mut Stop) -> anyhow::Result<Ended> {
+    let LeaderStart {
+        host,
+        local,
+        listener,
+        joins,
+        node_lease,
+        members,
+        updater,
+    } = start;
     let mut nodes = vec![Node {
         node_rank: 0,
-        host: host.to_owned(),
+        host: host.clone(),
         address: local
             .address
             .map(|address| address.to_string())
@@ -27,11 +39,12 @@ pub(crate) fn serve_leader(
     nodes.sort_by_key(|node| node.node_rank);
     run_leader(
         LeaderService {
-            host: host.to_owned(),
+            host,
             previous_host: None,
             local,
             listener,
             joins,
+            node_lease,
             members,
             nodes,
             peers: HashMap::new(),
@@ -58,7 +71,7 @@ pub(crate) fn serve_leader(
 /// deployment once `hlse serve` runs there with the deployment's package, as after an update
 /// that added it to `hosts`, whose epoch places its engines there.
 pub(super) struct Held {
-    owner: Owner,
+    owner: storage::Claimant,
     asker: Asker,
     request: Request,
     /// When the wait ends.
@@ -133,7 +146,7 @@ impl LeaderService {
         // node's supervisor and claims or by a member's daemon, and the reply goes back the way
         // it came, waking the updater, which does not wait for it.
         while let Ok((request, waiter)) = self.updater.requests.try_recv() {
-            match self.route(Owner::Head, Asker::Updater, &request) {
+            match self.route(storage::Claimant::Head, Asker::Updater, &request) {
                 Some(reply) => {
                     let _ = waiter.send(reply);
                     let _ = self.updater.wake.send(());
@@ -162,7 +175,7 @@ impl LeaderService {
 
         // This node's exits, then the stops they ended: a stop's asker reads each exit before the
         // stop's reply.
-        for (asker, exit) in self.local.supervisor.exits() {
+        for (asker, exit) in self.local.exits() {
             report_exit(
                 asker,
                 exit,
@@ -496,11 +509,9 @@ impl LeaderService {
             .filter(|member| lost.contains(&member.node_rank))
         {
             // What it started, and what it may have started for a spawn it never replied to, is
-            // in doubt from now on: until its lease expires, when it holds one, and no earlier
-            // than the floor of an exec this leader stated to it, through which it held its lease.
-            let expires = member
-                .lease
-                .map(|lease| super::super::lease::expiry(member.heard, lease, member.held));
+            // in doubt from now on until its lease expires, no earlier than the floor of an exec
+            // this leader stated to it, through which it held its lease.
+            let expires = super::super::lease::expiry(member.heard, member.lease, member.held);
             let doubted: Vec<InDoubt> = member
                 .started
                 .iter()
@@ -512,12 +523,13 @@ impl LeaderService {
                         .filter_map(|key| self.spawning.get(key))
                         .map(|(spawn, _)| InDoubt::of(spawn)),
                 )
-                .map(|launch| InDoubt { expires, ..launch })
+                .map(|launch| InDoubt {
+                    expires: Some(expires),
+                    ..launch
+                })
                 .collect();
-            if let Some(expires) = expires {
-                tracing::warn!(node_rank = member.node_rank, host = %member.host, launches = doubted.len(), expires_in_ms = expires.saturating_sub(super::super::lease::monotonic_ns()) / 1_000_000, "the node's launches count as ended once its lease expires");
-                leased.push((member.node_rank, expires, doubted.clone()));
-            }
+            tracing::warn!(node_rank = member.node_rank, host = %member.host, launches = doubted.len(), expires_in_ms = expires.saturating_sub(super::super::lease::monotonic_ns()) / 1_000_000, "the node's launches count as ended once its lease expires");
+            leased.push((member.node_rank, expires, doubted.clone()));
             self.in_doubt.extend(doubted);
             let why = format!(
                 "the daemon of node {} ({}) was lost before it replied",
@@ -1117,28 +1129,17 @@ impl LeaderService {
         }
     }
 
-    /// What a stop `request` can prove of the launches it names that ran on a node this leader
-    /// lost ([`InDoubt`]): why it cannot prove the end of those whose node held no lease, and the
-    /// launches whose node's lease proves their end once it expires. Neither for any other
-    /// request.
-    fn doubt(&self, request: &Request) -> (Option<String>, Vec<InDoubt>) {
+    /// The launches matching stop `request` that ran on lost nodes ([`InDoubt`]): every member
+    /// runs under a lease, so each such launch counts as ended once its node's lease expires.
+    fn leased_doubt(&self, request: &Request) -> Vec<InDoubt> {
         let Some(request::Kind::Stop(stop)) = &request.kind else {
-            return (None, Vec::new());
+            return Vec::new();
         };
-        let (leased, unleased): (Vec<&InDoubt>, Vec<&InDoubt>) = self
-            .in_doubt
+        self.in_doubt
             .iter()
             .filter(|launch| launch.stopped_by(&stop.group, stop.generation))
-            .partition(|launch| launch.expires.is_some());
-        let hosts: std::collections::BTreeSet<&str> =
-            unleased.iter().map(|launch| launch.host.as_str()).collect();
-        let unknown = (!hosts.is_empty()).then(|| {
-            format!(
-                "processes of {} ran on the lost node(s) {hosts:?}: whether they ended is unknown",
-                stop.group
-            )
-        });
-        (unknown, leased.into_iter().cloned().collect())
+            .cloned()
+            .collect()
     }
 
     /// Tells the updater of the process `spawn` started, when `reply` states one, with `epoch`,
@@ -1261,7 +1262,7 @@ impl LeaderService {
     /// replied.
     fn stop_everywhere(
         &mut self,
-        owner: Owner,
+        owner: storage::Claimant,
         asker: Asker,
         request: &Request,
         forwarded: &ToMember,
@@ -1282,18 +1283,11 @@ impl LeaderService {
         // Only a stop and an empty request name no node. An empty request is refused at
         // once; a stop is replied to here once this node reaped what it ended.
         let here = self.local.reply(owner, asker, request);
-        let (doubt, leased) = self.doubt(request);
+        let leased = self.leased_doubt(request);
         if awaiting.is_empty()
             && leased.is_empty()
-            && let Some(mut reply) = here
+            && let Some(reply) = here
         {
-            if let Some(doubt) = doubt {
-                reply.error = if reply.error.is_empty() {
-                    doubt
-                } else {
-                    format!("{}; {doubt}", reply.error)
-                };
-            }
             return Some(reply);
         }
         let (group, generation) = match &request.kind {
@@ -1315,9 +1309,6 @@ impl LeaderService {
         };
         if let Some(reply) = &here {
             stop.merge(reply);
-        }
-        if let Some(doubt) = doubt {
-            stop.fail(&doubt);
         }
         // The launches on lost nodes under a lease end by its expiry, which the reply awaits: at
         // once when it passed already ([`LeaderService::settle_expired`]).
@@ -1400,7 +1391,12 @@ impl LeaderService {
     /// forwarded to the node's daemon otherwise, whose reply comes back later. A stop applies to
     /// every node and gets its reply once every node replied to it: it waits in `stops` for this
     /// node's and the members' replies.
-    fn route(&mut self, owner: Owner, asker: Asker, request: &Request) -> Option<Reply> {
+    fn route(
+        &mut self,
+        owner: storage::Claimant,
+        asker: Asker,
+        request: &Request,
+    ) -> Option<Reply> {
         if let Some(request::Kind::Nodes(_)) = &request.kind {
             return Some(Reply {
                 id: request.id,
@@ -1453,7 +1449,12 @@ impl LeaderService {
 
     /// Routes `request` as [`Self::route`] does once it awaits nothing: states it for its node,
     /// then serves it here, forwards it to its node's daemon, or serves it on every node.
-    fn dispatch(&mut self, owner: Owner, asker: Asker, request: &Request) -> Option<Reply> {
+    fn dispatch(
+        &mut self,
+        owner: storage::Claimant,
+        asker: Asker,
+        request: &Request,
+    ) -> Option<Reply> {
         let stated = match self.stated(request) {
             Ok(stated) => stated,
             Err(refused) => return Some(refused),
@@ -1463,7 +1464,7 @@ impl LeaderService {
         let forwarded = ToMember {
             kind: Some(to_member::Kind::Forwarded(Forwarded {
                 connection: asker.wire(),
-                owner: Some(owner.into()),
+                owner: Some(owner_to_wire(owner)),
                 request: Some(request.clone()),
             })),
         };

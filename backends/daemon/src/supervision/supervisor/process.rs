@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::time::Instant;
 
 use ::service::{Checkpointable as _, Connection, ConnectionSnapshot, FdTable};
-use proto::process::{self, Spawn, to_host};
+use proto::process::{self, RetireReason, Spawn, to_host};
 
 use super::{Asker, Child, Key, LiveProcess, Reservation};
 
@@ -30,9 +30,9 @@ pub(super) struct Draining {
     /// Whether the OS process itself has exited (`pidfd` readable) and is waiting only for any
     /// remaining session members to clear before reaping.
     pub(super) exited: bool,
-    /// Whether a hosted epoch reported a sticky GPU fault requiring full OS exit + reap before
-    /// settling any epoch on this process.
-    pub(super) sticky_fault: bool,
+    /// Typed cause of this process's retirement (clean stop, broken host control channel,
+    /// unexpected OS exit, or sticky GPU fault).
+    pub(super) reason: RetireReason,
     /// Kernel `pidfd`s for lingering session members watched via `poll(2)` after the leader OS
     /// process itself exited, eliminating `/proc` timer polling before `reap`.
     pub(super) session_wait: Vec<OwnedFd>,
@@ -42,23 +42,23 @@ pub(super) struct Draining {
 }
 
 impl Draining {
-    pub(super) fn terminating(now: Instant, sticky_fault: bool) -> Self {
+    pub(super) fn terminating(now: Instant, reason: RetireReason) -> Self {
         Self {
             terminated: Some(now),
             killed: false,
             exited: false,
-            sticky_fault,
+            reason,
             session_wait: Vec::new(),
             session_retry_at: None,
         }
     }
 
-    pub(super) fn killed(exited: bool, sticky_fault: bool) -> Self {
+    pub(super) fn killed(exited: bool, reason: RetireReason) -> Self {
         Self {
             terminated: None,
             killed: true,
             exited,
-            sticky_fault,
+            reason,
             session_wait: Vec::new(),
             session_retry_at: None,
         }
@@ -112,6 +112,8 @@ pub(super) enum EpochState {
 /// One logical epoch hosted by a supervised [`Process`].
 pub(super) struct Epoch {
     pub(super) key: Key,
+    /// Deployment storage epoch (`EngineArgs::epoch`) served by this launch.
+    pub(super) epoch: u64,
     pub(super) gpus: BTreeSet<u32>,
     pub(super) state: EpochState,
 }
@@ -282,18 +284,23 @@ impl Process {
         shared_mem: Option<OwnedFd>,
     ) -> std::io::Result<ProcessSnapshot> {
         let control = self.control.map(|conn| conn.checkpoint(fds)).transpose()?;
-        let draining = self.draining.map(|d| (d.killed, d.sticky_fault));
+        let draining = self.draining.map(|d| DrainingSnapshot {
+            killed: d.killed,
+            reason: d.reason,
+        });
         let epochs = self
             .epochs
             .into_iter()
             .filter_map(|epoch| match epoch.state {
                 EpochState::Running => Some(EpochSnapshot {
                     key: epoch.key,
+                    epoch: epoch.epoch,
                     gpus: epoch.gpus,
                     stopping: None,
                 }),
                 EpochState::Stopping { report, reason, .. } => Some(EpochSnapshot {
                     key: epoch.key,
+                    epoch: epoch.epoch,
                     gpus: epoch.gpus,
                     stopping: Some((report, reason)),
                 }),
@@ -315,26 +322,26 @@ impl Process {
     }
 }
 
+/// Serializable drain state of a [`Process`] crossing a daemon checkpoint/restore boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DrainingSnapshot {
+    pub(crate) killed: bool,
+    pub(crate) reason: RetireReason,
+}
+
 /// Serializable snapshot of a [`Process`] crossing a daemon checkpoint/restore boundary.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ProcessSnapshot {
     pub(crate) build: String,
-    #[serde(default)]
     pub(crate) shared: bool,
     pub(crate) pid: u32,
     pub(crate) pidfd: usize,
-    #[serde(default)]
     pub(crate) reason_fd: Option<usize>,
-    #[serde(default)]
     pub(crate) shared_fd: Option<usize>,
-    #[serde(default)]
     pub(crate) control: Option<ConnectionSnapshot>,
-    #[serde(default)]
     pub(crate) ready: bool,
-    /// Present when draining: `(killed, sticky_fault)`.
-    #[serde(default)]
-    pub(crate) draining: Option<(bool, bool)>,
-    #[serde(default)]
+    /// Present when draining: whether `SIGKILL` was already sent and why the process retired.
+    pub(crate) draining: Option<DrainingSnapshot>,
     pub(crate) epochs: Vec<EpochSnapshot>,
 }
 
@@ -342,9 +349,9 @@ pub(crate) struct ProcessSnapshot {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EpochSnapshot {
     pub(super) key: Key,
+    pub(crate) epoch: u64,
     pub(crate) gpus: BTreeSet<u32>,
     /// Present when stopping: `(report_asker, optional_daemon_reason)`.
-    #[serde(default)]
     pub(super) stopping: Option<(Asker, Option<String>)>,
 }
 

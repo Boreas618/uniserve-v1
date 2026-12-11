@@ -128,6 +128,8 @@ impl Failure {
 
 /// One storage retention scope `(group, rank)` on a host.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Scope {
     pub group: String,
     pub rank: u32,

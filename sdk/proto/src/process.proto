@@ -1156,6 +1156,23 @@ message Shrunk {
 
 // A supervised process exited. What it explained of its end is in its own log, which is its
 // daemon's standard error, and the error it ended with in its exit reason.
+// Typed cause of a supervised epoch or host OS process retirement so callers never infer hardware
+// faults by matching free-form exit reason text.
+enum RetireReason {
+  RETIRE_REASON_UNSPECIFIED = 0;
+  // Cleanly stopped at daemon, connection-release, replacement, or shutdown request.
+  RETIRE_REASON_STOPPED = 1;
+  // Logical epoch exited cleanly or non-stickily inside a still-running shared host process.
+  RETIRE_REASON_EPOCH_EXITED = 2;
+  // Supervised OS process exited without a supervisor-initiated drain.
+  RETIRE_REASON_PROCESS_EXITED = 3;
+  // Host `--host-control` channel broke, closed, or declined a spawn, requiring host drain.
+  RETIRE_REASON_CONTROL_CHANNEL_BROKEN = 4;
+  // A hosted epoch reported a sticky GPU fault (`EpochExited.sticky_fault`), poisoning the host
+  // process's CUDA context and forcing full OS exit and reap.
+  RETIRE_REASON_STICKY_GPU_FAULT = 5;
+}
+
 message Exit {
   reserved 6;
   reserved "last_line";
@@ -1168,6 +1185,8 @@ message Exit {
   // Its exit reason: the error it stated as it ended, in the file its daemon passed it
   // (`service::exit_reason`), at most 4096 bytes; empty when it stated none.
   string reason = 7;
+  // Typed cause of this retirement.
+  RetireReason retire_reason = 8;
 }
 
 // What travels from a connecting peer after its `Hello`.

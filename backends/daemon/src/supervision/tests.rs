@@ -234,7 +234,6 @@ fn a_leader_of_one_node_leads_several_after_its_exec() {
         },
         lease::DEFAULT_NODE_LEASE,
         Some(network),
-        Vec::new(),
     )
     .unwrap();
     assert_eq!(leader.address(), Some(processes.as_str()));
@@ -515,7 +514,6 @@ fn resumed_service(network: bool, resumption: Resumption) {
                 },
                 lease::DEFAULT_NODE_LEASE,
                 None,
-                Vec::new(),
             )
             .unwrap()
         }
@@ -1600,4 +1598,57 @@ fn gpus_query_answers_for_leader_and_joined_member_over_process_socket() {
 
     drop(member);
     leader.stop().unwrap();
+}
+
+/// Joining a leader whose `Welcome` carries `lease_ms == 0` is refused instead of silently
+/// running the member without a node lease.
+#[test]
+fn join_endpoint_rejects_zero_node_lease() {
+    use std::os::fd::AsRawFd as _;
+
+    let (listener, endpoint) = Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut conn = loop {
+            if let Some(conn) = listener.try_accept().unwrap() {
+                break conn;
+            }
+            let mut fds = [::service::readable_fd(listener.as_raw_fd())];
+            let _ = ::service::wait_ready(&mut fds, Some(Duration::from_millis(50)));
+        };
+        let _hello: Hello = conn.recv_next().unwrap();
+        conn.deliver(&Welcome {
+            build: proto::BUILD.to_owned(),
+            refusal: None,
+            nodes: Vec::new(),
+            version: proto::ENGINE_INTERFACE.newest(),
+            lease_ms: 0,
+            handover_status: None,
+        })
+        .unwrap();
+    });
+
+    let mut stop = service::Stop {
+        requested: Arc::new(AtomicBool::new(false)),
+        checkpoint: Arc::new(AtomicBool::new(false)),
+        waker: Waker::new().unwrap(),
+    };
+    let Err(err) = join_endpoint(
+        &endpoint,
+        JoinPeer {
+            deployment: "demo",
+            node_rank: 1,
+            host: "member",
+            reached_at: std::net::Ipv4Addr::LOCALHOST.into(),
+        },
+        Duration::from_secs(5),
+        proto::ENGINE_INTERFACE,
+        &mut stop,
+    ) else {
+        panic!("join_endpoint must reject a leader that grants lease_ms == 0");
+    };
+    assert!(
+        err.to_string().contains("granted no node lease"),
+        "unexpected error: {err:#}"
+    );
+    server.join().unwrap();
 }
