@@ -2235,15 +2235,35 @@ impl Server {
         self.transfers.calibration.host_link(gpu)
     }
 
-    /// Whether a Transfer Server is connected and has reported at least one GPU context.
+    /// Whether a Transfer Server is connected and has reported its initial calibration with at
+    /// least one GPU context ([`Request::Measured`]).
+    ///
+    /// Requiring `calibration.measured` prevents waking [`Control::wait_transfer_ready`] on
+    /// `Hello(Role::Transfer)` before `Request::Measured` lands, because `calibration.contexts` is
+    /// pre-populated from the launch calibration (and retained across restarts) for quota
+    /// reservation.
+    ///
+    /// [`Request::Measured`]: ::storage::protocol::Request::Measured
+    /// [`Control::wait_transfer_ready`]: crate::Control::wait_transfer_ready
     pub(super) fn transfer_ready(&self) -> bool {
-        self.transfers.client.is_some() && !self.transfers.calibration.contexts.is_empty()
+        self.transfers.client.is_some()
+            && self.transfers.calibration.measured
+            && !self.transfers.calibration.contexts.is_empty()
     }
 
-    /// The Transfer Server in a listing, while it is connected.
+    /// The Transfer Server in a listing, once it is connected and has reported its initial
+    /// calibration ([`Request::Measured`]).
+    ///
+    /// Returning `None` before `Request::Measured` prevents exposing a half-initialized listing
+    /// whose `contexts` are pre-populated for quota reservation while `bandwidths` are still empty.
+    ///
+    /// [`Request::Measured`]: ::storage::protocol::Request::Measured
     pub(super) fn listed_transfer(&self) -> Option<TransferListing> {
         let client = self.connections.clients.get(&self.transfers.client?)?;
         let cal = &self.transfers.calibration;
+        if !cal.measured {
+            return None;
+        }
         Some(TransferListing {
             pid: client.pid,
             bandwidths: cal.bandwidths.clone(),

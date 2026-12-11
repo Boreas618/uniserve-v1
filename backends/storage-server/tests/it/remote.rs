@@ -29,22 +29,43 @@ use storage_server::Children;
 use crate::server::PutWhole as _;
 use crate::server::{Running, helper, host, key, memfd, peer_head, scope, tensor, worker};
 use crate::transfer::{
-    Gpus, Paths, calibration, end_of, pattern, read, remote_region, serving, span, tensor_region,
-    transfer_pid,
+    Gpus, Paths, calibration, end_of, pattern, read, remote_region, remote_region_over, serving,
+    span, tensor_region, transfer_pid,
 };
 
-/// A server whose Transfer Server copies on this process's GPUs, calibrated with READs from
-/// another host (and copies over the fabric when `fabric`), and READs from another server
-/// through the network adapters only.
-fn rdma_host(fabric: bool) -> Running {
-    let paths = Paths {
-        gpus: true,
-        reads: true,
-        fabric,
-        mooncake: false,
-    };
+/// A server whose Transfer Server copies on this process's GPUs, calibrated with NIXL READs from
+/// another host (`--reads`, no NVLink fabric bypass), and READs from another server through the
+/// RDMA network adapters only (`Transports::Rdma`).
+fn rdma_host() -> Running {
+    host_with_transports(
+        Paths {
+            gpus: true,
+            reads: true,
+            fabric: false,
+            mooncake: false,
+        },
+        Transports::Rdma,
+    )
+}
+
+/// A server whose Transfer Server copies on this process's GPUs under the default
+/// `Transports::Selected` policy, calibrated with both NIXL READs and NVLink fabric copies
+/// (`--reads --fabric`), as a production multi-host server on fabric-capable GPUs starts.
+fn fabric_host() -> Running {
+    host_with_transports(
+        Paths {
+            gpus: true,
+            reads: true,
+            fabric: true,
+            mooncake: false,
+        },
+        Transports::Selected,
+    )
+}
+
+fn host_with_transports(paths: Paths, nixl_transports: Transports) -> Running {
     let settings = ::storage::ServerSettings {
-        nixl_transports: Transports::Rdma,
+        nixl_transports,
         ..::storage::ServerSettings::default()
     };
     let options =
@@ -164,6 +185,86 @@ fn a_read_from_another_host_fails_when_that_host_cannot_expose_its_source() {
         }
     }
     assert_eq!(read(&destination, 0, 64), [0; 64]);
+}
+
+/// Cross-host transfers are read-only pulls into this host's storage: submitting a span whose
+/// destination names another host's region is refused immediately with `ErrorKind::Invalid` for
+/// every transport, leaves the remote tensor untouched, and creates no transfer task.
+#[test]
+fn a_span_writing_into_another_host_is_refused() {
+    let source_host = serving(Gpus::Hidden);
+    let destination_host = serving(Gpus::Hidden);
+
+    let mut source_head = peer_head(&source_host.socket);
+    let source_claim = source_head
+        .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut source_worker = worker(&source_host.socket, scope("text", 0), 1, source_claim);
+    let source_bytes = pattern(64, 23);
+    let source_fd = memfd(&source_bytes);
+    let _source = source_worker
+        .put_whole(
+            vec![tensor(key(1), "lent", 0, 0, Sharing::Private)],
+            &[(host(64), source_fd.as_fd())],
+        )
+        .unwrap();
+
+    let mut destination_head = peer_head(&destination_host.socket);
+    let destination_claim = destination_head
+        .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut destination_worker = worker(
+        &destination_host.socket,
+        scope("text", 0),
+        1,
+        destination_claim,
+    );
+    let before = pattern(64, 21);
+    let destination_fd = memfd(&before);
+    let _destination = destination_worker
+        .put_whole(
+            vec![tensor(key(3), "imported", 0, 0, Sharing::Private)],
+            &[(host(64), destination_fd.as_fd())],
+        )
+        .unwrap();
+
+    let remote_destination = endpoint(&destination_host.socket);
+    for transport in [hlse::kv::Transport::Nixl, hlse::kv::Transport::Mooncake] {
+        let error = source_worker
+            .copy(
+                vec![span(
+                    tensor_region(1),
+                    0,
+                    remote_region_over(&remote_destination, tensor_region(3), transport),
+                    0,
+                    32,
+                )],
+                Priority::Promotion,
+                1,
+            )
+            .expect_err("writing into another host's region must be refused");
+        assert!(
+            matches!(
+                &error,
+                ::storage::Error::Server {
+                    kind: ErrorKind::Invalid,
+                    message,
+                } if message.contains("destination lies in this host's storage")
+            ),
+            "unexpected error for {transport:?}: {error:?}"
+        );
+    }
+
+    assert_eq!(read(&destination_fd, 0, 64), before);
+    assert!(
+        source_head
+            .list()
+            .unwrap()
+            .transfer
+            .unwrap()
+            .tasks
+            .is_empty()
+    );
 }
 
 /// A worker reads the shared tensors and weights manifests another host retains for its
@@ -411,7 +512,7 @@ mod device {
     use ::storage::{Claimant, Client, Location, Sharing};
     use platform::{DeviceAllocation, DeviceId, HandleType, PeerMapping, ShareableHandle};
 
-    use super::{endpoint, first_difference, rdma_host};
+    use super::{endpoint, fabric_host, first_difference, rdma_host};
     use crate::server::{
         PEER_SECRET, Running, epoch_worker, helper, host, key, peer_head, scope, tensor, worker,
     };
@@ -470,7 +571,7 @@ mod device {
     #[test]
     #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
     fn a_peer_s_staging_counts_in_the_gpu_s_quotas_while_the_peer_is_connected() {
-        let host = rdma_host(false);
+        let host = rdma_host();
         let [gpu] = gpus::<1>();
         let uuid = gpu.uuid().unwrap().0;
         let granularity = DeviceAllocation::granularity(gpu).unwrap();
@@ -555,7 +656,7 @@ mod device {
     #[test]
     #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
     fn a_server_naming_no_calibration_measures_the_paths_its_deployment_copies_over() {
-        let source_host = rdma_host(false);
+        let source_host = rdma_host();
         // The server's children as `serve` makes them from settings that name no calibration.
         let settings = ::storage::Settings::default();
         assert_eq!(settings.server.transfer_calibration, None);
@@ -698,8 +799,8 @@ mod device {
     #[test]
     #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
     fn a_read_from_another_host_moves_device_and_host_storage_into_device_storage() {
-        let source_host = rdma_host(false);
-        let destination_host = rdma_host(false);
+        let source_host = rdma_host();
+        let destination_host = rdma_host();
         // One GPU holds both hosts' storage: the source's on `first`, the destination's on
         // `last`.
         let [first] = gpus::<1>();
@@ -860,80 +961,11 @@ mod device {
         );
     }
 
-    /// A WRITE into another host's device storage, as a handoff's push writes: the task ends
-    /// once the other host landed the bytes from the staging it keeps for this host into the
-    /// written range, so the range holds them as the task's end is reported, and no byte
-    /// beside it changed. A second task finds the staging registered and lands its bytes too.
-    #[test]
-    #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
-    fn a_write_into_another_host_lands_its_bytes_before_the_task_ends() {
-        let source_host = rdma_host(false);
-        let destination_host = rdma_host(false);
-        let [first] = gpus::<1>();
-        let granularity = DeviceAllocation::granularity(first).unwrap();
-        let len = (64 << 20) / granularity * granularity;
-
-        // The host written into: an exclusive tensor of a known pattern.
-        let mut written_head = peer_head(&destination_host.socket);
-        let claim = written_head
-            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
-            .unwrap();
-        let mut written_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
-        let before = pattern(len, 21);
-        let created = publish_device_whole(
-            &mut written_worker,
-            vec![tensor(key(3), "imported", 0, 0, Sharing::Private)],
-            &[(record(first, len), &before)],
-        );
-        let written = created[0].device();
-
-        // The writing host: an exclusive tensor of another pattern.
-        let mut writing_head = peer_head(&source_host.socket);
-        let claim = writing_head
-            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
-            .unwrap();
-        let mut writing_worker = worker(&source_host.socket, scope("text", 0), 1, claim);
-        let source_bytes = pattern(len, 23);
-        let _source = publish_device_whole(
-            &mut writing_worker,
-            vec![tensor(key(1), "lent", 0, 0, Sharing::Private)],
-            &[(record(first, len), &source_bytes)],
-        );
-
-        let destination = endpoint(&destination_host.socket);
-        let mut expected = before.clone();
-        for (from, to, bytes) in [(5, 4099, len / 4), (len / 2, 13, len / 3)] {
-            let task = writing_worker
-                .copy(
-                    vec![span(
-                        tensor_region(1),
-                        from as u64,
-                        remote_region(&destination, tensor_region(3)),
-                        to as u64,
-                        bytes as u64,
-                    )],
-                    Priority::Promotion,
-                    1,
-                )
-                .unwrap();
-            assert_eq!(
-                end_of(&mut writing_worker, task),
-                (bytes as u64, TaskStatus::Complete)
-            );
-            expected[to..to + bytes].copy_from_slice(&source_bytes[from..from + bytes]);
-            assert_eq!(
-                first_difference(&device_bytes(written), &expected),
-                None,
-                "the written tensor differs from the expected bytes as the task ended"
-            );
-        }
-    }
-
     #[test]
     #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
     fn a_source_host_whose_transfer_server_restarted_is_read_again() {
-        let source_host = rdma_host(false);
-        let destination_host = rdma_host(false);
+        let source_host = rdma_host();
+        let destination_host = rdma_host();
         // One GPU holds both hosts' storage: the source's on `first`, the destination's on
         // `last`.
         let [first] = gpus::<1>();
@@ -1016,8 +1048,8 @@ mod device {
     #[test]
     #[ignore = "[hw:gpu1-rdma] requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
     fn a_source_is_copied_over_the_fabric_by_the_handle_its_transfer_server_exported() {
-        let source_host = rdma_host(true);
-        let destination_host = rdma_host(true);
+        let source_host = fabric_host();
+        let destination_host = fabric_host();
         // One GPU holds both hosts' storage: the source's on `first`, the destination's on
         // `last`.
         let [first] = gpus::<1>();
@@ -1133,8 +1165,8 @@ mod device {
     #[test]
     #[ignore = "[hw:gpu1-rdma] requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
     fn a_weight_is_derived_from_another_hosts_copy() {
-        let source_host = rdma_host(true);
-        let destination_host = rdma_host(true);
+        let source_host = fabric_host();
+        let destination_host = fabric_host();
         let [first] = gpus::<1>();
         let last = DeviceId(DeviceId::count().unwrap() - 1);
         let granularity = DeviceAllocation::granularity(first).unwrap();
@@ -1203,8 +1235,8 @@ mod device {
     #[test]
     #[ignore = "[hw:gpu1-rdma] requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
     fn a_source_whose_transfer_server_restarted_is_read_as_its_fabric_handle_ended() {
-        let source_host = rdma_host(true);
-        let destination_host = rdma_host(true);
+        let source_host = fabric_host();
+        let destination_host = fabric_host();
         // One GPU holds both hosts' storage: the source's on `first`, the destination's on
         // `last`.
         let [first] = gpus::<1>();
@@ -1288,8 +1320,8 @@ mod device {
     #[test]
     #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
     fn a_strided_span_from_another_host_copies_each_row_to_its_pitch() {
-        let source_host = rdma_host(false);
-        let destination_host = rdma_host(false);
+        let source_host = rdma_host();
+        let destination_host = rdma_host();
         // One GPU holds both hosts' storage: the source's on `first`, the destination's on
         // `last`.
         let [first] = gpus::<1>();
@@ -1404,13 +1436,13 @@ mod device {
     }
 
     /// A span between two hosts that names Mooncake Transfer Engine crosses through the two
-    /// Transfer Servers' engines: a READ of the source host's device storage into the
-    /// destination host's, rows at their pitches, and a WRITE back of the destination's bytes
-    /// into the source host's storage, as a handoff's push writes. Every byte arrives, and the
-    /// destination host lists the link from the source host at its calibrated rate.
+    /// Transfer Servers' engines: a contiguous READ and a pitched READ of the source host's device
+    /// storage into the destination host's. Every byte arrives, the destination host lists the
+    /// link from the source host at its calibrated rate, and a cross-host WRITE push is refused as
+    /// invalid (leaving the source unchanged).
     #[test]
     #[ignore = "[hw:gpu4] requires two CUDA devices, a usable RDMA port and Mooncake Transfer Engine"]
-    fn spans_over_the_transfer_engine_read_and_write_another_host_s_device_storage() {
+    fn spans_over_the_transfer_engine_read_another_host_s_device_storage() {
         use crate::transfer::remote_region_over;
         use hlse::kv::Transport;
 
@@ -1451,7 +1483,7 @@ mod device {
         let destination = created[0].device();
         let source_endpoint = endpoint(&source_host.socket);
 
-        // A READ of the whole source, and of rows at a pitch into the destination's tail.
+        // A READ of the source's first half, and of rows at a pitch into the destination's tail.
         let started = Instant::now();
         let remote = || remote_region_over(&source_endpoint, tensor_region(1), Transport::Mooncake);
         let pitched = ::storage::protocol::Span {
@@ -1495,8 +1527,9 @@ mod device {
         let read = device_bytes(destination);
         assert_eq!(first_difference(&read, &expected), None);
 
-        // A WRITE of the destination's first half into the source's second half.
-        let task = destination_worker
+        // Cross-host transfers are read-only pulls: pushing back into the source host is refused
+        // and leaves the source storage unchanged.
+        let push_error = destination_worker
             .copy(
                 vec![span(
                     tensor_region(3),
@@ -1508,14 +1541,18 @@ mod device {
                 Priority::Request,
                 1,
             )
-            .unwrap();
-        assert_eq!(
-            end_of(&mut destination_worker, task),
-            ((BYTES / 2) as u64, TaskStatus::Complete)
+            .expect_err("a Mooncake cross-host WRITE push must be refused");
+        assert!(
+            matches!(
+                &push_error,
+                ::storage::Error::Server {
+                    kind: ::storage::protocol::ErrorKind::Invalid,
+                    message,
+                } if message.contains("destination lies in this host's storage")
+            ),
+            "unexpected push refusal: {push_error:?}"
         );
-        let mut written = source_bytes.clone();
-        written[BYTES / 2..BYTES].copy_from_slice(&read[..BYTES / 2]);
-        assert_eq!(first_difference(&device_bytes(source), &written), None);
+        assert_eq!(first_difference(&device_bytes(source), &source_bytes), None);
 
         let transfer = destination_head.list().unwrap().transfer.unwrap();
         let link = Link {
