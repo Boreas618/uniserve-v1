@@ -10,7 +10,7 @@ modules = ["GraphLeaseProof"]
 
 [verus]
 log_name = "verus-graph-lease.log"
-modules = ["graph_lease::gate", "graph_lease::capture", "graph_lease::lifecycle"]
+modules = ["graph_lease::gate", "graph_lease::capture", "graph_lease::lifecycle", "graph_lease::refinement"]
 
 [suite]
 default_parts = ["design", "hazards", "witnesses", "liveness", "verus", "bidirectional"]
