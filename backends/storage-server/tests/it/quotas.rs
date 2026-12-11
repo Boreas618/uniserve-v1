@@ -1442,6 +1442,78 @@ fn zero_shortfall_single_epoch_allocate_queues_behind_window_and_wakes_on_exit()
     assert_eq!(record2.segment, segment(1, 1));
 }
 
+/// 同一纪元的启动扩容在测量期间保留原始申请。窗口关闭后，该申请可用完剩余的配额。
+#[test]
+fn startup_cache_batch_fills_the_quota_when_measurement_ends() {
+    use std::time::Instant;
+
+    use ::storage::client::Wait;
+    use ::storage::protocol::{Request, Response};
+
+    let server = with_stand_in();
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(
+            Claimant::Head,
+            1,
+            vec![scope("text", 0), scope("text", 1)],
+            Vec::new(),
+        )
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+
+    let mut holder = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let mut growing = epoch_worker(&server.socket, scope("text", 1), 1, claim);
+    let process = 120;
+    let bytes = 440;
+    let limit = process + 2 * bytes;
+    holder
+        .reserve(GPU, 2000, Some(limit), vec![(StorageTag::Process, process)])
+        .unwrap();
+    holder.window_begin(GPU).unwrap();
+
+    let segments = vec![segment(1, 0), segment(1, 1)];
+    let request = growing
+        .submit(
+            &Request::AllocateBatch {
+                location: device(bytes, None).location,
+                sizes: vec![bytes; segments.len()],
+                segments: segments.clone(),
+            },
+            &[],
+        )
+        .unwrap();
+
+    // 同一连接的用量查询返回时，服务器已收到扩容申请。申请仍在等待，不能提前占用空间。
+    assert_eq!(quota_of(&mut growing).usage(), process);
+    assert!(matches!(
+        growing
+            .wait_response(request, None, Some(Instant::now()))
+            .unwrap(),
+        Wait::TimedOut
+    ));
+    holder
+        .window_end(GPU, 2000, StorageTag::Process, process)
+        .unwrap();
+
+    let deadline = Instant::now() + crate::PATIENCE;
+    let Wait::Done((Response::AllocatedBatch { storages }, descriptors)) = growing
+        .wait_response(request, None, Some(deadline))
+        .unwrap()
+    else {
+        panic!("the pending cache batch did not complete on window exit");
+    };
+    assert_eq!(descriptors.len(), segments.len());
+    assert_eq!(
+        storages
+            .iter()
+            .map(|(_, record)| record.segment)
+            .collect::<Vec<_>>(),
+        segments
+    );
+    assert_eq!(quota_of(&mut growing).usage(), limit);
+}
+
 /// Physical driver-measured overruns recorded via `WindowEnd` share `ReclaimQueue`'s single
 /// standing demand table: if the target predecessor engine head is disconnected when the overrun
 /// happens, the demand stays in state and is immediately delivered as `Event::Reclaim` when a
