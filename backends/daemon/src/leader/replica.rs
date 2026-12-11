@@ -342,7 +342,7 @@ impl Replica {
     }
 
     /// Installs `client` as this replica's serving engine and notifies the leader's cache view.
-    fn install_engine(&self, client: Arc<EngineClient>) {
+    pub(super) fn install_engine(&self, client: Arc<EngineClient>) {
         if let Some(routes) = self.routes.upgrade() {
             let ordinal = u32::try_from(self.ordinal).unwrap_or(u32::MAX);
             routes.on_client_installed(ordinal, &client);

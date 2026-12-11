@@ -234,37 +234,36 @@ async fn commit_transfer_wave(
     if by_replica.is_empty() {
         return;
     }
-    let (ok_replicas, failed_replicas) = dispatch_transfer_batches(by_replica).await;
-    // Commit WAL transfer policy and single chosen decode target ONLY after the source engine
-    // confirms `SetTransfer` so failed/refused RPCs never leave WAL out of sync with the engine.
+
+    let mut confirms_by_replica: BTreeMap<usize, Vec<PendingTransferConfirm>> = BTreeMap::new();
     for confirm in pending_confirm {
-        if ok_replicas.contains(&confirm.source_ordinal) {
-            wal.confirm_transfer_if_placed(
+        // Pre-stage the single chosen `decode` target on the WAL entry BEFORE dispatching
+        // `EngineOp::SetTransfer` so an `Event::End(Migratable(Handoff))` arriving ahead of
+        // `EngineReply::Operated` still reads `guard.decode == Some(confirm.dest)` instead of
+        // falling back to an unpinned `Schedule::pick` re-route. `generation.transfer` and
+        // `evaluated_epoch` stay uncommitted until `SetTransfer` confirms success.
+        if confirm.handoff {
+            wal.stage_decode_if_placed(
                 confirm.wal_id,
                 &confirm.hold,
                 confirm.engine_request,
-                confirm.handoff,
-                confirm.handoff.then_some(confirm.dest),
-                epoch,
+                confirm.dest,
             );
         }
+        confirms_by_replica
+            .entry(confirm.source_ordinal)
+            .or_default()
+            .push(confirm);
     }
-    for (link, flight) in staged_links {
-        if ok_replicas.contains(&flight.source_ordinal) {
-            gate.in_flight.insert(link, flight);
-        }
-    }
-    for ordinal in failed_replicas {
-        gate.drop_failed_source(ordinal);
-    }
-}
 
-async fn dispatch_transfer_batches(
-    batches: BTreeMap<usize, TransferBatch>,
-) -> (
-    std::collections::BTreeSet<usize>,
-    std::collections::BTreeSet<usize>,
-) {
+    let mut links_by_replica: BTreeMap<usize, Vec<_>> = BTreeMap::new();
+    for (link, flight) in staged_links {
+        links_by_replica
+            .entry(flight.source_ordinal)
+            .or_default()
+            .push((link, flight));
+    }
+
     let mut updates = tokio::task::JoinSet::new();
     for (
         ordinal,
@@ -273,7 +272,7 @@ async fn dispatch_transfer_batches(
             handoff,
             keep,
         },
-    ) in batches
+    ) in by_replica
     {
         if handoff.is_empty() && keep.is_empty() {
             continue;
@@ -304,18 +303,59 @@ async fn dispatch_transfer_batches(
             }
         });
     }
-    let mut ok_replicas = std::collections::BTreeSet::new();
-    let mut failed_replicas = std::collections::BTreeSet::new();
+
+    // Commit or revert each replica incrementally as its `SetTransfer` RPC completes rather than
+    // waiting behind a cross-replica barrier.
     while let Some(joined) = updates.join_next().await {
-        if let Ok((ordinal, ok)) = joined {
-            if ok {
-                ok_replicas.insert(ordinal);
-            } else {
-                failed_replicas.insert(ordinal);
+        let Ok((ordinal, ok)) = joined else {
+            continue;
+        };
+        if ok {
+            for confirm in confirms_by_replica.remove(&ordinal).unwrap_or_default() {
+                wal.confirm_transfer_if_placed(
+                    confirm.wal_id,
+                    &confirm.hold,
+                    confirm.engine_request,
+                    confirm.handoff,
+                    confirm.handoff.then_some(confirm.dest),
+                    epoch,
+                );
             }
+            for (link, flight) in links_by_replica.remove(&ordinal).unwrap_or_default() {
+                if wal.is_handoff_in_flight(flight.wal_id, &flight.hold, flight.engine_request) {
+                    gate.in_flight.insert(link, flight);
+                }
+            }
+        } else {
+            for confirm in confirms_by_replica.remove(&ordinal).unwrap_or_default() {
+                if confirm.handoff {
+                    wal.revert_staged_decode_if_placed(
+                        confirm.wal_id,
+                        &confirm.hold,
+                        confirm.engine_request,
+                        confirm.dest,
+                    );
+                }
+            }
+            links_by_replica.remove(&ordinal);
+            gate.drop_failed_source(ordinal);
         }
     }
-    (ok_replicas, failed_replicas)
+
+    // Defensive cleanup for any replica whose task panicked or carried no RPC work.
+    for (ordinal, confirms) in confirms_by_replica {
+        for confirm in confirms {
+            if confirm.handoff {
+                wal.revert_staged_decode_if_placed(
+                    confirm.wal_id,
+                    &confirm.hold,
+                    confirm.engine_request,
+                    confirm.dest,
+                );
+            }
+        }
+        gate.drop_failed_source(ordinal);
+    }
 }
 
 /// The serving replica set and its sequential rollout. Replicas keep a
@@ -359,7 +399,7 @@ pub(crate) struct Replicas {
     >,
     /// Leader-owned cumulative per-scheduler cache view (confirmed + expected blocks), synced to
     /// every serving engine's read-only router mirror.
-    cache_view: Arc<CacheView>,
+    pub(super) cache_view: Arc<CacheView>,
 }
 
 /// The two sides of an epoch update whose targets take a part of the new requests
@@ -497,8 +537,10 @@ impl Replicas {
     /// Synchronizes cache-view topology after a replica list change or client install: prunes
     /// departed replicas, updates multi-scheduler reporting (`total_schedulers > 1`), and sends
     /// a full mirror snapshot to `new_client` when multi-scheduler routing or cached state is
-    /// active.
-    fn sync_cache_topology(&self, new_client: Option<&Arc<EngineClient>>) {
+    /// active. When `new_client` is `Some((ordinal, client))`, `client.schedulers()` replaces any
+    /// older client still attached to `ordinal` so `Replica::install_engine` never double-counts a
+    /// single-scheduler replica during relaunch or standby promotion.
+    fn sync_cache_topology(&self, new_client: Option<(u32, &Arc<EngineClient>)>) {
         let replicas = self.list();
         let active_ordinals: std::collections::HashSet<u32> = replicas
             .iter()
@@ -508,18 +550,22 @@ impl Replicas {
             self.broadcast_cache_sync(removed);
         }
         let mut total_schedulers: usize = 0;
-        let mut seen_new = false;
+        let mut replaced_existing = false;
         for replica in &replicas {
-            if let Some(client) = replica.client() {
-                if new_client.is_some_and(|nc| Arc::ptr_eq(&client, nc)) {
-                    seen_new = true;
-                }
+            let ordinal = u32::try_from(replica.ordinal()).unwrap_or(u32::MAX);
+            if let Some((new_ord, client)) = new_client
+                && ordinal == new_ord
+            {
+                replaced_existing = true;
+                total_schedulers = total_schedulers
+                    .saturating_add(usize::try_from(client.schedulers()).unwrap_or(0));
+            } else if let Some(client) = replica.client() {
                 total_schedulers = total_schedulers
                     .saturating_add(usize::try_from(client.schedulers()).unwrap_or(0));
             }
         }
-        if let Some(client) = new_client
-            && !seen_new
+        if let Some((_, client)) = new_client
+            && !replaced_existing
         {
             total_schedulers =
                 total_schedulers.saturating_add(usize::try_from(client.schedulers()).unwrap_or(0));
@@ -527,17 +573,17 @@ impl Replicas {
         let reporting = total_schedulers > 1;
         let toggled = self.cache_view.set_reporting(reporting);
         if let Some(enabled) = toggled {
-            // Avoid sending a no-op `reporting = false` frame to a brand-new single-scheduler
-            // deployment whose engines already start with `cache_reporting = false`.
-            if enabled || !self.cache_view.full_snapshot(false).slots.is_empty() {
-                self.broadcast_cache_sync(proto::request::wire::CacheSync {
-                    full_reset: false,
-                    reporting: Some(enabled),
-                    slots: Vec::new(),
-                });
-            }
+            // `CacheView` starts with `reporting == false` (matching each engine's startup state),
+            // so `toggled` fires only on actual `false -> true` or `true -> false` transitions;
+            // every transition (including 2 -> 1 scale-down with empty slots) must broadcast so no
+            // surviving engine stays stuck with `cache_reporting = true`.
+            self.broadcast_cache_sync(proto::request::wire::CacheSync {
+                full_reset: false,
+                reporting: Some(enabled),
+                slots: Vec::new(),
+            });
         }
-        if let Some(client) = new_client {
+        if let Some((_, client)) = new_client {
             let snapshot = self.cache_view.full_snapshot(reporting);
             if reporting || !snapshot.slots.is_empty() || toggled == Some(false) {
                 client.send_cache_sync(snapshot);
@@ -577,9 +623,13 @@ impl Replicas {
 
     /// Adds a replica to the serving set (used during startup and exec adoption).
     pub(super) fn push(&self, replica: Arc<Replica>) {
+        let ordinal = u32::try_from(replica.ordinal()).unwrap_or(u32::MAX);
         let client = replica.client();
         self.serving.send_modify(|replicas| replicas.push(replica));
-        self.sync_cache_topology(client.as_ref());
+        if let Some(client) = &client {
+            self.attach_client_cache(ordinal, client);
+        }
+        self.sync_cache_topology(client.as_ref().map(|client| (ordinal, client)));
     }
 
     /// Replaces the serving replica list during an epoch switch or rollback.
@@ -1524,7 +1574,7 @@ impl Router for Replicas {
 
     fn on_client_installed(&self, replica: u32, client: &Arc<EngineClient>) {
         self.attach_client_cache(replica, client);
-        self.sync_cache_topology(Some(client));
+        self.sync_cache_topology(Some((replica, client)));
     }
 }
 

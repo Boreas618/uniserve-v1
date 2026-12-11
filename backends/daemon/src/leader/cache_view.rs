@@ -71,8 +71,11 @@ struct State {
     /// Reverse index `(slot, key_prefix) -> waiting wal_ids` so confirmation clears expected
     /// entries in O(waiters) without scanning all active requests.
     waiters: HashMap<((u32, u32), u64), Vec<RequestId>>,
-    /// Last reporting mode broadcast across the deployment (`total_schedulers > 1`).
-    reporting: Option<bool>,
+    /// Last reporting mode broadcast across the deployment (`total_schedulers > 1`); starts at
+    /// `false` matching each engine's initial `cache_reporting = false` so single-scheduler
+    /// startup emits zero frames while any `true -> false` scale-down unconditionally broadcasts
+    /// `reporting: Some(false)`.
+    reporting: bool,
 }
 
 /// Leader-owned authoritative cache mirror feeding every serving engine's router.
@@ -368,14 +371,20 @@ impl CacheView {
     }
 
     /// Updates the desired reporting mode (`total_schedulers > 1`) and returns `Some(reporting)`
-    /// if the mode changed from the previously broadcast value.
+    /// if the mode changed from the previously active value.
     pub(crate) fn set_reporting(&self, reporting: bool) -> Option<bool> {
         let mut state = lock(&self.state);
-        if state.reporting == Some(reporting) {
+        if state.reporting == reporting {
             return None;
         }
-        state.reporting = Some(reporting);
+        state.reporting = reporting;
         Some(reporting)
+    }
+
+    /// Current reporting mode (`total_schedulers > 1`).
+    #[cfg(test)]
+    pub(crate) fn reporting(&self) -> bool {
+        lock(&self.state).reporting
     }
 
     /// Builds a complete read-only mirror snapshot (`full_reset = true`) plus the current
