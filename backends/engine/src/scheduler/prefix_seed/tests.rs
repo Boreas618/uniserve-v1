@@ -2680,8 +2680,8 @@ fn streaming_precopy_lists_owners_once_and_continues_streaming_new_commits() {
                     assert!(follow, "Precopy must submit follow: true");
                     assert_eq!(
                         tables,
-                        vec![(0, 0, u32::MAX)],
-                        "Precopy follow must stay open-ended (`u32::MAX`) so post-Owners commits stream until Lend"
+                        vec![(0, 0, u32::MAX), (2, 0, u32::MAX)],
+                        "Precopy follow must stay open-ended (`u32::MAX`) across all appended classes (skipping overwritten class 1) so post-Owners commits stream until Lend"
                     );
                     let blocks: Vec<(u8, u32)> = tables
                         .iter()

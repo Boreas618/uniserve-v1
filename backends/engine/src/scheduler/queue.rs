@@ -1436,6 +1436,10 @@ impl Pair {
                 }
             }
             (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
+                // Zero-copy lend-return imports (`tables.is_empty()`) mount no new pages.
+                if tables.is_empty() {
+                    return;
+                }
                 // An import's pages are entered whole, or not at all once a later request took
                 // any of its positions away.
                 let gone = self.superseded(*owner, id.0);
@@ -1762,38 +1766,34 @@ impl Pair {
             runtime::Request::Take { class, count, .. } => self
                 .shape(*class)
                 .map(|shape| LIST + (*count as usize).saturating_mul(LIST + PAGE * shape.pages)),
-            // One `Imported { pages }` (or `Followed { blocks, pages, done }` / smaller
-            // `Shortage`/`Failed`/`Refused`), plus one allocator `Upcall` per table run
-            // (`BufferPool::import` calls `alloc_pages` per run).
+            // One `Imported { pages }` (or incremental `Followed { blocks, pages, done }` / smaller
+            // `Shortage`/`Failed`/`Refused`), plus allocator `Upcall`s.
             runtime::Request::Import { tables, follow, .. } => {
-                let mut total_blocks: usize = 0;
+                if *follow {
+                    // Open streaming follows are long-lived asynchronous subscriptions that stay
+                    // in `self.outstanding` across steps until the lender finishes/lends or the
+                    // follower detaches, and the Storage Server buffers their incremental
+                    // `Followed` completions via `served.push_pending` just like unsolicited
+                    // `RequestId(0)` events (`Upcall`/`Freed`/`Fixed`/`Returned`). Reserving any
+                    // non-zero `owed` bytes on `Lane::Hot` permanently deadlocks every `ring`-
+                    // bounded request (`Request::Owners`, `Request::List`, `Request::Load`,
+                    // `Request::Clone`, or any large `Grow`/final `Import` clamping to `ring`)
+                    // because `owed + ring > ring` holds until the open follow closes.
+                    return 0;
+                }
                 let mut total_pages: usize = 0;
                 let mut upcalls: usize = 0;
                 for &(class, _, count) in tables {
                     let Some(shape) = self.shape(class) else {
                         return ring;
                     };
-                    let blocks = count as usize;
-                    let pages = blocks.saturating_mul(shape.pages);
-                    total_blocks = total_blocks.saturating_add(blocks);
+                    let pages = (count as usize).saturating_mul(shape.pages);
                     total_pages = total_pages.saturating_add(pages);
                     let ask = record_bytes(ring, 8 + 1 + LIST + DEMAND.saturating_mul(pages) + 1);
                     upcalls = upcalls.saturating_add(ask);
                 }
-                let followed_extra = if *follow {
-                    LIST + total_blocks.saturating_mul(5) + 1
-                } else {
-                    0
-                };
-                let imported = record_bytes(
-                    ring,
-                    LIST + PAGE.saturating_mul(total_pages) + followed_extra,
-                );
-                let needed = imported.saturating_add(upcalls);
-                if *follow {
-                    return needed.min((ring / 4).max(256)).min(ring);
-                }
-                return needed.min(ring);
+                let imported = record_bytes(ring, LIST + PAGE.saturating_mul(total_pages));
+                return imported.saturating_add(upcalls).min(ring);
             }
             // One `Place` (or `Shortage`) per item, and before them the allocator's question
             // about their pages ([`GrowBytes`]).

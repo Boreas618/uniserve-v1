@@ -1597,6 +1597,20 @@ impl Scheduler {
                 entry.binding.admission.unanswered.saturating_sub(1);
         }
         match (&request, completion) {
+            (runtime::Request::Attach { owner, .. }, Completion::Attached { .. }) => {
+                if let Some(id) = self.request_of(*owner)
+                    && let Some(entry) = self.requests.get(&id)
+                    && entry.input.transfer
+                    && entry.input.lend.is_none()
+                    && self.handoff.session != 0
+                {
+                    self.obs.emit(super::Output::FollowReady {
+                        request: id,
+                        session: self.handoff.session,
+                        owner: *owner,
+                    });
+                }
+            }
             (runtime::Request::Owners, completion) => self.owners_answered(completion),
             // A take of a continuation's in-place adoption of its lent blocks.
             (

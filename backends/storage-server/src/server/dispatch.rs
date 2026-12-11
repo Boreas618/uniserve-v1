@@ -646,6 +646,17 @@ impl Server {
                 }
                 self.local_copy_done(id, *number, *ok, *fallback)
             }
+            Request::SetLocalCopy { enabled } => {
+                if !local || epoch == 0 {
+                    return Err(invalid(
+                        "set_local_copy must be requested by a local engine head (epoch > 0)",
+                    ));
+                }
+                if let Some(client) = self.connections.clients.get_mut(&id) {
+                    client.local_copy_enabled = *enabled;
+                }
+                Ok(Handling::ok(Response::LocalCopyNoted))
+            }
             Request::ExpirePending {
                 deployment: target_deployment,
                 epoch: target_epoch,

@@ -73,11 +73,17 @@ struct Pending {
     accepted: Option<oneshot::Sender<Option<Admission>>>,
     /// The scheduler that serves it, once the engine accepted it.
     scheduler: Option<u32>,
+    /// Buffered lender coordinates from `FromEngine::FollowReady` (or `Accepted`) when they
+    /// arrive before [`EventStream::arm_follow`] registers its callback.
+    follow_ready: Option<AcceptedLender>,
+    /// Fire-once callback armed by [`EventStream::arm_follow`], invoked when
+    /// `FromEngine::FollowReady` arrives after prefill's `BufferPool::attach` completes.
+    on_follow_ready: Option<Box<dyn FnOnce(AcceptedLender) + Send>>,
 }
 
-/// Storage lender metadata returned on `wire::Accepted` for a prefill request that will hand off
-/// to a decode replica, allowing the daemon to notify the decode replica to start streaming KV
-/// follow immediately.
+/// Storage lender metadata returned on `wire::FollowReady` (or legacy `wire::Accepted`) once a
+/// prefill request's owner is attached in its Storage Server, allowing the daemon to notify the
+/// decode replica to start streaming KV follow without racing `Attach`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AcceptedLender {
     pub(crate) endpoint: Option<String>,
@@ -85,9 +91,9 @@ pub(crate) struct AcceptedLender {
     pub(crate) owner: u64,
 }
 
-/// How an engine admitted a request: the scheduler that serves it, the engine's own identity of it
-/// (`wire::Accepted::engine_request`), and optional storage lender identity for streaming follow.
-type Admission = (u32, RequestId, Option<AcceptedLender>);
+/// How an engine admitted a request: the scheduler that serves it and the engine's own identity of
+/// it (`wire::Accepted::engine_request`).
+type Admission = (u32, RequestId);
 
 /// The requests in flight on the engine's request link, and whether the link takes more.
 #[derive(Default)]
@@ -852,6 +858,8 @@ impl EngineClient {
                 events,
                 accepted: Some(accepted),
                 scheduler: None,
+                follow_ready: None,
+                on_follow_ready: None,
             },
         )?;
         // The stream exists before the acceptance arrives, so that dropping
@@ -859,7 +867,6 @@ impl EngineClient {
         let mut stream = EventStream {
             id,
             engine: None,
-            lender: None,
             events: receiver,
             step: std::collections::VecDeque::new(),
             stepped: self.writes_steps(),
@@ -904,12 +911,11 @@ impl EngineClient {
                 None
             }
         };
-        let (scheduler, engine, lender) = match admission {
-            Some((scheduler, engine, lender)) => (Some(scheduler), Some(engine), lender),
-            None => (None, None, None),
+        let (scheduler, engine) = match admission {
+            Some((scheduler, engine)) => (Some(scheduler), Some(engine)),
+            None => (None, None),
         };
         stream.engine = engine;
-        stream.lender = lender;
         Ok((stream, scheduler))
     }
 
@@ -964,12 +970,13 @@ impl EngineClient {
                 events,
                 accepted: None,
                 scheduler: None,
+                follow_ready: None,
+                on_follow_ready: None,
             },
         )?;
         let stream = EventStream {
             id: request,
             engine: Some(engine),
-            lender: None,
             events: receiver,
             step: std::collections::VecDeque::new(),
             stepped: self.writes_steps(),
@@ -1656,6 +1663,10 @@ fn handle_frame(
             file_accepted(shared, accepted);
             Ok(())
         }
+        Some(from_engine::Kind::FollowReady(ready)) => {
+            file_follow_ready(shared, ready);
+            Ok(())
+        }
         // The statistics thread runs until the reader ends, so a send fails only when it
         // panicked, and the report then goes unrecorded.
         Some(from_engine::Kind::Metrics(metrics)) => {
@@ -1781,21 +1792,63 @@ fn file_events_frame(
 
 /// Records the engine's acceptance of a submitted request.
 fn file_accepted(shared: &Shared, accepted: wire::Accepted) {
-    let mut requests = lock(&shared.requests);
-    if let Some(pending) = requests.pending.get_mut(&RequestId(accepted.request)) {
+    let hook = {
+        let mut requests = lock(&shared.requests);
+        let Some(pending) = requests.pending.get_mut(&RequestId(accepted.request)) else {
+            return;
+        };
         pending.scheduler = Some(accepted.scheduler);
+        let lender = accepted
+            .session
+            .zip(accepted.owner)
+            .map(|(session, owner)| AcceptedLender {
+                endpoint: accepted.endpoint.filter(|ep| !ep.is_empty()),
+                session,
+                owner,
+            });
+        let hook = lender.and_then(|lender| {
+            if let Some(hook) = pending.on_follow_ready.take() {
+                Some((hook, lender))
+            } else {
+                pending.follow_ready = Some(lender);
+                None
+            }
+        });
         if let Some(responder) = pending.accepted.take() {
             let engine = RequestId(accepted.engine_request);
-            let lender = accepted
-                .session
-                .zip(accepted.owner)
-                .map(|(session, owner)| AcceptedLender {
-                    endpoint: accepted.endpoint.filter(|ep| !ep.is_empty()),
-                    session,
-                    owner,
-                });
-            let _ = responder.send(Some((accepted.scheduler, engine, lender)));
+            let _ = responder.send(Some((accepted.scheduler, engine)));
         }
+        hook
+    };
+    if let Some((hook, lender)) = hook {
+        hook(lender);
+    }
+}
+
+/// Delivers `FromEngine::FollowReady` (emitted strictly after prefill's `BufferPool::attach`
+/// completes) to an armed follow callback, or buffers it until [`EventStream::arm_follow`].
+fn file_follow_ready(shared: &Shared, ready: wire::FollowReady) {
+    let lender = AcceptedLender {
+        endpoint: ready.endpoint.filter(|ep| !ep.is_empty()),
+        session: ready.session,
+        owner: ready.owner,
+    };
+    let hook = {
+        let mut requests = lock(&shared.requests);
+        requests
+            .pending
+            .get_mut(&RequestId(ready.request))
+            .and_then(|pending| {
+                if let Some(hook) = pending.on_follow_ready.take() {
+                    Some(hook)
+                } else {
+                    pending.follow_ready = Some(lender.clone());
+                    None
+                }
+            })
+    };
+    if let Some(hook) = hook {
+        hook(lender);
     }
 }
 
@@ -2094,9 +2147,6 @@ pub struct EventStream {
     /// its private cache pages are kept under; `None` for a request the
     /// engine did not admit.
     engine: Option<RequestId>,
-    /// Optional storage lender coordinates returned on `Accepted` when this prefill request will
-    /// hand off KV to a decode replica via streaming follow.
-    lender: Option<AcceptedLender>,
     events: mpsc::UnboundedReceiver<Vec<Event>>,
     /// The events of the unit the last received event came with that the consumer has not taken
     /// yet.
@@ -2142,9 +2192,23 @@ impl EventStream {
         self.engine
     }
 
-    /// Storage lender coordinates returned on `Accepted` for streaming KV follow, if any.
-    pub(crate) fn accepted_lender(&self) -> Option<&AcceptedLender> {
-        self.lender.as_ref()
+    /// Registers a fire-once callback invoked as soon as the prefill engine reports
+    /// `FromEngine::FollowReady` (strictly after `BufferPool::attach`), or immediately if lender
+    /// coordinates already arrived. Drops `shared.requests` before invoking `hook`.
+    pub(crate) fn arm_follow(&self, hook: impl FnOnce(AcceptedLender) + Send + 'static) {
+        let ready = {
+            let mut requests = lock(&self.shared.requests);
+            let Some(pending) = requests.pending.get_mut(&self.id) else {
+                return;
+            };
+            if let Some(lender) = pending.follow_ready.take() {
+                lender
+            } else {
+                pending.on_follow_ready = Some(Box::new(hook));
+                return;
+            }
+        };
+        hook(ready);
     }
 
     /// The events its consumer took in all, as the engine counts them.

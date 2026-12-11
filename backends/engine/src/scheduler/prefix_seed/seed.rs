@@ -173,7 +173,7 @@ impl Scheduler {
                     );
                     continue;
                 }
-                if self.groups[home].held >= self.groups[home].capacity.slots {
+                if self.group_slot_demand(home) >= self.groups[home].capacity.slots {
                     tracing::info!(
                         scheduler = self.policy.index,
                         home,

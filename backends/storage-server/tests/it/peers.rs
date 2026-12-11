@@ -14,7 +14,7 @@ use ::storage::protocol::{
     self, ClientMessage, ErrorKind, Extent, Hello, Lent, PeerSecret, Refusal, Region, Response,
     Role, ServerMessage, VERSIONS, Welcome,
 };
-use ::storage::runtime::{Completion, OwnerId, Request};
+use ::storage::runtime::{Completion, Lender, OwnerId, Request};
 use ::storage::{Claimant, Client, Error, Sharing};
 use service::Connection;
 
@@ -24,7 +24,7 @@ use crate::server::{
     PEER_SECRET, Running, engine_head, host, key, memfd, peer_head, publish, scope, server_error,
     tensor, whole, worker,
 };
-use crate::sessions::{PREFILL, Scheduler, attach, handoff_ranks, layout};
+use crate::sessions::{DECODE, PREFILL, Scheduler, attach, handoff_ranks, layout};
 use crate::transfer::{Gpus, serving, span, tensor_region, transfer_pid};
 
 /// A head of the deployment of another host, as a buffer pool's helper connects.
@@ -511,4 +511,91 @@ fn a_peer_follow_streams_committed_batches_and_return_preserves_final_lend() {
         .give_back("model".into(), opened.session, 1)
         .unwrap();
     final_borrower.close().unwrap();
+}
+
+/// Regression for `#2082` Defect 3 (cross-host E2E): when a decode host's streaming follow already
+/// copied every block of a block-aligned prompt (`tables = []`), its final zero-page cross-host
+/// `Request::Import { tables: [], follow: false }` must contact the lender Storage Server with
+/// `Request::Return`, immediately release the lender's standing `Lend` (even with `lease = u64::MAX`),
+/// deliver `Completion::Returned` to the prefill scheduler, and answer `Completion::Imported { pages: [] }`.
+#[test]
+fn zero_page_cross_host_import_immediately_returns_lender_standing_lend() {
+    let lender = serving(Gpus::Hidden);
+    let receiver = serving(Gpus::Hidden);
+
+    // Lender opens a session, attaches owner 1, grows + commits 1 block, and lends with u64::MAX.
+    let l_claim = peer_head(&lender.socket)
+        .claim(
+            Claimant::Head,
+            0,
+            vec![scope("prefill", 0), scope("decode", 1), scope("decode", 2)],
+            Vec::new(),
+        )
+        .unwrap();
+    let _l_ranks = handoff_ranks(&lender.socket, l_claim);
+    let mut l_engine = engine_head(&lender.socket, 0, l_claim);
+    let (l_opened, l_descs) = l_engine.open_pool(layout(0)).unwrap();
+    let mut l_scheds = Scheduler::all(&l_opened, l_descs);
+    let prefill = &mut l_scheds[0];
+    attach(prefill, 1, PREFILL);
+    assert!(allocates(prefill, 1, 1));
+    prefill.complete_batches(0, 1);
+    assert_eq!(
+        prefill.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: crate::sessions::KV,
+            at: 0,
+            key: crate::server::key(31),
+            tokens: 64,
+            after: Vec::new(),
+        }),
+        Completion::Committed
+    );
+    assert_eq!(
+        prefill.ask(Request::Lend {
+            owner: OwnerId(1),
+            lease: u64::MAX,
+            after: Vec::new(),
+        }),
+        Completion::Done
+    );
+
+    // Receiver opens a session, attaches owner 2, and submits a zero-page final cross-host Import.
+    let r_claim = peer_head(&receiver.socket)
+        .claim(
+            Claimant::Head,
+            0,
+            vec![scope("prefill", 0), scope("decode", 1), scope("decode", 2)],
+            Vec::new(),
+        )
+        .unwrap();
+    let _r_ranks = handoff_ranks(&receiver.socket, r_claim);
+    let mut r_engine = engine_head(&receiver.socket, 0, r_claim);
+    let (r_opened, r_descs) = r_engine.open_pool(layout(0)).unwrap();
+    let mut r_scheds = Scheduler::all(&r_opened, r_descs);
+    let decode = &mut r_scheds[0];
+    attach(decode, 2, DECODE);
+
+    let comp = decode.ask(Request::Import {
+        owner: OwnerId(2),
+        tables: Vec::new(),
+        lender: Lender {
+            endpoint: Some(lender.tcp.clone()),
+            session: l_opened.session,
+            owner: OwnerId(1),
+        },
+        follow: false,
+        transport: ::storage::runtime::TransportCode(0),
+        trace: 0,
+    });
+    assert_eq!(comp, Completion::Imported { pages: Vec::new() });
+
+    // Prefill scheduler on the lender host MUST receive `Completion::Returned { owner: OwnerId(1) }`
+    // immediately despite `lease == u64::MAX`, and a fresh peer Borrow must see the lend is gone.
+    prefill.wait_returned(OwnerId(1));
+    let mut probe = Client::connect_peer(&lender.tcp, "model", &PEER_SECRET).unwrap();
+    assert!(
+        probe.borrow("model".into(), l_opened.session, 1).is_err(),
+        "lender standing Lend must be completely released after zero-page cross-host Import"
+    );
 }

@@ -2514,6 +2514,14 @@ impl Deployment {
             .acted(deployment, || Input::FollowRemoteEnded(task));
     }
 
+    /// Gracefully ends every active cross-host receiver-side follow in this pool so a live
+    /// switchover never orphans a remote follow without its `follow_at` helper.
+    pub(super) fn close_remote_follows(&mut self, deployment: &str) {
+        for task in self.pool.remote_follow_tasks() {
+            self.follow_remote_ended(deployment, task);
+        }
+    }
+
     /// Records that `peer` returned its borrow of `lend` ([`BufferPool::release_borrows`]).
     pub(super) fn release_borrows(
         &mut self,
@@ -2560,6 +2568,7 @@ impl Deployment {
         quarantined: &BTreeSet<(String, (QueueId, RequestId))>,
     ) -> bool {
         if self.pool.has_pending_maintenance()
+            || self.pool.has_remote_follows()
             || self
                 .queues
                 .values()

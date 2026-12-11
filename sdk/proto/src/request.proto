@@ -102,6 +102,10 @@ message FromEngine {
     // The events one scheduler output produced for one request, in order
     // (`proto::STEP_EVENTS`).
     Events events = 14;
+    // A prefill request's owner has been attached to the Storage Server's
+    // BufferPool (`Completion::Attached`), guaranteeing `(session, owner)` is
+    // live for streaming KV follow without racing `Attach`.
+    FollowReady follow_ready = 15;
   }
 }
 
@@ -367,6 +371,19 @@ message Accepted {
   // The Storage Server TCP endpoint that serves `session`, when cross-host streaming
   // follow is available. Absent/empty for same-host pools.
   optional string endpoint = 6;
+}
+
+// A prefill request's owner has been attached to its Storage Server's BufferPool,
+// guaranteeing `(session, owner)` exists before a decode replica opens streaming KV follow.
+message FollowReady {
+  // The connection's request identity (`Accepted.request`).
+  uint64 request = 1;
+  // Lender Storage Server session id.
+  uint32 session = 2;
+  // Lender owner id attached on `session`.
+  uint64 owner = 3;
+  // Lender Storage Server TCP endpoint; absent/empty if same host.
+  optional string endpoint = 4;
 }
 
 // Ask a decode replica to begin streaming KV follow for a prefill running on another replica.

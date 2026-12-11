@@ -624,7 +624,7 @@ impl Scheduler {
     pub(in crate::scheduler) fn contended(&self) -> bool {
         let free: usize = (0..self.groups.len())
             .map(|index| {
-                let held = self.groups[index].held;
+                let held = self.group_slot_demand(index);
                 self.slots(index).saturating_sub(held) as usize
             })
             .sum();
@@ -784,9 +784,10 @@ impl Scheduler {
                 .into_iter()
                 .filter(|&index| named.is_none_or(|named| named == index))
                 .filter(|&index| {
-                    self.groups[index].held < self.slots(index) && self.hosts_images(index, id)
+                    self.group_slot_demand(index) < self.slots(index)
+                        && self.hosts_images(index, id)
                 })
-                .min_by_key(|&index| self.groups[index].held),
+                .min_by_key(|&index| self.group_slot_demand(index)),
         };
         let Some(home) = home else {
             return Entering::Waits;
@@ -804,23 +805,8 @@ impl Scheduler {
         // (`Map` before `Admit`): its owner is attached to its home group first, so the
         // map's `Pin` names it and lands ahead of its first `Grow`.
         let group = self.groups[home].id();
-        let is_fresh_transfer = holder.is_none()
-            && self.requests.get(&id).is_some_and(|entry| {
-                entry.input.transfer && entry.input.lend.is_none() && entry.owner.is_none()
-            });
         let owner = match holder.as_ref() {
             Some(taken) => taken.owner,
-            None if is_fresh_transfer => {
-                let candidate =
-                    super::super::request_initial_owner(u64::from(self.policy.index), id);
-                if self.exec.detaching.contains_key(&candidate)
-                    || self.handoff.lending.contains_key(&candidate)
-                {
-                    self.alloc_owner()
-                } else {
-                    candidate
-                }
-            }
             None => self.alloc_owner(),
         };
         self.set_entry_owner(id, owner, group);

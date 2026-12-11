@@ -261,13 +261,20 @@ use crate::runtime::{Open, Opened};
 /// without Transfer Server IPC round-trips.
 /// In version 58 the protocol removes remote write-direction exposures (`Expose::write`,
 /// `Register::write`, `Unexpose::land`, `Deregister::land`) so every cross-host transfer is a
-/// receiver-initiated READ, and adds single-borrow cross-host streaming KV follow
-/// ([`Request::Follow`], [`Response::Following`], [`Event::FollowBatch`], [`Event::FollowEnded`]).
+/// receiver-initiated READ, adds single-borrow cross-host streaming KV follow
+/// ([`Request::Follow`], [`Response::Following`], [`Event::FollowBatch`], [`Event::FollowEnded`]),
+/// and requires importing engine heads to explicitly opt into same-PID [`Event::LocalCopy`]
+/// delegation ([`Request::SetLocalCopy`]) once their event watcher thread is live so plain
+/// `Role::Head` clients without an active event loop route cleanly through the Transfer Server.
 pub const VERSIONS: service::Versions = service::Versions::new(58, 58);
 
 /// First storage protocol version supporting same-PID in-engine local copy delegation
 /// ([`Event::LocalCopy`] / [`Request::LocalCopyDone`]).
 pub const LOCAL_COPY_VERSION: u32 = 57;
+
+/// First storage protocol version requiring explicit head opt-in ([`Request::SetLocalCopy`])
+/// before the server delegates same-PID [`Event::LocalCopy`] spans.
+pub const LOCAL_COPY_OPT_IN_VERSION: u32 = 58;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -955,6 +962,12 @@ pub enum Request {
         ok: bool,
         fallback: bool,
     },
+    /// From an engine head (version 58): advertise whether this head currently runs an active
+    /// [`Event::LocalCopy`] watcher loop able to execute same-PID device-to-device imports and
+    /// reply with [`Request::LocalCopyDone`]. Plain heads without a live watcher default to
+    /// `false` so their imports route through the Transfer Server without hanging. Responded with
+    /// [`Response::LocalCopyNoted`].
+    SetLocalCopy { enabled: bool },
 }
 
 /// The pages one tier of a node holds, as a node reports them to the cluster directory

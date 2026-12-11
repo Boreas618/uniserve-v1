@@ -2519,6 +2519,18 @@ impl BufferPool {
             }
         }
 
+        // Zero-copy lend-return import (`follow == false`, `tables` empty): every position was
+        // already mounted locally (for example by a streaming follower or in-place `Take`), so
+        // no bytes copy, yet the standing lend still returns immediately (same-host `give_back`
+        // or cross-host empty-page `Import` task issuing `Request::Return`).
+        if wanted.len() == 0 {
+            if lender.endpoint.is_none() {
+                let _ = self.give_back(lender.session, lender.owner);
+                return Ok(Some(Completion::Imported { pages: Vec::new() }));
+            }
+            return self.start_empty_remote_import(queue, request, owner, lender, transport);
+        }
+
         // A lender of this pool lends the blocks the copies read, or, running, reads none but
         // its shared ones: an update's target copies a running request's committed blocks while
         // its predecessor still computes the request.
@@ -2609,6 +2621,106 @@ impl BufferPool {
             })),
             BatchLaunch::Started => Ok(None),
         }
+    }
+
+    /// Registers a zero-page remote `Import` task whose sole work on the main loop is returning
+    /// the remote host's standing lend (`Request::Return`) after streaming follow already copied
+    /// every block of the prompt.
+    #[verifier::spinoff_prover]
+    fn start_empty_remote_import(
+        &mut self,
+        queue: QueueId,
+        request: RequestId,
+        owner: OwnerId,
+        lender: Lender,
+        transport: TransportCode,
+    ) -> (res: Taken)
+        requires
+            old(self).inv(),
+            !old(self).workload.copies.dom_spec().contains((queue, request)),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            held_eq(final(self)._ghost_commit@, old(self)._ghost_commit@),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+    {
+        let client = queue.0;
+        if let Some(oidx) = self.workload.owners_find(client, owner) {
+            self.owner_set_moving(oidx, true);
+        }
+        let task = (queue, request);
+        let copies: Vec<Copy> = Vec::new();
+        proof {
+            assert forall|b: BlockId|
+                #[trigger] copy_list_refs(copies@, b) == 0
+                && copy_list_priv_write_refs(copies@, b) == 0
+                && super::copy_list_slot_write_refs(copies@, b) == 0
+                && super::copy_list_worker_read_refs(copies@, b) == 0
+                && super::copy_list_put_write_refs(copies@, b) == 0
+                && super::copy_list_fill_write_refs(copies@, b) == 0
+            by {
+                crate::collections::lemma_seq_sum_zero(copies@, f_copy_refs(b));
+                crate::collections::lemma_seq_sum_zero(copies@, f_copy_priv_write_refs(b));
+                crate::collections::lemma_seq_sum_zero(copies@, super::f_copy_slot_write_refs(b));
+                crate::collections::lemma_seq_sum_zero(copies@, super::f_copy_worker_read_refs(b));
+                crate::collections::lemma_seq_sum_zero(copies@, super::f_copy_put_write_refs(b));
+                crate::collections::lemma_seq_sum_zero(copies@, super::f_copy_fill_write_refs(b));
+            };
+            assert forall|b: BlockId|
+                #[trigger] (held_at(self._ghost_priv@, b) - copy_list_priv_write_refs(copies@, b))
+                    + copy_list_refs(copies@, b)
+                    <= held_at(self._ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId|
+                #[trigger] held_at(self._ghost_commit@, b) + copy_list_refs(copies@, b)
+                    <= held_at(self._ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
+                    b,
+                ));
+            };
+        }
+        self.hold_copies(task, copies);
+        self.imports_insert(
+            task,
+            Import {
+                owner,
+                lender,
+                follow: false,
+                transport,
+                live: false,
+                slots: Vec::new(),
+            },
+        );
+        self.responses_insert(task, Vec::new());
+        self.begin_span(task);
+        self.outbox.started.push_back(task);
+        Ok(None)
     }
 
     /// Allocates destination blocks and registers one import copy batch (`workload.copies` +
@@ -5752,6 +5864,51 @@ impl BufferPool {
         if idle {
             self.advance_follow(task);
         }
+    }
+
+    /// Whether any cross-host receiver-side streaming follow (`lender.endpoint.is_some()`) is
+    /// currently registered in this pool. Used by Storage Server switchover quiescence checks so
+    /// no remote follow loses its `follow_at` helper across an in-place exec.
+    pub fn has_remote_follows(&self) -> bool
+        requires
+            self.inv(),
+    {
+        let mut i: usize = 0;
+        while i < self.handoffs.follows.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.handoffs.follows.keys_spec().len(),
+            decreases self.handoffs.follows.keys_spec().len() - i,
+        {
+            if self.handoffs.follows.val_at(i).lender.endpoint.is_some() {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Lists all active cross-host receiver-side follow tasks (`lender.endpoint.is_some()`) so a
+    /// Storage Server preparing a live switchover can drain them gracefully through
+    /// [`Self::follow_remote_ended`] (preserving trace/log replay without format changes).
+    pub fn remote_follow_tasks(&self) -> Vec<(QueueId, RequestId)>
+        requires
+            self.inv(),
+    {
+        let mut tasks: Vec<(QueueId, RequestId)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.handoffs.follows.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.handoffs.follows.keys_spec().len(),
+            decreases self.handoffs.follows.keys_spec().len() - i,
+        {
+            if self.handoffs.follows.val_at(i).lender.endpoint.is_some() {
+                tasks.push(*self.handoffs.follows.key_at(i));
+            }
+            i = i + 1;
+        }
+        tasks
     }
 
     /// Formal proof that once a streaming follow `task` has ended or been cancelled (absent from

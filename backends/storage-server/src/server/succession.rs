@@ -197,6 +197,8 @@ pub(in crate::server) struct State {
     session_host_names: BTreeMap<Engine, Vec<String>>,
     session_unnamed: Vec<(String, String)>,
     session_retiring: BTreeSet<(String, String)>,
+    #[serde(default)]
+    session_peer_follow_borrows: BTreeSet<(ClientId, String, u32, u64)>,
     /// Mooncake connector child process and quiescent registration state.
     connector_process: ProcessSnapshot,
     connector_client: Option<ClientId>,
@@ -227,6 +229,9 @@ struct ClientSnapshot {
     version: u32,
     /// The server's child whose channel the connection is.
     child: Option<Child>,
+    /// Whether this local engine head explicitly opted into same-PID `Event::LocalCopy` delegation.
+    #[serde(default)]
+    local_copy_enabled: bool,
 }
 
 /// Whether this build speaks every protocol version `protocol` the connections agreed on and
@@ -405,6 +410,7 @@ struct Parked {
     role: Option<Role>,
     version: u32,
     child: Option<Child>,
+    local_copy_enabled: bool,
 }
 
 impl Parked {
@@ -416,6 +422,7 @@ impl Parked {
             role,
             version,
             child,
+            local_copy_enabled,
             ..
         } = client;
         let parked = Self {
@@ -424,6 +431,7 @@ impl Parked {
             role,
             version,
             child,
+            local_copy_enabled,
         };
         (parked, connection)
     }
@@ -440,6 +448,7 @@ impl Parked {
             low: VecDeque::new(),
             held: false,
             challenge: None,
+            local_copy_enabled: self.local_copy_enabled,
         }
     }
 }
@@ -769,6 +778,9 @@ impl Server {
                 "no boundary within {CONVERGENCE:?}: something of the server stayed in flight"
             ));
         }
+        // Gracefully end receiver-side cross-host follow helpers before placing the boundary so
+        // no `follow_at` thread is orphaned across exec and every followed block lands cleanly.
+        self.sessions.drain_remote_follows();
         if !self.main_loop_quiet() {
             return Ok(None);
         }
@@ -912,6 +924,7 @@ impl Server {
                 role: client.role.clone(),
                 version: client.version,
                 child: client.child,
+                local_copy_enabled: client.local_copy_enabled,
             });
             parked.push((id, client, snap));
         }
@@ -994,6 +1007,7 @@ impl Server {
                 session_host_names: self.sessions.host_names.clone(),
                 session_unnamed: self.sessions.unnamed.clone(),
                 session_retiring: self.sessions.retiring.clone(),
+                session_peer_follow_borrows: self.sessions.peer_follow_borrows.clone(),
                 connector_process,
                 connector_client: self.kv_storage.client,
                 connector_next: self.kv_storage.next,
@@ -1063,6 +1077,7 @@ impl Server {
         }
         // The pools' thread may still hold an outbox while its snapshots left: it sends no more.
         self.sessions.end_precopy();
+        self.sessions.resume_remote_follows();
         drop((outbox, link));
         if let Some(writer) = writer {
             let _ = writer.join();
@@ -1352,6 +1367,7 @@ impl Server {
                     low: VecDeque::new(),
                     held: false,
                     challenge: None,
+                    local_copy_enabled: client.local_copy_enabled,
                 },
             );
         }
@@ -1429,6 +1445,7 @@ impl Server {
         sessions.host_names = state.session_host_names;
         sessions.unnamed = state.session_unnamed;
         sessions.retiring = state.session_retiring;
+        sessions.peer_follow_borrows = state.session_peer_follow_borrows;
         let mut server = Self {
             connections: Connections::from_parts(listener, tcp, clients, state.next_client, peers),
             store: Store::from_parts(storages, state.next_part, ledger, names, tally, totals),

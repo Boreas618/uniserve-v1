@@ -350,11 +350,15 @@ pub(crate) struct Sessions {
     peer_weights: usize,
     /// Active receiver-side cross-host streaming follow streams (`Output::FollowRemote`).
     remote_follows: BTreeMap<(String, PoolTask), imports::RemoteFollowState>,
+    /// Set while a live switchover is converging so active remote follows drain gracefully and
+    /// new `FollowRemote` notices end immediately instead of spawning new `follow_at` threads.
+    draining_remote_follows: bool,
     /// Stop handles of quarantined cross-host follow tasks kept alive until process exit (A5/R9).
     quarantined_follows: Vec<hosts::Stop>,
     /// Lender-side borrows opened via `Request::Follow` (as opposed to `Request::Borrow`), so
     /// `Request::Return` releases only the borrow without calling `give_back` on any final lend.
-    peer_follow_borrows: BTreeSet<(ClientId, String, u32, u64)>,
+    /// Persisted across live switchover in `succession::State`.
+    pub(in crate::server) peer_follow_borrows: BTreeSet<(ClientId, String, u32, u64)>,
 }
 
 /// One rank's part of a host region: the storage that holds it, its bytes
@@ -674,6 +678,7 @@ impl Sessions {
             import_templates: arena::TemplateCache::new(),
             peer_weights: 0,
             remote_follows: BTreeMap::new(),
+            draining_remote_follows: false,
             quarantined_follows: Vec::new(),
             peer_follow_borrows: BTreeSet::new(),
         })
@@ -719,9 +724,28 @@ impl Sessions {
 
     /// Places the boundary of a switchover once no pool task runs on a child or another host,
     /// no part of one is lost here or on a lost child, and the pools' thread has no task
-    /// Whether main-loop-tracked pool tasks (or lost-child tasks) are still outstanding.
+    /// Whether main-loop-tracked pool tasks (or lost-child tasks or active receiver-side remote
+    /// follows) are still outstanding.
     pub(crate) fn has_active_tasks(&self) -> bool {
-        !self.lost.is_empty() || !self.lost_here.is_empty() || !self.running.is_empty()
+        !self.lost.is_empty()
+            || !self.lost_here.is_empty()
+            || !self.running.is_empty()
+            || !self.remote_follows.is_empty()
+    }
+
+    /// Gracefully drains all receiver-side cross-host follow helpers during switchover convergence
+    /// so no `follow_at` helper thread or remote `Follow` entry crosses the boundary orphaned.
+    pub(in crate::server) fn drain_remote_follows(&mut self) {
+        if self.draining_remote_follows {
+            return;
+        }
+        self.draining_remote_follows = true;
+        self.thread.send(polling::Pools::close_remote_follows);
+    }
+
+    /// Re-enables receiver-side cross-host follow helpers after a refused switchover.
+    pub(in crate::server) fn resume_remote_follows(&mut self) {
+        self.draining_remote_follows = false;
     }
 
     /// Stops the buffer pools' thread at a switchover boundary when no pool task is
