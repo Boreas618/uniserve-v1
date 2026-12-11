@@ -54,6 +54,92 @@ use crate::executor::route::Route;
 use crate::storage::pool::local_copy::DeviceBufferRegistry;
 use crate::storage::weights::WeightStore;
 
+/// Serializes in-place remaps of weight mappings a colocated read-only borrower (an in-process
+/// sanitizer) shares with a serving store against the borrower's own GPU submissions.
+///
+/// A borrower submits each GPU step under a [`LaunchPermit`]; a serving store remapping a shared
+/// virtual address in place (`WeightStore::rebind`) holds a [`RemapPermit`] from before it
+/// quiesces the borrower's streams until the address is mapped again. A remap admits no new
+/// launch and waits for every launch already admitted to finish submitting, so no borrower kernel
+/// is ever submitted against an unmapped address: kernels submitted before the remap are drained
+/// by the borrower's stream-scope quiesce, and kernels submitted after it read the remapped
+/// allocation (same address and length). Launches that were already committed across hosts still
+/// run once the remap ends, so no peer host waits forever on a skipped collective.
+///
+/// Lock order: a launcher takes its permit before any `driver_gate` hold, and a remapper takes its
+/// permit before `Storage::rebind` takes any driver lock, so the two never wait on each other in
+/// opposite orders.
+#[derive(Default)]
+pub(crate) struct RemapGate {
+    state: Mutex<RemapState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct RemapState {
+    /// Borrower launches admitted and still submitting.
+    launching: usize,
+    /// Remaps in progress (several serving stores may remap concurrently on distinct devices).
+    remapping: usize,
+}
+
+impl RemapGate {
+    /// Admits one borrower GPU submission, waiting while any remap is in progress.
+    pub(crate) fn launch(self: &Arc<Self>) -> LaunchPermit {
+        let mut state = lock(&self.state);
+        while state.remapping > 0 {
+            state = service::wait(&self.changed, state);
+        }
+        state.launching += 1;
+        LaunchPermit {
+            gate: Arc::clone(self),
+        }
+    }
+
+    /// Starts a remap: admits no further launch and waits until every admitted launch finished
+    /// submitting. The remap lasts until the returned permit drops.
+    pub(crate) fn remap(self: &Arc<Self>) -> RemapPermit {
+        let mut state = lock(&self.state);
+        state.remapping += 1;
+        while state.launching > 0 {
+            state = service::wait(&self.changed, state);
+        }
+        RemapPermit {
+            gate: Arc::clone(self),
+        }
+    }
+}
+
+/// One admitted borrower GPU submission ([`RemapGate::launch`]); dropping it ends the submission.
+pub(crate) struct LaunchPermit {
+    gate: Arc<RemapGate>,
+}
+
+impl Drop for LaunchPermit {
+    fn drop(&mut self) {
+        let mut state = lock(&self.gate.state);
+        state.launching -= 1;
+        if state.launching == 0 {
+            self.gate.changed.notify_all();
+        }
+    }
+}
+
+/// One in-progress remap ([`RemapGate::remap`]); dropping it admits launches again.
+pub(crate) struct RemapPermit {
+    gate: Arc<RemapGate>,
+}
+
+impl Drop for RemapPermit {
+    fn drop(&mut self) {
+        let mut state = lock(&self.gate.state);
+        state.remapping -= 1;
+        if state.remapping == 0 {
+            self.gate.changed.notify_all();
+        }
+    }
+}
+
 /// Single event-driven cancellation primitive shared by an epoch's control loop, peer liveness,
 /// rank startup, and host-group collectives.
 ///
@@ -67,6 +153,9 @@ pub(crate) struct CancelSignal {
     state: Mutex<bool>,
     condvar: Condvar,
     listeners: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// The remap gate of the borrower this signal cancels; shared with every child signal, so a
+    /// remap registered against any signal of the family waits for launches under any of them.
+    remaps: Arc<RemapGate>,
 }
 
 impl Default for CancelSignal {
@@ -85,6 +174,7 @@ impl Default for CancelSignal {
             state: Mutex::new(false),
             condvar: Condvar::new(),
             listeners: Mutex::new(Vec::new()),
+            remaps: Arc::default(),
         }
     }
 }
@@ -111,7 +201,13 @@ impl CancelSignal {
             state: Mutex::new(false),
             condvar: Condvar::new(),
             listeners: Mutex::new(Vec::new()),
+            remaps: Arc::default(),
         })
+    }
+
+    /// The remap gate shared by this signal's family ([`RemapGate`]).
+    pub(crate) fn remap_gate(&self) -> &Arc<RemapGate> {
+        &self.remaps
     }
 
     /// Registers a one-shot callback invoked immediately if already cancelled, or synchronously
@@ -127,9 +223,13 @@ impl CancelSignal {
         }
     }
 
-    /// Creates a child [`CancelSignal`] automatically triggered whenever `self` triggers.
+    /// Creates a child [`CancelSignal`] automatically triggered whenever `self` triggers, sharing
+    /// `self`'s [`RemapGate`].
     pub(crate) fn child(&self) -> Arc<Self> {
-        let child = Arc::new(Self::default());
+        let child = Arc::new(Self {
+            remaps: Arc::clone(&self.remaps),
+            ..Self::default()
+        });
         let linked = Arc::clone(&child);
         self.on_cancel(move || linked.trigger());
         child

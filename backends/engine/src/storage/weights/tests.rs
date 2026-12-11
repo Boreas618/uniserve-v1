@@ -165,3 +165,60 @@ fn rebind_watchers_trigger_live_borrowers_and_skip_dropped_watchers() {
         "live colocated borrower B must be cancelled before Storage::rebind"
     );
 }
+
+/// A remap of shared weights waits for a borrower launch admitted before it to finish
+/// submitting, and admits no borrower launch until every address is mapped again (the remap
+/// permits drop), so no borrower kernel is ever submitted against an unmapped address.
+#[test]
+fn a_rebind_waits_for_admitted_borrower_launches_and_holds_new_ones_off_until_remapped() {
+    use std::time::Duration;
+
+    use crate::process::control::host::CancelSignal;
+
+    const SHORT: Duration = Duration::from_millis(100);
+    const LONG: Duration = Duration::from_secs(10);
+
+    // The sanitizer submits under a child signal of the one its store registered: both share
+    // one gate.
+    let registered = Arc::new(CancelSignal::default());
+    let borrower = registered.child();
+
+    // A launch admitted before the remap is still submitting.
+    let admitted = borrower.remap_gate().launch();
+
+    let (remapped_tx, remapped_rx) = crossbeam_channel::bounded(1);
+    let watcher = Arc::downgrade(&registered);
+    let remapper = std::thread::spawn(move || {
+        let permits = notify_rebind_watchers(vec![(watcher, None)], DeviceId(0));
+        remapped_tx.send(()).unwrap();
+        permits
+    });
+    assert!(
+        remapped_rx.recv_timeout(SHORT).is_err(),
+        "the remap must wait for the admitted launch to finish submitting"
+    );
+    drop(admitted);
+    remapped_rx
+        .recv_timeout(LONG)
+        .expect("the remap proceeds once the admitted launch ends");
+    let permits = remapper.join().unwrap();
+    assert!(registered.is_cancelled() && borrower.is_cancelled());
+
+    // While the remap holds its permits, a new borrower launch is not admitted.
+    let (launched_tx, launched_rx) = crossbeam_channel::bounded(1);
+    let gate = Arc::clone(borrower.remap_gate());
+    let launcher = std::thread::spawn(move || {
+        let permit = gate.launch();
+        launched_tx.send(()).unwrap();
+        drop(permit);
+    });
+    assert!(
+        launched_rx.recv_timeout(SHORT).is_err(),
+        "no borrower launch may be admitted while an address is unmapped"
+    );
+    drop(permits);
+    launched_rx
+        .recv_timeout(LONG)
+        .expect("borrower launches resume once every address is mapped again");
+    launcher.join().unwrap();
+}

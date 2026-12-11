@@ -35,6 +35,7 @@ use platform::{CudaEvent, DeviceId, EventFlags, Stream};
 use service::lock;
 
 use crate::error::{Error, Result};
+use crate::process::control::host::RemapGate;
 
 /// Pre-staged, ready-to-launch sanitizer GPU step registered for `(device, token)`.
 ///
@@ -45,6 +46,10 @@ use crate::error::{Error, Result};
 pub(crate) struct SanitizerSlotAction {
     stream: Option<Stream>,
     mode: GroupMode,
+    /// The remap gate of the borrower whose weights the launch reads, held around the launch so a
+    /// serving store never remaps a shared address while the launch submits
+    /// ([`crate::process::control::host::RemapGate`]).
+    gate: Option<Arc<RemapGate>>,
     launch: Box<dyn FnOnce() -> Result<()> + Send>,
 }
 
@@ -58,8 +63,15 @@ impl SanitizerSlotAction {
         Self {
             stream,
             mode,
+            gate: None,
             launch: Box::new(launch),
         }
+    }
+
+    /// This action, submitting its launch under a [`LaunchPermit`] of `gate`.
+    pub(crate) fn guarded_by(mut self, gate: Arc<RemapGate>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// Driver-gate collective mode required by this launch (`GraphSubmit` or `Eager`).
@@ -71,6 +83,8 @@ impl SanitizerSlotAction {
     /// `hold` (used for non-overlapping idle GPUs or post-commit mid-switch handoff when no
     /// serving worker remains on this GPU).
     pub(crate) fn execute_direct_under(self, hold: Option<Arc<GroupHold>>) -> Result<()> {
+        // The launch permit precedes the driver-gate hold ([`RemapGate`] lock order).
+        let _launching = self.gate.as_ref().map(RemapGate::launch);
         let _member = match &hold {
             Some(shared) => shared.join(),
             None => GroupHold::enter(self.mode),
@@ -103,6 +117,20 @@ enum SlotStatus {
     Done(Option<Result<()>>),
     Handoff,
     Aborted(String),
+}
+
+/// How a serving worker takes part in one `Job::SanitizerSlot` ([`SanitizerSlotRegistry::role`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotRole {
+    /// The sanitizer runs on the worker's device and expects the worker's route: the worker
+    /// fences its serving streams and may launch the registered action.
+    Target,
+    /// The sanitizer runs on the worker's device, but its entry is no longer launchable by this
+    /// route (claimed, aborted, or not expecting it): Phase 1 fails.
+    Unready,
+    /// The sanitizer does not run on the worker's device: the worker parks at the slot's place
+    /// in its queue so its group stays in lockstep, and takes no action.
+    Bystander,
 }
 
 struct SlotEntry {
@@ -185,6 +213,8 @@ fn run_launch_and_record_post(
 ) -> (Result<()>, Option<Arc<CudaEvent>>) {
     let l_stream = action.stream;
     let mode = action.mode;
+    // The launch permit precedes the driver-gate hold ([`RemapGate`] lock order).
+    let launching = action.gate.as_ref().map(RemapGate::launch);
     let _member = match &hold {
         Some(shared) => shared.join(),
         None => GroupHold::enter(mode),
@@ -192,6 +222,7 @@ fn run_launch_and_record_post(
     let launch_result = (action.launch)();
     drop(_member);
     drop(hold);
+    drop(launching);
     let Some(l_stream) = l_stream else {
         return (launch_result, None);
     };
@@ -273,16 +304,29 @@ impl SanitizerSlotRegistry {
         self.changed.notify_all();
     }
 
-    /// Non-blocking `< 1us` Phase-1 readiness check called by a serving worker of `route_id` on
-    /// `device`. Never waits on any sanitizer thread: returns `false` immediately if `token` is
-    /// missing, already claimed/aborted, or does not expect `route_id`.
-    pub(crate) fn is_ready(&self, device: DeviceId, token: u64, route_id: u64) -> bool {
+    /// Non-blocking `< 1us` Phase-1 classification of a serving worker of `route_id` on `device`
+    /// for `token`. Never waits on any sanitizer thread.
+    ///
+    /// This host's registry is the authoritative statement of which of its devices the sanitizer
+    /// targets for `token`: every sanitizer rank registers its device before the cluster-wide
+    /// agreement that precedes dispatching `Job::SanitizerSlot` on any host, and an entry leaves
+    /// before commit only on paths that abort `token` everywhere. A device with no entry is
+    /// therefore one the sanitizer does not run on (a non-overlapping rank of a serving group
+    /// wider than the sanitizer, such as `TP4` serving under a `TP2` sanitizer, or a host the
+    /// sanitizer does not span at all): its worker only parks in lockstep.
+    pub(crate) fn role(&self, device: DeviceId, token: u64, route_id: u64) -> SlotRole {
         let state = lock(&self.state);
-        state.entries.get(&(device, token)).is_some_and(|entry| {
-            entry.action.is_some()
-                && matches!(entry.status, SlotStatus::Registered)
-                && entry.expected_routes.contains(&route_id)
-        })
+        match state.entries.get(&(device, token)) {
+            None => SlotRole::Bystander,
+            Some(entry)
+                if entry.action.is_some()
+                    && matches!(entry.status, SlotStatus::Registered)
+                    && entry.expected_routes.contains(&route_id) =>
+            {
+                SlotRole::Target
+            }
+            Some(_) => SlotRole::Unready,
+        }
     }
 
     /// Ensures that if `> 1` unlaunched local sanitizer ranks are registered for `token` on this
@@ -523,7 +567,10 @@ impl SanitizerSlotRegistry {
                 let Some(entry) = state.entries.get_mut(&(device, token)) else {
                     return Ok(());
                 };
-                if entry.expected_routes.is_empty() && entry.action.is_some() {
+                if matches!(entry.status, SlotStatus::Registered)
+                    && entry.expected_routes.is_empty()
+                    && entry.action.is_some()
+                {
                     let action = entry.action.take().ok_or_else(|| {
                         Error::Invariant("sanitizer slot action vanished after check".into())
                     })?;
