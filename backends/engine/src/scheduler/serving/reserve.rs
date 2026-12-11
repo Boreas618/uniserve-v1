@@ -353,16 +353,76 @@ impl Scheduler {
         }
     }
 
+    /// Whether `arena` may currently hold live pages past `bound_bytes` that must be relocated
+    /// below the bound rather than dropped directly by `BufferPool::evict_past`.
+    ///
+    /// When zero requests are running (`running.is_empty()`), every block past `bound_bytes` is
+    /// unheld cache that `Request::SetTarget` evicts directly without touching cached blocks
+    /// below the bound. On dual-arena immutable arenas (`kv_ro`), published shared blocks are not
+    /// indexed in `Allocator::owners`, so active requests still require bounded tail evacuation.
+    /// On single-arena and mutable arenas, tail evacuation is needed only when a running request
+    /// holds private pages past `bound_bytes` or maps shared blocks on `arena`.
+    fn bound_has_relocatable_tail(
+        &self,
+        bound_arena: u32,
+        bound_bytes: u64,
+        running: &HashMap<storage::runtime::OwnerId, proto::request::RequestId>,
+    ) -> bool {
+        if running.is_empty() {
+            return false;
+        }
+        if self
+            .dual_pair(bound_arena)
+            .is_some_and(|(_, ro)| ro == bound_arena)
+        {
+            return true;
+        }
+        if self
+            .allocator
+            .any_owner_past(bound_arena, bound_bytes, running.keys())
+        {
+            return true;
+        }
+        self.requests.homes.iter().any(|(&id, &group_idx)| {
+            let Some(group) = self.groups.get(group_idx) else {
+                return false;
+            };
+            let maps_arena = self.arenas.contexts.iter().any(|&class| {
+                group
+                    .regions(class)
+                    .iter()
+                    .any(|&region| self.arena(region) == bound_arena)
+            });
+            maps_arena
+                && self
+                    .requests
+                    .get(&id)
+                    .is_some_and(|entry| !entry.binding.shared.is_empty())
+        })
+    }
+
     /// Adds a bounded sliding window of active `Message::Bound` tail pages past each bound to
     /// `need` for every matching page size present in `classes`, keeping `Slabs::evacuate_tail`
     /// continuously fed without dumping thousands of blocks into a single-step burst.
     ///
-    /// Queries only bound arenas that actually appear in `classes` and passes each page size's
+    /// Queries only bound arenas that actually appear in `classes` and have relocatable running
+    /// holdings past the bound ([`Self::bound_has_relocatable_tail`]), passing each page size's
     /// sliding window cap to [`Allocator::tail_pages_past_bound_capped`] so scanning stops after
     /// at most `window` unfixed pages per size (`O(window)` instead of scanning tens of thousands
     /// of tail pages on every decode step).
     fn add_bound_tail_need(&self, need: &mut Places, classes: &[ClassRoom]) {
-        for (bound_arena, bound_bytes) in self.active_bounds() {
+        let active = self.active_bounds();
+        if active.is_empty() {
+            return;
+        }
+        let running = self.running_owners();
+        if running.is_empty() {
+            return;
+        }
+        for (bound_arena, bound_bytes) in active {
+            if !self.bound_has_relocatable_tail(bound_arena, bound_bytes, &running) {
+                continue;
+            }
             let mut targets: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
             for class in classes {
                 for &(arena, page_bytes, align) in class.places.iter().map(|(size, _)| size) {
@@ -689,10 +749,13 @@ impl Scheduler {
     }
 
     /// Per-size page window below a shrinking `Message::Bound` kept ready for periodic
-    /// `migrate(&[])` (`Slabs::evacuate_tail`): sized directly to `max(copy_budget, part(arena))`
-    /// bytes (at least 1 page) so switch reclaims stay bounded by the live `copy_budget` and slab
-    /// cell size rather than hardcoded constants or `queue_depth`.
+    /// `migrate(&[])` (`Slabs::evacuate_tail`): unbounded (`u64::MAX`) when `copy_budget == 0`
+    /// (matching [`allocators::Slabs`] and [`Scheduler::flush_stores`]), and otherwise sized
+    /// directly to `max(copy_budget, part(arena))` bytes (at least 1 page).
     fn bound_tail_evac_window(&self, arena: u32, page_bytes: u64) -> u64 {
+        if self.policy.budget.copy_budget == 0 {
+            return u64::MAX;
+        }
         let page = page_bytes.max(1);
         let cell = self.part(arena);
         let target_bytes = self.policy.budget.copy_budget.max(cell).max(page);

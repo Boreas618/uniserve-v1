@@ -78,6 +78,7 @@ impl Scheduler {
                 if self.tier.load_copies.contains_key(&copy.0) =>
             {
                 if let Some((_, owner, class, at)) = self.tier.load_copies.remove(&copy.0) {
+                    self.evict_kept();
                     let ok = matches!(completion, Completion::Loaded | Completion::Duplicate);
                     self.loaded(owner, class, at, ok.then_some(true));
                 }
@@ -139,6 +140,7 @@ impl Scheduler {
                 // The answer to a store's `Finish` names no key: the copy's are those of its
                 // `Store`.
                 if let Some((_, _, keys)) = self.tier.store_copies.remove(&copy.0) {
+                    self.evict_kept();
                     let end = if matches!(completion, Completion::Stored { .. }) {
                         StoreEnd::Held
                     } else {

@@ -75,10 +75,24 @@ impl Scheduler {
                 )));
             }
         }
+        // Early-submit any front queued batch that is independent of the landing launch BEFORE
+        // output accounting, logprob formatting, client event emission, and launch settlement so
+        // the device never waits on host-side output processing. Batches containing any request
+        // from this landing launch MUST wait for `finish_launch` so invariant A4 (`restate` with
+        // updated `view.computed`, `exec.launched`, and flushed block releases) holds strictly.
         if !self.lifecycle.stopped
             && let Some(index) = group_index
         {
-            self.submit_queued(index);
+            let mut landing_requests: Vec<u64> = batch.requests.iter().map(|id| id.0).collect();
+            if let Some(launched) = self.exec.launched.get(&key) {
+                landing_requests.extend(launched.rows().iter().map(|row| row.request));
+            }
+            self.submit_queued_while(index, |queued| {
+                !queued
+                    .requests
+                    .iter()
+                    .any(|id| landing_requests.contains(&id.0))
+            });
         }
         // A batch that completed may be the stamp a kept block's release waited for.
         self.evict_kept();
@@ -840,5 +854,79 @@ mod tests {
             Ok(super::super::super::Output::NumericalFault(BatchId(40), ref reqs))
                 if reqs == &[proto::request::RequestId(9)]
         ));
+    }
+
+    /// Verifies that a queued batch sharing a request with the completing batch is NOT submitted
+    /// before output processing / `finish_launch` (preserving A4 restate ordering), whereas an
+    /// independent queued batch still submits early before output events are emitted.
+    #[test]
+    fn dependent_queued_batch_waits_for_finish_launch_while_independent_submits_early() {
+        struct OrderCheckingExecutor {
+            submitted: Arc<Mutex<Vec<(BatchId, bool)>>>,
+            out_rx: crossbeam_channel::Receiver<super::super::super::Output>,
+        }
+        impl Executor for OrderCheckingExecutor {
+            fn submit(&self, batch: ScheduleOutput) {
+                let output_already_emitted = !self.out_rx.is_empty();
+                self.submitted
+                    .lock()
+                    .unwrap()
+                    .push((batch.id, output_already_emitted));
+            }
+
+            fn map(
+                &self,
+                _: GroupId,
+                _: u32,
+                _: PoolRequestId,
+                _: Option<PoolRequest>,
+                _: Completion,
+            ) {
+            }
+
+            fn stamp(&self, _: GroupId, _: Vec<PoolRequest>) {}
+        }
+
+        let (mut sched, _pool, _submitted, out_rx) = make_scheduler();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        sched.executor = Box::new(OrderCheckingExecutor {
+            submitted: Arc::clone(&observed),
+            out_rx: out_rx.clone(),
+        });
+
+        let mut completed = carrier_batch(50);
+        completed.requests.push(proto::request::RequestId(9));
+        sched.exec.batches.insert(BatchId(50), ((0, 0), vec![0]));
+        sched.groups[0].in_flight = 1;
+
+        // Dependent queued batch contains the same request (RequestId(9)) as the completing batch.
+        let mut dependent = carrier_batch(51);
+        dependent.requests.push(proto::request::RequestId(9));
+        sched.groups[0].queued.push_back(dependent);
+
+        let non_fatal_output = BatchOutput {
+            calls: vec![CallOutput {
+                status: CallStatus::Error,
+                error_code: Some(ErrorCode::NumericalFault),
+                error_message: Some("nan logits".to_owned()),
+                tokens: Vec::new(),
+                committed: 0,
+                token_logprobs: Vec::new(),
+                prompt_logprobs: Vec::new(),
+                media_output: None,
+            }],
+            timing: TimingCounters::default(),
+            ..BatchOutput::default()
+        };
+        sched.update(completed, Ok(non_fatal_output));
+
+        let submissions = observed.lock().unwrap();
+        assert_eq!(submissions.len(), 1);
+        assert_eq!(submissions[0].0, BatchId(51));
+        assert!(
+            submissions[0].1,
+            "queued batch overlapping the landing request MUST wait until after output processing \
+             and finish_launch so invariant A4 restate sees settled state"
+        );
     }
 }

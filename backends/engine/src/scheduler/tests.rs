@@ -5285,9 +5285,108 @@ fn incremental_schedule_inputs_match_full_snapshot_across_lifecycle() {
     assert_eq!(sched.schedule.records().snapshot(), sched.inputs());
 
     let _ = sched.requests.homes.remove(&proto::request::RequestId(101));
+    sched.requests.waiting.clear();
     let _ = sched.remove_entry(proto::request::RequestId(101));
+    let _ = sched.remove_entry(proto::request::RequestId(102));
     sched.sync_schedule_inputs();
     assert_eq!(sched.schedule.records().snapshot(), sched.inputs());
+
+    // Arrival prefix-cache listing (`Input::Listed`) resumes the waiting request with a prefix
+    // hit: incremental `sync_schedule_inputs()` MUST mark that request dirty immediately so
+    // `fields` (`computed`/`pending`) and `hits` stay bit-exact with a full rebuild before any
+    // subsequent `Nexted`.
+    sched.policy.budget.prefix_caching = true;
+    let mut cached_prompt = vec![7u32; 32];
+    cached_prompt[16] = 8;
+    let contexts = sched.serving.contexts();
+    let chained = hlse_core::contexts::Chained::new(
+        sched.key_root(0).to_vec(),
+        cached_prompt.clone(),
+        Vec::new(),
+        sched.arenas.block_size,
+        contexts.version(),
+        contexts.decls(),
+    )
+    .expect("chained digests for cached prompt");
+    let block0_key = Key(chained.block_digests()[0][0].0);
+
+    let cached_req = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(103),
+        trace: 0,
+        prompt_token_ids: cached_prompt,
+        multimodal_inputs: Default::default(),
+        sampling: Default::default(),
+        max_und_tokens: 4,
+        priority: 103,
+        cache: proto::request::CachePolicy {
+            read: true,
+            write: true,
+            ..Default::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched.tier.relist = true;
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(cached_req)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+    // `make_dual_scheduler` uses a depth-1 pool queue: answer `Attach` so the queued
+    // `Request::List` for `Listing::Arrival` flushes into the ring.
+    let mut list_id = None;
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            Request::Attach { .. } => {
+                push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+            }
+            Request::List => list_id = Some(id),
+            _ => {}
+        }
+    }
+    if list_id.is_none() {
+        sched.step();
+        list_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| matches!(req, Request::List).then_some(id));
+    }
+    let list_id = list_id.expect("relist arrival must submit Request::List for Listing::Arrival");
+    // Before `Input::Listed`, request 103 is waiting on `List` (`computed == 0`).
+    sched.sync_schedule_inputs();
+    assert_eq!(sched.schedule.records().snapshot(), sched.inputs());
+    assert_eq!(sched.serving.view(103).map_or(0, |view| view.computed), 0);
+
+    // Complete `Listing::Arrival` with a real cached prefix block (`block0_key`) while paused so
+    // no `Nexted` runs before we check `sync_schedule_inputs()`.
+    push_completion(
+        &mut pool,
+        list_id,
+        Completion::Listing {
+            keys: vec![(block0_key, 0, 16, 0, 1, 0)],
+        },
+    );
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.sync_schedule_inputs();
+    assert_eq!(
+        sched.serving.view(103).map(|view| view.computed),
+        Some(16),
+        "Input::Listed must match block 0 and advance computed to 16"
+    );
+    let records = sched.schedule.records();
+    assert_eq!(
+        hlse::objects::Scheduler::request_field(&records, 103, 7),
+        16
+    );
+    assert_eq!(
+        records.snapshot(),
+        sched.inputs(),
+        "Input::Listed must dirty the listed request so fields and hits match full snapshot"
+    );
 }
 
 /// Verifies client requests attempting to forge `isolation_key` inside `extras` are rejected as
@@ -5388,8 +5487,8 @@ fn room_positions_and_free_holds_respect_allocator_slab_fragmentation() {
                 unit_bytes: part,
                 part_bytes: part,
                 reserved: 0,
-                units: 1,
-                limit: 1,
+                units: 2,
+                limit: 2,
                 segments: Vec::new(),
                 memory: String::new(),
             },
@@ -5444,9 +5543,9 @@ fn room_positions_and_free_holds_respect_allocator_slab_fragmentation() {
         schedulers: vec![vec![group_id]],
     };
     let opened = Opened {
-        regions: vec![(0, 1), (1, 4)],
+        regions: vec![(0, 2), (1, 4)],
         segments: vec![Segments::default(), Segments::default()],
-        limits: vec![1, 4],
+        limits: vec![2, 4],
         registers: vec![Registers { completed: vec![0] }],
         session: 1,
         version: Some(runtime::VERSIONS.newest()),
@@ -5498,9 +5597,23 @@ fn room_positions_and_free_holds_respect_allocator_slab_fragmentation() {
     )
     .expect("scheduler builds");
 
-    // Arena is 4 MiB (two 2 MiB cells). Pin one 128 KiB small page in EACH 2 MiB cell and mark
-    // both fixed: raw free bytes = 4 MiB - 256 KiB = 3.75 MiB (> 2 MiB LARGE page!), yet ZERO
-    // 2 MiB contiguous cells are available in `Slabs`!
+    // 1. Empty multi-size-shape shared hybrid arena (8 MiB = four 2 MiB cells sharing BOTH
+    //    `SMALL = 128 KiB` appended KV and `LARGE = 2 MiB` overwritten state): MUST report true
+    //    non-zero capacity (`2 * LARGE` fixed = 4 MiB, leaving `4 MiB / 128 KiB = 32` blocks =
+    //    512 positions) rather than starving `LARGE` to 0 inside one `room_readonly` call.
+    assert_eq!(
+        sched.room_positions(0),
+        512,
+        "empty shared hybrid arena with two distinct page sizes must report true non-zero room"
+    );
+    assert!(
+        sched.free_holds(0, 16, true),
+        "empty shared hybrid arena must admit a request needing both overwritten and appended pages"
+    );
+
+    // 2. Fragmented arena: pin one 128 KiB small page in EACH of the four 2 MiB cells and mark
+    //    all four fixed: raw free bytes = 8 MiB - 512 KiB = 7.5 MiB (> 4 MiB for 2 LARGE pages),
+    //    yet ZERO 2 MiB contiguous cells remain available in `Slabs`!
     let pinned = vec![
         storage::runtime::Page {
             arena: 0,
@@ -5510,6 +5623,16 @@ fn room_positions_and_free_holds_respect_allocator_slab_fragmentation() {
         storage::runtime::Page {
             arena: 0,
             offset: LARGE,
+            bytes: SMALL,
+        },
+        storage::runtime::Page {
+            arena: 0,
+            offset: 2 * LARGE,
+            bytes: SMALL,
+        },
+        storage::runtime::Page {
+            arena: 0,
+            offset: 3 * LARGE,
             bytes: SMALL,
         },
     ];
@@ -5639,5 +5762,82 @@ fn live_shortage_bytes_tracks_waiting_demand_and_clears_when_satisfied() {
         sched.live_shortage_bytes(0),
         0,
         "live_shortage_bytes must drop immediately to 0 once demand is satisfied"
+    );
+}
+
+/// Verifies that when the same `step()` poll batch observes a stalled `SetTarget` `Resized`
+/// (`bytes >= current`) followed by a real progress event (`Completion::Evicted { keys: non-empty }`)
+/// in the same batch, the later progress clears the arena's stalled marker so `trigger_hold_shrink`
+/// still retries `SetTarget` for that arena.
+#[test]
+fn same_batch_evicted_progress_after_stalled_resize_still_triggers_hold_shrink() {
+    let (mut sched, mut pool, _out_rx) = make_dual_scheduler(4, 4);
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig {
+        block_size: std::num::NonZeroU32::new(16),
+        host_tier: false,
+        ..Default::default()
+    });
+    sched.groups[0]
+        .capacity
+        .functions
+        .insert("prefill".to_owned(), 16);
+    sched.groups[0]
+        .capacity
+        .functions
+        .insert("decode".to_owned(), 16);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Install a pending hold_shrink on arena 1 (`kv_ro`: currently 4 * PAGE, target 2 * PAGE).
+    sched.hold_shrink(1, 2 * PAGE);
+    let _ = drain_requests(&mut pool);
+
+    // Submit a `SetTarget` and an `Evict` through `pair`, then complete BOTH in the same poll
+    // batch: (1) stalled `Resized { bytes: 4 * PAGE }` first, (2) real `Evicted` progress second.
+    sched.pair.submit(Request::SetTarget {
+        arena: 1,
+        bytes: 2 * PAGE,
+    });
+    sched.pair.submit(Request::Evict {
+        keys: vec![storage::Key([0xAB; 32])],
+    });
+    sched.pair.flush(sched.executor.as_ref());
+    sched.pair.post().expect("post SetTarget and Evict");
+    let sent = drain_requests(&mut pool);
+    let resize_id = sent
+        .iter()
+        .find_map(|(id, req)| matches!(req, Request::SetTarget { arena: 1, .. }).then_some(*id))
+        .expect("SetTarget submitted");
+    let evict_id = sent
+        .iter()
+        .find_map(|(id, req)| matches!(req, Request::Evict { .. }).then_some(*id))
+        .expect("Evict submitted");
+
+    push_completion(
+        &mut pool,
+        resize_id,
+        Completion::Resized { bytes: 4 * PAGE },
+    );
+    push_completion(
+        &mut pool,
+        evict_id,
+        Completion::Evicted {
+            keys: vec![storage::Key([0xAB; 32])],
+        },
+    );
+
+    sched.lifecycle.paused = true;
+    sched.step();
+    let emitted = drain_requests(&mut pool);
+    assert!(
+        emitted.iter().any(|(_, req)| matches!(
+            req,
+            Request::SetTarget {
+                arena: 1,
+                bytes
+            } if *bytes == 2 * PAGE
+        )),
+        "Evicted progress after a same-batch stalled Resized must clear the stalled marker and \
+         retry SetTarget(1, 2*PAGE): {emitted:?}"
     );
 }

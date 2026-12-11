@@ -342,6 +342,9 @@ impl Scheduler {
                 let Some(tail) = self.blocks.cloning.remove(&copy.0) else {
                     return;
                 };
+                // Releasing the clone's read lock on the source page lets any deferred eviction
+                // of that key proceed now.
+                self.evict_kept();
                 let failed = (*completion != Completion::Cloned)
                     .then(|| format!("the copy of the request's tail ended {completion:?}"));
                 (tail, false, false, failed)
