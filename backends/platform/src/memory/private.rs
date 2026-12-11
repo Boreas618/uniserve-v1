@@ -1572,10 +1572,17 @@ impl MeasuredWindow {
         match after_raw {
             Some(after) => {
                 let entry = &self._local.entry;
+                let serving_now = entry.serving_driver_delta.load(Ordering::Acquire);
                 let isolated_now = entry.isolated_driver_bytes.load(Ordering::Acquire);
                 let current = after.saturating_sub(isolated_now);
+                // Since `snap`, the raw driver bytes grew by what this operation allocated plus
+                // what other serving windows already recorded into `serving_driver_delta` and what
+                // isolated scopes settled: only the remainder is this operation's, so
+                // `Δserving_driver_delta + Δisolated_driver_bytes == Δraw_driver` holds and a
+                // concurrent isolated scope's own conservation never subtracts serving bytes twice.
                 let delta = match before {
                     Some(snap) => ((after as i128 - snap.raw_driver as i128)
+                        - (serving_now as i128 - snap.serving_driver_delta as i128)
                         - (isolated_now as i128 - snap.total_isolated as i128))
                         .clamp(i64::MIN as i128, i64::MAX as i128)
                         as i64,
@@ -1635,10 +1642,12 @@ impl MeasuredWindow {
     /// the exact conservation delta since `before` (captured via [`snapshot_driver`] before an
     /// out-of-window collective or reclaim operation).
     ///
-    /// Inside an isolated [`PrivateScope`], computes:
+    /// Both inside an isolated [`PrivateScope`] and for live serving, the operation's own delta is
     /// `net_delta = (after_raw - before.raw_driver) - (serving_delta_now - before.serving_driver_delta) - (total_isolated_now - before.total_isolated)`
     /// so pre-existing unsettled serving memory, concurrent serving allocations/settles, sibling
-    /// isolated scopes, and nested windows all cancel out cleanly with zero double-counting.
+    /// isolated scopes, and nested windows all cancel out cleanly with zero double-counting. Live
+    /// serving records `net_delta` into `serving_driver_delta` and settles
+    /// `raw_driver - isolated_driver_bytes`; an isolated scope settles `prior_bytes + net_delta`.
     pub fn settle_observed_since(self, before: Option<DriverSnapshot>) -> Result<(u64, i64)> {
         let _ = crate::reclaim::flush();
         flush_releases();
@@ -2444,5 +2453,111 @@ mod tests {
             entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
             0
         );
+    }
+
+    /// A live serving out-of-window operation settled since a snapshot that a concurrent serving
+    /// `MeasuredWindow` grew past attributes only its own bytes, so
+    /// `Δserving_driver_delta + Δisolated_driver_bytes == Δraw_driver` holds and an isolated
+    /// scope settling since an earlier snapshot keeps exactly its own bytes.
+    #[test]
+    fn serving_settle_since_subtracts_concurrent_serving_windows_and_conserves_driver_bytes() {
+        const MIB: u64 = 1024 * 1024;
+        let test_scope = TestDeviceScope::new();
+        let _test_entered = test_scope.enter();
+        let dev = DeviceId(0);
+        let serving_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
+        let sanitizer_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
+        let _serving_reg = register(
+            dev,
+            Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
+        )
+        .unwrap();
+        set_process_bytes(dev, 1_000 * MIB);
+        let mut raw_driver = 1_000 * MIB;
+
+        // An isolated sanitizer scope holds 80 MiB settled in its own window.
+        let scope = PrivateScope::new();
+        {
+            let _entered = scope.enter();
+            let _reg = register(
+                dev,
+                Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+            )
+            .unwrap();
+            let window =
+                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, Some(raw_driver))
+                    .unwrap();
+            raw_driver += 80 * MIB;
+            let (settled, _) = window.settle_observed_with(Some(raw_driver)).unwrap();
+            assert_eq!(settled, 80 * MIB);
+        }
+
+        // Both an out-of-window serving operation (`Communicator::init_nccl` of a new epoch) and
+        // an out-of-window sanitizer operation snapshot the device before anything below.
+        let serving_snap = snapshot_driver_for_test(dev, raw_driver);
+        let sanitizer_snap = snapshot_driver_for_test(dev, raw_driver);
+        let serving_before = entry_for(dev).serving_driver_delta.load(Ordering::Acquire);
+        let isolated_before = entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
+        let raw_before = raw_driver;
+
+        // A concurrent serving window (a cold bucket's graph capture) grows by 100 MiB.
+        {
+            let before = raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
+            let window = MeasuredWindow::enter_for_test(
+                dev,
+                StorageTag::Process,
+                process_bytes(dev),
+                Some(before),
+            )
+            .unwrap();
+            raw_driver += 100 * MIB;
+            let after = raw_driver - entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire);
+            let (_, delta) = window.settle_observed_with(Some(after)).unwrap();
+            assert_eq!(delta, (100 * MIB) as i64);
+        }
+
+        // The out-of-window serving operation allocates 200 MiB and settles since its snapshot:
+        // only its own 200 MiB is its delta, not the window's 100 MiB again.
+        raw_driver += 200 * MIB;
+        {
+            let window =
+                MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, Some(raw_driver))
+                    .unwrap();
+            let (settled, delta) = window
+                .settle_observed_since_with(Some(serving_snap), Some(raw_driver))
+                .unwrap();
+            assert_eq!(delta, (200 * MIB) as i64);
+            assert_eq!(settled, raw_driver - 80 * MIB);
+        }
+        let serving_grown =
+            entry_for(dev).serving_driver_delta.load(Ordering::Acquire) - serving_before;
+        let isolated_grown =
+            entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire) - isolated_before;
+        assert_eq!(serving_grown, (300 * MIB) as i64);
+        assert_eq!(
+            serving_grown + isolated_grown as i64,
+            (raw_driver - raw_before) as i64,
+            "serving and isolated growth must account for every raw driver byte exactly once"
+        );
+
+        // The sanitizer's out-of-window operation allocated nothing of its own: it settles since
+        // its snapshot to exactly its 80 MiB, not 80 - 100 MiB saturated to zero.
+        {
+            let _entered = scope.enter();
+            let _reg = register(
+                dev,
+                Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+            )
+            .unwrap();
+            let window =
+                MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, Some(raw_driver))
+                    .unwrap();
+            let (settled, net_delta) = window
+                .settle_observed_since_with(Some(sanitizer_snap), Some(raw_driver))
+                .unwrap();
+            assert_eq!(net_delta, 0);
+            assert_eq!(settled, 80 * MIB);
+            assert_eq!(scope.driver_bytes(dev), 80 * MIB);
+        }
     }
 }

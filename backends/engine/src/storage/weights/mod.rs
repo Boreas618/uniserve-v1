@@ -400,14 +400,20 @@ impl WeightStore {
     /// so dropping the borrower never unregisters the serving store's `DeviceBufferRegistry` entry.
     ///
     /// Registers `(cancel, stream_scope)` as a rebind watcher on every source store that supplied
-    /// at least one mapping so [`Self::rebind`] cancels and quiesces borrowers before remapping a
-    /// shared VA in place. Returns the total number of distinct weight mappings seeded.
+    /// at least one mapping so [`Self::rebind`] cancels the borrower, holds off its launches
+    /// ([`crate::process::control::host::RemapGate`]) and quiesces its streams before remapping a
+    /// shared VA in place. A borrower without both a cancel signal and a stream scope could not be
+    /// held off or drained, so it shares nothing and maps its own copies. Returns the total number
+    /// of distinct weight mappings seeded.
     pub(crate) fn seed_from_serving(
         &self,
         sources: &[Arc<Self>],
         cancel: Option<&Arc<crate::process::control::host::CancelSignal>>,
         stream_scope: Option<platform::StreamScope>,
     ) -> usize {
+        let (Some(cancel), Some(stream_scope)) = (cancel, stream_scope) else {
+            return 0;
+        };
         let mut seeded = 0_usize;
         for source in sources {
             if std::ptr::eq(self, source.as_ref())
@@ -435,12 +441,10 @@ impl WeightStore {
                         )
                     })
                     .collect();
-                if !items.is_empty()
-                    && let Some(signal) = cancel
-                {
+                if !items.is_empty() {
                     src_state
                         .rebind_watchers
-                        .push((Arc::downgrade(signal), stream_scope.clone()));
+                        .push((Arc::downgrade(cancel), Some(stream_scope.clone())));
                 }
                 items
             };
@@ -970,10 +974,11 @@ impl WeightStore {
             (planned, watchers)
         };
 
-        // Cancel and quiesce any live colocated read-only borrower (such as an in-process
-        // sanitizer sharing these mappings) strictly BEFORE `Storage::rebind` unmaps and remaps
-        // any target VA in place.
-        notify_rebind_watchers(watchers, self.device);
+        // Cancel every live colocated read-only borrower (such as an in-process sanitizer sharing
+        // these mappings), admit none of its launches and drain those already admitted, then
+        // quiesce its streams strictly BEFORE `Storage::rebind` unmaps and remaps any target VA
+        // in place. The permits hold its launches off until every address is mapped again.
+        let remapping = notify_rebind_watchers(watchers, self.device);
 
         let mut rebound = Vec::with_capacity(planned.len());
         let mut released = BTreeSet::new();
@@ -1001,6 +1006,8 @@ impl WeightStore {
             rebound.push((replacement_key, mapping));
             released.insert(serving_key);
         }
+        // Every target address is mapped again: borrowers may submit once more.
+        drop(remapping);
 
         let superseded = {
             let mut state = lock(&self.state);
@@ -1249,21 +1256,27 @@ impl RetainedWeights for WeightStore {
 #[cfg(test)]
 mod tests;
 
-/// Cancels and quiesces every live colocated read-only borrower registered on a serving
-/// [`WeightStore`] before an in-place `Storage::rebind` unmaps and remaps target virtual addresses.
+/// Cancels every live colocated read-only borrower registered on a serving [`WeightStore`],
+/// starts a remap on its [`RemapGate`](crate::process::control::host::RemapGate) (admitting no
+/// new borrower launch and waiting for admitted ones to finish submitting), and quiesces its
+/// stream scope on `device`, before an in-place `Storage::rebind` unmaps and remaps target virtual
+/// addresses. The caller holds the returned permits until every address is mapped again.
 fn notify_rebind_watchers(
     watchers: Vec<(
         Weak<crate::process::control::host::CancelSignal>,
         Option<platform::StreamScope>,
     )>,
     device: DeviceId,
-) {
+) -> Vec<crate::process::control::host::RemapPermit> {
+    let mut remapping = Vec::with_capacity(watchers.len());
     for (weak_cancel, scope) in watchers {
         if let Some(cancel) = weak_cancel.upgrade() {
             cancel.trigger();
+            remapping.push(cancel.remap_gate().remap());
             if let Some(scope) = scope {
                 let _ = scope.quiesce(device);
             }
         }
     }
+    remapping
 }

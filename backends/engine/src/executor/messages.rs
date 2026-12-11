@@ -94,9 +94,11 @@ pub(crate) enum MainProcessRequest {
         reason: Option<String>,
     },
     /// Enqueues a hardware-ordered sanitizer slot across `groups` on this peer host. Every
-    /// participating local worker performs a `< 1us` non-blocking Phase-1 readiness check in this
-    /// process's `SanitizerSlotRegistry`, reports [`MainProcessResponse::BatchPrepared`], and
-    /// waits for [`Self::ReleaseSanitizerSlot`] before fencing and launching `token`.
+    /// participating local worker classifies itself in this process's `SanitizerSlotRegistry`
+    /// with a `< 1us` non-blocking lookup, reports [`MainProcessResponse::BatchPrepared`], and
+    /// waits for [`Self::ReleaseSanitizerSlot`]; then a worker whose device the sanitizer runs on
+    /// fences and launches `token`, while one whose device it does not run on (a group wider than
+    /// the sanitizer, or a host it does not span) serves on without action.
     SanitizerSlot { groups: Vec<GroupId>, token: u64 },
     /// Releases (`proceed == true`) or aborts (`proceed == false`) a previously submitted
     /// [`Self::SanitizerSlot`] across all participating workers on this peer host. Carries no

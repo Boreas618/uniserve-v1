@@ -188,7 +188,8 @@ impl StepSync {
         if self.cancel.is_cancelled() {
             bail!("sanitizer replay cancelled");
         }
-        let action = SanitizerSlotAction::new(stream, mode, launch);
+        let action = SanitizerSlotAction::new(stream, mode, launch)
+            .guarded_by(Arc::clone(self.cancel.remap_gate()));
         let (my_round, my_index, staged) = {
             let mut state = service::lock(&self.state);
             if let Some(reason) = &state.aborted {
