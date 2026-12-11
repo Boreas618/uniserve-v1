@@ -146,6 +146,7 @@ impl CudaCopyBackend {
             return Ok(ctx.clone());
         }
         let ctx = PrimaryContext::retain(device)?;
+        enable_peer_access_with_existing(device, &ctx, &contexts)?;
         contexts.insert(device, ctx.clone());
         Ok(ctx)
     }
@@ -378,29 +379,76 @@ impl CudaCopyBackend {
     }
 }
 
+/// Enables unidirectional peer access (`dst_dev -> src_dev`) when `dst_dev.can_access_peer(src_dev)`
+/// holds, ignoring `CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED`.
+fn enable_peer_access_pair(
+    drv: &crate::driver::Driver,
+    dst_dev: DeviceId,
+    dst_ctx: &PrimaryContext,
+    src_dev: DeviceId,
+    src_ctx: &PrimaryContext,
+) -> Result<()> {
+    if dst_dev == src_dev || !dst_dev.can_access_peer(src_dev)? {
+        return Ok(());
+    }
+    let _guard = dst_ctx.enter()?;
+    // SAFETY: `dst_ctx` is current on this thread and `src_ctx` is retained for the call.
+    let status = unsafe { drv.ctx_enable_peer_access(src_ctx.raw(), 0) };
+    if status != sys::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
+        drv.check(status, "cuCtxEnablePeerAccess")?;
+    }
+    Ok(())
+}
+
+/// Enables symmetric peer access (`cuCtxEnablePeerAccess`) between a newly retained `(device, ctx)`
+/// and every already-retained peer context in `existing`.
+fn enable_peer_access_with_existing(
+    device: DeviceId,
+    ctx: &PrimaryContext,
+    existing: &BTreeMap<DeviceId, PrimaryContext>,
+) -> Result<()> {
+    if existing.is_empty() {
+        return Ok(());
+    }
+    let drv = driver()?;
+    for (&peer_dev, peer_ctx) in existing {
+        enable_peer_access_pair(drv, device, ctx, peer_dev, peer_ctx)?;
+        enable_peer_access_pair(drv, peer_dev, peer_ctx, device, ctx)?;
+    }
+    Ok(())
+}
+
 /// Enables symmetric peer access (`cuCtxEnablePeerAccess`) once between every ordered pair of
 /// local devices that report `can_access_peer == true`.
 fn enable_local_peer_access(contexts: &BTreeMap<DeviceId, PrimaryContext>) -> Result<()> {
+    if contexts.len() < 2 {
+        return Ok(());
+    }
     let drv = driver()?;
     let entries: Vec<(DeviceId, &PrimaryContext)> =
         contexts.iter().map(|(&dev, ctx)| (dev, ctx)).collect();
     for &(dst_dev, dst_ctx) in &entries {
-        let _guard = dst_ctx.enter()?;
         for &(src_dev, src_ctx) in &entries {
-            if dst_dev == src_dev {
-                continue;
-            }
-            if !dst_dev.can_access_peer(src_dev)? {
-                continue;
-            }
-            // SAFETY: `dst_ctx` is current on this thread and `src_ctx` is retained for the call.
-            let status = unsafe { drv.ctx_enable_peer_access(src_ctx.raw(), 0) };
-            if status != sys::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
-                drv.check(status, "cuCtxEnablePeerAccess")?;
-            }
+            enable_peer_access_pair(drv, dst_dev, dst_ctx, src_dev, src_ctx)?;
         }
     }
     Ok(())
+}
+
+/// Deduplicates `config.devices` while rejecting empty device lists.
+fn normalize_cuda_devices(devices: &[DeviceId]) -> Result<Vec<DeviceId>> {
+    if devices.is_empty() {
+        return Err(crate::Error::invalid(
+            "CudaRuntime requires at least one CUDA device",
+        ));
+    }
+    let mut unique = Vec::with_capacity(devices.len());
+    for &device in devices {
+        if !unique.contains(&device) {
+            unique.push(device);
+        }
+    }
+    Ok(unique)
 }
 
 /// Resident single-process CUDA backend implementing [`DeviceRuntime`].
@@ -417,16 +465,17 @@ impl CudaRuntime {
     /// Opens a resident CUDA runtime over `config.devices`, retaining every device's primary
     /// context for the runtime's lifetime, enabling local peer-to-peer access across reachable
     /// device pairs, and pre-allocating any configured coarse slabs.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`crate::Error::InvalidArgument`] when `config.devices` is empty, or if
+    /// primary-context retention, peer-access enablement, or slab preallocation fails.
     pub fn open(config: &RuntimeConfig) -> Result<Self> {
-        let mut devices = Vec::with_capacity(config.devices.len());
+        let devices = normalize_cuda_devices(&config.devices)?;
         let mut contexts = BTreeMap::new();
-        for &device in &config.devices {
-            if contexts.contains_key(&device) {
-                continue;
-            }
+        for &device in &devices {
             let ctx = PrimaryContext::retain(device)?;
             contexts.insert(device, ctx);
-            devices.push(device);
         }
         enable_local_peer_access(&contexts)?;
         let contexts = Arc::new(Mutex::new(contexts));
@@ -438,6 +487,29 @@ impl CudaRuntime {
 
         let copies = CopyEngine::cuda(Arc::clone(&contexts));
 
+        Ok(Self {
+            devices,
+            contexts,
+            slabs,
+            copies,
+            latched_fault: Mutex::new(None),
+            shut_down: AtomicBool::new(false),
+        })
+    }
+
+    /// Opens a resident CUDA runtime over `config.devices` without eagerly retaining primary
+    /// contexts during startup (used when an earlier epoch fills the GPU before Storage Server
+    /// reclaim runs).
+    ///
+    /// Unlike the removed empty-device-list fallback, `config.devices` must be non-empty: every
+    /// device remains tracked in [`DeviceRuntime::devices`], every lazily retained context enables
+    /// symmetric P2P access with already-retained peers, and [`DeviceRuntime::ensure_peer_access`]
+    /// enables P2P across every configured device once reclaim frees room.
+    pub fn open_deferred(config: &RuntimeConfig) -> Result<Self> {
+        let devices = normalize_cuda_devices(&config.devices)?;
+        let contexts = Arc::new(Mutex::new(BTreeMap::new()));
+        let slabs = SlabPool::cuda(config.slab_bytes);
+        let copies = CopyEngine::cuda(Arc::clone(&contexts));
         Ok(Self {
             devices,
             contexts,
@@ -504,6 +576,16 @@ impl DeviceRuntime for CudaRuntime {
         &self.copies
     }
 
+    fn ensure_peer_access(&self) -> Result<()> {
+        let mut contexts = lock(&self.contexts);
+        for &device in &self.devices {
+            if let std::collections::btree_map::Entry::Vacant(slot) = contexts.entry(device) {
+                slot.insert(PrimaryContext::retain(device)?);
+            }
+        }
+        enable_local_peer_access(&contexts)
+    }
+
     fn shutdown(&self) -> Result<()> {
         if self.shut_down.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -518,5 +600,35 @@ impl DeviceRuntime for CudaRuntime {
         let _ = reclaim::discard();
         // SAFETY: forwarded from caller's contract that no active slot or device thread remains.
         unsafe { PrimaryContext::reset_all() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda_runtime_rejects_empty_device_list_for_eager_and_deferred_open() {
+        let empty = RuntimeConfig::default();
+        assert!(matches!(
+            CudaRuntime::open(&empty),
+            Err(crate::Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            CudaRuntime::open_deferred(&empty),
+            Err(crate::Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn deferred_cuda_runtime_preserves_deduplicated_devices_without_empty_fallback() {
+        let config = RuntimeConfig {
+            devices: vec![DeviceId(0), DeviceId(2), DeviceId(0), DeviceId(1)],
+            slab_bytes: None,
+            preallocate_bytes: Vec::new(),
+        };
+        let rt = CudaRuntime::open_deferred(&config).expect("open deferred CUDA runtime");
+        assert_eq!(rt.devices(), &[DeviceId(0), DeviceId(2), DeviceId(1)]);
+        assert_eq!(rt.kind(), DeviceKind::Cuda);
     }
 }

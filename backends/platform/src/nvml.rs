@@ -401,20 +401,7 @@ impl Nvml {
     pub fn process_storage(&self, device: DeviceId) -> Result<u64> {
         let handle = self.device(device)?;
         let processes = self.processes(self.api.compute_processes, handle)?;
-        let pid = std::process::id();
-
-        let usage: Vec<u64> = processes
-            .iter()
-            .filter(|process| process.pid == pid)
-            .map(|process| process.usedGpuMemory)
-            .collect();
-        if usage.is_empty() || usage.contains(&NVML_VALUE_NOT_AVAILABLE) {
-            return Err(Error::ProcessNotFound {
-                pid,
-                device: device.0,
-            });
-        }
-        Ok(usage.iter().sum())
+        resolve_process_usage(std::process::id(), device, &processes)
     }
 
     /// Whether the device `uuid` lists process `pid` as a compute or graphics
@@ -798,6 +785,33 @@ impl Drop for Nvml {
     }
 }
 
+/// Resolves this process's GPU memory usage from NVML running-process entries.
+///
+/// Returns [`Error::ProcessNotFound`] only when `pid` is genuinely absent from the device's
+/// compute-process list; when `pid` is present with `NVML_VALUE_NOT_AVAILABLE`, returns an
+/// explicit [`Error::Nvml`] so callers never mistake an unreadable driver counter for `0`.
+fn resolve_process_usage(pid: u32, device: DeviceId, processes: &[ProcessInfo]) -> Result<u64> {
+    let usage: Vec<u64> = processes
+        .iter()
+        .filter(|process| process.pid == pid)
+        .map(|process| process.usedGpuMemory)
+        .collect();
+    if usage.is_empty() {
+        return Err(Error::ProcessNotFound {
+            pid,
+            device: device.0,
+        });
+    }
+    if usage.contains(&NVML_VALUE_NOT_AVAILABLE) {
+        return Err(Error::Nvml {
+            call: "nvmlDeviceGetComputeRunningProcesses_v3",
+            code: sys::NVML_ERROR_NOT_SUPPORTED as i32,
+            message: "NVML reported NVML_VALUE_NOT_AVAILABLE for process GPU memory",
+        });
+    }
+    Ok(usage.iter().sum())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,5 +972,43 @@ mod tests {
         assert_eq!(locations[0].1.to_str().unwrap(), "0008:01:00.0");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_process_usage_rejects_unavailable_value_instead_of_reporting_process_not_found() {
+        let device = DeviceId(0);
+        assert!(matches!(
+            resolve_process_usage(42, device, &[]),
+            Err(Error::ProcessNotFound { pid: 42, device: 0 })
+        ));
+
+        let unavailable = [ProcessInfo {
+            pid: 42,
+            usedGpuMemory: NVML_VALUE_NOT_AVAILABLE,
+            ..ProcessInfo::default()
+        }];
+        assert!(matches!(
+            resolve_process_usage(42, device, &unavailable),
+            Err(Error::Nvml { .. })
+        ));
+
+        let valid = [
+            ProcessInfo {
+                pid: 42,
+                usedGpuMemory: 128,
+                ..ProcessInfo::default()
+            },
+            ProcessInfo {
+                pid: 42,
+                usedGpuMemory: 256,
+                ..ProcessInfo::default()
+            },
+            ProcessInfo {
+                pid: 99,
+                usedGpuMemory: NVML_VALUE_NOT_AVAILABLE,
+                ..ProcessInfo::default()
+            },
+        ];
+        assert_eq!(resolve_process_usage(42, device, &valid).unwrap(), 384);
     }
 }

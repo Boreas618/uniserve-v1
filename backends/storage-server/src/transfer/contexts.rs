@@ -521,7 +521,12 @@ impl Slot {
                 // relative to NVML.
                 let _local = platform::private::lock_device_window(device);
                 let _ = platform::reclaim::flush();
-                let nvml_bytes = nvml.process_storage(device).unwrap_or(0);
+                let nvml_bytes = nvml.process_storage(device).map_err(|error| {
+                    (
+                        format!("measuring NVML process storage on {}: {error}", self.name()),
+                        false,
+                    )
+                })?;
                 let created_bytes = platform::created_bytes(device);
                 let private_bytes = platform::private::nvml_counted_bytes(device);
                 (
