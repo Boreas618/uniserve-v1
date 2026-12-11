@@ -30,7 +30,7 @@ pub(crate) async fn rename_at_commit(
     served: &std::sync::Mutex<Arc<str>>,
     name: Arc<str>,
 ) {
-    if updates.ended(number).await == Some(proto::admin::Phase::Committed) {
+    if updates.ended(number).await == Some(proto::admin::Stage::Committed) {
         rename(served, name);
     }
 }
@@ -43,7 +43,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use proto::admin::{NodeUsage, Phase, Unavailable, UpdateReport};
+use proto::admin::{NodeUsage, Stage, Unavailable, UpdateReport};
 use proto::request::Request;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -62,7 +62,7 @@ use crate::updates::{Transition, Updater};
 
 pub(crate) use self::prepare::stats_sink;
 pub use self::replica::AdapterSelection;
-pub(crate) use self::replica::{Adapter, EngineSnapshot, Replica};
+pub(crate) use self::replica::{Adapter, Replica};
 pub(crate) use self::replicas::{Quiescence, StatusChanges};
 pub(crate) use crate::updates::UpdateError;
 
@@ -184,13 +184,13 @@ impl Leader {
         })
     }
 
-    /// Watches the active update's `(number, phase)`.
-    pub(crate) fn update_watch(&self) -> watch::Receiver<Option<(u64, Phase)>> {
+    /// Watches the active update's `(number, stage)`.
+    pub(crate) fn update_watch(&self) -> watch::Receiver<Option<(u64, Stage)>> {
         self.updates.watch()
     }
 
-    /// Returns the phase of update `id` (in flight or recently ended).
-    pub(crate) fn update_phase(&self, id: u64) -> Option<Phase> {
+    /// Returns the stage of update `id` (in flight or recently ended).
+    pub(crate) fn update_phase(&self, id: u64) -> Option<Stage> {
         self.updates.phase_of(id)
     }
 
@@ -395,8 +395,15 @@ impl Leader {
         self.replicas.quiesce().await
     }
 
-    /// Captures each replica's engine state for a checkpoint or switchover.
-    pub(crate) fn engine_snapshot(&self) -> anyhow::Result<Vec<EngineSnapshot>> {
+    /// Captures each replica's snapshot and optional live client for a checkpoint or switchover.
+    pub(crate) fn engine_snapshot(
+        &self,
+    ) -> anyhow::Result<
+        Vec<(
+            crate::node::switchover::ReplicaSnapshot,
+            Option<Arc<EngineClient>>,
+        )>,
+    > {
         if let Some((number, phase)) = self.updates.in_flight() {
             anyhow::bail!(
                 "update {number} is {}: the daemon's exec waits until the update ends",

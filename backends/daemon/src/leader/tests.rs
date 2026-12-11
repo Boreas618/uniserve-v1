@@ -526,11 +526,11 @@ async fn an_engine_lost_after_a_rollback_was_decided_starts_only_in_the_image_th
         || {
             replica
                 .engine_snapshot()
-                .is_ok_and(|snapshot| snapshot.relaunch)
+                .is_ok_and(|(snapshot, _)| snapshot.relaunch)
         },
     )
     .await;
-    let snapshot = replica.engine_snapshot().unwrap();
+    let (snapshot, _) = replica.engine_snapshot().unwrap();
     assert_eq!(snapshot.engine, 0, "the exec checkpoints no engine");
     assert!(
         supervision.spawns().is_empty(),
@@ -544,7 +544,7 @@ async fn an_engine_lost_after_a_rollback_was_decided_starts_only_in_the_image_th
     })
     .await;
     assert!(
-        !replica.engine_snapshot().unwrap().relaunch,
+        !replica.engine_snapshot().unwrap().0.relaunch,
         "the relaunch was taken here"
     );
 }

@@ -15,13 +15,17 @@ use crate::observation::record::Recorder;
 use crate::updates::Updater;
 use crate::updates::observe::{Observer, span as observe_span};
 
-/// The checkpoint/switchover formats this build writes and reads. Format 7 requires explicit GPU
-/// retention records (`GpusSnapshot::retention`), required member node leases (removing the
-/// lease-less member compatibility branch), explicit `PreviousSnapshot` rollback build tags,
-/// direct `Stopping` serialization, canonical `storage::Claimant` and `hlse_core::updater::Scope`
-/// types, and typed `proto::process::RetireReason` drain state on process snapshots. A daemon of
-/// format 6 or earlier cannot cross directly into this format: a node enters format 7 by a fresh
-/// start.
+/// The checkpoint/switchover formats this build writes and reads. Format 7 carries CRIU-style
+/// [`service::Checkpointable`] snapshots with explicit [`service::FdTable`] descriptor slot
+/// indices, explicit GPU retention records (`GpusSnapshot::retention`), required member node
+/// leases (removing the lease-less member compatibility branch), explicit `PreviousSnapshot`
+/// rollback build tags, direct `Stopping` and [`PendingStop`] stop serialization, canonical
+/// `storage::Claimant` and `hlse_core::updater::Scope` types, typed `proto::process::RetireReason`
+/// drain state, unified [`service::HandoverReply`]/[`JobSnapshot`]/[`ReplicaSnapshot`] records,
+/// direct [`Next`] pending actions, and daemon-owned [`proto::config::PolicyState`] soft states
+/// across all `hlse::Checkpointable` policy interfaces under a supervisor shell
+/// (`service::shell`). A daemon of format 6 or earlier cannot cross directly into this format: a
+/// node enters format 7 by a fresh start.
 pub(crate) const FORMATS: service::Versions = service::Versions::new(7, 7);
 
 /// Wire payload sent from the old leader to the target member during a planned leader switchover
@@ -39,7 +43,7 @@ pub(crate) struct SwitchoverPayload {
     /// Exported revisions directory including the converging `revision`.
     pub(crate) revisions: crate::package::revision::ExportedRevisions,
     /// Serving replicas and their worlds (`(host, engine_id)` pairs).
-    pub(crate) replicas: Vec<SwitchoverReplica>,
+    pub(crate) replicas: Vec<ReplicaSnapshot>,
     pub(crate) adapters: std::collections::BTreeMap<String, Adapter>,
     pub(crate) admissions_paused: bool,
     /// Polled background jobs carried across the host move (`Handover.tla`).
@@ -54,25 +58,11 @@ pub(crate) struct SwitchoverPayload {
     /// Every launch the old leader's updater knows (`Updater::launch_records`), so the new
     /// leader's retention of a closed epoch still proves the engines the old leader saw end.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) launches: Vec<crate::supervision::processes::LaunchRecord>,
+    pub(crate) launches: Vec<crate::supervision::processes::Launch>,
     /// Daemon-owned [`hlse::Checkpointable`] soft states across all four policy interfaces
     /// (`Schedule`, `Allocator`, `KvConnector`, `Controller`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) policy_states: Vec<proto::config::PolicyState>,
-}
-
-/// One replica's state inside [`SwitchoverPayload`].
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct SwitchoverReplica {
-    pub(crate) engine: u64,
-    pub(crate) next_engine: u64,
-    pub(crate) processes: Vec<(String, u64)>,
-    pub(crate) served: proto::config::EngineArgs,
-    pub(crate) config: String,
-    pub(crate) paused: bool,
-    pub(crate) asleep: bool,
-    pub(crate) sleep_paused: bool,
-    pub(crate) unavailable: Vec<proto::admin::Unavailable>,
 }
 
 /// Encodes a [`SwitchoverPayload`] as MessagePack bytes.
@@ -133,7 +123,7 @@ pub(crate) fn decode_and_validate_switchover(
 /// committed new leader: any engine that did not attach is left `None` for automatic recovery).
 pub(crate) async fn adopt_switchover_replicas(
     control: &Arc<EngineControl>,
-    replicas: Vec<SwitchoverReplica>,
+    replicas: Vec<ReplicaSnapshot>,
     config: &Config,
     recorder: &Recorder,
     timeout: std::time::Duration,
@@ -197,16 +187,8 @@ pub(crate) async fn adopt_switchover_replicas(
                             snapshot: ReplicaSnapshot {
                                 control: None,
                                 peer_controls: Vec::new(),
-                                engine: replica.engine,
-                                next_engine: replica.next_engine,
-                                processes: replica.processes,
-                                served: replica.served,
-                                config: replica.config,
-                                paused: replica.paused,
-                                asleep: replica.asleep,
-                                sleep_paused: replica.sleep_paused,
-                                unavailable: replica.unavailable,
                                 relaunch: false,
+                                ..replica
                             },
                             options,
                             served,
@@ -353,29 +335,32 @@ pub(crate) fn build_adopted_leader(
     Ok(leader)
 }
 
+/// One replica's serialized snapshot shared across in-place daemon exec and planned leader
+/// switchover (during cross-host switchover, `control` and `peer_controls` are empty).
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct ReplicaSnapshot {
-    /// The scheduler engine's control connection snapshot.
-    pub(super) control: Option<service::ConnectionSnapshot>,
+pub(crate) struct ReplicaSnapshot {
+    /// The scheduler engine's control connection snapshot (`None` on cross-host switchover).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) control: Option<service::ConnectionSnapshot>,
     /// The control connections of the world's other engines, in the order of `processes` after
     /// the scheduler's. A peer's process lives under its own connection (the member that runs it
     /// ends it when that connection closes), so an exec checkpoints each alongside the scheduler's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) peer_controls: Vec<Option<service::ConnectionSnapshot>>,
+    pub(crate) engine: u64,
+    pub(crate) next_engine: u64,
     #[serde(default)]
-    pub(super) peer_controls: Vec<Option<service::ConnectionSnapshot>>,
-    pub(super) engine: u64,
-    pub(super) next_engine: u64,
-    #[serde(default)]
-    pub(super) processes: Vec<(String, u64)>,
-    pub(super) served: proto::config::EngineArgs,
-    pub(super) config: String,
-    pub(super) paused: bool,
-    pub(super) asleep: bool,
-    pub(super) sleep_paused: bool,
-    pub(super) unavailable: Vec<proto::admin::Unavailable>,
+    pub(crate) processes: Vec<(String, u64)>,
+    pub(crate) served: proto::config::EngineArgs,
+    pub(crate) config: String,
+    pub(crate) paused: bool,
+    pub(crate) asleep: bool,
+    pub(crate) sleep_paused: bool,
+    pub(crate) unavailable: Vec<proto::admin::Unavailable>,
     /// The replica's engine was lost, its end proven, after the previous image decided a
-    /// rollback, which left its start to this image (`EngineSnapshot::relaunch`).
+    /// rollback, which left its start to this image.
     #[serde(default)]
-    pub(super) relaunch: bool,
+    pub(crate) relaunch: bool,
 }
 
 pub(super) fn replica_options(printed: &str, daemon: &Config) -> anyhow::Result<Config> {
@@ -546,7 +531,7 @@ pub(super) fn adopted_epoch(
     (engine, interface, build): (u64, Option<u32>, Option<&str>),
     pid: Option<u32>,
     (options, served): (&Config, &proto::config::EngineConfig),
-) -> anyhow::Result<(crate::epoch::EpochRecord, proto::admin::ManagedProcess)> {
+) -> anyhow::Result<(proto::admin::EpochStatus, proto::admin::ManagedProcess)> {
     let mut deployment = crate::epoch::Epoch::of(options.clone())?;
     if let Some(build) = build {
         build.clone_into(&mut deployment.engine.executable);
@@ -559,10 +544,11 @@ pub(super) fn adopted_epoch(
             .speculative
             .resolve_drafter(drafter.to_path_buf());
     }
-    let record = crate::epoch::EpochRecord {
-        config: deployment.engine.clone(),
+    let record = proto::admin::EpochStatus {
+        epoch,
+        engine_config: deployment.engine.clone(),
         previous: None,
-        status: proto::admin::EpochState::Serving,
+        status: hlse_core::updater::EpochStatus::Serving,
         generation: None,
     };
     let process = proto::admin::ManagedProcess {

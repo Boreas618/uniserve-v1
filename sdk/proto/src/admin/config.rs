@@ -110,23 +110,11 @@ pub struct EpochStatus {
     pub engine_config: crate::config::EngineConfig,
     /// The generation the epoch's own engines numbered the modules they execute with.
     pub generation: Option<u64>,
-    pub status: EpochState,
-}
-
-/// Where an epoch is in its life.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EpochState {
-    /// Its engines start beside the serving epoch's, map external state
-    /// read-only and park.
-    Preparing,
-    /// Its engines serve requests.
-    Serving,
-    /// Its engines serve while what they replaced is kept for a rollback:
-    /// the previous epoch, or the previous generation of this one.
-    Trial,
-    /// Its engines exited and its storage was retired.
-    Released,
+    pub status: hlse_core::updater::EpochStatus,
+    /// The build configuration a generation's trial keeps as the previous generation's: a
+    /// rollback returns to it, and a commit drops it. Never serialized on the admin wire.
+    #[serde(skip)]
+    pub previous: Option<crate::config::EngineConfig>,
 }
 
 /// One engine process a node's daemon manages, as its `process` events state it.
@@ -228,5 +216,27 @@ mod tests {
                 process
             );
         }
+    }
+
+    /// Core `EpochStatus` serializes as snake_case on the wire, and `EpochStatus::previous` is
+    /// skipped from wire serialization.
+    #[test]
+    fn epoch_status_wire_omits_previous_and_uses_snake_case() {
+        let mut status = EpochStatus {
+            epoch: 3,
+            engine_config: crate::config::sample_engine(),
+            generation: Some(2),
+            status: hlse_core::updater::EpochStatus::Trial,
+            previous: Some(crate::config::sample_engine()),
+        };
+        let encoded = serde_json::to_value(&status).unwrap();
+        assert_eq!(encoded["status"], "trial");
+        assert!(encoded.get("previous").is_none());
+
+        status.previous = None;
+        assert_eq!(
+            serde_json::from_value::<EpochStatus>(encoded).unwrap(),
+            status
+        );
     }
 }

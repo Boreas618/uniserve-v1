@@ -31,7 +31,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use proto::admin::Phase;
+use proto::admin::Stage;
 use proto::request::wire;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -160,7 +160,7 @@ pub(crate) async fn run(
 
         let judged = match in_flight {
             None => None,
-            Some((number, Phase::Trial)) => {
+            Some((number, Stage::Trial)) => {
                 match updater.sample_trial(number, leader.recorder().requests().counts()) {
                     Some(sample) => Some((number, sample)),
                     // The trial has not begun yet: `begin_trial` notifies `phases`.
@@ -172,7 +172,7 @@ pub(crate) async fn run(
             }
             // Preparing: the serving side serves unchanged, and the controllers are called with
             // its options, as when no update is in flight.
-            Some((_, Phase::Preparing)) => None,
+            Some((_, Stage::Preparing)) => None,
             // Switching/Committed/etc.: wait event-driven on `phases` until the trial or idle.
             Some(_) => {
                 due = None;

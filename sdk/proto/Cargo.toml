@@ -34,6 +34,8 @@ toml.workspace = true
 # The vocabulary a video model states its pipeline and its requests in, which the configuration
 # (`config::Partition`) and the request interface (`video::Layout`) carry.
 hlse.workspace = true
+# Core verified updater lifecycle enums (`Stage`, `EpochStatus`) used directly in admin reports.
+hlse-core = { workspace = true, features = ["serde"] }
 
 [build-dependencies]
 prost-build.workspace = true

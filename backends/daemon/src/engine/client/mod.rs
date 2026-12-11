@@ -474,13 +474,15 @@ impl Shared {
                 "the engine's connection refused the command: {error}"
             ));
         }
-        // The reader marks the engine closed before it drops the responses it holds, so a responder
-        // registered after that finds the mark here and no reader ever drops it.
+        // The reader marks the engine closed before it drains `self.responses`. Only fail early if
+        // our entry is still sitting unclaimed in `self.responses`; if the reader already removed
+        // it (either to deliver `Operated` or to drop it on EOF), `response.await` carries the
+        // authoritative result without discarding an already-received reply.
         if matches!(
             *self.state.borrow(),
             EngineState::Stopped | EngineState::Failed(_)
-        ) {
-            lock(&self.responses).remove(&id);
+        ) && lock(&self.responses).remove(&id).is_some()
+        {
             return Err("the engine ended before it responded".to_owned());
         }
         response

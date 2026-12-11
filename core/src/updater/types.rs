@@ -11,6 +11,8 @@ verus! {
 
 /// Where an update stands in its lifecycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
 pub enum Stage {
     Preparing,
     Switching,
@@ -55,6 +57,8 @@ impl Stage {
 
 /// Lifecycle state of an epoch record (`Updater.tla` `recs[e].status`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
 pub enum EpochStatus {
     Preparing,
     Serving,
@@ -1022,6 +1026,12 @@ impl Default for Updater {
 
 
 } // verus!
+
+impl fmt::Display for Stage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
 
 /// Complete convergence-model view of the active update (`Updater.tla` record `u`).
 #[derive(Clone, Debug, PartialEq, Eq)]
