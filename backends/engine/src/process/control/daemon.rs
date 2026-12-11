@@ -664,7 +664,7 @@ mod tests {
     fn attach_process_greets_new_leader_without_reclaiming_storage() {
         let listener = Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.endpoint().to_string();
-        let agreed = proto::Version(proto::HANDOVER);
+        let agreed = proto::Version(proto::EPOCH_SLOTS);
 
         let server = std::thread::spawn(move || {
             let mut conn = loop {
@@ -677,8 +677,8 @@ mod tests {
                 );
             };
             let hello: proto::process::Hello = next(&mut conn).unwrap();
-            assert_eq!(hello.oldest, proto::HANDOVER);
-            assert_eq!(hello.newest, proto::HANDOVER);
+            assert_eq!(hello.oldest, proto::EPOCH_SLOTS);
+            assert_eq!(hello.newest, proto::EPOCH_SLOTS);
             match hello.peer {
                 Some(proto::process::hello::Peer::Engine(engine)) => {
                     assert_eq!(engine.deployment, "dep");
@@ -691,7 +691,7 @@ mod tests {
                 build: proto::BUILD.to_owned(),
                 nodes: Vec::new(),
                 refusal: None,
-                version: proto::HANDOVER,
+                version: proto::EPOCH_SLOTS,
                 lease_ms: 0,
                 handover_status: None,
             })

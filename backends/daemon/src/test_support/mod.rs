@@ -290,7 +290,7 @@ pub(crate) fn scripted_client(
 }
 
 /// A client of a serving engine of epoch `epoch` driven by `script`, which states the request's
-/// events in the units an engine writes each step's events in ([`proto::STEP_EVENTS`]): each
+/// events in the units an engine writes each step's events in: each
 /// inner list is one frame, which the daemon reads as one step (`EventStream::same_step`).
 pub(crate) fn scripted_steps_client(
     epoch: u64,

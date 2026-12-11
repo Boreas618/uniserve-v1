@@ -366,16 +366,6 @@ pub exec const VERSIONS: Versions
     }
 }
 
-/// The first version of the buffer-pool runtime interface whose completions include
-/// [`Completion::Fixed`]. A session agreed on an older version is never written one: its
-/// engine's decoder refuses the variant, and its allocator has no way to be told fixity.
-pub const FIXED_SINCE: u32 = 17;
-
-/// The first version of the buffer-pool runtime interface whose [`Completion::Upcall`] wire
-/// encoding supports an explicit target `arena` tag (variant 32) for routing upcalls between
-/// separate per-ledger allocators on a single queue pair.
-pub const ARENA_UPCALL_SINCE: u32 = 20;
-
 /// Error decoding a queue-pair wire record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WireError(pub String);

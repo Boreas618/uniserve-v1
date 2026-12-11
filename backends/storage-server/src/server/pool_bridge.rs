@@ -587,10 +587,9 @@ impl Server {
     /// Returns whether local import `spans` between `lender_head` and `dst_head` can run directly
     /// inside their shared `hlse engine` OS process via [`Event::LocalCopy`] instead of the
     /// Transfer Server: both heads must be local Unix clients sharing one OS PID, `dst_head` must
-    /// speak [`::storage::protocol::LOCAL_COPY_VERSION`], `dst_head` must have explicitly opted
-    /// into handling `Event::LocalCopy` via [`::storage::protocol::Request::SetLocalCopy`] (so
-    /// plain heads without an active event watcher loop never hang), and every span must be a
-    /// device-to-device tensor copy.
+    /// have explicitly opted into handling `Event::LocalCopy` via
+    /// [`::storage::protocol::Request::SetLocalCopy`] (so plain heads without an active event
+    /// watcher loop never hang), and every span must be a device-to-device tensor copy.
     pub(super) fn can_delegate_local_copy(
         &self,
         dst_head: ClientId,
@@ -609,7 +608,6 @@ impl Server {
         if dst.pidfd.is_none()
             || lender.pidfd.is_none()
             || dst.pid != lender.pid
-            || dst.version < ::storage::protocol::LOCAL_COPY_VERSION
             || !dst.local_copy_enabled
         {
             return false;

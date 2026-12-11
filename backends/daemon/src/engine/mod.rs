@@ -250,17 +250,23 @@ mod tests {
 
         let low = proto::ENGINE_INTERFACE.oldest();
         let high = proto::ENGINE_INTERFACE.newest();
-        let narrowed = ::service::Versions::new(low, low + 2);
-        let guard_a = a.narrow(narrowed);
-        assert_eq!(a.current(), narrowed);
+        assert!(
+            high > low,
+            "ENGINE_INTERFACE must span at least two versions"
+        );
+
+        let single = ::service::Versions::one(low);
+        let guard_a = a.narrow(single);
+        assert_eq!(a.current(), single);
         assert_eq!(b.current(), proto::ENGINE_INTERFACE);
 
-        let tighter = ::service::Versions::new(low, low + 1);
-        let guard_a2 = a.narrow(tighter);
-        assert_eq!(a.current(), tighter);
-        drop(guard_a2);
-        assert_eq!(a.current(), narrowed);
+        // Stacking a second guard on `a` keeps the narrowed window active even if the earlier
+        // guard drops first, and restores the full window once the last guard drops.
+        let guard_a2 = a.narrow(single);
+        assert_eq!(a.current(), single);
         drop(guard_a);
+        assert_eq!(a.current(), single);
+        drop(guard_a2);
         assert_eq!(a.current(), ::service::Versions::new(low, high));
     }
 }
