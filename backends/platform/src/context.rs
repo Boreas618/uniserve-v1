@@ -1,34 +1,279 @@
-//! Primary context retention and per-thread selection.
+//! Primary context retention, per-device state ownership, and per-thread selection.
 
+#[cfg(test)]
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use crate::driver::{Handle, driver, in_context};
+use crate::kernel::library::DeviceLibraryCache;
+use crate::memory::private::DeviceEntry;
+use crate::memory::vmm::HandleType;
+use crate::regions::DeviceRegions;
+use crate::stream::GreenContext;
 use crate::sys::cuda as sys;
-use crate::{DeviceId, Error, Result};
+use crate::trace::{RefusalLog, Refused};
+use crate::{DeviceId, Error, Result, lock};
 
 /// Serializes [`PrimaryContext::reset_all`] without blocking lock-free [`PrimaryContext::is_reset`]
-/// queries from reset hooks or deferred resource drops.
+/// queries from teardown drops.
 static RESET_LOCK: Mutex<()> = Mutex::new(());
 
 /// Whether [`PrimaryContext::reset_all`] has begun tearing down primary contexts.
 static RESET_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-/// Cleanup hooks registered by caches that retain a [`PrimaryContext`] (such as
-/// the idle stream pool), drained before [`PrimaryContext::reset_all`] destroys
-/// every primary context.
-static RESET_HOOKS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+/// Explicit per-device mutable state tied to the primary-context lifecycle on one GPU.
+///
+/// Consolidates the device-scoped tables (region permission map, private memory accounting and
+/// segment pool, VMM created-byte accounting, shareable-handle probe cache, background Green
+/// Context cache, and content-addressed CUDA library cache) under one owner so
+/// [`PrimaryContext::reset_all`] tears down every device deterministically without unordered global
+/// reset hooks, and unit tests can bind an isolated [`DeviceTable`] without synthetic device
+/// ordinals.
+pub(crate) struct DeviceState {
+    device: DeviceId,
+    regions: Arc<DeviceRegions>,
+    private: Arc<DeviceEntry>,
+    created_bytes: AtomicU64,
+    probed_handle_type: Mutex<Option<HandleType>>,
+    background_green_ctx: Mutex<Option<Option<Arc<GreenContext>>>>,
+    libraries: DeviceLibraryCache,
+}
 
-/// Registers `hook` to run once before [`PrimaryContext::reset_all`] destroys
-/// active primary contexts. Keeping registration inverted avoids dependency
-/// cycles between `context` and higher-level modules that retain a
-/// [`PrimaryContext`].
-pub(crate) fn on_reset(hook: fn()) {
-    RESET_HOOKS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(hook);
+impl DeviceState {
+    fn new(device: DeviceId) -> Self {
+        Self {
+            device,
+            regions: Arc::new(DeviceRegions::new(device)),
+            private: Arc::new(DeviceEntry::new(device)),
+            created_bytes: AtomicU64::new(0),
+            probed_handle_type: Mutex::new(None),
+            background_green_ctx: Mutex::new(None),
+            libraries: DeviceLibraryCache::new(),
+        }
+    }
+
+    pub(crate) fn device(&self) -> DeviceId {
+        self.device
+    }
+
+    pub(crate) fn regions(&self) -> Arc<DeviceRegions> {
+        Arc::clone(&self.regions)
+    }
+
+    pub(crate) fn private(&self) -> Arc<DeviceEntry> {
+        Arc::clone(&self.private)
+    }
+
+    pub(crate) fn created_bytes(&self) -> u64 {
+        self.created_bytes.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn add_created_bytes(&self, bytes: usize) {
+        let delta = bytes as u64;
+        if delta == 0 {
+            return;
+        }
+        let mut cur = self.created_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(delta);
+            match self.created_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    pub(crate) fn sub_created_bytes(&self, bytes: usize) {
+        let delta = bytes as u64;
+        if delta == 0 {
+            return;
+        }
+        let mut cur = self.created_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(delta);
+            match self.created_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    pub(crate) fn probed_handle_type(&self) -> &Mutex<Option<HandleType>> {
+        &self.probed_handle_type
+    }
+
+    pub(crate) fn background_green_ctx(&self) -> &Mutex<Option<Option<Arc<GreenContext>>>> {
+        &self.background_green_ctx
+    }
+
+    pub(crate) fn libraries(&self) -> &DeviceLibraryCache {
+        &self.libraries
+    }
+
+    /// Releases every retained handle and resets mutable caches on this device outside all locks.
+    ///
+    /// Explicitly drops cached [`GreenContext`] and [`LoadedLibrary`](crate::kernel::library)
+    /// entries so no `DeviceState -> PrimaryContext -> ContextRetain -> DeviceState` reference
+    /// cycle can survive context reset.
+    fn reset(&self) -> (u64, RefusalLog) {
+        let retired_regions = self.regions.take_stats_and_clear();
+        self.private.reset();
+        self.created_bytes.store(0, Ordering::Release);
+        *lock(&self.probed_handle_type) = None;
+        let green = lock(&self.background_green_ctx).take();
+        drop(green);
+        self.libraries.clear();
+        retired_regions
+    }
+}
+
+/// Process-level or test-scoped table mapping each touched [`DeviceId`] to its [`DeviceState`].
+pub(crate) struct DeviceTable {
+    devices: Mutex<BTreeMap<DeviceId, Arc<DeviceState>>>,
+    /// Region permission-map stats folded from devices cleared by [`Self::reset_all`] so
+    /// [`crate::regions::conformance`] remains monotone across context resets.
+    retired_regions: Mutex<(u64, RefusalLog)>,
+}
+
+impl DeviceTable {
+    pub(crate) fn new() -> Self {
+        Self {
+            devices: Mutex::new(BTreeMap::new()),
+            retired_regions: Mutex::new((0, RefusalLog::default())),
+        }
+    }
+
+    pub(crate) fn device(&self, device: DeviceId) -> Arc<DeviceState> {
+        let mut guard = lock(&self.devices);
+        Arc::clone(
+            guard
+                .entry(device)
+                .or_insert_with(|| Arc::new(DeviceState::new(device))),
+        )
+    }
+
+    pub(crate) fn all_devices(&self) -> Vec<Arc<DeviceState>> {
+        lock(&self.devices).values().cloned().collect()
+    }
+
+    /// Deterministically resets and removes every [`DeviceState`] in this table, folding region
+    /// conformance totals into `retired_regions` and dropping all per-device state outside locks.
+    pub(crate) fn reset_all(&self) {
+        let drained = std::mem::take(&mut *lock(&self.devices));
+        let mut retired_inputs = 0u64;
+        let mut retired_refusals = RefusalLog::default();
+        for state in drained.values() {
+            let (inputs, refusals) = state.reset();
+            retired_inputs = retired_inputs.saturating_add(inputs);
+            retired_refusals.merge(&refusals);
+        }
+        if retired_inputs > 0 || retired_refusals.total() > 0 {
+            let mut retired = lock(&self.retired_regions);
+            retired.0 = retired.0.saturating_add(retired_inputs);
+            retired.1.merge(&retired_refusals);
+        }
+        drop(drained);
+    }
+
+    /// Aggregates region permission-map conformance counts across all retired and live devices in
+    /// this table without nesting locks.
+    pub(crate) fn regions_conformance(&self) -> (u64, u64, Vec<Refused>) {
+        let (mut inputs, mut refusals) = {
+            let retired = lock(&self.retired_regions);
+            let mut merged = RefusalLog::default();
+            merged.merge(&retired.1);
+            (retired.0, merged)
+        };
+        for state in self.all_devices() {
+            state.regions.merge_stats_into(&mut inputs, &mut refusals);
+        }
+        (inputs, refusals.total(), refusals.kept().to_vec())
+    }
+}
+
+impl Drop for DeviceTable {
+    fn drop(&mut self) {
+        self.reset_all();
+    }
+}
+
+/// Process-wide table of per-device primary-context state.
+static PROCESS_DEVICES: LazyLock<Arc<DeviceTable>> = LazyLock::new(|| Arc::new(DeviceTable::new()));
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DEVICES: RefCell<Option<Arc<DeviceTable>>> = const { RefCell::new(None) };
+}
+
+/// Returns the active [`DeviceTable`] for the calling thread (an isolated [`TestDeviceScope`] when
+/// entered in unit tests, otherwise the process-wide table).
+pub(crate) fn active_table() -> Arc<DeviceTable> {
+    #[cfg(test)]
+    {
+        if let Some(table) = TEST_DEVICES.with(|slot| slot.borrow().as_ref().cloned()) {
+            return table;
+        }
+    }
+    Arc::clone(&PROCESS_DEVICES)
+}
+
+/// Returns the [`DeviceState`] owning `device`'s per-GPU mutable tables in the active scope.
+pub(crate) fn device_state(device: DeviceId) -> Arc<DeviceState> {
+    active_table().device(device)
+}
+
+/// Isolated per-test [`DeviceTable`] scope allowing unit tests to exercise real device ordinals
+/// (`DeviceId(0)`, `DeviceId(1)`, ...) concurrently without cross-test interference.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestDeviceScope {
+    table: Arc<DeviceTable>,
+}
+
+#[cfg(test)]
+impl TestDeviceScope {
+    pub(crate) fn new() -> Self {
+        Self {
+            table: Arc::new(DeviceTable::new()),
+        }
+    }
+
+    pub(crate) fn enter(&self) -> TestDeviceGuard {
+        let previous = TEST_DEVICES.with(|slot| slot.borrow_mut().replace(Arc::clone(&self.table)));
+        TestDeviceGuard { previous }
+    }
+
+    pub(crate) fn table(&self) -> &Arc<DeviceTable> {
+        &self.table
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestDeviceGuard {
+    previous: Option<Arc<DeviceTable>>,
+}
+
+#[cfg(test)]
+impl Drop for TestDeviceGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        TEST_DEVICES.with(|slot| {
+            *slot.borrow_mut() = previous;
+        });
+    }
 }
 
 /// A retained reference to a device's primary context.
@@ -47,6 +292,7 @@ struct ContextRetain {
     device: DeviceId,
     handle: i32,
     raw: Handle,
+    state: Arc<DeviceState>,
     /// The stream [`PrimaryContext::sticky_error`] probes, created on first use
     /// and never given work; stored as an address because it is destroyed by
     /// hand in `Drop`.
@@ -73,11 +319,13 @@ impl PrimaryContext {
             "cuDevicePrimaryCtxRetain",
         )?;
 
+        let state = device_state(device);
         Ok(Self {
             retained: Arc::new(ContextRetain {
                 device,
                 handle,
                 raw,
+                state,
                 probe: OnceLock::new(),
             }),
         })
@@ -85,6 +333,10 @@ impl PrimaryContext {
 
     pub fn device(&self) -> DeviceId {
         self.retained.device
+    }
+
+    pub(crate) fn state(&self) -> &Arc<DeviceState> {
+        &self.retained.state
     }
 
     pub(crate) fn raw(&self) -> Handle {
@@ -244,18 +496,24 @@ impl PrimaryContext {
         RESET_IN_PROGRESS.store(true, Ordering::Release);
 
         // Join `platform`'s own background daemon threads (`cupti-flush` and
-        // `cuda-reclaim`) and run registered cache-reset hooks before calling
-        // `cuDevicePrimaryCtxReset_v2`. Joining `cuda-reclaim` finishes any
-        // in-flight deferred release and drops `PrimaryContext` clones held in
-        // discarded release closures; reset hooks drain retained caches (such
-        // as idle streams) so no stale handle outlives context destruction.
+        // `cuda-reclaim`) and tear down process-wide and per-device state in an
+        // explicit deterministic order before calling `cuDevicePrimaryCtxReset_v2`:
+        // 1. Join `cupti-flush` and `cuda-reclaim` (finishing any in-flight
+        //    deferred release and dropping closures holding `PrimaryContext`s).
+        // 2. Drain process-wide stream scopes so idle streams release their
+        //    `PrimaryContext` / `GreenContext` clones before per-device reset.
+        // 3. Clear cross-device caches (pinned NUMA domains, multicast probe
+        //    matrix, and shared NVML session).
+        // 4. Reset every per-device `DeviceState` owned by `PROCESS_DEVICES`
+        //    (regions, private accounting/segments, created bytes, handle
+        //    probes, background Green Contexts, and loaded CUDA libraries).
         crate::cupti::subscriber::shutdown();
         let mut result = crate::reclaim::discard();
-        let hooks =
-            std::mem::take(&mut *RESET_HOOKS.lock().unwrap_or_else(PoisonError::into_inner));
-        for hook in hooks {
-            hook();
-        }
+        crate::stream::clear_all_scopes();
+        crate::memory::pinned::clear_domains();
+        crate::nccl::clear_multicast_probed();
+        crate::memory::private::clear_shared_nvml();
+        PROCESS_DEVICES.reset_all();
 
         let mut count = 0;
         // SAFETY: the driver writes the number of visible devices.
@@ -395,5 +653,127 @@ mod tests {
     fn is_reset_does_not_deadlock_while_reset_lock_is_held() {
         let _guard = RESET_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(!PrimaryContext::is_reset());
+    }
+
+    #[test]
+    fn device_table_reset_all_clears_per_device_state_and_preserves_region_conformance() {
+        let scope = TestDeviceScope::new();
+        let _entered = scope.enter();
+        let device = DeviceId(0);
+
+        let region = crate::regions::Region::map(
+            device,
+            0x10_0000,
+            0x1000,
+            crate::regions::RegionAccess::ReadWrite,
+        )
+        .unwrap();
+        // Overlap refusal is recorded in conformance.
+        assert!(
+            crate::regions::Region::map(
+                device,
+                0x10_0800,
+                0x1000,
+                crate::regions::RegionAccess::ReadWrite,
+            )
+            .is_err()
+        );
+        device_state(device).add_created_bytes(4096);
+        *lock(device_state(device).probed_handle_type()) = Some(HandleType::Descriptor);
+        crate::memory::private::set_process_bytes(device, 8192);
+        let res = crate::memory::private::reserve(
+            device,
+            2048,
+            crate::memory::private::NvmlPresence::Counted,
+        )
+        .unwrap();
+        res.mark_nvml_live();
+
+        let pre_reset_private = device_state(device).private();
+        assert_eq!(crate::created_bytes(device), 4096);
+        assert_eq!(crate::memory::private::process_bytes(device), 8192);
+        assert_eq!(crate::memory::private::reserved_bytes(device), 2048);
+        assert_eq!(crate::memory::private::nvml_counted_bytes(device), 2048);
+
+        // Resetting the device table clears every per-device cache and VA map while keeping
+        // monotone permission-map conformance counts.
+        scope.table().reset_all();
+
+        assert_eq!(crate::created_bytes(device), 0);
+        assert_eq!(crate::memory::private::process_bytes(device), 0);
+        assert_eq!(crate::memory::private::reserved_bytes(device), 0);
+        assert_eq!(crate::memory::private::nvml_counted_bytes(device), 0);
+        assert_eq!(*lock(device_state(device).probed_handle_type()), None);
+        assert!(crate::regions::lookup(0x10_0000).is_none());
+
+        // Same VA range can be mapped again after reset, and conformance includes pre-reset ops.
+        let remapped = crate::regions::Region::map(
+            device,
+            0x10_0000,
+            0x1000,
+            crate::regions::RegionAccess::ReadWrite,
+        )
+        .unwrap();
+        let (inputs, refusals, refused) = crate::regions::conformance();
+        assert_eq!(inputs, 3);
+        assert_eq!(refusals, 1);
+        assert_eq!(refused.len(), 1);
+
+        remapped.release_owned().unwrap();
+        // Dropping pre-reset `region` and `res` after table reset must remain clean no-ops and
+        // never underflow the reset `DeviceEntry`'s atomic counters.
+        drop(region);
+        drop(res);
+        assert_eq!(pre_reset_private.nvml_counted_bytes_for_test(), 0);
+    }
+
+    #[test]
+    fn test_device_scopes_isolate_same_device_ordinal_across_scopes() {
+        let scope_a = TestDeviceScope::new();
+        let scope_b = TestDeviceScope::new();
+        let device = DeviceId(0);
+
+        let region_a = {
+            let _a = scope_a.enter();
+            device_state(device).add_created_bytes(1024);
+            crate::memory::private::set_process_bytes(device, 4096);
+            crate::regions::Region::map(
+                device,
+                0x20_0000,
+                0x1000,
+                crate::regions::RegionAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+
+        {
+            let _b = scope_b.enter();
+            assert_eq!(crate::created_bytes(device), 0);
+            assert_eq!(crate::memory::private::process_bytes(device), 0);
+            assert!(crate::regions::lookup(0x20_0000).is_none());
+            // Same VA on the same ordinal `DeviceId(0)` succeeds in `scope_b`.
+            let region_b = crate::regions::Region::map(
+                device,
+                0x20_0000,
+                0x1000,
+                crate::regions::RegionAccess::ReadOnly,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::regions::lookup(0x20_0000),
+                Some((0x20_0000, 0x1000, crate::regions::RegionAccess::ReadOnly))
+            );
+            region_b.release_owned().unwrap();
+        }
+
+        // `scope_a` state is completely untouched by `scope_b`.
+        let _a = scope_a.enter();
+        assert_eq!(crate::created_bytes(device), 1024);
+        assert_eq!(crate::memory::private::process_bytes(device), 4096);
+        assert_eq!(
+            crate::regions::lookup(0x20_0000),
+            Some((0x20_0000, 0x1000, crate::regions::RegionAccess::ReadWrite))
+        );
+        region_a.release_owned().unwrap();
     }
 }

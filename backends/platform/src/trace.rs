@@ -364,6 +364,16 @@ impl RefusalLog {
     pub(crate) fn kept(&self) -> &[Refused] {
         &self.kept
     }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.total = self.total.saturating_add(other.total);
+        for entry in &other.kept {
+            if self.kept.len() >= KEPT {
+                break;
+            }
+            self.kept.push(entry.clone());
+        }
+    }
 }
 
 /// What each checker of this process's device interface found since the process started: the

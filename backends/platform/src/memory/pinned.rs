@@ -229,13 +229,14 @@ impl Default for DomainPool {
     }
 }
 
-static DOMAINS: LazyLock<Mutex<BTreeMap<DomainKey, DomainPool>>> = LazyLock::new(|| {
-    crate::context::on_reset(|| {
-        let drained = std::mem::take(&mut *lock(&DOMAINS));
-        drop(drained);
-    });
-    Mutex::new(BTreeMap::new())
-});
+static DOMAINS: LazyLock<Mutex<BTreeMap<DomainKey, DomainPool>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Drops every NUMA pinned-memory domain pool during [`crate::PrimaryContext::reset_all`].
+pub(crate) fn clear_domains() {
+    let drained = std::mem::take(&mut *lock(&DOMAINS));
+    drop(drained);
+}
 
 fn warm_pinned_in(
     domains: &Mutex<BTreeMap<DomainKey, DomainPool>>,

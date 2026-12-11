@@ -1,39 +1,20 @@
-//! Unmapped VMM physical allocations (`cuMemCreate`) and process-wide created-byte accounting.
+//! Unmapped VMM physical allocations (`cuMemCreate`) and per-device created-byte accounting.
 
-use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
-use std::sync::{LazyLock, Mutex};
+use std::sync::Arc;
 
 use super::handle::{HandleType, ShareableHandle, allocation_granularity};
+use crate::context::DeviceState;
 use crate::driver::driver;
 use crate::sys::cuda as sys;
-use crate::{DeviceId, Error, PrimaryContext, Result, lock, reclaim};
-
-/// The bytes of segments this process created and keeps the creating handles of, by device
-/// ordinal: NVML attributes them to this process although a Storage Server retains them.
-/// Cleared on [`PrimaryContext::reset_all`] so stale counts cannot outlive a reset context.
-static CREATED: LazyLock<Mutex<BTreeMap<i32, u64>>> = LazyLock::new(|| {
-    crate::context::on_reset(|| lock(&CREATED).clear());
-    Mutex::new(BTreeMap::new())
-});
+use crate::{DeviceId, Error, PrimaryContext, Result, reclaim};
 
 /// The bytes of segments this process created on `device` and keeps the
 /// creating handles of ([`crate::DualMapping::create_segment`]), which NVML counts
 /// among the process's device storage although a Storage Server retains
 /// them: what this process holds of its own is NVML's figure less these.
 pub fn created_bytes(device: DeviceId) -> u64 {
-    lock(&CREATED).get(&device.0).copied().unwrap_or(0)
-}
-
-/// Counts `bytes` more (or, with `held` false, fewer) created bytes on `device`.
-pub(crate) fn count_created(device: DeviceId, bytes: usize, held: bool) {
-    let mut created = lock(&CREATED);
-    let entry = created.entry(device.0).or_default();
-    *entry = if held {
-        entry.saturating_add(bytes as u64)
-    } else {
-        entry.saturating_sub(bytes as u64)
-    };
+    crate::context::device_state(device).created_bytes()
 }
 
 /// The creating handle of a physical allocation (`cuMemCreate`), held apart
@@ -55,12 +36,13 @@ pub(crate) fn count_created(device: DeviceId, bytes: usize, held: bool) {
 /// Dropping queues `cuMemRelease`, which needs no current context, to the
 /// [`crate::reclaim`]er; [`Self::release`] releases it at once.
 pub struct PhysicalAllocation {
-    device: DeviceId,
+    /// Per-device state that accounted this allocation's `created_bytes`, retained so deferred
+    /// drops on `cuda-reclaim` decrement the exact owning state.
+    state: Arc<DeviceState>,
     /// The creating handle; `None` once taken into a batched teardown
     /// ([`Self::take_created`]).
     handle: Option<u64>,
-    /// The allocation's length, counted in [`CREATED`] while the handle is
-    /// held.
+    /// The allocation's length, counted in `state.created_bytes()` while the handle is held.
     bytes: usize,
     fabric: Option<[u8; 64]>,
 }
@@ -128,9 +110,10 @@ impl PhysicalAllocation {
                 "cuMemCreate",
             )?;
         }
-        count_created(device, bytes, true);
+        let state = Arc::clone(context.state());
+        state.add_created_bytes(bytes);
         Ok(Self {
-            device,
+            state,
             handle: Some(handle),
             bytes,
             fabric: None,
@@ -164,7 +147,7 @@ impl PhysicalAllocation {
         let _guard = context.enter()?;
         let driver = driver()?;
         let mut handle = 0;
-        // Caller holds `_window`, keeping `cuMemCreate` + `count_created` atomic against
+        // Caller holds `_window`, keeping `cuMemCreate` + `add_created_bytes` atomic against
         // in-process NVML window sampling so `nvml - created_bytes` never observes an uncounted
         // handle.
         {
@@ -176,11 +159,12 @@ impl PhysicalAllocation {
                 "cuMemCreate",
             )?;
         }
-        count_created(device, bytes, true);
+        let state = Arc::clone(context.state());
+        state.add_created_bytes(bytes);
         // From here on dropping `created` releases the handle, on every error
         // path as well.
         let mut created = Self {
-            device,
+            state,
             handle: Some(handle),
             bytes,
             fabric: None,
@@ -203,7 +187,7 @@ impl PhysicalAllocation {
     }
 
     pub fn device(&self) -> DeviceId {
-        self.device
+        self.state.device()
     }
 
     /// The allocation's length in bytes.
@@ -249,14 +233,15 @@ impl PhysicalAllocation {
     /// Fails when the driver refuses the release; the handle is given up
     /// either way.
     pub fn release(mut self) -> Result<()> {
-        let (handle, bytes) = self.take_created();
+        let (handle, bytes, state) = self.take_created();
         let Some(handle) = handle else {
             return Ok(());
         };
         let driver = driver()?;
-        // Serialize `cuMemRelease` + `count_created` against in-process NVML window sampling so
-        // `nvml.process_storage(device) - created_bytes(device)` never skews mid-release.
-        let _local = crate::memory::private::lock_device_window(self.device);
+        // Serialize `cuMemRelease` + `sub_created_bytes` against in-process NVML window sampling
+        // on the exact originating `DeviceEntry` so `nvml.process_storage(device) -
+        // created_bytes(device)` never skews mid-release even if called cross-thread.
+        let _local = crate::memory::private::lock_device_window_entry(state.private());
         let released = {
             let _op = crate::driver_gate::enter_driver_op("cuMemRelease");
             // SAFETY: the creating handle is this value's own reference, taken out
@@ -266,7 +251,7 @@ impl PhysicalAllocation {
         };
         // As in the drop, the count follows the release attempt so that it
         // stays aligned with NVML.
-        count_created(self.device, bytes, false);
+        state.sub_created_bytes(bytes);
         released
     }
 
@@ -275,13 +260,27 @@ impl PhysicalAllocation {
         self.handle
     }
 
-    /// Takes the creating handle and its [`CREATED`] byte count out of this
-    /// allocation so the caller can release it synchronously or fold it into a
-    /// batched range teardown without queueing a separate reclaimer job.
-    pub(super) fn take_created(&mut self) -> (Option<u64>, usize) {
+    /// Takes the creating handle, its `created_bytes` count, and the owning [`DeviceState`] out of
+    /// this allocation so the caller can release it synchronously or fold it into a batched range
+    /// teardown without relying on thread-local device-table lookups on `cuda-reclaim`.
+    pub(super) fn take_created(&mut self) -> (Option<u64>, usize, Arc<DeviceState>) {
         let handle = self.handle.take();
         let bytes = if handle.is_some() { self.bytes } else { 0 };
-        (handle, bytes)
+        (handle, bytes, Arc::clone(&self.state))
+    }
+
+    /// Constructs a synthetic [`PhysicalAllocation`] bound to the active [`DeviceState`] for
+    /// pure-CPU tests (no CUDA driver calls); callers must disarm its handle before drop.
+    #[cfg(test)]
+    pub(super) fn synthetic_for_test(device: DeviceId, raw: u64, bytes: usize) -> Self {
+        let state = crate::context::device_state(device);
+        state.add_created_bytes(bytes);
+        Self {
+            state,
+            handle: Some(raw),
+            bytes,
+            fabric: None,
+        }
     }
 }
 
@@ -293,7 +292,8 @@ impl Drop for PhysicalAllocation {
         if reclaim::discarding() {
             return;
         }
-        let (device, bytes) = (self.device, self.bytes);
+        let state = Arc::clone(&self.state);
+        let bytes = self.bytes;
         reclaim::defer(move || {
             if reclaim::discarding() {
                 return Ok(());
@@ -307,7 +307,7 @@ impl Drop for PhysicalAllocation {
             };
             // As in `VirtualRange`'s teardown, the count follows the release
             // attempt so that it stays aligned with NVML.
-            count_created(device, bytes, false);
+            state.sub_created_bytes(bytes);
             released
         });
     }
@@ -316,13 +316,16 @@ impl Drop for PhysicalAllocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::TestDeviceScope;
 
     #[test]
     fn create_with_lock_and_reclaim_flush_never_self_deadlock_under_device_window() {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let device = DeviceId(9_099);
+        let scope = TestDeviceScope::new();
+        let _entered = scope.enter();
+        let device = DeviceId(0);
         let guard = crate::memory::private::lock_device_window(device);
 
         // Mirrors `DualMapping::create_segment`: calling `create_with_lock` while already holding
@@ -337,7 +340,9 @@ mod tests {
 
         // Another thread attempting to lock the same device window must block until `guard` drops.
         let (entered_tx, entered_rx) = mpsc::channel();
+        let waiter_scope = scope.clone();
         let waiter = std::thread::spawn(move || {
+            let _waiter_entered = waiter_scope.enter();
             let _other = crate::memory::private::lock_device_window(device);
             let _ = entered_tx.send(());
         });

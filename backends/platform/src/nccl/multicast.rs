@@ -39,10 +39,56 @@ pub(super) const NOMINAL_BYTES: usize = 2 * 1024 * 1024;
 
 /// Cached per-device-set NVSwitch multicast probe outcomes, keyed by sorted CUDA device ordinals
 /// (`DeviceId.0`) and cleared on [`PrimaryContext::reset_all`].
-static MULTICAST_PROBED: LazyLock<Mutex<BTreeMap<Vec<i32>, bool>>> = LazyLock::new(|| {
-    crate::context::on_reset(|| lock(&MULTICAST_PROBED).clear());
-    Mutex::new(BTreeMap::new())
-});
+struct MulticastProbeCache {
+    entries: Mutex<BTreeMap<Vec<i32>, bool>>,
+}
+
+impl MulticastProbeCache {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn probed(&self, devices: &[DeviceId]) -> Option<bool> {
+        let key = probe_key(devices);
+        if key.len() < 2 {
+            return None;
+        }
+        let cache = lock(&self.entries);
+        if let Some(&supported) = cache.get(&key) {
+            return Some(supported);
+        }
+        for (cached, &supported) in cache.iter() {
+            if supported
+                && cached.len() >= key.len()
+                && key.iter().all(|dev| cached.binary_search(dev).is_ok())
+            {
+                return Some(true);
+            }
+        }
+        None
+    }
+
+    fn seed(&self, devices: &[DeviceId], supported: bool) {
+        let key = probe_key(devices);
+        if key.len() < 2 {
+            return;
+        }
+        lock(&self.entries).insert(key, supported);
+    }
+
+    fn clear(&self) {
+        lock(&self.entries).clear();
+    }
+}
+
+static MULTICAST_PROBED: LazyLock<MulticastProbeCache> = LazyLock::new(MulticastProbeCache::new);
+
+/// Clears the process-wide NVSwitch multicast probe cache during [`PrimaryContext::reset_all`].
+pub(crate) fn clear_probed() {
+    MULTICAST_PROBED.clear();
+}
 
 fn probe_key(devices: &[DeviceId]) -> Vec<i32> {
     let mut key: Vec<i32> = devices.iter().map(|device| device.0).collect();
@@ -56,34 +102,14 @@ fn probe_key(devices: &[DeviceId]) -> Vec<i32> {
 /// A positive probe on any superset of `devices` satisfies a subset of at least two distinct
 /// devices; negative probes match only the exact device set.
 pub(super) fn local_multicast_probed(devices: &[DeviceId]) -> Option<bool> {
-    let key = probe_key(devices);
-    if key.len() < 2 {
-        return None;
-    }
-    let cache = lock(&MULTICAST_PROBED);
-    if let Some(&supported) = cache.get(&key) {
-        return Some(supported);
-    }
-    for (cached, &supported) in cache.iter() {
-        if supported
-            && cached.len() >= key.len()
-            && key.iter().all(|dev| cached.binary_search(dev).is_ok())
-        {
-            return Some(true);
-        }
-    }
-    None
+    MULTICAST_PROBED.probed(devices)
 }
 
 /// Seeds the process-local NVSwitch multicast probe cache for `devices`, allowing a child process
 /// (such as a colocated sanitizer worker) whose parent engine already verified multicast support
 /// on the same devices to skip the redundant throwaway `cuMulticastCreate` + `cuMemRelease` probe.
 pub(super) fn seed_local_multicast_probe(devices: &[DeviceId], supported: bool) {
-    let key = probe_key(devices);
-    if key.len() < 2 {
-        return;
-    }
-    lock(&MULTICAST_PROBED).insert(key, supported);
+    MULTICAST_PROBED.seed(devices, supported);
 }
 
 /// Computes `(mc_offsets, total_bytes)` for a non-empty batch of granule-aligned symmetric buffer
@@ -1943,26 +1969,30 @@ mod tests {
 
     #[test]
     fn multicast_probe_cache_matches_order_independently_and_satisfies_subsets() {
-        // Use high synthetic device ordinals isolated from any other test.
-        let quad = [DeviceId(903), DeviceId(901), DeviceId(902), DeviceId(900)];
-        let pair = [DeviceId(900), DeviceId(901)];
-        let neg_pair = [DeviceId(910), DeviceId(911)];
-        let neg_triple = [DeviceId(910), DeviceId(911), DeviceId(912)];
+        let cache = MulticastProbeCache::new();
+        let quad = [DeviceId(3), DeviceId(1), DeviceId(2), DeviceId(0)];
+        let pair = [DeviceId(0), DeviceId(1)];
+        let neg_pair = [DeviceId(4), DeviceId(5)];
+        let neg_triple = [DeviceId(4), DeviceId(5), DeviceId(6)];
 
-        assert_eq!(local_multicast_probed(&[DeviceId(900)]), None);
-        assert_eq!(local_multicast_probed(&quad), None);
+        assert_eq!(cache.probed(&[DeviceId(0)]), None);
+        assert_eq!(cache.probed(&quad), None);
 
-        seed_local_multicast_probe(&quad, true);
+        cache.seed(&quad, true);
         assert_eq!(
-            local_multicast_probed(&[DeviceId(900), DeviceId(901), DeviceId(902), DeviceId(903)]),
+            cache.probed(&[DeviceId(0), DeviceId(1), DeviceId(2), DeviceId(3)]),
             Some(true)
         );
         // Superset positive probe satisfies any >=2-device subset.
-        assert_eq!(local_multicast_probed(&pair), Some(true));
+        assert_eq!(cache.probed(&pair), Some(true));
 
         // Negative probe matches only its exact device set.
-        seed_local_multicast_probe(&neg_pair, false);
-        assert_eq!(local_multicast_probed(&neg_pair), Some(false));
-        assert_eq!(local_multicast_probed(&neg_triple), None);
+        cache.seed(&neg_pair, false);
+        assert_eq!(cache.probed(&neg_pair), Some(false));
+        assert_eq!(cache.probed(&neg_triple), None);
+
+        cache.clear();
+        assert_eq!(cache.probed(&quad), None);
+        assert_eq!(cache.probed(&neg_pair), None);
     }
 }

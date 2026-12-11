@@ -901,7 +901,6 @@ impl<P> DualSlotTable<P> {
         }
         (
             ReleasedSegments {
-                device: self.device,
                 unmap_result,
                 items,
             },
@@ -947,7 +946,6 @@ impl<P> DualSlotTable<P> {
             return DualParkCommit {
                 result: Err(error),
                 orphaned: ReleasedSegments {
-                    device: self.device,
                     unmap_result: Ok(()),
                     items,
                 },
@@ -970,7 +968,7 @@ impl<P> DualSlotTable<P> {
         }
         DualParkCommit {
             result: Ok(()),
-            orphaned: ReleasedSegments::empty(self.device),
+            orphaned: ReleasedSegments::empty(),
             detached_payloads: Vec::new(),
             detached_indices: Vec::new(),
             intact_indices: Vec::new(),
@@ -1104,7 +1102,7 @@ impl<P> DualSlotTable<P> {
         match outcome.kind {
             DualMoveOutcomeKind::Noop => DualParkCommit {
                 result: Ok(()),
-                orphaned: ReleasedSegments::empty(self.device),
+                orphaned: ReleasedSegments::empty(),
                 detached_payloads: Vec::new(),
                 detached_indices: Vec::new(),
                 intact_indices: Vec::new(),
@@ -1123,7 +1121,7 @@ impl<P> DualSlotTable<P> {
                 self.commit_mapped(DualMappedBatch { staged: staged_dst });
                 DualParkCommit {
                     result: Ok(()),
-                    orphaned: ReleasedSegments::empty(self.device),
+                    orphaned: ReleasedSegments::empty(),
                     detached_payloads: Vec::new(),
                     detached_indices: Vec::new(),
                     intact_indices: Vec::new(),
@@ -1148,7 +1146,7 @@ impl<P> DualSlotTable<P> {
                 }
                 DualParkCommit {
                     result: Err(error),
-                    orphaned: ReleasedSegments::empty(self.device),
+                    orphaned: ReleasedSegments::empty(),
                     detached_payloads: Vec::new(),
                     detached_indices: Vec::new(),
                     intact_indices,
@@ -1345,7 +1343,7 @@ impl<P> DualSlotTable<P> {
     ) -> (usize, ReleasedSegments, Vec<P>) {
         let n = count.min(self.parked.len());
         if n == 0 {
-            return (0, ReleasedSegments::empty(self.device), Vec::new());
+            return (0, ReleasedSegments::empty(), Vec::new());
         }
         let mut items = Vec::with_capacity(n);
         let mut payloads = Vec::with_capacity(n);
@@ -1369,7 +1367,6 @@ impl<P> DualSlotTable<P> {
         (
             count,
             ReleasedSegments {
-                device: self.device,
                 unmap_result: Ok(()),
                 items,
             },
@@ -1382,7 +1379,7 @@ impl<P> DualSlotTable<P> {
         indices: &[usize],
     ) -> (usize, ReleasedSegments, Vec<P>) {
         if indices.is_empty() {
-            return (0, ReleasedSegments::empty(self.device), Vec::new());
+            return (0, ReleasedSegments::empty(), Vec::new());
         }
         let mut sorted: Vec<usize> = indices
             .iter()
@@ -1392,7 +1389,7 @@ impl<P> DualSlotTable<P> {
         sorted.sort_unstable_by(|a, b| b.cmp(a));
         sorted.dedup();
         if sorted.is_empty() {
-            return (0, ReleasedSegments::empty(self.device), Vec::new());
+            return (0, ReleasedSegments::empty(), Vec::new());
         }
         let mut items = Vec::with_capacity(sorted.len());
         let mut payloads = Vec::with_capacity(sorted.len());
@@ -1411,7 +1408,6 @@ impl<P> DualSlotTable<P> {
         (
             released,
             ReleasedSegments {
-                device: self.device,
                 unmap_result: Ok(()),
                 items,
             },
@@ -2113,7 +2109,7 @@ impl<P: Send + 'static> DualMapping<P> {
                     .collect();
                 return DualParkCommit {
                     result: Err(error),
-                    orphaned: ReleasedSegments::empty(self.table.device),
+                    orphaned: ReleasedSegments::empty(),
                     detached_payloads: Vec::new(),
                     detached_indices: Vec::new(),
                     intact_indices,
@@ -2170,7 +2166,7 @@ impl<P: Send + 'static> DualMapping<P> {
                     .collect();
                 return DualParkCommit {
                     result: Err(error),
-                    orphaned: ReleasedSegments::empty(self.table.device),
+                    orphaned: ReleasedSegments::empty(),
                     detached_payloads: Vec::new(),
                     detached_indices: Vec::new(),
                     intact_indices,
@@ -3077,7 +3073,6 @@ impl<P> DualMovePlan<P> {
                 kind: DualMoveOutcomeKind::UnmapFailed {
                     cleared_src,
                     orphaned: ReleasedSegments {
-                        device: self.device,
                         unmap_result: Ok(()),
                         items: orphaned,
                     },
@@ -3144,7 +3139,7 @@ impl<P> DualMovePlan<P> {
                     &src_targets,
                     src_pending,
                 ) {
-                    Ok(remapped) => (remapped, ReleasedSegments::empty(self.device), Vec::new()),
+                    Ok(remapped) => (remapped, ReleasedSegments::empty(), Vec::new()),
                     Err((_, failed_pending)) => {
                         let mut items = Vec::with_capacity(failed_pending.len());
                         let mut payloads = Vec::with_capacity(failed_pending.len());
@@ -3160,7 +3155,6 @@ impl<P> DualMovePlan<P> {
                         (
                             Vec::new(),
                             ReleasedSegments {
-                                device: self.device,
                                 unmap_result: Ok(()),
                                 items,
                             },
@@ -3645,7 +3639,9 @@ mod tests {
     /// per-slot `in_flight` flags.
     #[test]
     fn dual_slot_table_carries_caller_payload_across_park_remap_rollback_and_release() {
-        let mut table = make_synthetic_dual_table(DeviceId(99), &[0, 1, 2, 4]);
+        let scope = crate::context::TestDeviceScope::new();
+        let _entered = scope.enter();
+        let mut table = make_synthetic_dual_table(DeviceId(0), &[0, 1, 2, 4]);
         let view = table.view.clone();
         assert_eq!(table.segments[0].payload, Some(100));
         assert_eq!(table.segments[1].payload, Some(101));
@@ -3773,7 +3769,9 @@ mod tests {
     /// duplicate `cuMemUnmap` on `DualMapping::drop`).
     #[test]
     fn half_unmapped_dual_slot_recovers_on_retry_and_drops_without_duplicate_unmap() {
-        let mut table = make_synthetic_dual_table(DeviceId(101), &[0, 1, 2]);
+        let scope = crate::context::TestDeviceScope::new();
+        let _entered = scope.enter();
+        let mut table = make_synthetic_dual_table(DeviceId(0), &[0, 1, 2]);
         let view = table.view.clone();
 
         // Case A: slot 0 has `rw` unmapped and `kernel` failed; slot 1 has `kernel` unmapped and
@@ -3858,7 +3856,9 @@ mod tests {
     /// any alias unmapped.
     #[test]
     fn commit_unmap_park_reports_exact_detached_partial_and_intact_slots_and_payloads() {
-        let mut table = make_synthetic_dual_table(DeviceId(102), &[0, 1, 2]);
+        let scope = crate::context::TestDeviceScope::new();
+        let _entered = scope.enter();
+        let mut table = make_synthetic_dual_table(DeviceId(0), &[0, 1, 2]);
         let view = table.view.clone();
 
         // Full refusal: all 3 slots stay intact, 0 detached, 0 partial, NOT `PartialUnmap`.
@@ -3928,7 +3928,9 @@ mod tests {
     /// payloads accurately on every branch.
     #[test]
     fn commit_move_range_tracks_payloads_and_flags_partial_unmap_divergence() {
-        let mut table = make_synthetic_dual_table(DeviceId(103), &[0, 1, 2]);
+        let scope = crate::context::TestDeviceScope::new();
+        let _entered = scope.enter();
+        let mut table = make_synthetic_dual_table(DeviceId(0), &[0, 1, 2]);
         let view = table.view.clone();
 
         // 1. RestoreIntact: all 3 sources and payloads intact, NOT `PartialUnmap`.
@@ -3973,7 +3975,7 @@ mod tests {
             kind: DualMoveOutcomeKind::RolledBack {
                 src_indices,
                 remapped_src: remapped,
-                orphaned: ReleasedSegments::empty(table.device),
+                orphaned: ReleasedSegments::empty(),
                 detached_payloads: Vec::new(),
                 error: Error::invalid("dst map failed, rollback succeeded"),
             },
@@ -4001,7 +4003,6 @@ mod tests {
             kind: DualMoveOutcomeKind::UnmapFailed {
                 cleared_src: vec![s0.target.index],
                 orphaned: ReleasedSegments {
-                    device: table.device,
                     unmap_result: Ok(()),
                     items: vec![ReleasedItem::Dual {
                         backing: s0.backing,
@@ -4047,7 +4048,6 @@ mod tests {
                 src_indices,
                 remapped_src: Vec::new(),
                 orphaned: ReleasedSegments {
-                    device: table.device,
                     unmap_result: Ok(()),
                     items,
                 },
@@ -4363,19 +4363,17 @@ mod tests {
             (table, shared_handles)
         };
 
+        let test_scope = crate::context::TestDeviceScope::new();
+        let _entered = test_scope.enter();
+
         // Case 1 (Mechanism A): normal drop keeps every `DropProbe` alive across `defer_backing`
         // (refcount == 3: `backing` + `DropProbe` + `external_refs`, proving `plan.payloads` did
         // not drop before `defer_backing`) and drops payloads on single-threaded FIFO
         // `cuda-reclaim` strictly after `rw_unmap` and `kernel_unmap`.
         let events = Arc::new(Mutex::new(Vec::new()));
         let drops = Arc::new(AtomicUsize::new(0));
-        let (mut table, external_refs) = make_probe_table(
-            DeviceId(110),
-            0x10_0000_0000,
-            0x20_0000_0000,
-            &events,
-            &drops,
-        );
+        let (mut table, external_refs) =
+            make_probe_table(DeviceId(0), 0x10_0000_0000, 0x20_0000_0000, &events, &drops);
         let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events));
         let mut mock_kernel = MockRangeTarget::new("kernel_unmap", Arc::clone(&events));
         let plan = table.drain_for_drop();
@@ -4422,7 +4420,7 @@ mod tests {
         let events_rw = Arc::new(Mutex::new(Vec::new()));
         let drops_rw = Arc::new(AtomicUsize::new(0));
         let (mut table_rw, ext_rw) = make_probe_table(
-            DeviceId(111),
+            DeviceId(1),
             0x30_0000_0000,
             0x40_0000_0000,
             &events_rw,
@@ -4434,7 +4432,7 @@ mod tests {
             .unwrap()
             .release_owned()
             .unwrap();
-        table_rw.segments[0].rw_region = Some(Region::unknown_for_test(DeviceId(111)));
+        table_rw.segments[0].rw_region = Some(Region::unknown_for_test(DeviceId(1)));
         let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events_rw));
         let mut mock_kernel = MockRangeTarget::new("kernel_unmap", Arc::clone(&events_rw));
         let plan_rw = table_rw.drain_for_drop();
@@ -4460,7 +4458,7 @@ mod tests {
         let events_k = Arc::new(Mutex::new(Vec::new()));
         let drops_k = Arc::new(AtomicUsize::new(0));
         let (mut table_k, ext_k) = make_probe_table(
-            DeviceId(112),
+            DeviceId(2),
             0x50_0000_0000,
             0x60_0000_0000,
             &events_k,
@@ -4472,7 +4470,7 @@ mod tests {
             .unwrap()
             .release_owned()
             .unwrap();
-        table_k.segments[0].kernel_region = Some(Region::unknown_for_test(DeviceId(112)));
+        table_k.segments[0].kernel_region = Some(Region::unknown_for_test(DeviceId(2)));
         let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events_k));
         let mut mock_kernel = MockRangeTarget::new("kernel_unmap", Arc::clone(&events_k));
         let plan_k = table_k.drain_for_drop();
