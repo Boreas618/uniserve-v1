@@ -1965,3 +1965,62 @@ fn plan_instantiate_executes_off_worker_in_deterministic_order_and_guards_renewa
         assert_eq!(graph.costs.bytes, Some(4096));
     }
 }
+
+#[test]
+fn replay_preparation_failure_preserves_align_step_and_wakes_union_peer() {
+    use std::sync::Barrier;
+
+    use super::LaunchBarrier;
+
+    let (runner, _) = captured();
+    let bucket = Bucket::decode(4, true);
+    let generation = runner.graphs.generation();
+    let key = (bucket.clone(), generation);
+
+    let barrier = Arc::new(LaunchBarrier::new(2));
+    runner.graphs.set_union_launch_barrier(Arc::clone(&barrier));
+    runner.graphs.mark_step(99);
+    runner.graphs.set_align_step(17);
+
+    // Every fallible replay preparation helper (`replay_needs_refresh`, `replay`) must leave
+    // `align_step` intact on error so `abort_pending_launch(None)` wakes a sibling rank already
+    // waiting on the union barrier.
+    assert!(
+        runner
+            .graphs
+            .replay_needs_refresh(&(Bucket::decode(8, true), generation))
+            .is_err()
+    );
+    assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
+    assert!(runner.graphs.replay_needs_refresh(&key).is_err());
+    assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
+    assert!(runner.graphs.prepare_graph_copies(0, &key, 0).is_err());
+    assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
+    assert!(runner.graphs.replay(&bucket).is_err());
+    assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
+
+    // Synchronize the peer thread right before it enters `barrier.enter(17)`, then invoke
+    // `abort_pending_launch(None)` (the union-barrier / no-batch-step error path) and verify
+    // the peer wakes immediately with `Err` and round 18 still succeeds.
+    let peer_ready = Arc::new(Barrier::new(2));
+    let peer_barrier = Arc::clone(&barrier);
+    let ready_clone = Arc::clone(&peer_ready);
+    let peer = std::thread::spawn(move || {
+        ready_clone.wait();
+        peer_barrier.enter(17).is_err()
+    });
+
+    peer_ready.wait();
+    runner.graphs.abort_pending_launch(None);
+    assert_eq!(runner.graphs.state.borrow().align_step, None);
+    assert!(
+        peer.join().unwrap(),
+        "abort_pending_launch(None) must wake union peer when replay preparation fails"
+    );
+
+    let b0 = Arc::clone(&barrier);
+    let b1 = Arc::clone(&barrier);
+    let next_peer = std::thread::spawn(move || b1.enter(18).is_ok());
+    assert!(b0.enter(18).is_ok());
+    assert!(next_peer.join().unwrap());
+}

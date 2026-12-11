@@ -4,8 +4,9 @@
 //! Pure decode groups execute decodes every step and pure prefill groups execute prompts every
 //! step. Any group holding both running decodes and running prompts alternates homogeneous decode
 //! and chunk-bounded prompt turns according to a [`Cadence`] derived from declared latency targets
-//! or measured step budgets, and only consumes a turn when placeable work actually fits in that
-//! step—so an unplaceable prompt never forces running decodes to yield an idle step.
+//! or measured step budgets, tracked in a scale-invariant fixed-point deficit space so bucket
+//! changes never cause starvation storms, and only consumes a turn when placeable work actually
+//! fits in the step budget.
 
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -24,6 +25,14 @@ pub(crate) enum Phase {
     Decode,
     Prefill,
 }
+
+/// Fixed denominator for [`PhaseTurn`]'s scale-invariant normalized deficit.
+///
+/// Chosen as `720_720 * 1_000` (a multiple of `1..=16`, `18`, `20`, `24`, `25`, `30`, `50`, `100`,
+/// and `1000`) so declared percentage shares and small integer ratios convert without rounding
+/// drift while arbitrary coprime microsecond buckets share the same `[0, DEFICIT_SCALE]` unit
+/// coordinate space across step transitions.
+const DEFICIT_SCALE: i64 = 720_720_000;
 
 /// Reduced positive decode-to-prefill turn ratio (`decode : prefill`) for mixed groups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,18 +181,38 @@ impl Cadence {
         }
         base
     }
+
+    /// Projects this ratio onto the fixed `[1, DEFICIT_SCALE - 1]` step-share coordinate space,
+    /// returning `(decode_threshold, prefill_increment)` with
+    /// `decode_threshold + prefill_increment == DEFICIT_SCALE`.
+    ///
+    /// One decode step accrues `prefill_increment` toward the `decode_threshold` trigger; one
+    /// prefill step pays `decode_threshold`. Because every cadence shares the same `DEFICIT_SCALE`
+    /// denominator, switching from a coprime microsecond ratio such as `(30_007, 10_003)` to a
+    /// reduced ratio such as `(3, 1)` preserves the exact fraction of a cycle already elapsed.
+    fn normalized_steps(self) -> (i64, i64) {
+        let decode = u128::from(self.decode.max(1));
+        let prefill = u128::from(self.prefill.max(1));
+        let total = decode + prefill;
+        let scale = DEFICIT_SCALE as u128;
+        let prefill_inc = ((prefill * scale + total / 2) / total).clamp(1, scale - 1) as i64;
+        let decode_threshold = DEFICIT_SCALE - prefill_inc;
+        (decode_threshold, prefill_inc)
+    }
 }
 
 checkpoint_state! {
-    /// Smooth Bresenham deficit tracker governing mixed-group decode/prefill turns across steps.
+    /// Scale-invariant Bresenham deficit tracker governing mixed-group decode/prefill turns.
     ///
-    /// Positive `deficit` tracks decode steps run since the last prefill turn; once
-    /// `deficit >= cadence.decode`, the next mixed step prefers prefill. Only actually placed
-    /// mixed-group work updates `deficit`, so an unplaceable step never burns a turn.
+    /// `scaled_deficit` records net prefill credit owed in fixed-point units of [`DEFICIT_SCALE`]
+    /// (independent of any bucket's `gcd` scale): once `scaled_deficit >= decode_threshold`, the
+    /// next mixed step prefers prefill. Only actually placed mixed-group work updates
+    /// `scaled_deficit`, and bidirectional clamping keeps recovery bounded to a single cycle even
+    /// across abrupt cadence changes or forced fallbacks.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct PhaseTurn {
-        /// Accumulated prefill deficit in cadence units.
-        pub(crate) deficit: i64,
+        /// Accumulated prefill deficit in fixed-point units of [`DEFICIT_SCALE`].
+        pub(crate) scaled_deficit: i64,
         /// Whether the very first mixed step opens with prefill (`true` for `Arrival`, `false`
         /// for `LatencySplit` and `DemandSplit`).
         pub(crate) start_prefill: bool,
@@ -194,7 +223,7 @@ impl PhaseTurn {
     /// Starts with a decode turn on the first mixed step.
     pub(crate) const fn decode_first() -> Self {
         Self {
-            deficit: 0,
+            scaled_deficit: 0,
             start_prefill: false,
         }
     }
@@ -202,14 +231,15 @@ impl PhaseTurn {
     /// Starts with a prefill turn on the first mixed step.
     pub(crate) const fn prefill_first() -> Self {
         Self {
-            deficit: 0,
+            scaled_deficit: 0,
             start_prefill: true,
         }
     }
 
     /// Returns the preferred phase for mixed groups under `cadence` without mutating state.
     pub(crate) fn preferred(&self, cadence: Cadence) -> Phase {
-        if self.start_prefill || self.deficit >= i64::from(cadence.decode) {
+        let (decode_threshold, _) = cadence.normalized_steps();
+        if self.start_prefill || self.scaled_deficit >= decode_threshold {
             Phase::Prefill
         } else {
             Phase::Decode
@@ -218,22 +248,27 @@ impl PhaseTurn {
 
     /// Advances turn state after a mixed group actually placed work in phase `ran`.
     pub(crate) fn record(&mut self, ran: Phase, cadence: Cadence) {
-        let dw = i64::from(cadence.decode);
-        let pw = i64::from(cadence.prefill);
+        let (decode_threshold, prefill_inc) = cadence.normalized_steps();
         if self.start_prefill {
             self.start_prefill = false;
-            self.deficit = match ran {
+            self.scaled_deficit = match ran {
                 Phase::Prefill => 0,
-                Phase::Decode => dw,
+                Phase::Decode => decode_threshold,
             };
             return;
         }
         match ran {
             Phase::Decode => {
-                self.deficit = self.deficit.saturating_add(pw).min(dw.saturating_add(pw));
+                self.scaled_deficit = self
+                    .scaled_deficit
+                    .saturating_add(prefill_inc)
+                    .clamp(-decode_threshold, DEFICIT_SCALE);
             }
             Phase::Prefill => {
-                self.deficit = self.deficit.saturating_sub(dw).max(-dw);
+                self.scaled_deficit = self
+                    .scaled_deficit
+                    .saturating_sub(decode_threshold)
+                    .clamp(-decode_threshold, DEFICIT_SCALE);
             }
         }
     }
@@ -308,11 +343,12 @@ pub(crate) fn schedule_running<'s, P: PhasePolicy>(
     prompts.sort_by_key(|item| (item.arrived_at, item.id));
 
     let any_mixed = (0..count).any(|g| group_has_prompts[g] && group_has_decodes[g]);
-    let mixed_decode_count = decodes
-        .iter()
-        .filter(|item| decoders.contains(&item.held) && group_has_prompts[item.held])
-        .count() as u32;
-    let cadence = policy.cadence(mixed_decode_count.max(decodes.len() as u32));
+    let mixed_decode_count = (0..count)
+        .filter(|&g| group_has_prompts[g] && group_has_decodes[g])
+        .map(|g| decodes.iter().filter(|item| item.held == g).count() as u32)
+        .max()
+        .unwrap_or(1);
+    let cadence = policy.cadence(mixed_decode_count);
     let preferred = turn.preferred(cadence);
 
     let mut mixed_placed_prompt = vec![false; count];
@@ -320,10 +356,13 @@ pub(crate) fn schedule_running<'s, P: PhasePolicy>(
     let mut mixed_prompt_cap = vec![chunk.get(); count];
 
     // On a preferred prefill turn for mixed groups, reserve enough step budget for pure decode
-    // groups and cross-group decode transfers first, then attempt to place mixed-group prompts
-    // before running decodes. Any mixed group where no prompt fits (`step.free(g) == 0` or zero
-    // remaining token/request budget) leaves `mixed_placed_prompt[g] == false` and is immediately
-    // served by the decode pass below without wasting a step.
+    // groups and cross-group decode transfers first, then place mixed-group prompts up to the
+    // remaining step budget. Already-running prompts are never truncated or skipped by
+    // `step.free(g)` (which measures room for *new* requests and deducts overwrite state pages):
+    // placing them lets the engine reclaim blocks via `Schedule::preempt` instead of starving
+    // running prompts into `Fault::Stalled`. Any mixed group whose prompt could not fit in the
+    // step budget (`prompt_tokens == 0`, `prompt_requests == 0`, or `step.place == None`) leaves
+    // `mixed_placed_prompt[g] == false` and immediately falls back to running decodes below.
     let mut remaining_prompts: Vec<Running<'s>> = Vec::new();
     if any_mixed && preferred == Phase::Prefill {
         let mut reserved_tokens = 0_u32;
@@ -350,14 +389,13 @@ pub(crate) fn schedule_running<'s, P: PhasePolicy>(
                 continue;
             }
             if prompt_requests == 0 || prompt_tokens == 0 {
+                remaining_prompts.push(item);
                 continue;
             }
-            let free = step.free(item.held);
             let wanted = item
                 .pending
                 .min(chunk.get())
                 .min(mixed_prompt_cap[item.held])
-                .min(free)
                 .min(prompt_tokens);
             if wanted == 0 {
                 continue;
@@ -421,7 +459,6 @@ pub(crate) fn schedule_running<'s, P: PhasePolicy>(
             item.pending
                 .min(chunk.get())
                 .min(mixed_prompt_cap[item.held])
-                .min(step.free(item.held))
                 .min(room.get())
         } else {
             item.pending.min(chunk.get()).min(room.get())
@@ -606,5 +643,285 @@ mod tests {
         assert_eq!(fallback.preferred(cadence), Phase::Prefill);
         fallback.record(Phase::Decode, cadence);
         assert_eq!(fallback.preferred(cadence), Phase::Prefill);
+    }
+
+    #[test]
+    fn phase_turn_is_scale_invariant_across_coprime_bucket_switches_in_both_directions() {
+        // Reproduce a realistic bucket switch: step 1..2 hit coprime measured timings
+        // `(decode_us = 10_003, prefill_us = 30_007)` (`gcd = 1`, cadence 30_007 : 10_003), then
+        // step 3 switches to a reduced bucket `(12_000, 36_000)` (`gcd = 12_000`, cadence 3 : 1).
+        let coprime = Cadence::new(30_007, 10_003);
+        let reduced = Cadence::new(3, 1);
+
+        // Forward direction: 2 decode steps under coprime cadence, then switch to (3, 1).
+        // Must take 1 more decode step and then 1 prefill — never a multi-thousand prefill storm.
+        let mut forward = PhaseTurn::decode_first();
+        assert_eq!(forward.preferred(coprime), Phase::Decode);
+        forward.record(Phase::Decode, coprime);
+        assert_eq!(forward.preferred(coprime), Phase::Decode);
+        forward.record(Phase::Decode, coprime);
+
+        let after_forward: Vec<Phase> = (0..6)
+            .map(|_| {
+                let phase = forward.preferred(reduced);
+                forward.record(phase, reduced);
+                phase
+            })
+            .collect();
+        assert_eq!(
+            after_forward,
+            [
+                Phase::Decode,
+                Phase::Prefill,
+                Phase::Decode,
+                Phase::Decode,
+                Phase::Decode,
+                Phase::Prefill,
+            ]
+        );
+
+        // Positive saturation under coprime cadence, then switch to (3, 1): at most 1 prefill
+        // before decodes resume.
+        let mut positive_sat = PhaseTurn::decode_first();
+        for _ in 0..5 {
+            positive_sat.record(Phase::Decode, coprime);
+        }
+        assert_eq!(positive_sat.preferred(reduced), Phase::Prefill);
+        positive_sat.record(Phase::Prefill, reduced);
+        assert_eq!(positive_sat.preferred(reduced), Phase::Decode);
+
+        // Reverse direction: forced prefill when deficit == 0 under coprime cadence drives
+        // `scaled_deficit` negative (`-decode_threshold`), then cadence switches to (3, 1).
+        // Recovery must be bounded to at most 1 payback cycle + 1 normal 3:1 cycle (6 decodes),
+        // never 30,000+ consecutive decode steps.
+        let mut reverse = PhaseTurn::decode_first();
+        reverse.record(Phase::Prefill, coprime);
+        let mut decodes_until_prefill = 0;
+        while reverse.preferred(reduced) == Phase::Decode {
+            reverse.record(Phase::Decode, reduced);
+            decodes_until_prefill += 1;
+            assert!(
+                decodes_until_prefill <= 8,
+                "decode streak exceeded bounded single-cycle recovery after coprime switch"
+            );
+        }
+        assert_eq!(decodes_until_prefill, 6);
+        assert_eq!(reverse.preferred(reduced), Phase::Prefill);
+    }
+
+    #[test]
+    fn mixed_group_running_prompt_places_full_chunk_when_free_is_zero_or_small() {
+        use hlse::Checkpointable;
+        use hlse::decision::Candidates;
+        use hlse::request::Request;
+        use hlse::schedule::{Batch, Block, Group, Packing, Schedule, Shortage, Victim};
+        use hlse_testing::{Base, Record, budget};
+
+        struct FixedMixedSchedule {
+            cadence: Cadence,
+            turn: PhaseTurn,
+        }
+
+        impl Checkpointable for FixedMixedSchedule {}
+
+        impl PhasePolicy for FixedMixedSchedule {
+            fn cadence(&self, _active_decodes: u32) -> Cadence {
+                self.cadence
+            }
+        }
+
+        impl Schedule for FixedMixedSchedule {
+            fn pick<'s>(
+                &mut self,
+                requests: Candidates<'s, Request>,
+                groups: Candidates<'s, Group>,
+                budget: Budget,
+            ) -> Vec<Batch<'s>> {
+                let mut step = Packing::new(groups, &budget);
+                let count = step.groups().len();
+                let (running, _waiting) = requests.partition(|request| request.group().is_some());
+                let mut turn = self.turn;
+                schedule_running(
+                    running,
+                    &mut step,
+                    0..count,
+                    NonZeroU32::new(512).unwrap(),
+                    &mut turn,
+                    self,
+                );
+                self.turn = turn;
+                step.finish()
+            }
+
+            fn preempt<'s>(
+                &mut self,
+                _requests: Candidates<'s, Request>,
+                _blocks: Candidates<'s, Block>,
+                _shortage: Shortage,
+            ) -> Vec<Victim<'s>> {
+                Vec::new()
+            }
+        }
+
+        let mut base = Base::default();
+        base.record(
+            1,
+            Record {
+                arrived_at: 1,
+                emitted_at: 1,
+                pending: 2048,
+                generated: 0,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        base.record(
+            2,
+            Record {
+                arrived_at: 2,
+                emitted_at: 2,
+                pending: 1,
+                generated: 5,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+
+        // Even with 0 free positions (e.g. high KV watermark or full SSM overwrite ring) or a
+        // small free count (`7 < 512`), an already-running prompt MUST place its full chunk so the
+        // engine triggers `Schedule::preempt` rather than starving into `Fault::Stalled` or
+        // micro-chunking off-bucket.
+        for free in [0_u32, 7] {
+            let mut schedule = FixedMixedSchedule {
+                cadence: Cadence::new(1, 1),
+                turn: PhaseTurn::prefill_first(),
+            };
+            assert_eq!(
+                base.pick(&mut schedule, &[free], budget(4096, 16)),
+                [(0, 1, 512)],
+                "running prompt must place full chunk when free={free}"
+            );
+        }
+    }
+
+    #[test]
+    fn exhausted_prompt_budget_on_preferred_prefill_falls_back_to_decode_and_keeps_credit() {
+        use hlse::Checkpointable;
+        use hlse::decision::Candidates;
+        use hlse::request::Request;
+        use hlse::schedule::{Batch, Block, Group, Packing, Schedule, Shortage, Victim};
+        use hlse_testing::{Base, Record, budget};
+
+        struct UnplaceableTransferSchedule {
+            turn: PhaseTurn,
+        }
+
+        impl Checkpointable for UnplaceableTransferSchedule {}
+
+        impl PhasePolicy for UnplaceableTransferSchedule {
+            fn cadence(&self, _active_decodes: u32) -> Cadence {
+                Cadence::new(3, 1)
+            }
+
+            fn transfer_target(
+                &self,
+                _step: &Packing<'_>,
+                _decoders: Range<usize>,
+                _prompt_busy: &[bool],
+            ) -> Option<usize> {
+                // Simulates all decode groups unable to accept a transfer in this step.
+                None
+            }
+        }
+
+        impl Schedule for UnplaceableTransferSchedule {
+            fn pick<'s>(
+                &mut self,
+                requests: Candidates<'s, Request>,
+                groups: Candidates<'s, Group>,
+                budget: Budget,
+            ) -> Vec<Batch<'s>> {
+                let mut step = Packing::new(groups, &budget);
+                let (running, _waiting) = requests.partition(|request| request.group().is_some());
+                let mut turn = self.turn;
+                schedule_running(
+                    running,
+                    &mut step,
+                    1..2,
+                    NonZeroU32::new(512).unwrap(),
+                    &mut turn,
+                    self,
+                );
+                self.turn = turn;
+                step.finish()
+            }
+
+            fn preempt<'s>(
+                &mut self,
+                _requests: Candidates<'s, Request>,
+                _blocks: Candidates<'s, Block>,
+                _shortage: Shortage,
+            ) -> Vec<Victim<'s>> {
+                Vec::new()
+            }
+        }
+
+        // Group 0 is a pure prefill group holding an already-decoding request awaiting transfer;
+        // Group 1 is a mixed group holding both a running prompt and a running decode.
+        let mut base = Base::default();
+        base.record(
+            1,
+            Record {
+                arrived_at: 1,
+                emitted_at: 1,
+                pending: 2,
+                generated: 4,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        base.record(
+            2,
+            Record {
+                arrived_at: 2,
+                emitted_at: 2,
+                pending: 2048,
+                generated: 0,
+                group: Some(1),
+                ..Record::default()
+            },
+        );
+        base.record(
+            3,
+            Record {
+                arrived_at: 3,
+                emitted_at: 3,
+                pending: 1,
+                generated: 6,
+                group: Some(1),
+                ..Record::default()
+            },
+        );
+
+        let mut schedule = UnplaceableTransferSchedule {
+            turn: PhaseTurn::prefill_first(),
+        };
+
+        // Step 1: preferred prefill turn, but `budget.tokens == 2` is fully reserved by the
+        // non-mixed decode on group 0 (`prompt_tokens == 0`). When that transfer cannot place,
+        // mixed group 1 falls back to its local decode without wasting a step, and preserves
+        // prefill credit for step 2.
+        assert_eq!(
+            base.pick(&mut schedule, &[1 << 20, 1 << 20], budget(2, 16)),
+            [(1, 3, 1)]
+        );
+        assert_eq!(schedule.turn.preferred(Cadence::new(3, 1)), Phase::Prefill);
+
+        // Step 2: once step budget has room for prefill, mixed group 1 immediately takes its
+        // preserved prefill turn.
+        assert_eq!(
+            base.pick(&mut schedule, &[1 << 20, 1 << 20], budget(4096, 16)),
+            [(1, 2, 512)]
+        );
     }
 }

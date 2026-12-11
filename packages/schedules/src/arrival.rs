@@ -453,16 +453,12 @@ mod tests {
         };
 
         // Prefill takes 3x decode (30ms vs 10ms) -> after the initial prefill turn, equal GPU
-        // time schedules 3 decode steps before the next prefill chunk.
+        // time schedules 3 decode steps before the next prefill chunk. Even when `free == [0]`
+        // (high watermark / full overwrite state ring), an already-running prompt MUST still place
+        // its full chunk so the engine can preempt rather than starving into `Fault::Stalled`.
         let mut schedule = Arrival::default();
-        // Step 1 opens with prefill, but with 0 free positions the prompt cannot fit so decode
-        // runs immediately instead of idling; once room opens, prefill takes its turn next.
         assert_eq!(
             base.pick(&mut schedule, &[0], profiled.clone()),
-            [(0, 2, 1)]
-        );
-        assert_eq!(
-            base.pick(&mut schedule, &[1 << 20], profiled.clone()),
             [(0, 1, 512)]
         );
         for _ in 0..3 {
@@ -471,9 +467,6 @@ mod tests {
                 [(0, 2, 1)]
             );
         }
-        assert_eq!(
-            base.pick(&mut schedule, &[1 << 20], profiled),
-            [(0, 1, 512)]
-        );
+        assert_eq!(base.pick(&mut schedule, &[0], profiled), [(0, 1, 512)]);
     }
 }

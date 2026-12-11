@@ -537,7 +537,7 @@ mod tests {
             decode: 34.25,
             at: Some(Instant::from_nanos(5_000_000)),
             phase_turn: PhaseTurn {
-                deficit: 1,
+                scaled_deficit: 180_180_000,
                 start_prefill: false,
             },
         };
@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(sched.prefill, 120.5);
         assert_eq!(sched.decode, 34.25);
         assert_eq!(sched.at, Some(Instant::from_nanos(5_000_000)));
-        assert_eq!(sched.phase_turn.deficit, 1);
+        assert_eq!(sched.phase_turn.scaled_deficit, 180_180_000);
 
         // Legacy v1 layout (`[magic][1u8][...]`) is rejected by the shape-derived fingerprint.
         let mut legacy = Vec::new();
@@ -567,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_single_group_respects_declared_share_and_rescues_decode_when_prompt_cannot_fit() {
+    fn mixed_single_group_respects_declared_share_and_never_starves_running_prompt_at_zero_free() {
         let mut base = Base::default();
         base.options_mut().chunked_prefill_size = 512;
         base.record(
@@ -600,12 +600,16 @@ mod tests {
                 [(0, 1, 4)]
             );
         }
-        // Step 4 prefers prefill, but with 0 free KV positions the prompt cannot fit so decode
-        // keeps running; step 5 runs the prompt immediately once room returns.
-        assert_eq!(base.pick(&mut schedule, &[0], budget(512, 64)), [(0, 1, 4)]);
+        // Step 4 prefers prefill: even with 0 free KV positions (high watermark / full overwrite
+        // state ring), the already-running prompt places its full chunk so the engine can preempt
+        // rather than starving into `Fault::Stalled`, then step 5 resumes decode.
+        assert_eq!(
+            base.pick(&mut schedule, &[0], budget(512, 64)),
+            [(0, 2, 512)]
+        );
         assert_eq!(
             base.pick(&mut schedule, &[1 << 20], budget(512, 64)),
-            [(0, 2, 512)]
+            [(0, 1, 4)]
         );
     }
 
