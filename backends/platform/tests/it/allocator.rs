@@ -680,3 +680,52 @@ fn an_exported_block_follows_the_storage_a_restore_maps() {
         "after the restore the block exports the storage the restore mapped"
     );
 }
+
+/// A single pool chunk spanning multiple VMM granularity units (`4 * granularity`) maps,
+/// suspends, and restores cleanly using whole-mapping `cuMemSetAccess`.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn multi_granularity_pool_chunk_maps_suspends_and_restores() {
+    let _driver = exclusive_driver();
+    let device = platform::Device::new(DEVICE).unwrap();
+    let granularity = platform::DeviceAllocation::granularity(DEVICE).unwrap();
+    let chunk_bytes = 4 * granularity;
+    let reserve_bytes = 8 * granularity;
+    let budget = RecordingBudget::new(reserve_bytes as u64);
+    let mut allocator = with_budget(&device, &budget);
+    allocator
+        .reserve(PoolKind::Resident, reserve_bytes)
+        .unwrap();
+    let stream = platform::Stream::with_least_priority(device.id()).unwrap();
+
+    let chunk = allocator.allocate(PoolKind::Resident, chunk_bytes).unwrap();
+    assert_eq!(chunk.len(), chunk_bytes);
+    let tail_offset = chunk_bytes - 32;
+    let host = platform::PinnedBuffer::new(DEVICE, 32).unwrap();
+    // SAFETY: `chunk` and `host` remain mapped and idle until synchronization completes.
+    unsafe {
+        platform::fill_u8(&at(&chunk, 0, 32), 0x11, &stream)
+            .map(drop)
+            .unwrap();
+        platform::fill_u8(&at(&chunk, tail_offset, 32), 0x7e, &stream)
+            .map(drop)
+            .unwrap();
+    }
+    stream.synchronize().unwrap();
+
+    allocator
+        .suspend(&platform::quiesce(allocator.device()).unwrap())
+        .unwrap();
+    allocator
+        .restore(&platform::quiesce(allocator.device()).unwrap())
+        .unwrap();
+
+    // SAFETY: `chunk` is restored at its original virtual address and outlives synchronization.
+    unsafe {
+        platform::copy(&locked(&host, 0, 32), &at(&chunk, tail_offset, 32), &stream)
+            .map(drop)
+            .unwrap();
+    }
+    stream.synchronize().unwrap();
+    assert_eq!(read(&host), vec![0x7e; 32]);
+}
