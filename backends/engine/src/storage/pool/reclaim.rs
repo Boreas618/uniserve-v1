@@ -1,10 +1,9 @@
-//! Dual-arena pool control, region/placement bookkeeping, trial gating, and segment wake/reclaim.
+//! Dual-arena pool control, region/placement bookkeeping, and segment wake/reclaim.
 
 use std::sync::Arc;
 
 use hlse_core::dual_pool::{DualPoolOutput, Subregion};
-use platform::{Event, Pending, Recording, Stream};
-use proto::config::WriteProtection;
+use platform::{Event, Pending, Recording};
 
 use super::arena::{ArenaSubregion, Extent, MigrationDirection, SplitRelease, SplitRestore};
 use super::info;
@@ -214,45 +213,6 @@ impl KvStorage {
     /// GuardPage length in bytes (one device VMM granularity in `"always"` mode, `0` otherwise).
     pub fn guard_bytes(&self) -> u64 {
         self.arena.guard_bytes()
-    }
-
-    /// Enters hardware write-protection for kernel trial `generation`:
-    /// - `"always"`: blocks trial blocks from publishing into `ImmutableArena` before commit;
-    /// - `"off"`: no-op.
-    pub fn begin_trial(&mut self, generation: u64, _stream: Option<&Stream>) -> Result<()> {
-        match self.config.write_protection {
-            WriteProtection::Off => Ok(()),
-            WriteProtection::Always => {
-                self.publisher.begin_trial(generation);
-                Ok(())
-            }
-        }
-    }
-
-    /// Commits hardware write-protection for kernel trial `generation`:
-    /// - `"always"`: lifts the trial publication barrier so new blocks may publish;
-    /// - `"off"`: no-op.
-    pub fn commit_trial(&mut self, generation: u64, _stream: Option<&Stream>) -> Result<()> {
-        match self.config.write_protection {
-            WriteProtection::Off => Ok(()),
-            WriteProtection::Always => {
-                self.publisher.commit_trial(generation);
-                Ok(())
-            }
-        }
-    }
-
-    /// Rolls back hardware write-protection for kernel trial `generation`:
-    /// - `"always"`: lifts the trial barrier after discarding trial `MutableState`;
-    /// - `"off"`: no-op.
-    pub fn rollback_trial(&mut self, generation: u64, _stream: Option<&Stream>) -> Result<()> {
-        match self.config.write_protection {
-            WriteProtection::Off => Ok(()),
-            WriteProtection::Always => {
-                self.publisher.rollback_trial(generation);
-                Ok(())
-            }
-        }
     }
 
     /// Resolves `region` to the corresponding [`ArenaSubregion`] (`Main`, `Immutable`, `Mutable`),

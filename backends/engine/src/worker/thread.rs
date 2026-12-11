@@ -1773,9 +1773,9 @@ impl Thread {
     /// Rolls back preparation state on runners `0..count` after a preparation error.
     fn rollback_prepared_runners(&mut self, count: usize, number: u64) {
         for earlier in &mut self.runners[..count] {
-            earlier.rollback_model(number);
+            let _ = earlier.rollback_resource(crate::runner::Resource::Model, number);
             let given_back = earlier
-                .rollback_shape(number)
+                .rollback_resource(crate::runner::Resource::Shape, number)
                 .and_then(|_| earlier.graphs().rollback(number));
             if let Err(error) = given_back {
                 tracing::debug!(
@@ -1959,7 +1959,7 @@ impl Thread {
         // replacements use zero-recapture `Graph::with_functions` retargeting; remaining changed
         // buckets are captured again over the instances that profiled them.
         if let Some((model, Some(profiled))) = remodel {
-            if !runner.prepare_model(number, model)? {
+            if !runner.prepare_resource(number, crate::runner::PrepareSpec::Model(model))? {
                 return Err(Error::Invariant(format!(
                     "runner {index} was profiled with the generation's model and does not \
                      compute with it"
@@ -2054,11 +2054,14 @@ impl Thread {
 
         let region = reshape.map(|reshape| reshape.regions.get(index).cloned().unwrap_or_default());
         let shaped = match (reshape, region) {
-            (Some(reshape), Some(region)) => runner.reshape(
+            (Some(reshape), Some(region)) => runner.prepare_resource(
                 number,
-                (&reshape.options, reshape.model.as_ref()),
-                Arc::clone(next),
-                region,
+                crate::runner::PrepareSpec::Shape {
+                    options: &reshape.options,
+                    model: reshape.model.as_ref(),
+                    kernels: Arc::clone(next),
+                    region,
+                },
             )?,
             _ => false,
         };
@@ -2330,31 +2333,24 @@ impl Thread {
             }
         }
 
-        // Arm KV-cache trial write-protection BEFORE switching runners so the first trial batch
-        // cannot overwrite committed KV/state (`"always"` blocks trial publication). Track every
-        // side effect per runner so any mid-loop failure cleanly compensates prior runners.
+        // Track every side effect per runner so any mid-loop failure cleanly compensates prior
+        // runners in reverse order without leaving a split generation state.
         let mut applied: Vec<(usize, bool, bool, bool)> = Vec::with_capacity(self.runners.len());
         for index in 0..self.runners.len() {
             let runner = &mut self.runners[index];
             let step = (|| -> Result<(bool, bool, bool)> {
-                runner.begin_trial_protection(number)?;
                 let reshaped = runner
                     .reshaped()
                     .is_some_and(|(shaped, _)| shaped == number);
                 if reshaped {
-                    if let Err(error) = runner.switch_shape(number) {
-                        let _ = runner.rollback_trial_protection(number);
-                        return Err(error);
-                    }
+                    runner.switch_resource(crate::runner::Resource::Shape, number)?;
                     Ok((true, false, false))
                 } else {
-                    if let Err(error) = runner.graphs().switch(number) {
-                        let _ = runner.rollback_trial_protection(number);
-                        return Err(error);
-                    }
-                    if let Err(error) = runner.switch_model(number) {
+                    runner.graphs().switch(number)?;
+                    if let Err(error) =
+                        runner.switch_resource(crate::runner::Resource::Model, number)
+                    {
                         let _ = runner.graphs().rollback(number);
-                        let _ = runner.rollback_trial_protection(number);
                         return Err(error);
                     }
                     Ok((false, true, true))
@@ -2370,14 +2366,15 @@ impl Thread {
                     {
                         let earlier = &mut self.runners[prev];
                         if switched_model {
-                            earlier.rollback_model(number);
+                            let _ =
+                                earlier.rollback_resource(crate::runner::Resource::Model, number);
                         }
                         if reshaped {
-                            let _ = earlier.rollback_shape(number);
+                            let _ =
+                                earlier.rollback_resource(crate::runner::Resource::Shape, number);
                         } else if switched_graphs {
                             let _ = earlier.graphs().rollback(number);
                         }
-                        let _ = earlier.rollback_trial_protection(number);
                     }
                     return Err(error);
                 }
@@ -2395,15 +2392,15 @@ impl Thread {
     fn commit(&mut self, number: u64, submission: &Arc<SubmissionState>) -> Result<bool> {
         let mut committed = Ok(());
         let mut renew = Vec::new();
-        let mut kept_models = Vec::new();
+        let mut retired = Vec::new();
         for index in 0..self.runners.len() {
             match self.commit_runner(index, number) {
-                Ok((needs_renew, kept)) => {
-                    if needs_renew {
+                Ok(outcome) => {
+                    if outcome.committed {
                         renew.push(index);
                     }
-                    if let Some(model) = kept {
-                        kept_models.push(model);
+                    if let Some(state) = outcome.retired {
+                        retired.push(state);
                     }
                 }
                 Err(error) => {
@@ -2454,14 +2451,14 @@ impl Thread {
             }
         }
 
-        if actions.is_empty() && kept_models.is_empty() {
+        if actions.is_empty() && retired.is_empty() {
             return committed.map(|()| false);
         }
 
         let capturer = match self.capturer() {
             Ok(capturer) => capturer,
             Err(error) => {
-                crate::reaper::reap(kept_models);
+                crate::reaper::reap(retired);
                 return match committed {
                     Err(prior) => Err(prior),
                     Ok(()) => Err(error),
@@ -2470,7 +2467,7 @@ impl Thread {
         };
         let in_flight = self.queue.take_in_flight();
         let completion = capture::CommitCompletion::new(Arc::clone(submission), in_flight);
-        capturer.finish_commit(number, actions, kept_models, committed.err(), completion);
+        capturer.finish_commit(number, actions, retired, committed.err(), completion);
         Ok(true)
     }
 
@@ -2485,24 +2482,17 @@ impl Thread {
     /// Commits generation `number` on runner `index` ([`Thread::commit`]), returning whether the
     /// capture thread must renew its forward instances for this runner and any superseded model
     /// or shape handle to drop off the serving worker thread.
-    fn commit_runner(
-        &mut self,
-        index: usize,
-        number: u64,
-    ) -> Result<(bool, Option<Box<dyn std::any::Any + Send>>)> {
+    fn commit_runner(&mut self, index: usize, number: u64) -> Result<crate::runner::Committed> {
         let runner = self
             .runners
             .get_mut(index)
             .ok_or_else(|| Error::Invariant(format!("the worker holds no runner {index}")))?;
-        // Complete fallible trial write-protection commit before irreversibly dropping the kept
-        // shape/generation so a refusal leaves the kept generation intact for rollback.
-        runner.commit_trial_protection(number)?;
-        let (reshaped, kept_shape) = runner.take_committed_shape(number)?;
-        if reshaped {
-            return Ok((true, kept_shape));
+        let shape = runner.commit_resource(crate::runner::Resource::Shape, number)?;
+        if shape.committed {
+            return Ok(shape);
         }
         runner.graphs().commit(number)?;
-        Ok(runner.take_committed_model(number))
+        runner.commit_resource(crate::runner::Resource::Model, number)
     }
 
     /// Rolls generation `number` back on every runner: the capture thread examines no further
@@ -2546,18 +2536,16 @@ impl Thread {
 
         // A runner that switched to the generation's shape serves the kept one again; one that
         // prepared a shape gives it back, and its serving graphs end the generation beside them.
-        // Always release trial write-protection even if shape/graph rollback failed.
         for runner in &mut self.runners {
-            runner.rollback_model(number);
+            let model_rolled = runner.rollback_resource(crate::runner::Resource::Model, number);
             let graphs_rolled = runner
-                .rollback_shape(number)
+                .rollback_resource(crate::runner::Resource::Shape, number)
                 .and_then(|served| match served {
                     true => Ok(()),
                     false => runner.graphs().rollback(number),
                 });
-            let protection_rolled = runner.rollback_trial_protection(number);
             if rolled_back.is_ok() {
-                rolled_back = graphs_rolled.and(protection_rolled);
+                rolled_back = model_rolled.and(graphs_rolled).map(|_| ());
             }
         }
 

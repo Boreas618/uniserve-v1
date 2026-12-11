@@ -139,8 +139,8 @@ pub(in crate::process) struct HostServices {
     /// Engine-hosted wasm protocol `Handler` pool (inference pool + isolated `/metrics`/`/admin`
     /// host).
     pub(in crate::process) handlers: Arc<HandlerPool>,
-    /// Engine-hosted wasm `Controller` runtime, lazily opened on `TuneControllers`.
-    pub(in crate::process) controller: Arc<Mutex<Option<controllers::ControllerHost>>>,
+    /// Engine-hosted wasm `Controller` runtime, lazily opened off-lock and atomically swapped.
+    pub(in crate::process) controller: Arc<controllers::ControllerSlot>,
     /// Engine-hosted wasm `Schedule::pick` replica router.
     pub(in crate::process) router: Arc<Mutex<router::Router>>,
     /// Checkpoint tokenizer, chat template renderer, image processor, and output parser.
@@ -185,7 +185,7 @@ impl HostServices {
                 work_threads,
                 query_threads,
             )),
-            controller: Arc::new(Mutex::new(None)),
+            controller: Arc::new(controllers::ControllerSlot::new()),
             router: Arc::new(Mutex::new(router::Router::with_pool_cap(
                 store,
                 egress,

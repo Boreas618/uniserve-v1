@@ -105,10 +105,11 @@ pub(crate) struct State {
     /// The generation whose loaded modules a launching context's calls reach. A meta context
     /// holds an empty one until a profile run sets the generation it profiles.
     pub(crate) kernels: Option<Arc<Generation>>,
-    /// Stack of module keys reached by each active nested call being recorded, matching the
-    /// nesting of [`crate::call`] and [`crate::dispatch::begin_call`]/`end_call` so an inner call
-    /// (e.g. a copy inside a package kernel) never discards modules reached by its enclosing call.
-    pub(crate) reached: Vec<Vec<builder::Key>>,
+    /// Stack of `(key, pin)` module references reached by each active nested call being recorded,
+    /// matching the nesting of [`crate::call`] and [`crate::dispatch::begin_call`]/`end_call` so
+    /// an inner call (e.g. a copy inside a package kernel) never discards modules reached by its
+    /// enclosing call and keeps their catalog entries pinned until the launch record is built.
+    pub(crate) reached: Vec<Vec<(builder::Key, crate::sources::KernelHandle)>>,
     /// The comparison of an update's two sides a diagnostic forward computes under
     /// ([`crate::comparison`]).
     pub(crate) comparison: Option<Arc<Mutex<Comparison>>>,
@@ -163,7 +164,7 @@ pub(crate) struct State {
 }
 
 /// One entry in a recorded launch table ([`Context::record_launches`], [`Context::take_launches`]).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone)]
 pub struct LaunchRecord {
     /// Operator name (for example `"rms_norm"` or `"launch"`).
     pub operator: Cow<'static, str>,
@@ -175,27 +176,113 @@ pub struct LaunchRecord {
     pub shadow_bytes: u64,
     /// Operand/attribute fingerprint ([`crate::fingerprint`]).
     pub fingerprint: u64,
+    /// Catalog pins keeping every module key named by `key` alive in the process catalog while
+    /// this launch record is retained.
+    pins: Vec<crate::sources::KernelHandle>,
+}
+
+impl std::fmt::Debug for LaunchRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LaunchRecord")
+            .field("operator", &self.operator)
+            .field("key", &self.key)
+            .field("path", &self.path)
+            .field("shadow_bytes", &self.shadow_bytes)
+            .field("fingerprint", &self.fingerprint)
+            .finish()
+    }
+}
+
+impl PartialEq for LaunchRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.operator == other.operator
+            && self.key == other.key
+            && self.path == other.path
+            && self.shadow_bytes == other.shadow_bytes
+            && self.fingerprint == other.fingerprint
+    }
+}
+
+impl Eq for LaunchRecord {}
+
+impl PartialOrd for LaunchRecord {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LaunchRecord {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (
+            self.operator.as_ref(),
+            &self.key,
+            &self.path,
+            self.shadow_bytes,
+            self.fingerprint,
+        )
+            .cmp(&(
+                other.operator.as_ref(),
+                &other.key,
+                &other.path,
+                other.shadow_bytes,
+                other.fingerprint,
+            ))
+    }
+}
+
+impl std::hash::Hash for LaunchRecord {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.operator.as_ref().hash(state);
+        self.key.hash(state);
+        self.path.hash(state);
+        self.shadow_bytes.hash(state);
+        self.fingerprint.hash(state);
+    }
 }
 
 impl LaunchRecord {
     /// Constructs a launch record with explicit operator, key, and module path (zero shadow bytes
-    /// and fingerprint).
+    /// and fingerprint), pinning any module keys named in `key` that exist in the catalog.
     #[must_use]
     pub fn new(
         operator: impl Into<Cow<'static, str>>,
         key: impl Into<String>,
         path: impl Into<String>,
     ) -> Self {
+        let key = key.into();
+        let pins = crate::sources::pin_launch_entry(&key);
         Self {
             operator: operator.into(),
-            key: key.into(),
+            key,
             path: path.into(),
             shadow_bytes: 0,
             fingerprint: 0,
+            pins,
         }
     }
 
-    /// Returns a normalized copy carrying only `(operator, key)` for deduplicated key sets.
+    /// Internal constructor used by launch recording when catalog pins are already held.
+    pub(crate) fn recorded(
+        operator: Cow<'static, str>,
+        key: String,
+        path: String,
+        shadow_bytes: u64,
+        fingerprint: u64,
+        pins: Vec<crate::sources::KernelHandle>,
+    ) -> Self {
+        Self {
+            operator,
+            key,
+            path,
+            shadow_bytes,
+            fingerprint,
+            pins,
+        }
+    }
+
+    /// Returns a normalized copy carrying only `(operator, key)` for deduplicated key sets,
+    /// preserving the catalog pins for its module keys.
     #[must_use]
     pub fn key_only(&self) -> Self {
         Self {
@@ -204,6 +291,7 @@ impl LaunchRecord {
             path: String::new(),
             shadow_bytes: 0,
             fingerprint: 0,
+            pins: self.pins.clone(),
         }
     }
 }
@@ -1108,7 +1196,7 @@ impl Folder<'_> {
             .state
             .reached
             .last()
-            .and_then(|reached| reached.iter().position(|reached| reached == key))
+            .and_then(|reached| reached.iter().position(|(reached, _)| reached == key))
             .map_or(0, |place| place as u64 + 1);
         self.word(place);
     }

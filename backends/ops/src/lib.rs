@@ -37,7 +37,9 @@ pub mod compute {
         Arg, Module, StagedModule, device, finish, launch, load, load_staged, loads_modules,
         module_message, request, stage, start, workspace,
     };
-    pub use crate::sources::{Sources, Text};
+    pub use crate::sources::{
+        ImageLookup, KernelCatalog, KernelHandle, Sources, StagedArtifact, Text, catalog, pin_keys,
+    };
 }
 
 pub mod packages {
