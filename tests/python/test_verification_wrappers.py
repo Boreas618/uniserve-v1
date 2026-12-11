@@ -371,17 +371,48 @@ def test_verification_report_parses_logs_and_enforces_gates(
     assert data["verus"]["verified"] == 6141
     assert data["verus"]["status"] == "pass"
     assert data["sany"]["parsed"] == 1
+    assert data["sany"]["status"] == "partial"
+    assert len(data["sany"]["missing_models"]) == len(data["models"]) - 1
     assert data["tlaps"]["by_model"]["graph-lease"]["obligations"] == 42
     assert data["suites"]["by_model"]["graph-lease"]["ok"] == 1
 
-    # Partial inputs must fail `--require-complete` so missing CI logs fail.
-    incomplete_res = subprocess.run(
+    # Full SANY coverage across all declared models yields `status == "pass"`.
+    sany_full = tmp_path / "sany-full.log"
+    sany_full.write_text(
+        "".join(f"{model}/Main: parsed\n" for model in data["models"])
+    )
+    full_json = tmp_path / "summary-full-sany.json"
+    full_res = subprocess.run(
+        [
+            "python3",
+            str(REPORT_SCRIPT),
+            "render",
+            "--sany-log",
+            str(sany_full),
+            "--json",
+            str(full_json),
+            "--require-pass",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert full_res.returncode == 0, full_res.stdout + full_res.stderr
+    full_data = json.loads(full_json.read_text())
+    assert full_data["sany"]["status"] == "pass"
+    assert full_data["sany"]["missing_models"] == []
+
+    # Truncated SANY log must fail `--require-complete` (fail-closed coverage).
+    partial_sany_res = subprocess.run(
         [
             "python3",
             str(REPORT_SCRIPT),
             "render",
             "--verus-log",
             str(verus_ok),
+            "--sany-log",
+            str(sany_ok),
             "--require-complete",
         ],
         cwd=ROOT,
@@ -389,7 +420,8 @@ def test_verification_report_parses_logs_and_enforces_gates(
         text=True,
         check=False,
     )
-    assert incomplete_res.returncode != 0
+    assert partial_sany_res.returncode != 0
+    assert "sany" in partial_sany_res.stderr
 
     # A failing TLAPS obligation must fail `--require-pass`.
     (tlaps_dir / "graph-lease" / "GraphLeaseProof.log").write_text(
@@ -418,9 +450,17 @@ def test_rust_gpu_suites_validate_and_dry_run(tmp_path: Path) -> None:
 
     from hlse_testing import rust_gpu_suites
 
+    # Static discovery (`validate`, `list`, `run --dry-run`) must succeed with
+    # zero `cargo` executable on PATH (as in the Rust-less Python CI job).
+    no_cargo_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+    }
+
     validate = subprocess.run(
         ["python3", str(RUST_GPU_SUITES), "validate"],
         cwd=ROOT,
+        env=no_cargo_env,
         capture_output=True,
         text=True,
         check=False,
@@ -430,6 +470,7 @@ def test_rust_gpu_suites_validate_and_dry_run(tmp_path: Path) -> None:
     listed = subprocess.run(
         ["python3", str(RUST_GPU_SUITES), "list", "--json"],
         cwd=ROOT,
+        env=no_cargo_env,
         capture_output=True,
         text=True,
         check=False,
@@ -446,6 +487,7 @@ def test_rust_gpu_suites_validate_and_dry_run(tmp_path: Path) -> None:
     dry = subprocess.run(
         ["python3", str(RUST_GPU_SUITES), "run", "gpu1", "--dry-run"],
         cwd=ROOT,
+        env=no_cargo_env,
         capture_output=True,
         text=True,
         check=False,
@@ -454,11 +496,10 @@ def test_rust_gpu_suites_validate_and_dry_run(tmp_path: Path) -> None:
     assert "Dry-run plan for tiers gpu1" in dry.stdout
 
     # mnnvl-2node must fail fast when HLSE_PEER_HOST is unset.
-    env = {k: v for k, v in os.environ.items() if k != "HLSE_PEER_HOST"}
     no_peer = subprocess.run(
         ["python3", str(RUST_GPU_SUITES), "run", "mnnvl-2node"],
         cwd=ROOT,
-        env=env,
+        env=no_cargo_env,
         capture_output=True,
         text=True,
         check=False,

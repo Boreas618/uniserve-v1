@@ -25,12 +25,15 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -122,77 +125,202 @@ class IgnoredTest:
         return dataclasses.asdict(self)
 
 
-def load_workspace_targets(
-    root: Path = REPO_ROOT,
-) -> tuple[list[Path], list[TargetSpec]]:
-    """Return `(member_dirs, targets)` from `cargo metadata --no-deps`."""
-    proc = subprocess.run(
-        [
-            "cargo",
-            "metadata",
-            "--no-deps",
-            "--format-version=1",
-            "--locked",
-            "--offline",
-        ],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
+def resolve_cargo() -> str:
+    """Resolve `cargo` from PATH or `${CARGO_HOME:-$HOME/.cargo}/bin/cargo`."""
+    if found := shutil.which("cargo"):
+        return found
+    cargo_home = Path(os.environ.get("CARGO_HOME") or (Path.home() / ".cargo"))
+    candidate = cargo_home / "bin" / "cargo"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    raise RuntimeError(
+        "cargo executable not found on PATH or under "
+        f"{cargo_home / 'bin' / 'cargo'}"
     )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"cargo metadata failed (exit {proc.returncode}): "
-            f"{proc.stderr.strip()}"
-        )
-    meta = json.loads(proc.stdout)
-    member_ids = set(meta.get("workspace_members", []))
+
+
+def _expand_workspace_members(root: Path) -> list[Path]:
+    """Read `[workspace].members` from root `Cargo.toml` without cargo."""
+    cargo_toml = root / "Cargo.toml"
+    with cargo_toml.open("rb") as fh:
+        manifest = tomllib.load(fh)
+    workspace = manifest.get("workspace", {})
+    raw_members = workspace.get("members", [])
+    raw_excludes = workspace.get("exclude", [])
+
+    excluded: set[Path] = set()
+    for pat in raw_excludes:
+        for hit in glob.glob(str(root / pat)):
+            excluded.add(Path(hit).resolve())
+
     member_dirs: list[Path] = []
+    seen: set[Path] = set()
+    for pat in raw_members:
+        matches = sorted(glob.glob(str(root / pat)))
+        if not matches:
+            matches = [str(root / pat)]
+        for hit in matches:
+            mdir = Path(hit).resolve()
+            if mdir in seen or mdir in excluded:
+                continue
+            if (mdir / "Cargo.toml").is_file():
+                seen.add(mdir)
+                member_dirs.append(mdir)
+    return member_dirs
+
+
+def _load_member_targets(manifest_dir: Path) -> list[TargetSpec]:
+    """Parse lib, test, and bin targets from one member `Cargo.toml`."""
+    with (manifest_dir / "Cargo.toml").open("rb") as fh:
+        data = tomllib.load(fh)
+    pkg = data.get("package")
+    if not pkg or "name" not in pkg:
+        return []
+    pkg_name = str(pkg["name"])
+    autotests = bool(pkg.get("autotests", True))
+    autobins = bool(pkg.get("autobins", True))
     targets: list[TargetSpec] = []
-    for pkg in meta.get("packages", []):
-        if pkg.get("id") not in member_ids:
-            continue
-        pkg_name = pkg["name"]
-        manifest_dir = Path(pkg["manifest_path"]).resolve().parent
-        member_dirs.append(manifest_dir)
-        for tgt in pkg.get("targets", []):
-            kinds = set(tgt.get("kind", []))
-            src_path = Path(tgt["src_path"]).resolve()
-            if "lib" in kinds or "proc-macro" in kinds:
-                targets.append(
-                    TargetSpec(
-                        package=pkg_name,
-                        kind="lib",
-                        name=tgt["name"],
-                        root_dir=src_path.parent,
-                        src_path=src_path,
-                    )
+
+    # Library / proc-macro target.
+    lib_cfg = data.get("lib")
+    if isinstance(lib_cfg, dict):
+        lib_path = (manifest_dir / lib_cfg.get("path", "src/lib.rs")).resolve()
+        lib_name = str(lib_cfg.get("name", pkg_name.replace("-", "_")))
+        if lib_path.is_file():
+            targets.append(
+                TargetSpec(
+                    package=pkg_name,
+                    kind="lib",
+                    name=lib_name,
+                    root_dir=lib_path.parent,
+                    src_path=lib_path,
                 )
-            elif "test" in kinds:
-                root_dir = (
-                    src_path.parent
-                    if src_path.name == "main.rs" or src_path.name == "mod.rs"
-                    else src_path
+            )
+    else:
+        default_lib = (manifest_dir / "src" / "lib.rs").resolve()
+        if default_lib.is_file():
+            targets.append(
+                TargetSpec(
+                    package=pkg_name,
+                    kind="lib",
+                    name=pkg_name.replace("-", "_"),
+                    root_dir=default_lib.parent,
+                    src_path=default_lib,
                 )
+            )
+
+    # Integration test targets (`[[test]]` + Cargo `autotests`).
+    declared_test_paths: set[Path] = set()
+    declared_test_names: set[str] = set()
+    for entry in data.get("test", []):
+        name = str(entry["name"])
+        rel = entry.get("path", f"tests/{name}.rs")
+        src = (manifest_dir / rel).resolve()
+        declared_test_paths.add(src)
+        declared_test_names.add(name)
+        root_dir = src.parent if src.name in ("main.rs", "mod.rs") else src
+        targets.append(
+            TargetSpec(
+                package=pkg_name,
+                kind="test",
+                name=name,
+                root_dir=root_dir,
+                src_path=src,
+            )
+        )
+    if autotests:
+        tests_dir = manifest_dir / "tests"
+        if tests_dir.is_dir():
+            for child in sorted(tests_dir.iterdir()):
+                if child.is_file() and child.suffix == ".rs":
+                    src = child.resolve()
+                    name = child.stem
+                    root_dir = src
+                elif child.is_dir() and (child / "main.rs").is_file():
+                    src = (child / "main.rs").resolve()
+                    name = child.name
+                    root_dir = src.parent
+                else:
+                    continue
+                if src in declared_test_paths or name in declared_test_names:
+                    continue
                 targets.append(
                     TargetSpec(
                         package=pkg_name,
                         kind="test",
-                        name=tgt["name"],
+                        name=name,
                         root_dir=root_dir,
-                        src_path=src_path,
+                        src_path=src,
                     )
                 )
-            elif "bin" in kinds:
+
+    # Binary targets (`[[bin]]` + Cargo `autobins`).
+    declared_bin_paths: set[Path] = set()
+    declared_bin_names: set[str] = set()
+    for entry in data.get("bin", []):
+        name = str(entry["name"])
+        rel = entry.get("path", f"src/bin/{name}.rs")
+        src = (manifest_dir / rel).resolve()
+        declared_bin_paths.add(src)
+        declared_bin_names.add(name)
+        targets.append(
+            TargetSpec(
+                package=pkg_name,
+                kind="bin",
+                name=name,
+                root_dir=src.parent,
+                src_path=src,
+            )
+        )
+    if autobins:
+        default_bin = (manifest_dir / "src" / "main.rs").resolve()
+        if (
+            default_bin.is_file()
+            and default_bin not in declared_bin_paths
+            and pkg_name not in declared_bin_names
+        ):
+            targets.append(
+                TargetSpec(
+                    package=pkg_name,
+                    kind="bin",
+                    name=pkg_name,
+                    root_dir=default_bin.parent,
+                    src_path=default_bin,
+                )
+            )
+        bin_dir = manifest_dir / "src" / "bin"
+        if bin_dir.is_dir():
+            for child in sorted(bin_dir.iterdir()):
+                if child.is_file() and child.suffix == ".rs":
+                    src = child.resolve()
+                    name = child.stem
+                elif child.is_dir() and (child / "main.rs").is_file():
+                    src = (child / "main.rs").resolve()
+                    name = child.name
+                else:
+                    continue
+                if src in declared_bin_paths or name in declared_bin_names:
+                    continue
                 targets.append(
                     TargetSpec(
                         package=pkg_name,
                         kind="bin",
-                        name=tgt["name"],
-                        root_dir=src_path.parent,
-                        src_path=src_path,
+                        name=name,
+                        root_dir=src.parent,
+                        src_path=src,
                     )
                 )
+    return targets
+
+
+def load_workspace_targets(
+    root: Path = REPO_ROOT,
+) -> tuple[list[Path], list[TargetSpec]]:
+    """Return `(member_dirs, targets)` parsed purely from `Cargo.toml` files."""
+    member_dirs = _expand_workspace_members(root)
+    targets: list[TargetSpec] = []
+    for manifest_dir in member_dirs:
+        targets.extend(_load_member_targets(manifest_dir))
     return member_dirs, targets
 
 
@@ -457,11 +585,11 @@ def validate_ignored_tests(root: Path = REPO_ROOT) -> list[str]:
 
 
 def _list_binary_ignored_tests(
-    target: TargetSpec, cargo_args: list[str], root: Path
+    cargo: str, target: TargetSpec, cargo_args: list[str], root: Path
 ) -> list[str]:
     """Ask `cargo test -- --list --ignored` for exact test names."""
     cmd = [
-        "cargo",
+        cargo,
         "test",
         *target.cargo_args,
         *cargo_args,
@@ -675,6 +803,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 print(f"    - [hw:{item.tier}] {item.fn_name} ({loc})")
         return 0
 
+    cargo = resolve_cargo()
     out_dir = Path(args.output_dir)
     logs_dir = out_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -682,11 +811,13 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     for key, items in sorted(by_target.items()):
         tgt = target_map[key]
-        binary_names = _list_binary_ignored_tests(tgt, cargo_args, REPO_ROOT)
+        binary_names = _list_binary_ignored_tests(
+            cargo, tgt, cargo_args, REPO_ROOT
+        )
         for item in items:
             exact_name = _match_exact_test_name(item, binary_names)
             cmd = [
-                "cargo",
+                cargo,
                 "test",
                 *tgt.cargo_args,
                 *cargo_args,
