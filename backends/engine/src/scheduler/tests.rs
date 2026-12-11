@@ -8104,3 +8104,492 @@ fn next_deadline_tracks_starvation_timeout_of_passed_over_requests() {
         "clearing passed_over must immediately clear starvation_due"
     );
 }
+
+/// Regression for the `fig2` permanent zero-throughput stall (`running=0, waiting=17, GPU=0%`):
+/// when all `mapped_slots` (`16`) on a newly promoted target epoch are occupied by pre-copy
+/// follower holders (`groups[0].held == 16 == mapped_slots`, `free == 0`) and a non-adopting
+/// request (`Message::WarmUp` or a fresh client arrival) lands at `waiting[0]` ahead of the 16
+/// migrated continuations (`waiting[1..=16]`), `Scheduler::admit()` must adopt every ready
+/// holder-backed continuation immediately (consuming 0 extra slots) instead of breaking at
+/// `waiting[0]` in a permanent head-of-line deadlock.
+#[test]
+fn adoptable_continuations_bypass_full_slot_hol_waiting_warmup_and_new_arrivals() {
+    let (mut sched, mut pool, _) = make_dual_scheduler(64, 64);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.slots = 128;
+    sched.groups[0].mapped_slots = 16;
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.config.max_running_requests = 128;
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+    let root = sched.lend_root(0);
+
+    // Pre-copy 16 predecessor owners (`44..60`), filling all 16 pre-mapped step-page slots.
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Precopy(tx));
+    sched.step();
+    let owners_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
+        .expect("Precopy Owners request");
+    let runs: Vec<(u32, OwnerId, u8, u32, u32)> =
+        (44..60).map(|owner| (1, OwnerId(owner), 0, 0, 2)).collect();
+    push_completion(&mut pool, owners_id, Completion::Owners { runs });
+    sched.step();
+
+    let mut follows = Vec::new();
+    let mut next_slot = 1u32;
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            Request::Attach { .. } => {
+                push_completion(&mut pool, id, Completion::Attached { slot: next_slot });
+                next_slot += 1;
+            }
+            Request::Import {
+                owner,
+                lender,
+                follow: true,
+                ..
+            } => {
+                follows.push((id, owner, lender.owner.0));
+            }
+            other => panic!("unexpected precopy request: {other:?}"),
+        }
+    }
+    assert_eq!(follows.len(), 16);
+    assert_eq!(sched.groups[0].held, 16);
+    assert_eq!(sched.slots(0), 16);
+
+    // Catch up all 16 pre-copy followers (`done: false` so follow stays open until lend).
+    for (idx, &(follow_id, _, _)) in follows.iter().enumerate() {
+        let base = (idx as u64) * 2 * PAGE;
+        push_completion(
+            &mut pool,
+            follow_id,
+            Completion::Followed {
+                blocks: vec![(0, 0), (0, 1)],
+                pages: vec![
+                    Page {
+                        arena: 0,
+                        offset: base,
+                        bytes: PAGE,
+                    },
+                    Page {
+                        arena: 0,
+                        offset: base + PAGE,
+                        bytes: PAGE,
+                    },
+                ],
+                done: false,
+            },
+        );
+    }
+    sched.step();
+    rx.try_recv().expect("streaming pre-copy caught up");
+
+    // Promote: `WarmUp` arrives first at `waiting[0]` while `groups[0].held == 16 == mapped_slots`.
+    let make_req = |req_id: u64, prompt: Vec<u32>, max_und_tokens: usize, lend| {
+        proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(req_id),
+            trace: 0,
+            prompt_token_ids: prompt,
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend,
+            extras: Default::default(),
+        }
+    };
+    let warmup = make_req(0, vec![1], 2, None);
+    sched.apply(Message::WarmUp(
+        Box::new(warmup),
+        std::num::NonZeroU32::new(16).unwrap(),
+    ));
+    sched.step();
+    assert_eq!(
+        sched.requests.waiting.len(),
+        1,
+        "WarmUp must wait when all 16 mapped slots are occupied by pre-copy holders"
+    );
+
+    // All 16 migrated continuations arrive behind `WarmUp` (`waiting.len() == 17`), then the
+    // predecessor lends all 16 owners so their streaming follows emit `Followed { done: true }`.
+    for (idx, &(_, _, lender_owner)) in follows.iter().enumerate() {
+        let req = make_req(
+            100 + idx as u64,
+            vec![(idx as u32) + 2; 34],
+            8,
+            Some(proto::request::Lend {
+                endpoint: None,
+                session: 1,
+                owner: lender_owner,
+                tokens: 34,
+                stored: 0,
+                root: Some(root),
+            }),
+        );
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(req)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    sched.step();
+    assert_eq!(
+        sched.requests.waiting.len(),
+        17,
+        "1 WarmUp + 16 continuations wait while follows are still active"
+    );
+
+    for &(follow_id, _, _) in &follows {
+        push_completion(
+            &mut pool,
+            follow_id,
+            Completion::Followed {
+                blocks: Vec::new(),
+                pages: Vec::new(),
+                done: true,
+            },
+        );
+    }
+
+    // Pump scheduler steps until background prompt hashing completes and all 16 continuations adopt
+    // their pre-copy holders and finish their final imports.
+    let mut final_imports = 0usize;
+    for _ in 0..20 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Take { .. } => {
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                Request::Import { follow: false, .. } => {
+                    final_imports += 1;
+                    push_completion(&mut pool, id, Completion::Imported { pages: Vec::new() });
+                }
+                Request::Attach { .. } => {
+                    panic!("holder-adopting continuation must reuse its holder without Attach");
+                }
+                _ => {}
+            }
+        }
+        if sched.serving.held().len() == 16 && !sched.serving.has_pending_imports() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    assert_eq!(
+        sched.serving.held().len(),
+        16,
+        "all 16 continuations must adopt their holders without HOL deadlock behind WarmUp"
+    );
+    assert_eq!(final_imports, 16);
+    assert_eq!(
+        sched.groups[0].held, 16,
+        "adopting holders must not overbook mapped_slots"
+    );
+    assert_eq!(
+        sched.requests.waiting.len(),
+        1,
+        "only WarmUp should remain waiting while all 16 mapped slots are occupied"
+    );
+
+    // Once post-drain growth raises `mapped_slots` above 16, `WarmUp` enters cleanly.
+    sched.groups[0].mapped_slots = 24;
+    sched.step();
+    assert!(
+        sched.requests.waiting.is_empty(),
+        "WarmUp must enter immediately once a slot becomes free"
+    );
+    assert_eq!(sched.serving.held().len(), 17);
+}
+
+/// Waiting continuations backed by an attached follower holder on a valid home already own their
+/// slot (`groups[home].held`) and must not inflate `contended()` slot demand or get blocked behind
+/// slot-starved requests in `enter_named()`.
+#[test]
+fn contended_and_enter_named_exclude_holder_backed_continuations_from_free_slot_contention() {
+    let (mut sched, mut pool, _) = make_dual_scheduler(16, 16);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.slots = 16;
+    sched.groups[0].mapped_slots = 3;
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.config.max_running_requests = 16;
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+    let root = sched.lend_root(0);
+
+    // Attach 2 pre-copy followers -> `held == 2`, `mapped_slots == 3`, so `free == 1`.
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Precopy(tx));
+    sched.step();
+    let owners_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
+        .expect("Owners");
+    push_completion(
+        &mut pool,
+        owners_id,
+        Completion::Owners {
+            runs: vec![(1, OwnerId(10), 0, 0, 1), (1, OwnerId(11), 0, 0, 1)],
+        },
+    );
+    sched.step();
+
+    let mut follow_ids = Vec::new();
+    let mut slot = 1u32;
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            Request::Attach { .. } => {
+                push_completion(&mut pool, id, Completion::Attached { slot });
+                slot += 1;
+            }
+            Request::Import { follow: true, .. } => follow_ids.push(id),
+            _ => {}
+        }
+    }
+    for (idx, &fid) in follow_ids.iter().enumerate() {
+        push_completion(
+            &mut pool,
+            fid,
+            Completion::Followed {
+                blocks: vec![(0, 0)],
+                pages: vec![Page {
+                    arena: 0,
+                    offset: (idx as u64) * PAGE,
+                    bytes: PAGE,
+                }],
+                done: false,
+            },
+        );
+    }
+    sched.step();
+    rx.try_recv().expect("precopy caught up");
+
+    // Enqueue 2 active-follow continuations + 1 fresh non-continuation request while `free == 1`:
+    // only the 1 fresh request acquires a free slot, so `contended()` must be `false` (1 <= 1).
+    let make_req = |req_id: u64, prompt: Vec<u32>, lend| proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(req_id),
+        trace: 0,
+        prompt_token_ids: prompt,
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 4,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend,
+        extras: Default::default(),
+    };
+    for (req_id, lender_owner) in [(10, 10u64), (11, 11u64)] {
+        let req = make_req(
+            req_id,
+            vec![5; 18],
+            Some(proto::request::Lend {
+                endpoint: None,
+                session: 1,
+                owner: lender_owner,
+                tokens: 18,
+                stored: 0,
+                root: Some(root),
+            }),
+        );
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(req)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    let fresh = make_req(99, vec![7; 4], None);
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(fresh)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    assert!(
+        !sched.contended(),
+        "holder-backed continuations must not count as contending for the 1 free slot"
+    );
+
+    // Finish both follows -> both continuations adopt their holders immediately even if `fresh`
+    // takes the 3rd slot (bringing `held` to `3 == mapped_slots`).
+    for &fid in &follow_ids {
+        push_completion(
+            &mut pool,
+            fid,
+            Completion::Followed {
+                blocks: Vec::new(),
+                pages: Vec::new(),
+                done: true,
+            },
+        );
+    }
+    for _ in 0..20 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot });
+                    slot += 1;
+                }
+                Request::Take { .. } => {
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                Request::Import { follow: false, .. } => {
+                    push_completion(&mut pool, id, Completion::Imported { pages: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+        if sched.requests.waiting.is_empty() && !sched.serving.has_pending_imports() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(sched.requests.waiting.is_empty());
+    assert_eq!(sched.serving.held().len(), 3);
+    assert_eq!(sched.groups[0].held, 3);
+}
+
+/// When `kv_cache_config.lease` is unset (`None`), `Scheduler::resume()` must still arm
+/// `holders_until` with `DEFAULT_FOLLOWER_TTL` so an orphaned pre-copy holder (whose lender
+/// completed before drain and will never send a continuation) releases its slot and unblocks
+/// waiting requests instead of leaking forever.
+#[test]
+fn orphaned_precopy_holder_releases_after_default_ttl_when_lease_unset() {
+    let (mut sched, mut pool, _, stamped) = make_dual_scheduler_stamped(16, 16);
+    let clock = crate::scheduler::Clock::driven();
+    sched.set_clock(clock.clone());
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.slots = 1;
+    sched.groups[0].mapped_slots = 1;
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.config.max_running_requests = 1;
+    sched.policy.config.lease = None;
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    // Attach 1 pre-copy holder occupying the single mapped slot.
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Precopy(tx));
+    sched.step();
+    let owners_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
+        .expect("Owners");
+    push_completion(
+        &mut pool,
+        owners_id,
+        Completion::Owners {
+            runs: vec![(1, OwnerId(77), 0, 0, 1)],
+        },
+    );
+    sched.step();
+    let mut follow_id = None;
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            Request::Attach { .. } => {
+                push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+            }
+            Request::Import { follow: true, .. } => follow_id = Some(id),
+            _ => {}
+        }
+    }
+    push_completion(
+        &mut pool,
+        follow_id.expect("follow"),
+        Completion::Followed {
+            blocks: vec![(0, 0)],
+            pages: vec![Page {
+                arena: 0,
+                offset: 0,
+                bytes: PAGE,
+            }],
+            done: true,
+        },
+    );
+    sched.step();
+    rx.try_recv().expect("precopy ready");
+
+    // Promote (`Resume`) with `lease == None` and enqueue a fresh request while no continuation
+    // ever arrives for orphaned owner 77.
+    sched.apply(Message::Resume);
+    assert!(
+        sched.handoff.holders_until.is_some(),
+        "resume() must arm holders_until even when kv_cache_config.lease is None"
+    );
+    let fresh = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(500),
+        trace: 0,
+        prompt_token_ids: vec![1, 2, 3],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 4,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(fresh)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+    assert_eq!(sched.requests.waiting.len(), 1);
+
+    // Advance past `DEFAULT_FOLLOWER_TTL`: orphaned pre-copy holder detaches and fresh enters.
+    clock.advance(
+        crate::scheduler::serving::DEFAULT_FOLLOWER_TTL + std::time::Duration::from_secs(1),
+    );
+    for _ in 0..10 {
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Detach { .. } => {
+                    push_completion(&mut pool, id, Completion::Done);
+                }
+                Request::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+                }
+                _ => {}
+            }
+        }
+        if sched.requests.waiting.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        !sched.handoff.has_holders(),
+        "orphaned pre-copy holder must be released after DEFAULT_FOLLOWER_TTL"
+    );
+    assert!(
+        sched.requests.waiting.is_empty(),
+        "fresh request must be admitted once orphaned pre-copy holder releases its slot"
+    );
+}

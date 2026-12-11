@@ -30,7 +30,7 @@ use super::super::handoff::{BlockRanges, FollowOrigin, ImportPhase, PendingImpor
 use super::super::{FollowRequest, Scheduler};
 
 /// Default stale-follower horizon when no lend lease duration is configured.
-const DEFAULT_FOLLOWER_TTL: Duration = Duration::from_secs(60);
+pub(in crate::scheduler) const DEFAULT_FOLLOWER_TTL: Duration = Duration::from_secs(60);
 
 enum PrecopyReply {
     /// Complete pre-copy once every listed owner's initial committed blocks have landed.
@@ -982,6 +982,14 @@ impl Scheduler {
         }
         self.launch_pending_follow(*owner);
         self.finish_precopy_if_ready();
+        if self
+            .handoff
+            .imports
+            .get(owner)
+            .is_some_and(|entry| !entry.is_follow_in_flight())
+        {
+            self.admit();
+        }
         true
     }
 
@@ -1096,14 +1104,23 @@ impl Scheduler {
         }
     }
 
-    /// Whether a follower holder for `lend` exists and still has an open `follow: true` import in
-    /// flight on the pool (awaiting `Completion::Followed { done: true }`).
+    /// Whether a follower holder for `lend` exists and still has an open `follow: true` import,
+    /// in-flight zero-copy `Pin`, or queued `pending_follow` on the pool.
     pub(super) fn has_active_follow_for(&self, lend: &proto::request::Lend) -> bool {
         let endpoint = self.normalized_endpoint(lend.endpoint.as_deref());
         self.handoff
             .follower_owner_for(endpoint.as_deref(), lend.session, lend.owner)
             .and_then(|owner| self.handoff.imports.get(&owner))
-            .is_some_and(PendingImport::is_follow_active)
+            .is_some_and(PendingImport::is_follow_in_flight)
+    }
+
+    /// Worker-group index of an already-attached follower holder matching `lend`, if any.
+    pub(super) fn follower_home_for(&self, lend: &proto::request::Lend) -> Option<usize> {
+        let endpoint = self.normalized_endpoint(lend.endpoint.as_deref());
+        let owner =
+            self.handoff
+                .follower_owner_for(endpoint.as_deref(), lend.session, lend.owner)?;
+        self.handoff.imports.get(&owner).map(|entry| entry.home)
     }
 
     /// Takes the follower holder matching `lend` (same-host or cross-host) for an arriving

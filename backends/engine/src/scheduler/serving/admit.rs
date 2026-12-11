@@ -572,6 +572,29 @@ impl Scheduler {
         }
         self.reject_waiting();
 
+        // Pass 1: Waiting continuations that already own a ready follower holder on a valid home
+        // group consume zero additional group slots (`groups[home].held` was already charged when
+        // the follower attached). Adopting them unconditionally before slot-acquiring admission
+        // and slot-contention checks prevents head-of-line deadlocks where a non-adopting request
+        // (such as `WarmUp` or a new client arrival) occupies `waiting[0]` while every mapped slot
+        // is held by pre-copy/follow holders waiting for their continuations behind it.
+        if !(self.lists_first() && !self.tier.listing.is_empty()) {
+            let waiting: Vec<RequestId> = self.requests.waiting.iter().copied().collect();
+            for id in waiting {
+                if self.lifecycle.stopped {
+                    return;
+                }
+                if self.requests.waiting.contains(&id)
+                    && self.ready_adoptable_holder_home(id).is_some()
+                {
+                    let _ = self.enter(id, None);
+                }
+            }
+            if self.requests.waiting.is_empty() {
+                return;
+            }
+        }
+
         if !self.serving.allow_admission(false) {
             // While handoff imports are pending in `Serving`, admit only waiting continuations so
             // brand-new prefills never starve or deadlock pending handoffs inside a tight
@@ -650,13 +673,36 @@ impl Scheduler {
             .is_some_and(|lend| self.has_active_follow_for(lend))
     }
 
+    /// Worker-group index of an already-attached follower holder that waiting continuation `id`
+    /// can adopt on a valid home group without acquiring a new slot, or `None` if `id` must
+    /// acquire a free slot on admission (including when no matching holder exists or the holder
+    /// sits on a group outside `self.homes(id)`).
+    fn adoptable_holder_home(&self, id: RequestId) -> Option<usize> {
+        let lend = self.requests.get(&id)?.input.lend.as_ref()?;
+        let holder_home = self.follower_home_for(lend)?;
+        let homes = self.homes(id)?;
+        homes.contains(&holder_home).then_some(holder_home)
+    }
+
+    /// Like [`Self::adoptable_holder_home`], additionally requiring that `id`'s prompt hash and
+    /// streaming follower have settled so [`Self::enter`] can adopt the holder immediately.
+    fn ready_adoptable_holder_home(&mut self, id: RequestId) -> Option<usize> {
+        if self.chains.is_hashing(id) || self.waiting_on_active_follow(id) {
+            return None;
+        }
+        self.adoptable_holder_home(id)
+    }
+
     /// Whether the waiting requests contend for the groups' slots: some slot is free, and fewer
-    /// are free than requests wait. Which of them take the slots is then the schedule's choice,
-    /// as a waiting request's admission is (`docs/configuration.md`, "Schedule"): taking them
-    /// in arrival order would serve a schedule that orders waiting requests otherwise (shortest
-    /// first, by priority) in arrival order whenever the slots bind. With no slot free nothing can
-    /// enter, and the waiting requests are not lent; with a slot for every one, each enters at
-    /// once and computes in the step it arrived for.
+    /// are free than slot-acquiring requests wait. Waiting continuations that already own an
+    /// adoptable follower holder on a valid home group do not contend for free slots (their slot
+    /// is already counted in `group_slot_demand`). Which of the contending requests take the free
+    /// slots is then the schedule's choice, as a waiting request's admission is
+    /// (`docs/configuration.md`, "Schedule"): taking them in arrival order would serve a schedule
+    /// that orders waiting requests otherwise (shortest first, by priority) in arrival order
+    /// whenever the slots bind. With no slot free nothing can enter, and the waiting requests are
+    /// not lent; with a slot for every one, each enters at once and computes in the step it
+    /// arrived for.
     pub(in crate::scheduler) fn contended(&self) -> bool {
         let free: usize = (0..self.groups.len())
             .map(|index| {
@@ -664,17 +710,27 @@ impl Scheduler {
                 self.slots(index).saturating_sub(held) as usize
             })
             .sum();
-        free > 0 && self.requests.waiting.len() > free
+        let slot_acquiring = self
+            .requests
+            .waiting
+            .iter()
+            .filter(|&&id| self.adoptable_holder_home(id).is_none())
+            .count();
+        free > 0 && slot_acquiring > free
     }
 
     /// The waiting requests the decision's answer named, each admitted on the group the answer
     /// named it on ([`Scheduler::enter`]), in the order of that group's work until the first that
-    /// cannot enter there: no request named later on a group takes the slot or the room an
-    /// earlier one waits for there, while the other groups' admissions go on.
+    /// cannot enter there: no slot-acquiring request named later on a group takes the slot or the
+    /// room an earlier one waits for there, while ready holder-adopting continuations (which need
+    /// no additional slot) and other groups' admissions go on.
     pub(in crate::scheduler) fn enter_named(&mut self, named: Vec<(RequestId, usize)>) {
         let mut blocked: HashSet<usize> = HashSet::new();
         for (id, group) in named {
-            if blocked.contains(&group) || !self.requests.waiting.contains(&id) {
+            if !self.requests.waiting.contains(&id) {
+                continue;
+            }
+            if blocked.contains(&group) && self.ready_adoptable_holder_home(id) != Some(group) {
                 continue;
             }
             if self.enter(id, Some(group)) == Entering::Waits {
@@ -1267,11 +1323,18 @@ impl Scheduler {
             })
             .collect();
         preempted.sort_unstable();
-        // The arrivals that contend for the slots, in arrival order ([`Scheduler::contended`]):
-        // the answer chooses which enter, as it chooses a preempted request's readmission. A
-        // drain admits nothing.
+        // The slot-acquiring arrivals that contend for the slots, in arrival order
+        // ([`Scheduler::contended`]): the answer chooses which enter, as it chooses a preempted
+        // request's readmission. Waiting continuations backed by an attached follower holder on a
+        // valid home already own their slot and are admitted through Pass 1 once their follow ends.
+        // A drain admits nothing.
         let arrivals: Vec<RequestId> = if self.lifecycle.draining.is_none() && self.contended() {
-            self.requests.waiting.iter().copied().collect()
+            self.requests
+                .waiting
+                .iter()
+                .copied()
+                .filter(|&id| self.adoptable_holder_home(id).is_none())
+                .collect()
         } else {
             Vec::new()
         };

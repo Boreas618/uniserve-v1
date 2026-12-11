@@ -2130,6 +2130,88 @@ fn lease_takeover_clears_previous_lessee_open_question_so_later_set_target_never
     assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
 }
 
+/// Regression for the `fig2` switch warning (`a scheduler replied to nothing the buffer pool
+/// asked; the reply is dropped` at `deployment.rs:1453`): when Session A has an open allocator
+/// `Upcall` on arena 0, Session B takes over the lease via `Request::Lease { arena: 0 }`, and
+/// Session A's already-in-flight `Request::Reply` for that displaced question arrives on the next
+/// turn, `Outstanding` absorbs the late displaced reply cleanly once (`hosted.refused == 0`)
+/// while still refusing a duplicate or forged `Request::Reply` (`hosted.refused == 1`).
+#[test]
+fn displaced_lessee_late_reply_after_lease_takeover_is_absorbed_without_refusal() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_secs(1), None);
+    let mut session_a = open(&mut hosted);
+    let mut session_b = open(&mut hosted);
+
+    session_a.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = hosted.turn(DEPLOYMENT, 10);
+    assert_eq!(
+        session_a.completion_with_lane(),
+        (Lane::Hot, (RequestId(1), Completion::Attached { slot: 1 }))
+    );
+
+    // Session A receives an open allocator upcall Q1 on arena 0.
+    session_a.submit(
+        2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    let _ = hosted.turn(DEPLOYMENT, 20);
+    let displaced_q1 = session_a.question();
+
+    // Session B steals the lease on arena 0 (`clear_other_lessee_questions` records `displaced_q1`).
+    session_b.submit(1, Request::Lease { arena: 0 });
+    let _ = hosted.turn(DEPLOYMENT, 30);
+    assert_eq!(
+        session_b.completion_with_lane(),
+        (Lane::Hot, (RequestId(1), Completion::Done))
+    );
+    assert!(matches!(
+        session_a.completion_with_lane(),
+        (Lane::Hot, (RequestId(2), Completion::Shortage { .. }))
+    ));
+
+    // Session A's already-in-flight reply to `displaced_q1` arrives after takeover: absorbed cleanly.
+    session_a.submit(
+        3,
+        Request::Reply {
+            question: displaced_q1,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    let _ = hosted.turn(DEPLOYMENT, 40);
+    assert_eq!(
+        hosted.refused, 0,
+        "legitimate displaced late reply must not increment protocol refusals"
+    );
+
+    // A second duplicate reply to the already-consumed `displaced_q1` (or any forged question ID)
+    // must still be counted as a protocol refusal.
+    session_a.submit(
+        4,
+        Request::Reply {
+            question: displaced_q1,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    let _ = hosted.turn(DEPLOYMENT, 50);
+    assert_eq!(
+        hosted.refused, 1,
+        "duplicate/forged reply after single displaced absorption must still be refused"
+    );
+    assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+}
+
 /// Waiting `Request::List` and shortage `Request::Evict` submitted on `Lane::Hot` must execute
 /// synchronously via `Machine::take` and overtake an already in-progress `Lane::Cold` maintenance
 /// operation without waiting in `BufferPool`'s maintenance queue (`HANDOFF.md:494-505`).
