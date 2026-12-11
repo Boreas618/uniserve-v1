@@ -1255,10 +1255,11 @@ fn a_created_segment_is_counted_as_created_until_it_is_released() {
     assert!(held - platform::created_bytes(DEVICE) < before + bytes as u64 / 2);
 
     segmented.release_segment(0).unwrap();
-    assert_eq!(platform::created_bytes(DEVICE), created_before);
-    // `release` unmaps the segment at once but hands the creating handle to
-    // the reclaimer, so the storage is freed when the queue has been made.
+    // `release` unmaps the segment at once and queues the creating handle for
+    // the reclaimer; both `created_bytes` and NVML drop the storage once
+    // `cuMemRelease` completes when the queue has been drained.
     reclaim::flush().unwrap();
+    assert_eq!(platform::created_bytes(DEVICE), created_before);
     let released = nvml.process_storage(DEVICE).unwrap();
     assert!(
         released < before + bytes as u64 / 2,
