@@ -95,11 +95,6 @@ impl Session {
         }
 
         let mut launch = prepare_golden_launch(spec);
-        let serving_devices: Vec<DeviceId> = launch
-            .devices
-            .iter()
-            .filter_map(|&ord| i32::try_from(ord).ok().map(DeviceId))
-            .collect();
         let placement = discover_sanitizer_placement(&launch.devices, spec.memory_limit);
         let offloaded = placement.offloaded;
         let weight_sources: Vec<DeviceId> = if offloaded {
@@ -108,7 +103,15 @@ impl Session {
                 offload = ?placement.devices,
                 "sanitizer offloaded onto idle GPUs with zero-copy P2P read-only weight mapping"
             );
-            launch.devices = placement.devices;
+            // Each rank maps its weights from the device the deployment serves it on, so those
+            // devices are read, in the ranks' order, before the ranks are placed elsewhere.
+            let serving_devices = crate::process::topology::ranks::members(&launch)?
+                .into_iter()
+                .map(|(_, _, _, device)| device)
+                .collect();
+            // The deployment places each rank on a serving device; the sanitizer's ranks are
+            // the same ranks on the devices it serves instead.
+            placement.place(&mut launch);
             serving_devices
         } else {
             Vec::new()

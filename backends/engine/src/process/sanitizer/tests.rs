@@ -4839,3 +4839,51 @@ fn a_host_without_the_predecessors_reference_scores_nothing_and_keeps_the_hard_g
     let (verdict, _) = verdict_of(vec![host(&reference, false), host(&reference, false)]);
     assert!(matches!(verdict, Verdict::Refused(_)));
 }
+
+/// A sanitizer offloaded onto idle GPUs runs the deployment's own ranks there: each rank of this
+/// host keeps its number, group and position and is placed on the offload device that stands in
+/// for its serving device, so every rank lands on a device the sanitizer's process serves. Ranks
+/// of other hosts keep the devices the deployment gave them.
+#[test]
+fn offloaded_sanitizer_ranks_are_placed_on_the_devices_the_sanitizer_serves() {
+    use proto::config::{RankDevice, WorkerRank};
+
+    use crate::process::topology::ranks::members;
+
+    let mut launch = testkit::serving::launch();
+    let host = launch.host.clone();
+    launch.devices = vec![0, 1];
+    let group = &mut launch.engine_config.parallel.worker_groups[0];
+    group.ranks = vec![
+        WorkerRank {
+            host: host.clone(),
+            device: RankDevice::cuda(0),
+        },
+        WorkerRank {
+            host: "another-host".to_owned(),
+            device: RankDevice::cuda(0),
+        },
+        WorkerRank {
+            host,
+            device: RankDevice::cuda(1),
+        },
+    ];
+    let serving: Vec<_> = members(&launch).expect("the serving placement");
+
+    let plan = PlacementPlan {
+        devices: vec![2, 3],
+        offloaded: true,
+    };
+    plan.place(&mut launch);
+
+    assert_eq!(launch.devices, [2, 3]);
+    let offloaded = members(&launch).expect("every rank is on a device the sanitizer serves");
+    assert_eq!(offloaded.len(), serving.len());
+    for (was, now) in serving.iter().zip(&offloaded) {
+        assert_eq!((was.0, was.1, was.2), (now.0, now.1, now.2));
+    }
+    let devices: Vec<i32> = offloaded.iter().map(|member| member.3.0).collect();
+    assert_eq!(devices, [2, 3]);
+    let ranks = &launch.engine_config.parallel.worker_groups[0].ranks;
+    assert_eq!(ranks[1].device, RankDevice::cuda(0));
+}
