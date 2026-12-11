@@ -292,52 +292,17 @@ impl ActiveStreams {
     }
 }
 
-pub(super) fn http_error_response(
-    status: u16,
-    reason: &str,
-    code: &str,
-    message: &str,
-    retry_after_secs: Option<u64>,
-    close: bool,
-) -> Vec<u8> {
-    let body = serde_json::json!({
-        "error": {
-            "message": message,
-            "type": "server_error",
-            "param": serde_json::Value::Null,
-            "code": code,
-        }
-    })
-    .to_string();
-    let retry_hdr = retry_after_secs
-        .map(|secs| format!("retry-after: {secs}\r\n"))
-        .unwrap_or_default();
-    let close_hdr = if close { "connection: close\r\n" } else { "" };
-    format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n{retry_hdr}{close_hdr}content-length: {}\r\n\r\n{body}",
-        body.len(),
-    )
-    .into_bytes()
-}
-
 /// Ends a response that cannot go on, whose request bytes were committed: a response whose head
-/// has not left is answered with a 503 its client retries; one that streams, whose head left,
-/// ends with its connection's close. The caller counts an inference request it ended
-/// (`Recorder::requests`).
+/// has not left is answered with the protocol's declared restarting response; one that streams,
+/// whose head left, ends with its connection's close. The caller counts an inference request it
+/// ended (`Recorder::requests`).
 pub(super) fn end_unfinished(
     conns: &ConnectionManager,
     conn_id: hlse_core::connections::ConnId,
     streamed: bool,
 ) {
     if !streamed {
-        let response = http_error_response(
-            503,
-            "Service Unavailable",
-            "server_restarting",
-            "The server restarted before the response was ready; retry the request",
-            Some(1),
-            true,
-        );
+        let response = conns.host_responses().format_restarting();
         conns.respond_current(conn_id, response);
     }
     conns.close_connection(conn_id);
@@ -824,9 +789,8 @@ pub(super) async fn drive_compute_request(
         .then(|| response_head_deadline(arrived, request_timeout))
         .flatten();
     let send_timeout_504 = |conns: &ConnectionManager| {
-        let response = http_error_response(
+        let response = conns.host_responses().format_error(
             504,
-            "Gateway Timeout",
             "request_timeout",
             "Request timed out before response head was sent",
             None,
@@ -1107,9 +1071,8 @@ async fn run_compute_loop(
     };
 
     let send_timeout_504 = |conns: &ConnectionManager| {
-        let response = http_error_response(
+        let response = conns.host_responses().format_error(
             504,
-            "Gateway Timeout",
             "request_timeout",
             "Request timed out before response head was sent",
             None,

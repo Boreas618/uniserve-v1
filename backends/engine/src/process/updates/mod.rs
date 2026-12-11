@@ -461,6 +461,7 @@ impl EpochLoop {
             );
         }
         let _ = self.services.controller.invalidate();
+        self.announce(true);
         self.operated(front, id, Ok(Some(reports::program_applied(true, built))));
         // When the reply left: the daemon's `program` phase ends once its updater takes it.
         service::logging::phase("replied", std::time::Instant::now());

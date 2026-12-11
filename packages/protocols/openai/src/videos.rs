@@ -161,6 +161,21 @@ impl Videos {
 }
 
 impl Handler for Videos {
+    fn declare(&self) -> hlse::handler::Declaration {
+        let mut decl = crate::api_declaration();
+        decl.body_limits.push(hlse::handler::BodyLimitRule {
+            method: "POST".to_owned(),
+            path: "/v1/videos".to_owned(),
+            limit: hlse::handler::BodyLimit::Media,
+        });
+        decl.body_limits.push(hlse::handler::BodyLimitRule {
+            method: "POST".to_owned(),
+            path: "/v1/videos/sync".to_owned(),
+            limit: hlse::handler::BodyLimit::Media,
+        });
+        decl
+    }
+
     fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         accept_http_bytes(bytes, |http| self.accept_http(http))
     }
@@ -200,6 +215,10 @@ impl Capabilities {
 }
 
 impl Handler for Capabilities {
+    fn declare(&self) -> hlse::handler::Declaration {
+        crate::api_declaration()
+    }
+
     fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         accept_reply_bytes(bytes, |http| self.accept_http(http))
     }

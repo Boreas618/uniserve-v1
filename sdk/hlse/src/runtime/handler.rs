@@ -124,6 +124,12 @@ pub mod http {
 
     /// The method and the target of the request line `line` (RFC 9112 §3): a token, a target free
     /// of control characters, and `HTTP/1.0` or `HTTP/1.1`, separated by single spaces.
+    pub fn parse_request_line(line: &str) -> Result<(&str, &str)> {
+        request_line(line)
+    }
+
+    /// The method and the target of the request line `line` (RFC 9112 §3): a token, a target free
+    /// of control characters, and `HTTP/1.0` or `HTTP/1.1`, separated by single spaces.
     fn request_line(line: &str) -> Result<(&str, &str)> {
         let mut parts = line.split(' ');
         let method = parts
@@ -481,6 +487,7 @@ pub mod http {
             409 => "Conflict",
             413 => "Payload Too Large",
             429 => "Too Many Requests",
+            431 => "Request Header Fields Too Large",
             500 => "Internal Server Error",
             502 => "Bad Gateway",
             503 => "Service Unavailable",
@@ -645,6 +652,386 @@ impl Response {
     }
 }
 
+/// Inbound wire framing recognized by a [`Handler`] package.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Framing {
+    /// Standard HTTP/1.x framing (`METHOD target HTTP/1.x\r\n...\r\n\r\n`).
+    #[default]
+    Http1,
+    /// Length-prefixed binary frame:
+    /// `[u16 BE path_len][UTF-8 path][u16 BE headers_len][JSON headers object][payload...]`.
+    ///
+    /// Matched when `1 <= path_len <= max_path_len` and the decoded path contains `path_marker`.
+    BinaryLengthPrefixed {
+        /// Substring that distinguishes this protocol's binary frame paths.
+        path_marker: String,
+        /// Maximum accepted byte length of the frame path prefix.
+        max_path_len: usize,
+        /// Case-insensitive key in the frame's JSON header map carrying `Bearer <token>`.
+        auth_header: String,
+    },
+}
+
+/// Listener isolation requirement declared by a [`Handler`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ListenerScope {
+    /// Reachable from both client and admin listeners.
+    #[default]
+    Any,
+    /// Served exclusively on the local admin listener; rejected on public client listeners.
+    AdminOnly,
+}
+
+/// Authentication requirement declared by a [`Handler`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuthScope {
+    /// Public route (no API key required).
+    #[default]
+    None,
+    /// Requires a valid `Bearer <api_key>` credential when `server_config.api_key` is set.
+    ApiKey,
+}
+
+/// Which deployment body-size ceiling governs a route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BodyLimit {
+    /// Standard request body limit (`server_config.max_request_body`).
+    #[default]
+    Default,
+    /// Expanded media-submission body limit (`max_request_body` + base64 `media_config.max_request_bytes`).
+    Media,
+}
+
+/// Method-and-path rule selecting a [`BodyLimit`] override declared by a [`Handler`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyLimitRule {
+    /// HTTP method (`"POST"`, etc.; empty matches any method).
+    pub method: String,
+    /// Exact path (without query string) matched by this rule.
+    pub path: String,
+    /// Ceiling applied when `method` and `path` match.
+    pub limit: BodyLimit,
+}
+
+/// Host execution lane requested by a [`Handler`] for concurrency isolation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionLane {
+    /// Standard request worker pool (or dedicated admin slot on the admin listener).
+    #[default]
+    Default,
+    /// Dedicated statement/query worker pool so observation queries never serialize behind
+    /// `/metrics` or inference streaming.
+    QueryPool,
+}
+
+/// Wire format used by the host when refusing a request before [`Handler::accept`] runs
+/// (oversized head/body, malformed framing, unauthorized, admin isolation, or unavailable).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErrorFormat {
+    /// HTTP/1.1 JSON error response (`{"error": {"message", "type", "param", "code"}}`).
+    #[default]
+    HttpJson,
+    /// 4-byte big-endian length-prefixed UTF-8 error text (`[u32 BE len][prefix + message]`).
+    BinaryPrefixed { prefix: String },
+}
+
+impl ErrorFormat {
+    /// Serializes a host-level refusal into wire bytes using this protocol's error framing.
+    pub fn format_error(
+        &self,
+        status: u16,
+        code: &str,
+        message: &str,
+        retry_after_secs: Option<u64>,
+        close: bool,
+    ) -> Vec<u8> {
+        match self {
+            Self::HttpJson => {
+                let error_type = match status {
+                    401 => "authentication_error",
+                    500..=599 => "server_error",
+                    _ => "invalid_request_error",
+                };
+                let body = serde_json::json!({
+                    "error": {
+                        "message": message,
+                        "type": error_type,
+                        "param": serde_json::Value::Null,
+                        "code": code,
+                    }
+                })
+                .to_string();
+                let mut response =
+                    http::Response::new(status).header("content-type", "application/json");
+                if let Some(secs) = retry_after_secs {
+                    response = response.header("retry-after", secs.to_string());
+                }
+                if close {
+                    response = response.header("connection", "close");
+                }
+                response.body(body.into_bytes()).to_http1_bytes()
+            }
+            Self::BinaryPrefixed { prefix } => {
+                let text = format!("{prefix}{message}");
+                let len = u32::try_from(text.len()).unwrap_or(u32::MAX);
+                let mut out = Vec::with_capacity(4 + text.len());
+                out.extend_from_slice(&len.to_be_bytes());
+                out.extend_from_slice(text.as_bytes());
+                out
+            }
+        }
+    }
+}
+
+/// Route-specific unavailability message declared by a [`Handler`] package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnavailableRoute {
+    /// Exact request path matched by this message (e.g. `"/admin/query"`).
+    pub path: String,
+    /// Human-readable message returned while no engine serves the deployment.
+    pub message: String,
+}
+
+/// Protocol-owned wire framing and templates exported by registered [`Handler`] packages to
+/// the daemon so the daemon never hardcodes HTTP/1.1 framing, status lines, route paths, or
+/// error text when refusing oversized frames or unavailable requests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostResponses {
+    /// Wire delimiter terminating a request head for host-level `service_unavailable` checks.
+    pub head_delimiter: Vec<u8>,
+    /// Wire error framing used for daemon-synthesized responses.
+    pub error_format: ErrorFormat,
+    /// `Retry-After` delay in seconds included on transient `503` responses, if applicable.
+    pub retry_after_secs: Option<u64>,
+    /// Client-listener error code when no engine serves (`"no_deployment"`).
+    pub no_deployment_code: String,
+    /// Client-listener error message when no engine serves.
+    pub no_deployment_message: String,
+    /// Admin-listener error code when no engine serves (`"service_unavailable"`).
+    pub admin_unavailable_code: String,
+    /// Admin-listener message template with `{path}` placeholder when a request path is known.
+    pub admin_unavailable_path_template: String,
+    /// Admin-listener fallback message when no request path could be extracted.
+    pub admin_unavailable_fallback: String,
+    /// Route-specific admin unavailability messages (e.g. `"/admin/query"`).
+    #[serde(default)]
+    pub unavailable_routes: Vec<UnavailableRoute>,
+    /// Error code when an in-flight response ends before headers leave during restart.
+    pub restarting_code: String,
+    /// Error message when an in-flight response ends before headers leave during restart.
+    pub restarting_message: String,
+    /// Error code when the connection receive buffer ceiling is exceeded.
+    pub payload_too_large_code: String,
+    /// Message template with `{max_bytes}` placeholder when receive buffer ceiling is exceeded.
+    pub payload_too_large_template: String,
+}
+
+impl Default for HostResponses {
+    fn default() -> Self {
+        Self::http_json_default()
+    }
+}
+
+impl HostResponses {
+    /// Standard HTTP/1.1 JSON host-response profile used by `http-api` and before the first
+    /// serving engine reports its package declarations to the daemon.
+    pub fn http_json_default() -> Self {
+        Self {
+            head_delimiter: b"\r\n\r\n".to_vec(),
+            error_format: ErrorFormat::HttpJson,
+            retry_after_secs: Some(1),
+            no_deployment_code: "no_deployment".to_owned(),
+            no_deployment_message:
+                "no deployment serves this node now: no engine of the deployment serves".to_owned(),
+            admin_unavailable_code: "service_unavailable".to_owned(),
+            admin_unavailable_path_template:
+                "no engine of the deployment serves now, so no package answers {path}".to_owned(),
+            admin_unavailable_fallback: "no engine of the deployment serves now".to_owned(),
+            unavailable_routes: Vec::new(),
+            restarting_code: "server_restarting".to_owned(),
+            restarting_message:
+                "The server restarted before the response was ready; retry the request".to_owned(),
+            payload_too_large_code: "payload_too_large".to_owned(),
+            payload_too_large_template: "Request exceeds maximum buffer size of {max_bytes} bytes"
+                .to_owned(),
+        }
+    }
+
+    /// Merges `other` over `self`, preserving route-specific entries from both while letting
+    /// `other` override matching paths and top-level fields.
+    pub fn merge_from(&mut self, other: &Self) {
+        self.head_delimiter.clone_from(&other.head_delimiter);
+        self.error_format.clone_from(&other.error_format);
+        self.retry_after_secs = other.retry_after_secs;
+        self.no_deployment_code
+            .clone_from(&other.no_deployment_code);
+        self.no_deployment_message
+            .clone_from(&other.no_deployment_message);
+        self.admin_unavailable_code
+            .clone_from(&other.admin_unavailable_code);
+        self.admin_unavailable_path_template
+            .clone_from(&other.admin_unavailable_path_template);
+        self.admin_unavailable_fallback
+            .clone_from(&other.admin_unavailable_fallback);
+        self.restarting_code.clone_from(&other.restarting_code);
+        self.restarting_message
+            .clone_from(&other.restarting_message);
+        self.payload_too_large_code
+            .clone_from(&other.payload_too_large_code);
+        self.payload_too_large_template
+            .clone_from(&other.payload_too_large_template);
+        for route in &other.unavailable_routes {
+            self.add_unavailable_route(route.clone());
+        }
+    }
+
+    /// Inserts or replaces a route-specific admin unavailability message.
+    pub fn add_unavailable_route(&mut self, route: UnavailableRoute) {
+        if let Some(existing) = self
+            .unavailable_routes
+            .iter_mut()
+            .find(|entry| entry.path == route.path)
+        {
+            existing.message = route.message;
+        } else {
+            self.unavailable_routes.push(route);
+        }
+    }
+
+    /// Locates the end offset of one request head in `bytes`, returning `None` if incomplete.
+    pub fn find_head_end(&self, bytes: &[u8]) -> Option<usize> {
+        if self.head_delimiter.is_empty() {
+            return (!bytes.is_empty()).then_some(0);
+        }
+        bytes
+            .windows(self.head_delimiter.len())
+            .position(|window| window == self.head_delimiter.as_slice())
+            .map(|pos| pos + self.head_delimiter.len())
+    }
+
+    /// Extracts a request path prefix from the leading line of `bytes` when using HTTP framing.
+    pub fn extract_path<'a>(&self, bytes: &'a [u8]) -> Option<&'a str> {
+        match self.error_format {
+            ErrorFormat::HttpJson => {
+                let line_end = bytes
+                    .iter()
+                    .position(|&b| b == b'\r' || b == b'\n')
+                    .unwrap_or_else(|| bytes.len().min(256));
+                let line = std::str::from_utf8(&bytes[..line_end]).ok()?;
+                let mut parts = line.split(' ');
+                let _method = parts.next()?;
+                let target = parts.next()?;
+                if !target.starts_with('/') {
+                    return None;
+                }
+                Some(target.split_once('?').map_or(target, |(path, _)| path))
+            }
+            ErrorFormat::BinaryPrefixed { .. } => None,
+        }
+    }
+
+    /// Formats a `503 Service Unavailable` wire response once a complete request head is present,
+    /// returning `Some((consumed, wire_bytes))` or `None` when more inbound bytes are required.
+    pub fn format_unavailable(&self, bytes: &[u8], is_admin: bool) -> Option<(usize, Vec<u8>)> {
+        let consumed = self.find_head_end(bytes)?;
+        let (code, message) = if is_admin {
+            let path = self.extract_path(bytes);
+            let message = match path {
+                Some(path) => self
+                    .unavailable_routes
+                    .iter()
+                    .find(|route| route.path == path)
+                    .map(|route| route.message.clone())
+                    .unwrap_or_else(|| {
+                        self.admin_unavailable_path_template.replace("{path}", path)
+                    }),
+                None => self.admin_unavailable_fallback.clone(),
+            };
+            (self.admin_unavailable_code.as_str(), message)
+        } else {
+            (
+                self.no_deployment_code.as_str(),
+                self.no_deployment_message.clone(),
+            )
+        };
+        let wire = self
+            .error_format
+            .format_error(503, code, &message, self.retry_after_secs, true);
+        Some((consumed, wire))
+    }
+
+    /// Formats a host-level error response using this profile's declared error framing.
+    pub fn format_error(
+        &self,
+        status: u16,
+        code: &str,
+        message: &str,
+        retry_after_secs: Option<u64>,
+        close: bool,
+    ) -> Vec<u8> {
+        self.error_format
+            .format_error(status, code, message, retry_after_secs, close)
+    }
+
+    /// Formats the wire response for an in-flight request interrupted before its head left.
+    pub fn format_restarting(&self) -> Vec<u8> {
+        self.error_format.format_error(
+            503,
+            &self.restarting_code,
+            &self.restarting_message,
+            self.retry_after_secs,
+            true,
+        )
+    }
+
+    /// Formats the wire response when a connection's receive buffer ceiling is exceeded.
+    pub fn format_payload_too_large(&self, max_bytes: usize) -> Vec<u8> {
+        let message = self
+            .payload_too_large_template
+            .replace("{max_bytes}", &max_bytes.to_string());
+        self.error_format
+            .format_error(413, &self.payload_too_large_code, &message, None, true)
+    }
+}
+
+/// Protocol framing, route scope, body-limit, execution-lane, and host-response rules declared
+/// by a [`Handler`] package via [`Handler::declare`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Declaration {
+    /// Inbound wire framing accepted by this handler (`Framing::Http1` by default).
+    #[serde(default)]
+    pub framing: Framing,
+    /// Listener isolation requirement for routes covered by this handler.
+    #[serde(default)]
+    pub listener: ListenerScope,
+    /// Authentication requirement for routes covered by this handler.
+    #[serde(default)]
+    pub auth: AuthScope,
+    /// Additional path prefixes governed by [`ListenerScope::AdminOnly`] beyond the handler's
+    /// registration key (e.g. `"/admin"`).
+    #[serde(default)]
+    pub admin_prefixes: Vec<String>,
+    /// Additional path prefixes governed by [`AuthScope::ApiKey`] beyond the handler's
+    /// registration key (e.g. `"/v1"`).
+    #[serde(default)]
+    pub auth_prefixes: Vec<String>,
+    /// Per-route body-size ceiling overrides (e.g. inline media submission endpoints).
+    #[serde(default)]
+    pub body_limits: Vec<BodyLimitRule>,
+    /// Host execution lane requested by this handler.
+    #[serde(default)]
+    pub lane: ExecutionLane,
+    /// Wire format used for host-level refusals on frames targeting this handler.
+    #[serde(default)]
+    pub error_format: ErrorFormat,
+    /// Route-specific unavailability messages exported to the daemon.
+    #[serde(default)]
+    pub unavailable_routes: Vec<UnavailableRoute>,
+    /// Base daemon host-response profile (declared by the root protocol handler).
+    #[serde(default)]
+    pub host_responses: Option<HostResponses>,
+}
+
 /// A wire-protocol endpoint registered at its path or listener key
 /// (`hlse::register::protocol::handler`).
 ///
@@ -656,6 +1043,10 @@ impl Response {
 ///
 /// `respond` formats `outputs` for `request` into raw outbound wire bytes written back to the
 /// connection's shared-memory send buffer, and states whether the response is finished.
+///
+/// `declare` advertises framing, listener/authentication scope, route body limits, execution lane,
+/// and host-level error/unavailability formatting so neither engine nor daemon hardcodes client
+/// protocol rules.
 ///
 /// A handler keeps nothing between calls: the successive calls of one request may run on
 /// different instances, in another process after an epoch's switch, or in a handler that
@@ -671,6 +1062,12 @@ pub trait Handler {
     /// Formats `outputs` for `request` into raw outbound wire bytes, reports whether the
     /// response is finished, and states the request's protocol state for its next call.
     fn respond(&self, request: &Request, outputs: &[Output]) -> Response;
+
+    /// Declares this handler's protocol framing, listener/auth requirements, route body limits,
+    /// execution lane, and host-level error/unavailable wire formatting.
+    fn declare(&self) -> Declaration {
+        Declaration::default()
+    }
 }
 
 /// What a request produced, in the order it produced it: the outputs of each step, as the base

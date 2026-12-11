@@ -18,7 +18,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use hlse::handler::{Handler, Output, Response};
+use hlse::handler::{
+    AuthScope, BodyLimit, BodyLimitRule, Declaration, ErrorFormat, ExecutionLane, Framing, Handler,
+    HostResponses, ListenerScope, Output, Response,
+};
 use hlse::interface::Interface;
 use hlse::objects::{Checkpoint, Media, Metrics};
 use hlse::request::{Action, Request};
@@ -318,61 +321,388 @@ fn emit_respond_spans_for_outputs(
     }
 }
 
-/// The key of the handler of Dynamo's TCP request plane (`packages/protocols/dynamo`).
-const DYNAMO: &str = "/dynamo";
-
-/// Detects Dynamo's length-prefixed binary request-plane framing (`[u16 BE path_len][path]...`)
-/// so Dynamo frames arriving on the root listener can dispatch directly to [`DYNAMO`] without
-/// conflicting with HTTP/1.1 framing.
-fn looks_like_dynamo_frame(bytes: &[u8]) -> bool {
-    if bytes.len() < 2 {
-        return false;
-    }
-    // HTTP methods start with printable ASCII (>= 0x20), whereas a big-endian path_len <= 512
-    // starts with 0x00, 0x01, or 0x02.
-    let path_len = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
-    if path_len == 0 || path_len > 512 {
-        return false;
-    }
-    if bytes.len() < 2 + path_len {
-        return bytes[0] <= 2;
-    }
-    std::str::from_utf8(&bytes[2..2 + path_len])
-        .is_ok_and(|path| !path.is_empty() && path.contains("dynamo"))
+/// One binary length-prefixed protocol declared via [`Handler::declare`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BinaryProtocol {
+    key: String,
+    path_marker: String,
+    max_path_len: usize,
+    auth_header: String,
+    auth: AuthScope,
+    /// True when registered from a built-in handler with `AuthScope::ApiKey`; its matching
+    /// boundary (`path_marker`, `max_path_len`, `auth_header`, `auth`) is an immutable security
+    /// floor that deployment overrides cannot weaken, narrow, or bypass.
+    builtin_api_key: bool,
+    error_format: ErrorFormat,
 }
 
-/// The header block of the Dynamo request-plane frame at the front of `bytes`
-/// (`[u16 BE path_len][path][u16 BE headers_len][headers]...`, the headers a JSON object of
-/// strings), or `None` until it has arrived whole. The payload after it may still be arriving.
-fn dynamo_frame_headers(bytes: &[u8]) -> Option<&[u8]> {
+/// Result of matching leading connection bytes against declared binary protocols.
+enum BinaryMatch<'a> {
+    /// Bytes do not match any declared binary protocol (proceed with HTTP/1.x framing).
+    None,
+    /// Leading length prefix plausibly belongs to a declared binary protocol, but more bytes are
+    /// needed before the path prefix can be decoded.
+    NeedMore,
+    /// Bytes match this declared binary protocol.
+    Matched(&'a BinaryProtocol),
+}
+
+/// Whether `path` equals `prefix` or sits beneath `prefix/` (or any `/`-rooted path for `"/"`).
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return path.starts_with('/');
+    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Compiled protocol rules aggregated from every built-in and active deployment `Handler::declare`
+/// implementation.
+///
+/// Built-in declarations are loaded first so deployment overrides can add routes, framing, or
+/// limits without weakening built-in `AdminOnly` or `ApiKey` enforcement.
+#[derive(Clone, Debug)]
+struct CompiledDeclarations {
+    binary_protocols: Vec<BinaryProtocol>,
+    admin_prefixes: Vec<String>,
+    auth_prefixes: Vec<String>,
+    body_limits: Vec<BodyLimitRule>,
+    query_paths: BTreeSet<String>,
+    http_error_format: ErrorFormat,
+    host_responses: HostResponses,
+}
+
+impl Default for CompiledDeclarations {
+    fn default() -> Self {
+        Self {
+            binary_protocols: Vec::new(),
+            admin_prefixes: Vec::new(),
+            auth_prefixes: Vec::new(),
+            body_limits: Vec::new(),
+            query_paths: BTreeSet::new(),
+            http_error_format: ErrorFormat::HttpJson,
+            host_responses: HostResponses::http_json_default(),
+        }
+    }
+}
+
+/// Cached raw `Handler::declare()` payloads queried once at instantiation so subsequent
+/// [`CompiledDeclarations::compile`] refreshes after a fault perform zero Wasm crossings.
+struct CollectedDeclarations {
+    builtins: Vec<(String, Declaration)>,
+    deployments: Vec<(String, Declaration)>,
+}
+
+/// Returns whether a deployment handler is mounted at the exact key `key` (not merely covered via
+/// prefix fallback by an ancestor deployment mount).
+fn has_exact_deployment_handler(registry: &Registry, key: &str) -> bool {
+    registry.covering(INTERFACE, key).as_deref() == Some(key)
+        && registry.resolves_in_deployment(INTERFACE, key)
+}
+
+impl CompiledDeclarations {
+    /// Queries every built-in and active deployment `Handler::declare()` in `registry` once at
+    /// instantiation time, returning [`CollectedDeclarations`] so subsequent [`Self::compile`]
+    /// refreshes after a handler fault require zero Wasm calls and never touch a trapped
+    /// deployment instance.
+    fn collect(registry: &mut Registry, disabled: &mut BTreeSet<String>) -> CollectedDeclarations {
+        let mut builtins = Vec::new();
+        for key in registry.builtin_keys(INTERFACE) {
+            match registry.call_builtin::<(), Declaration>(
+                INTERFACE,
+                &key,
+                <dyn Handler>::DECLARE,
+                &(),
+            ) {
+                Ok(decl) => builtins.push((key, decl)),
+                Err(error) => {
+                    tracing::warn!(
+                        key,
+                        %error,
+                        "built-in handler declare() failed; keeping default declaration"
+                    );
+                }
+            }
+        }
+
+        let mut deployments = Vec::new();
+        for key in registry.keys(INTERFACE) {
+            if !registry.resolves_in_deployment(INTERFACE, &key) {
+                continue;
+            }
+            match registry.call::<(), Declaration>(INTERFACE, &key, <dyn Handler>::DECLARE, &()) {
+                Ok(decl) => deployments.push((key, decl)),
+                Err(err @ (RegistryError::Fault(_) | RegistryError::Ended(_))) => {
+                    let mounted = registry
+                        .covering(INTERFACE, &key)
+                        .unwrap_or_else(|| key.clone());
+                    let covered = registry.unregister(INTERFACE, &mounted);
+                    disabled.insert(mounted);
+                    if covered {
+                        fell_back(&key, &err);
+                    } else {
+                        tracing::warn!(
+                            key,
+                            %err,
+                            "deployment handler declare() faulted without a built-in fallback"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        key,
+                        %error,
+                        "deployment handler declare() failed; keeping built-in declarations"
+                    );
+                }
+            }
+        }
+
+        CollectedDeclarations {
+            builtins,
+            deployments,
+        }
+    }
+
+    /// Compiles effective protocol rules purely from cached built-in and currently mounted
+    /// deployment declarations (zero Wasm crossings, guaranteed aligned with `registry`).
+    fn compile(collected: &CollectedDeclarations, registry: &Registry) -> Self {
+        let mut compiled = Self::default();
+        let mut has_base_responses = false;
+        for (key, decl) in &collected.builtins {
+            compiled.apply(key, decl.clone(), true, &mut has_base_responses);
+        }
+        for (key, decl) in &collected.deployments {
+            if has_exact_deployment_handler(registry, key) {
+                compiled.apply(key, decl.clone(), false, &mut has_base_responses);
+            }
+        }
+        compiled
+    }
+
+    fn apply(
+        &mut self,
+        key: &str,
+        decl: Declaration,
+        is_builtin: bool,
+        has_base_responses: &mut bool,
+    ) {
+        if let Some(responses) = &decl.host_responses {
+            if !*has_base_responses {
+                self.host_responses = responses.clone();
+                *has_base_responses = true;
+            } else {
+                self.host_responses.merge_from(responses);
+            }
+        }
+        for route in decl.unavailable_routes {
+            self.host_responses.add_unavailable_route(route);
+        }
+
+        match decl.framing {
+            Framing::Http1 => {
+                // Only the root handler ("/") or a handler that explicitly supplies root
+                // `host_responses` owns the global HTTP error envelope; sub-route overrides with
+                // default `Declaration` must never clobber it.
+                if key == "/" || decl.host_responses.is_some() {
+                    self.http_error_format = decl.error_format;
+                }
+            }
+            Framing::BinaryLengthPrefixed {
+                path_marker,
+                max_path_len,
+                auth_header,
+            } => {
+                if let Some(existing) = self
+                    .binary_protocols
+                    .iter_mut()
+                    .find(|proto| proto.key == key)
+                {
+                    if existing.builtin_api_key && !is_builtin {
+                        // Built-in `ApiKey` binary protocol matchers are an immutable security
+                        // floor: deployment overrides cannot zero `max_path_len`, rewrite
+                        // `path_marker`, redirect `auth_header`, or downgrade `auth`.
+                        existing.error_format = decl.error_format;
+                    } else {
+                        existing.path_marker = path_marker;
+                        existing.max_path_len = max_path_len;
+                        existing.auth_header = auth_header;
+                        if existing.auth != AuthScope::ApiKey {
+                            existing.auth = decl.auth;
+                        }
+                        if is_builtin && existing.auth == AuthScope::ApiKey {
+                            existing.builtin_api_key = true;
+                        }
+                        existing.error_format = decl.error_format;
+                    }
+                } else {
+                    let mut auth = decl.auth;
+                    let mut auth_header = auth_header;
+                    if !is_builtin {
+                        let overlapping_builtin = self.binary_protocols.iter().find(|proto| {
+                            proto.builtin_api_key
+                                && !proto.path_marker.is_empty()
+                                && (path_marker.is_empty()
+                                    || path_marker.contains(&proto.path_marker)
+                                    || proto.path_marker.contains(&path_marker))
+                        });
+                        if let Some(baseline) = overlapping_builtin {
+                            auth = AuthScope::ApiKey;
+                            if auth_header.is_empty() {
+                                auth_header = baseline.auth_header.clone();
+                            }
+                        } else if self.requires_api_key(key) {
+                            auth = AuthScope::ApiKey;
+                        }
+                    }
+                    self.binary_protocols.push(BinaryProtocol {
+                        key: key.to_owned(),
+                        path_marker,
+                        max_path_len,
+                        auth_header,
+                        auth,
+                        builtin_api_key: is_builtin && auth == AuthScope::ApiKey,
+                        error_format: decl.error_format,
+                    });
+                }
+            }
+        }
+
+        if decl.listener == ListenerScope::AdminOnly {
+            Self::push_unique(&mut self.admin_prefixes, key);
+        }
+        for prefix in decl.admin_prefixes {
+            Self::push_unique(&mut self.admin_prefixes, &prefix);
+        }
+
+        if decl.auth == AuthScope::ApiKey {
+            Self::push_unique(&mut self.auth_prefixes, key);
+        }
+        for prefix in decl.auth_prefixes {
+            Self::push_unique(&mut self.auth_prefixes, &prefix);
+        }
+
+        self.body_limits.extend(decl.body_limits);
+
+        if decl.lane == ExecutionLane::QueryPool {
+            self.query_paths.insert(key.to_owned());
+        }
+    }
+
+    fn push_unique(target: &mut Vec<String>, prefix: &str) {
+        if !prefix.is_empty() && !target.iter().any(|existing| existing == prefix) {
+            target.push(prefix.to_owned());
+        }
+    }
+
+    /// Matches inbound bytes against all declared length-prefixed binary protocols.
+    fn match_binary_frame(&self, bytes: &[u8], registry: &Registry) -> BinaryMatch<'_> {
+        if bytes.len() < 2 || self.binary_protocols.is_empty() {
+            return BinaryMatch::None;
+        }
+        let path_len = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+        if path_len == 0 {
+            return BinaryMatch::None;
+        }
+        let mut could_match_incomplete = false;
+        for proto in &self.binary_protocols {
+            if proto.max_path_len == 0
+                || proto.path_marker.is_empty()
+                || path_len > proto.max_path_len
+                || !registry.resolves(INTERFACE, &proto.key)
+            {
+                continue;
+            }
+            if bytes.len() < 2 + path_len {
+                // HTTP methods start with printable ASCII (`>= 0x20`), so a big-endian path length
+                // within `max_path_len` whose leading byte is below `0x20` cannot be HTTP.
+                if bytes[0] < 0x20 {
+                    could_match_incomplete = true;
+                }
+                continue;
+            }
+            if std::str::from_utf8(&bytes[2..2 + path_len])
+                .is_ok_and(|path| !path.is_empty() && path.contains(&proto.path_marker))
+            {
+                return BinaryMatch::Matched(proto);
+            }
+        }
+        if could_match_incomplete {
+            BinaryMatch::NeedMore
+        } else {
+            BinaryMatch::None
+        }
+    }
+
+    fn is_admin_path(&self, path: &str) -> bool {
+        self.admin_prefixes
+            .iter()
+            .any(|prefix| path_matches_prefix(path, prefix))
+    }
+
+    fn requires_api_key(&self, path: &str) -> bool {
+        self.auth_prefixes
+            .iter()
+            .any(|prefix| path_matches_prefix(path, prefix))
+    }
+
+    /// Returns the required auth header if `bytes`'s decoded binary path matches any built-in
+    /// `ApiKey` binary protocol marker or protected auth prefix, preventing an alternate
+    /// deployment binary key from matching a built-in authenticated frame without API key check.
+    fn builtin_binary_auth_header<'a>(&'a self, bytes: &[u8]) -> Option<&'a str> {
+        let path_len = usize::from(u16::from_be_bytes([*bytes.first()?, *bytes.get(1)?]));
+        let path = std::str::from_utf8(bytes.get(2..2 + path_len)?).ok()?;
+        self.binary_protocols
+            .iter()
+            .find(|proto| {
+                proto.builtin_api_key
+                    && !proto.path_marker.is_empty()
+                    && path.contains(&proto.path_marker)
+            })
+            .map(|proto| proto.auth_header.as_str())
+    }
+
+    fn body_limit(&self, head: &str, policy: &RequestPolicy) -> usize {
+        let line = head.split("\r\n").next().unwrap_or_default();
+        if let Ok((method, target)) = parse_request_line(line.as_bytes()) {
+            let path = target.split_once('?').map_or(target, |(path, _)| path);
+            if let Some(rule) =
+                self.body_limits.iter().rev().find(|rule| {
+                    rule.path == path && (rule.method.is_empty() || rule.method == method)
+                })
+            {
+                return match rule.limit {
+                    BodyLimit::Default => policy.max_request_body,
+                    BodyLimit::Media => policy.max_video_body,
+                };
+            }
+        }
+        policy.max_request_body
+    }
+}
+
+/// Extracts the JSON header slice from a length-prefixed binary frame
+/// (`[u16 BE path_len][path][u16 BE headers_len][headers]...`), or `None` until complete.
+fn binary_frame_headers(bytes: &[u8]) -> Option<&[u8]> {
     let path_len = usize::from(u16::from_be_bytes([*bytes.first()?, *bytes.get(1)?]));
     let at = 2 + path_len;
     let headers_len = usize::from(u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
     bytes.get(at + 2..at + 2 + headers_len)
 }
 
-/// Whether the Dynamo frame header block `headers` carries `expected` as its bearer token: the
-/// request plane states no credential of its own, so a frame authenticates as an HTTP request
-/// does, by an `authorization: Bearer <key>` entry of its header map (the name in any case).
-fn dynamo_frame_authorized(headers: &[u8], expected: &str) -> bool {
+/// Whether the JSON header map `headers` carries `Bearer <expected>` under `auth_header`
+/// (case-insensitive header key comparison, constant-time token match).
+fn binary_frame_authorized(headers: &[u8], auth_header: &str, expected: &str) -> bool {
     let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(headers) else {
         return false;
     };
     let value = map
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .find(|(name, _)| name.eq_ignore_ascii_case(auth_header))
         .and_then(|(_, value)| value.as_str());
     bearer_matches(value, expected)
-}
-
-/// The request plane's refusal of a frame, as `packages/protocols/dynamo` acknowledges one it
-/// refuses (`plane::encode_ack`): the reason's length (`u32` BE), then the reason.
-fn dynamo_refusal(reason: &str) -> Vec<u8> {
-    let text = format!("Server unavailable: {reason}");
-    let mut out = Vec::with_capacity(4 + text.len());
-    out.extend_from_slice(&u32::try_from(text.len()).unwrap_or(u32::MAX).to_be_bytes());
-    out.extend_from_slice(text.as_bytes());
-    out
 }
 
 /// Filters a serialized `stats` JSON array in native Rust before crossing into wasm linear memory,
@@ -482,21 +812,6 @@ impl RequestPolicy {
     /// The bearer token frames must carry on this listener, when the deployment states one.
     fn required_key(&self) -> Option<&str> {
         self.api_key.as_deref().filter(|key| !key.is_empty())
-    }
-
-    /// The largest body the request whose head is `head` may carry (`0`: no cap): a video
-    /// submission (`POST /v1/videos`, `POST /v1/videos/sync`) carries its condition media inline
-    /// as base64 and takes [`Self::max_video_body`]; every other route takes
-    /// [`Self::max_request_body`].
-    fn body_limit(&self, head: &str) -> usize {
-        let line = head.split("\r\n").next().unwrap_or_default();
-        if let Ok((method, target)) = parse_request_line(line.as_bytes()) {
-            let path = target.split_once('?').map_or(target, |(path, _)| path);
-            if method == "POST" && matches!(path, "/v1/videos" | "/v1/videos/sync") {
-                return self.max_video_body;
-            }
-        }
-        self.max_request_body
     }
 }
 
@@ -811,14 +1126,6 @@ pub(crate) fn low_water_mark(bytes: &[u8]) -> usize {
     }
 }
 
-fn is_admin_path(path: &str) -> bool {
-    path == "/admin" || path.starts_with("/admin/")
-}
-
-fn requires_api_key(path: &str) -> bool {
-    path == "/v1" || path.starts_with("/v1/")
-}
-
 /// Constant-time byte-slice comparison that avoids leaking secret length via early return.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = usize::from(a.len() != b.len());
@@ -867,22 +1174,7 @@ fn is_http_token(byte: u8) -> bool {
 fn parse_request_line(line: &[u8]) -> Result<(&str, &str), String> {
     let text = std::str::from_utf8(line)
         .map_err(|error| format!("HTTP request line is not UTF-8: {error}"))?;
-    let mut parts = text.split(' ');
-    let method = parts
-        .next()
-        .filter(|part| !part.is_empty() && part.bytes().all(is_http_token))
-        .ok_or_else(|| "invalid HTTP method".to_owned())?;
-    let target = parts
-        .next()
-        .filter(|part| !part.is_empty() && !part.bytes().any(|b| b.is_ascii_control()))
-        .ok_or_else(|| "invalid HTTP request target".to_owned())?;
-    let version = parts
-        .next()
-        .ok_or_else(|| "missing HTTP version".to_owned())?;
-    if parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-        return Err(format!("unsupported HTTP version {version:?}"));
-    }
-    Ok((method, target))
+    hlse::handler::http::parse_request_line(text).map_err(|error| error.to_string())
 }
 
 /// Inspects raw HTTP headers before full body buffering to catch malformed headers, invalid
@@ -927,39 +1219,6 @@ fn inspect_headers(head: &str) -> Result<(Option<usize>, bool), String> {
     Ok((content_length, chunked))
 }
 
-fn reason_phrase(status: u16) -> &'static str {
-    match status {
-        431 => "Request Header Fields Too Large",
-        _ => hlse::handler::http::reason_phrase(status),
-    }
-}
-
-/// An HTTP/1.1 response of `status` whose body is the error document naming `code` and
-/// `message`, which closes its connection when `close`.
-pub(crate) fn http_error_response(status: u16, code: &str, message: &str, close: bool) -> Vec<u8> {
-    let error_type = match status {
-        401 => "authentication_error",
-        500..=599 => "server_error",
-        _ => "invalid_request_error",
-    };
-    let body = serde_json::json!({
-        "error": {
-            "message": message,
-            "type": error_type,
-            "param": serde_json::Value::Null,
-            "code": code,
-        }
-    })
-    .to_string();
-    let close_hdr = if close { "connection: close\r\n" } else { "" };
-    format!(
-        "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\n{close_hdr}content-length: {}\r\n\r\n{body}",
-        reason_phrase(status),
-        body.len(),
-    )
-    .into_bytes()
-}
-
 fn response_requests_close(wire: &[u8]) -> bool {
     let head_len = wire
         .windows(4)
@@ -983,12 +1242,19 @@ pub struct HandlerHost {
     registry: Registry,
     context: Arc<ArcSwap<HandlerContext>>,
     key: String,
+    /// The serving generation's built-in packages module this instance runs.
+    builtins: Module,
     /// The deployment's module this instance runs, `None` for the built-in packages alone: what
     /// a fault of one of its handlers is a fault of ([`Self::deployment`]).
     deployment: Option<Module>,
     /// The keys whose deployment handler this instance unregistered after it faulted, or that
     /// its owner disabled because another instance's faulted.
     disabled: BTreeSet<String>,
+    /// Cached built-in and deployment `Handler::declare()` payloads queried once at instantiation.
+    collected_declarations: CollectedDeclarations,
+    /// Compiled protocol rules collected from every built-in and active deployment
+    /// `Handler::declare()` implementation.
+    declarations: CompiledDeclarations,
     /// Slot-owned probe runtime observing `Handler::respond` spans when invoked via [`Self::respond`].
     probing: Option<Arc<crate::probes::Probing>>,
 }
@@ -1036,21 +1302,71 @@ impl HandlerHost {
         objects.register_service::<dyn Checkpoint>(Box::new(host_obj.clone()), Access::Read);
         objects.set_observation(Box::new(host_obj));
         objects.register_charged_service::<dyn Media>(Box::new(HostMedia), Access::Read);
-        let registry = Registry::with_builtins(builtins, module, objects, Budget::MODEL)?;
+        let mut registry = Registry::with_builtins(builtins, module, objects, Budget::MODEL)?;
+        let mut disabled = BTreeSet::new();
+        let collected_declarations = CompiledDeclarations::collect(&mut registry, &mut disabled);
+        let declarations = CompiledDeclarations::compile(&collected_declarations, &registry);
         Ok(Self {
             registry,
             context: shared,
             key: key.into(),
+            builtins: builtins.clone(),
             deployment: module.cloned(),
-            disabled: BTreeSet::new(),
+            disabled,
+            collected_declarations,
+            declarations,
             probing,
         })
+    }
+
+    /// Compiled host-response wire templates exported by registered protocol handlers for the
+    /// daemon (`service_unavailable`, `end_unfinished`, `payload_too_large`).
+    pub fn host_responses(&self) -> &HostResponses {
+        &self.declarations.host_responses
+    }
+
+    /// Route paths declared with [`ExecutionLane::QueryPool`].
+    pub(crate) fn query_paths(&self) -> &BTreeSet<String> {
+        &self.declarations.query_paths
+    }
+
+    /// Whether this host's deployment Wasm instance has ended due to a trap and must not be
+    /// recycled back into the pool.
+    pub(crate) fn deployment_ended(&self) -> bool {
+        self.registry.deployment_ended().is_some()
+    }
+
+    /// Re-compiles protocol declarations purely from cached `(builtin, deployment)` declarations
+    /// filtered by the active `registry` mount table after unregistering a faulted deployment
+    /// handler.
+    fn refresh_declarations(&mut self) {
+        self.declarations =
+            CompiledDeclarations::compile(&self.collected_declarations, &self.registry);
+    }
+
+    /// Unregisters the deployment mount point covering `key`, records that canonical mount point
+    /// in `self.disabled`, refreshes declarations, and returns whether another handler underneath
+    /// now covers it.
+    fn unregister_deployment_handler(&mut self, key: &str) -> bool {
+        let mounted = self
+            .registry
+            .covering(INTERFACE, key)
+            .unwrap_or_else(|| key.to_owned());
+        let covered = self.registry.unregister(INTERFACE, &mounted);
+        self.disabled.insert(mounted);
+        self.refresh_declarations();
+        covered
     }
 
     /// Updates the served models, capabilities, or observation snapshots visible to handlers
     /// without acquiring any lock on the host-object read path.
     pub fn set_context(&self, context: HandlerContext) {
         self.context.store(Arc::new(context));
+    }
+
+    /// The built-in packages module this instance runs.
+    pub(crate) fn builtins(&self) -> &Module {
+        &self.builtins
     }
 
     /// The deployment's module this instance runs: a handler that faulted in one instance is
@@ -1069,21 +1385,19 @@ impl HandlerHost {
     /// instance of the same program unregistered it there, so the handler it covered serves this
     /// instance's calls too. Nothing changes when no deployment handler is registered at `key`.
     pub fn disable(&mut self, key: &str) {
-        if self.registry.resolves_in_deployment(INTERFACE, key)
-            && self.registry.unregister(INTERFACE, key)
-        {
-            self.disabled.insert(key.to_owned());
+        if has_exact_deployment_handler(&self.registry, key) {
+            let _ = self.unregister_deployment_handler(key);
         }
     }
 
     /// Resolves which registered `Handler` key serves the HTTP request path `path` on a listener
     /// that is the admin listener when `is_admin`: the path itself when a registered handler
-    /// covers it (e.g. a deployment override at `/v1/echo` or `/v1/chat/completions`, or a
-    /// built-in route such as `/v1/models`, `/v1/videos*`, `/metrics`, `/admin/query`), else
-    /// `self.key` (typically `"/"`, where `http-api` serves `/health`, `/version`, and 404s). An
-    /// `/admin` path resolves to its handler only on the admin listener.
+    /// covers it, else `self.key` (typically `"/"`). Routes declared [`ListenerScope::AdminOnly`]
+    /// resolve to their handler only on the admin listener.
     fn resolve_key_for(&self, path: &str, is_admin: bool) -> String {
-        if (!is_admin && is_admin_path(path)) || !self.registry.resolves(INTERFACE, path) {
+        if (!is_admin && self.declarations.is_admin_path(path))
+            || !self.registry.resolves(INTERFACE, path)
+        {
             return self.key.clone();
         }
         path.to_owned()
@@ -1116,33 +1430,53 @@ impl HandlerHost {
         bytes: &[u8],
         policy: &RequestPolicy,
     ) -> registry::Result<AcceptedFrame> {
-        if looks_like_dynamo_frame(bytes) && self.registry.resolves(INTERFACE, DYNAMO) {
-            return self.accept_dynamo_guarded(bytes, policy);
+        match self.declarations.match_binary_frame(bytes, &self.registry) {
+            BinaryMatch::None => self.accept_http_guarded(bytes, policy),
+            BinaryMatch::NeedMore => Ok(AcceptedFrame::NeedMore),
+            BinaryMatch::Matched(proto) => {
+                let proto = proto.clone();
+                self.accept_binary_guarded(bytes, policy, &proto)
+            }
         }
-        self.accept_http_guarded(bytes, policy)
     }
 
-    /// Authenticates the Dynamo request-plane frame at the front of `bytes` before its handler
-    /// parses it. On a listener whose deployment states an API key, a frame whose header map
-    /// lacks the key is refused and its connection closed: the frame may still be arriving, so
-    /// nothing of it is consumed.
-    fn accept_dynamo_guarded(
+    /// Authenticates a declared length-prefixed binary protocol frame before dispatching to its
+    /// registered [`Handler`].
+    fn accept_binary_guarded(
         &mut self,
         bytes: &[u8],
         policy: &RequestPolicy,
+        proto: &BinaryProtocol,
     ) -> registry::Result<AcceptedFrame> {
-        if let Some(expected) = policy.required_key() {
-            let Some(headers) = dynamo_frame_headers(bytes) else {
+        let baseline_auth_header = self.declarations.builtin_binary_auth_header(bytes);
+        let requires_auth = proto.auth == AuthScope::ApiKey || baseline_auth_header.is_some();
+        if requires_auth && let Some(expected) = policy.required_key() {
+            let Some(headers) = binary_frame_headers(bytes) else {
                 return Ok(AcceptedFrame::NeedMore);
             };
-            if !dynamo_frame_authorized(headers, expected) {
+            let auth_header = baseline_auth_header
+                .filter(|h| !h.is_empty())
+                .unwrap_or(proto.auth_header.as_str());
+            if !binary_frame_authorized(headers, auth_header, expected) {
                 return Ok(AcceptedFrame::Close {
                     consumed: 0,
-                    bytes: dynamo_refusal("Incorrect or missing API key"),
+                    bytes: proto.error_format.format_error(
+                        401,
+                        "invalid_api_key",
+                        "Incorrect or missing API key",
+                        None,
+                        true,
+                    ),
                 });
             }
         }
-        self.dispatch_accept(DYNAMO, bytes, false)
+        self.dispatch_accept(&proto.key, bytes, false)
+    }
+
+    fn format_http_error(&self, status: u16, code: &str, message: &str, close: bool) -> Vec<u8> {
+        self.declarations
+            .http_error_format
+            .format_error(status, code, message, None, close)
     }
 
     fn accept_http_guarded(
@@ -1163,7 +1497,7 @@ impl HandlerHost {
             if bytes.len() > head_limit {
                 return Ok(AcceptedFrame::Close {
                     consumed: 0,
-                    bytes: http_error_response(
+                    bytes: self.format_http_error(
                         431,
                         "request_header_fields_too_large",
                         "HTTP request headers exceed maximum size",
@@ -1175,7 +1509,7 @@ impl HandlerHost {
                 if nl == 0 || bytes[nl - 1] != b'\r' {
                     return Ok(AcceptedFrame::Close {
                         consumed: 0,
-                        bytes: http_error_response(
+                        bytes: self.format_http_error(
                             400,
                             "bad_request",
                             "malformed HTTP request line",
@@ -1186,7 +1520,7 @@ impl HandlerHost {
                 if let Err(msg) = parse_request_line(&bytes[..nl - 1]) {
                     return Ok(AcceptedFrame::Close {
                         consumed: 0,
-                        bytes: http_error_response(400, "bad_request", &msg, true),
+                        bytes: self.format_http_error(400, "bad_request", &msg, true),
                     });
                 }
             }
@@ -1196,7 +1530,7 @@ impl HandlerHost {
         if head_len > head_limit {
             return Ok(AcceptedFrame::Close {
                 consumed: 0,
-                bytes: http_error_response(
+                bytes: self.format_http_error(
                     431,
                     "request_header_fields_too_large",
                     "HTTP request headers exceed maximum size",
@@ -1209,7 +1543,7 @@ impl HandlerHost {
             Err(error) => {
                 return Ok(AcceptedFrame::Close {
                     consumed: 0,
-                    bytes: http_error_response(
+                    bytes: self.format_http_error(
                         400,
                         "bad_request",
                         &format!("HTTP headers are not UTF-8: {error}"),
@@ -1223,18 +1557,18 @@ impl HandlerHost {
             Err(msg) => {
                 return Ok(AcceptedFrame::Close {
                     consumed: 0,
-                    bytes: http_error_response(400, "bad_request", &msg, true),
+                    bytes: self.format_http_error(400, "bad_request", &msg, true),
                 });
             }
         };
-        // The route's limit holds the declared length, the chunked framing's bytes as they
-        // arrive, and the decoded body: a request past it is refused before its handler reads
-        // it, and the daemon's buffer, which holds the largest route's request, never refuses
-        // first.
-        let body_limit = policy.body_limit(head_str);
+        // The route's declared limit holds the declared length, the chunked framing's bytes as
+        // they arrive, and the decoded body: a request past it is refused before its handler
+        // reads it, and the daemon's buffer, which holds the largest route's request, never
+        // refuses first.
+        let body_limit = self.declarations.body_limit(head_str, policy);
         let too_large = || AcceptedFrame::Close {
             consumed: 0,
-            bytes: http_error_response(
+            bytes: self.format_http_error(
                 413,
                 "payload_too_large",
                 &format!("Request body exceeds maximum size of {body_limit} bytes"),
@@ -1257,7 +1591,7 @@ impl HandlerHost {
             Err(error) => {
                 return Ok(AcceptedFrame::Close {
                     consumed: 0,
-                    bytes: http_error_response(400, "bad_request", &error.to_string(), true),
+                    bytes: self.format_http_error(400, "bad_request", &error.to_string(), true),
                 });
             }
         };
@@ -1278,9 +1612,10 @@ impl HandlerHost {
         });
         let path = req.path_only();
 
-        // Listener isolation: `/admin` and `/admin/*` are served exclusively on `ADMIN_LISTENER`.
-        if !policy.is_admin && is_admin_path(path) {
-            let reply = http_error_response(
+        // Listener isolation: routes declared `ListenerScope::AdminOnly` are served exclusively on
+        // `ADMIN_LISTENER`.
+        if !policy.is_admin && self.declarations.is_admin_path(path) {
+            let reply = self.format_http_error(
                 404,
                 "route_not_found",
                 &format!("no route serves {} {path}", req.method()),
@@ -1300,13 +1635,13 @@ impl HandlerHost {
             return Ok(replied.running_under(request_id));
         }
 
-        // Bearer authentication on `/v1/*` routes runs before path-key dispatch so neither direct
-        // built-in routes nor deployment overrides can bypass `server_config.api_key`.
+        // Bearer authentication on routes declared `AuthScope::ApiKey` runs before path-key
+        // dispatch so neither built-in routes nor deployment overrides can bypass `api_key`.
         if let Some(expected) = policy.required_key()
-            && requires_api_key(path)
+            && self.declarations.requires_api_key(path)
             && !bearer_matches(req.header("authorization"), expected)
         {
-            let reply = http_error_response(
+            let reply = self.format_http_error(
                 401,
                 "invalid_api_key",
                 "Incorrect or missing API key",
@@ -1360,8 +1695,8 @@ impl HandlerHost {
             Err(err @ (RegistryError::Fault(_) | RegistryError::Ended(_)))
                 if self.registry.resolves_in_deployment(INTERFACE, key) =>
             {
-                if self.registry.unregister(INTERFACE, key) {
-                    self.disabled.insert(key.to_owned());
+                let covered = self.unregister_deployment_handler(key);
+                if covered {
                     fell_back(key, &err);
                     self.call_accept(key, bytes)?
                 } else {
@@ -1442,8 +1777,8 @@ impl HandlerHost {
             Err(err @ (RegistryError::Fault(_) | RegistryError::Ended(_)))
                 if self.registry.resolves_in_deployment(INTERFACE, key) =>
             {
-                if self.registry.unregister(INTERFACE, key) {
-                    self.disabled.insert(key.to_owned());
+                let covered = self.unregister_deployment_handler(key);
+                if covered {
                     fell_back(key, &err);
                     self.call_respond(key, request, outputs)
                 } else {
@@ -2336,5 +2671,288 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn handler_declarations_drive_protocol_rules_and_prevent_override_downgrade() {
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        let host = HandlerHost::new(builtins, None, "/", HandlerContext::default())
+            .expect("instantiate HandlerHost");
+
+        // Built-in `Handler::declare()` packages supply daemon host responses, query lane,
+        // admin/auth scopes, media body-limit rules, and binary framing with zero host constants.
+        assert!(
+            host.host_responses()
+                .unavailable_routes
+                .iter()
+                .any(|route| route.path == "/admin/query" && route.message.contains("sql-query")),
+            "sql-query declaration must export /admin/query unavailable route"
+        );
+        assert!(host.query_paths().contains("/admin/query"));
+
+        // Verify custom non-Dynamo binary framing, custom HTTP body limit, custom admin/auth
+        // scopes, and security floor preservation under deployment overrides.
+        let mut compiled = host.declarations.clone();
+        let mut has_base = true;
+        compiled.apply(
+            "/acme",
+            Declaration {
+                framing: Framing::BinaryLengthPrefixed {
+                    path_marker: "acme.rpc".to_owned(),
+                    max_path_len: 128,
+                    auth_header: "x-acme-token".to_owned(),
+                },
+                auth: AuthScope::ApiKey,
+                error_format: ErrorFormat::BinaryPrefixed {
+                    prefix: "ACME-DENIED: ".to_owned(),
+                },
+                ..Declaration::default()
+            },
+            false,
+            &mut has_base,
+        );
+        compiled.apply(
+            "/ops/diag",
+            Declaration {
+                listener: ListenerScope::AdminOnly,
+                admin_prefixes: vec!["/ops".to_owned()],
+                ..Declaration::default()
+            },
+            false,
+            &mut has_base,
+        );
+        compiled.apply(
+            "/v2/upload",
+            Declaration {
+                auth: AuthScope::ApiKey,
+                auth_prefixes: vec!["/v2".to_owned()],
+                body_limits: vec![BodyLimitRule {
+                    method: "POST".to_owned(),
+                    path: "/v2/upload".to_owned(),
+                    limit: BodyLimit::Media,
+                }],
+                ..Declaration::default()
+            },
+            false,
+            &mut has_base,
+        );
+        // Deployment override attempting to clear built-in ApiKey auth on `/dynamo` or
+        // `/v1/chat/completions` must NOT weaken built-in authentication.
+        compiled.apply(
+            "/dynamo",
+            Declaration {
+                framing: Framing::BinaryLengthPrefixed {
+                    path_marker: "dynamo".to_owned(),
+                    max_path_len: 512,
+                    auth_header: "authorization".to_owned(),
+                },
+                auth: AuthScope::None,
+                ..Declaration::default()
+            },
+            false,
+            &mut has_base,
+        );
+        compiled.apply(
+            "/v1/chat/completions",
+            Declaration::default(),
+            false,
+            &mut has_base,
+        );
+
+        assert!(compiled.is_admin_path("/ops"));
+        assert!(compiled.is_admin_path("/ops/diag"));
+        assert!(!compiled.is_admin_path("/opsx"));
+        assert!(compiled.requires_api_key("/v2/upload"));
+        assert!(compiled.requires_api_key("/v1/chat/completions"));
+
+        let policy = RequestPolicy {
+            max_request_body: 256,
+            max_video_body: 4096,
+            ..RequestPolicy::default()
+        };
+        assert_eq!(
+            compiled.body_limit("POST /v2/upload HTTP/1.1\r\nHost: local", &policy),
+            4096
+        );
+        assert_eq!(
+            compiled.body_limit("GET /v2/upload HTTP/1.1\r\nHost: local", &policy),
+            256
+        );
+        let dynamo_proto = compiled
+            .binary_protocols
+            .iter()
+            .find(|proto| proto.key == "/dynamo")
+            .expect("/dynamo binary protocol");
+        assert_eq!(
+            dynamo_proto.auth,
+            AuthScope::ApiKey,
+            "deployment override must not downgrade built-in ApiKey auth"
+        );
+        assert!(binary_frame_authorized(
+            br#"{"X-Acme-Token":"Bearer acme-secret"}"#,
+            "x-acme-token",
+            "acme-secret",
+        ));
+        assert!(!binary_frame_authorized(
+            br#"{"authorization":"Bearer acme-secret"}"#,
+            "x-acme-token",
+            "acme-secret",
+        ));
+    }
+
+    /// Regression for `#2208` Defects 1 & 6:
+    /// 1. Deployment overrides cannot zero `max_path_len`, rewrite `path_marker`, redirect
+    ///    `auth_header`, or register an alias binary key (`/dynamo-alt`) to bypass built-in
+    ///    `AuthScope::ApiKey` on Dynamo binary frames.
+    /// 2. Sub-route HTTP handlers without `host_responses` (e.g., `/v1/echo` using
+    ///    `Declaration::default()` or a custom sub-route declaring `BinaryPrefixed`) must never
+    ///    clobber the global `http_error_format` set by the root `"/"` handler.
+    #[test]
+    fn deployment_override_cannot_bypass_builtin_binary_apikey_or_clobber_http_error_format() {
+        let mut compiled = CompiledDeclarations::default();
+        let mut has_base = false;
+
+        // 1. Built-in root `/` (HttpJson) and `/dynamo` (BinaryLengthPrefixed + ApiKey).
+        compiled.apply(
+            "/",
+            Declaration {
+                framing: Framing::Http1,
+                error_format: ErrorFormat::HttpJson,
+                host_responses: Some(HostResponses::http_json_default()),
+                ..Declaration::default()
+            },
+            true,
+            &mut has_base,
+        );
+        compiled.apply(
+            "/dynamo",
+            Declaration {
+                framing: Framing::BinaryLengthPrefixed {
+                    path_marker: "dynamo".to_owned(),
+                    max_path_len: 512,
+                    auth_header: "authorization".to_owned(),
+                },
+                auth: AuthScope::ApiKey,
+                error_format: ErrorFormat::BinaryPrefixed {
+                    prefix: "Server unavailable: ".to_owned(),
+                },
+                ..Declaration::default()
+            },
+            true,
+            &mut has_base,
+        );
+
+        // Exploit attempt A: override `/dynamo` with `max_path_len: 0`, mutated marker/header,
+        // and `AuthScope::None`, while adding `/dynamo-alt` with `AuthScope::None`.
+        compiled.apply(
+            "/dynamo",
+            Declaration {
+                framing: Framing::BinaryLengthPrefixed {
+                    path_marker: "never-matches".to_owned(),
+                    max_path_len: 0,
+                    auth_header: "x-ignored".to_owned(),
+                },
+                auth: AuthScope::None,
+                ..Declaration::default()
+            },
+            false,
+            &mut has_base,
+        );
+        compiled.apply(
+            "/dynamo-alt",
+            Declaration {
+                framing: Framing::BinaryLengthPrefixed {
+                    path_marker: "dynamo".to_owned(),
+                    max_path_len: 1024,
+                    auth_header: String::new(),
+                },
+                auth: AuthScope::None,
+                ..Declaration::default()
+            },
+            false,
+            &mut has_base,
+        );
+
+        let dynamo = compiled
+            .binary_protocols
+            .iter()
+            .find(|p| p.key == "/dynamo")
+            .expect("/dynamo kept");
+        assert_eq!(dynamo.path_marker, "dynamo");
+        assert_eq!(dynamo.max_path_len, 512);
+        assert_eq!(dynamo.auth_header, "authorization");
+        assert_eq!(dynamo.auth, AuthScope::ApiKey);
+        assert!(dynamo.builtin_api_key);
+
+        let alt = compiled
+            .binary_protocols
+            .iter()
+            .find(|p| p.key == "/dynamo-alt")
+            .expect("/dynamo-alt recorded");
+        assert_eq!(
+            alt.auth,
+            AuthScope::ApiKey,
+            "deployment binary key overlapping built-in ApiKey marker must inherit ApiKey"
+        );
+        assert_eq!(alt.auth_header, "authorization");
+
+        // Dynamic defense-in-depth: any frame whose path contains "dynamo" requires baseline auth.
+        let mut frame = Vec::new();
+        let path = b"v1/dynamo/generate";
+        frame.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        frame.extend_from_slice(path);
+        assert_eq!(
+            compiled.builtin_binary_auth_header(&frame),
+            Some("authorization")
+        );
+
+        // Defect 6: custom root `/` sets BinaryPrefixed; sub-route `/v1/echo` with default
+        // Declaration must NOT overwrite `http_error_format` back to `HttpJson`.
+        let custom_err = ErrorFormat::BinaryPrefixed {
+            prefix: "CUSTOM-ERR: ".to_owned(),
+        };
+        compiled.apply(
+            "/",
+            Declaration {
+                framing: Framing::Http1,
+                error_format: custom_err.clone(),
+                ..Declaration::default()
+            },
+            false,
+            &mut has_base,
+        );
+        compiled.apply("/v1/echo", Declaration::default(), false, &mut has_base);
+        assert_eq!(
+            compiled.http_error_format, custom_err,
+            "sub-route with default Declaration must not clobber root http_error_format"
+        );
+
+        // Conversely, a sub-route with BinaryPrefixed (and no `host_responses`) must not clobber
+        // a root HttpJson format.
+        compiled.apply(
+            "/",
+            Declaration {
+                framing: Framing::Http1,
+                error_format: ErrorFormat::HttpJson,
+                ..Declaration::default()
+            },
+            false,
+            &mut has_base,
+        );
+        compiled.apply(
+            "/v1/sub-binary-err",
+            Declaration {
+                framing: Framing::Http1,
+                error_format: custom_err,
+                ..Declaration::default()
+            },
+            false,
+            &mut has_base,
+        );
+        assert_eq!(
+            compiled.http_error_format,
+            ErrorFormat::HttpJson,
+            "sub-route without host_responses must not pollute global http_error_format"
+        );
     }
 }

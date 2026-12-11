@@ -1311,3 +1311,182 @@ async fn serving_the_committed_package_again_starts_a_replica_that_serves_no_eng
         .unwrap()
         .unwrap();
 }
+
+/// Verifies `service_unavailable` and `end_unfinished` format responses strictly from the
+/// protocol-declared `HostResponses` installed on `ConnectionManager` (custom admin routes,
+/// custom client codes, and non-HTTP binary error framing).
+#[tokio::test]
+async fn unavailable_and_restarting_responses_follow_declared_host_responses() {
+    use tokio::io::AsyncReadExt;
+
+    let shutdown = CancellationToken::new();
+    let manager = ConnectionManager::new(1024);
+
+    let mut custom = hlse::handler::HostResponses::http_json_default();
+    custom.no_deployment_code = "custom_offline".to_owned();
+    custom.no_deployment_message = "custom protocol offline".to_owned();
+    custom.restarting_code = "custom_restart".to_owned();
+    custom.restarting_message = "custom restart message".to_owned();
+    custom.add_unavailable_route(hlse::handler::UnavailableRoute {
+        path: "/ops/sql".to_owned(),
+        message: "custom ops-sql package unavailable".to_owned(),
+    });
+    manager.set_host_responses(Arc::new(custom));
+
+    let (admin_srv, _admin_cli) = tokio::net::UnixStream::pair().unwrap();
+    let admin_conn = manager
+        .accept_stream_on(
+            crate::connections::ADMIN_LISTENER,
+            tokio_util::either::Either::Right(admin_srv),
+            shutdown.clone(),
+        )
+        .unwrap();
+    let (client_srv, mut client_cli) = tokio::net::UnixStream::pair().unwrap();
+    let client_conn = manager
+        .accept_stream_on(
+            crate::connections::CLIENT_LISTENER,
+            tokio_util::either::Either::Right(client_srv),
+            shutdown.clone(),
+        )
+        .unwrap();
+
+    let weak = Arc::downgrade(&manager);
+    match super::bridge::service_unavailable(
+        &weak,
+        admin_conn,
+        b"GET /ops/sql HTTP/1.1\r\nHost: local\r\n\r\n",
+    ) {
+        crate::connections::ByteDecision::Commit {
+            consumed,
+            response,
+            close_after,
+        } => {
+            assert!(close_after);
+            assert_eq!(
+                consumed,
+                b"GET /ops/sql HTTP/1.1\r\nHost: local\r\n\r\n".len()
+            );
+            let text = String::from_utf8(response).unwrap();
+            assert!(
+                text.contains("custom ops-sql package unavailable"),
+                "{text}"
+            );
+        }
+        other => panic!("expected Commit for declared admin route, got {other:?}"),
+    }
+    match super::bridge::service_unavailable(
+        &weak,
+        client_conn,
+        b"GET /health HTTP/1.1\r\nHost: local\r\n\r\n",
+    ) {
+        crate::connections::ByteDecision::Commit { response, .. } => {
+            let text = String::from_utf8(response).unwrap();
+            assert!(text.contains("custom_offline"), "{text}");
+            assert!(text.contains("custom protocol offline"), "{text}");
+        }
+        other => panic!("expected Commit for client listener, got {other:?}"),
+    }
+
+    // `end_unfinished` writes the declared restarting response and closes the connection.
+    super::responses::end_unfinished(&manager, client_conn, false);
+    let mut wire = Vec::new();
+    client_cli.read_to_end(&mut wire).await.unwrap();
+    let text = String::from_utf8(wire).unwrap();
+    assert!(text.contains("custom_restart"), "{text}");
+    assert!(text.contains("custom restart message"), "{text}");
+
+    shutdown.cancel();
+}
+
+/// Regression for `#2208` Defect 3: when a live serving engine re-announces `wire::State` with
+/// updated `EngineInfo.host_responses` (e.g., after `program_installed` or `learn_disabled`) while
+/// remaining in `EngineState::Serving`, `EngineClient::host_responses_changes()` wakes and
+/// `Bridge::watch_serving` updates `ConnectionManager`'s cached `HostResponses` automatically
+/// without any per-request lock or clone in `Bridge::handle`.
+#[tokio::test(flavor = "multi_thread")]
+async fn serving_reannouncement_propagates_updated_host_responses_without_request_traffic() {
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    use crate::engine::client::{EngineClient, EngineState};
+    use proto::request::wire::{self, from_engine};
+
+    let (daemon_end, engine_end) = UnixStream::pair().unwrap();
+    let mut engine_conn = service::Connection::new(engine_end).unwrap();
+    let client = Arc::new(
+        EngineClient::new(
+            service::Connection::new(daemon_end.try_clone().unwrap()).unwrap(),
+            service::Connection::new(daemon_end).unwrap(),
+            1,
+            crate::test_support::engine_info(),
+            EngineState::Serving,
+            Box::new(|_| {}),
+            crate::test_support::unsupervised(1),
+        )
+        .unwrap(),
+    );
+
+    let config = crate::test_support::default_config();
+    let leader = Arc::new(crate::test_support::leader_serving(
+        config,
+        crate::config::ModelKind::Chat,
+        vec![Arc::clone(&client)],
+    ));
+    let manager = crate::connections::ConnectionManager::new(1024);
+    let recorder = crate::test_support::recorder();
+    let shutdown = CancellationToken::new();
+    let bridge = super::bridge::Bridge::new(
+        Arc::clone(&leader),
+        recorder,
+        &manager,
+        Arc::new(super::responses::ActiveStreams::default()),
+        shutdown.clone(),
+        Arc::new(crate::media::Connector::new(&crate::config::MediaConfig::default()).unwrap()),
+    );
+    let _watcher = bridge.follow_engines(shutdown.clone());
+
+    let mut updated = hlse::handler::HostResponses::http_json_default();
+    updated.no_deployment_code = "hot_swapped_offline".to_owned();
+    updated.no_deployment_message = "updated via program swap".to_owned();
+    let encoded = serde_json::to_vec(&updated).unwrap();
+
+    // Engine pushes a `Serving` state re-announcement carrying the new `host_responses`.
+    engine_conn
+        .deliver(&wire::FromEngine {
+            kind: Some(from_engine::Kind::State(wire::State {
+                state: wire::EngineState::Serving as i32,
+                info: Some(wire::EngineInfo {
+                    limits: Some(wire::GenerationLimits::default()),
+                    schedulers: 1,
+                    capacity: Some(wire::BatchCapacity {
+                        max_batch: 4,
+                        max_num_batched_tokens: 1024,
+                        max_running_requests: 4,
+                    }),
+                    segments: Vec::new(),
+                    prefix_seeds: Vec::new(),
+                    stats_period_ms: 1000,
+                    host_responses: encoded,
+                }),
+                error: String::new(),
+                stage: String::new(),
+                fault: None,
+            })),
+        })
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while manager.host_responses().no_deployment_code != "hot_swapped_offline" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Bridge::watch_serving must propagate refreshed HostResponses automatically");
+    assert_eq!(
+        manager.host_responses().no_deployment_message,
+        "updated via program swap"
+    );
+
+    shutdown.cancel();
+    client.detach();
+}

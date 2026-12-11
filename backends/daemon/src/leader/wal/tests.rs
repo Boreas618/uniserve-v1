@@ -3753,3 +3753,262 @@ async fn handoff_racing_ahead_of_set_transfer_reply_hits_staged_decode_target() 
     let _ = d1_thread.join();
     let _ = d2_thread.join();
 }
+
+#[tokio::test]
+async fn wal_stream_skips_replay_when_disabled_and_retains_zero_copy_rows_after_finish() {
+    // 1. Disabled mode (`sanitizer.enabled = false`) records zero rows and pins zero host RAM.
+    let disabled_replay = Arc::new(ReplayBuffer::with_recording(
+        crate::leader::replay_buffer::DEFAULT_REPLAY_BUFFER_BYTES,
+        false,
+    ));
+    let (engine_off, _) = scripted_client(1, |_| {
+        vec![
+            Event::Scheduled {
+                queued_at: 0.0,
+                scheduled_at: 0.0,
+                cached_tokens: 0,
+            },
+            Event::TextToken {
+                id: 501,
+                logprob: None,
+            },
+            Event::TextToken {
+                id: 502,
+                logprob: None,
+            },
+            Event::TextToken {
+                id: 503,
+                logprob: None,
+            },
+            Event::Finished {
+                prompt_tokens: 2048,
+                completion_tokens: 3,
+                reason: proto::request::FinishReason::Stop,
+                stop_reason: None,
+            },
+        ]
+    });
+    let hold_off = Arc::new(RequestHold::new());
+    hold_off.set_target(HoldTarget::Engine(Arc::new(engine_off)));
+    let migrator_off = Migrator::new(Arc::clone(&hold_off), 0, None).with_wal_and_replay(
+        Arc::new(Wal::new()),
+        Arc::clone(&disabled_replay),
+        0,
+        64,
+        64,
+    );
+    let mut big_prompt = request(1);
+    big_prompt.prompt_token_ids = (1..=2048u32).collect();
+    let (mut events_off, _) = migrator_off
+        .submit(Request::Generation(Box::new(big_prompt)), None, None)
+        .await
+        .unwrap();
+    while events_off.recv().await.is_some() {}
+    assert!(disabled_replay.is_empty());
+    assert_eq!(disabled_replay.used_bytes(), 0);
+
+    // 2. Enabled mode records by WAL reference (single backing log accounting across all decode
+    //    steps) and detaches cleanly on `Finished` so snapshots remain intact with D=4 follow-up.
+    let wal = Arc::new(Wal::new());
+    let enabled_replay = Arc::new(ReplayBuffer::with_recording(
+        crate::leader::replay_buffer::DEFAULT_REPLAY_BUFFER_BYTES,
+        true,
+    ));
+    let generated: Vec<u32> = (10_000..10_010u32).collect();
+    let gen_clone = generated.clone();
+    let (engine_on, _) = scripted_client(1, move |_| {
+        let mut evs = vec![Event::Scheduled {
+            queued_at: 0.0,
+            scheduled_at: 0.0,
+            cached_tokens: 0,
+        }];
+        for &id in &gen_clone {
+            evs.push(Event::TextToken { id, logprob: None });
+        }
+        evs.push(Event::Finished {
+            prompt_tokens: 32_768,
+            completion_tokens: gen_clone.len(),
+            reason: proto::request::FinishReason::Stop,
+            stop_reason: None,
+        });
+        evs
+    });
+    let hold_on = Arc::new(RequestHold::new());
+    hold_on.set_target(HoldTarget::Engine(Arc::new(engine_on)));
+    let migrator_on = Migrator::new(Arc::clone(&hold_on), 0, None).with_wal_and_replay(
+        Arc::clone(&wal),
+        Arc::clone(&enabled_replay),
+        0,
+        64,
+        64,
+    );
+    let prompt_tokens: Vec<u32> = (1..=32_768u32).collect();
+    let mut req = request(2);
+    req.prompt_token_ids = prompt_tokens.clone();
+    let (mut events_on, _) = migrator_on
+        .submit(Request::Generation(Box::new(req)), None, None)
+        .await
+        .unwrap();
+    while events_on.recv().await.is_some() {}
+    assert_eq!(wal.active_count(), 0);
+
+    let batches = enabled_replay.snapshot(&proto::replay::ReplayFilter {
+        max_total_tokens: 100_000,
+        max_row_tokens: Some(100_000),
+        max_batches: 4,
+        exclude_multimodal: true,
+    });
+    assert_eq!(batches.len(), 2, "expected both prefill and decode batches");
+    let one_backing_bytes = (prompt_tokens.len() + generated.len()) * std::mem::size_of::<u32>();
+    assert!(
+        enabled_replay.used_bytes() < one_backing_bytes + 4096,
+        "shared WAL backing must be counted once (~{} B), got {} B",
+        one_backing_bytes,
+        enabled_replay.used_bytes()
+    );
+
+    let prefill = batches
+        .iter()
+        .find(|b| b.rows[0].kind == proto::replay::ReplayKind::Prefill)
+        .expect("prefill batch retained after finish");
+    assert_eq!(prefill.rows[0].step_tokens, prompt_tokens);
+    assert_eq!(prefill.rows[0].followup_tokens, generated[..4]);
+
+    let decode = batches
+        .iter()
+        .find(|b| b.rows[0].kind == proto::replay::ReplayKind::Decode)
+        .expect("decode batch retained after finish");
+    assert_eq!(decode.rows[0].prefix_tokens, prompt_tokens);
+    assert_eq!(decode.rows[0].step_tokens, vec![generated[0]]);
+    assert_eq!(decode.rows[0].followup_tokens, generated[1..5]);
+}
+
+/// Regression for `#2208` Defect 4b: long-output requests (e.g., 8,192 generated tokens) whose
+/// `WalRowRef` rows only read the initial prefill/decode prefix + `MAX_FOLLOWUP_TOKENS` truncate
+/// and shrink their detached `WalTokenLog` backing to `max_end` on both finish and checkpoint so
+/// actual resident host RAM stays strictly bounded by `ReplayBuffer::used_bytes()`.
+#[tokio::test]
+async fn detached_long_output_wal_log_truncates_to_referenced_bound_and_matches_replay_bytes() {
+    let prompt_tokens: Vec<u32> = (10..26).collect(); // 16 prompt tokens
+    let gen_count = 8_192usize;
+    let generated: Vec<u32> = (1000..1000 + gen_count as u32).collect();
+
+    let replay = Arc::new(ReplayBuffer::with_recording(
+        crate::leader::replay_buffer::DEFAULT_REPLAY_BUFFER_BYTES,
+        true,
+    ));
+
+    // 1. Finish path (`detach_replay_log_and_clear_entry`).
+    let gen_for_finish = generated.clone();
+    let (engine_fin, _) = scripted_client(1, move |_| {
+        let mut evs = vec![Event::Scheduled {
+            queued_at: 0.0,
+            scheduled_at: 0.0,
+            cached_tokens: 0,
+        }];
+        for &tok in &gen_for_finish {
+            evs.push(Event::TextToken {
+                id: tok,
+                logprob: None,
+            });
+        }
+        evs.push(Event::Finished {
+            prompt_tokens: 16,
+            completion_tokens: gen_for_finish.len(),
+            reason: proto::request::FinishReason::Stop,
+            stop_reason: None,
+        });
+        evs
+    });
+    let hold_fin = Arc::new(RequestHold::new());
+    hold_fin.set_target(HoldTarget::Engine(Arc::new(engine_fin)));
+    let migrator_fin = Migrator::new(Arc::clone(&hold_fin), 0, None).with_wal_and_replay(
+        Arc::new(Wal::new()),
+        Arc::clone(&replay),
+        0,
+        64,
+        64,
+    );
+    let mut req_fin = request(10);
+    req_fin.prompt_token_ids = prompt_tokens.clone();
+    let (mut stream_fin, _) = migrator_fin
+        .submit(Request::Generation(Box::new(req_fin)), None, None)
+        .await
+        .unwrap();
+    while stream_fin.recv().await.is_some() {}
+
+    let expected_cap = prompt_tokens.len() + 1 + crate::leader::replay_buffer::MAX_FOLLOWUP_TOKENS; // 21
+    let expected_bytes = expected_cap * std::mem::size_of::<u32>();
+    // `replay_log` is detached on finish; verify `used_bytes()` reflects the exact bounded prefix
+    // (~84 B + small metadata), NOT the 32 KiB 8192-token tail, and materialized rows stay exact.
+    replay.flush();
+    assert!(
+        replay.used_bytes() < expected_bytes + 4096,
+        "used_bytes must stay bounded to referenced prefix (~{expected_bytes} B), got {}",
+        replay.used_bytes()
+    );
+    let batches = replay.snapshot(&proto::replay::ReplayFilter {
+        max_total_tokens: 4096,
+        max_row_tokens: Some(4096),
+        max_batches: 4,
+        exclude_multimodal: true,
+    });
+    assert_eq!(batches.len(), 2);
+    let decode = batches
+        .iter()
+        .find(|b| b.rows[0].kind == proto::replay::ReplayKind::Decode)
+        .expect("decode row");
+    assert_eq!(decode.rows[0].prefix_tokens, prompt_tokens);
+    assert_eq!(decode.rows[0].step_tokens, vec![generated[0]]);
+    assert_eq!(decode.rows[0].followup_tokens, generated[1..5]);
+
+    // 2. Checkpoint path (`RequestEvents::checkpoint`) also truncates cloned detached tail.
+    let replay_ckpt = Arc::new(ReplayBuffer::with_recording(
+        crate::leader::replay_buffer::DEFAULT_REPLAY_BUFFER_BYTES,
+        true,
+    ));
+    let gen_for_ckpt = generated.clone();
+    let (engine_ckpt, _) = scripted_client(1, move |_| {
+        let mut evs = vec![Event::Scheduled {
+            queued_at: 0.0,
+            scheduled_at: 0.0,
+            cached_tokens: 0,
+        }];
+        for &tok in &gen_for_ckpt {
+            evs.push(Event::TextToken {
+                id: tok,
+                logprob: None,
+            });
+        }
+        evs
+    });
+    let hold_ckpt = Arc::new(RequestHold::new());
+    hold_ckpt.set_target(HoldTarget::Engine(Arc::new(engine_ckpt)));
+    let migrator_ckpt = Migrator::new(Arc::clone(&hold_ckpt), 0, None).with_wal_and_replay(
+        Arc::new(Wal::new()),
+        Arc::clone(&replay_ckpt),
+        0,
+        64,
+        64,
+    );
+    let mut req_ckpt = request(11);
+    req_ckpt.prompt_token_ids = prompt_tokens.clone();
+    let (mut stream_ckpt, _) = migrator_ckpt
+        .submit(Request::Generation(Box::new(req_ckpt)), None, None)
+        .await
+        .unwrap();
+    // Consume all 8,192 tokens without finishing, then checkpoint while live.
+    let mut seen_tokens = 0usize;
+    while seen_tokens < gen_count {
+        if matches!(stream_ckpt.recv().await, Some(Event::TextToken { .. })) {
+            seen_tokens += 1;
+        }
+    }
+    let log_ref = Arc::clone(stream_ckpt.replay_log.as_ref().expect("live replay_log"));
+    let _snap = stream_ckpt.checkpoint().expect("checkpoint live stream");
+    assert_eq!(
+        log_ref.total_len(),
+        expected_cap,
+        "checkpoint detached WalTokenLog must truncate 8192-token tail to exact max_end={expected_cap}"
+    );
+}

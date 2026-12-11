@@ -784,3 +784,31 @@ async fn handoff_omits_duplicate_rx_tx_bytes() {
     assert!(String::from_utf8_lossy(&resp).ends_with("async"));
     next_shutdown.cancel();
 }
+
+/// Verifies oversized-buffer refusals in `ConnectionManager` use the protocol-declared
+/// `HostResponses` (including non-HTTP binary framing) with zero hardcoded HTTP/1.1 in daemon.
+#[tokio::test]
+async fn oversized_connection_refusal_follows_declared_host_responses() {
+    let shutdown = CancellationToken::new();
+    let manager = ConnectionManager::new(64);
+    let mut binary = hlse::handler::HostResponses::http_json_default();
+    binary.error_format = hlse::handler::ErrorFormat::BinaryPrefixed {
+        prefix: "BIN-ERR: ".to_owned(),
+    };
+    binary.payload_too_large_template = "limit {max_bytes}".to_owned();
+    manager.set_host_responses(Arc::new(binary));
+    manager.set_consumer(Consumer::Sync(Arc::new(|_, _, _| ByteDecision::NeedMore)));
+
+    let (srv, mut cli) = UnixStream::pair().unwrap();
+    manager
+        .accept_stream_on(CLIENT_LISTENER, Either::Right(srv), shutdown.clone())
+        .unwrap();
+    cli.write_all(&[0x42u8; 128]).await.unwrap();
+    let wire = read_all(&mut cli).await;
+    assert!(wire.len() > 4, "expected length-prefixed binary refusal");
+    let len = u32::from_be_bytes([wire[0], wire[1], wire[2], wire[3]]) as usize;
+    assert_eq!(len, wire.len() - 4);
+    assert_eq!(&wire[4..], b"BIN-ERR: limit 64");
+
+    shutdown.cancel();
+}

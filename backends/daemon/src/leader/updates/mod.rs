@@ -34,7 +34,7 @@ use super::prepare::{
     Checkpoints, deployment, epoch_hosts, epoch_launches, installed_media, prepare_engine,
     replica_configs, stats_sink,
 };
-use super::replica::{Ended, EpochTarget, Replica, apply_program, take};
+use super::replica::{Ended, EpochTarget, FractionBoosts, Replica, apply_program, take};
 use super::replicas::Replicas;
 use super::wal::Wal;
 use crate::config::{Config, Stated};
@@ -1502,62 +1502,29 @@ impl Leader {
         record.previous = None;
         record.generation = None;
 
-        // If the target raises `mem_fraction_static` above the serving epoch's limit, raise the
-        // moved serving replicas' stated limit ahead of launch so the target can reserve under its
-        // higher fraction without violating `QuotaBound` (whose limit is the least any live epoch
-        // states); restored if the update rolls back or ends before committing.
-        let mut raised_fractions = Vec::new();
+        // If the target raises `mem_fraction_static` above the serving epoch's limit, borrow a
+        // temporary boost on each moved serving replica through its single authoritative ledger
+        // (`FractionBoosts` RAII guards) so the target can reserve under its higher fraction
+        // without violating `QuotaBound`. Any early error, apply rejection, rollback, or drop
+        // restores every already-raised replica automatically and never discards restore errors.
+        let fraction_boosts = FractionBoosts::new();
         for &index in &moved {
             let Some(replica) = replicas.get(index) else {
                 continue;
             };
-            let (Some(client), Some(served)) = (replica.client(), replica.served()) else {
-                continue;
-            };
-            let prev_dep = served.engine_config.mem_fraction_static;
-            let prev_groups: BTreeMap<String, f64> = served
-                .engine_config
-                .parallel
-                .worker_groups
-                .iter()
-                .filter_map(|group| Some((group.id.0.clone(), group.mem_fraction_static?)))
-                .collect();
-            let raised_dep = prev_dep.max(engine.mem_fraction_static.min(1.0));
-            let mut raised_groups = prev_groups.clone();
-            let mut any_raised = raised_dep > prev_dep;
-            for (group_id, frac) in &mut raised_groups {
-                let target_group_frac = engine
-                    .parallel
-                    .worker_groups
-                    .iter()
-                    .find(|g| g.id.0 == *group_id)
-                    .and_then(|g| g.mem_fraction_static)
-                    .unwrap_or(engine.mem_fraction_static)
-                    .min(1.0);
-                if target_group_frac > *frac {
-                    *frac = target_group_frac;
-                    any_raised = true;
+            match replica.borrow_fraction_boost(&engine).await {
+                Ok(Some(guard)) => fraction_boosts.push(guard),
+                Ok(None) => {}
+                Err(error) => {
+                    let restore_failures = fraction_boosts.restore_except(&[]).await;
+                    if !restore_failures.is_empty() {
+                        tracing::error!(
+                            failures = ?restore_failures,
+                            "failed to restore previously raised replica GPU fractions after boost failure"
+                        );
+                    }
+                    return Err(UpdateError::Failed(error));
                 }
-            }
-            if any_raised {
-                client
-                    .operate(EngineOp::LowerFractions {
-                        deployment: raised_dep,
-                        groups: raised_groups,
-                    })
-                    .await
-                    .map_err(|error| {
-                        UpdateError::Failed(anyhow::anyhow!(
-                            "raising the serving replica's GPU fraction limit before epoch start: {error}"
-                        ))
-                    })?;
-                info!(
-                    replica = replica.ordinal(),
-                    previous = prev_dep,
-                    raised = raised_dep,
-                    "raised serving replica GPU fraction limit to match target epoch"
-                );
-                raised_fractions.push((index, prev_dep, prev_groups));
             }
         }
 
@@ -1645,15 +1612,12 @@ impl Leader {
                     })
                 })
                 .await;
-                for (index, prev_dep, prev_groups) in raised_fractions {
-                    if let Some(client) = replicas.get(index).and_then(|r| r.client()) {
-                        let _ = client
-                            .operate(EngineOp::LowerFractions {
-                                deployment: prev_dep,
-                                groups: prev_groups,
-                            })
-                            .await;
-                    }
+                let restore_failures = fraction_boosts.restore_except(&[]).await;
+                if !restore_failures.is_empty() {
+                    tracing::error!(
+                        failures = ?restore_failures,
+                        "restoring raised replica GPU fractions failed after update apply error"
+                    );
                 }
                 return Err(error);
             }
@@ -1665,7 +1629,7 @@ impl Leader {
             config: Box::new(target.clone()),
             epoch: target_epoch,
             keep: options.in_flight == InFlight::Keep,
-            raised_fractions,
+            fraction_boosts,
         };
         let (registry, first, updater, kept) = (
             Arc::clone(&self.replicas),
@@ -1753,10 +1717,12 @@ impl Leader {
         let buffer = Arc::clone(self.replay_buffer());
         let mut batches = buffer.snapshot(&filter);
         if batches.is_empty() && wait_if_empty {
+            let recording = buffer.enable_recording_temporarily();
             let timeout = engine.sanitizer.timeout;
             let wait_buf = Arc::clone(&buffer);
             let wait_filter = filter.clone();
             batches = tokio::task::spawn_blocking(move || {
+                let _recording = recording;
                 wait_buf.wait_for_matching(&wait_filter, timeout)
             })
             .await
@@ -1882,6 +1848,8 @@ impl Leader {
                 };
                 let buffer = Arc::clone(leader.replay_buffer());
                 let notified = buffer.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
 
                 if leader.updates.in_flight().is_none() {
                     let replicas = leader.replicas.list();
@@ -1935,7 +1903,7 @@ impl Leader {
 
                 tokio::select! {
                     () = stop.cancelled() => return,
-                    () = notified => {}
+                    () = &mut notified => {}
                 }
             }
         });

@@ -331,11 +331,30 @@ async fn member_loop(
                     }
                 }
             }
-            MemberEnded::Switchover(mut incoming) => {
-                let revision = incoming.revision;
+            MemberEnded::Switchover(incoming) => {
+                let crate::supervision::IncomingSwitchover {
+                    revision,
+                    state,
+                    local,
+                    leader,
+                    version,
+                    lease,
+                } = *incoming;
+                // Keep the member's lease renewed on an independent thread across async switchover
+                // preparation so a slow or refused handover never lapses the member's `L / 3`
+                // lease and kills local engines.
+                let renewer = crate::supervision::LeaseRenewer::start(leader, lease);
                 let prepared =
-                    prepare_switchover(&deployment, &identity, &incoming.state, instance.path())
-                        .await;
+                    prepare_switchover(&deployment, &identity, &state, instance.path()).await;
+                let (leader, lease) = renewer.stop();
+                let mut incoming = crate::supervision::IncomingSwitchover {
+                    revision,
+                    state,
+                    local,
+                    leader,
+                    version,
+                    lease,
+                };
                 match prepared {
                     Ok(prepared) => {
                         drop(previous);
@@ -343,7 +362,7 @@ async fn member_loop(
                             &deployment,
                             &identity,
                             prepared,
-                            *incoming,
+                            incoming,
                             &mut ready,
                             shutdown.clone(),
                         )
@@ -400,7 +419,7 @@ async fn member_loop(
                                 },
                             )),
                         });
-                        daemon = Daemon::resume_member(*incoming)
+                        daemon = Daemon::resume_member(incoming)
                             .context("resuming member daemon after refusing leader switchover")?;
                     }
                 }

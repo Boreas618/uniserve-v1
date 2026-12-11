@@ -9,7 +9,9 @@ pub mod parser;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
-use hlse::handler::{Handler, Output, http};
+use hlse::handler::{
+    Declaration, ExecutionLane, Handler, ListenerScope, Output, UnavailableRoute, http,
+};
 use hlse::request::{Action, Request};
 use serde_json::{Map, Value, json};
 
@@ -389,6 +391,21 @@ fn load_events(kinds: &[String]) -> Result<Vec<EventRow>, String> {
 }
 
 impl Handler for SqlQuery {
+    fn declare(&self) -> Declaration {
+        Declaration {
+            listener: ListenerScope::AdminOnly,
+            admin_prefixes: vec!["/admin".to_owned()],
+            lane: ExecutionLane::QueryPool,
+            unavailable_routes: vec![UnavailableRoute {
+                path: "/admin/query".to_owned(),
+                message: "the deployment's query package (sql-query) is not serving: \
+                          no engine of the deployment serves now"
+                    .to_owned(),
+            }],
+            ..Declaration::default()
+        }
+    }
+
     fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         let Some((consumed, req)) = http::parse_request(bytes)? else {
             return Ok(None);
