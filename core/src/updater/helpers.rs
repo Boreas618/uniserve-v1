@@ -136,6 +136,19 @@ pub(super) fn push_u64(out: &mut String, n: u64) {
     }
 }
 
+pub(super) fn drain_failure(reason: String) -> (res: Failure)
+    ensures
+        res.kind == FailureKind::Fault,
+{
+    let mut tag = String::new();
+    tag.push_str("drain_fault");
+    Failure {
+        kind: FailureKind::Fault,
+        reason,
+        tag: Some(tag),
+    }
+}
+
 pub(super) fn fmt_host_msg(host: &str, msg: &str) -> String {
     let mut out = String::new();
     out.push_str(host);

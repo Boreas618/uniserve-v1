@@ -1893,34 +1893,32 @@ DoneFactR(i, b) ==
 (* (`BaseOK`), and a program update is of the generation form.              *)
 LEMMA ProgramBackEnterR ==
   ASSUME NEW b, NEW w, WorldR(w, b), U(w).program.on, U(w).phase \notin {"preparing", "committed"}
-  PROVE  LET w1 == Enter(SetU(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "rollbackAsked", FALSE), "back", TRUE),
-                         "switching")
+  PROVE  LET w1 == Enter(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "back", TRUE), "switching")
          IN /\ WorldR(w1, b) /\ w1.d.active = w.d.active /\ w1.d.cont.k = "none" /\ U(w1).program = U(w).program
             /\ U(w1).phase = "switching" /\ U(w1).back
-  <1> DEFINE w1 == Enter(SetU(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "rollbackAsked", FALSE), "back", TRUE),
-                         "switching")
+  <1> DEFINE w1 == Enter(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "back", TRUE), "switching")
              u == U(w)
   <1>1. WorldOK(w1)
     BY SetContW, NoContOK, SetUFieldOK, EnterW DEF WorldR, UFields, SeqUFields
   <1>2. DOMAIN w = {"d", "out"} /\ DOMAIN w.d = DFields /\ DOMAIN u = UFields
     BY WorldFactsR
   \* The continuation dropped, then the flags: two worlds on the way.
-  <1> DEFINE y == SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "rollbackAsked", FALSE)
+  <1> DEFINE y == SetU(SetCont(w, NoCont), "failed", TRUE)
   <1>2b. /\ DOMAIN y = {"d", "out"} /\ DOMAIN y.d = DFields /\ DOMAIN U(y) = UFields
          /\ y.out = w.out /\ y.d.active = w.d.active /\ y.d.ended = w.d.ended /\ y.d.ticket = w.d.ticket
-         /\ y.d.cont = NoCont /\ U(y) = [u EXCEPT !.failed = TRUE, !.rollbackAsked = FALSE]
+         /\ y.d.cont = NoCont /\ U(y) = [u EXCEPT !.failed = TRUE]
     BY <1>2 DEF SetU, SetCont, U, DFields
   <1>3. /\ w1.out = w.out /\ w1.d.active = w.d.active /\ w1.d.ended = w.d.ended /\ w1.d.ticket = w.d.ticket
         /\ w1.d.cont = NoCont
         /\ U(w1) = [U(y) EXCEPT !.back = TRUE, !.phase = "switching", !.acked = {}]
     BY <1>2b DEF Enter, SetU, U, DFields
   \* Field by field, with the two worlds opaque: the flags and the phase change no other field.
-  <1>4f. /\ \A g \in UFields \ {"failed", "rollbackAsked"} : U(y)[g] = u[g]
+  <1>4f. /\ \A g \in UFields \ {"failed"} : U(y)[g] = u[g]
          /\ \A g \in UFields \ {"back", "phase", "acked"} : U(w1)[g] = U(y)[g]
          /\ U(w1).phase = "switching" /\ U(w1).acked = {} /\ U(w1).back = TRUE
     <2> HIDE DEF y, w1
-    <2>1. \A g \in UFields \ {"failed", "rollbackAsked"} : U(y)[g] = u[g]
-      <3> SUFFICES ASSUME NEW g \in UFields \ {"failed", "rollbackAsked"} PROVE U(y)[g] = u[g]
+    <2>1. \A g \in UFields \ {"failed"} : U(y)[g] = u[g]
+      <3> SUFFICES ASSUME NEW g \in UFields \ {"failed"} PROVE U(y)[g] = u[g]
         OBVIOUS
       <3> QED
         BY <1>2, <1>2b

@@ -735,10 +735,10 @@ fn a_rollback_before_the_switch_abandons_an_epoch_update() {
     assert_eq!(deployment.updater.unavailable(&deployment.target), None);
 }
 
-/// A rollback asked while the previous epoch drains, before the trial began, is the switch the
-/// other way once the switch ended: the previous epoch is promoted again first, new requests
-/// return to it from its `Serving`, and the target drains beside it; once drained it stops and
-/// its storage is retired.
+/// A rollback asked while the previous epoch drains, before the trial began, takes effect
+/// immediately without entering trial: the previous epoch is promoted again right away, new
+/// requests stay on the target until its `Serving` arrives, and only then does the target drain,
+/// stop, and have its storage retired.
 #[test]
 fn a_rollback_while_switching_promotes_the_previous_epoch_before_the_target_drains() {
     let mut deployment = Deployment::new(Refusals::default());
@@ -746,20 +746,15 @@ fn a_rollback_while_switching_promotes_the_previous_epoch_before_the_target_drai
     let update = deployment.epoch(1, LONG);
     deployment.apply(update);
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    deployment.entered();
+
+    // Rollback takes effect immediately while PREVIOUS is still withholding its drain reply:
+    // PREVIOUS is immediately sent `Promote`, while the target keeps serving and is not drained
+    // or stopped until PREVIOUS reports `Serving`.
     deployment
         .updater
         .rollback(decision("the model no longer responds usefully"))
         .expect("an update is in flight");
-    deployment.run();
-    deployment.entered();
-
-    // The drain ends, and with it the switch: the rollback promotes the previous epoch, which
-    // withholds its acknowledgement.
-    let drained = deployment.engines.engine(PREVIOUS).release();
-    deployment.engines.engine(PREVIOUS).withhold();
-    for report in drained {
-        deployment.engines.report(PREVIOUS, report);
-    }
     deployment.run();
     assert!(deployment.engines.stops().is_empty());
     assert_eq!(
@@ -771,7 +766,10 @@ fn a_rollback_while_switching_promotes_the_previous_epoch_before_the_target_drai
     );
     assert_eq!(names(&deployment.engines.received(SPAWNED)), ["promote"]);
     assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+    assert_eq!(deployment.record(TARGET).status, EpochState::Released);
 
+    // Releasing PREVIOUS's withheld reports (`Drained`, `Serving`) returns traffic to SERVING,
+    // drains and stops SPAWNED, and retires TARGET without ever entering `trial`.
     deployment.release(PREVIOUS);
     assert_eq!(*deployment.epochs.served().borrow(), SERVING);
     assert_eq!(
@@ -783,7 +781,7 @@ fn a_rollback_while_switching_promotes_the_previous_epoch_before_the_target_drai
             lend: true,
         })
     );
-    assert_eq!(deployment.entered(), ["trial", "switching", "rolled_back"]);
+    assert_eq!(deployment.entered(), ["switching", "rolled_back"]);
     assert_eq!(deployment.engines.stops(), vec![Some(SPAWNED)]);
     assert_eq!(deployment.record(TARGET).status, EpochState::Released);
     // The target's storage is retired on the node that keeps the previous epoch.
@@ -1180,6 +1178,56 @@ fn a_serving_engine_whose_regions_no_target_maps_leaves_the_update_going_when_it
     deployment.release(PREVIOUS);
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
     assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+}
+
+/// An explicit drain fault (`FaultKind::Drain`, such as the target having no room for migrated
+/// cache) during a cross-layout switch (`shares_regions = Some(false)`) must roll back
+/// immediately, promote the previous engine back to serving, and allow subsequent updates.
+#[test]
+fn a_drain_fault_during_cross_layout_switch_rolls_back_immediately_and_unblocks_future_updates() {
+    let mut deployment = Deployment::new(Refusals::default());
+    deployment
+        .engines
+        .arm_spawned(|engine| engine.state_shares_regions(Some(false)));
+    deployment.engines.engine(PREVIOUS).withhold();
+    let update = deployment.epoch(1, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+
+    let drain_fault = proto::process::Report {
+        kind: Some(proto::process::report::Kind::Fault(proto::process::Fault {
+            kind: proto::process::FaultKind::Drain.into(),
+            reason: "target cannot fit migrated cache".to_owned(),
+            device: None,
+        })),
+    };
+    assert_eq!(
+        crate::updates::report_of(&drain_fault),
+        serde_json::json!({"k": "drain_failed", "epoch": 0}),
+        "convergence trace must serialize FaultKind::Drain as drain_failed to match Updater.tla"
+    );
+
+    // Old engine reports FaultKind::Drain ("target cannot fit cache") while draining across
+    // non-shared regions.
+    deployment.engines.report(PREVIOUS, drain_fault);
+    deployment.run();
+    assert!(
+        names(&deployment.engines.received(PREVIOUS)).contains(&"promote"),
+        "drain fault must immediately roll back and promote the previous engine: {:?}",
+        names(&deployment.engines.received(PREVIOUS))
+    );
+
+    deployment.release(PREVIOUS);
+    assert_eq!(deployment.status()["phase"], "rolled_back");
+    assert_eq!(deployment.status()["failure"]["kind"], "drain_fault");
+    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.engines.stops(), vec![Some(SPAWNED)]);
+    assert_eq!(deployment.updater.in_flight(), None);
+
+    // A subsequent update is accepted once the failed switch settles.
+    let next = deployment.epoch(2, LONG);
+    deployment.apply(next);
+    assert_eq!(deployment.updater.in_flight(), Some((2, Phase::Trial)));
 }
 
 /// An epoch update on trial commits at its trial's end as a decision does: the target serves on.

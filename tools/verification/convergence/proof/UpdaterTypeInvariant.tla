@@ -15,7 +15,7 @@
 (***************************************************************************)
 EXTENDS FoldLemmas
 
-UFields == {"n", "form", "digest", "se", "phase", "back", "failed", "incorrect", "commitAsked", "rollbackAsked",
+UFields == {"n", "form", "digest", "se", "phase", "back", "failed", "incorrect", "commitAsked",
             "trialBegan", "switchBegan", "nodes", "acked", "tmods", "source", "te", "launches",
             "targets", "build", "parked", "tserving", "draining", "drained", "tdraining", "tleft",
             "texited", "prevExited", "relaunchDue", "sanHeld", "claimed", "recompute", "complete",
@@ -869,8 +869,7 @@ LEMMA ProgramRollBackW ==
   ASSUME NEW w, WorldOK(w), NEW rest, IsSeq(rest)
   PROVE  WorldOK(ProgramRollBack(w, rest))
   <1> DEFINE u == U(w)
-             w1 == Enter(SetU(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "rollbackAsked", FALSE), "back", TRUE),
-                         "switching")
+             w1 == Enter(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "back", TRUE), "switching")
              Op(s, i) == [w |-> ProgramAsk(s.w, u.program.replicas[i].launch, FALSE, TRUE),
                           p |-> Append(s.p, Pending(Ticket(s.w), i, TRUE, 0))]
              P(s) == WorldOK(s.w) /\ IsSeq(s.p)
@@ -1034,8 +1033,7 @@ LEMMA RollBackW ==
                     ELSE [st EXCEPT !.w = SetU(@, "relaunchDue", U(@).relaunchDue \cup {i}),
                                     !.relaunch = Append(@, i)]
                ELSE IF ~u.draining THEN [st EXCEPT !.still = Append(@, i)]
-               ELSE IF i \in u.drained THEN [st EXCEPT !.promote = Append(@, i)]
-               ELSE st
+               ELSE [st EXCEPT !.promote = Append(@, i)]
              SP(st) == /\ DOMAIN st = {"w", "relaunch", "promote", "still"}
                        /\ WorldOK(st.w) /\ IsSeq(st.relaunch) /\ IsSeq(st.promote) /\ IsSeq(st.still)
              p0 == [w |-> w3, relaunch |-> << >>, promote |-> << >>, still |-> << >>]
@@ -1045,7 +1043,25 @@ LEMMA RollBackW ==
   <1>6. SP(p0)
     BY <1>5, IsSeqEmpty DEF SP
   <1>7. \A st : \A i \in 1..Len(u.nodes) : SP(st) => SP(EOp(st, i))
-    BY SetUW, IsSeqAppend DEF SP, UFields, SeqUFields
+    <2> SUFFICES ASSUME NEW st, NEW i \in 1..Len(u.nodes), SP(st)
+                 PROVE  SP(EOp(st, i))
+      OBVIOUS
+    <2> HIDE DEF w1, w2, w3, GOp, p0, p
+    <2>1. CASE i \in u.prevExited /\ i \in U(st.w).relaunchDue
+      BY <2>1 DEF EOp
+    <2>2. CASE i \in u.prevExited /\ i \notin U(st.w).relaunchDue
+      <3>1. WorldOK(SetU(st.w, "relaunchDue", U(st.w).relaunchDue \cup {i}))
+        BY SetUW DEF SP, UFields, SeqUFields
+      <3>2. IsSeq(Append(st.relaunch, i))
+        BY IsSeqAppend DEF SP
+      <3> QED
+        BY <2>2, <3>1, <3>2 DEF EOp, SP
+    <2>3. CASE i \notin u.prevExited /\ ~u.draining
+      BY <2>3, IsSeqAppend DEF EOp, SP
+    <2>4. CASE i \notin u.prevExited /\ u.draining
+      BY <2>4, IsSeqAppend DEF EOp, SP
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4
   <1>8. SP(p)
     <2> HIDE DEF SP, EOp, p0, w3, w2, w1, u
     <2> QED
@@ -1114,23 +1130,18 @@ LEMMA ProgressSwitchW ==
     BY SetUW, DrainNodesW DEF UFields, SeqUFields
   <1>2. IsSeq(PreviousRecords(w1))
     BY <1>1, PreviousRecordsSeq
-  <1>3. \A asked : \A w2 :
+  <1>3. \A w2 :
           WorldOK(w2) =>
-            /\ WorldOK(Enter([w2 EXCEPT !.d.u.trialBegan = TRUE,
-                                        !.d.u.rollbackAsked = FALSE,
-                                        !.d.u.commitAsked = IF asked THEN @ ELSE FALSE], "trial"))
-    <2> SUFFICES ASSUME NEW asked, NEW w2, WorldOK(w2)
-                 PROVE  WorldOK(Enter([w2 EXCEPT !.d.u.trialBegan = TRUE,
-                                                 !.d.u.rollbackAsked = FALSE,
-                                                 !.d.u.commitAsked = IF asked THEN @ ELSE FALSE], "trial"))
+            /\ WorldOK(Enter([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.commitAsked = FALSE], "trial"))
+    <2> SUFFICES ASSUME NEW w2, WorldOK(w2)
+                 PROVE  WorldOK(Enter([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.commitAsked = FALSE], "trial"))
       OBVIOUS
-    <2>1. WorldOK([w2 EXCEPT !.d.u.trialBegan = TRUE,
-                             !.d.u.rollbackAsked = FALSE, !.d.u.commitAsked = IF asked THEN @ ELSE FALSE])
+    <2>1. WorldOK([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.commitAsked = FALSE])
       BY DEF WorldOK, DaemonOK, UpdateOK, DFields, UFields
     <2> QED
       BY <2>1, EnterW
-  <1>4. \A w3 : WorldOK(w3) => WorldOK(RollBack(w3, 0)) /\ WorldOK(CommitTrial(w3))
-    BY RollBackW, CommitTrialW
+  <1>4. \A w3 : WorldOK(w3) => WorldOK(CommitTrial(w3))
+    BY CommitTrialW
   <1>5. WorldOK(OnRecords(w1, PreviousRecords(w1), "switched")) /\ WorldOK(SetRec(w1, u.te, "status", "trial"))
     BY <1>1, <1>2, OnRecordsW, SetRecW
   <1> HIDE DEF w1

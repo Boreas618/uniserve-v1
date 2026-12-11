@@ -295,6 +295,13 @@ pub enum EngineReport {
     Drained {
         epoch: u64,
     },
+    /// The drain of an engine failed (for example, because its target has no room for migrated
+    /// cache) and the engine could not park. `epoch == 0` matches any active draining epoch
+    /// (e.g. a `FaultKind::Drain` report carrying no epoch tag).
+    DrainFailed {
+        epoch: u64,
+        reason: String,
+    },
     Shrunk {
         host: String,
     },
@@ -660,7 +667,6 @@ pub struct UpdateSnapshot {
     pub back: bool,
     pub failure: Option<Failure>,
     pub commit_asked: bool,
-    pub rollback_asked: bool,
     pub switch_began_ns: Option<u64>,
     pub switched_in_ns: Option<u64>,
     pub trial_began_ns: Option<u64>,
@@ -880,7 +886,6 @@ pub(super) struct ActiveUpdate {
     pub(super) back: bool,
     pub(super) failure: Option<Failure>,
     pub(super) commit_asked: bool,
-    pub(super) rollback_asked: Option<Failure>,
     pub(super) trial_ns: u64,
     pub(super) switch_began_ns: Option<u64>,
     pub(super) switched_in_ns: Option<u64>,
@@ -1030,7 +1035,6 @@ pub struct ActiveModel {
     /// ([`FailureKind::Incorrect`], `u.incorrect`).
     pub incorrect: bool,
     pub commit_asked: bool,
-    pub rollback_asked: bool,
     pub trial_began: bool,
     pub switch_began: bool,
     pub nodes: Vec<Node>,
@@ -1331,7 +1335,6 @@ impl Updater {
                 .as_ref()
                 .is_some_and(|failure| failure.kind == FailureKind::Incorrect),
             commit_asked: u.commit_asked,
-            rollback_asked: u.rollback_asked.is_some(),
             trial_began: u.trial_began_ns.is_some(),
             switch_began: u.switch_began_ns.is_some(),
             nodes: u.nodes.clone(),

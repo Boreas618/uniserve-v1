@@ -1893,34 +1893,32 @@ DoneFactR(i, b) ==
 (* (`BaseOK`), and a program update is of the generation form.              *)
 LEMMA ProgramBackEnterR ==
   ASSUME NEW b, NEW w, WorldR(w, b), U(w).program.on, U(w).phase \notin {"preparing", "committed"}
-  PROVE  LET w1 == Enter(SetU(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "rollbackAsked", FALSE), "back", TRUE),
-                         "switching")
+  PROVE  LET w1 == Enter(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "back", TRUE), "switching")
          IN /\ WorldR(w1, b) /\ w1.d.active = w.d.active /\ w1.d.cont.k = "none" /\ U(w1).program = U(w).program
             /\ U(w1).phase = "switching" /\ U(w1).back
-  <1> DEFINE w1 == Enter(SetU(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "rollbackAsked", FALSE), "back", TRUE),
-                         "switching")
+  <1> DEFINE w1 == Enter(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "back", TRUE), "switching")
              u == U(w)
   <1>1. WorldOK(w1)
     BY SetContW, NoContOK, SetUFieldOK, EnterW DEF WorldR, UFields, SeqUFields
   <1>2. DOMAIN w = {"d", "out"} /\ DOMAIN w.d = DFields /\ DOMAIN u = UFields
     BY WorldFactsR
   \* The continuation dropped, then the flags: two worlds on the way.
-  <1> DEFINE y == SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "rollbackAsked", FALSE)
+  <1> DEFINE y == SetU(SetCont(w, NoCont), "failed", TRUE)
   <1>2b. /\ DOMAIN y = {"d", "out"} /\ DOMAIN y.d = DFields /\ DOMAIN U(y) = UFields
          /\ y.out = w.out /\ y.d.active = w.d.active /\ y.d.ended = w.d.ended /\ y.d.ticket = w.d.ticket
-         /\ y.d.cont = NoCont /\ U(y) = [u EXCEPT !.failed = TRUE, !.rollbackAsked = FALSE]
+         /\ y.d.cont = NoCont /\ U(y) = [u EXCEPT !.failed = TRUE]
     BY <1>2 DEF SetU, SetCont, U, DFields
   <1>3. /\ w1.out = w.out /\ w1.d.active = w.d.active /\ w1.d.ended = w.d.ended /\ w1.d.ticket = w.d.ticket
         /\ w1.d.cont = NoCont
         /\ U(w1) = [U(y) EXCEPT !.back = TRUE, !.phase = "switching", !.acked = {}]
     BY <1>2b DEF Enter, SetU, U, DFields
   \* Field by field, with the two worlds opaque: the flags and the phase change no other field.
-  <1>4f. /\ \A g \in UFields \ {"failed", "rollbackAsked"} : U(y)[g] = u[g]
+  <1>4f. /\ \A g \in UFields \ {"failed"} : U(y)[g] = u[g]
          /\ \A g \in UFields \ {"back", "phase", "acked"} : U(w1)[g] = U(y)[g]
          /\ U(w1).phase = "switching" /\ U(w1).acked = {} /\ U(w1).back = TRUE
     <2> HIDE DEF y, w1
-    <2>1. \A g \in UFields \ {"failed", "rollbackAsked"} : U(y)[g] = u[g]
-      <3> SUFFICES ASSUME NEW g \in UFields \ {"failed", "rollbackAsked"} PROVE U(y)[g] = u[g]
+    <2>1. \A g \in UFields \ {"failed"} : U(y)[g] = u[g]
+      <3> SUFFICES ASSUME NEW g \in UFields \ {"failed"} PROVE U(y)[g] = u[g]
         OBVIOUS
       <3> QED
         BY <1>2, <1>2b
@@ -3038,8 +3036,7 @@ LEMMA ProgramRollBackR ==
          U(w).phase \notin {"preparing", "committed"}
   PROVE  WorldR(ProgramRollBack(w, rest), b)
   <1> DEFINE u == U(w)
-             w1 == Enter(SetU(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "rollbackAsked", FALSE), "back", TRUE),
-                         "switching")
+             w1 == Enter(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "back", TRUE), "switching")
              Op(s, i) == [w |-> ProgramAsk(s.w, u.program.replicas[i].launch, FALSE, TRUE),
                           p |-> Append(s.p, Pending(Ticket(s.w), i, TRUE, 0))]
              FoldP(s) == WorldR(s.w, b) /\ IsSeq(s.p) /\ s.w.d.cont.k = "none" /\ U(s.w).program.on
@@ -3379,8 +3376,7 @@ LEMMA RollBackR ==
                       ELSE [st EXCEPT !.w = SetU(@, "relaunchDue", U(@).relaunchDue \cup {i}),
                                       !.relaunch = Append(@, i)]
                  ELSE IF ~u.draining THEN [st EXCEPT !.still = Append(@, i)]
-                 ELSE IF i \in u.drained THEN [st EXCEPT !.promote = Append(@, i)]
-                 ELSE st
+                 ELSE [st EXCEPT !.promote = Append(@, i)]
                Keep(x) == /\ WorldR(x, b) /\ x.d.active /\ U(x).phase = "switching" /\ U(x).back
                           /\ U(x).form = "epoch"
                SP(st) == /\ DOMAIN st = {"w", "relaunch", "promote", "still"}
@@ -3503,30 +3499,24 @@ LEMMA ProgressSwitchR ==
       BY <2>1, <2>2
   <1>2. IsSeq(PreviousRecords(w1))
     BY <1>1, PreviousRecordsSeqR
-  <1>3. \A asked : \A w2 :
+  <1>3. \A w2 :
           WorldR(w2, b) /\ w2.d.active /\ w2.d.cont.k = "none" /\ U(w2).phase = "switching" /\ ~U(w2).back =>
-            LET w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE,
-                                       !.d.u.rollbackAsked = FALSE,
-                                       !.d.u.commitAsked = IF asked THEN @ ELSE FALSE], "trial")
+            LET w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.commitAsked = FALSE], "trial")
             IN /\ WorldR(w3, b) /\ w3.d.active /\ w3.d.cont.k = "none" /\ U(w3).phase = "trial"
                /\ U(w3).nodes = U(w2).nodes
-    <2> SUFFICES ASSUME NEW asked, NEW w2, WorldR(w2, b), w2.d.active, w2.d.cont.k = "none",
+    <2> SUFFICES ASSUME NEW w2, WorldR(w2, b), w2.d.active, w2.d.cont.k = "none",
                         U(w2).phase = "switching", ~U(w2).back
-                 PROVE  LET w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE,
-                                                   !.d.u.rollbackAsked = FALSE,
-                                                   !.d.u.commitAsked = IF asked THEN @ ELSE FALSE], "trial")
+                 PROVE  LET w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.commitAsked = FALSE], "trial")
                         IN /\ WorldR(w3, b) /\ w3.d.active /\ w3.d.cont.k = "none" /\ U(w3).phase = "trial"
                            /\ U(w3).nodes = U(w2).nodes
       OBVIOUS
-    <2> DEFINE x == [w2 EXCEPT !.d.u.trialBegan = TRUE,
-                               !.d.u.rollbackAsked = FALSE, !.d.u.commitAsked = IF asked THEN @ ELSE FALSE]
+    <2> DEFINE x == [w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.commitAsked = FALSE]
     \* The trial's flags, one setter at a time: none is a field the facts read.
     <2> DEFINE y1 == SetU(w2, "trialBegan", TRUE)
-               y2 == SetU(y1, "rollbackAsked", FALSE)
-               y3 == SetU(y2, "commitAsked", IF asked THEN U(w2).commitAsked ELSE FALSE)
-    <2>0. {"trialBegan", "rollbackAsked", "commitAsked"} \subseteq UFields \ (SeqUFields \cup TrackedU)
+               y2 == SetU(y1, "commitAsked", FALSE)
+    <2>0. {"trialBegan", "commitAsked"} \subseteq UFields \ (SeqUFields \cup TrackedU)
       BY DEF UFields, SeqUFields, TrackedU
-    <2>1. x = y3
+    <2>1. x = y2
       <3>1. DOMAIN w2 = {"d", "out"} /\ DOMAIN w2.d = DFields /\ DOMAIN U(w2) = UFields
         BY WorldFactsR
       <3> QED
@@ -3539,26 +3529,21 @@ LEMMA ProgressSwitchR ==
       <3> HIDE DEF y1
       <3> QED
         BY <2>0, <2>2, SetUR
-    <2>4. /\ WorldR(y3, b) /\ y3.d.active /\ y3.d.cont = w2.d.cont /\ U(y3).phase = "switching" /\ ~U(y3).back
-          /\ U(y3).nodes = U(w2).nodes
-      <3> HIDE DEF y1, y2
-      <3> QED
-        BY <2>0, <2>3, SetUR
-    <2>5. ~Preparing(y3.d)
-      BY <2>4 DEF Preparing
-    <2> HIDE DEF y1, y2, y3
-    <2>6. /\ WorldR(Enter(y3, "trial"), b) /\ Enter(y3, "trial").d.active /\ Enter(y3, "trial").d.cont = w2.d.cont
-          /\ U(Enter(y3, "trial")).phase = "trial" /\ U(Enter(y3, "trial")).nodes = U(w2).nodes
-      BY <2>4, <2>5, EnterR
+    <2>5. ~Preparing(y2.d)
+      BY <2>3 DEF Preparing
+    <2> HIDE DEF y1, y2
+    <2>6. /\ WorldR(Enter(y2, "trial"), b) /\ Enter(y2, "trial").d.active /\ Enter(y2, "trial").d.cont = w2.d.cont
+          /\ U(Enter(y2, "trial")).phase = "trial" /\ U(Enter(y2, "trial")).nodes = U(w2).nodes
+      BY <2>3, <2>5, EnterR
     <2> QED
       BY <2>1, <2>6
   <1>4. \A w3 : WorldR(w3, b) /\ w3.d.active /\ w3.d.cont.k = "none" /\ U(w3).phase = "trial" =>
-                  WorldR(RollBack(w3, 0), b) /\ WorldR(CommitTrial(w3), b)
+                  WorldR(CommitTrial(w3), b)
     <2> SUFFICES ASSUME NEW w3, WorldR(w3, b), w3.d.active, w3.d.cont.k = "none", U(w3).phase = "trial"
-                 PROVE  WorldR(RollBack(w3, 0), b) /\ WorldR(CommitTrial(w3), b)
+                 PROVE  WorldR(CommitTrial(w3), b)
       OBVIOUS
     <2> QED
-      BY RollBackR, CommitTrialR
+      BY CommitTrialR
   <1>5. WorldR(OnRecords(w1, PreviousRecords(w1), "switched"), b) /\ WorldR(SetRec(w1, u.te, "status", "trial"), b)
         /\ OnRecords(w1, PreviousRecords(w1), "switched").d.active /\ SetRec(w1, u.te, "status", "trial").d.active
         /\ OnRecords(w1, PreviousRecords(w1), "switched").d.cont.k = "none"
@@ -3566,15 +3551,12 @@ LEMMA ProgressSwitchR ==
         /\ U(OnRecords(w1, PreviousRecords(w1), "switched")) = U(w1) /\ U(SetRec(w1, u.te, "status", "trial")) = U(w1)
     BY <1>1, <1>2, OnRecordsR, SetRecR
   \* The switch done: the records (or the target's record) switched, the trial entered, then a
-  \* rollback or a commit asked meanwhile taken, as `ProgressSwitch` states.
+  \* commit asked meanwhile taken, as `ProgressSwitch` states.
   <1> DEFINE u1 == U(w1)
-             asked == u1.rollbackAsked
-             commit == ~asked /\ u1.commitAsked
+             commit == u1.commitAsked
              w2 == IF u.form # "epoch" THEN OnRecords(w1, PreviousRecords(w1), "switched")
                    ELSE SetRec(w1, u.te, "status", "trial")
-             w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE,
-                                    !.d.u.rollbackAsked = FALSE,
-                                    !.d.u.commitAsked = IF asked THEN @ ELSE FALSE], "trial")
+             w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.commitAsked = FALSE], "trial")
   <1>6. WorldR(w2, b) /\ w2.d.active /\ w2.d.cont.k = "none" /\ U(w2).phase = "switching" /\ ~U(w2).back
     <2>1. CASE u.form # "epoch"
       BY <1>1, <1>5, <2>1
@@ -3587,13 +3569,13 @@ LEMMA ProgressSwitchR ==
     <2> HIDE DEF w2
     <2> QED
       BY <1>3, <1>6
-  <1>8. WorldR(IF asked THEN RollBack(w3, 0) ELSE IF commit THEN CommitTrial(w3) ELSE w3, b)
+  <1>8. WorldR(IF commit THEN CommitTrial(w3) ELSE w3, b)
     <2> HIDE DEF w2, w3
     <2> QED
       BY <1>4, <1>7
-  <1> HIDE DEF u1, asked, commit, w2, w3
+  <1> HIDE DEF u1, commit, w2, w3
   <1> QED
-    BY <1>1, <1>8 DEF ProgressSwitch, w1, u1, asked, commit, w2, w3
+    BY <1>1, <1>8 DEF ProgressSwitch, w1, u1, commit, w2, w3
 
 LEMMA ProgressR ==
   ASSUME NEW b, NEW w, WorldR(w, b)
@@ -3806,8 +3788,10 @@ LEMMA PreviousReportR ==
     BY <1>6a, FailsOnR, AbandonR DEF U
   <1>7. u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsOn(w, r), 0), b)
     BY <1>6a, FailsOnR, RollBackR DEF U
+  <1>7b. u.phase \in {"switching", "trial"} => WorldR(RollBack(w, 0), b)
+    BY RollBackR DEF U
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, PromotePreviousR, PreviousServesR DEF PreviousReport
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>7b, PreviousServesR DEF PreviousReport
 
 LEMMA ReportArrivedR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW host, NEW launch, NEW r,
@@ -4867,9 +4851,28 @@ LEMMA ReplyR ==
   \* Claims in flight go with an active update (`BaseOK`) that is not on trial (`PhaseOK`).
   <1>6. c.k = "claims" => w.d.active /\ U(w).phase # "trial"
     BY DEF WorldR, RollD, BaseOK, PhaseOK, U
-  <1> HIDE DEF w0
+  <1> HIDE DEF c, w0
+  <1>7. CASE c.k = "copies" /\ effect.k = "copy" /\ c.ticket = ticket
+    <2>1. WorldR(SourceCopied(w0, c, outcome.k = "done"), b)
+      BY <1>1, <1>2, <1>7, SourceCopiedR
+    <2> QED
+      BY <1>7, <2>1 DEF Reply, c, w0
+  <1>8. CASE c.k = "spawns" /\ effect.k = "spawn" /\ c.ticket = ticket
+    <2>1. WorldR(Spawned(w0, c, outcome.k = "done", outcome.k = "unknown"), b)
+      BY <1>1, <1>2, <1>3, <1>8, SpawnedR
+    <2> QED
+      BY <1>8, <2>1 DEF Reply, c, w0
+  <1>9. CASE c.k = "claims" /\ c.ticket # 0 /\ effect.k = "claim" /\ c.ticket = ticket
+    <2>1. WorldR(Claimed(w0, c, outcome.k = "done"), b)
+      BY <1>1, <1>4, <1>4a, <1>5, <1>6, <1>9, ClaimedR
+    <2> QED
+      BY <1>9, <2>1 DEF Reply, c, w0
+  <1>10. CASE ~(c.k = "copies" /\ effect.k = "copy" /\ c.ticket = ticket)
+              /\ ~(c.k = "spawns" /\ effect.k = "spawn" /\ c.ticket = ticket)
+              /\ ~(c.k = "claims" /\ c.ticket # 0 /\ effect.k = "claim" /\ c.ticket = ticket)
+    BY <1>10 DEF Reply, c
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>4a, <1>5, <1>6, SourceCopiedR, SpawnedR, ClaimedR DEF Reply, w0, U
+    BY <1>7, <1>8, <1>9, <1>10
 
 (* `target_relaunched`: the target started again replaces the one lost, whose *)
 (* earlier launch was proven ended; one that did not start rolls back.      *)
@@ -4901,7 +4904,14 @@ LEMMA TargetRelaunchedR ==
   <1>b. /\ U(w1).targets = u.targets /\ U(w1).nodes = u.nodes
         /\ U(w1).texited = u.texited /\ U(w1).phase = u.phase /\ U(w1).back = u.back
         /\ U(w1).form = u.form /\ j \notin U(w1).trelaunchDue /\ DOMAIN u = UFields
-    BY <1>1, WorldFactsR DEF UFields
+    <2> HIDE DEF w1, L, v, w2
+    <2>1. DOMAIN u = UFields
+      BY WorldFactsR
+    <2>2. /\ "trelaunchDue" \in UFields /\ "targets" \in UFields /\ "nodes" \in UFields
+          /\ "texited" \in UFields /\ "phase" \in UFields /\ "back" \in UFields /\ "form" \in UFields
+      BY DEF UFields
+    <2> QED
+      BY <1>1, <2>1, <2>2
   <1>2. CASE outcome.k = "started"
     <2>1. IsSeq(u.targets) /\ IsSeq(v) /\ DOMAIN v = DOMAIN u.targets
       <3>1. IsSeq(u.targets)

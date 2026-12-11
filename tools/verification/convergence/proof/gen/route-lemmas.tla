@@ -60,8 +60,7 @@ LEMMA RollBackS ==
                     ELSE [st EXCEPT !.w = SetU(@, "relaunchDue", U(@).relaunchDue \cup {i}),
                                     !.relaunch = Append(@, i)]
                ELSE IF ~u.draining THEN [st EXCEPT !.still = Append(@, i)]
-               ELSE IF i \in u.drained THEN [st EXCEPT !.promote = Append(@, i)]
-               ELSE st
+               ELSE [st EXCEPT !.promote = Append(@, i)]
              SP(st) == /\ DOMAIN st = {"w", "relaunch", "promote", "still"}
                        /\ WorldS(st.w) /\ U(st.w).nodes = u.nodes
                        /\ IsSeq(st.relaunch) /\ IsSeq(st.promote) /\ IsSeq(st.still)
@@ -162,13 +161,10 @@ LEMMA ProgressSwitchS ==
                      ELSE IF u.form = "epoch" THEN u1.draining /\ u1.drained = DOMAIN u1.nodes
                                                   /\ u1.trelaunchDue = {}
                      ELSE u1.acked = DOMAIN u1.nodes
-             asked == u1.rollbackAsked
-             commit == ~asked /\ u1.commitAsked
+             commit == u1.commitAsked
              w2 == IF u.form # "epoch" THEN OnRecords(w1, PreviousRecords(w1), "switched")
                    ELSE SetRec(w1, u.te, "status", "trial")
-             x2 == [w2 EXCEPT !.d.u.trialBegan = TRUE,
-                              !.d.u.rollbackAsked = FALSE,
-                              !.d.u.commitAsked = IF asked THEN @ ELSE FALSE]
+             x2 == [w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.commitAsked = FALSE]
              w3 == Enter(x2, "trial")
   <1>0. IsSeq(u.targets) /\ (u.form = "epoch" => u.targets # << >>)
     BY WorldFactsS DEF UpdateRouted
@@ -215,7 +211,7 @@ LEMMA ProgressSwitchS ==
     <2>1. WorldS(w2) /\ U(w2) = u1
       BY <1>5
     \* The flags' arguments stay opaque, so the lemma's instance is found by its terms.
-    <2> HIDE DEF w2, asked
+    <2> HIDE DEF w2
     <2>2. WorldS(x2) /\ U(x2).form = U(w2).form /\ U(x2).tserving = U(w2).tserving
       BY <2>1, TrialFlagsS
     <2> QED
@@ -233,16 +229,16 @@ LEMMA ProgressSwitchS ==
       BY <1>6, <2>1, EnterS
     <2> QED
       BY <1>6, <2>2, <2>3
-  <1>8. done => WorldS(RollBack(w3, 0)) /\ WorldS(CommitTrial(w3))
-    <2> SUFFICES ASSUME done PROVE WorldS(RollBack(w3, 0)) /\ WorldS(CommitTrial(w3))
+  <1>8. done => WorldS(CommitTrial(w3))
+    <2> SUFFICES ASSUME done PROVE WorldS(CommitTrial(w3))
       OBVIOUS
     <2>1. U(w3).form = "epoch" => U(w3).tserving # {}
       BY <1>4, <1>7
     <2> QED
-      BY <1>7, <2>1, RollBackS, CommitTrialS
-  <1> HIDE DEF w1, u1, done, asked, commit, w2, x2, w3
+      BY <1>7, <2>1, CommitTrialS
+  <1> HIDE DEF w1, u1, done, commit, w2, x2, w3
   <1> QED
-    BY <1>1, <1>7, <1>8 DEF ProgressSwitch, w1, u1, done, asked, commit, w2, x2, w3
+    BY <1>1, <1>7, <1>8 DEF ProgressSwitch, w1, u1, done, commit, w2, x2, w3
 
 LEMMA GenerationReportS ==
   ASSUME NEW w, WorldS(w), NEW i, NEW r
@@ -1361,14 +1357,14 @@ LEMMA ProgramRollBackS ==
   ASSUME NEW w, WorldS(w), NEW rest, IsSeq(rest)
   PROVE  WorldS(ProgramRollBack(w, rest))
   <1> DEFINE u == U(w)
-             x1 == SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "rollbackAsked", FALSE)
+             x1 == SetU(SetCont(w, NoCont), "failed", TRUE)
              w1 == Enter(SetU(x1, "back", TRUE), "switching")
              Op(s, i) == [w |-> ProgramAsk(s.w, u.program.replicas[i].launch, FALSE, TRUE),
                           p |-> Append(s.p, Pending(Ticket(s.w), i, TRUE, 0))]
              FoldP(s) == WorldS(s.w) /\ IsSeq(s.p)
              st == Fold(u.program.swapped, [w |-> w1, p |-> rest], Op)
   <1>1. WorldS(w1)
-    <2>0. {"failed", "rollbackAsked"} \subseteq UFields \ (SeqUFields \cup RouteUFields)
+    <2>0. "failed" \in UFields \ (SeqUFields \cup RouteUFields)
       BY DEF UFields, SeqUFields, RouteUFields
     <2>1. WorldS(x1)
       BY <2>0, SetContS, ContKinds, NoContOK, SetUS
