@@ -646,8 +646,15 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                     request_segs: u32,
                     wait_budget: Duration| {
         let server = StorageServer::start();
-        let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
-            .expect("connect head");
+        let head = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("connect head");
         let _pairs = head.open(open_dual(rw_segs, ro_segs)).expect("open dual");
         let (_, opened) = head.session().expect("session");
         let rw_num = opened.regions[0].0;
@@ -1043,8 +1050,15 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
     const G1: GroupId = GroupId(1);
     let gpu = [0x6B_u8; 16];
     let server = StorageServer::start();
-    let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
-        .expect("connect head");
+    let head = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .expect("connect head");
 
     let make_region = |name: &str| Region {
         name: name.to_owned(),
@@ -1354,8 +1368,15 @@ fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
 
     let server = StorageServer::start();
     let gpu = [0x61; 16];
-    let head =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+    let head = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
 
     let ro_segments: Vec<(storage::Segment, u32, u32)> = (0..6u32)
         .map(|ordinal| {
@@ -1749,8 +1770,15 @@ fn reclaim_with_host_tier_false_attaches_switch_host_offloads_unheld_tail_and_de
 
     let server = StorageServer::start();
     let gpu = [0x77; 16];
-    let head =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+    let head = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
 
     let kv_segments: Vec<(storage::Segment, u32, u32)> = (0..4u32)
         .map(|ordinal| {
@@ -2268,8 +2296,15 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
     const G0: GroupId = GroupId(0);
 
     let server = StorageServer::start();
-    let head =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+    let head = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
 
     let open = Open {
         oldest: runtime::VERSIONS.oldest(),
@@ -2521,8 +2556,15 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
     const G0: GroupId = GroupId(0);
 
     let server = StorageServer::start();
-    let head =
-        StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+    let head = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
 
     let open = Open {
         oldest: runtime::VERSIONS.oldest(),
@@ -2793,6 +2835,7 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
         "g0",
         0,
         1,
+        crate::storage::client::StorageContext::default(),
     )
     .expect("connect rank client");
     let (units, _fd) = rank_client

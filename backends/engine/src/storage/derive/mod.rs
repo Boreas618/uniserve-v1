@@ -551,8 +551,7 @@ fn derive_host(
     // When a resident `DeviceRuntime` is active on a single-host migration, defer Transfer Server
     // session warmup until we know layout conversions or a non-local fallback require it, so pure
     // in-process direct weight derivation never touches or warms the Transfer Server.
-    let resident_single_host =
-        weight_peers.is_empty() && crate::process::control::host::current_runtime().is_some();
+    let resident_single_host = weight_peers.is_empty() && store.client().runtime().is_some();
     let mut transfer_session = if resident_single_host {
         None
     } else {

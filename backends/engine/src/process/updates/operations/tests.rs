@@ -118,6 +118,7 @@ fn head(server: &StorageServer, epoch: u64) -> StorageClient {
         epoch,
         epoch,
         server.claim(epoch),
+        crate::storage::client::StorageContext::default(),
     )
     .unwrap()
 }

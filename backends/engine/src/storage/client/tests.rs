@@ -92,7 +92,8 @@ fn a_relaunched_storage_that_creates_parts_leaves_the_next_storage_s_parts() {
         standby: false,
         standby_storage: StandbyStorage::default(),
     };
-    let relaunch = StorageClient::connect_rank(&launch, "model-0", 0, 7).unwrap();
+    let relaunch =
+        StorageClient::connect_rank(&launch, "model-0", 0, 7, StorageContext::default()).unwrap();
     let part = |ordinal| SegmentPart {
         length: 4096,
         column: 0,
@@ -213,7 +214,8 @@ fn a_relaunch_releases_ungranted_orphan_segments_from_an_interrupted_grow() {
         standby: false,
         standby_storage: StandbyStorage::default(),
     };
-    let relaunch = StorageClient::connect_rank(&launch, "model-0", 0, 7).unwrap();
+    let relaunch =
+        StorageClient::connect_rank(&launch, "model-0", 0, 7, StorageContext::default()).unwrap();
     let part = |ordinal, create| SegmentPart {
         length: 4096,
         column: 0,
@@ -360,6 +362,7 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
                 epoch,
                 None,
                 false,
+                StorageContext::default(),
             )
             .unwrap(),
         );
@@ -504,6 +507,7 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
                 epoch,
                 None,
                 false,
+                StorageContext::default(),
             )
             .unwrap(),
         );
@@ -661,6 +665,7 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
                 epoch,
                 None,
                 false,
+                StorageContext::default(),
             )
             .unwrap(),
         );
@@ -896,6 +901,7 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
                     epoch,
                     None,
                     false,
+                    StorageContext::default(),
                 )
                 .unwrap(),
             );
@@ -1088,6 +1094,7 @@ fn last_slot_exit_and_reregistration_never_double_counts_resident_private_alloca
                 epoch,
                 None,
                 false,
+                StorageContext::default(),
             )
             .unwrap(),
         );
@@ -1261,7 +1268,9 @@ fn full_duplex_concurrent_rpcs_and_unsolicited_events_do_not_block_each_other() 
         .unwrap();
     });
 
-    let head = StorageClient::connect_head(&sock, "dep", 1, 1, [1_u8; 16]).unwrap();
+    let head =
+        StorageClient::connect_head(&sock, "dep", 1, 1, [1_u8; 16], StorageContext::default())
+            .unwrap();
 
     // Thread 1 blocks on RPC #1 (`List`) while thread 2 consumes events and completes RPC #2.
     let head_rpc1 = head.clone();
@@ -1328,7 +1337,9 @@ fn full_duplex_disconnect_fails_inflight_rpcs_and_wakes_event_waiters() {
         drop(conn);
     });
 
-    let head = StorageClient::connect_head(&sock, "dep", 1, 1, [2_u8; 16]).unwrap();
+    let head =
+        StorageClient::connect_head(&sock, "dep", 1, 1, [2_u8; 16], StorageContext::default())
+            .unwrap();
     let head_events = head.clone();
     let event_thread = std::thread::spawn(move || head_events.recv_event());
 
@@ -1628,7 +1639,8 @@ fn sanitizer_single_connection_over_limit_end_window_exits_cleanly_without_deadl
         standby: false,
         standby_storage: proto::request::StandbyStorage::default(),
     };
-    let rank_client = StorageClient::connect_rank(&launch, "model-0", 0, 2).unwrap();
+    let rank_client =
+        StorageClient::connect_rank(&launch, "model-0", 0, 2, StorageContext::default()).unwrap();
     let dedicated_raw = Client::connect(
         &server.socket,
         Role::Worker {
@@ -1860,7 +1872,9 @@ fn segment_allocation_txn_rolls_back_allocated_ids_on_drop_and_put_error_only() 
         seen_puts
     });
 
-    let client = StorageClient::connect_head(&sock, "dep", 1, 1, [3_u8; 16]).unwrap();
+    let client =
+        StorageClient::connect_head(&sock, "dep", 1, 1, [3_u8; 16], StorageContext::default())
+            .unwrap();
 
     // Case 1: uncommitted Drop releases allocated storage IDs `[101, 102]`.
     {
@@ -1973,7 +1987,9 @@ fn release_keys_error_preserves_local_ledger_until_unretain_succeeds() {
         }
     });
 
-    let client = StorageClient::connect_head(&sock, "dep", 1, 1, [4_u8; 16]).unwrap();
+    let client =
+        StorageClient::connect_head(&sock, "dep", 1, 1, [4_u8; 16], StorageContext::default())
+            .unwrap();
     let key = storage::Key([9_u8; 32]);
     {
         let mut local = service::lock(&client.inner.local);
@@ -2010,6 +2026,125 @@ fn release_keys_error_preserves_local_ledger_until_unretain_succeeds() {
         );
     }
     server_thread.join().unwrap();
+}
+
+/// Verifies that [`StorageClient`] binds its runtime, device buffer registry, and cancellation
+/// signal solely from the explicit [`StorageContext`] passed at construction, independent of
+/// whatever [`EpochContext`] is active in thread-local storage on the creating or calling thread.
+#[test]
+fn storage_client_uses_explicit_storage_context_independent_of_thread_local_epoch_context() {
+    use platform::runtime::{DeviceKind, DeviceRuntime, MockRuntime, RuntimeConfig};
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::process::control::host::{CancelSignal, EpochContext};
+
+    let server = StorageServer::start();
+
+    let make_runtime = |slab_bytes: usize| -> Arc<dyn DeviceRuntime> {
+        Arc::new(
+            MockRuntime::open_with_capacity(
+                DeviceKind::Cpu,
+                &RuntimeConfig {
+                    devices: vec![DeviceId(0)],
+                    slab_bytes: Some(slab_bytes),
+                    preallocate_bytes: Vec::new(),
+                },
+                1 << 30,
+                2 << 20,
+            )
+            .expect("open mock runtime"),
+        )
+    };
+
+    let rt_explicit = make_runtime(16 << 20);
+    let rt_tls = make_runtime(64 << 20);
+    let buffers_explicit = Arc::new(DeviceBufferRegistry::new());
+    let buffers_tls = Arc::new(DeviceBufferRegistry::new());
+    let cancel_explicit = Arc::new(CancelSignal::default());
+    let cancel_tls = Arc::new(CancelSignal::default());
+
+    let mut tls_ctx = EpochContext::default();
+    tls_ctx.runtime = Some(Arc::clone(&rt_tls));
+    tls_ctx.device_buffers = Some(Arc::clone(&buffers_tls));
+    tls_ctx.cancel = Some(Arc::clone(&cancel_tls));
+
+    let (client_explicit, client_default) = {
+        let _guard = tls_ctx.enter();
+        let explicit = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            StorageContext::new(
+                Some(Arc::clone(&rt_explicit)),
+                Some(Arc::clone(&buffers_explicit)),
+                Some(Arc::clone(&cancel_explicit)),
+            ),
+        )
+        .expect("connect head with explicit context");
+        let default = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            2,
+            2,
+            server.claim(2),
+            StorageContext::default(),
+        )
+        .expect("connect head with default context");
+
+        // Even while `tls_ctx` is active on this thread, each client exposes only its own context.
+        assert_eq!(
+            explicit
+                .runtime()
+                .expect("explicit runtime")
+                .slab_pool()
+                .slab_bytes(DeviceId(0))
+                .unwrap(),
+            16 << 20
+        );
+        assert!(Arc::ptr_eq(explicit.device_buffers(), &buffers_explicit));
+        assert!(Arc::ptr_eq(
+            explicit.cancel().expect("explicit cancel"),
+            &cancel_explicit
+        ));
+
+        assert!(default.runtime().is_none());
+        assert!(!Arc::ptr_eq(default.device_buffers(), &buffers_tls));
+        assert!(default.cancel().is_none());
+
+        (explicit, default)
+    };
+
+    // Querying from a fresh thread with no thread-local `EpochContext` preserves the exact
+    // explicitly bound handles.
+    let buffers_check = Arc::clone(&buffers_explicit);
+    let cancel_check = Arc::clone(&cancel_explicit);
+    std::thread::spawn(move || {
+        assert_eq!(
+            client_explicit
+                .runtime()
+                .expect("explicit runtime on fresh thread")
+                .slab_pool()
+                .slab_bytes(DeviceId(0))
+                .unwrap(),
+            16 << 20
+        );
+        assert!(Arc::ptr_eq(
+            client_explicit.device_buffers(),
+            &buffers_check
+        ));
+        assert!(Arc::ptr_eq(
+            client_explicit
+                .cancel()
+                .expect("explicit cancel on fresh thread"),
+            &cancel_check
+        ));
+        assert!(client_default.runtime().is_none());
+        assert!(client_default.cancel().is_none());
+    })
+    .join()
+    .expect("fresh thread check succeeds");
 }
 
 /// Renders `error` followed by every `source()` cause, since [`Error::Transport`] displays only

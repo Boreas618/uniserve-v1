@@ -81,7 +81,7 @@ pub(super) fn try_derive_local_copy(
     spans: &[Span],
     sources: &RetainedSourceBatch,
 ) -> Result<Option<u64>> {
-    let Some(runtime) = crate::process::control::host::current_runtime() else {
+    let Some(runtime) = store.client().runtime() else {
         return Ok(None);
     };
 

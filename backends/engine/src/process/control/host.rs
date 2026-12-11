@@ -160,6 +160,14 @@ pub(crate) struct CancelSignal {
     remaps: Arc<RemapGate>,
 }
 
+impl std::fmt::Debug for CancelSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelSignal")
+            .field("cancelled", &self.cancelled.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for CancelSignal {
     fn default() -> Self {
         // SAFETY: `eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)` is a valid Linux syscall; negative
@@ -696,6 +704,17 @@ impl EpochContext {
             .unwrap_or_else(|| Arc::new(crate::storage::pool::host_pages::HostParts::default()))
     }
 
+    /// Builds an explicit [`crate::storage::client::StorageContext`] from this epoch context so
+    /// storage constructors receive host runtime, device buffer registry, and cancellation handles
+    /// directly without consulting thread-local state.
+    pub(crate) fn storage_context(&self) -> crate::storage::client::StorageContext {
+        crate::storage::client::StorageContext::new(
+            self.runtime.clone(),
+            self.device_buffers.clone(),
+            self.cancel.clone(),
+        )
+    }
+
     /// Initializes a fresh epoch-owned checkpoint retention slot on this context so opened
     /// checkpoints remain live for the duration of the epoch and drop automatically on exit.
     pub(crate) fn with_checkpoint_scope(mut self) -> Self {
@@ -775,17 +794,6 @@ impl EpochContext {
                 work()
             })
     }
-}
-
-/// Returns the active [`DeviceRuntime`] bound to the calling thread's [`EpochContext`], if any.
-pub(crate) fn current_runtime() -> Option<Arc<dyn DeviceRuntime>> {
-    CURRENT_CONTEXT.with(|cell| cell.borrow().runtime.clone())
-}
-
-/// Returns the resident [`Process`]'s shared [`DeviceBufferRegistry`] bound to the calling
-/// thread's [`EpochContext`], if any.
-pub(crate) fn current_device_buffers() -> Option<Arc<DeviceBufferRegistry>> {
-    CURRENT_CONTEXT.with(|cell| cell.borrow().device_buffers.clone())
 }
 
 /// Returns the resident [`Process`]'s shared [`SanitizerSlotRegistry`] bound to the calling
@@ -897,19 +905,6 @@ pub(crate) fn compatible_predecessor_schedulers()
         };
         active.compatible_predecessors(key)
     })
-}
-
-/// Returns `true` when the calling thread executes under an owning [`DeviceRuntime`] managed by
-/// [`Process`] (in which case individual epoch teardown leaves device context resets and reclaim
-/// discard to [`Process`] on last-epoch exit).
-pub(crate) fn has_runtime() -> bool {
-    current_runtime().is_some()
-}
-
-/// Returns `true` when either no resident [`DeviceRuntime`] is bound to this thread or the bound
-/// runtime reports healthy status.
-pub(crate) fn runtime_healthy() -> bool {
-    current_runtime().is_none_or(|runtime| runtime.health().is_healthy())
 }
 
 /// Returns `true` when the calling thread belongs to an epoch whose orderly shutdown
@@ -1922,8 +1917,9 @@ mod tests {
                     let leased_tx = leased_tx.clone();
                     let thread = std::thread::spawn(move || {
                         let _ctx = ctx.enter();
-                        assert!(has_runtime());
-                        assert!(current_device_buffers().is_some());
+                        let storage_ctx = EpochContext::current().storage_context();
+                        assert!(storage_ctx.runtime.is_some());
+                        assert!(storage_ctx.device_buffers.is_some());
                         assert!(ops::current_scope().is_some());
                         // Lease one physical slab for this epoch; dropping the lease on epoch
                         // exit returns it to `SlabPool` with zero driver deallocations.
@@ -2031,7 +2027,7 @@ mod tests {
             slab_bytes
         );
         // Outside the process's EpochContext, the runtime does not leak globally.
-        assert!(!has_runtime());
+        assert!(EpochContext::current().runtime.is_none());
         let _host_ctx = ctx_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("process epoch context");
