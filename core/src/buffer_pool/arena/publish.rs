@@ -245,6 +245,9 @@ impl Arenas {
             final(self).pending_publishes == old(self).pending_publishes,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
+            final(self).late == old(self).late,
+            final(self).late_retired == old(self).late_retired,
+            final(self).flights == old(self).flights,
             final(self).all_flight_pages == old(self).all_flight_pages,
             final(self).external_flight_pages == old(self).external_flight_pages,
             final(self).publish_demand_counts.wf(),
@@ -272,6 +275,9 @@ impl Arenas {
                 self.pending_publishes == old(self).pending_publishes,
                 self.names == old(self).names,
                 self.page_pins == old(self).page_pins,
+                self.late == old(self).late,
+                self.late_retired == old(self).late_retired,
+                self.flights == old(self).flights,
                 self.all_flight_pages == old(self).all_flight_pages,
                 self.external_flight_pages == old(self).external_flight_pages,
                 self.publish_demand_counts.wf(),
@@ -356,6 +362,9 @@ impl Arenas {
             final(self).pending_publishes == old(self).pending_publishes,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
+            final(self).late == old(self).late,
+            final(self).late_retired == old(self).late_retired,
+            final(self).flights == old(self).flights,
             final(self).all_flight_pages == old(self).all_flight_pages,
             final(self).external_flight_pages == old(self).external_flight_pages,
             final(self).publish_demand_counts.wf(),
@@ -379,6 +388,9 @@ impl Arenas {
                 self.pending_publishes == old(self).pending_publishes,
                 self.names == old(self).names,
                 self.page_pins == old(self).page_pins,
+                self.late == old(self).late,
+                self.late_retired == old(self).late_retired,
+                self.flights == old(self).flights,
                 self.all_flight_pages == old(self).all_flight_pages,
                 self.external_flight_pages == old(self).external_flight_pages,
                 self.publish_demand_counts.wf(),
@@ -534,6 +546,14 @@ impl Arenas {
     pub(super) fn check_external_publish(&self, src: Page, d: Demand, o: u64) -> (res: Option<usize>)
         requires
             spec_arenas_wf(self.view()),
+            self.flights.wf(),
+            spec_flights_map_wf(self.flights.keys_spec(), self.flights.vals_spec()),
+            self.all_flight_pages.wf(),
+            spec_flight_index_wf(
+                self.flights.vals_spec(),
+                self.all_flight_pages.map_view(),
+                self.external_flight_pages.map_view(),
+            ),
         ensures
             match res {
                 Some(qa) => {
@@ -605,11 +625,15 @@ impl Arenas {
             old(self).pending_publishes.wf(),
             old(self).names.wf(),
             old(self).page_pins.wf(),
+            old(self).late.wf(),
+            old(self).late_retired.wf(),
+            old(self).flights.wf(),
+            spec_flights_map_wf(old(self).flights.keys_spec(), old(self).flights.vals_spec()),
             old(self).all_flight_pages.wf(),
             old(self).external_flight_pages.wf(),
             old(self).publish_demand_counts.wf(),
             spec_flight_index_wf(
-                old(self).flights@,
+                old(self).flights.vals_spec(),
                 old(self).all_flight_pages.map_view(),
                 old(self).external_flight_pages.map_view(),
             ),
@@ -646,11 +670,15 @@ impl Arenas {
             final(self).pending_publishes.wf(),
             final(self).names.wf(),
             final(self).page_pins.wf(),
+            final(self).late == old(self).late,
+            final(self).late_retired == old(self).late_retired,
+            final(self).flights.wf(),
+            spec_flights_map_wf(final(self).flights.keys_spec(), final(self).flights.vals_spec()),
             final(self).all_flight_pages.wf(),
             final(self).external_flight_pages.wf(),
             final(self).publish_demand_counts.wf(),
             spec_flight_index_wf(
-                final(self).flights@,
+                final(self).flights.vals_spec(),
                 final(self).all_flight_pages.map_view(),
                 final(self).external_flight_pages.map_view(),
             ),
@@ -673,10 +701,21 @@ impl Arenas {
         let owner = self.lessee;
         let ghost pre_all = self.all_flight_pages.map_view();
         let ghost pre_ext = self.external_flight_pages.map_view();
+        let ghost pre_keys = self.flights.keys_spec();
+        let ghost pre_vals = self.flights.vals_spec();
+        proof {
+            reveal(spec_flights_map_wf);
+            if self.flights.dom_spec().contains(fid) {
+                let idx = choose|idx: int| 0 <= idx < pre_keys.len() && pre_keys[idx] == fid;
+                assert(pre_vals[idx].id == fid);
+                assert(c0.flights[idx].id < c0.next_id);
+            }
+            assert(!self.flights.dom_spec().contains(fid));
+        }
         let fl = Flight { id: fid, block, from: src, to, align, released: None, owner, external };
-        self.flights.push(fl);
+        let _prev = self.flights.insert(fid, fl);
         let src_key = page_key(src);
-        let _ = self.all_flight_pages.insert(src_key, 1u8);
+        let _ = self.all_flight_pages.insert(src_key, fid);
         if external {
             let _ = self.external_flight_pages.insert(src_key, 1u8);
         }
@@ -689,9 +728,22 @@ impl Arenas {
         }
         move_fixed.push(dst);
         proof {
+            reveal(crate::collections::dense_insert_vals_spec);
+            reveal(spec_flights_map_wf);
+            assert(_prev.is_none());
+            assert(self.flights.keys_spec() =~= pre_keys.push(fid));
+            assert(self.flights.vals_spec() =~= pre_vals.push(fl));
+            assert forall|j: int| 0 <= j < self.flights.keys_spec().len() implies
+                #[trigger] self.flights.keys_spec()[j] == self.flights.vals_spec()[j].id
+            by {
+                if j < pre_keys.len() {
+                    assert(self.flights.keys_spec()[j] == pre_keys[j]);
+                    assert(self.flights.vals_spec()[j] == pre_vals[j]);
+                }
+            };
             lemma_flight_index_push(
                 c0.flights,
-                self.flights@,
+                self.flights.vals_spec(),
                 pre_all,
                 self.all_flight_pages.map_view(),
                 pre_ext,
@@ -777,6 +829,9 @@ impl Arenas {
             final(self).pending_publishes.wf(),
             final(self).names.wf(),
             final(self).page_pins == old(self).page_pins,
+            final(self).late == old(self).late,
+            final(self).late_retired == old(self).late_retired,
+            final(self).flights == old(self).flights,
             final(self).all_flight_pages == old(self).all_flight_pages,
             final(self).external_flight_pages == old(self).external_flight_pages,
             final(self).publish_demand_counts == old(self).publish_demand_counts,
@@ -960,11 +1015,15 @@ impl Arenas {
             old(self).pending_publishes.wf(),
             old(self).names.wf(),
             old(self).page_pins.wf(),
+            old(self).late.wf(),
+            old(self).late_retired.wf(),
+            old(self).flights.wf(),
+            spec_flights_map_wf(old(self).flights.keys_spec(), old(self).flights.vals_spec()),
             old(self).all_flight_pages.wf(),
             old(self).external_flight_pages.wf(),
             old(self).publish_demand_counts.wf(),
             spec_flight_index_wf(
-                old(self).flights@,
+                old(self).flights.vals_spec(),
                 old(self).all_flight_pages.map_view(),
                 old(self).external_flight_pages.map_view(),
             ),

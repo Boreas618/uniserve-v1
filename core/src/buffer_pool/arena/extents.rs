@@ -120,7 +120,12 @@ pub(crate) struct Extents {
     /// Bottom-up OR-segment tree over `(max_pinned_end[i] > 0)`, length `2 * seg_cap` (empty when
     /// `seg_cap == 0`). Enables `O(log N)` lookup of the highest pinned leaf in `running_reach`.
     pinned_seg: Vec<bool>,
-    /// Power-of-two leaf capacity of `unheld_seg` and `pinned_seg` (`0` when `leaves` is empty).
+    /// Bottom-up OR-segment tree over `retired[i]`, length `2 * seg_cap` (empty when
+    /// `seg_cap == 0`). Enables `O(1)` clean-arena skip and `O(k log N)` sparse compaction in
+    /// [`Extents::compact`].
+    retired_seg: Vec<bool>,
+    /// Power-of-two leaf capacity of `unheld_seg`, `pinned_seg`, and `retired_seg` (`0` when
+    /// `leaves` is empty).
     seg_cap: usize,
 }
 
@@ -179,16 +184,19 @@ pub(crate) open spec fn bool_seg_wf(bits: Seq<bool>, seg: Seq<bool>, cap: usize)
     }
 }
 
-/// Well-formedness of both summary segment trees on an [`Extents`].
+/// Well-formedness of all three summary segment trees on an [`Extents`].
 pub(crate) open spec fn segs_wf(
     max_pinned_end: Seq<u64>,
     unheld_count: Seq<u32>,
+    retired: Seq<bool>,
     unheld_seg: Seq<bool>,
     pinned_seg: Seq<bool>,
+    retired_seg: Seq<bool>,
     seg_cap: usize,
 ) -> bool {
     &&& bool_seg_wf(unheld_leaf_bits(unheld_count), unheld_seg, seg_cap)
     &&& bool_seg_wf(pinned_leaf_bits(max_pinned_end), pinned_seg, seg_cap)
+    &&& bool_seg_wf(retired, retired_seg, seg_cap)
 }
 
 /// The range that stands in a malformed tree's view: no ordered sequence holds an empty range.
@@ -290,8 +298,10 @@ impl View for Extents {
         ) && segs_wf(
             self.max_pinned_end@,
             self.unheld_count@,
+            self.retired@,
             self.unheld_seg@,
             self.pinned_seg@,
+            self.retired_seg@,
             self.seg_cap,
         ) {
             flat(self.leaves@)
@@ -469,23 +479,25 @@ proof fn lemma_seg_node_false(seg: Seq<bool>, cap: usize, p: nat, span: nat)
     }
 }
 
-/// Builds both bottom-up OR-segment trees `(unheld_seg, pinned_seg, seg_cap)` from the per-leaf
-/// summary vectors in `O(num_leaves)` time.
+/// Builds all three bottom-up OR-segment trees `(unheld_seg, pinned_seg, retired_seg, seg_cap)`
+/// from the per-leaf summary vectors in `O(num_leaves)` time.
 fn build_segs(
     max_pinned_end: &Vec<u64>,
     unheld_count: &Vec<u32>,
-) -> (res: (Vec<bool>, Vec<bool>, usize))
+    retired: &Vec<bool>,
+) -> (res: (Vec<bool>, Vec<bool>, Vec<bool>, usize))
     requires
         max_pinned_end@.len() == unheld_count@.len(),
+        retired@.len() == unheld_count@.len(),
     ensures
-        segs_wf(max_pinned_end@, unheld_count@, res.0@, res.1@, res.2),
+        segs_wf(max_pinned_end@, unheld_count@, retired@, res.0@, res.1@, res.2@, res.3),
 {
     let n = unheld_count.len();
     if n == 0 || n > usize::MAX / 4 {
         proof {
             reveal(bool_seg_wf);
         }
-        return (Vec::new(), Vec::new(), 0);
+        return (Vec::new(), Vec::new(), Vec::new(), 0);
     }
     let mut cap: usize = 1;
     while cap < n
@@ -500,6 +512,7 @@ fn build_segs(
     let total = 2 * cap;
     let mut u_seg: Vec<bool> = Vec::with_capacity(total);
     let mut p_seg: Vec<bool> = Vec::with_capacity(total);
+    let mut r_seg: Vec<bool> = Vec::with_capacity(total);
     let mut k: usize = 0;
     while k < total
         invariant
@@ -507,11 +520,13 @@ fn build_segs(
             0 <= k <= total,
             u_seg@.len() == k,
             p_seg@.len() == k,
-            forall|j: int| 0 <= j < k ==> !u_seg@[j] && !p_seg@[j],
+            r_seg@.len() == k,
+            forall|j: int| 0 <= j < k ==> !u_seg@[j] && !p_seg@[j] && !r_seg@[j],
         decreases total - k,
     {
         u_seg.push(false);
         p_seg.push(false);
+        r_seg.push(false);
         k = k + 1;
     }
     let mut i: usize = 0;
@@ -520,17 +535,22 @@ fn build_segs(
             0 < n <= cap <= usize::MAX / 2,
             n == unheld_count@.len(),
             n == max_pinned_end@.len(),
+            n == retired@.len(),
             u_seg@.len() == 2 * cap,
             p_seg@.len() == 2 * cap,
+            r_seg@.len() == 2 * cap,
             0 <= i <= n,
             forall|j: int| 0 <= j < i ==> #[trigger] u_seg@[cap + j] == (unheld_count@[j] > 0),
             forall|j: int| 0 <= j < i ==> #[trigger] p_seg@[cap + j] == (max_pinned_end@[j] > 0),
+            forall|j: int| 0 <= j < i ==> #[trigger] r_seg@[cap + j] == retired@[j],
             forall|j: int| n <= j < cap ==> !#[trigger] u_seg@[cap + j],
             forall|j: int| n <= j < cap ==> !#[trigger] p_seg@[cap + j],
+            forall|j: int| n <= j < cap ==> !#[trigger] r_seg@[cap + j],
         decreases n - i,
     {
         u_seg.set(cap + i, unheld_count[i] > 0);
         p_seg.set(cap + i, max_pinned_end[i] > 0);
+        r_seg.set(cap + i, retired[i]);
         i = i + 1;
     }
     let mut p: usize = cap;
@@ -539,22 +559,29 @@ fn build_segs(
             0 < n <= cap <= usize::MAX / 2,
             n == unheld_count@.len(),
             n == max_pinned_end@.len(),
+            n == retired@.len(),
             u_seg@.len() == 2 * cap,
             p_seg@.len() == 2 * cap,
+            r_seg@.len() == 2 * cap,
             1 <= p <= cap,
             forall|j: int| 0 <= j < n ==> #[trigger] u_seg@[cap + j] == (unheld_count@[j] > 0),
             forall|j: int| 0 <= j < n ==> #[trigger] p_seg@[cap + j] == (max_pinned_end@[j] > 0),
+            forall|j: int| 0 <= j < n ==> #[trigger] r_seg@[cap + j] == retired@[j],
             forall|j: int| n <= j < cap ==> !#[trigger] u_seg@[cap + j],
             forall|j: int| n <= j < cap ==> !#[trigger] p_seg@[cap + j],
+            forall|j: int| n <= j < cap ==> !#[trigger] r_seg@[cap + j],
             forall|q: int| p <= q < cap ==> #[trigger] u_seg@[q] == (u_seg@[2 * q] || u_seg@[2 * q + 1]),
             forall|q: int| p <= q < cap ==> #[trigger] p_seg@[q] == (p_seg@[2 * q] || p_seg@[2 * q + 1]),
+            forall|q: int| p <= q < cap ==> #[trigger] r_seg@[q] == (r_seg@[2 * q] || r_seg@[2 * q + 1]),
         decreases p,
     {
         p = p - 1;
         let uv = u_seg[2 * p] || u_seg[2 * p + 1];
         let pv = p_seg[2 * p] || p_seg[2 * p + 1];
+        let rv = r_seg[2 * p] || r_seg[2 * p + 1];
         u_seg.set(p, uv);
         p_seg.set(p, pv);
+        r_seg.set(p, rv);
     }
     proof {
         reveal(bool_seg_wf);
@@ -567,7 +594,7 @@ fn build_segs(
             assert(p_seg@[cap + j] == (max_pinned_end@[j] > 0));
         };
     }
-    (u_seg, p_seg, cap)
+    (u_seg, p_seg, r_seg, cap)
 }
 
 /// Point-updates leaf `idx` of a bottom-up OR-segment tree `(seg, cap)` to `val` in `O(log N)`.
@@ -1637,8 +1664,10 @@ impl Extents {
             segs_wf(
                 self.max_pinned_end@,
                 self.unheld_count@,
+                self.retired@,
                 self.unheld_seg@,
                 self.pinned_seg@,
+                self.retired_seg@,
                 self.seg_cap,
             ),
             self@ == flat(self.leaves@),
@@ -1652,8 +1681,10 @@ impl Extents {
         ) && segs_wf(
             self.max_pinned_end@,
             self.unheld_count@,
+            self.retired@,
             self.unheld_seg@,
             self.pinned_seg@,
+            self.retired_seg@,
             self.seg_cap,
         )) {
             assert(malformed()[0].bytes == 0);
@@ -1674,6 +1705,7 @@ impl Extents {
             unheld_count: Vec::new(),
             unheld_seg: Vec::new(),
             pinned_seg: Vec::new(),
+            retired_seg: Vec::new(),
             seg_cap: 0,
         };
         proof {
@@ -1688,8 +1720,10 @@ impl Extents {
             assert(segs_wf(
                 t.max_pinned_end@,
                 t.unheld_count@,
+                t.retired@,
                 t.unheld_seg@,
                 t.pinned_seg@,
+                t.retired_seg@,
                 t.seg_cap,
             ));
         }
@@ -2185,8 +2219,10 @@ impl Extents {
                 segs_wf(
                     self.max_pinned_end@,
                     self.unheld_count@,
+                    self.retired@,
                     self.unheld_seg@,
                     self.pinned_seg@,
+                    self.retired_seg@,
                     self.seg_cap,
                 ),
                 n == self.leaves@.len(),
@@ -2447,7 +2483,7 @@ impl Extents {
         proof {
             assert(v@.subrange(0, k as int) =~= v@);
         }
-        let (unheld_seg, pinned_seg, seg_cap) = build_segs(&max_pinned_end, &unheld_count);
+        let (unheld_seg, pinned_seg, retired_seg, seg_cap) = build_segs(&max_pinned_end, &unheld_count, &retired);
         Extents {
             leaves,
             retired,
@@ -2456,6 +2492,7 @@ impl Extents {
             unheld_count,
             unheld_seg,
             pinned_seg,
+            retired_seg,
             seg_cap,
         }
     }
@@ -2557,8 +2594,10 @@ impl Extents {
             segs_wf(
                 self.max_pinned_end@,
                 self.unheld_count@,
+                self.retired@,
                 self.unheld_seg@,
                 self.pinned_seg@,
+                self.retired_seg@,
                 self.seg_cap,
             ),
             self@ == flat(self.leaves@),
@@ -2805,8 +2844,10 @@ impl Extents {
             segs_wf(
                 final(self).max_pinned_end@,
                 final(self).unheld_count@,
+                final(self).retired@,
                 final(self).unheld_seg@,
                 final(self).pinned_seg@,
+                final(self).retired_seg@,
                 final(self).seg_cap,
             ),
             flat(final(self).leaves@) == flat(old(self).leaves@),
@@ -2854,9 +2895,10 @@ impl Extents {
         self.max_pinned_end.insert(i + 1, r_mp);
         self.unheld_count.set(i, l_uc);
         self.unheld_count.insert(i + 1, r_uc);
-        let (u_seg, p_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count);
+        let (u_seg, p_seg, r_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count, &self.retired);
         self.unheld_seg = u_seg;
         self.pinned_seg = p_seg;
+        self.retired_seg = r_seg;
         self.seg_cap = cap;
         proof {
             let u = self.leaves@;
@@ -3000,9 +3042,10 @@ impl Extents {
         self.unheld.push(flags);
         self.max_pinned_end.push(end);
         self.unheld_count.push(0);
-        let (u_seg, p_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count);
+        let (u_seg, p_seg, r_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count, &self.retired);
         self.unheld_seg = u_seg;
         self.pinned_seg = p_seg;
+        self.retired_seg = r_seg;
         self.seg_cap = cap;
         proof {
             reveal(leaf_summary_wf);
@@ -3036,8 +3079,10 @@ impl Extents {
             segs_wf(
                 old(self).max_pinned_end@,
                 old(self).unheld_count@,
+                old(self).retired@,
                 old(self).unheld_seg@,
                 old(self).pinned_seg@,
+                old(self).retired_seg@,
                 old(self).seg_cap,
             ),
             i < old(self).leaves@.len(),
@@ -3054,8 +3099,10 @@ impl Extents {
             segs_wf(
                 final(self).max_pinned_end@,
                 final(self).unheld_count@,
+                final(self).retired@,
                 final(self).unheld_seg@,
                 final(self).pinned_seg@,
+                final(self).retired_seg@,
                 final(self).seg_cap,
             ),
             flat(final(self).leaves@) == flat(old(self).leaves@).insert(g, e),
@@ -3112,6 +3159,14 @@ impl Extents {
         );
         if is_retired_exec(e.hold) {
             self.retired.set(i, true);
+            update_bool_seg(
+                &mut self.retired_seg,
+                self.seg_cap,
+                i,
+                true,
+                Ghost(r0),
+                Ghost(self.retired@),
+            );
         }
         proof {
             let u = self.leaves@;
@@ -3162,8 +3217,10 @@ impl Extents {
             segs_wf(
                 self.max_pinned_end@,
                 self.unheld_count@,
+                self.retired@,
                 self.unheld_seg@,
                 self.pinned_seg@,
+                self.retired_seg@,
                 self.seg_cap,
             ),
         ensures
@@ -3188,8 +3245,10 @@ impl Extents {
             segs_wf(
                 self.max_pinned_end@,
                 self.unheld_count@,
+                self.retired@,
                 self.unheld_seg@,
                 self.pinned_seg@,
+                self.retired_seg@,
                 self.seg_cap,
             ),
             self@ == flat(self.leaves@),
@@ -3434,6 +3493,14 @@ impl Extents {
         );
         if is_retired_exec(hold) {
             self.retired.set(i, true);
+            update_bool_seg(
+                &mut self.retired_seg,
+                self.seg_cap,
+                i,
+                true,
+                Ghost(r0),
+                Ghost(self.retired@),
+            );
         }
         proof {
             let u = self.leaves@;
@@ -3518,9 +3585,10 @@ impl Extents {
             self.unheld.remove(i);
             self.max_pinned_end.remove(i);
             self.unheld_count.remove(i);
-            let (u_seg, p_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count);
+            let (u_seg, p_seg, r_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count, &self.retired);
             self.unheld_seg = u_seg;
             self.pinned_seg = p_seg;
+            self.retired_seg = r_seg;
             self.seg_cap = cap;
             proof {
                 lemma_flat_drop(u, i as int);
@@ -3664,8 +3732,10 @@ impl Extents {
             segs_wf(
                 final(self).max_pinned_end@,
                 final(self).unheld_count@,
+                final(self).retired@,
                 final(self).unheld_seg@,
                 final(self).pinned_seg@,
+                final(self).retired_seg@,
                 final(self).seg_cap,
             ),
             flat(final(self).leaves@) == flat(old(self).leaves@),
@@ -3714,13 +3784,14 @@ impl Extents {
         self.unheld.set(i, flags);
         self.max_pinned_end.set(i, mp);
         self.unheld_count.set(i, uc);
-        let (u_seg, p_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count);
-        self.unheld_seg = u_seg;
-        self.pinned_seg = p_seg;
-        self.seg_cap = cap;
         if marked {
             self.retired.set(i, true);
         }
+        let (u_seg, p_seg, r_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count, &self.retired);
+        self.unheld_seg = u_seg;
+        self.pinned_seg = p_seg;
+        self.retired_seg = r_seg;
+        self.seg_cap = cap;
         proof {
             let u = self.leaves@;
             let uf = self.unheld@;
@@ -3842,8 +3913,512 @@ impl Extents {
     }
 
     /// Drops every range retired under one of the retirements `due`, pushing its page to
-    /// `freed`; reads the marked leaves alone and preserves unheld flags on surviving ranges.
+    /// `freed`. Skips clean arenas in `O(1)` via `retired_seg`, compacts non-emptying marked
+    /// leaves in place in `O(k log N)` without rebuilding segment trees, and falls back to a
+    /// single `O(N)` pass ([`Self::compact_full`]) only when an entire leaf empties.
     pub(super) fn compact(&mut self, due: &Vec<u64>, due_set: &DueSet, index: u32, freed: &mut Vec<Page>)
+        requires
+            ordered(old(self)@),
+            due_set.wf(due@),
+        ensures
+            ordered(final(self)@),
+            forall|x: Held| final(self)@.contains(x) <==> (old(self)@.contains(x) && !is_due(x.hold, due@)),
+            forall|x: Held| old(self)@.contains(x) && is_due(x.hold, due@) ==> {
+                &&& final(freed)@.contains(page_of(index, x))
+                &&& free_in(final(self)@, x.offset as int, x.bytes as int)
+            },
+            forall|p: Page| #[trigger] final(freed)@.contains(p) ==> old(freed)@.contains(p)
+                || exists|x: Held| old(self)@.contains(x) && is_due(x.hold, due@) && p == page_of(index, x),
+            forall|p: Page| old(freed)@.contains(p) ==> final(freed)@.contains(p),
+            forall|h: Held| final(self).unheld_contains_spec(h) ==> old(self).unheld_contains_spec(h),
+    {
+        proof {
+            self.lemma_wf();
+        }
+        if self.leaves.len() == 0 {
+            return;
+        }
+        if self.seg_cap == 0 {
+            self.compact_full(due, due_set, index, freed);
+            return;
+        }
+        proof {
+            reveal(bool_seg_wf);
+        }
+        if !self.retired_seg[1] {
+            proof {
+                lemma_seg_node_false(self.retired_seg@, self.seg_cap, 1, self.seg_cap as nat);
+                assert forall|x: Held| self@.contains(x) implies !is_due(x.hold, due@) by {
+                    let (li, lj) = lemma_flat_contains_leaf(self.leaves@, x);
+                    assert(!self.retired_seg@[self.seg_cap + li]);
+                    assert(!self.retired@[li]);
+                    assert(!is_retired(self.leaves@[li]@[lj].hold));
+                };
+            }
+            return;
+        }
+        let ghost orig = self@;
+        let ghost orig_s = self.leaves@;
+        let ghost orig_f = self.unheld@;
+        proof {
+            reveal(leaf_compacted);
+        }
+        let mut hi: usize = self.leaves.len() - 1;
+        let mut done = false;
+        let mut need_full = false;
+        while !done
+            invariant
+                ordered(orig),
+                orig == flat(orig_s),
+                due_set.wf(due@),
+                ordered(self@),
+                leaves_wf(
+                    self.leaves@,
+                    self.retired@,
+                    self.unheld@,
+                    self.max_pinned_end@,
+                    self.unheld_count@,
+                ),
+                segs_wf(
+                    self.max_pinned_end@,
+                    self.unheld_count@,
+                    self.retired@,
+                    self.unheld_seg@,
+                    self.pinned_seg@,
+                    self.retired_seg@,
+                    self.seg_cap,
+                ),
+                self@ == flat(self.leaves@),
+                self.leaves@.len() == orig_s.len(),
+                self.seg_cap > 0,
+                0 <= hi < self.leaves@.len(),
+                !done ==> !need_full,
+                !done ==> forall|m: int| 0 <= m <= hi ==> #[trigger] self.leaves@[m] == orig_s[m],
+                !done ==> forall|m: int|
+                    hi < m < orig_s.len() ==> leaf_compacted(orig_s[m]@, (#[trigger] self.leaves@[m])@, due@),
+                !done ==> forall|m: int, x: Held|
+                    hi < m < orig_s.len() && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
+                        ==> freed@.contains(page_of(index, x)),
+                done && !need_full ==> forall|m: int|
+                    0 <= m < orig_s.len() ==> leaf_compacted(orig_s[m]@, (#[trigger] self.leaves@[m])@, due@),
+                done && !need_full ==> forall|m: int, x: Held|
+                    0 <= m < orig_s.len() && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
+                        ==> freed@.contains(page_of(index, x)),
+                done && need_full ==> forall|m: int| 0 <= m <= hi ==> #[trigger] self.leaves@[m] == orig_s[m],
+                done && need_full ==> forall|m: int|
+                    hi < m < orig_s.len() ==> leaf_compacted(orig_s[m]@, (#[trigger] self.leaves@[m])@, due@),
+                done && need_full ==> forall|m: int, x: Held|
+                    hi < m < orig_s.len() && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
+                        ==> freed@.contains(page_of(index, x)),
+                forall|p: Page| #[trigger] freed@.contains(p) ==> old(freed)@.contains(p)
+                    || exists|x: Held| orig.contains(x) && is_due(x.hold, due@) && p == page_of(index, x),
+                forall|p: Page| old(freed)@.contains(p) ==> freed@.contains(p),
+                forall|h: Held| self.unheld_contains_spec(h) ==> leaves_unheld_contains(orig_s, orig_f, h),
+            decreases if done { 0int } else { hi as int + 1 },
+        {
+            proof {
+                reveal(leaf_compacted);
+            }
+            let ghost old_hi = hi;
+            match prev_true_leaf(&self.retired_seg, self.seg_cap, hi, Ghost(self.retired@)) {
+                None => {
+                    proof {
+                        assert forall|m: int| 0 <= m < orig_s.len() implies leaf_compacted(orig_s[m]@, (#[trigger] self.leaves@[m])@, due@) by {
+                            if m <= old_hi {
+                                assert(self.leaves@[m] == orig_s[m]);
+                                assert(!self.retired@[m]);
+                                assert forall|x: Held| (#[trigger] self.leaves@[m]@.contains(x)) <==> (orig_s[m]@.contains(x) && !is_due(x.hold, due@)) by {
+                                    if orig_s[m]@.contains(x) {
+                                        let q = choose|q: int| 0 <= q < orig_s[m]@.len() && orig_s[m]@[q] == x;
+                                        assert(!is_retired(self.leaves@[m]@[q].hold));
+                                    }
+                                };
+                            }
+                        };
+                        assert forall|m: int, x: Held|
+                            0 <= m < orig_s.len() && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
+                                implies freed@.contains(page_of(index, x))
+                        by {
+                            if m <= old_hi {
+                                assert(self.leaves@[m] == orig_s[m]);
+                                assert(!self.retired@[m]);
+                                let q = choose|q: int| 0 <= q < orig_s[m]@.len() && orig_s[m]@[q] == x;
+                                assert(!is_retired(self.leaves@[m]@[q].hold));
+                            }
+                        };
+                    }
+                    done = true;
+                },
+                Some(li) => {
+                    proof {
+                        assert forall|m: int| li < m <= old_hi implies leaf_compacted(orig_s[m]@, (#[trigger] self.leaves@[m])@, due@) by {
+                            assert(self.leaves@[m] == orig_s[m]);
+                            assert(!self.retired@[m]);
+                            assert forall|x: Held| (#[trigger] self.leaves@[m]@.contains(x)) <==> (orig_s[m]@.contains(x) && !is_due(x.hold, due@)) by {
+                                if orig_s[m]@.contains(x) {
+                                    let q = choose|q: int| 0 <= q < orig_s[m]@.len() && orig_s[m]@[q] == x;
+                                    assert(!is_retired(self.leaves@[m]@[q].hold));
+                                }
+                            };
+                        };
+                        assert forall|m: int, x: Held|
+                            li < m <= old_hi && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
+                                implies freed@.contains(page_of(index, x))
+                        by {
+                            assert(self.leaves@[m] == orig_s[m]);
+                            assert(!self.retired@[m]);
+                            let q = choose|q: int| 0 <= q < orig_s[m]@.len() && orig_s[m]@[q] == x;
+                            assert(!is_retired(self.leaves@[m]@[q].hold));
+                        };
+                    }
+                    if !leaf_has_due(&self.leaves[li], due, due_set) {
+                        proof {
+                            assert(self.leaves@[li as int] == orig_s[li as int]);
+                            assert(leaf_compacted(orig_s[li as int]@, self.leaves@[li as int]@, due@)) by {
+                                assert forall|x: Held| (#[trigger] self.leaves@[li as int]@.contains(x)) <==> (orig_s[li as int]@.contains(x) && !is_due(x.hold, due@)) by {
+                                    if orig_s[li as int]@.contains(x) {
+                                        let q = choose|q: int| 0 <= q < orig_s[li as int]@.len() && orig_s[li as int]@[q] == x;
+                                        assert(!is_due(self.leaves@[li as int]@[q].hold, due@));
+                                    }
+                                };
+                            };
+                            assert forall|m: int, x: Held|
+                                li <= m < orig_s.len() && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
+                                    implies freed@.contains(page_of(index, x))
+                            by {
+                                if m == li {
+                                    let q = choose|q: int| 0 <= q < orig_s[li as int]@.len() && orig_s[li as int]@[q] == x;
+                                    assert(!is_due(self.leaves@[li as int]@[q].hold, due@));
+                                }
+                            };
+                        }
+                        if li == 0 {
+                            done = true;
+                        } else {
+                            hi = li - 1;
+                            proof {
+                                assert forall|m: int| 0 <= m <= hi implies #[trigger] self.leaves@[m] == orig_s[m] by {
+                                    assert(m <= old_hi);
+                                };
+                            }
+                        }
+                    } else {
+                        let ghost cur_s = self.leaves@;
+                        let ghost cur_r = self.retired@;
+                        let ghost cur_f = self.unheld@;
+                        let ghost cur_mp = self.max_pinned_end@;
+                        let ghost cur_uc = self.unheld_count@;
+                        proof {
+                            lemma_leaf_ordered(cur_s, li as int);
+                            lemma_leaf_summary_wf_flags(
+                                cur_s[li as int]@,
+                                cur_f[li as int]@,
+                                cur_mp[li as int],
+                                cur_uc[li as int],
+                            );
+                        }
+                        let mut leaf_freed: Vec<Page> = Vec::new();
+                        let (kept, kept_flags) = compact_leaf_with_flags(
+                            &self.leaves[li],
+                            &self.unheld[li],
+                            due,
+                            due_set,
+                            index,
+                            &mut leaf_freed,
+                        );
+                        if kept.len() == 0 {
+                            hi = li;
+                            need_full = true;
+                            done = true;
+                            proof {
+                                assert forall|m: int| 0 <= m <= hi implies #[trigger] self.leaves@[m] == orig_s[m] by {
+                                    assert(m <= old_hi);
+                                };
+                                assert forall|m: int| hi < m < orig_s.len() implies leaf_compacted(orig_s[m]@, (#[trigger] self.leaves@[m])@, due@) by {};
+                            }
+                        } else {
+                            let ghost pre_freed = freed@;
+                            let mut k: usize = 0;
+                            while k < leaf_freed.len()
+                                invariant
+                                    0 <= k <= leaf_freed@.len(),
+                                    forall|p: Page| #[trigger] freed@.contains(p) <==> (pre_freed.contains(p) || leaf_freed@.subrange(0, k as int).contains(p)),
+                                decreases leaf_freed@.len() - k,
+                            {
+                                let p = leaf_freed[k];
+                                let ghost bf = freed@;
+                                freed.push(p);
+                                proof {
+                                    assert(leaf_freed@.subrange(0, k as int + 1) =~= leaf_freed@.subrange(0, k as int).push(p));
+                                    assert forall|q: Page| #[trigger] freed@.contains(q) <==> (pre_freed.contains(q) || leaf_freed@.subrange(0, k as int + 1).contains(q)) by {
+                                        vstd::seq_lib::lemma_seq_contains_after_push(bf, p, q);
+                                        vstd::seq_lib::lemma_seq_contains_after_push(leaf_freed@.subrange(0, k as int), p, q);
+                                    };
+                                }
+                                k = k + 1;
+                            }
+                            proof {
+                                assert(leaf_freed@.subrange(0, leaf_freed@.len() as int) =~= leaf_freed@);
+                                lemma_compact_leaf_in_place(cur_s, li as int, kept, due@);
+                            }
+                            let (kept_mp, kept_uc) = compute_leaf_summary(&kept, &kept_flags);
+                            let mark = holds_retired(&kept);
+                            let ghost kept_v = kept;
+                            self.leaves.set(li, kept);
+                            self.unheld.set(li, kept_flags);
+                            self.retired.set(li, mark);
+                            self.max_pinned_end.set(li, kept_mp);
+                            self.unheld_count.set(li, kept_uc);
+                            update_bool_seg(
+                                &mut self.unheld_seg,
+                                self.seg_cap,
+                                li,
+                                kept_uc > 0,
+                                Ghost(unheld_leaf_bits(cur_uc)),
+                                Ghost(unheld_leaf_bits(self.unheld_count@)),
+                            );
+                            update_bool_seg(
+                                &mut self.pinned_seg,
+                                self.seg_cap,
+                                li,
+                                kept_mp > 0,
+                                Ghost(pinned_leaf_bits(cur_mp)),
+                                Ghost(pinned_leaf_bits(self.max_pinned_end@)),
+                            );
+                            update_bool_seg(
+                                &mut self.retired_seg,
+                                self.seg_cap,
+                                li,
+                                mark,
+                                Ghost(cur_r),
+                                Ghost(self.retired@),
+                            );
+                            proof {
+                                let u = self.leaves@;
+                                let uf = self.unheld@;
+                                assert(u =~= cur_s.update(li as int, kept_v));
+                                lemma_leaf_changed(
+                                    cur_s,
+                                    cur_r,
+                                    cur_f,
+                                    cur_mp,
+                                    cur_uc,
+                                    li as int,
+                                    u,
+                                    self.retired@,
+                                    uf,
+                                    self.max_pinned_end@,
+                                    self.unheld_count@,
+                                );
+                                self.lemma_wf_view();
+                                assert forall|i: int| 0 <= i < u.len() implies uf[i]@.len() == u[i]@.len() by {
+                                    lemma_leaf_summary_wf_flags(
+                                        u[i]@,
+                                        uf[i]@,
+                                        self.max_pinned_end@[i],
+                                        self.unheld_count@[i],
+                                    );
+                                };
+                                assert forall|h: Held| self.unheld_contains_spec(h)
+                                    implies leaves_unheld_contains(orig_s, orig_f, h)
+                                by {
+                                    let (ui, uj) = choose|ui: int, uj: int|
+                                        0 <= ui < u.len() && 0 <= uj < u[ui]@.len()
+                                        && u[ui]@[uj] == h && uf[ui]@[uj];
+                                    lemma_leaf_summary_wf_flags(
+                                        u[ui]@,
+                                        uf[ui]@,
+                                        self.max_pinned_end@[ui],
+                                        self.unheld_count@[ui],
+                                    );
+                                    if ui != li {
+                                        lemma_leaf_summary_wf_flags(
+                                            cur_s[ui]@,
+                                            cur_f[ui]@,
+                                            cur_mp[ui],
+                                            cur_uc[ui],
+                                        );
+                                        assert(cur_s[ui]@[uj] == h && cur_f[ui]@[uj]);
+                                        assert(leaves_unheld_contains(cur_s, cur_f, h));
+                                    } else {
+                                        let j0 = choose|j0: int| 0 <= j0 < cur_s[li as int]@.len()
+                                            && cur_s[li as int]@[j0] == h && cur_f[li as int]@[j0];
+                                        assert(leaves_unheld_contains(cur_s, cur_f, h));
+                                    }
+                                };
+                                assert forall|p: Page| #[trigger] freed@.contains(p) implies old(freed)@.contains(p)
+                                    || exists|x: Held| orig.contains(x) && is_due(x.hold, due@) && p == page_of(index, x)
+                                by {
+                                    if !pre_freed.contains(p) {
+                                        assert(leaf_freed@.contains(p));
+                                        let x = choose|x: Held| cur_s[li as int]@.contains(x) && is_due(x.hold, due@) && p == page_of(index, x);
+                                        assert(orig_s[li as int]@.contains(x));
+                                        lemma_leaf_in_flat(orig_s, li as int, x);
+                                    }
+                                };
+                                assert forall|m: int| li <= m < orig_s.len() implies leaf_compacted(orig_s[m]@, (#[trigger] self.leaves@[m])@, due@) by {
+                                    if m == li {
+                                        assert(self.leaves@[m] == kept_v);
+                                        assert(cur_s[m] == orig_s[m]);
+                                    } else {
+                                        assert(self.leaves@[m] == cur_s[m]);
+                                    }
+                                };
+                                assert forall|m: int, x: Held|
+                                    li <= m < orig_s.len() && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
+                                        implies freed@.contains(page_of(index, x))
+                                by {
+                                    if m == li {
+                                        assert(cur_s[li as int] == orig_s[li as int]);
+                                        assert(leaf_freed@.contains(page_of(index, x)));
+                                    } else {
+                                        assert(pre_freed.contains(page_of(index, x)));
+                                    }
+                                };
+                            }
+                            if li == 0 {
+                                done = true;
+                            } else {
+                                hi = li - 1;
+                                proof {
+                                    assert forall|m: int| 0 <= m <= hi implies #[trigger] self.leaves@[m] == orig_s[m] by {
+                                        assert(m < li && m <= old_hi);
+                                    };
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        if need_full {
+            let ghost mid = self@;
+            let ghost mid_freed = freed@;
+            proof {
+                assert forall|x: Held| #[trigger] mid.contains(x) <==> (
+                    orig.contains(x) && (
+                        !is_due(x.hold, due@)
+                        || exists|m: int| 0 <= m <= hi && (#[trigger] orig_s[m])@.contains(x)
+                    )
+                ) by {
+                    if mid.contains(x) {
+                        let (m, q) = lemma_flat_contains_leaf(self.leaves@, x);
+                        if m <= hi {
+                            assert(orig_s[m] == self.leaves@[m]);
+                            assert(orig_s[m]@.contains(x));
+                            lemma_leaf_in_flat(orig_s, m, x);
+                        } else {
+                            assert(leaf_compacted(orig_s[m]@, self.leaves@[m]@, due@));
+                            assert(orig_s[m]@.contains(x) && !is_due(x.hold, due@));
+                            lemma_leaf_in_flat(orig_s, m, x);
+                        }
+                    }
+                    if orig.contains(x) {
+                        let (m, q) = lemma_flat_contains_leaf(orig_s, x);
+                        if m <= hi {
+                            assert(self.leaves@[m] == orig_s[m]);
+                            assert(self.leaves@[m]@.contains(x));
+                            lemma_leaf_in_flat(self.leaves@, m, x);
+                        } else if !is_due(x.hold, due@) {
+                            assert(leaf_compacted(orig_s[m]@, self.leaves@[m]@, due@));
+                            assert(self.leaves@[m]@.contains(x));
+                            lemma_leaf_in_flat(self.leaves@, m, x);
+                        } else {
+                            // `x` is due and lives in `orig_s[m]` with `m > hi`; because `orig`
+                            // is ordered, no earlier leaf `m2 <= hi` can also contain `x`.
+                            assert forall|m2: int| 0 <= m2 <= hi implies !orig_s[m2]@.contains(x) by {
+                                if orig_s[m2]@.contains(x) {
+                                    let q2 = choose|q2: int| 0 <= q2 < orig_s[m2]@.len() && orig_s[m2]@[q2] == x;
+                                    lemma_index(orig_s, m2);
+                                    lemma_index(orig_s, m);
+                                    lemma_start_le(orig_s, m2 + 1, m);
+                                    let idx1 = start(orig_s, m2) + q2;
+                                    let idx2 = start(orig_s, m) + q;
+                                    assert(idx1 < idx2);
+                                    assert(orig[idx1] == x && orig[idx2] == x);
+                                    lemma_ordered_unique(orig, idx1, idx2);
+                                }
+                            };
+                        }
+                    }
+                };
+            }
+            self.compact_full(due, due_set, index, freed);
+            proof {
+                assert forall|x: Held| #[trigger] self@.contains(x) <==> (orig.contains(x) && !is_due(x.hold, due@)) by {
+                    assert(self@.contains(x) <==> (mid.contains(x) && !is_due(x.hold, due@)));
+                };
+                assert forall|x: Held| orig.contains(x) && is_due(x.hold, due@) implies {
+                    &&& freed@.contains(page_of(index, x))
+                    &&& free_in(self@, x.offset as int, x.bytes as int)
+                } by {
+                    let (m, _) = lemma_flat_contains_leaf(orig_s, x);
+                    if m <= hi {
+                        assert(mid.contains(x));
+                    } else {
+                        assert(mid_freed.contains(page_of(index, x)));
+                        assert(freed@.contains(page_of(index, x)));
+                    }
+                    assert forall|y: Held| self@.contains(y) implies orig.contains(y) && y.offset != x.offset by {
+                        assert(self@.contains(y));
+                        assert(orig.contains(y) && !is_due(y.hold, due@));
+                        let a = choose|a: int| 0 <= a < orig.len() && orig[a] == x;
+                        let b = choose|b: int| 0 <= b < orig.len() && orig[b] == y;
+                        if y.offset == x.offset {
+                            lemma_ordered_unique(orig, a, b);
+                        }
+                    };
+                    lemma_free_without(orig, self@, x);
+                };
+                assert forall|p: Page| #[trigger] freed@.contains(p) implies old(freed)@.contains(p)
+                    || exists|x: Held| orig.contains(x) && is_due(x.hold, due@) && p == page_of(index, x)
+                by {
+                    if !mid_freed.contains(p) {
+                        let x = choose|x: Held| mid.contains(x) && is_due(x.hold, due@) && p == page_of(index, x);
+                        assert(orig.contains(x));
+                    }
+                };
+            }
+        } else {
+            proof {
+                assert forall|x: Held| #[trigger] self@.contains(x) <==> (orig.contains(x) && !is_due(x.hold, due@)) by {
+                    if self@.contains(x) {
+                        let (m, _) = lemma_flat_contains_leaf(self.leaves@, x);
+                        assert(leaf_compacted(orig_s[m]@, self.leaves@[m]@, due@));
+                        assert(orig_s[m]@.contains(x) && !is_due(x.hold, due@));
+                        lemma_leaf_in_flat(orig_s, m, x);
+                    }
+                    if orig.contains(x) && !is_due(x.hold, due@) {
+                        let (m, _) = lemma_flat_contains_leaf(orig_s, x);
+                        assert(leaf_compacted(orig_s[m]@, self.leaves@[m]@, due@));
+                        assert(self.leaves@[m]@.contains(x));
+                        lemma_leaf_in_flat(self.leaves@, m, x);
+                    }
+                };
+                assert forall|x: Held| orig.contains(x) && is_due(x.hold, due@) implies {
+                    &&& freed@.contains(page_of(index, x))
+                    &&& free_in(self@, x.offset as int, x.bytes as int)
+                } by {
+                    let (m, _) = lemma_flat_contains_leaf(orig_s, x);
+                    assert(freed@.contains(page_of(index, x)));
+                    assert forall|y: Held| self@.contains(y) implies orig.contains(y) && y.offset != x.offset by {
+                        assert(self@.contains(y));
+                        assert(orig.contains(y) && !is_due(y.hold, due@));
+                        let a = choose|a: int| 0 <= a < orig.len() && orig[a] == x;
+                        let b = choose|b: int| 0 <= b < orig.len() && orig[b] == y;
+                        if y.offset == x.offset {
+                            lemma_ordered_unique(orig, a, b);
+                        }
+                    };
+                    lemma_free_without(orig, self@, x);
+                };
+            }
+        }
+    }
+
+    /// Full `O(N)` compaction pass that drops every range retired under `due` and removes any
+    /// leaves that become completely empty, rebuilding the summary segment trees once at the end.
+    fn compact_full(&mut self, due: &Vec<u64>, due_set: &DueSet, index: u32, freed: &mut Vec<Page>)
         requires
             ordered(old(self)@),
             due_set.wf(due@),
@@ -4015,9 +4590,10 @@ impl Extents {
             }
             i = i + 1;
         }
-        let (u_seg, p_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count);
+        let (u_seg, p_seg, r_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count, &self.retired);
         self.unheld_seg = u_seg;
         self.pinned_seg = p_seg;
+        self.retired_seg = r_seg;
         self.seg_cap = cap;
         proof {
             assert(s.take(i as int) =~= s);
@@ -4036,6 +4612,162 @@ impl Extents {
             };
         }
     }
+}
+
+/// Whether `cur_leaf` retains exactly the non-due ranges of `orig_leaf`.
+#[verifier::opaque]
+spec fn leaf_compacted(orig_leaf: Seq<Held>, cur_leaf: Seq<Held>, due: Seq<u64>) -> bool {
+    forall|x: Held| #[trigger] cur_leaf.contains(x) <==> (orig_leaf.contains(x) && !is_due(x.hold, due))
+}
+
+/// Returns whether leaf `s` contains at least one range retired under `due`, avoiding heap
+/// allocation when a marked leaf only carries non-due retirements.
+fn leaf_has_due(s: &Vec<Held>, due: &Vec<u64>, due_set: &DueSet) -> (yes: bool)
+    requires
+        due_set.wf(due@),
+    ensures
+        yes <==> exists|j: int| 0 <= j < s@.len() && is_due((#[trigger] s@[j]).hold, due@),
+{
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            due_set.wf(due@),
+            forall|j: int| 0 <= j < i ==> !is_due((#[trigger] s@[j]).hold, due@),
+        decreases s@.len() - i,
+    {
+        let gone = match s[i].hold {
+            Hold::Retired { retirement } => due_set.contains(due, retirement),
+            _ => false,
+        };
+        if gone {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Every element of `flat(s)` lies at some leaf `(m, q)` of `s`.
+proof fn lemma_flat_contains_leaf(s: Seq<Vec<Held>>, x: Held) -> (pos: (int, int))
+    requires
+        flat(s).contains(x),
+    ensures
+        0 <= pos.0 < s.len(),
+        0 <= pos.1 < s[pos.0]@.len(),
+        s[pos.0]@[pos.1] == x,
+        s[pos.0]@.contains(x),
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        assert(false);
+        (0, 0)
+    } else {
+        let last = s.len() - 1;
+        let head = flat(s.drop_last());
+        let tail = s.last()@;
+        assert(flat(s) == head + tail);
+        let k = choose|k: int| 0 <= k < flat(s).len() && flat(s)[k] == x;
+        if k < head.len() {
+            assert(head[k] == x);
+            assert(head.contains(x));
+            let (m, q) = lemma_flat_contains_leaf(s.drop_last(), x);
+            assert(s.drop_last()[m] == s[m]);
+            (m, q)
+        } else {
+            let q = k - head.len();
+            assert(tail[q] == x);
+            (last, q)
+        }
+    }
+}
+
+/// Every element of leaf `s[m]` appears in `flat(s)`.
+proof fn lemma_leaf_in_flat(s: Seq<Vec<Held>>, m: int, x: Held)
+    requires
+        0 <= m < s.len(),
+        s[m]@.contains(x),
+    ensures
+        flat(s).contains(x),
+{
+    lemma_flat_at(s, m);
+    let j = choose|j: int| 0 <= j < s[m]@.len() && s[m]@[j] == x;
+    let pre = flat(s.take(m));
+    assert(flat(s)[pre.len() + j] == x);
+}
+
+/// Replacing leaf `li` in an ordered leaf sequence `s` with a non-empty ordered subset `kept` of
+/// `s[li]` preserves `ordered(flat(s.update(li, kept)))`.
+proof fn lemma_compact_leaf_in_place(s: Seq<Vec<Held>>, li: int, kept: Vec<Held>, due: Seq<u64>)
+    requires
+        ordered(flat(s)),
+        0 <= li < s.len(),
+        ordered(kept@),
+        kept@.len() > 0,
+        forall|x: Held| kept@.contains(x) <==> (s[li]@.contains(x) && !is_due(x.hold, due)),
+    ensures
+        ordered(flat(s.update(li, kept))),
+{
+    let pre = flat(s.take(li));
+    let mid = s[li]@;
+    let post = flat(s.skip(li + 1));
+    let u = s.update(li, kept);
+    lemma_flat_update(s, li, kept);
+    assert(flat(s) == pre + mid + post);
+    assert(flat(u) == pre + kept@ + post);
+    let w = flat(s);
+    let f = flat(u);
+    assert forall|a: int| 0 <= a < f.len() implies (#[trigger] f[a]).bytes > 0 by {
+        if a < pre.len() {
+            assert(f[a] == w[a]);
+        } else if a < pre.len() + kept@.len() {
+            let k = a - pre.len();
+            assert(f[a] == kept@[k]);
+        } else {
+            let k = a - pre.len() - kept@.len();
+            assert(f[a] == w[pre.len() + mid.len() + k]);
+        }
+    };
+    assert forall|a: int, b: int| #![trigger f[a], f[b]] 0 <= a < b < f.len() implies held_end(f[a]) <= f[b].offset as int by {
+        if a < pre.len() {
+            assert(f[a] == w[a]);
+            if b < pre.len() {
+                assert(f[b] == w[b]);
+                lemma_ordered_before(w, a, b);
+            } else if b < pre.len() + kept@.len() {
+                let kb = b - pre.len();
+                assert(kept@.contains(kept@[kb]));
+                let j = choose|j: int| 0 <= j < mid.len() && mid[j] == kept@[kb];
+                assert(f[b] == w[pre.len() + j]);
+                lemma_ordered_before(w, a, pre.len() + j);
+            } else {
+                let kb = b - pre.len() - kept@.len();
+                assert(f[b] == w[pre.len() + mid.len() + kb]);
+                lemma_ordered_before(w, a, pre.len() + mid.len() + kb);
+            }
+        } else if a < pre.len() + kept@.len() {
+            let ka = a - pre.len();
+            assert(f[a] == kept@[ka]);
+            if b < pre.len() + kept@.len() {
+                let kb = b - pre.len();
+                assert(f[b] == kept@[kb]);
+                lemma_ordered_before(kept@, ka, kb);
+            } else {
+                assert(kept@.contains(kept@[ka]));
+                let j = choose|j: int| 0 <= j < mid.len() && mid[j] == kept@[ka];
+                let kb = b - pre.len() - kept@.len();
+                assert(f[a] == w[pre.len() + j]);
+                assert(f[b] == w[pre.len() + mid.len() + kb]);
+                lemma_ordered_before(w, pre.len() + j, pre.len() + mid.len() + kb);
+            }
+        } else {
+            let ka = a - pre.len() - kept@.len();
+            let kb = b - pre.len() - kept@.len();
+            assert(f[a] == w[pre.len() + mid.len() + ka]);
+            assert(f[b] == w[pre.len() + mid.len() + kb]);
+            lemma_ordered_before(w, pre.len() + mid.len() + ka, pre.len() + mid.len() + kb);
+        }
+    };
 }
 
 /// Compacts one leaf alongside its parallel `unheld` flags so surviving live ranges keep their

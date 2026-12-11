@@ -378,16 +378,42 @@ impl Arenas {
             r = r + 1;
         }
 
-        let mut flights: Vec<Flight> = Vec::new();
+        let mut flights: DenseMap<u64, Flight> = DenseMap::new();
         let mut f: usize = 0;
         while f < image.flights.len()
             invariant
                 0 <= f <= image.flights@.len(),
-                flights@.len() == f,
-                forall|x: int| 0 <= x < f ==> flight_state(#[trigger] flights@[x]) == flight_state(image.flights@[x]),
+                flights.wf(),
+                flights.keys_spec().len() == f,
+                flights.vals_spec().len() == f,
+                forall|x: int| 0 <= x < f ==> (#[trigger] flights.keys_spec()[x]) == flights.vals_spec()[x].id,
+                forall|x: int| 0 <= x < f ==> flight_state(#[trigger] flights.vals_spec()[x]) == flight_state(image.flights@[x]),
             decreases image.flights@.len() - f,
         {
-            flights.push(copy_flight(&image.flights[f]));
+            let fl = copy_flight(&image.flights[f]);
+            if flights.contains_key(&fl.id) {
+                return None;
+            }
+            let ghost pre_keys = flights.keys_spec();
+            let ghost pre_vals = flights.vals_spec();
+            let _prev = flights.insert(fl.id, fl);
+            proof {
+                reveal(crate::collections::dense_insert_vals_spec);
+                assert(_prev.is_none());
+                assert(flights.keys_spec() =~= pre_keys.push(fl.id));
+                assert(flights.vals_spec() =~= pre_vals.push(fl));
+                assert forall|x: int| 0 <= x < f + 1 implies (#[trigger] flights.keys_spec()[x]) == flights.vals_spec()[x].id by {
+                    if x < f {
+                        assert(flights.keys_spec()[x] == pre_keys[x]);
+                        assert(flights.vals_spec()[x] == pre_vals[x]);
+                    }
+                };
+                assert forall|x: int| 0 <= x < f + 1 implies flight_state(#[trigger] flights.vals_spec()[x]) == flight_state(image.flights@[x]) by {
+                    if x < f {
+                        assert(flights.vals_spec()[x] == pre_vals[x]);
+                    }
+                };
+            }
             f = f + 1;
         }
 
@@ -482,46 +508,65 @@ impl Arenas {
             return None;
         }
 
-        let mut all_flight_pages: DenseMap<(u32, u64, u64), u8> = DenseMap::new();
+        let mut all_flight_pages: DenseMap<(u32, u64, u64), u64> = DenseMap::new();
         let mut external_flight_pages: DenseMap<(u32, u64, u64), u8> = DenseMap::new();
         let mut fi: usize = 0;
         while fi < flights.len()
             invariant
-                0 <= fi <= flights@.len(),
+                flights.wf(),
+                0 <= fi <= flights.vals_spec().len(),
                 all_flight_pages.wf(),
                 external_flight_pages.wf(),
                 forall|k: (u32, u64, u64)| #[trigger] all_flight_pages.map_view().dom().contains(k) <==> (
-                    exists|j: int| 0 <= j < fi && spec_page_key((#[trigger] flights@[j]).from) == k
+                    exists|j: int| 0 <= j < fi && spec_page_key((#[trigger] flights.vals_spec()[j]).from) == k
                 ),
+                forall|j: int| 0 <= j < fi ==>
+                    all_flight_pages.map_view()[spec_page_key((#[trigger] flights.vals_spec()[j]).from)] == flights.vals_spec()[j].id,
                 forall|k: (u32, u64, u64)| #[trigger] external_flight_pages.map_view().dom().contains(k) <==> (
-                    exists|j: int| 0 <= j < fi && (#[trigger] flights@[j]).external && spec_page_key(flights@[j].from) == k
+                    exists|j: int| 0 <= j < fi && (#[trigger] flights.vals_spec()[j]).external && spec_page_key(flights.vals_spec()[j].from) == k
                 ),
-            decreases flights@.len() - fi,
+            decreases flights.vals_spec().len() - fi,
         {
-            let k = page_key(flights[fi].from);
-            let ext = flights[fi].external;
-            let _ = all_flight_pages.insert(k, 1u8);
+            let fl = flights.val_at(fi);
+            let k = page_key(fl.from);
+            let fl_id = fl.id;
+            let ext = fl.external;
+            if all_flight_pages.contains_key(&k) {
+                return None;
+            }
+            let ghost pre_all = all_flight_pages.map_view();
+            let _ = all_flight_pages.insert(k, fl_id);
             if ext {
                 let _ = external_flight_pages.insert(k, 1u8);
             }
             proof {
                 assert forall|x: (u32, u64, u64)| #[trigger] all_flight_pages.map_view().dom().contains(x) <==> (
-                    exists|j: int| 0 <= j < fi + 1 && spec_page_key((#[trigger] flights@[j]).from) == x
+                    exists|j: int| 0 <= j < fi + 1 && spec_page_key((#[trigger] flights.vals_spec()[j]).from) == x
                 ) by {
                     if x == k {
-                        assert(flights@[fi as int].from == flights@[fi as int].from);
-                    } else if exists|j: int| 0 <= j < fi + 1 && spec_page_key((#[trigger] flights@[j]).from) == x {
-                        let j = choose|j: int| 0 <= j < fi + 1 && spec_page_key((#[trigger] flights@[j]).from) == x;
+                        assert(flights.vals_spec()[fi as int].from == flights.vals_spec()[fi as int].from);
+                    } else if exists|j: int| 0 <= j < fi + 1 && spec_page_key((#[trigger] flights.vals_spec()[j]).from) == x {
+                        let j = choose|j: int| 0 <= j < fi + 1 && spec_page_key((#[trigger] flights.vals_spec()[j]).from) == x;
                         assert(j < fi);
                     }
                 };
+                assert forall|j: int| 0 <= j < fi + 1 implies
+                    all_flight_pages.map_view()[spec_page_key((#[trigger] flights.vals_spec()[j]).from)] == flights.vals_spec()[j].id
+                by {
+                    if j < fi {
+                        let jk = spec_page_key(flights.vals_spec()[j].from);
+                        assert(pre_all.dom().contains(jk));
+                        assert(jk != k);
+                        assert(all_flight_pages.map_view()[jk] == pre_all[jk]);
+                    }
+                };
                 assert forall|x: (u32, u64, u64)| #[trigger] external_flight_pages.map_view().dom().contains(x) <==> (
-                    exists|j: int| 0 <= j < fi + 1 && (#[trigger] flights@[j]).external && spec_page_key(flights@[j].from) == x
+                    exists|j: int| 0 <= j < fi + 1 && (#[trigger] flights.vals_spec()[j]).external && spec_page_key(flights.vals_spec()[j].from) == x
                 ) by {
                     if ext && x == k {
-                        assert(flights@[fi as int].external);
-                    } else if exists|j: int| 0 <= j < fi + 1 && (#[trigger] flights@[j]).external && spec_page_key(flights@[j].from) == x {
-                        let j = choose|j: int| 0 <= j < fi + 1 && (#[trigger] flights@[j]).external && spec_page_key(flights@[j].from) == x;
+                        assert(flights.vals_spec()[fi as int].external);
+                    } else if exists|j: int| 0 <= j < fi + 1 && (#[trigger] flights.vals_spec()[j]).external && spec_page_key(flights.vals_spec()[j].from) == x {
+                        let j = choose|j: int| 0 <= j < fi + 1 && (#[trigger] flights.vals_spec()[j]).external && spec_page_key(flights.vals_spec()[j].from) == x;
                         assert(j < fi);
                     }
                 };
@@ -613,8 +658,31 @@ impl Arenas {
             }
             ppi = ppi + 1;
         }
+        let mut late: DenseMap<BlockId, ()> = DenseMap::new();
+        let mut li: usize = 0;
+        while li < image.late.len()
+            invariant
+                0 <= li <= image.late@.len(),
+                late.wf(),
+            decreases image.late@.len() - li,
+        {
+            let _ = late.insert(image.late[li], ());
+            li = li + 1;
+        }
+        let mut late_retired: DenseMap<(u32, u64, u64), ()> = DenseMap::new();
+        let mut lri: usize = 0;
+        while lri < image.late_retired.len()
+            invariant
+                0 <= lri <= image.late_retired@.len(),
+                late_retired.wf(),
+            decreases image.late_retired@.len() - lri,
+        {
+            let _ = late_retired.insert(page_key(image.late_retired[lri]), ());
+            lri = lri + 1;
+        }
         proof {
             assert(pending_publishes.view().subrange(0, pp_len as int) =~= pending_publishes.view());
+            reveal(spec_flights_map_wf);
             reveal(spec_flight_index_wf);
         }
 
@@ -627,8 +695,8 @@ impl Arenas {
             external_flight_pages,
             publish_demand_counts,
             lessee_open: image.lessee_open,
-            late: copy_blocks(&image.late),
-            late_retired: copy_pages(&image.late_retired),
+            late,
+            late_retired,
             arenas,
             completed: copy_stamps(&image.completed),
             writers: copy_stamps(&image.writers),
@@ -681,6 +749,9 @@ impl Arenas {
 
     /// Whether every number the ledger issued is its own and below the next ([`spec_ids_wf`]).
     fn issued_once(&self) -> (ok: bool)
+        requires
+            self.flights.wf(),
+            self.flights.keys_spec().len() == self.flights.vals_spec().len(),
         ensures
             ok ==> spec_ids_wf(self.view()),
     {
@@ -715,25 +786,32 @@ impl Arenas {
         let mut j: usize = 0;
         while j < fs.len()
             invariant
-                0 <= j <= fs@.len(),
-                forall|x: int| 0 <= x < j ==> (#[trigger] fs@[x]).id < next,
+                fs.wf(),
+                fs.keys_spec().len() == fs.vals_spec().len(),
+                0 <= j <= fs.vals_spec().len(),
+                forall|x: int| 0 <= x < j ==> (#[trigger] fs.vals_spec()[x]).id < next,
                 forall|x: int, y: int|
-                    #![trigger fs@[x], fs@[y]]
-                    0 <= x < y < j ==> fs@[x].id != fs@[y].id && fs@[x].from != fs@[y].from,
-                forall|x: int, y: int| #![trigger rs@[x], fs@[y]] 0 <= x < rs@.len() && 0 <= y < j ==> rs@[x].id != fs@[y].id,
-            decreases fs@.len() - j,
+                    #![trigger fs.vals_spec()[x], fs.vals_spec()[y]]
+                    0 <= x < y < j ==> fs.vals_spec()[x].id != fs.vals_spec()[y].id && fs.vals_spec()[x].from != fs.vals_spec()[y].from,
+                forall|x: int, y: int| #![trigger rs@[x], fs.vals_spec()[y]] 0 <= x < rs@.len() && 0 <= y < j ==> rs@[x].id != fs.vals_spec()[y].id,
+            decreases fs.vals_spec().len() - j,
         {
-            if fs[j].id >= next {
+            let fj = fs.val_at(j);
+            if fj.id >= next {
                 return false;
             }
             let mut k: usize = 0;
             while k < j
                 invariant
-                    0 <= k <= j < fs@.len(),
-                    forall|x: int| 0 <= x < k ==> (#[trigger] fs@[x]).id != fs@[j as int].id && fs@[x].from != fs@[j as int].from,
+                    fs.wf(),
+                    fs.keys_spec().len() == fs.vals_spec().len(),
+                    0 <= k <= j < fs.vals_spec().len(),
+                    *fj == fs.vals_spec()[j as int],
+                    forall|x: int| 0 <= x < k ==> (#[trigger] fs.vals_spec()[x]).id != fs.vals_spec()[j as int].id && fs.vals_spec()[x].from != fs.vals_spec()[j as int].from,
                 decreases j - k,
             {
-                if fs[k].id == fs[j].id || page_eq(fs[k].from, fs[j].from) {
+                let fk = fs.val_at(k);
+                if fk.id == fj.id || page_eq(fk.from, fj.from) {
                     return false;
                 }
                 k = k + 1;
@@ -741,12 +819,14 @@ impl Arenas {
             let mut q: usize = 0;
             while q < rs.len()
                 invariant
+                    fs.wf(),
                     0 <= q <= rs@.len(),
-                    j < fs@.len(),
-                    forall|x: int| 0 <= x < q ==> (#[trigger] rs@[x]).id != fs@[j as int].id,
+                    j < fs.vals_spec().len(),
+                    *fj == fs.vals_spec()[j as int],
+                    forall|x: int| 0 <= x < q ==> (#[trigger] rs@[x]).id != fs.vals_spec()[j as int].id,
                 decreases rs@.len() - q,
             {
-                if rs[q].id == fs[j].id {
+                if rs[q].id == fj.id {
                     return false;
                 }
                 q = q + 1;
@@ -779,9 +859,9 @@ impl Arenas {
                 0 <= x < v.flights.len() && 0 <= y < v.flights.len() && x != y implies v.flights[x].id != v.flights[y].id
                     && v.flights[x].from != v.flights[y].from by {
                 if x < y {
-                    assert(fs@[x].id != fs@[y].id && fs@[x].from != fs@[y].from);
+                    assert(fs.vals_spec()[x].id != fs.vals_spec()[y].id && fs.vals_spec()[x].from != fs.vals_spec()[y].from);
                 } else {
-                    assert(fs@[y].id != fs@[x].id && fs@[y].from != fs@[x].from);
+                    assert(fs.vals_spec()[y].id != fs.vals_spec()[x].id && fs.vals_spec()[y].from != fs.vals_spec()[x].from);
                 }
             };
         }
@@ -883,6 +963,8 @@ impl Arenas {
     fn flights_held(&self) -> (ok: bool)
         requires
             spec_arenas_wf(self.view()),
+            self.flights.wf(),
+            self.flights.keys_spec().len() == self.flights.vals_spec().len(),
         ensures
             ok ==> spec_flights_wf(self.view()),
     {
@@ -890,7 +972,9 @@ impl Arenas {
         while j < self.flights.len()
             invariant
                 spec_arenas_wf(self.view()),
-                0 <= j <= self.flights@.len(),
+                self.flights.wf(),
+                self.flights.keys_spec().len() == self.flights.vals_spec().len(),
+                0 <= j <= self.flights.vals_spec().len(),
                 forall|x: int| 0 <= x < j ==> {
                     &&& (!self.view().flights[x].external ==> holds(self.view(), (#[trigger] self.view().flights[x]).from, Hold::Live(self.view().flights[x].block)))
                     &&& (self.view().flights[x].external ==> external_arena(self.view(), self.view().flights[x].from.arena))
@@ -899,9 +983,9 @@ impl Arenas {
                         Location::Tier(_) => !self.view().flights[x].external,
                     }
                 },
-            decreases self.flights@.len() - j,
+            decreases self.flights.vals_spec().len() - j,
         {
-            let flight = &self.flights[j];
+            let flight = self.flights.val_at(j);
             if flight.external {
                 if position(&self.arenas, flight.from.arena).is_some() {
                     return false;
@@ -954,27 +1038,28 @@ impl Arenas {
         false
     }
 
-    /// Whether a move numbered `id` is in flight to `to`.
+    /// Whether a move numbered `id` is in flight to `to` (O(1) via `self.flights.find`).
     fn flight_to(&self, id: u64, to: Location) -> (yes: bool)
+        requires
+            self.flights.wf(),
         ensures
             yes ==> exists|j: int|
                 0 <= j < self.view().flights.len() && (#[trigger] self.view().flights[j]).id == id && self.view().flights[j].to == to,
     {
-        let mut j: usize = 0;
-        while j < self.flights.len()
-            invariant
-                0 <= j <= self.flights@.len(),
-            decreases self.flights@.len() - j,
-        {
-            if self.flights[j].id == id && location_eq(self.flights[j].to, to) {
-                proof {
-                    assert(self.view().flights[j as int].id == id);
+        match self.flights.find(&id) {
+            Some(j) => {
+                let fl = self.flights.val_at(j);
+                if fl.id == id && location_eq(fl.to, to) {
+                    proof {
+                        assert(self.view().flights[j as int].id == id);
+                    }
+                    true
+                } else {
+                    false
                 }
-                return true;
-            }
-            j = j + 1;
+            },
+            None => false,
         }
-        false
     }
 
     /// Whether every retired range waits for a retirement that exists and every moving range is
@@ -982,6 +1067,7 @@ impl Arenas {
     fn holds_known(&self) -> (ok: bool)
         requires
             spec_arenas_wf(self.view()),
+            self.flights.wf(),
         ensures
             ok ==> spec_holds_wf(self.view()),
     {
@@ -990,6 +1076,7 @@ impl Arenas {
             invariant
                 0 <= a <= self.arenas@.len(),
                 spec_arenas_wf(self.view()),
+                self.flights.wf(),
                 forall|x: int, k: int|
                     #![trigger self.view().arenas[x].held[k]]
                     0 <= x < a && 0 <= k < self.view().arenas[x].held.len() ==> hold_known(self.view(), x, k),
@@ -1005,6 +1092,7 @@ impl Arenas {
             while k < held.len()
                 invariant
                     0 <= a < self.arenas@.len(),
+                    self.flights.wf(),
                     held@ == self.arenas@[a as int].held@,
                     index == self.arenas@[a as int].index,
                     self.view().arenas[a as int] == self.arenas@[a as int].view(),
@@ -1064,14 +1152,27 @@ impl Arenas {
             .flat_map(|(block, queues)| queues.iter().map(move |queue| (*block, *queue)))
             .collect();
         names.sort_unstable();
+        let mut late: Vec<BlockId> = self.late.keys().to_vec();
+        late.sort_unstable();
+        let mut late_retired: Vec<Page> = self
+            .late_retired
+            .keys()
+            .iter()
+            .map(|&(arena, offset, bytes)| Page {
+                arena,
+                offset,
+                bytes,
+            })
+            .collect();
+        late_retired.sort_unstable_by_key(|p| (p.arena, p.offset, p.bytes));
         Some(LedgerSnapshot {
             owner: self.owner,
             tag,
             lessee: self.lessee,
             names,
             lessee_open: self.lessee_open,
-            late: self.late.clone(),
-            late_retired: self.late_retired.clone(),
+            late,
+            late_retired,
             arenas: self
                 .arenas
                 .iter()
@@ -1095,6 +1196,7 @@ impl Arenas {
                 .collect(),
             flights: self
                 .flights
+                .vals()
                 .iter()
                 .map(|flight| Flight {
                     id: flight.id,
@@ -1178,7 +1280,7 @@ impl Arenas {
         }
         // A move goes back to the workers of the lessee that named it, which may have passed the
         // lease since: they carry it out and report its end.
-        outstanding.extend(self.flights.iter().map(|flight| {
+        outstanding.extend(self.flights.vals().iter().map(|flight| {
             Output::Move(Move {
                 id: flight.id,
                 owner: flight.owner,
