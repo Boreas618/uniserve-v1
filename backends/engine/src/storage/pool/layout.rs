@@ -1345,4 +1345,197 @@ mod tests {
             "conv bf16 [3, 100] x 3, recurrent f32 [2, 128, 128] x 3"
         );
     }
+
+    /// Regression for `#2273` item 2 (`qwen3.8-flash-next-nvfp4-8-4` cross-TP `index_keys`
+    /// refusal): an E4M3 attention cache with replicated BF16 `index_keys` (`every(4)`,
+    /// `Slice::whole`), replicated PLE `window`, and replicated indexer `ring` must produce
+    /// non-local `ArenaClass` parts across TP8 and TP4 so `storage::manifest::Manifest::compute`
+    /// plans TP8 -> TP4 and TP4 -> TP8 handoffs cleanly with zero `missing` (`Absent`) entries.
+    #[test]
+    fn cross_tp_indexed_attention_and_replicated_states_plan_without_absent_errors() {
+        use hlse::context::Slice;
+        use storage::Location;
+        use storage::manifest::pages::{Held, Piece};
+        use storage::manifest::{Binding, Epoch, Gpu, Manifest, Rank, Request};
+        use storage::protocol::{Bandwidths, Key, Link, LinkBandwidth, LinkEnd};
+
+        let gpu_of = |rank: usize| -> Gpu { [rank as u8; 16] };
+
+        let build_epoch = |tp: usize, class_idx: usize, side_tag: u8| -> Epoch {
+            let total_kv_heads = 4usize;
+            let ranks = (0..tp)
+                .map(|rank| {
+                    let gpu = gpu_of(rank);
+                    let binding = Binding::Local {
+                        at: Location::Device { gpu },
+                    };
+                    let (start, count) = if tp <= total_kv_heads {
+                        let per = total_kv_heads / tp;
+                        (rank * per, per)
+                    } else {
+                        let rep = tp / total_kv_heads;
+                        (rank / rep, 1)
+                    };
+                    let kv_slice = Slice {
+                        extent: total_kv_heads,
+                        start,
+                        count,
+                    };
+                    let mut kv = ContextLayout::appended_planes(
+                        "kv",
+                        (0, 0),
+                        2,
+                        vec![
+                            field("key", DType::BF16, &[count, 256]),
+                            field("value", DType::BF16, &[count, 256]),
+                            field("index_keys", DType::BF16, &[128]),
+                        ],
+                    );
+                    kv.strides = vec![1, 1, 4];
+                    kv = kv.shards(vec![
+                        Some(Shard {
+                            dim: 0,
+                            slices: vec![kv_slice],
+                        }),
+                        Some(Shard {
+                            dim: 0,
+                            slices: vec![kv_slice],
+                        }),
+                        Some(Shard {
+                            dim: 0,
+                            slices: vec![Slice::whole(128)],
+                        }),
+                    ]);
+                    let ple = ContextLayout::overwritten(
+                        "ple",
+                        0,
+                        vec![vec![field("window", DType::BF16, &[6, 256])]],
+                    )
+                    .shards(vec![Some(Shard {
+                        dim: 1,
+                        slices: vec![Slice::whole(256)],
+                    })]);
+                    let ring = ContextLayout::overwritten(
+                        "ring",
+                        0,
+                        vec![vec![
+                            field("ring_keys", DType::BF16, &[4, 128]),
+                            field("ring_positions", DType::I32, &[4, 4]),
+                        ]],
+                    )
+                    .shards(vec![
+                        Some(Shard {
+                            dim: 1,
+                            slices: vec![Slice::whole(128)],
+                        }),
+                        Some(Shard {
+                            dim: 1,
+                            slices: vec![Slice::whole(4)],
+                        }),
+                    ]);
+
+                    let layout = CacheLayout::new(&[kv, ple, ring], 64, DType::F8E4M3).unwrap();
+                    let classes = layout.paged();
+                    assert_eq!(classes.len(), 3);
+                    let class = &classes[class_idx];
+                    let mut storages = Vec::new();
+                    for page in &class.pages {
+                        for part in &page.parts {
+                            assert!(
+                                !part.local,
+                                "all sharded/replicated qwen4-exp fields must be non-local"
+                            );
+                            let page_bytes = part.per_page * part.entry_bytes;
+                            let mut key_bytes = [0u8; 32];
+                            key_bytes[0] = side_tag;
+                            key_bytes[1] = rank as u8;
+                            let mut scale_key_bytes = [0u8; 32];
+                            scale_key_bytes[0] = side_tag.wrapping_add(10);
+                            scale_key_bytes[1] = rank as u8;
+                            let pieces = vec![vec![Piece {
+                                key: Key(key_bytes),
+                                offset: part.offset,
+                                bytes: page_bytes,
+                                binding: binding.clone(),
+                            }]];
+                            let scales: Vec<Piece> = if part.scaled {
+                                vec![Piece {
+                                    key: Key(scale_key_bytes),
+                                    offset: 0,
+                                    bytes: 4,
+                                    binding: binding.clone(),
+                                }]
+                            } else {
+                                Vec::new()
+                            };
+                            let owner = if part.local {
+                                format!("#{rank}/{tp}")
+                            } else {
+                                String::new()
+                            };
+                            let held = Held {
+                                first: 0,
+                                entries: part.per_page,
+                                extent: part.per_page,
+                                pages: &pieces,
+                                scales: &scales,
+                            };
+                            storages.push(part.storage(held, &owner).expect("valid page storage"));
+                        }
+                    }
+                    Rank {
+                        gpu: Some(gpu),
+                        storages,
+                    }
+                })
+                .collect();
+            Epoch { ranks }
+        };
+
+        for (src_tp, dst_tp) in [(8usize, 4usize), (4usize, 8usize)] {
+            let mut links = Vec::new();
+            for s in 0..src_tp {
+                for d in 0..dst_tp {
+                    links.push(LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Device { gpu: gpu_of(s) },
+                            destination: LinkEnd::Device { gpu: gpu_of(d) },
+                        },
+                        bytes_per_second: 100_000_000_000,
+                    });
+                }
+            }
+            let gpus: Vec<Gpu> = (0..dst_tp).map(gpu_of).collect();
+            for class_idx in 0..3 {
+                let request = Request {
+                    source: build_epoch(src_tp, class_idx, 1),
+                    target: build_epoch(dst_tp, class_idx, 2),
+                    gpus: gpus.clone(),
+                    bandwidths: Bandwidths {
+                        links: links.clone(),
+                        ends: Vec::new(),
+                        reads: Vec::new(),
+                        pools: Vec::new(),
+                        rows: Vec::new(),
+                    },
+                    task_ns: 0,
+                };
+                let manifest =
+                    Manifest::compute(&request).expect("cross-TP manifest computation succeeds");
+                assert!(
+                    manifest.missing.is_empty(),
+                    "TP{src_tp}->TP{dst_tp} class {class_idx} must have zero missing regions: {:?}",
+                    manifest.missing
+                );
+                assert!(
+                    manifest.encodes.is_empty() && manifest.decodes.is_empty(),
+                    "TP{src_tp}->TP{dst_tp} class {class_idx} must not require conversion"
+                );
+                assert!(
+                    !manifest.copies.is_empty(),
+                    "TP{src_tp}->TP{dst_tp} class {class_idx} must produce copy operations"
+                );
+            }
+        }
+    }
 }

@@ -4080,3 +4080,287 @@ fn zero_page_cross_host_import_emits_return_task_and_completes_cleanly() {
     );
     fx.checked();
 }
+
+/// Regression for Defect 4a (`a side of the handoff placed no unit`): when a streaming follow
+/// holder (`follow: true`) or regular import (`follow: false`) is detached while its paged
+/// destination blocks are still waiting on the allocator (`paging.placing` with
+/// `Continuation::Task`), `BufferPool::placed` must settle the orphaned import cleanly instead of
+/// pushing it to `outbox.started` with a missing owner (which previously fabricated an empty
+/// destination memory in `import_work`), must release all placed pages without leaking blocks or
+/// tasks, and must emit terminal `Completion::Followed { done: true }` for `follow: true`.
+#[test]
+fn detached_owner_during_paged_import_placing_settles_without_starting() {
+    use crate::buffer_pool::ClientId;
+    use crate::storage::{Open, Region as OpenRegion, TransportCode, VERSIONS};
+
+    for follow in [true, false] {
+        let mut pool = BufferPool::new((1_000_000, 1_000_000));
+        let mut free: std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>> =
+            std::collections::BTreeMap::new();
+        let mut seq = 0u64;
+
+        let open_replica =
+            |pool: &mut BufferPool,
+             free: &mut std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>,
+             client: ClientId|
+             -> u8 {
+                let open = Open {
+                    oldest: VERSIONS.oldest(),
+                    newest: Some(VERSIONS.newest()),
+                    epoch: u64::from(client),
+                    trial: false,
+                    regions: vec![
+                        OpenRegion {
+                            name: format!("kv-rw-{client}"),
+                            tier: Medium::Device,
+                            space: format!("dev-{client}"),
+                            unit_bytes: PAGE,
+                            part_bytes: PAGE,
+                            reserved: 0,
+                            units: 8,
+                            limit: 8,
+                            segments: Vec::new(),
+                            memory: String::new(),
+                        },
+                        OpenRegion {
+                            name: format!("slots-{client}"),
+                            tier: Medium::Device,
+                            space: format!("slot-{client}"),
+                            unit_bytes: 8,
+                            part_bytes: 8,
+                            reserved: 1,
+                            units: 8,
+                            limit: 9,
+                            segments: Vec::new(),
+                            memory: String::new(),
+                        },
+                    ],
+                    classes: vec![Class {
+                        units: 1,
+                        host: None,
+                        tensors: [3u8; 32],
+                        encoding: [if client == 1 { 1u8 } else { 2u8 }; 32],
+                        context: Some(Context::Appended { positions: 64 }),
+                        pages: vec![(PAGE, PAGE)],
+                    }],
+                    trajectory: 0,
+                    groups: vec![crate::storage::Group {
+                        id: GroupId(0),
+                        memory: format!("gpu-{client}"),
+                        slots: 1,
+                        regions: vec![vec![0]],
+                        receives: Vec::new(),
+                        parts: vec![vec![("host".to_owned(), 0)]],
+                    }],
+                    schedulers: vec![vec![GroupId(0)]],
+                };
+                let nums = pool.admit(client, &open).expect("admit replica");
+                let rw = nums[0].0;
+                free.insert(u32::from(rw), (1..=7u64).map(|p| p * PAGE).collect());
+                rw
+            };
+
+        let answer_all = |pool: &mut BufferPool,
+                          free: &mut std::collections::BTreeMap<
+            u32,
+            std::collections::BTreeSet<u64>,
+        >| {
+            while let Some(out) = pool.next_asked() {
+                match out {
+                    PoolOutput::Allocate(q) => {
+                        let arena = q.demands()[0].1.arena;
+                        let set = free.entry(arena).or_default();
+                        let ans: Vec<Option<u64>> =
+                            q.demands().iter().map(|_| set.pop_first()).collect();
+                        crate::machine::Machine::take(pool, q.answer(ans));
+                    }
+                    PoolOutput::Migrate(q) => {
+                        crate::machine::Machine::take(pool, q.answer(Vec::new()));
+                    }
+                    PoolOutput::Freed { pages, .. } => {
+                        for page in pages {
+                            free.entry(page.arena).or_default().insert(page.offset);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let _p_rw = open_replica(&mut pool, &mut free, 1);
+        let d_rw = u32::from(open_replica(&mut pool, &mut free, 2));
+        let q1 = (1u32, 0u16);
+        let q2 = (2u32, 0u16);
+
+        // Session 1 attaches owner 1, grows block 0, commits it (and lends for follow=false).
+        seq += 1;
+        pool.take(
+            q1,
+            RequestId(seq),
+            Request::Attach {
+                owner: OwnerId(1),
+                group: GroupId(0),
+            },
+        );
+        seq += 1;
+        pool.take(
+            q1,
+            RequestId(seq),
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(1), vec![(0, 64)])],
+            },
+        );
+        answer_all(&mut pool, &mut free);
+        seq += 1;
+        pool.take(
+            q1,
+            RequestId(seq),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: 0,
+                key: key(201),
+                tokens: 64,
+                after: Vec::new(),
+            },
+        );
+        if !follow {
+            seq += 1;
+            pool.take(
+                q1,
+                RequestId(seq),
+                Request::Lend {
+                    owner: OwnerId(1),
+                    lease: 10_000,
+                    after: Vec::new(),
+                },
+            );
+        }
+        answer_all(&mut pool, &mut free);
+        while pool.next_completion().is_some() {}
+
+        // Session 2 attaches owner 2 and submits paged Import (paused before allocator replies).
+        seq += 1;
+        pool.take(
+            q2,
+            RequestId(seq),
+            Request::Attach {
+                owner: OwnerId(2),
+                group: GroupId(0),
+            },
+        );
+        while pool.next_completion().is_some() {}
+        let free_before = free[&d_rw].len();
+
+        seq += 1;
+        let import_id = RequestId(seq);
+        pool.take(
+            q2,
+            import_id,
+            Request::Import {
+                owner: OwnerId(2),
+                tables: vec![(0, 0, 1)],
+                lender: Lender {
+                    endpoint: None,
+                    session: 1,
+                    owner: OwnerId(1),
+                },
+                follow,
+                transport: TransportCode(0),
+                trace: 99,
+            },
+        );
+        assert!(
+            drain_started(&mut pool).is_empty(),
+            "paged import must wait for allocator placement before starting"
+        );
+        let mut pending_alloc = None;
+        while let Some(out) = pool.next_asked() {
+            if let PoolOutput::Allocate(q) = out {
+                pending_alloc = Some(q);
+            }
+        }
+        let alloc_question =
+            pending_alloc.expect("paged import must ask allocator for destination page");
+
+        // Detach owner 2 BEFORE the allocator replies to `alloc_question`.
+        seq += 1;
+        let detach_id = RequestId(seq);
+        pool.take(
+            q2,
+            detach_id,
+            Request::Detach {
+                owner: OwnerId(2),
+                after: Vec::new(),
+            },
+        );
+        let mut saw_detach_done = false;
+        while let Some((q, id, c)) = pool.next_completion() {
+            if q == q2 && id == detach_id && c == Completion::Done {
+                saw_detach_done = true;
+            }
+        }
+        assert!(saw_detach_done, "Detach of owner 2 must complete Done");
+        assert!(
+            pool.is_orphaned_import((q2, import_id)),
+            "detached import owner must be classified as orphaned"
+        );
+        assert!(
+            pool.import_work((q2, import_id)).is_none(),
+            "import_work must never return empty destination memory for a detached owner"
+        );
+
+        // Allocator now answers Place for the detached owner's paged import.
+        let page_offset = free.get_mut(&d_rw).unwrap().pop_first().unwrap();
+        crate::machine::Machine::take(&mut pool, alloc_question.answer(vec![Some(page_offset)]));
+        answer_all(&mut pool, &mut free);
+
+        assert!(
+            drain_started(&mut pool).is_empty(),
+            "orphaned paged import (follow={follow}) must never enter outbox.started"
+        );
+        assert!(
+            pool.next_stopped().is_none(),
+            "orphaned paged import (follow={follow}) detached during placing must not emit StopTask"
+        );
+        assert!(
+            pool.next_span().is_none(),
+            "orphaned paged import must not open a dangling trace span"
+        );
+        assert!(
+            !pool.tasks(&[]),
+            "orphaned paged import (follow={follow}) must settle cleanly without leaking tasks"
+        );
+        assert_eq!(
+            free[&d_rw].len(),
+            free_before,
+            "placed destination page must be freed back to the ledger (follow={follow})"
+        );
+
+        let mut completions = Vec::new();
+        while let Some((q, id, c)) = pool.next_completion() {
+            if q == q2 && id == import_id {
+                completions.push(c);
+            }
+        }
+        if follow {
+            assert_eq!(
+                completions,
+                vec![Completion::Followed {
+                    blocks: Vec::new(),
+                    pages: Vec::new(),
+                    done: true,
+                }],
+                "orphaned streaming follow must emit terminal Followed(done=true)"
+            );
+        } else {
+            assert!(
+                completions.is_empty(),
+                "orphaned non-follow import after Detach emits no late Imported completion"
+            );
+        }
+        assert!(pool.check().is_ok());
+    }
+}

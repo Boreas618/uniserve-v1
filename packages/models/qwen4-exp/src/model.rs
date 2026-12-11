@@ -1,10 +1,10 @@
 //! The model: open, declare, next, forward.
 
 use hlse::compute::collective;
-use hlse::context;
+use hlse::context::{self, Slice};
 use layers::nn::{
-    Columns, DraftStep, Embedding, Head, HyperConnection, HyperStreams, Rotary, ngram_context,
-    sample, token_history,
+    Columns, DraftStep, Embedding, Head, HyperConnection, HyperStreams, Rotary, kv_split,
+    ngram_context, sample, token_history,
 };
 use layers::ops::MATRICES;
 use layers::prelude::*;
@@ -62,9 +62,8 @@ pub struct Qwen4Exp {
     /// The sectioned rotation of every step, over the time, row and column coordinates, which
     /// the drafter shares.
     rope: Rotary,
-    /// Bytes of a position of the attention cache.
-    /// The key/value heads this rank keeps of every attention layer.
-    kv_heads: usize,
+    /// The key/value heads slice this rank keeps of every attention layer.
+    kv_heads: Slice,
     /// The tensor split the rank's gated delta layers split their heads over.
     tensor: Split,
     /// The element type of the activations the recurrent contexts keep.
@@ -237,7 +236,12 @@ impl Model for Qwen4Exp {
         // The key/value heads a rank holds: its share, or the one head its consecutive ranks
         // share when the split exceeds them. The gated delta layers' state is the rank's share
         // of their heads; the PLE windows and the rings are every rank's whole.
-        let kv_heads = text.attention.kv_heads(mesh.tensor)?;
+        let kv = kv_split(
+            mesh.tensor,
+            text.attention.num_attention_heads,
+            text.attention.num_key_value_heads,
+        )?;
+        let kv_heads = Slice::of(kv, text.attention.num_key_value_heads);
 
         // The drafter reads the model's embedding and head; it is loaded only when the
         // deployment drafts, its contexts declared whenever the checkpoint carries it.
