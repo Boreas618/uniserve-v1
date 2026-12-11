@@ -229,16 +229,33 @@ pub(super) fn start_peer(
             cancel_modules.cancel(generation, reason);
         })),
         on_disconnect: Some(Arc::new(move |reason| {
+            crate::process::control::host::clear_serving_route();
             disconnect_modules.close(reason);
         })),
     };
-    let upstream = Upstream::serve(
+    let local_devices: std::collections::BTreeMap<platform::DeviceId, GroupId> = workers
+        .iter()
+        .filter_map(|worker| Some((worker.device()?, worker.group())))
+        .collect();
+    crate::process::control::host::publish_serving_route(
+        &route,
+        false,
+        local_devices,
+        std::collections::BTreeSet::new(),
+    );
+    let upstream = match Upstream::serve(
         channel,
         Arc::clone(&route),
         Arc::clone(&liveness),
         operate,
         cancel_hooks,
-    )?;
+    ) {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            crate::process::control::host::clear_serving_route();
+            return Err(error.into());
+        }
+    };
 
     let peer_hosts = hosts.clone();
     let session: Box<dyn FnOnce() -> Result<()> + Send> = Box::new(move || hosts.close());

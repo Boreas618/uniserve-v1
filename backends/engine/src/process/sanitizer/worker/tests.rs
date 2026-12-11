@@ -200,28 +200,32 @@ fn spawn_rank_inherits_isolated_private_scope_stream_scope_and_cancel() {
 fn step_sync_coordinates_multi_rank_rounds_and_aborts_immediately_on_cancel() {
     use std::time::{Duration, Instant};
 
+    use platform::DeviceId;
     use platform::driver_gate::GroupMode;
 
     use crate::process::control::host::CancelSignal;
+    use crate::process::sanitizer::group::Peers;
 
     use super::replay::StepSync;
 
     // 1. 4 ranks complete both GraphSubmit and Eager rounds cleanly without holding driver_gate
     // across step boundaries.
     let cancel = Arc::new(CancelSignal::default());
+    let peers = Arc::new(Peers::alone(Arc::clone(&cancel)));
     let sync = StepSync::new(4, Arc::clone(&cancel));
     std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
+        let handles: Vec<_> = (0..4_i32)
+            .map(|rank| {
                 let sync = Arc::clone(&sync);
+                let peers = Arc::clone(&peers);
                 scope.spawn(move || {
                     for mode in [
                         GroupMode::GraphSubmit,
                         GroupMode::Eager,
                         GroupMode::GraphSubmit,
                     ] {
-                        let permit = sync.enter(mode).expect("all 4 ranks rendezvous cleanly");
-                        drop(permit);
+                        sync.dispatch_step(DeviceId(rank), None, mode, &peers, || Ok(()))
+                            .expect("all 4 ranks rendezvous cleanly");
                     }
                 })
             })
@@ -234,19 +238,27 @@ fn step_sync_coordinates_multi_rank_rounds_and_aborts_immediately_on_cancel() {
     // 2. When 3 of 4 ranks block waiting for rank 3, triggering `CancelSignal` wakes all 3 in
     // milliseconds with a cancellation error.
     let cancel = Arc::new(CancelSignal::default());
+    let peers = Arc::new(Peers::alone(Arc::clone(&cancel)));
     let sync = StepSync::new(4, Arc::clone(&cancel));
     let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let started = Instant::now();
     std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..3)
-            .map(|_| {
+        let handles: Vec<_> = (0..3_i32)
+            .map(|rank| {
                 let sync = Arc::clone(&sync);
+                let peers = Arc::clone(&peers);
                 let arrived = Arc::clone(&arrived);
                 scope.spawn(move || {
                     arrived.fetch_add(1, std::sync::atomic::Ordering::Release);
-                    let err = match sync.enter(GroupMode::Eager) {
+                    let err = match sync.dispatch_step(
+                        DeviceId(rank),
+                        None,
+                        GroupMode::Eager,
+                        &peers,
+                        || Ok(()),
+                    ) {
                         Err(err) => err,
-                        Ok(_) => panic!("cancelled StepSync must abort"),
+                        Ok(()) => panic!("cancelled StepSync must abort"),
                     };
                     assert!(
                         err.to_string().contains("cancelled"),
@@ -555,18 +567,20 @@ fn alone_role_leader_loop_delivers_publish_verify_shutdown_without_spurious_peer
     ));
 }
 
-/// Verifies P0-5: `run_offline_step_sequence` coordinates all ranks across prefix steps and the
-/// target diagnostic step even when some ranks have `comparison = None` (`shadow_peak == 0`, e.g.
-/// asymmetric PP/EP stages) with zero `StepSync` deadlock, and immediately aborts sibling ranks if
-/// any rank fails early.
+/// Verifies P0-5: `run_offline_step_sequence` coordinates all ranks through `StepSync::dispatch_step`
+/// across prefix steps and the target diagnostic step even when some ranks have `comparison = None`
+/// (`shadow_peak == 0`, e.g. asymmetric PP/EP stages) with zero `StepSync` deadlock, and
+/// immediately aborts sibling ranks if any rank fails early.
 #[test]
 fn offline_diagnostic_step_sequence_completes_with_asymmetric_ranks_and_aborts_on_rank_error() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
+    use platform::DeviceId;
     use platform::driver_gate::GroupMode;
 
     use crate::process::control::host::CancelSignal;
+    use crate::process::sanitizer::group::Peers;
 
     use super::candidate::run_offline_step_sequence;
     use super::replay::StepSync;
@@ -575,6 +589,7 @@ fn offline_diagnostic_step_sequence_completes_with_asymmetric_ranks_and_aborts_o
     //    `shadow_peak == 0` (`None`) and still participate in all 2 prefix steps + target step.
     let cancel = Arc::new(CancelSignal::default());
     let sync = StepSync::new(4, Arc::clone(&cancel));
+    let peers = Arc::new(Peers::alone(Arc::clone(&cancel)));
     let prefix_visits = Arc::new(AtomicUsize::new(0));
     let diagnostic_runs = Arc::new(AtomicUsize::new(0));
     let participate_runs = Arc::new(AtomicUsize::new(0));
@@ -585,10 +600,12 @@ fn offline_diagnostic_step_sequence_completes_with_asymmetric_ranks_and_aborts_o
             .map(|rank| {
                 let sync = Arc::clone(&sync);
                 let cancel = Arc::clone(&cancel);
+                let peers = Arc::clone(&peers);
                 let prefix_visits = Arc::clone(&prefix_visits);
                 let diagnostic_runs = Arc::clone(&diagnostic_runs);
                 let participate_runs = Arc::clone(&participate_runs);
                 let comparison = (rank % 2 == 0).then_some(rank);
+                let dev = DeviceId(rank as i32);
                 scope.spawn(move || {
                     let mut unit = ();
                     run_offline_step_sequence(
@@ -597,18 +614,26 @@ fn offline_diagnostic_step_sequence_completes_with_asymmetric_ranks_and_aborts_o
                         comparison,
                         (&sync, &cancel),
                         |(), _step| {
-                            let _permit = sync.enter(GroupMode::Eager)?;
-                            prefix_visits.fetch_add(1, Ordering::Relaxed);
-                            Ok(())
+                            let visits = Arc::clone(&prefix_visits);
+                            sync.dispatch_step(dev, None, GroupMode::Eager, &peers, move || {
+                                visits.fetch_add(1, Ordering::Relaxed);
+                                Ok(())
+                            })
                         },
                         |(), _ctx| {
-                            let _permit = sync.enter(GroupMode::Eager)?;
-                            diagnostic_runs.fetch_add(1, Ordering::Relaxed);
+                            let runs = Arc::clone(&diagnostic_runs);
+                            sync.dispatch_step(dev, None, GroupMode::Eager, &peers, move || {
+                                runs.fetch_add(1, Ordering::Relaxed);
+                                Ok(())
+                            })?;
                             Ok(3_usize)
                         },
                         |()| {
-                            let _permit = sync.enter(GroupMode::Eager)?;
-                            participate_runs.fetch_add(1, Ordering::Relaxed);
+                            let runs = Arc::clone(&participate_runs);
+                            sync.dispatch_step(dev, None, GroupMode::Eager, &peers, move || {
+                                runs.fetch_add(1, Ordering::Relaxed);
+                                Ok(())
+                            })?;
                             Ok(0_usize)
                         },
                     )
@@ -632,12 +657,15 @@ fn offline_diagnostic_step_sequence_completes_with_asymmetric_ranks_and_aborts_o
     //    other 3 ranks wake and return `Err` instead of hanging.
     let cancel = Arc::new(CancelSignal::default());
     let sync = StepSync::new(4, Arc::clone(&cancel));
+    let peers = Arc::new(Peers::alone(Arc::clone(&cancel)));
     let err_started = Instant::now();
     let err_outcomes: Vec<anyhow::Result<usize>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..4_usize)
             .map(|rank| {
                 let sync = Arc::clone(&sync);
                 let cancel = Arc::clone(&cancel);
+                let peers = Arc::clone(&peers);
+                let dev = DeviceId(rank as i32);
                 scope.spawn(move || {
                     let mut unit = ();
                     run_offline_step_sequence(
@@ -649,11 +677,10 @@ fn offline_diagnostic_step_sequence_completes_with_asymmetric_ranks_and_aborts_o
                             if rank == 1 {
                                 anyhow::bail!("simulated diagnostic region OOM on rank 1");
                             }
-                            let _permit = sync.enter(GroupMode::Eager)?;
-                            Ok(())
+                            sync.dispatch_step(dev, None, GroupMode::Eager, &peers, || Ok(()))
                         },
                         |(), ()| {
-                            let _permit = sync.enter(GroupMode::Eager)?;
+                            sync.dispatch_step(dev, None, GroupMode::Eager, &peers, || Ok(()))?;
                             Ok(1)
                         },
                         |()| Ok(0),
@@ -669,4 +696,347 @@ fn offline_diagnostic_step_sequence_completes_with_asymmetric_ranks_and_aborts_o
         err_started.elapsed()
     );
     assert!(err_outcomes.iter().all(Result::is_err));
+}
+
+#[test]
+fn sanitizer_attention_workspace_bytes_enforces_one_wave_split_kv_floor_for_small_slots() {
+    use crate::storage::context::{ContextLayout, StateField};
+    use crate::storage::pool::CacheLayout;
+    use tensor::DType;
+
+    const MIB: u64 = 1024 * 1024;
+    const GRANULARITY: u64 = 2 * MIB;
+    const SERVING_WORKSPACE: u64 = 512 * MIB;
+    const GB200_SMS: u32 = 148;
+
+    // 1. `max_attention_head_dim` extracts 2-D KV `[heads, head_dim]` dimensions and ignores
+    //    1-D non-attention appended fields (`image` features [4096], `index_keys` [128]).
+    let kv_ctx = ContextLayout::appended_planes(
+        "kv",
+        (0, 0),
+        4,
+        vec![
+            StateField {
+                name: "keys".to_owned(),
+                dtype: DType::BF16,
+                dims: vec![1, 256],
+            },
+            StateField {
+                name: "values".to_owned(),
+                dtype: DType::BF16,
+                dims: vec![1, 256],
+            },
+            StateField {
+                name: "index_keys".to_owned(),
+                dtype: DType::BF16,
+                dims: vec![128],
+            },
+        ],
+    );
+    let image_ctx = ContextLayout::appended_planes(
+        "image",
+        (0, 0),
+        1,
+        vec![StateField {
+            name: "features".to_owned(),
+            dtype: DType::BF16,
+            dims: vec![4096],
+        }],
+    );
+    let layout = CacheLayout::new(&[kv_ctx, image_ctx], 64, DType::BF16).unwrap();
+    assert_eq!(super::memory::max_attention_head_dim(&layout), 256);
+
+    // 2. Regression for `#2261` Defect 1 (`rows = 1, slots = 2`, `serving_slots = 128`):
+    //    proportional scaling alone gave 8 MiB, under-allocating GB200 1-wave trtllm-gen
+    //    GmemReduction scratch (64 KiB + 148 * 128 * (8 + 256 * 2) = 9,916,416 B).
+    let qwen36_small = super::memory::sanitizer_attention_workspace_bytes(
+        SERVING_WORKSPACE,
+        128,
+        2,
+        GRANULARITY,
+        GB200_SMS,
+        256,
+    );
+    assert_eq!(qwen36_small, 10 * MIB);
+    assert!(qwen36_small >= (64 << 10) + 148 * 128 * (8 + 256 * 2));
+
+    // 3. Larger head_dim (512, MLA) raises the 1-wave floor proportionally (20 MiB aligned).
+    let mla_small = super::memory::sanitizer_attention_workspace_bytes(
+        SERVING_WORKSPACE,
+        128,
+        2,
+        GRANULARITY,
+        GB200_SMS,
+        512,
+    );
+    assert_eq!(mla_small, 20 * MIB);
+    assert!(mla_small >= (64 << 10) + 148 * 128 * (8 + 512 * 2));
+
+    // 4. Standard head_dim = 128 keeps proportional 8 MiB when serving_slots = 128 (> 6 MiB floor),
+    //    and enforces the exact 6 MiB 1-wave floor when proportional scaling drops below it (4 MiB).
+    let d128_prop = super::memory::sanitizer_attention_workspace_bytes(
+        SERVING_WORKSPACE,
+        128,
+        2,
+        GRANULARITY,
+        GB200_SMS,
+        128,
+    );
+    assert_eq!(d128_prop, 8 * MIB);
+    let d128_floor = super::memory::sanitizer_attention_workspace_bytes(
+        SERVING_WORKSPACE,
+        256,
+        2,
+        GRANULARITY,
+        GB200_SMS,
+        128,
+    );
+    assert_eq!(d128_floor, 6 * MIB);
+    assert!(d128_floor >= (64 << 10) + 148 * 128 * (8 + 128 * 2));
+
+    // 5. Large replay slots still scale proportionally above the floor and cap at serving's limit.
+    let qwen36_wide = super::memory::sanitizer_attention_workspace_bytes(
+        SERVING_WORKSPACE,
+        128,
+        32,
+        GRANULARITY,
+        GB200_SMS,
+        256,
+    );
+    assert_eq!(qwen36_wide, 128 * MIB);
+    assert_eq!(
+        super::memory::sanitizer_attention_workspace_bytes(
+            SERVING_WORKSPACE,
+            128,
+            256,
+            GRANULARITY,
+            GB200_SMS,
+            256,
+        ),
+        SERVING_WORKSPACE
+    );
+    assert_eq!(
+        super::memory::sanitizer_attention_workspace_bytes(0, 128, 2, GRANULARITY, GB200_SMS, 256),
+        0
+    );
+}
+
+#[test]
+fn step_sync_dispatch_step_partial_overlap_and_single_gpu_direct_bypass() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use platform::DeviceId;
+    use platform::driver_gate::GroupMode;
+    use storage::runtime::GroupId;
+
+    use crate::executor::Route;
+    use crate::process::control::host::{
+        ActiveEpochs, CancelSignal, EpochContext, PrefixCompatibility,
+    };
+    use crate::process::control::sanitizer_slot::SanitizerSlotRegistry;
+    use crate::process::sanitizer::group::Peers;
+    use crate::runner::graphs::Graphs;
+    use crate::runner::{Forward, HostForward, Runner};
+    use crate::storage::pool::PageTable;
+    use crate::worker::{Watermark, Worker};
+
+    use super::replay::StepSync;
+
+    struct NoopRunner {
+        functions: Vec<String>,
+        graphs: Graphs,
+    }
+    impl Forward for NoopRunner {
+        fn buckets(&self) -> Vec<crate::runner::buckets::Bucket> {
+            Vec::new()
+        }
+        fn forward(
+            &self,
+            _: &crate::runner::buckets::Bucket,
+        ) -> crate::worker::Result<Vec<tensor::Tensor>> {
+            Err(crate::worker::Error::Unsupported("noop".into()))
+        }
+        fn idle_inputs(
+            &self,
+            _: &crate::runner::buckets::Bucket,
+            _: &mut [u8],
+        ) -> crate::worker::Result<()> {
+            Ok(())
+        }
+        fn graphs(&self) -> &Graphs {
+            &self.graphs
+        }
+        fn packages(&self) -> Arc<dyn ops::Packages> {
+            crate::runner::graphs::tests::packages()
+        }
+    }
+    impl Runner for NoopRunner {
+        fn functions(&self) -> &[String] {
+            &self.functions
+        }
+        fn capturer(&self, graphs: Graphs) -> crate::worker::Result<Box<dyn Forward>> {
+            Ok(Box::new(HostForward::new(
+                graphs,
+                crate::runner::graphs::tests::packages(),
+            )))
+        }
+        fn prepare_inputs(
+            &mut self,
+            batch: &crate::batch::ScheduleOutput,
+            _: &PageTable,
+        ) -> crate::worker::Result<crate::runner::buckets::Bucket> {
+            Ok(crate::runner::buckets::Bucket::decode(
+                batch.shape.rows,
+                batch.shape.mode.is_greedy(),
+            ))
+        }
+        fn start(
+            &mut self,
+            _: &Arc<crate::batch::ScheduleOutput>,
+            _: &PageTable,
+            _: &mut Option<platform::Event<platform::Pending>>,
+            _: crate::error::Waker,
+        ) -> crate::worker::Result<bool> {
+            Ok(false)
+        }
+        fn execute(
+            &mut self,
+            _: &crate::batch::ScheduleOutput,
+            _: &PageTable,
+        ) -> crate::worker::Result<platform::Event<platform::Completed, crate::batch::BatchOutput>>
+        {
+            Ok(platform::Event::pending(
+                crate::batch::BatchOutput::default(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .wait()?)
+        }
+    }
+
+    fn spawn_worker(group: GroupId, wm: Arc<Watermark>, rank: usize, dev: DeviceId) -> Arc<Worker> {
+        let kernels = Arc::new(crate::modules::kernels::meta_generation(1));
+        let runner = NoopRunner {
+            functions: vec!["decode".to_owned()],
+            graphs: Graphs::meta(Arc::clone(&kernels), 0),
+        };
+        let worker = Arc::new(
+            Worker::spawn(
+                None,
+                vec![Box::new(runner)],
+                Arc::clone(&kernels),
+                PageTable::new(group, &[(0, 8)], &[0]),
+                wm,
+                rank,
+            )
+            .expect("spawn noop worker"),
+        );
+        worker.set_slot_device(dev);
+        worker
+    }
+
+    let active_epochs = Arc::new(ActiveEpochs::default());
+    let slots = Arc::new(SanitizerSlotRegistry::default());
+    let mut ctx = EpochContext::default();
+    ctx.active_epochs = Some(Arc::clone(&active_epochs));
+    ctx.sanitizer_slots = Some(Arc::clone(&slots));
+
+    // Serving route covers dev 10 and dev 11 (2 overlapping GPUs). Sanitizer spans dev 10, 11, 12
+    // (partial overlap: dev 12 is idle -> RunDirect while dev 10 & 11 run on serving workers!).
+    let group = GroupId(1);
+    let wm = Watermark::new(group, 2, Vec::new());
+    let w0 = spawn_worker(group, Arc::clone(&wm), 0, DeviceId(10));
+    let w1 = spawn_worker(group, Arc::clone(&wm), 1, DeviceId(11));
+    let route = Arc::new(Route::new(vec![wm], vec![w0, w1], Vec::new()).unwrap());
+
+    let epoch_key = ("dep".to_owned(), 1_u64, 1_u64);
+    active_epochs.register(
+        epoch_key.clone(),
+        PrefixCompatibility::of(&testkit::serving::launch().engine_config),
+    );
+    active_epochs.publish_route(
+        &epoch_key,
+        &route,
+        true,
+        BTreeMap::from([(DeviceId(10), group), (DeviceId(11), group)]),
+        BTreeSet::new(),
+    );
+
+    let cancel = Arc::new(CancelSignal::default());
+    let peers = Arc::new(Peers::alone(Arc::clone(&cancel)));
+    let sync = StepSync::new(3, Arc::clone(&cancel));
+    let executed_on_worker = Arc::new(AtomicUsize::new(0));
+    let executed_direct = Arc::new(AtomicUsize::new(0));
+
+    let devices = [DeviceId(10), DeviceId(11), DeviceId(12)];
+    let results: Vec<anyhow::Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = devices
+            .into_iter()
+            .map(|dev| {
+                let ctx = ctx.clone();
+                let sync = Arc::clone(&sync);
+                let peers = Arc::clone(&peers);
+                let on_worker = Arc::clone(&executed_on_worker);
+                let on_direct = Arc::clone(&executed_direct);
+                scope.spawn(move || {
+                    let _entered = ctx.enter();
+                    let rank_thread = std::thread::current().id();
+                    sync.dispatch_step(dev, None, GroupMode::GraphSubmit, &peers, move || {
+                        if std::thread::current().id() == rank_thread {
+                            on_direct.fetch_add(1, Ordering::AcqRel);
+                        } else {
+                            on_worker.fetch_add(1, Ordering::AcqRel);
+                        }
+                        Ok(())
+                    })
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for res in results {
+        res.expect("partial-overlap dispatch_step must succeed");
+    }
+    assert_eq!(
+        executed_on_worker.load(Ordering::Acquire),
+        2,
+        "2 overlapping GPUs must execute inside serving worker threads via SanitizerSlot"
+    );
+    assert_eq!(
+        executed_direct.load(Ordering::Acquire),
+        1,
+        "idle non-overlapping GPU must take SlotWaitOutcome::RunDirect on its sanitizer thread"
+    );
+
+    // Overlap <= 1 GPU (after clearing serving route): bypasses SanitizerSlot and executes direct.
+    let closed_id = active_epochs.clear_route(&epoch_key).unwrap();
+    slots.note_serving_route_closed(closed_id);
+    let direct_only = Arc::new(AtomicUsize::new(0));
+    let sync2 = StepSync::new(2, Arc::clone(&cancel));
+    let direct_results: Vec<anyhow::Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = [DeviceId(10), DeviceId(11)]
+            .into_iter()
+            .map(|dev| {
+                let ctx = ctx.clone();
+                let sync2 = Arc::clone(&sync2);
+                let peers = Arc::clone(&peers);
+                let direct_only = Arc::clone(&direct_only);
+                scope.spawn(move || {
+                    let _entered = ctx.enter();
+                    let rank_thread = std::thread::current().id();
+                    sync2.dispatch_step(dev, None, GroupMode::GraphSubmit, &peers, move || {
+                        assert_eq!(std::thread::current().id(), rank_thread);
+                        direct_only.fetch_add(1, Ordering::AcqRel);
+                        Ok(())
+                    })
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for res in direct_results {
+        res.expect("0-overlap dispatch_step must run directly");
+    }
+    assert_eq!(direct_only.load(Ordering::Acquire), 2);
 }

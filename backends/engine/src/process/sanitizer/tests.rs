@@ -50,6 +50,7 @@ fn test_shape(decode_rows: u32) -> ReplayShape {
         max_prefill_chunk: 64,
         vocabulary: 16,
         expert_union: false,
+        serving_buckets: Vec::new(),
     }
 }
 
@@ -979,6 +980,7 @@ fn half_batches_preserve_original_poison_pool_slots_for_asymmetric_lengths() {
         max_prefill_chunk: 512,
         vocabulary: 1024,
         expert_union: false,
+        serving_buckets: Vec::new(),
     };
     let short_prefix: Vec<u32> = (1..=39).collect();
     let long_prefix: Vec<u32> = (100..313).collect();
@@ -1776,6 +1778,7 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
         max_prefill_chunk: 512,
         vocabulary: 32,
         expert_union: false,
+        serving_buckets: Vec::new(),
     };
 
     let make_long_decode_row = |req_id: u64, prefix_len: usize| -> ReplayRow {
@@ -2109,6 +2112,7 @@ fn offline_diagnostic_bytes_fit_within_budget_via_compact_poison_guards() {
         max_prefill_chunk: 512,
         vocabulary: 32,
         expert_union: false,
+        serving_buckets: Vec::new(),
     };
 
     // 16-row short real prefill batch reproducing TP1 under 2 GiB where dense per-slot bystander
@@ -2561,6 +2565,7 @@ fn select_fitting_batch_prefers_lighter_dense_batch_over_heavier_compact_batch()
         max_prefill_chunk: 512,
         vocabulary: 32,
         expert_union: false,
+        serving_buckets: Vec::new(),
     };
     let unit = crate::storage::pool::layout::MAX_ALIGN;
 
@@ -2672,6 +2677,7 @@ fn expert_union_replay_plan_and_candidate_buckets_stamp_exact_per_step_capacity(
         max_prefill_chunk: 512,
         vocabulary: 32,
         expert_union: true,
+        serving_buckets: Vec::new(),
     };
     let batch = ReplayBatch {
         seq: 700,
@@ -3998,4 +4004,108 @@ fn hold_never_stalls_behind_pre_publish_blocked_on_active_run_lock() {
     );
     assert!(service::lock(&sanitizer.core).machine.is_held());
     sanitizer.close();
+}
+
+#[test]
+fn replay_plan_aligns_buckets_to_serving_tiers_preserving_chunk_cap_and_b2_reassembly() {
+    use crate::batch::StepMode;
+    use crate::runner::buckets::Bucket;
+
+    let serving_buckets = vec![
+        Bucket::step("step", StepMode::DECODE_GREEDY, 1, 1),
+        Bucket::step("step", StepMode::DECODE_GREEDY, 2, 2),
+        Bucket::step("step", StepMode::DECODE_GREEDY, 4, 4),
+        Bucket::step("step", StepMode::DECODE_GREEDY, 8, 8),
+        Bucket::step("step", StepMode::DECODE_GREEDY, 1, 4),
+        Bucket::step("step", StepMode::DECODE_GREEDY, 2, 8),
+        Bucket::step("step", StepMode::DECODE_GREEDY, 4, 16),
+        Bucket::step("step", StepMode::DECODE_GREEDY, 8, 32),
+        Bucket::step("step", StepMode::PREFILL_GREEDY, 16, 16),
+        Bucket::step("step", StepMode::PREFILL_GREEDY, 32, 32),
+        Bucket::step("step", StepMode::PREFILL_GREEDY, 64, 64),
+        Bucket::step("step", StepMode::PREFILL_GREEDY, 64, 128),
+        Bucket::step("step", StepMode::PREFILL_GREEDY, 64, 256),
+    ];
+
+    let shape = ReplayShape {
+        max_model_len: 4096,
+        prefill: std::borrow::Cow::Borrowed("step"),
+        decode: std::borrow::Cow::Borrowed("step"),
+        decode_rows: 8,
+        drafts: 0,
+        max_prefill_chunk: 64,
+        vocabulary: 32,
+        expert_union: false,
+        serving_buckets: serving_buckets.clone(),
+    };
+
+    // 3-row stride-1 batch: raw decode would be (3 rows, 3 tokens); alignment must snap to the
+    // exact same-stride serving tier (4 rows, 4 tokens) — never mis-snapping to stride-4 (4, 16) —
+    // and prefill chunks snap to serving tiers <= max_prefill_chunk (64) while preserving B/2.
+    let batch = sample_multi_row_batch(77, 3);
+    let plan = CalibratedPlan::build(&batch, &shape, 16).expect("serving-aligned plan builds");
+    assert!(
+        plan.all_buckets
+            .contains(&Bucket::step("step", StepMode::DECODE_GREEDY, 4, 4)),
+        "3-row stride-1 decode must align to serving tier (4, 4), got {:?}",
+        plan.all_buckets
+    );
+    assert!(
+        !plan
+            .all_buckets
+            .contains(&Bucket::step("step", StepMode::DECODE_GREEDY, 4, 16)),
+        "stride-1 decode must never align to a stride-4 speculative tier"
+    );
+
+    for bucket in &plan.all_buckets {
+        assert!(
+            serving_buckets.contains(bucket),
+            "every sanitizer replay bucket must match a serving tier so kernels/cubins stay cached, got {bucket:?}"
+        );
+        if matches!(
+            bucket.mode,
+            StepMode::PREFILL_GREEDY | StepMode::PREFILL_SCORED
+        ) {
+            assert!(
+                bucket.tokens <= shape.max_prefill_chunk,
+                "prefill bucket {bucket:?} must stay bounded by max_prefill_chunk={}",
+                shape.max_prefill_chunk
+            );
+        }
+    }
+
+    // Scored decode steps preserve active row counts (`<= bucket.rows`) and exact B/2 parity.
+    assert!(plan.full.scored_step_count() >= 1);
+    assert_eq!(plan.halves.len(), 2, "3-row batch produces 2 B/2 halves");
+    let (half_a, half_b) = (&plan.halves[0], &plan.halves[1]);
+    assert_eq!(
+        half_a.scored_step_count(),
+        plan.full.scored_step_count(),
+        "half A must preserve exact scored step count"
+    );
+    assert_eq!(
+        half_b.scored_step_count(),
+        plan.full.scored_step_count(),
+        "half B must preserve exact scored step count"
+    );
+    let active_full: usize = plan
+        .full
+        .steps
+        .iter()
+        .filter(|s| s.scored)
+        .map(|s| s.columns.slots.len())
+        .sum();
+    let active_halves: usize = half_a
+        .steps
+        .iter()
+        .filter(|s| s.scored)
+        .map(|s| s.columns.slots.len())
+        .sum::<usize>()
+        + half_b
+            .steps
+            .iter()
+            .filter(|s| s.scored)
+            .map(|s| s.columns.slots.len())
+            .sum::<usize>();
+    assert_eq!(active_full, active_halves);
 }

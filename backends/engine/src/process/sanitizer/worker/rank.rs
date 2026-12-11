@@ -103,9 +103,11 @@ pub(super) struct GoldenRank {
     /// Exact-sized activation region for `GoldenRef`'s runner (zero headroom).
     pub(super) region: Arc<Storage>,
     pub(super) region_bytes: usize,
-    /// Pinned Gen 0 model, runner, kernels, launch keys, and weight load order.
+    /// Pinned Gen 0 model, runner (behind `Arc<Mutex<_>>` so rare eager/diagnostic steps can
+    /// dispatch through `'static + Send` `SanitizerSlotAction` closures with zero contention),
+    /// kernels, launch keys, and weight load order.
     pub(super) model: Arc<PackageModel>,
-    pub(super) runner: step::ModelRunner,
+    pub(super) runner: Arc<Mutex<step::ModelRunner>>,
     pub(super) kernels: Arc<ops::Generation>,
     pub(super) keys: BTreeSet<ops::LaunchRecord>,
     pub(super) golden_weights: Vec<(weights::WeightKey, bool)>,
@@ -457,7 +459,7 @@ pub(super) fn init_golden_ranks(
                         region: memory.region,
                         region_bytes: memory.region_bytes,
                         model: Arc::clone(&text.model),
-                        runner,
+                        runner: Arc::new(Mutex::new(runner)),
                         kernels: Arc::clone(&rank.kernels),
                         keys: rank.keys.clone(),
                         golden_weights: rank.weights.clone(),
@@ -499,9 +501,9 @@ pub(super) fn init_golden_ranks(
             })
             .collect();
         run_rank_tasks(items, "init-abort", |(loaded_rank, rank)| match rank {
-            Some(mut rank) => {
+            Some(rank) => {
                 let _ = rank.stream.synchronize();
-                let member = rank.runner.leave_union();
+                let member = service::lock(&rank.runner).leave_union();
                 drop(rank.runner);
                 drop(rank.model);
                 drop(rank.cache);
@@ -545,11 +547,14 @@ pub(super) fn reclaim_oversized_ranks(
         .zip(meta_caches.iter().zip(base_model_runners.iter()))
         .collect();
     run_rank_tasks(items, "reclaim", |(pair, bases)| {
-        let (mut rank, loaded_rank) = pair;
+        let (rank, loaded_rank) = pair;
         let (meta_cache, base_mr) = bases;
         let _ = rank.stream.synchronize();
-        Forward::graphs(&rank.runner).clear_shadow_graphs();
-        let member = rank.runner.leave_union();
+        let member = {
+            let mut runner = service::lock(&rank.runner);
+            Forward::graphs(&*runner).clear_shadow_graphs();
+            runner.leave_union()
+        };
         drop(rank.runner);
         drop(rank.cache);
         drop(rank.region);
@@ -580,9 +585,13 @@ pub(super) fn teardown_ranks(
         if !poisoned {
             let _ = rank.stream.synchronize();
         }
-        Forward::graphs(&rank.runner).clear_shadow_graphs();
-        let member = rank.runner.leave_union();
-        let groups = rank.runner.groups();
+        let (member, groups) = {
+            let mut runner = service::lock(&rank.runner);
+            Forward::graphs(&*runner).clear_shadow_graphs();
+            let member = runner.leave_union();
+            let groups = runner.groups();
+            (member, groups)
+        };
 
         // Drop runner, model, cache, and activation region before destroying communicators so
         // every tensor/graph lease is gone first.

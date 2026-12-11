@@ -729,6 +729,10 @@ impl Thread {
                 self.rollback(number)?;
                 Ok(done)
             }
+            Job::SanitizerSlot(mut ticket) => {
+                self.sanitizer_slot(&mut ticket)?;
+                Ok(done)
+            }
             Job::Control {
                 operation, quiesce, ..
             } => {
@@ -745,6 +749,53 @@ impl Thread {
                 Ok(done)
             }
         }
+    }
+
+    /// Executes a hardware-ordered [`Job::SanitizerSlot`] between adjacent serving batches.
+    ///
+    /// Phase 1 performs a `< 1us` non-blocking readiness check in `SanitizerSlotRegistry` (never
+    /// waiting on any sanitizer CPU/IO thread) and awaits the cluster-wide prepare gate. On
+    /// [`super::PrepareOutcome::Proceed`], Phase 2 fences every serving stream on this worker into
+    /// the sanitizer stream, runs the pre-staged GPU launch (`cuGraphLaunch` or eager fallback),
+    /// records `E_post` strictly before enqueueing `H_r.wait_event(E_post)`, and immediately
+    /// resumes serving subsequent batches with zero `stream.synchronize()`.
+    fn sanitizer_slot(&mut self, ticket: &mut super::SanitizerSlotTicket) -> Result<()> {
+        let Some(prepare) = ticket.prepare.take() else {
+            return Ok(());
+        };
+        let slots = ticket
+            .registry()
+            .cloned()
+            .or_else(crate::process::control::host::current_sanitizer_slots);
+        let Some(slots) = slots else {
+            prepare.fail("no sanitizer slot registry bound to serving worker".to_owned());
+            return Ok(());
+        };
+        if !slots.is_ready(ticket.device, ticket.token, ticket.route_id) {
+            prepare.fail(format!(
+                "sanitizer slot {} not ready on {} for route {}",
+                ticket.token, ticket.device, ticket.route_id
+            ));
+            return Ok(());
+        }
+        let gate = prepare.report_prepared();
+        if let super::PrepareOutcome::Abort(_) = self.queue.wait_prepare(&gate) {
+            // Leaving `ticket.executed == false` triggers `note_serving_declined` on drop so any
+            // already-committed cross-host step hands off directly to the sanitizer rank thread.
+            return Ok(());
+        }
+        let serving_streams: Vec<platform::Stream> = self
+            .runners
+            .iter()
+            .filter_map(|runner| runner.graphs().serving_stream())
+            .collect();
+        ticket.mark_executed();
+        slots.execute_on_serving_worker(
+            ticket.device,
+            ticket.token,
+            ticket.route_id,
+            &serving_streams,
+        )
     }
 
     /// Applies `requests` to the tables and stamps each with the number of the last job the rank

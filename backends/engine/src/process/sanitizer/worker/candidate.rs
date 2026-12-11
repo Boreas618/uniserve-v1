@@ -38,7 +38,7 @@ struct Opened {
 
 pub(super) type Replacement = (
     Arc<PackageModel>,
-    step::ModelRunner,
+    Arc<Mutex<step::ModelRunner>>,
     Option<(Arc<Storage>, usize)>,
     Vec<(weights::WeightKey, bool)>,
 );
@@ -341,8 +341,7 @@ fn remodel_rank(
         Arc::new(crate::modules::kernels::generation(generation).with_sources(Arc::clone(sources)));
     let width = stated.num_draft_tokens.saturating_add(1);
     rank.watch.phase("profiling candidate model");
-    let profile = rank
-        .runner
+    let profile = service::lock(&rank.runner)
         .profile_shadow_model(&opened.model, &unserved, buckets, width)
         .map_err(|error| Failure::clean(format!("profiling candidate model: {error}")))?;
     let mut keys = profile.keys.clone();
@@ -407,8 +406,7 @@ fn remodel_rank(
         }
     };
     rank.watch.phase("opening candidate runner");
-    let runner = rank
-        .runner
+    let runner = service::lock(&rank.runner)
         .remodel_shadow(
             &opened.model,
             Arc::clone(&kernels),
@@ -449,7 +447,7 @@ fn remodel_rank(
         kernels,
         changed,
         kernel_entries,
-        replacement: Some((opened.model, *runner, region, order)),
+        replacement: Some((opened.model, Arc::new(Mutex::new(*runner)), region, order)),
         opens: opened.opens,
     })
 }
@@ -538,7 +536,7 @@ pub(super) fn release_candidates(
     for (rank, candidate) in ranks.iter().zip(candidates) {
         let gen_number = candidate.kernels.number();
         if candidate.replacement.is_none() {
-            Forward::graphs(&rank.runner).evict_shadow_generation(gen_number);
+            Forward::graphs(&*service::lock(&rank.runner)).evict_shadow_generation(gen_number);
         }
         let had_region = release_candidate_replacement(candidate.replacement, |order| {
             forget_weights(rank, weights_beside(&order, &rank.golden_weights))
@@ -667,7 +665,7 @@ pub(super) fn compare_operators_offline(
                         return Ok(());
                     }
                     rank.watch.phase("loading offline diagnostic kernels");
-                    let layouts = Forward::graphs(&rank.runner).written_layouts();
+                    let layouts = Forward::graphs(&*service::lock(&rank.runner)).written_layouts();
                     let keys: BTreeSet<ops::LaunchRecord> = ops::comparison::profile_difference(
                         Arc::clone(&rank.kernels),
                         rank.model.packages(),
@@ -725,11 +723,11 @@ pub(super) fn compare_operators_offline(
             .iter()
             .zip(staged.candidates.iter())
             .any(|(rank, candidate)| {
-                let target_graphs = match candidate.replacement.as_ref() {
-                    Some((_, runner, _, _)) => Forward::graphs(runner),
-                    None => Forward::graphs(&rank.runner),
+                let runner = match candidate.replacement.as_ref() {
+                    Some((_, runner, _, _)) => service::lock(runner),
+                    None => service::lock(&rank.runner),
                 };
-                target_graphs.shadow_peak(std::slice::from_ref(target_bucket)) > 0
+                Forward::graphs(&*runner).shadow_peak(std::slice::from_ref(target_bucket)) > 0
             });
     let any_has_comparison =
         peers.agree(local_has_comparison, |parts| parts.into_iter().any(|v| v))?;
@@ -755,7 +753,7 @@ pub(super) fn compare_operators_offline(
                         plan,
                         (step, slots),
                         memory_limit,
-                        (&sync, &cancel),
+                        (&sync, &cancel, peers),
                     )
                 })
             })
@@ -855,7 +853,7 @@ fn compare_rank_offline(
     plan: &ReplayPlan,
     (step, slots): (usize, &[u32]),
     memory_limit: u64,
-    (sync, cancel): (&StepSync, &CancelSignal),
+    (sync, cancel, peers): (&StepSync, &CancelSignal, &Peers),
 ) -> Result<ops::Compared> {
     if cancel.is_cancelled() {
         bail!("sanitizer offline diagnostic cancelled");
@@ -864,18 +862,20 @@ fn compare_rank_offline(
     // immediately aborts `StepSync` for sibling ranks instead of leaving them waiting.
     let alloc_guard =
         StepSyncGuard::new(sync, "sanitizer rank failed preparing offline diagnostic");
-    let target_graphs = match candidate.replacement.as_ref() {
-        Some((_, runner, _, _)) => Forward::graphs(runner),
-        None => Forward::graphs(&rank.runner),
-    };
     let target_bucket = &plan.buckets[plan.steps[step].bucket];
-    let comparison_region = sanitizer_comparison(
-        rank.device,
-        rank.client.as_deref(),
-        target_graphs,
-        std::slice::from_ref(target_bucket),
-        memory_limit,
-    )?;
+    let comparison_region = {
+        let runner = match candidate.replacement.as_ref() {
+            Some((_, runner, _, _)) => service::lock(runner),
+            None => service::lock(&rank.runner),
+        };
+        sanitizer_comparison(
+            rank.device,
+            rank.client.as_deref(),
+            Forward::graphs(&*runner),
+            std::slice::from_ref(target_bucket),
+            memory_limit,
+        )?
+    };
 
     let (comparison_storage, prior_outside) = match comparison_region {
         Some((storage, _, prior)) => (Some(storage), Some(prior)),
@@ -895,8 +895,7 @@ fn compare_rank_offline(
             .collect();
         service::lock(&rank.cache).poison_arena(&rank.stream, POISON_WORD, &active_runs)?;
         reset_region(&rank.region, &rank.stream)?;
-        rank.runner
-            .start_probe_slots(&plan.steps[0].columns, slots)?;
+        service::lock(&rank.runner).start_probe_slots(&plan.steps[0].columns, slots)?;
 
         // Transfer guard responsibility to `run_offline_step_sequence` right after setup succeeds.
         alloc_guard.finish();
@@ -913,30 +912,50 @@ fn compare_rank_offline(
                     earlier.label
                 ));
                 let bucket = &plan.buckets[earlier.bucket];
-                if !earlier.force_before.is_empty() {
-                    let updates: Vec<(u32, &[u32])> = earlier
-                        .force_before
-                        .iter()
-                        .map(|(slot, futures)| (*slot, futures.as_slice()))
-                        .collect();
-                    rank.runner.set_probe_futures_batch(&updates)?;
-                }
-                rank.runner.prepare_shadow_exchange(bucket)?;
-                let graphs = Forward::graphs(&rank.runner);
-                graphs.run_shadow_eager(
-                    &rank.runner,
-                    bucket,
-                    (Arc::clone(&rank.kernels), Arc::clone(&rank.watch) as _),
-                    |block| {
-                        rank.runner
-                            .probe_inputs(bucket, &earlier.columns, &rank.tables, block)
-                    },
-                    |_| {
-                        let _permit = sync.enter(GroupMode::Eager).map_err(|error| {
-                            crate::error::Error::Invariant(format!("{error:#}"))
-                        })?;
-                        rank.runner.shadow_forward(bucket).map(drop)
-                    },
+                let prep = {
+                    let mut runner = service::lock(&rank.runner);
+                    if !earlier.force_before.is_empty() {
+                        let updates: Vec<(u32, &[u32])> = earlier
+                            .force_before
+                            .iter()
+                            .map(|(slot, futures)| (*slot, futures.as_slice()))
+                            .collect();
+                        runner.set_probe_futures_batch(&updates)?;
+                    }
+                    runner.prepare_shadow_exchange(bucket)?;
+                    Forward::graphs(&*runner).begin_shadow_step(
+                        &*runner,
+                        bucket,
+                        Arc::clone(&rank.kernels),
+                        |block| runner.probe_inputs(bucket, &earlier.columns, &rank.tables, block),
+                    )?
+                };
+                let launch_stream = prep.stream().clone();
+                let runner_arc = Arc::clone(&rank.runner);
+                let watch = Arc::clone(&rank.watch);
+                let bucket_owned = bucket.clone();
+                let launch_result = sync
+                    .dispatch_step(
+                        rank.device,
+                        Some(launch_stream),
+                        GroupMode::Eager,
+                        peers,
+                        move || {
+                            let runner = service::lock(&runner_arc);
+                            Forward::graphs(&*runner).execute_shadow_eager_body(
+                                &*runner,
+                                watch as _,
+                                |_| runner.shadow_forward(&bucket_owned).map(drop),
+                            )
+                        },
+                    )
+                    .map_err(|error| crate::error::Error::Invariant(format!("{error:#}")));
+                let runner = service::lock(&rank.runner);
+                Forward::graphs(&*runner).finish_shadow_step(
+                    &*runner,
+                    prep,
+                    launch_result,
+                    |_| Ok(()),
                 )?;
                 Ok(())
             },
@@ -948,37 +967,64 @@ fn compare_rank_offline(
                 }
                 rank.watch
                     .step(format!("diagnostic step {step} ({})", target.label));
-                rank.runner.prepare_shadow_exchange(bucket)?;
-                let runner = match candidate.replacement.as_mut() {
+                service::lock(&rank.runner).prepare_shadow_exchange(bucket)?;
+                let runner_arc = match candidate.replacement.as_ref() {
                     Some((_, runner, region, _)) => {
                         if let Some((region, _)) = region {
                             reset_region(region, &rank.stream)?;
                         }
-                        runner
+                        Arc::clone(runner)
                     }
-                    None => &mut rank.runner,
+                    None => Arc::clone(&rank.runner),
                 };
-                if !target.force_before.is_empty() {
-                    let updates: Vec<(u32, &[u32])> = target
-                        .force_before
-                        .iter()
-                        .map(|(slot, futures)| (*slot, futures.as_slice()))
-                        .collect();
-                    runner.set_probe_futures_batch(&updates)?;
-                }
-                let graphs = Forward::graphs(runner);
-                let compared = graphs.run_shadow_diagnostic(
-                    runner,
-                    bucket,
-                    (Arc::clone(&rank.kernels), Arc::clone(&candidate.kernels)),
+                ops::comparison::lock(&comparison).begin(
+                    candidate.changed.clone(),
+                    Arc::clone(&rank.kernels),
                     rank.model.packages(),
-                    &candidate.changed,
-                    &comparison,
-                    |block| runner.probe_inputs(bucket, &target.columns, &rank.tables, block),
-                    || {
-                        sync.enter(GroupMode::Eager)
-                            .map_err(|error| crate::error::Error::Invariant(format!("{error:#}")))
-                    },
+                );
+                let prep = {
+                    let runner = service::lock(&runner_arc);
+                    if !target.force_before.is_empty() {
+                        let updates: Vec<(u32, &[u32])> = target
+                            .force_before
+                            .iter()
+                            .map(|(slot, futures)| (*slot, futures.as_slice()))
+                            .collect();
+                        runner.set_probe_futures_batch(&updates)?;
+                    }
+                    Forward::graphs(&*runner).begin_shadow_step(
+                        &*runner,
+                        bucket,
+                        Arc::clone(&candidate.kernels),
+                        |block| runner.probe_inputs(bucket, &target.columns, &rank.tables, block),
+                    )?
+                };
+                let launch_stream = prep.stream().clone();
+                let runner_launch = Arc::clone(&runner_arc);
+                let bucket_owned = bucket.clone();
+                let comparison_launch = Arc::clone(&comparison);
+                let launch_result = sync
+                    .dispatch_step(
+                        rank.device,
+                        Some(launch_stream),
+                        GroupMode::Eager,
+                        peers,
+                        move || {
+                            let runner = service::lock(&runner_launch);
+                            Forward::graphs(&*runner).execute_shadow_diagnostic_body(
+                                &*runner,
+                                &bucket_owned,
+                                comparison_launch,
+                            )
+                        },
+                    )
+                    .map_err(|error| crate::error::Error::Invariant(format!("{error:#}")));
+                let runner = service::lock(&runner_arc);
+                let compared = Forward::graphs(&*runner).finish_shadow_step(
+                    &*runner,
+                    prep,
+                    launch_result,
+                    |stream| Ok(ops::comparison::lock(&comparison).finish(stream)?),
                 )?;
                 Ok(compared)
             },
@@ -990,36 +1036,59 @@ fn compare_rank_offline(
                 }
                 rank.watch
                     .step(format!("diagnostic step {step} ({})", target.label));
-                rank.runner.prepare_shadow_exchange(bucket)?;
-                let runner = match candidate.replacement.as_mut() {
+                service::lock(&rank.runner).prepare_shadow_exchange(bucket)?;
+                let runner_arc = match candidate.replacement.as_ref() {
                     Some((_, runner, region, _)) => {
                         if let Some((region, _)) = region {
                             reset_region(region, &rank.stream)?;
                         }
-                        runner
+                        Arc::clone(runner)
                     }
-                    None => &mut rank.runner,
+                    None => Arc::clone(&rank.runner),
                 };
-                if !target.force_before.is_empty() {
-                    let updates: Vec<(u32, &[u32])> = target
-                        .force_before
-                        .iter()
-                        .map(|(slot, futures)| (*slot, futures.as_slice()))
-                        .collect();
-                    runner.set_probe_futures_batch(&updates)?;
-                }
-                let graphs = Forward::graphs(runner);
-                graphs.run_shadow_eager(
-                    runner,
-                    bucket,
-                    (Arc::clone(&candidate.kernels), Arc::clone(&rank.watch) as _),
-                    |block| runner.probe_inputs(bucket, &target.columns, &rank.tables, block),
-                    |_| {
-                        let _permit = sync.enter(GroupMode::Eager).map_err(|error| {
-                            crate::error::Error::Invariant(format!("{error:#}"))
-                        })?;
-                        runner.shadow_forward(bucket).map(drop)
-                    },
+                let prep = {
+                    let runner = service::lock(&runner_arc);
+                    if !target.force_before.is_empty() {
+                        let updates: Vec<(u32, &[u32])> = target
+                            .force_before
+                            .iter()
+                            .map(|(slot, futures)| (*slot, futures.as_slice()))
+                            .collect();
+                        runner.set_probe_futures_batch(&updates)?;
+                    }
+                    Forward::graphs(&*runner).begin_shadow_step(
+                        &*runner,
+                        bucket,
+                        Arc::clone(&candidate.kernels),
+                        |block| runner.probe_inputs(bucket, &target.columns, &rank.tables, block),
+                    )?
+                };
+                let launch_stream = prep.stream().clone();
+                let runner_launch = Arc::clone(&runner_arc);
+                let watch = Arc::clone(&rank.watch);
+                let bucket_owned = bucket.clone();
+                let launch_result = sync
+                    .dispatch_step(
+                        rank.device,
+                        Some(launch_stream),
+                        GroupMode::Eager,
+                        peers,
+                        move || {
+                            let runner = service::lock(&runner_launch);
+                            Forward::graphs(&*runner).execute_shadow_eager_body(
+                                &*runner,
+                                watch as _,
+                                |_| runner.shadow_forward(&bucket_owned).map(drop),
+                            )
+                        },
+                    )
+                    .map_err(|error| crate::error::Error::Invariant(format!("{error:#}")));
+                let runner = service::lock(&runner_arc);
+                Forward::graphs(&*runner).finish_shadow_step(
+                    &*runner,
+                    prep,
+                    launch_result,
+                    |_| Ok(()),
                 )?;
                 Ok(ops::Compared {
                     calls: 0,

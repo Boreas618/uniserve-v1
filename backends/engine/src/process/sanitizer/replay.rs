@@ -258,6 +258,11 @@ pub(crate) struct ReplayShape {
     /// Whether the sanitizer ranks form an expert union (`DEP` / disaggregated experts), requiring
     /// every replay bucket to carry its exact per-step exchange capacity.
     pub(crate) expert_union: bool,
+    /// Serving deployment's non-join causal-LM buckets (`ModelRunner::buckets()`) sorted ascending
+    /// by `(tokens, rows, capacity)`. When non-empty, replay steps snap to the smallest fitting
+    /// serving bucket (bounded by `chunk_size` for prefill) so Gen 0 golden replay hits 100% of
+    /// serving's already-loaded `KernelCatalog` with zero extra compiles or `cuLibraryLoadData`.
+    pub(crate) serving_buckets: Vec<Bucket>,
 }
 
 impl ReplayShape {
@@ -1345,10 +1350,55 @@ struct ReplayPlanBuilder<'a> {
 }
 
 impl ReplayPlanBuilder<'_> {
-    fn bucket(&mut self, mut bucket: Bucket) -> usize {
-        if self.shape.expert_union && bucket.capacity == 0 && !bucket.is_media() {
-            bucket.capacity = bucket.tokens.max(1);
+    /// Snaps `raw` to the smallest fitting serving bucket in `self.shape.serving_buckets` (same
+    /// function, mode, extent, stride, and `microbatches == 1`, with prefill bounded by
+    /// `chunk_size` so replay never outgrows its activation budget), falling back to `raw` when no
+    /// serving bucket matches.
+    fn align_bucket(&self, mut raw: Bucket) -> Bucket {
+        let chunk_limit = self.shape.chunk_size();
+        let best = self
+            .shape
+            .serving_buckets
+            .iter()
+            .filter(|sb| {
+                sb.function == raw.function
+                    && sb.mode == raw.mode
+                    && sb.extent == raw.extent
+                    && sb.microbatches == 1
+                    && !sb.is_expert_join()
+                    && !sb.is_media()
+            })
+            .filter(|sb| {
+                if raw.is_decode() {
+                    sb.rows >= raw.rows && sb.stride() == raw.stride()
+                } else {
+                    sb.rows >= raw.rows && sb.tokens >= raw.tokens && sb.tokens <= chunk_limit
+                }
+            })
+            .filter(|sb| {
+                if self.shape.expert_union {
+                    sb.capacity == 0 || sb.capacity >= raw.tokens.max(1)
+                } else {
+                    sb.capacity == 0
+                }
+            })
+            .min_by_key(|sb| (sb.tokens, sb.rows, sb.capacity));
+
+        if let Some(matched) = best {
+            let mut aligned = matched.clone();
+            if self.shape.expert_union && aligned.capacity == 0 && !aligned.is_media() {
+                aligned.capacity = aligned.tokens.max(1);
+            }
+            return aligned;
         }
+        if self.shape.expert_union && raw.capacity == 0 && !raw.is_media() {
+            raw.capacity = raw.tokens.max(1);
+        }
+        raw
+    }
+
+    fn bucket(&mut self, bucket: Bucket) -> usize {
+        let bucket = self.align_bucket(bucket);
         match self.buckets.iter().position(|held| *held == bucket) {
             Some(index) => index,
             None => {

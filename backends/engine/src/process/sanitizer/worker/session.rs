@@ -38,7 +38,8 @@ use super::candidate::{
 use super::memory::{
     discover_sanitizer_placement, measure_sanitizer_bytes, observed_open_overhead, reserve_outside,
     sanitizer_diagnostic_bytes, sanitizer_fixed_bytes, sanitizer_non_arena_bytes,
-    sanitizer_region_bytes, settle_nvml_outside, settle_sanitizer_device, settle_sanitizer_devices,
+    sanitizer_region_bytes, settle_nvml_outside, settle_sanitizer_device_since,
+    settle_sanitizer_devices,
 };
 use super::modules::{discover_open_keys, load_golden_modules, preload_open_key_modules};
 use super::rank::{
@@ -882,6 +883,14 @@ fn size_and_warm_golden(
                     limit = memory_limit,
                     "first-forward sanitizer storage plus exact offline diagnostic scratch exceeded sanitizer_config.memory_limit; reclaiming PoisonPool/runner and retrying with exact measured baseline"
                 );
+                let reclaim_snaps: Vec<Option<platform::private::DriverSnapshot>> = loaded
+                    .iter()
+                    .map(|rank| {
+                        rank.model_runner
+                            .device()
+                            .and_then(platform::private::snapshot_driver)
+                    })
+                    .collect();
                 reclaim_oversized_ranks(ranks.take(), loaded, &meta_caches, &base_model_runners);
                 platform::reclaim::flush()
                     .context("flushing reclaimed sanitizer PoisonPool/runner allocations")?;
@@ -891,6 +900,7 @@ fn size_and_warm_golden(
                     &mut measured_open_overheads,
                     loaded,
                     &local_measured,
+                    &reclaim_snaps,
                     (selected_slots, prev_arena, &plan.all_buckets),
                 )?;
                 let next_avail =
@@ -978,6 +988,7 @@ fn remeasure_after_reclaim(
     measured_open_overheads: &mut [u64],
     loaded: &[LoadedRank],
     local_measured: &[(DeviceId, Option<u64>)],
+    reclaim_snaps: &[Option<platform::private::DriverSnapshot>],
     (selected_slots, prev_arena, all_buckets): (u32, u64, &[Bucket]),
 ) -> Result<()> {
     for (idx, ((rank, baseline_slot), overhead_slot)) in loaded
@@ -990,7 +1001,8 @@ fn remeasure_after_reclaim(
             .model_runner
             .device()
             .context("a sanitizer rank serves no device")?;
-        settle_sanitizer_device(device)?;
+        let snap = reclaim_snaps.get(idx).copied().flatten();
+        settle_sanitizer_device_since(device, snap)?;
         let post_reclaim = settle_nvml_outside(
             rank.client.as_deref(),
             device,
@@ -1206,6 +1218,18 @@ fn build_shape_and_buckets(
         });
     let max_prefill_chunk =
         bounded_replay_prefill_chunk(model_runner.buckets().iter(), page, configured_chunk);
+    let mut serving_buckets: Vec<Bucket> = model_runner
+        .buckets()
+        .iter()
+        .filter(|bucket| {
+            !bucket.is_expert_join()
+                && !bucket.is_media()
+                && !bucket.mode.is_host()
+                && bucket.microbatches == 1
+        })
+        .cloned()
+        .collect();
+    serving_buckets.sort_by_key(|bucket| (bucket.tokens, bucket.rows, bucket.capacity));
     let shape_draft = ReplayShape {
         max_model_len: launch.engine_config.model.max_model_len,
         prefill: function(false),
@@ -1221,6 +1245,7 @@ fn build_shape_and_buckets(
         max_prefill_chunk,
         vocabulary: 0,
         expert_union,
+        serving_buckets,
     };
 
     // Pre-profile the exact union of buckets for every candidate real batch (and its halved
@@ -1412,6 +1437,7 @@ mod tests {
             max_prefill_chunk: chunk,
             vocabulary: 32,
             expert_union: false,
+            serving_buckets: Vec::new(),
         };
         let batch = crate::process::sanitizer::replay::ReplayBatch {
             seq: 1,
