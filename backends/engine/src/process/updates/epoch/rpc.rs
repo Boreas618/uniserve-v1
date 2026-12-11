@@ -300,12 +300,9 @@ pub(in crate::process::updates) fn ask_resizes(
         mapped_by_region.push(mapped);
     }
     if needs_grow {
-        if let Err(error) = binding.grow_step_pages() {
-            tracing::warn!(
-                %error,
-                "off-hotpath step-page pre-mapping before slot resize encountered an error"
-            );
-        }
+        binding
+            .grow_step_pages()
+            .context("pre-mapping step pages before slot resize")?;
         for (mapped, (_, _, _, groups)) in mapped_by_region.iter_mut().zip(&slot_regions) {
             *mapped = binding.mapped_step_slots(groups)?;
         }

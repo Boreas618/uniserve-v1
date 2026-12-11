@@ -940,20 +940,32 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
         DataOperation::AwaitModules { generation } => op_modules
             .await_staged(generation)
             .map(OperatedReply::Bool)
-            .map_err(|e| format!("{e:#}")),
+            .map_err(|e| {
+                crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+            }),
         DataOperation::LoadModules { generation } => op_modules
             .run_load(generation)
             .map(|()| OperatedReply::Unit)
-            .map_err(|e| format!("{e:#}")),
+            .map_err(|e| {
+                crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+            }),
         DataOperation::AwaitPrepare { generation } => op_modules
             .await_prepare(generation)
             .map(OperatedReply::Bool)
-            .map_err(|e| format!("{e:#}")),
+            .map_err(|e| {
+                crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+            }),
         DataOperation::PrepareWorkers { generation } => op_modules
             .run_prepare(generation)
             .map(|()| OperatedReply::Unit)
-            .map_err(|e| format!("{e:#}")),
-        other => Err(format!("unexpected test data operation: {other:?}")),
+            .map_err(|e| {
+                crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+            }),
+        other => Err(
+            crate::executor::messages::MainProcessResponseError::non_fatal(format!(
+                "unexpected test data operation: {other:?}"
+            )),
+        ),
     });
 
     let cancel_modules = Arc::clone(&peer_modules);
@@ -1093,8 +1105,14 @@ fn peer_disconnect_unblocks_peer_modules_prepare_and_operations_immediately() {
         DataOperation::AwaitModules { generation } => op_modules
             .await_staged(generation)
             .map(OperatedReply::Bool)
-            .map_err(|e| format!("{e:#}")),
-        other => Err(format!("unexpected test op: {other:?}")),
+            .map_err(|e| {
+                crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+            }),
+        other => Err(
+            crate::executor::messages::MainProcessResponseError::non_fatal(format!(
+                "unexpected test op: {other:?}"
+            )),
+        ),
     });
     let cancel_modules = Arc::clone(&peer_modules);
     let close_modules = Arc::clone(&peer_modules);
@@ -1180,12 +1198,20 @@ fn leader_prepare_cancel_broadcast_and_multi_peer_fail_fast() {
             DataOperation::AwaitModules { generation } => op_modules
                 .await_staged(generation)
                 .map(OperatedReply::Bool)
-                .map_err(|e| format!("{e:#}")),
+                .map_err(|e| {
+                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+                }),
             DataOperation::AwaitPrepare { generation } => op_modules
                 .await_prepare(generation)
                 .map(OperatedReply::Bool)
-                .map_err(|e| format!("{e:#}")),
-            other => Err(format!("unexpected test op: {other:?}")),
+                .map_err(|e| {
+                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+                }),
+            other => Err(
+                crate::executor::messages::MainProcessResponseError::non_fatal(format!(
+                    "unexpected test op: {other:?}"
+                )),
+            ),
         });
         let cancel_modules = Arc::clone(&peer_modules);
         let close_modules = Arc::clone(&peer_modules);
@@ -1256,7 +1282,7 @@ fn leader_prepare_cancel_broadcast_and_multi_peer_fail_fast() {
         .expect("peer 1 blocked peer-operations must wake out-of-band on CancelPrepare");
     let op_err = op_reply.expect_err("cancelled AwaitModules must fail");
     assert!(
-        op_err.contains("leader prepare aborted"),
+        op_err.message.contains("leader prepare aborted"),
         "expected leader cancel reason, got: {op_err}"
     );
 

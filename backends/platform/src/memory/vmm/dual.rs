@@ -411,7 +411,7 @@ impl DualView {
     /// # Safety
     ///
     /// `owner` must keep the parent [`DualMapping`] alive for at least as long as any clone of
-    /// `owner` exists (for example, `Arc<Storage>` holding `Mutex<DualMappingState>`).
+    /// `owner` exists (for example, `Arc<Storage>` holding `Mutex<DualMapping<P>>`).
     pub unsafe fn write_lease_at_with<T: Any + Send + Sync>(
         &self,
         owner: Arc<T>,
@@ -431,7 +431,7 @@ impl DualView {
 }
 
 /// One segment's runtime state inside a [`DualMapping`].
-struct DualSegment {
+struct DualSegment<P = ()> {
     kernel_offset: usize,
     rw_offset: Option<usize>,
     reserved: usize,
@@ -439,10 +439,6 @@ struct DualSegment {
     mapped: usize,
     kind: SegmentKind,
     kernel_protection: Protection,
-    /// True while a split-phase VMM driver call (`cuMemMap` / `cuMemUnmap` / `cuMemSetAccess`)
-    /// is mutating this slot outside the caller's mapping mutex, preventing overlapping mutations
-    /// on the same slot while disjoint segments proceed without contention.
-    in_flight: bool,
     /// True while this segment's kernel-facing VA alias is mapped in CUDA VMM.
     kernel_mapped: bool,
     /// True while this segment's base-private writable VA alias ([`SegmentKind::DualReadOnly`])
@@ -458,9 +454,12 @@ struct DualSegment {
     /// Permission-map region for this segment's base-private writable alias (present for mapped
     /// [`SegmentKind::DualReadOnly`] segments).
     rw_region: Option<Region>,
+    /// Caller-owned per-segment metadata (such as slab leases and buffer registrations) carried
+    /// atomically with the physical backing across move, park, remap, rollback, and release.
+    payload: Option<P>,
 }
 
-impl DualSegment {
+impl<P> DualSegment<P> {
     /// True when this segment holds physical backing and every expected VA alias (`kernel` plus
     /// `rw` for [`SegmentKind::DualReadOnly`]) is currently mapped.
     fn is_fully_mapped(&self) -> bool {
@@ -470,14 +469,14 @@ impl DualSegment {
 
 /// Unmapped physical segment parked in [`DualMapping`]'s shared free pool for zero-allocation
 /// on-demand mapping (`map_parked_indices`) or migration without HBM churn.
-struct ParkedSegment {
+struct ParkedSegment<P = ()> {
     bytes: usize,
     backing: SegmentBacking,
     reservation: Option<crate::private::PrivateReservation>,
+    payload: Option<P>,
 }
 
-/// Immutable per-slot geometry snapshotted under [`DualMapping`]'s brief prepare lock so VMM map
-/// and access-grant driver calls execute outside the mapping mutex.
+/// Immutable per-slot geometry snapshotted when validating a VMM map or migration batch.
 #[derive(Clone, Copy)]
 struct DualSlotTarget {
     index: usize,
@@ -488,14 +487,9 @@ struct DualSlotTarget {
     protection: Protection,
 }
 
-/// Reserved unmapped segment slot(s) prepared under a brief [`DualMapping`] lock so slow CUDA VMM
-/// allocation, descriptor import, `cuMemMap`, and `cuMemSetAccess` calls execute completely
-/// outside the mapping mutex.
-///
-/// Every reservation must end in either [`DualMapping::commit_mapped`] (on success) or
-/// [`DualMapping::abort_mapped`] (on error) to clear per-slot `in_flight` flags.
-#[must_use]
-pub struct DualMapReservation {
+/// Validated unmapped segment slot(s) prepared for CUDA VMM allocation, import, `cuMemMap`, and
+/// `cuMemSetAccess`.
+struct DualMapReservation {
     device: DeviceId,
     kernel_address: u64,
     rw_address: Option<u64>,
@@ -503,24 +497,13 @@ pub struct DualMapReservation {
     slots: Vec<DualSlotTarget>,
 }
 
-/// Staged segment mappings produced outside [`DualMapping`]'s mutex, ready for O(k) metadata
-/// commit via [`DualMapping::commit_mapped`].
-#[must_use]
-pub struct DualMappedBatch {
-    staged: Vec<StagedMap>,
+/// Staged segment mappings ready for O(k) metadata commit into [`DualSlotTable`].
+struct DualMappedBatch<P = ()> {
+    staged: Vec<StagedMap<P>>,
 }
 
-/// Reserved segment indices to release from `in_flight` via [`DualMapping::abort_mapped`] after an
-/// out-of-lock mapping step fails.
-#[must_use]
-pub struct DualMapAbort {
-    indices: Vec<usize>,
-}
-
-/// Pre-authorized unmap work prepared under a brief [`DualMapping`] lock so per-segment
-/// `cuMemUnmap` driver calls execute completely outside the mapping mutex.
-#[must_use]
-pub struct DualUnmapPlan {
+/// Pre-authorized unmap work prepared from [`DualSlotTable`].
+struct DualUnmapPlan {
     device: DeviceId,
     authorized: Vec<usize>,
     rw_spans: Vec<(u64, usize, usize)>,
@@ -530,10 +513,9 @@ pub struct DualUnmapPlan {
     check_result: Result<()>,
 }
 
-/// Result of executing a [`DualUnmapPlan`] outside [`DualMapping`]'s mutex, consumed by
-/// [`DualMapping::commit_unmap_release`] or [`DualMapping::commit_unmap_park`].
-#[must_use]
-pub struct DualUnmapOutcome {
+/// Result of executing a [`DualUnmapPlan`], consumed by [`DualSlotTable::commit_unmap_release`]
+/// or [`DualSlotTable::commit_unmap_park`].
+struct DualUnmapOutcome {
     authorized: Vec<usize>,
     needs_rw: Vec<bool>,
     needs_kernel: Vec<bool>,
@@ -543,128 +525,137 @@ pub struct DualUnmapOutcome {
     unmap_result: Result<()>,
 }
 
-/// Structured result of [`DualMapping::commit_unmap_park`] and [`DualMapping::commit_move_range`],
-/// reporting exact per-slot disposition so callers keep per-slot slab leases and buffer
-/// registrations in 1:1 lockstep with [`DualMapping`] across success and every failure/rollback
-/// path.
+/// Structured result of [`DualMapping::park_range_commit`] and
+/// [`DualMapping::move_segments_range_commit`], reporting exact per-slot disposition and returning
+/// detached caller payloads so callers drop payloads and re-register intact slots outside the
+/// mapping mutex without maintaining parallel index-aligned containers.
 #[must_use]
-pub struct DualParkCommit {
-    /// `Ok(())` when every segment completed its park or move; `Err` otherwise.
+pub struct DualParkCommit<P = ()> {
+    /// `Ok(())` when every segment completed its park or move; `Err(Error::PartialUnmap { .. })`
+    /// when any alias was unmapped before failing, or the underlying `Err` when every source
+    /// segment remained completely intact.
     pub result: Result<()>,
-    /// Partially unmapped physical handles that must be released outside the mapping mutex when
-    /// `result` is `Err` (empty on success and on `commit_move_range`, which releases orphaned
-    /// handles during out-of-lock execution).
+    /// Detached physical handles whose `cuMemRelease` must run outside the mapping mutex before
+    /// dropping `detached_payloads` when `result` is `Err` (empty on `Ok(())`).
     pub orphaned: ReleasedSegments,
-    /// Slot indices whose backing was permanently detached/cleared on failure (`result.is_err()`):
-    /// callers must drop matching slab leases (after `orphaned.release()`) and clear matching
-    /// buffer bindings. Empty on `Ok(())`.
+    /// Caller payloads detached from slots whose physical backing was cleared on failure: callers
+    /// must drop these strictly after `orphaned.release()` and outside any mutex. Empty on `Ok(())`.
+    pub detached_payloads: Vec<P>,
+    /// Slot indices whose backing was permanently detached/cleared on failure (`result.is_err()`).
+    /// Empty on `Ok(())`.
     pub detached_indices: Vec<usize>,
     /// Slot indices that remained fully mapped on their original slots after failure
-    /// (`result.is_err()`): callers must re-register matching buffer bindings. Empty on `Ok(())`.
+    /// (`result.is_err()`): callers may re-register matching buffer bindings. Empty on `Ok(())`.
     pub intact_indices: Vec<usize>,
+    /// Slot indices left half-unmapped (`kernel_mapped != rw_mapped`) after a partial failure
+    /// (`result.is_err()`). Empty on `Ok(())`.
+    pub partial_indices: Vec<usize>,
 }
 
-/// Detached source segment state carried across an out-of-lock [`DualMovePlan`].
-struct DualMoveSource {
+impl<P> DualParkCommit<P> {
+    /// Whether any segment lost at least one VA alias mapping before failing, meaning device
+    /// address space diverged from the caller's pre-operation model.
+    pub fn has_unmapped_loss(&self) -> bool {
+        !self.detached_indices.is_empty() || !self.partial_indices.is_empty()
+    }
+}
+
+/// Detached source segment state carried across a [`DualMovePlan`].
+struct DualMoveSource<P = ()> {
     target: DualSlotTarget,
     backing: SegmentBacking,
     reservation: Option<crate::private::PrivateReservation>,
     kernel_region: Option<Region>,
     rw_region: Option<Region>,
+    payload: Option<P>,
 }
 
-/// Pre-authorized range-migration plan prepared under a brief [`DualMapping`] lock so per-segment
-/// `cuMemUnmap`, `cuMemMap`, `cuMemSetAccess`, and any rollback remap execute completely outside
-/// the mapping mutex.
-#[must_use]
-pub struct DualMovePlan {
+/// Pre-authorized range-migration plan executing per-segment `cuMemUnmap`, `cuMemMap`,
+/// `cuMemSetAccess`, and any rollback remap.
+struct DualMovePlan<P = ()> {
     device: DeviceId,
     kernel_address: u64,
     rw_address: Option<u64>,
     access: Arc<[DeviceId]>,
-    sources: Vec<DualMoveSource>,
+    sources: Vec<DualMoveSource<P>>,
     destinations: Vec<DualSlotTarget>,
 }
 
-/// Result of executing a [`DualMovePlan`] outside [`DualMapping`]'s mutex, consumed by
-/// [`DualMapping::commit_move_range`].
-#[must_use]
-pub struct DualMoveOutcome {
-    kind: DualMoveOutcomeKind,
+/// Result of executing a [`DualMovePlan`], consumed by [`DualSlotTable::commit_move_range`].
+struct DualMoveOutcome<P = ()> {
+    kind: DualMoveOutcomeKind<P>,
 }
 
-enum DualMoveOutcomeKind {
+enum DualMoveOutcomeKind<P = ()> {
     Noop,
     Moved {
         src_indices: Vec<usize>,
-        staged_dst: Vec<StagedMap>,
+        staged_dst: Vec<StagedMap<P>>,
     },
     RestoreIntact {
-        sources: Vec<DualMoveSource>,
-        dst_indices: Vec<usize>,
+        sources: Vec<DualMoveSource<P>>,
         error: Error,
     },
     UnmapFailed {
         cleared_src: Vec<usize>,
+        orphaned: ReleasedSegments,
+        detached_payloads: Vec<P>,
         /// `(source, kernel_still_mapped, rw_still_mapped)` for source slots not fully unmapped.
-        surviving: Vec<(DualMoveSource, bool, bool)>,
-        dst_indices: Vec<usize>,
+        surviving: Vec<(DualMoveSource<P>, bool, bool)>,
         error: Error,
     },
     RolledBack {
         src_indices: Vec<usize>,
-        dst_indices: Vec<usize>,
-        remapped_src: Vec<StagedMap>,
+        remapped_src: Vec<StagedMap<P>>,
+        orphaned: ReleasedSegments,
+        detached_payloads: Vec<P>,
         error: Error,
     },
 }
 
-/// Pre-validated parked-segment mapping plan prepared under a brief [`DualMapping`] lock so
-/// `cuMemMap` and `cuMemSetAccess` execute completely outside the mapping mutex.
-#[must_use]
-pub struct DualMapParkedPlan {
+/// Pre-validated parked-segment mapping plan carrying selected [`ParkedSegment`] entries and their
+/// caller payloads across `cuMemMap` and `cuMemSetAccess`.
+struct DualMapParkedPlan<P = ()> {
     reservation: DualMapReservation,
-    selected: Vec<(usize, ParkedSegment)>,
+    selected: Vec<(usize, ParkedSegment<P>)>,
 }
 
-/// Result of executing a [`DualMapParkedPlan`] outside [`DualMapping`]'s mutex, consumed by
-/// [`DualMapping::commit_map_parked`].
-#[must_use]
-pub struct DualMapParkedOutcome {
-    kind: DualMapParkedOutcomeKind,
+/// Result of executing a [`DualMapParkedPlan`], consumed by [`DualSlotTable::commit_map_parked`].
+struct DualMapParkedOutcome<P = ()> {
+    kind: DualMapParkedOutcomeKind<P>,
 }
 
-enum DualMapParkedOutcomeKind {
-    Mapped(DualMappedBatch),
+enum DualMapParkedOutcomeKind<P = ()> {
+    Mapped(DualMappedBatch<P>),
     Failed {
-        indices: Vec<usize>,
-        restored: Vec<(usize, ParkedSegment)>,
+        restored: Vec<(usize, ParkedSegment<P>)>,
         error: Error,
     },
 }
 
 /// Input entry to the unified transactional batch mapping core.
-struct PendingMap {
+struct PendingMap<P = ()> {
     index: usize,
     bytes: usize,
     backing: SegmentBacking,
     reservation: Option<crate::private::PrivateReservation>,
+    payload: Option<P>,
 }
 
-/// Validated entry ready for [`DualMapping::map_segments_in_context`] in ascending kernel-offset
-/// order, carrying its caller `order` so rollback restores the exact input vector.
-struct PlannedMap {
+/// Validated entry ready for [`map_targets_in_context`] in ascending kernel-offset order, carrying
+/// its caller `order` so rollback restores the exact input vector.
+struct PlannedMap<P = ()> {
     order: usize,
-    entry: PendingMap,
+    entry: PendingMap<P>,
     kernel_offset: usize,
     rw_target: Option<(usize, u64)>,
     protection: Protection,
     spans: Vec<(u64, usize)>,
 }
 
-/// Staged entry whose driver mappings and `PermissionMap` regions succeeded, awaiting final
-/// per-segment access grants before committing into `DualMapping::segments`.
-struct StagedMap {
+/// Staged entry whose driver mappings and `PermissionMap` regions succeeded, ready to commit into
+/// `DualSlotTable::segments`.
+struct StagedMap<P = ()> {
     order: usize,
     index: usize,
     kernel_offset: usize,
@@ -676,16 +667,16 @@ struct StagedMap {
     rw_region: Option<Region>,
     backing: SegmentBacking,
     reservation: Option<crate::private::PrivateReservation>,
+    payload: Option<P>,
 }
 
 /// Pure host-side slot table, lock-free [`DualView`], and parked handle pool owned by
 /// [`DualMapping`].
 ///
-/// Separates per-slot metadata (`segments`, `in_flight`, `parked`, `PermissionMap` authorization,
-/// and `DualView` publication) from the CUDA `VirtualRange` teardown lifetime so every split-phase
-/// `prepare_*` / `commit_*` / `abort_*` transition runs O(k) pure-CPU logic under a brief mutex
-/// while slow CUDA VMM driver calls execute outside all locks.
-struct DualSlotTable {
+/// Single authoritative container for per-segment VMM state and caller payload `P` across active
+/// slots and parked handles; foreground readers access [`DualView`] lock-free without acquiring
+/// the caller's mapping mutex.
+struct DualSlotTable<P = ()> {
     device: DeviceId,
     kernel_address: u64,
     rw_address: Option<u64>,
@@ -693,13 +684,13 @@ struct DualSlotTable {
     access: Arc<[DeviceId]>,
     /// Lock-free geometry and per-segment mapped-byte table kept in exact sync with `segments`.
     view: DualView,
-    segments: Vec<DualSegment>,
+    segments: Vec<DualSegment<P>>,
     /// Unmapped physical handles parked in the shared free pool (zero VA mapping cost; `front`
     /// serves low-ordinal `ImmutableArena` slots and `back` serves high-ordinal `MutableArena`).
-    parked: VecDeque<ParkedSegment>,
+    parked: VecDeque<ParkedSegment<P>>,
 }
 
-impl DualSlotTable {
+impl<P> DualSlotTable<P> {
     fn new(
         device: DeviceId,
         kernel_address: u64,
@@ -708,7 +699,7 @@ impl DualSlotTable {
         plans: Vec<DualSegmentPlan>,
     ) -> Result<Self> {
         let view = DualView::from_plans(rw_address, &plans);
-        let mut segments: Vec<DualSegment> = Vec::with_capacity(plans.len());
+        let mut segments: Vec<DualSegment<P>> = Vec::with_capacity(plans.len());
         for plan in plans {
             let kernel_region = if plan.kind == SegmentKind::Guard {
                 match Region::map(
@@ -740,13 +731,13 @@ impl DualSlotTable {
                     SegmentKind::ReadWrite => Protection::ReadWrite,
                     SegmentKind::DualReadOnly | SegmentKind::Guard => Protection::ReadOnly,
                 },
-                in_flight: false,
                 kernel_mapped: false,
                 rw_mapped: false,
                 backing: None,
                 reservation: None,
                 kernel_region,
                 rw_region: None,
+                payload: None,
             });
         }
         Ok(Self {
@@ -778,9 +769,6 @@ impl DualSlotTable {
                 dup[0]
             )));
         }
-        for target in &targets {
-            self.segments[target.index].in_flight = true;
-        }
         Ok(DualMapReservation {
             device: self.device,
             kernel_address: self.kernel_address,
@@ -790,10 +778,9 @@ impl DualSlotTable {
         })
     }
 
-    fn commit_mapped(&mut self, batch: DualMappedBatch) {
+    fn commit_mapped(&mut self, batch: DualMappedBatch<P>) {
         for item in batch.staged {
             let seg = &mut self.segments[item.index];
-            seg.in_flight = false;
             seg.mapped = item.bytes;
             seg.kernel_mapped = true;
             seg.rw_mapped = item.rw_target.is_some();
@@ -801,19 +788,12 @@ impl DualSlotTable {
             seg.reservation = item.reservation;
             seg.kernel_region = Some(item.kernel_region);
             seg.rw_region = item.rw_region;
+            seg.payload = item.payload;
             self.view.set_mapped(item.index, item.bytes);
             if let Some((_, rw_addr)) = item.rw_target {
                 crate::trace::map(crate::trace::Range::Address(rw_addr));
             }
             crate::trace::map(crate::trace::Range::Address(item.kernel_addr));
-        }
-    }
-
-    fn abort_mapped(&mut self, abort: DualMapAbort) {
-        for index in abort.indices {
-            if let Some(seg) = self.segments.get_mut(index) {
-                seg.in_flight = false;
-            }
         }
     }
 
@@ -823,11 +803,6 @@ impl DualSlotTable {
             let Some(seg) = self.segments.get(index) else {
                 return Err(Error::invalid(format!("segment {index} does not exist")));
             };
-            if seg.in_flight {
-                return Err(Error::invalid(format!(
-                    "segment {index} has a VMM operation in flight"
-                )));
-            }
             if seg.backing.is_some() {
                 unique.push(index);
             }
@@ -872,11 +847,6 @@ impl DualSlotTable {
             })?;
         for idx in start..end {
             let seg = &self.segments[idx];
-            if seg.in_flight {
-                return Err(Error::invalid(format!(
-                    "segment {idx} has a VMM operation in flight"
-                )));
-            }
             if seg.backing.is_none() {
                 return Err(Error::invalid(format!("segment {idx} is not mapped")));
             }
@@ -905,15 +875,25 @@ impl DualSlotTable {
         Ok(self.stage_unmap_plan(authorized, Ok(())))
     }
 
-    fn commit_unmap_release(
-        &mut self,
-        outcome: DualUnmapOutcome,
-    ) -> (ReleasedSegments, Vec<usize>) {
-        let (result, detached, _intact) = self.apply_unmap_outcome(outcome);
-        let mut detached_indices = Vec::with_capacity(detached.len());
-        let mut items = Vec::with_capacity(detached.len());
-        for (index, parked) in detached {
-            detached_indices.push(index);
+    fn commit_unmap_release(&mut self, outcome: DualUnmapOutcome) -> (ReleasedSegments, Vec<P>) {
+        let applied = self.apply_unmap_outcome(outcome);
+        let unmap_result = match applied.result {
+            Ok(()) => Ok(()),
+            Err(cause) if !applied.detached.is_empty() || !applied.partial_indices.is_empty() => {
+                Err(Error::PartialUnmap {
+                    detached: applied.detached.len(),
+                    partial: applied.partial_indices.len(),
+                    cause: Box::new(cause),
+                })
+            }
+            Err(cause) => Err(cause),
+        };
+        let mut payloads = Vec::with_capacity(applied.detached.len());
+        let mut items = Vec::with_capacity(applied.detached.len());
+        for (_, parked) in applied.detached {
+            if let Some(payload) = parked.payload {
+                payloads.push(payload);
+            }
             items.push(ReleasedItem::Dual {
                 backing: parked.backing,
                 reservation: parked.reservation,
@@ -922,10 +902,10 @@ impl DualSlotTable {
         (
             ReleasedSegments {
                 device: self.device,
-                unmap_result: result,
+                unmap_result,
                 items,
             },
-            detached_indices,
+            payloads,
         )
     }
 
@@ -934,18 +914,36 @@ impl DualSlotTable {
         outcome: DualUnmapOutcome,
         front: bool,
         reverse: bool,
-    ) -> DualParkCommit {
-        let (result, detached, intact_indices) = self.apply_unmap_outcome(outcome);
-        if let Err(error) = result {
+    ) -> DualParkCommit<P> {
+        let AppliedUnmap {
+            result,
+            detached,
+            intact_indices,
+            partial_indices,
+        } = self.apply_unmap_outcome(outcome);
+        if let Err(cause) = result {
             let mut detached_indices = Vec::with_capacity(detached.len());
+            let mut detached_payloads = Vec::with_capacity(detached.len());
             let mut items = Vec::with_capacity(detached.len());
             for (index, parked) in detached {
                 detached_indices.push(index);
+                if let Some(payload) = parked.payload {
+                    detached_payloads.push(payload);
+                }
                 items.push(ReleasedItem::Dual {
                     backing: parked.backing,
                     reservation: parked.reservation,
                 });
             }
+            let error = if !detached_indices.is_empty() || !partial_indices.is_empty() {
+                Error::PartialUnmap {
+                    detached: detached_indices.len(),
+                    partial: partial_indices.len(),
+                    cause: Box::new(cause),
+                }
+            } else {
+                cause
+            };
             return DualParkCommit {
                 result: Err(error),
                 orphaned: ReleasedSegments {
@@ -953,11 +951,13 @@ impl DualSlotTable {
                     unmap_result: Ok(()),
                     items,
                 },
+                detached_payloads,
                 detached_indices,
                 intact_indices,
+                partial_indices,
             };
         }
-        let mut items: Vec<ParkedSegment> = detached.into_iter().map(|(_, p)| p).collect();
+        let mut items: Vec<ParkedSegment<P>> = detached.into_iter().map(|(_, p)| p).collect();
         if reverse {
             items.reverse();
         }
@@ -971,8 +971,10 @@ impl DualSlotTable {
         DualParkCommit {
             result: Ok(()),
             orphaned: ReleasedSegments::empty(self.device),
+            detached_payloads: Vec::new(),
             detached_indices: Vec::new(),
             intact_indices: Vec::new(),
+            partial_indices: Vec::new(),
         }
     }
 
@@ -981,7 +983,7 @@ impl DualSlotTable {
         src_start: usize,
         dst_start: usize,
         count: usize,
-    ) -> Result<DualMovePlan> {
+    ) -> Result<DualMovePlan<P>> {
         if count == 0 {
             return Ok(DualMovePlan {
                 device: self.device,
@@ -1022,11 +1024,6 @@ impl DualSlotTable {
             let dst_idx = dst_start + k;
             let dst_target = self.validate_map_slot(dst_idx, None)?;
             let src = &self.segments[src_idx];
-            if src.in_flight {
-                return Err(Error::invalid(format!(
-                    "segment {src_idx} has a VMM operation in flight"
-                )));
-            }
             if src.backing.is_none() {
                 return Err(Error::invalid(format!("segment {src_idx} is not mapped")));
             }
@@ -1059,14 +1056,10 @@ impl DualSlotTable {
             Region::check_releasable(&regions)?;
         }
 
-        for idx in dst_start..dst_end {
-            self.segments[idx].in_flight = true;
-        }
         let mut sources = Vec::with_capacity(count);
         for idx in src_start..src_end {
             self.view.set_mapped(idx, 0);
             let seg = &mut self.segments[idx];
-            seg.in_flight = true;
             seg.kernel_mapped = false;
             seg.rw_mapped = false;
             let rw_target = seg
@@ -1086,12 +1079,14 @@ impl DualSlotTable {
             let reservation = seg.reservation.take();
             let kernel_region = seg.kernel_region.take();
             let rw_region = seg.rw_region.take();
+            let payload = seg.payload.take();
             sources.push(DualMoveSource {
                 target,
                 backing,
                 reservation,
                 kernel_region,
                 rw_region,
+                payload,
             });
         }
 
@@ -1105,13 +1100,15 @@ impl DualSlotTable {
         })
     }
 
-    fn commit_move_range(&mut self, outcome: DualMoveOutcome) -> DualParkCommit {
+    fn commit_move_range(&mut self, outcome: DualMoveOutcome<P>) -> DualParkCommit<P> {
         match outcome.kind {
             DualMoveOutcomeKind::Noop => DualParkCommit {
                 result: Ok(()),
                 orphaned: ReleasedSegments::empty(self.device),
+                detached_payloads: Vec::new(),
                 detached_indices: Vec::new(),
                 intact_indices: Vec::new(),
+                partial_indices: Vec::new(),
             },
             DualMoveOutcomeKind::Moved {
                 src_indices,
@@ -1119,7 +1116,6 @@ impl DualSlotTable {
             } => {
                 for src_idx in src_indices {
                     let seg = &mut self.segments[src_idx];
-                    seg.in_flight = false;
                     seg.kernel_mapped = false;
                     seg.rw_mapped = false;
                     seg.mapped = seg.reserved;
@@ -1128,23 +1124,17 @@ impl DualSlotTable {
                 DualParkCommit {
                     result: Ok(()),
                     orphaned: ReleasedSegments::empty(self.device),
+                    detached_payloads: Vec::new(),
                     detached_indices: Vec::new(),
                     intact_indices: Vec::new(),
+                    partial_indices: Vec::new(),
                 }
             }
-            DualMoveOutcomeKind::RestoreIntact {
-                sources,
-                dst_indices,
-                error,
-            } => {
-                for dst_idx in dst_indices {
-                    self.segments[dst_idx].in_flight = false;
-                }
+            DualMoveOutcomeKind::RestoreIntact { sources, error } => {
                 let mut intact_indices = Vec::with_capacity(sources.len());
                 for src in sources {
                     let idx = src.target.index;
                     let seg = &mut self.segments[idx];
-                    seg.in_flight = false;
                     seg.mapped = src.target.bytes;
                     seg.kernel_mapped = true;
                     seg.rw_mapped = src.target.rw_target.is_some();
@@ -1152,37 +1142,37 @@ impl DualSlotTable {
                     seg.reservation = src.reservation;
                     seg.kernel_region = src.kernel_region;
                     seg.rw_region = src.rw_region;
+                    seg.payload = src.payload;
                     self.view.set_mapped(idx, src.target.bytes);
                     intact_indices.push(idx);
                 }
                 DualParkCommit {
                     result: Err(error),
                     orphaned: ReleasedSegments::empty(self.device),
+                    detached_payloads: Vec::new(),
                     detached_indices: Vec::new(),
                     intact_indices,
+                    partial_indices: Vec::new(),
                 }
             }
             DualMoveOutcomeKind::UnmapFailed {
                 cleared_src,
+                orphaned,
+                detached_payloads,
                 surviving,
-                dst_indices,
-                error,
+                error: cause,
             } => {
-                for dst_idx in dst_indices {
-                    self.segments[dst_idx].in_flight = false;
-                }
                 for &src_idx in &cleared_src {
                     let seg = &mut self.segments[src_idx];
-                    seg.in_flight = false;
                     seg.kernel_mapped = false;
                     seg.rw_mapped = false;
                     seg.mapped = seg.reserved;
                 }
                 let mut intact_indices = Vec::with_capacity(surviving.len());
+                let mut partial_indices = Vec::new();
                 for (src, rem_kernel, rem_rw) in surviving {
                     let idx = src.target.index;
                     let seg = &mut self.segments[idx];
-                    seg.in_flight = false;
                     seg.mapped = src.target.bytes;
                     seg.kernel_mapped = rem_kernel;
                     seg.rw_mapped = rem_rw;
@@ -1190,30 +1180,41 @@ impl DualSlotTable {
                     seg.reservation = src.reservation;
                     seg.kernel_region = src.kernel_region;
                     seg.rw_region = src.rw_region;
+                    seg.payload = src.payload;
                     if seg.is_fully_mapped() {
                         self.view.set_mapped(idx, src.target.bytes);
                         intact_indices.push(idx);
+                    } else {
+                        partial_indices.push(idx);
                     }
                 }
+                let error = if !cleared_src.is_empty() || !partial_indices.is_empty() {
+                    Error::PartialUnmap {
+                        detached: cleared_src.len(),
+                        partial: partial_indices.len(),
+                        cause: Box::new(cause),
+                    }
+                } else {
+                    cause
+                };
                 DualParkCommit {
                     result: Err(error),
-                    orphaned: ReleasedSegments::empty(self.device),
+                    orphaned,
+                    detached_payloads,
                     detached_indices: cleared_src,
                     intact_indices,
+                    partial_indices,
                 }
             }
             DualMoveOutcomeKind::RolledBack {
                 src_indices,
-                dst_indices,
                 remapped_src,
-                error,
+                orphaned,
+                detached_payloads,
+                error: cause,
             } => {
-                for dst_idx in dst_indices {
-                    self.segments[dst_idx].in_flight = false;
-                }
                 for &src_idx in &src_indices {
                     let seg = &mut self.segments[src_idx];
-                    seg.in_flight = false;
                     seg.kernel_mapped = false;
                     seg.rw_mapped = false;
                     seg.mapped = seg.reserved;
@@ -1227,11 +1228,22 @@ impl DualSlotTable {
                 self.commit_mapped(DualMappedBatch {
                     staged: remapped_src,
                 });
+                let error = if !detached_indices.is_empty() {
+                    Error::PartialUnmap {
+                        detached: detached_indices.len(),
+                        partial: 0,
+                        cause: Box::new(cause),
+                    }
+                } else {
+                    cause
+                };
                 DualParkCommit {
                     result: Err(error),
-                    orphaned: ReleasedSegments::empty(self.device),
+                    orphaned,
+                    detached_payloads,
                     detached_indices,
                     intact_indices,
+                    partial_indices: Vec::new(),
                 }
             }
         }
@@ -1241,7 +1253,7 @@ impl DualSlotTable {
         &mut self,
         start: usize,
         parked_indices: &[usize],
-    ) -> Result<DualMapParkedPlan> {
+    ) -> Result<DualMapParkedPlan<P>> {
         let count = parked_indices.len();
         if count == 0 {
             return Ok(DualMapParkedPlan {
@@ -1283,10 +1295,7 @@ impl DualSlotTable {
             targets.push(target);
         }
 
-        for target in &targets {
-            self.segments[target.index].in_flight = true;
-        }
-        let mut slots: Vec<Option<ParkedSegment>> = self.parked.drain(..).map(Some).collect();
+        let mut slots: Vec<Option<ParkedSegment<P>>> = self.parked.drain(..).map(Some).collect();
         let mut selected = Vec::with_capacity(count);
         for &parked_idx in parked_indices {
             if let Some(parked) = slots[parked_idx].take() {
@@ -1309,22 +1318,16 @@ impl DualSlotTable {
         })
     }
 
-    fn commit_map_parked(&mut self, outcome: DualMapParkedOutcome) -> Result<()> {
+    fn commit_map_parked(&mut self, outcome: DualMapParkedOutcome<P>) -> Result<()> {
         match outcome.kind {
             DualMapParkedOutcomeKind::Mapped(batch) => {
                 self.commit_mapped(batch);
                 Ok(())
             }
             DualMapParkedOutcomeKind::Failed {
-                indices,
                 mut restored,
                 error,
             } => {
-                for index in indices {
-                    if let Some(seg) = self.segments.get_mut(index) {
-                        seg.in_flight = false;
-                    }
-                }
                 restored.sort_unstable_by_key(|&(orig_idx, _)| orig_idx);
                 for (orig_idx, parked) in restored {
                     let pos = orig_idx.min(self.parked.len());
@@ -1335,12 +1338,17 @@ impl DualSlotTable {
         }
     }
 
-    fn take_release_parked(&mut self, count: usize, front: bool) -> (usize, ReleasedSegments) {
+    fn take_release_parked(
+        &mut self,
+        count: usize,
+        front: bool,
+    ) -> (usize, ReleasedSegments, Vec<P>) {
         let n = count.min(self.parked.len());
         if n == 0 {
-            return (0, ReleasedSegments::empty(self.device));
+            return (0, ReleasedSegments::empty(self.device), Vec::new());
         }
         let mut items = Vec::with_capacity(n);
+        let mut payloads = Vec::with_capacity(n);
         for _ in 0..n {
             let Some(parked) = (if front {
                 self.parked.pop_front()
@@ -1349,6 +1357,9 @@ impl DualSlotTable {
             }) else {
                 break;
             };
+            if let Some(payload) = parked.payload {
+                payloads.push(payload);
+            }
             items.push(ReleasedItem::Dual {
                 backing: parked.backing,
                 reservation: parked.reservation,
@@ -1362,12 +1373,16 @@ impl DualSlotTable {
                 unmap_result: Ok(()),
                 items,
             },
+            payloads,
         )
     }
 
-    fn take_release_parked_indices(&mut self, indices: &[usize]) -> (usize, ReleasedSegments) {
+    fn take_release_parked_indices(
+        &mut self,
+        indices: &[usize],
+    ) -> (usize, ReleasedSegments, Vec<P>) {
         if indices.is_empty() {
-            return (0, ReleasedSegments::empty(self.device));
+            return (0, ReleasedSegments::empty(self.device), Vec::new());
         }
         let mut sorted: Vec<usize> = indices
             .iter()
@@ -1377,11 +1392,15 @@ impl DualSlotTable {
         sorted.sort_unstable_by(|a, b| b.cmp(a));
         sorted.dedup();
         if sorted.is_empty() {
-            return (0, ReleasedSegments::empty(self.device));
+            return (0, ReleasedSegments::empty(self.device), Vec::new());
         }
         let mut items = Vec::with_capacity(sorted.len());
+        let mut payloads = Vec::with_capacity(sorted.len());
         for idx in sorted {
             if let Some(parked) = self.parked.remove(idx) {
+                if let Some(payload) = parked.payload {
+                    payloads.push(payload);
+                }
                 items.push(ReleasedItem::Dual {
                     backing: parked.backing,
                     reservation: parked.reservation,
@@ -1396,6 +1415,7 @@ impl DualSlotTable {
                 unmap_result: Ok(()),
                 items,
             },
+            payloads,
         )
     }
 
@@ -1406,11 +1426,6 @@ impl DualSlotTable {
         if seg.kind == SegmentKind::Guard {
             return Err(Error::invalid(format!(
                 "segment {index} is a Guard hole and cannot be mapped"
-            )));
-        }
-        if seg.in_flight {
-            return Err(Error::invalid(format!(
-                "segment {index} has a VMM operation in flight"
             )));
         }
         if seg.backing.is_some() {
@@ -1457,7 +1472,6 @@ impl DualSlotTable {
         for (pos, &index) in authorized.iter().enumerate() {
             self.view.set_mapped(index, 0);
             let seg = &mut self.segments[index];
-            seg.in_flight = true;
             let mapped = seg.mapped;
             if seg.kernel_mapped {
                 let kernel_addr = self.kernel_address + seg.kernel_offset as u64;
@@ -1489,16 +1503,13 @@ impl DualSlotTable {
         }
     }
 
-    fn apply_unmap_outcome(
-        &mut self,
-        outcome: DualUnmapOutcome,
-    ) -> (Result<()>, Vec<(usize, ParkedSegment)>, Vec<usize>) {
+    fn apply_unmap_outcome(&mut self, outcome: DualUnmapOutcome) -> AppliedUnmap<P> {
         let mut result = outcome.check_result.and(outcome.unmap_result);
         let mut detached = Vec::with_capacity(outcome.authorized.len());
         let mut intact = Vec::new();
+        let mut partial = Vec::new();
         for (pos, &index) in outcome.authorized.iter().enumerate() {
             let seg = &mut self.segments[index];
-            seg.in_flight = false;
             let kernel_addr = self.kernel_address + seg.kernel_offset as u64;
             let rw_addr = seg
                 .rw_offset
@@ -1534,6 +1545,7 @@ impl DualSlotTable {
                 let mapped = seg.mapped;
                 if let Some(backing) = seg.backing.take() {
                     let reservation = seg.reservation.take();
+                    let payload = seg.payload.take();
                     seg.mapped = seg.reserved;
                     detached.push((
                         index,
@@ -1541,23 +1553,38 @@ impl DualSlotTable {
                             bytes: mapped,
                             backing,
                             reservation,
+                            payload,
                         },
                     ));
                 }
             } else if seg.is_fully_mapped() {
                 self.view.set_mapped(index, seg.mapped);
                 intact.push(index);
+            } else {
+                partial.push(index);
             }
         }
 
-        (result, detached, intact)
+        AppliedUnmap {
+            result,
+            detached,
+            intact_indices: intact,
+            partial_indices: partial,
+        }
     }
 
-    /// Authorizes remaining mapped aliases through `PermissionMap` and drains every segment and
-    /// parked handle for [`DualMapping::drop`], emitting unmaps strictly for aliases whose
-    /// `kernel_mapped` / `rw_mapped` bit is still true (never double-unmapping a half-unmapped
-    /// slot).
-    fn drain_for_drop(&mut self) -> DualDropPlan {
+    /// Authorizes remaining mapped aliases through `PermissionMap` and drains every segment,
+    /// parked handle, and caller payload for [`DualMapping::drop`], emitting unmaps strictly for
+    /// aliases whose `kernel_mapped` / `rw_mapped` bit is still true (never double-unmapping a
+    /// half-unmapped slot).
+    ///
+    /// Non-quarantined caller payloads are returned in [`DualDropPlan::payloads`] so
+    /// [`DualMapping::drop`] keeps them alive across `defer_backing` (maintaining pooled
+    /// `SlabLease` refcounts `>= 2`) and then either quarantines them (if either VA range leaked)
+    /// or attaches them to `kernel_range` via [`VirtualRange::defer_payload`] so `cuda-reclaim`
+    /// drops them strictly after both `rw_range` and `kernel_range` complete `cuMemUnmap`,
+    /// `cuMemAddressFree`, and `cuMemRelease` in FIFO order.
+    fn drain_for_drop(&mut self) -> DualDropPlan<P> {
         let mut plan = DualDropPlan::default();
 
         for seg in &mut self.segments {
@@ -1571,6 +1598,9 @@ impl DualSlotTable {
                 continue;
             }
             let Some(backing) = seg.backing.take() else {
+                if let Some(payload) = seg.payload.take() {
+                    plan.payloads.push(payload);
+                }
                 continue;
             };
 
@@ -1611,32 +1641,58 @@ impl DualSlotTable {
             }
 
             if seg_rw_refused || seg_kernel_refused {
-                plan.quarantined.push((backing, seg.reservation.take()));
+                plan.quarantined
+                    .push((backing, seg.reservation.take(), seg.payload.take()));
             } else {
                 plan.backings.push((backing, seg.reservation.take()));
+                if let Some(payload) = seg.payload.take() {
+                    plan.payloads.push(payload);
+                }
             }
         }
         for parked in self.parked.drain(..) {
             plan.backings.push((parked.backing, parked.reservation));
+            if let Some(payload) = parked.payload {
+                plan.payloads.push(payload);
+            }
         }
         plan
     }
 }
 
-/// Authorized deferred unmap and backing release lists produced by [`DualSlotTable::drain_for_drop`]
-/// for [`DualMapping::drop`].
-#[derive(Default)]
-struct DualDropPlan {
+/// Authorized deferred unmap, backing release, and caller payload lists produced by
+/// [`DualSlotTable::drain_for_drop`] for [`DualMapping::drop`].
+struct DualDropPlan<P = ()> {
     rw_unmaps: Vec<(u64, usize)>,
     kernel_unmaps: Vec<(u64, usize)>,
     backings: Vec<(SegmentBacking, Option<crate::private::PrivateReservation>)>,
-    quarantined: Vec<(SegmentBacking, Option<crate::private::PrivateReservation>)>,
+    payloads: Vec<P>,
+    quarantined: Vec<(
+        SegmentBacking,
+        Option<crate::private::PrivateReservation>,
+        Option<P>,
+    )>,
     rw_leaked: bool,
     kernel_leaked: bool,
 }
 
-/// Same-process single-handle VMM dual mapping with inline [`SegmentKind::Guard`] pages and
-/// compile-time isolation of the base-private writable alias (`Lease<ReadWrite>`).
+impl<P> Default for DualDropPlan<P> {
+    fn default() -> Self {
+        Self {
+            rw_unmaps: Vec::new(),
+            kernel_unmaps: Vec::new(),
+            backings: Vec::new(),
+            payloads: Vec::new(),
+            quarantined: Vec::new(),
+            rw_leaked: false,
+            kernel_leaked: false,
+        }
+    }
+}
+
+/// Same-process single-handle VMM dual mapping with inline [`SegmentKind::Guard`] pages,
+/// compile-time isolation of the base-private writable alias (`Lease<ReadWrite>`), and optional
+/// per-segment caller payload `P` carried atomically across every slot transition.
 ///
 /// Built directly on [`VirtualRange`] and [`PhysicalAllocation`]:
 ///
@@ -1649,19 +1705,21 @@ struct DualDropPlan {
 /// - The `rw` alias is never exposed as a [`Lease`], [`DevicePtr`], or raw address; callers reach
 ///   it exclusively through `Lease<ReadWrite>`, which cannot construct `ops` tensors or enter
 ///   `Handles<ObjectEntry>`.
-/// - On drop, `rw_range` unmaps and frees before `kernel_range` unmaps, frees, and releases the
-///   backing physical handles in FIFO reclaimer order.
-pub struct DualMapping {
-    table: DualSlotTable,
+/// - On drop, `rw_range` enqueues its unmap/free first onto single-threaded FIFO `cuda-reclaim`,
+///   and `kernel_range` enqueues its unmap/free/handle-release followed by deferred caller
+///   payloads `P` second (or quarantines all backings and payloads whenever either VA range is
+///   disarmed due to a refused permission-map release).
+pub struct DualMapping<P: Send + 'static = ()> {
     kernel_bytes: usize,
-    // Declared in exact drop order: `DualMapping::drop` populates both ranges, then `rw_range`
-    // drops first (queuing RW unmaps + address free) and `kernel_range` drops last (queuing RO/RW
-    // unmaps + address free + physical handle releases after both aliases are unmapped).
+    // Declared in exact drop order: `rw_range` drops first (queuing RW unmap + free onto FIFO
+    // `cuda-reclaim`), `kernel_range` drops second (queuing kernel unmap + free + handle release +
+    // deferred caller payloads `P`), and `table` (already drained) drops last.
     rw_range: Option<VirtualRange>,
     kernel_range: VirtualRange,
+    table: DualSlotTable<P>,
 }
 
-impl DualMapping {
+impl DualMapping<()> {
     /// The minimum allocation granularity of segments in a [`DualMapping`] on `device`.
     pub fn granularity(device: DeviceId) -> Result<usize> {
         PhysicalAllocation::granularity(device)
@@ -1676,6 +1734,19 @@ impl DualMapping {
     /// Fails when `segments` is empty, any segment length is not a positive multiple of the
     /// device's descriptor granularity, sizes overflow, or the driver refuses the reservation.
     pub fn reserve(
+        device: DeviceId,
+        segments: &[(usize, SegmentKind)],
+        access: &[DeviceId],
+    ) -> Result<Self> {
+        Self::reserve_carrying(device, segments, access)
+    }
+}
+
+impl<P: Send + 'static> DualMapping<P> {
+    /// Reserves a contiguous kernel-facing VA range partitioned according to `segments` carrying
+    /// caller-owned payload `P` on each physical segment across map, move, park, remap, and
+    /// release transitions.
+    pub fn reserve_carrying(
         device: DeviceId,
         segments: &[(usize, SegmentKind)],
         access: &[DeviceId],
@@ -1712,10 +1783,10 @@ impl DualMapping {
         )?;
 
         Ok(Self {
-            table,
             kernel_bytes,
             rw_range,
             kernel_range,
+            table,
         })
     }
 
@@ -1798,6 +1869,37 @@ impl DualMapping {
         self.table.parked.len()
     }
 
+    /// Shared reference to the caller payload attached to mapped segment `index`, if any.
+    pub fn payload(&self, index: usize) -> Option<&P> {
+        self.table.segments.get(index)?.payload.as_ref()
+    }
+
+    /// Mutable reference to the caller payload attached to mapped segment `index`, if any.
+    pub fn payload_mut(&mut self, index: usize) -> Option<&mut P> {
+        self.table.segments.get_mut(index)?.payload.as_mut()
+    }
+
+    /// Mutable reference to the caller payload on backed segment `index`, inserting `P::default()`
+    /// if the segment is backed with no payload yet; returns `None` when `index` is out of bounds
+    /// or has no physical backing.
+    pub fn payload_or_default_mut(&mut self, index: usize) -> Option<&mut P>
+    where
+        P: Default,
+    {
+        let seg = self.table.segments.get_mut(index)?;
+        seg.backing.as_ref()?;
+        Some(seg.payload.get_or_insert_with(P::default))
+    }
+
+    /// Iterates `(index, &mut P)` across every segment currently holding a caller payload.
+    pub fn payloads_mut(&mut self) -> impl Iterator<Item = (usize, &mut P)> {
+        self.table
+            .segments
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(idx, seg)| seg.payload.as_mut().map(|payload| (idx, payload)))
+    }
+
     /// The fabric handle exported by segment `index` when created here on a fabric-capable device.
     pub fn fabric_handle(&self, index: usize) -> Option<[u8; 64]> {
         match self.table.segments.get(index)?.backing.as_ref()? {
@@ -1826,23 +1928,42 @@ impl DualMapping {
         &mut self,
         entries: &[(usize, Vec<Arc<PhysicalAllocation>>)],
     ) -> Result<()> {
+        let with_payloads: Vec<(usize, Vec<Arc<PhysicalAllocation>>, Option<P>)> = entries
+            .iter()
+            .map(|(idx, allocs)| (*idx, allocs.clone(), None))
+            .collect();
+        self.map_allocation_segments_with(with_payloads)
+            .map_err(|(error, _)| error)
+    }
+
+    /// Maps a batch of `(index, slabs, payload)` entries, attaching each `payload` directly onto
+    /// its physical segment on success and returning every caller `Option<P>` untouched on error
+    /// so callers can drop payloads outside any mapping mutex.
+    pub fn map_allocation_segments_with(
+        &mut self,
+        entries: Vec<(usize, Vec<Arc<PhysicalAllocation>>, Option<P>)>,
+    ) -> std::result::Result<(), (Error, Vec<Option<P>>)> {
         if entries.is_empty() {
             return Ok(());
         }
         let slots: Vec<(usize, Option<usize>)> =
-            entries.iter().map(|(idx, _)| (*idx, None)).collect();
-        let slabs: Vec<Vec<Arc<PhysicalAllocation>>> =
-            entries.iter().map(|(_, allocs)| allocs.clone()).collect();
-        let plan = self.prepare_map_slots(&slots)?;
-        match plan.execute_map_allocations(slabs) {
+            entries.iter().map(|(idx, _, _)| (*idx, None)).collect();
+        let mut slabs = Vec::with_capacity(entries.len());
+        let mut payloads = Vec::with_capacity(entries.len());
+        for (_, allocs, payload) in entries {
+            slabs.push(allocs);
+            payloads.push(payload);
+        }
+        let plan = match self.table.prepare_map_slots(&slots) {
+            Ok(plan) => plan,
+            Err(error) => return Err((error, payloads)),
+        };
+        match plan.execute_map_allocations(slabs, payloads) {
             Ok(batch) => {
-                self.commit_mapped(batch);
+                self.table.commit_mapped(batch);
                 Ok(())
             }
-            Err((error, abort)) => {
-                self.abort_mapped(abort);
-                Err(error)
-            }
+            Err((error, returned_payloads)) => Err((error, returned_payloads)),
         }
     }
 
@@ -1853,50 +1974,51 @@ impl DualMapping {
     /// # Errors
     ///
     /// Fails when `index` is out of range, is a [`SegmentKind::Guard`] hole, is already mapped,
-    /// has a VMM operation in flight, or the driver refuses.
+    /// or the driver refuses.
     pub fn create_segment(&mut self, index: usize) -> Result<OwnedFd> {
-        let plan = self.prepare_map_slots(&[(index, None)])?;
-        match plan.execute_create_exportable() {
-            Ok((batch, descriptor)) => {
-                self.commit_mapped(batch);
-                Ok(descriptor)
-            }
-            Err((error, abort)) => {
-                self.abort_mapped(abort);
-                Err(error)
-            }
-        }
+        let plan = self.table.prepare_map_slots(&[(index, None)])?;
+        let (batch, descriptor) = plan.execute_create_exportable()?;
+        self.table.commit_mapped(batch);
+        Ok(descriptor)
     }
 
     /// Creates process-local (non-exported) physical storage for segment `index` and maps it.
     /// Consumes no POSIX file descriptor.
     pub fn create_segment_local(&mut self, index: usize) -> Result<()> {
-        let plan = self.prepare_map_slots(&[(index, None)])?;
-        match plan.execute_create_local() {
-            Ok(batch) => {
-                self.commit_mapped(batch);
-                Ok(())
-            }
-            Err((error, abort)) => {
-                self.abort_mapped(abort);
-                Err(error)
-            }
-        }
+        let plan = self.table.prepare_map_slots(&[(index, None)])?;
+        let batch = plan.execute_create_local()?;
+        self.table.commit_mapped(batch);
+        Ok(())
     }
 
     /// Creates `bytes` of process-local physical storage at the start of segment `index` (leaving
     /// `[bytes, reserved)` unmapped).
     pub fn create_segment_within(&mut self, index: usize, bytes: usize) -> Result<()> {
-        let plan = self.prepare_map_slots(&[(index, Some(bytes))])?;
-        match plan.execute_create_local() {
+        let plan = self.table.prepare_map_slots(&[(index, Some(bytes))])?;
+        let batch = plan.execute_create_local()?;
+        self.table.commit_mapped(batch);
+        Ok(())
+    }
+
+    /// Creates process-local physical storage for segment `index` using a caller-supplied
+    /// [`crate::private::PrivateReservation`] booked outside the mapping mutex, returning the
+    /// reservation back on failure so the caller drops it outside the mutex.
+    pub fn create_segment_local_reserved(
+        &mut self,
+        index: usize,
+        bytes: Option<usize>,
+        reservation: crate::private::PrivateReservation,
+    ) -> std::result::Result<(), (Error, crate::private::PrivateReservation)> {
+        let plan = match self.table.prepare_map_slots(&[(index, bytes)]) {
+            Ok(plan) => plan,
+            Err(error) => return Err((error, reservation)),
+        };
+        match plan.execute_create_local_reserved(reservation) {
             Ok(batch) => {
-                self.commit_mapped(batch);
+                self.table.commit_mapped(batch);
                 Ok(())
             }
-            Err((error, abort)) => {
-                self.abort_mapped(abort);
-                Err(error)
-            }
+            Err((error, reservation)) => Err((error, reservation)),
         }
     }
 
@@ -1913,17 +2035,10 @@ impl DualMapping {
         let slots: Vec<(usize, Option<usize>)> =
             imports.iter().map(|&(idx, _)| (idx, None)).collect();
         let descriptors: Vec<&OwnedFd> = imports.iter().map(|&(_, fd)| fd).collect();
-        let plan = self.prepare_map_slots(&slots)?;
-        match plan.execute_import(&descriptors) {
-            Ok(batch) => {
-                self.commit_mapped(batch);
-                Ok(())
-            }
-            Err((error, abort)) => {
-                self.abort_mapped(abort);
-                Err(error)
-            }
-        }
+        let plan = self.table.prepare_map_slots(&slots)?;
+        let batch = plan.execute_import(&descriptors)?;
+        self.table.commit_mapped(batch);
+        Ok(())
     }
 
     /// Unmaps segment `index` from `kernel_range` (and `rw_range` if [`SegmentKind::DualReadOnly`])
@@ -1936,23 +2051,29 @@ impl DualMapping {
     /// `cuMemUnmap` calls per alias and releases their physical handles synchronously. Unmapped or
     /// [`SegmentKind::Guard`] segments in `indices` are no-ops once bounds are checked.
     pub fn release_segments(&mut self, indices: &[usize]) -> Result<()> {
-        self.take_release_segments(indices)?.release()
+        let (released, payloads) = self.take_release_segments_with_payloads(indices)?;
+        let res = released.release();
+        drop(payloads);
+        res
     }
 
     /// Unmaps every mapped segment in `indices` in one context entry using per-segment
     /// `cuMemUnmap` calls per alias and returns their detached physical handles in a
     /// [`ReleasedSegments`] batch so callers can run `cuMemRelease` outside the mapping mutex.
-    /// Unmapped or [`SegmentKind::Guard`] segments in `indices` are no-ops once bounds are
-    /// checked.
-    ///
-    /// Authorizes every segment against `PermissionMap` before any driver unmap runs, and commits
-    /// permission-map removal and backing detachment strictly for segments whose `cuMemUnmap`
-    /// actually succeeded.
     pub fn take_release_segments(&mut self, indices: &[usize]) -> Result<ReleasedSegments> {
-        let plan = self.prepare_unmap_release(indices)?;
-        let outcome = plan.execute();
-        let (released, _) = self.commit_unmap_release(outcome);
+        let (released, _payloads) = self.take_release_segments_with_payloads(indices)?;
         Ok(released)
+    }
+
+    /// Like [`Self::take_release_segments`], also returning detached caller payloads so callers
+    /// run `ReleasedSegments::release()` first and drop payloads second outside any mutex.
+    pub fn take_release_segments_with_payloads(
+        &mut self,
+        indices: &[usize],
+    ) -> Result<(ReleasedSegments, Vec<P>)> {
+        let plan = self.table.prepare_unmap_release(indices)?;
+        let outcome = plan.execute();
+        Ok(self.table.commit_unmap_release(outcome))
     }
 
     /// Migrates `count` contiguous mapped segments `[src_start, src_start + count)` directly into
@@ -1960,20 +2081,48 @@ impl DualMapping {
     /// entry and per-segment `cuMemUnmap` and `cuMemSetAccess` calls per alias (zero physical HBM
     /// allocation/deallocation churn).
     ///
-    /// On a destination mapping or access-grant failure, restores all physical handles back to
-    /// `[src_start, src_start + count)` so handles are never silently dropped.
-    ///
-    /// The caller has observed every device access to `[src_start, src_start + count)` drained
-    /// before calling.
+    /// On a destination mapping or access-grant failure, restores all physical handles (and their
+    /// caller payloads) back to `[src_start, src_start + count)` so handles are never silently
+    /// dropped.
     pub fn move_segments_range(
         &mut self,
         src_start: usize,
         dst_start: usize,
         count: usize,
     ) -> Result<()> {
-        let plan = self.prepare_move_range(src_start, dst_start, count)?;
+        let commit = self.move_segments_range_commit(src_start, dst_start, count);
+        let _ = commit.orphaned.release();
+        drop(commit.detached_payloads);
+        commit.result
+    }
+
+    /// Like [`Self::move_segments_range`], returning the full [`DualParkCommit`] so callers can
+    /// run `orphaned.release()`, drop `detached_payloads`, and re-register `intact_indices`
+    /// outside the mapping mutex.
+    pub fn move_segments_range_commit(
+        &mut self,
+        src_start: usize,
+        dst_start: usize,
+        count: usize,
+    ) -> DualParkCommit<P> {
+        let plan = match self.table.prepare_move_range(src_start, dst_start, count) {
+            Ok(plan) => plan,
+            Err(error) => {
+                let intact_indices: Vec<usize> = (src_start..src_start.saturating_add(count))
+                    .filter(|&idx| self.is_mapped(idx))
+                    .collect();
+                return DualParkCommit {
+                    result: Err(error),
+                    orphaned: ReleasedSegments::empty(self.table.device),
+                    detached_payloads: Vec::new(),
+                    detached_indices: Vec::new(),
+                    intact_indices,
+                    partial_indices: Vec::new(),
+                };
+            }
+        };
         let outcome = plan.execute();
-        self.commit_move_range(outcome).result
+        self.table.commit_move_range(outcome)
     }
 
     /// Migrates the physical backing of mapped segment `from` directly into unmapped segment `to`
@@ -1985,7 +2134,8 @@ impl DualMapping {
     }
 
     /// Unmaps `count` contiguous mapped segments `[start, start + count)` in one context entry
-    /// with per-segment `cuMemUnmap` calls and parks their physical handles in the free pool.
+    /// with per-segment `cuMemUnmap` calls and parks their physical handles (with caller payloads)
+    /// in the free pool.
     ///
     /// `reverse = true` pushes in LIFO tail-retirement order (`start + count - 1` down to `start`);
     /// `reverse = false` pushes in ascending slot order (`start` up to `start + count - 1`).
@@ -1996,143 +2146,80 @@ impl DualMapping {
         front: bool,
         reverse: bool,
     ) -> Result<()> {
-        let plan = self.prepare_unmap_park(start, count)?;
-        let outcome = plan.execute();
-        let commit = self.commit_unmap_park(outcome, front, reverse);
+        let commit = self.park_range_commit(start, count, front, reverse);
         let _ = commit.orphaned.release();
+        drop(commit.detached_payloads);
         commit.result
     }
 
-    /// Extracts the parked physical handles at `parked_indices` (distinct pre-operation indices
-    /// into `self.parked`, in exact mapping order) and maps them into contiguous unmapped segments
-    /// `[start, start + parked_indices.len())` in one context entry with per-segment
-    /// `cuMemSetAccess` calls per alias, preserving the relative order of all remaining parked
-    /// handles.
-    ///
-    /// On any mapping or access-grant failure, every selected handle is restored to its exact
-    /// pre-call position in `self.parked` (`DriverHostStateSync`, `NoHandleLeak`).
-    pub fn map_parked_indices(&mut self, start: usize, parked_indices: &[usize]) -> Result<()> {
-        let plan = self.prepare_map_parked(start, parked_indices)?;
-        let outcome = plan.execute();
-        self.commit_map_parked(outcome)
-    }
-
-    /// Phase 1 (under brief mapping mutex): validates every `(index, opt_bytes)` slot, marks them
-    /// `in_flight`, and returns a [`DualMapReservation`] so slow CUDA VMM allocation, descriptor
-    /// import, `cuMemMap`, and `cuMemSetAccess` calls execute completely outside the mutex.
-    pub fn prepare_map_slots(
+    /// Like [`Self::park_range`], returning the full [`DualParkCommit`] so callers can run
+    /// `orphaned.release()`, drop `detached_payloads`, and re-register `intact_indices` outside
+    /// the mapping mutex.
+    pub fn park_range_commit(
         &mut self,
-        slots: &[(usize, Option<usize>)],
-    ) -> Result<DualMapReservation> {
-        self.table.prepare_map_slots(slots)
-    }
-
-    /// Phase 3 (under brief mapping mutex): commits a [`DualMappedBatch`] produced outside the
-    /// mutex into `self.table.segments`, clears `in_flight`, publishes lock-free `DualView`
-    /// residency, and records trace mappings.
-    pub fn commit_mapped(&mut self, batch: DualMappedBatch) {
-        self.table.commit_mapped(batch);
-    }
-
-    /// Phase 3 rollback (under brief mapping mutex): clears `in_flight` on reserved segment slots
-    /// whose out-of-lock mapping step failed.
-    pub fn abort_mapped(&mut self, abort: DualMapAbort) {
-        self.table.abort_mapped(abort);
-    }
-
-    /// Phase 1 (under brief mapping mutex) for [`Self::take_release_segments`]: validates bounds
-    /// and `in_flight`, authorizes each mapped segment against `PermissionMap`, hides authorized
-    /// segments from lock-free [`DualView`], marks them `in_flight`, and returns a
-    /// [`DualUnmapPlan`] whose [`DualUnmapPlan::execute`] runs `cuMemUnmap` outside the mutex.
-    pub fn prepare_unmap_release(&mut self, indices: &[usize]) -> Result<DualUnmapPlan> {
-        self.table.prepare_unmap_release(indices)
-    }
-
-    /// Phase 1 (under brief mapping mutex) for [`Self::park_range`]: validates `[start, start +
-    /// count)` are all mapped and not `in_flight`, verifies all `PermissionMap` regions
-    /// atomically, hides them from [`DualView`], marks them `in_flight`, and returns a
-    /// [`DualUnmapPlan`] whose [`DualUnmapPlan::execute`] runs `cuMemUnmap` outside the mutex.
-    pub fn prepare_unmap_park(&mut self, start: usize, count: usize) -> Result<DualUnmapPlan> {
-        self.table.prepare_unmap_park(start, count)
-    }
-
-    /// Phase 3 (under brief mapping mutex) for [`Self::prepare_unmap_release`]: clears `in_flight`,
-    /// commits `PermissionMap` release and trace unmaps for aliases that actually unmapped,
-    /// restores lock-free [`DualView`] for segments untouched by a driver refusal, and returns
-    /// `(ReleasedSegments, detached_indices)` so `cuMemRelease` and slab/quota teardown run
-    /// outside the mutex.
-    pub fn commit_unmap_release(
-        &mut self,
-        outcome: DualUnmapOutcome,
-    ) -> (ReleasedSegments, Vec<usize>) {
-        self.table.commit_unmap_release(outcome)
-    }
-
-    /// Phase 3 (under brief mapping mutex) for [`Self::prepare_unmap_park`]: clears `in_flight` and
-    /// pushes detached handles into `self.table.parked` on full success, or returns exact
-    /// `detached_indices`, `intact_indices`, and any partially unmapped handles in `orphaned` for
-    /// out-of-lock `cuMemRelease` and slab/registry reconciliation on error.
-    pub fn commit_unmap_park(
-        &mut self,
-        outcome: DualUnmapOutcome,
+        start: usize,
+        count: usize,
         front: bool,
         reverse: bool,
-    ) -> DualParkCommit {
+    ) -> DualParkCommit<P> {
+        let plan = match self.table.prepare_unmap_park(start, count) {
+            Ok(plan) => plan,
+            Err(error) => {
+                let intact_indices: Vec<usize> = (start..start.saturating_add(count))
+                    .filter(|&idx| self.is_mapped(idx))
+                    .collect();
+                return DualParkCommit {
+                    result: Err(error),
+                    orphaned: ReleasedSegments::empty(self.table.device),
+                    detached_payloads: Vec::new(),
+                    detached_indices: Vec::new(),
+                    intact_indices,
+                    partial_indices: Vec::new(),
+                };
+            }
+        };
+        let outcome = plan.execute();
         self.table.commit_unmap_park(outcome, front, reverse)
     }
 
-    /// Phase 1 (under brief mapping mutex) for [`Self::move_segments_range`]: validates source and
-    /// destination ranges, verifies all source `PermissionMap` regions atomically, hides source
-    /// slots from [`DualView`], marks both source and destination slots `in_flight`, and extracts
-    /// source backings into a [`DualMovePlan`] so `cuMemUnmap`, `cuMemMap`, `cuMemSetAccess`, and
-    /// any rollback execute completely outside the mutex.
-    pub fn prepare_move_range(
-        &mut self,
-        src_start: usize,
-        dst_start: usize,
-        count: usize,
-    ) -> Result<DualMovePlan> {
-        self.table.prepare_move_range(src_start, dst_start, count)
-    }
-
-    /// Phase 3 (under brief mapping mutex) for [`Self::prepare_move_range`]: clears `in_flight` on
-    /// all source and destination slots and returns exact `detached_indices` and `intact_indices`
-    /// slot sets so callers keep slabs and buffer registrations in 1:1 lockstep across every
-    /// failure and rollback path.
-    pub fn commit_move_range(&mut self, outcome: DualMoveOutcome) -> DualParkCommit {
-        self.table.commit_move_range(outcome)
-    }
-
-    /// Phase 1 (under brief mapping mutex) for [`Self::map_parked_indices`]: validates destination
-    /// slots and `parked_indices`, marks `[start, start + count)` `in_flight`, and extracts the
-    /// selected parked handles so `cuMemMap` and `cuMemSetAccess` execute completely outside the
-    /// mutex.
-    pub fn prepare_map_parked(
-        &mut self,
-        start: usize,
-        parked_indices: &[usize],
-    ) -> Result<DualMapParkedPlan> {
-        self.table.prepare_map_parked(start, parked_indices)
-    }
-
-    /// Phase 3 (under brief mapping mutex) for [`Self::prepare_map_parked`]: commits mapped
-    /// segments on success or restores every selected parked handle back into `self.table.parked`
-    /// (and clears `in_flight`) on failure.
-    pub fn commit_map_parked(&mut self, outcome: DualMapParkedOutcome) -> Result<()> {
+    /// Extracts the parked physical handles (with caller payloads) at `parked_indices` (distinct
+    /// pre-operation indices into `self.parked`, in exact mapping order) and maps them into
+    /// contiguous unmapped segments `[start, start + parked_indices.len())` in one context entry
+    /// with per-segment `cuMemSetAccess` calls per alias, preserving the relative order of all
+    /// remaining parked handles.
+    ///
+    /// On any mapping or access-grant failure, every selected handle and its caller payload are
+    /// restored to their exact pre-call position in `self.parked`.
+    pub fn map_parked_indices(&mut self, start: usize, parked_indices: &[usize]) -> Result<()> {
+        let plan = self.table.prepare_map_parked(start, parked_indices)?;
+        let outcome = plan.execute();
         self.table.commit_map_parked(outcome)
     }
 
     /// Releases up to `count` parked physical handles from the shared free pool (`front = false`
     /// pops from the back first) and returns how many handles were released.
     pub fn release_parked(&mut self, count: usize, front: bool) -> Result<usize> {
-        let (n, batch) = self.take_release_parked(count, front);
-        batch.release().map(|()| n)
+        let (n, batch, payloads) = self.take_release_parked_with_payloads(count, front);
+        let res = batch.release();
+        drop(payloads);
+        res.map(|()| n)
     }
 
     /// Detaches up to `count` parked physical handles from the shared free pool (`front = false`
     /// pops from the back first) into a [`ReleasedSegments`] batch so callers can run
     /// `cuMemRelease` outside the mapping mutex.
     pub fn take_release_parked(&mut self, count: usize, front: bool) -> (usize, ReleasedSegments) {
+        let (n, batch, _payloads) = self.take_release_parked_with_payloads(count, front);
+        (n, batch)
+    }
+
+    /// Like [`Self::take_release_parked`], also returning detached caller payloads for out-of-lock
+    /// drop strictly after `ReleasedSegments::release()`.
+    pub fn take_release_parked_with_payloads(
+        &mut self,
+        count: usize,
+        front: bool,
+    ) -> (usize, ReleasedSegments, Vec<P>) {
         self.table.take_release_parked(count, front)
     }
 
@@ -2140,21 +2227,36 @@ impl DualMapping {
     /// removed in descending index order so indices stay stable) and returns how many handles were
     /// released.
     pub fn release_parked_indices(&mut self, indices: &[usize]) -> Result<usize> {
-        let (released, batch) = self.take_release_parked_indices(indices);
-        batch.release().map(|()| released)
+        let (released, batch, payloads) = self.take_release_parked_indices_with_payloads(indices);
+        let res = batch.release();
+        drop(payloads);
+        res.map(|()| released)
     }
 
     /// Detaches parked physical handles at the given indices in `self.parked` (deduplicated and
     /// removed in descending index order so indices stay stable) into a [`ReleasedSegments`] batch
     /// so callers can run `cuMemRelease` outside the mapping mutex.
     pub fn take_release_parked_indices(&mut self, indices: &[usize]) -> (usize, ReleasedSegments) {
+        let (n, batch, _payloads) = self.take_release_parked_indices_with_payloads(indices);
+        (n, batch)
+    }
+
+    /// Like [`Self::take_release_parked_indices`], also returning detached caller payloads for
+    /// out-of-lock drop strictly after `ReleasedSegments::release()`.
+    pub fn take_release_parked_indices_with_payloads(
+        &mut self,
+        indices: &[usize],
+    ) -> (usize, ReleasedSegments, Vec<P>) {
         self.table.take_release_parked_indices(indices)
     }
 
     /// Kernel-facing [`Lease`] covering the entire reserved kernel VA range `[kernel_address,
     /// kernel_address + kernel_len)` and keeping this [`DualMapping`] alive until every lease
     /// drops.
-    pub fn kernel_lease(self: &Arc<Self>) -> Lease {
+    pub fn kernel_lease(self: &Arc<Self>) -> Lease
+    where
+        P: Sync,
+    {
         let range = DeviceRange::new(
             DevicePtr::from_address(self.table.kernel_address),
             self.kernel_bytes,
@@ -2166,7 +2268,10 @@ impl DualMapping {
     /// Kernel-facing [`Lease`] narrowed to segment `index` (`ReadOnly` for
     /// [`SegmentKind::DualReadOnly`], `ReadWrite` for [`SegmentKind::ReadWrite`]). Refuses
     /// [`SegmentKind::Guard`] and unmapped segments.
-    pub fn segment_ro_lease(self: &Arc<Self>, index: usize) -> Result<Lease> {
+    pub fn segment_ro_lease(self: &Arc<Self>, index: usize) -> Result<Lease>
+    where
+        P: Sync,
+    {
         let Some(seg) = self.table.segments.get(index) else {
             return Err(Error::invalid(format!("segment {index} does not exist")));
         };
@@ -2190,7 +2295,10 @@ impl DualMapping {
     ///
     /// The returned [`Lease<ReadWrite>`] cannot be converted into a kernel-facing [`Lease`],
     /// [`DevicePtr`], `ops::Tensor`, or `Handles<ObjectEntry>`.
-    pub fn segment_write_lease(self: &Arc<Self>, index: usize) -> Result<Lease<ReadWrite>> {
+    pub fn segment_write_lease(self: &Arc<Self>, index: usize) -> Result<Lease<ReadWrite>>
+    where
+        P: Sync,
+    {
         let Some(seg) = self.table.segments.get(index) else {
             return Err(Error::invalid(format!("segment {index} does not exist")));
         };
@@ -2226,7 +2334,10 @@ impl DualMapping {
         self: &Arc<Self>,
         kernel_offset: u64,
         bytes: u64,
-    ) -> Result<Lease<ReadWrite>> {
+    ) -> Result<Lease<ReadWrite>>
+    where
+        P: Sync,
+    {
         // SAFETY: `Arc<Self>` keeps `self` alive until every write lease drops.
         unsafe { self.write_lease_at_with(Arc::clone(self), kernel_offset, bytes) }
     }
@@ -2237,7 +2348,7 @@ impl DualMapping {
     /// # Safety
     ///
     /// `owner` must keep this [`DualMapping`] alive for at least as long as any clone of `owner`
-    /// exists (for example, `Arc<Storage>` holding `Mutex<DualMapping>`).
+    /// exists (for example, `Arc<Storage>` holding `Mutex<DualMapping<P>>`).
     pub unsafe fn write_lease_at_with<T: Any + Send + Sync>(
         &self,
         owner: Arc<T>,
@@ -2253,21 +2364,31 @@ impl DualMapping {
     }
 }
 
-/// Standalone transactional batch mapper over pre-validated `(DualSlotTarget, PendingMap)` pairs,
-/// executing `PermissionMap` region registration, `cuMemMap`, and per-segment `cuMemSetAccess`
-/// completely outside any [`DualMapping`] mutex.
+/// Standalone transactional batch mapper over pre-validated `(DualSlotTarget, PendingMap<P>)`
+/// pairs, executing `PermissionMap` region registration, `cuMemMap`, and per-segment
+/// `cuMemSetAccess`.
 ///
-/// Unwinds every mapped alias and region on error and returns every caller [`PendingMap`] in exact
-/// original input order.
-fn map_targets_in_context(
+/// Unwinds every mapped alias and region on error and returns every caller [`PendingMap<P>`] (with
+/// its caller payload `P`) in exact original input order.
+/// Partitioned result of applying a [`DualUnmapOutcome`] to [`DualSlotTable`].
+struct AppliedUnmap<P> {
+    result: Result<()>,
+    detached: Vec<(usize, ParkedSegment<P>)>,
+    intact_indices: Vec<usize>,
+    partial_indices: Vec<usize>,
+}
+
+type MapTargetsResult<P> = std::result::Result<Vec<StagedMap<P>>, (Error, Vec<PendingMap<P>>)>;
+
+fn map_targets_in_context<P>(
     device: DeviceId,
     kernel_address: u64,
     rw_address: Option<u64>,
     access: &[DeviceId],
     driver: &Driver,
     targets: &[DualSlotTarget],
-    entries: Vec<PendingMap>,
-) -> std::result::Result<Vec<StagedMap>, (Error, Vec<PendingMap>)> {
+    entries: Vec<PendingMap<P>>,
+) -> MapTargetsResult<P> {
     if entries.is_empty() {
         return Ok(Vec::new());
     }
@@ -2280,7 +2401,7 @@ fn map_targets_in_context(
         }
     }
 
-    let mut ordered: Vec<PlannedMap> = entries
+    let mut ordered: Vec<PlannedMap<P>> = entries
         .into_iter()
         .zip(targets.iter().copied())
         .zip(resolved_spans)
@@ -2296,9 +2417,9 @@ fn map_targets_in_context(
         .collect();
     ordered.sort_by_key(|plan| plan.kernel_offset);
 
-    let mut staged: Vec<StagedMap> = Vec::with_capacity(total);
+    let mut staged: Vec<StagedMap<P>> = Vec::with_capacity(total);
     let mut iter = ordered.into_iter();
-    let mut map_error: Option<(Error, usize, PendingMap)> = None;
+    let mut map_error: Option<(Error, usize, PendingMap<P>)> = None;
 
     for plan in iter.by_ref() {
         let PlannedMap {
@@ -2370,14 +2491,15 @@ fn map_targets_in_context(
             rw_region,
             backing: entry.backing,
             reservation: entry.reservation,
+            payload: entry.payload,
         });
     }
 
-    let unwind = |staged: Vec<StagedMap>,
-                  failed: Option<(usize, PendingMap)>,
-                  rest: std::vec::IntoIter<PlannedMap>|
-     -> Vec<PendingMap> {
-        let mut restored: Vec<Option<PendingMap>> = (0..total).map(|_| None).collect();
+    let unwind = |staged: Vec<StagedMap<P>>,
+                  failed: Option<(usize, PendingMap<P>)>,
+                  rest: std::vec::IntoIter<PlannedMap<P>>|
+     -> Vec<PendingMap<P>> {
+        let mut restored: Vec<Option<PendingMap<P>>> = (0..total).map(|_| None).collect();
         for item in staged {
             if let Some((_, rw_addr)) = item.rw_target {
                 let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
@@ -2398,6 +2520,7 @@ fn map_targets_in_context(
                 bytes: item.bytes,
                 backing: item.backing,
                 reservation: item.reservation,
+                payload: item.payload,
             });
         }
         if let Some((order, entry)) = failed {
@@ -2513,40 +2636,16 @@ fn execute_unmap_spans_with(
 }
 
 impl DualMapReservation {
-    fn into_abort(self) -> DualMapAbort {
-        DualMapAbort {
-            indices: self.slots.into_iter().map(|s| s.index).collect(),
-        }
-    }
-
-    /// Creates exportable physical storage for the single reserved slot and maps it outside the
-    /// [`DualMapping`] mutex.
-    pub fn execute_create_exportable(
-        self,
-    ) -> std::result::Result<(DualMappedBatch, OwnedFd), (Error, DualMapAbort)> {
+    /// Creates exportable physical storage for the single reserved slot and maps it.
+    fn execute_create_exportable<P>(self) -> Result<(DualMappedBatch<P>, OwnedFd)> {
         let Some(&slot) = self.slots.first() else {
-            return Err((
-                Error::invalid("create_segment requires one reserved slot"),
-                self.into_abort(),
-            ));
+            return Err(Error::invalid("create_segment requires one reserved slot"));
         };
-        let (created, descriptor) = match PhysicalAllocation::create(self.device, slot.bytes) {
-            Ok(pair) => pair,
-            Err(error) => return Err((error, self.into_abort())),
-        };
-        let context = match PrimaryContext::retain(self.device) {
-            Ok(context) => context,
-            Err(error) => return Err((error, self.into_abort())),
-        };
-        let _guard = match context.enter() {
-            Ok(guard) => guard,
-            Err(error) => return Err((error, self.into_abort())),
-        };
-        let driver = match driver() {
-            Ok(driver) => driver,
-            Err(error) => return Err((error, self.into_abort())),
-        };
-        match map_targets_in_context(
+        let (created, descriptor) = PhysicalAllocation::create(self.device, slot.bytes)?;
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+        match map_targets_in_context::<P>(
             self.device,
             self.kernel_address,
             self.rw_address,
@@ -2558,27 +2657,58 @@ impl DualMapReservation {
                 bytes: slot.bytes,
                 backing: SegmentBacking::Created(Arc::new(created)),
                 reservation: None,
+                payload: None,
             }],
         ) {
             Ok(staged) => Ok((DualMappedBatch { staged }, descriptor)),
-            Err((error, _)) => Err((error, self.into_abort())),
+            Err((error, _)) => Err(error),
         }
     }
 
     /// Creates process-local (non-exported) physical storage for the single reserved slot (honoring
-    /// its requested partial/full `bytes`) and maps it outside the [`DualMapping`] mutex.
-    pub fn execute_create_local(
+    /// its requested partial/full `bytes`), booking `PrivateReservation` internally.
+    fn execute_create_local<P>(self) -> Result<DualMappedBatch<P>> {
+        let Some(&slot) = self.slots.first() else {
+            return Err(Error::invalid(
+                "create_segment_local requires one reserved slot",
+            ));
+        };
+        let granularity = HandleType::Descriptor.granularity(self.device)?;
+        if slot.bytes == 0 || !slot.bytes.is_multiple_of(granularity) || slot.bytes > slot.reserved
+        {
+            return Err(Error::invalid(format!(
+                "segment {} of {} bytes cannot hold {} bytes in multiples of the \
+                 {granularity}-byte granularity",
+                slot.index, slot.reserved, slot.bytes
+            )));
+        }
+        let reservation = crate::private::reserve(
+            self.device,
+            slot.bytes as u64,
+            crate::private::NvmlPresence::Counted,
+        )?;
+        self.execute_create_local_reserved(reservation)
+            .map_err(|(error, reservation)| {
+                drop(reservation);
+                error
+            })
+    }
+
+    /// Creates process-local physical storage using a caller-supplied [`PrivateReservation`],
+    /// returning the reservation untouched on error so the caller can drop it outside any lock.
+    fn execute_create_local_reserved<P>(
         self,
-    ) -> std::result::Result<DualMappedBatch, (Error, DualMapAbort)> {
+        reservation: crate::private::PrivateReservation,
+    ) -> std::result::Result<DualMappedBatch<P>, (Error, crate::private::PrivateReservation)> {
         let Some(&slot) = self.slots.first() else {
             return Err((
                 Error::invalid("create_segment_local requires one reserved slot"),
-                self.into_abort(),
+                reservation,
             ));
         };
         let granularity = match HandleType::Descriptor.granularity(self.device) {
             Ok(granularity) => granularity,
-            Err(error) => return Err((error, self.into_abort())),
+            Err(error) => return Err((error, reservation)),
         };
         if slot.bytes == 0 || !slot.bytes.is_multiple_of(granularity) || slot.bytes > slot.reserved
         {
@@ -2588,36 +2718,28 @@ impl DualMapReservation {
                      {granularity}-byte granularity",
                     slot.index, slot.reserved, slot.bytes
                 )),
-                self.into_abort(),
+                reservation,
             ));
         }
-        let reservation = match crate::private::reserve(
-            self.device,
-            slot.bytes as u64,
-            crate::private::NvmlPresence::Counted,
-        ) {
-            Ok(res) => res,
-            Err(error) => return Err((error, self.into_abort())),
-        };
         let _window = crate::private::lock_device_window(self.device);
         let context = match PrimaryContext::retain(self.device) {
             Ok(context) => context,
-            Err(error) => return Err((error, self.into_abort())),
+            Err(error) => return Err((error, reservation)),
         };
         let _guard = match context.enter() {
             Ok(guard) => guard,
-            Err(error) => return Err((error, self.into_abort())),
+            Err(error) => return Err((error, reservation)),
         };
         let driver = match driver() {
             Ok(driver) => driver,
-            Err(error) => return Err((error, self.into_abort())),
+            Err(error) => return Err((error, reservation)),
         };
         let handle = match create_local_allocation(self.device, slot.bytes) {
             Ok(handle) => handle,
-            Err(error) => return Err((error, self.into_abort())),
+            Err(error) => return Err((error, reservation)),
         };
         reservation.mark_nvml_live();
-        match map_targets_in_context(
+        match map_targets_in_context::<P>(
             self.device,
             self.kernel_address,
             self.rw_address,
@@ -2628,120 +2750,77 @@ impl DualMapReservation {
                 index: slot.index,
                 bytes: slot.bytes,
                 backing: SegmentBacking::Owned(Arc::new(handle)),
-                reservation: Some(reservation),
+                reservation: None,
+                payload: None,
             }],
         ) {
-            Ok(staged) => Ok(DualMappedBatch { staged }),
-            Err((error, _)) => Err((error, self.into_abort())),
+            Ok(mut staged) => {
+                if let Some(entry) = staged.first_mut() {
+                    entry.reservation = Some(reservation);
+                }
+                Ok(DualMappedBatch { staged })
+            }
+            Err((error, returned)) => {
+                // Unwind handle before returning reservation so NVML drops before `Item::Private`.
+                drop(returned);
+                Err((error, reservation))
+            }
         }
     }
 
-    /// Maps pre-acquired physical [`PhysicalAllocation`] slab lists onto each reserved slot
-    /// outside the [`DualMapping`] mutex.
-    pub fn execute_map_allocations(
+    /// Maps pre-acquired physical [`PhysicalAllocation`] slab lists and caller payloads onto each
+    /// reserved slot, returning every caller `Option<P>` untouched on failure.
+    fn execute_map_allocations<P>(
         self,
         slabs: Vec<Vec<Arc<PhysicalAllocation>>>,
-    ) -> std::result::Result<DualMappedBatch, (Error, DualMapAbort)> {
+        payloads: Vec<Option<P>>,
+    ) -> std::result::Result<DualMappedBatch<P>, (Error, Vec<Option<P>>)> {
         if self.slots.is_empty() {
             return Ok(DualMappedBatch { staged: Vec::new() });
         }
-        if slabs.len() != self.slots.len() {
+        if slabs.len() != self.slots.len() || payloads.len() != self.slots.len() {
             return Err((
                 Error::invalid(format!(
-                    "expected {} slab vectors for reserved slots, got {}",
+                    "expected {} slab vectors and payloads for reserved slots, got {} / {}",
                     self.slots.len(),
-                    slabs.len()
+                    slabs.len(),
+                    payloads.len()
                 )),
-                self.into_abort(),
+                payloads,
             ));
         }
-        let mut pending = Vec::with_capacity(self.slots.len());
-        for (slot, allocs) in self.slots.iter().zip(slabs) {
+        for (slot, allocs) in self.slots.iter().zip(&slabs) {
             let meta: Vec<(DeviceId, usize, bool)> = allocs
                 .iter()
                 .map(|alloc| (alloc.device(), alloc.len(), alloc.raw_handle().is_some()))
                 .collect();
             if let Err(error) = validate_slab_spans(self.device, slot.bytes, &meta) {
-                return Err((error, self.into_abort()));
+                return Err((error, payloads));
             }
-            pending.push(PendingMap {
-                index: slot.index,
-                bytes: slot.bytes,
-                backing: SegmentBacking::Slabs(allocs),
-                reservation: None,
-            });
         }
         let context = match PrimaryContext::retain(self.device) {
             Ok(context) => context,
-            Err(error) => return Err((error, self.into_abort())),
+            Err(error) => return Err((error, payloads)),
         };
         let _guard = match context.enter() {
             Ok(guard) => guard,
-            Err(error) => return Err((error, self.into_abort())),
+            Err(error) => return Err((error, payloads)),
         };
         let driver = match driver() {
             Ok(driver) => driver,
-            Err(error) => return Err((error, self.into_abort())),
-        };
-        match map_targets_in_context(
-            self.device,
-            self.kernel_address,
-            self.rw_address,
-            &self.access,
-            driver,
-            &self.slots,
-            pending,
-        ) {
-            Ok(staged) => Ok(DualMappedBatch { staged }),
-            Err((error, _)) => Err((error, self.into_abort())),
-        }
-    }
-
-    /// Imports POSIX descriptors and maps them onto each reserved slot outside the [`DualMapping`]
-    /// mutex.
-    pub fn execute_import(
-        self,
-        descriptors: &[&OwnedFd],
-    ) -> std::result::Result<DualMappedBatch, (Error, DualMapAbort)> {
-        if self.slots.is_empty() {
-            return Ok(DualMappedBatch { staged: Vec::new() });
-        }
-        if descriptors.len() != self.slots.len() {
-            return Err((
-                Error::invalid(format!(
-                    "expected {} descriptors for reserved slots, got {}",
-                    self.slots.len(),
-                    descriptors.len()
-                )),
-                self.into_abort(),
-            ));
-        }
-        let context = match PrimaryContext::retain(self.device) {
-            Ok(context) => context,
-            Err(error) => return Err((error, self.into_abort())),
-        };
-        let _guard = match context.enter() {
-            Ok(guard) => guard,
-            Err(error) => return Err((error, self.into_abort())),
-        };
-        let driver = match driver() {
-            Ok(driver) => driver,
-            Err(error) => return Err((error, self.into_abort())),
-        };
-        let workers = default_import_workers(descriptors.len());
-        let imported = match import_descriptors(self.device, descriptors, workers) {
-            Ok(imported) => imported,
-            Err(error) => return Err((error, self.into_abort())),
+            Err(error) => return Err((error, payloads)),
         };
         let pending = self
             .slots
             .iter()
-            .zip(imported)
-            .map(|(slot, owned)| PendingMap {
+            .zip(slabs)
+            .zip(payloads)
+            .map(|((slot, allocs), payload)| PendingMap {
                 index: slot.index,
                 bytes: slot.bytes,
-                backing: SegmentBacking::Owned(Arc::new(owned)),
+                backing: SegmentBacking::Slabs(allocs),
                 reservation: None,
+                payload,
             })
             .collect();
         match map_targets_in_context(
@@ -2754,7 +2833,53 @@ impl DualMapReservation {
             pending,
         ) {
             Ok(staged) => Ok(DualMappedBatch { staged }),
-            Err((error, _)) => Err((error, self.into_abort())),
+            Err((error, returned)) => {
+                let returned_payloads = returned.into_iter().map(|entry| entry.payload).collect();
+                Err((error, returned_payloads))
+            }
+        }
+    }
+
+    /// Imports POSIX descriptors and maps them onto each reserved slot.
+    fn execute_import<P>(self, descriptors: &[&OwnedFd]) -> Result<DualMappedBatch<P>> {
+        if self.slots.is_empty() {
+            return Ok(DualMappedBatch { staged: Vec::new() });
+        }
+        if descriptors.len() != self.slots.len() {
+            return Err(Error::invalid(format!(
+                "expected {} descriptors for reserved slots, got {}",
+                self.slots.len(),
+                descriptors.len()
+            )));
+        }
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+        let workers = default_import_workers(descriptors.len());
+        let imported = import_descriptors(self.device, descriptors, workers)?;
+        let pending = self
+            .slots
+            .iter()
+            .zip(imported)
+            .map(|(slot, owned)| PendingMap {
+                index: slot.index,
+                bytes: slot.bytes,
+                backing: SegmentBacking::Owned(Arc::new(owned)),
+                reservation: None,
+                payload: None,
+            })
+            .collect();
+        match map_targets_in_context(
+            self.device,
+            self.kernel_address,
+            self.rw_address,
+            &self.access,
+            driver,
+            &self.slots,
+            pending,
+        ) {
+            Ok(staged) => Ok(DualMappedBatch { staged }),
+            Err((error, _)) => Err(error),
         }
     }
 }
@@ -2772,9 +2897,8 @@ impl DualUnmapPlan {
         }
     }
 
-    /// Executes per-segment `cuMemUnmap` calls for every alias in this plan completely outside any
-    /// [`DualMapping`] mutex.
-    pub fn execute(self) -> DualUnmapOutcome {
+    /// Executes per-segment `cuMemUnmap` calls for every alias in this plan.
+    fn execute(self) -> DualUnmapOutcome {
         let count = self.authorized.len();
         if count == 0 {
             return DualUnmapOutcome {
@@ -2843,24 +2967,23 @@ impl DualUnmapPlan {
     }
 }
 
-impl DualMovePlan {
+impl<P> DualMovePlan<P> {
     /// Executes source `cuMemUnmap`, destination `cuMemMap` + `cuMemSetAccess` in LIFO order, and
-    /// rollback remap onto source on destination failure — all completely outside any
-    /// [`DualMapping`] mutex.
-    pub fn execute(mut self) -> DualMoveOutcome {
+    /// rollback remap onto source on destination failure. Detached handles and caller payloads are
+    /// returned in `orphaned` / `detached_payloads` rather than released in place so callers drop
+    /// payloads strictly after `orphaned.release()` and outside any mutex.
+    fn execute(mut self) -> DualMoveOutcome<P> {
         if self.sources.is_empty() {
             return DualMoveOutcome {
                 kind: DualMoveOutcomeKind::Noop,
             };
         }
-        let dst_indices: Vec<usize> = self.destinations.iter().map(|d| d.index).collect();
         let context = match PrimaryContext::retain(self.device) {
             Ok(context) => context,
             Err(error) => {
                 return DualMoveOutcome {
                     kind: DualMoveOutcomeKind::RestoreIntact {
                         sources: self.sources,
-                        dst_indices,
                         error,
                     },
                 };
@@ -2872,7 +2995,6 @@ impl DualMovePlan {
                 return DualMoveOutcome {
                     kind: DualMoveOutcomeKind::RestoreIntact {
                         sources: self.sources,
-                        dst_indices,
                         error,
                     },
                 };
@@ -2884,7 +3006,6 @@ impl DualMovePlan {
                 return DualMoveOutcome {
                     kind: DualMoveOutcomeKind::RestoreIntact {
                         sources: self.sources,
-                        dst_indices,
                         error,
                     },
                 };
@@ -2932,16 +3053,18 @@ impl DualMovePlan {
         }
 
         if let Err(error) = unmap_result {
-            // Release any fully-unmapped physical handles right here outside the mapping mutex so
-            // `commit_move_range` never executes `cuMemRelease` while holding the lock.
             let mut cleared_src = Vec::new();
             let mut surviving = Vec::new();
             let mut orphaned = Vec::new();
+            let mut detached_payloads = Vec::new();
             for (pos, src) in self.sources.into_iter().enumerate() {
                 let rem_kernel = !kernel_unmapped[pos];
                 let rem_rw = src.target.rw_target.is_some() && !rw_unmapped[pos];
                 if !rem_kernel && !rem_rw {
                     cleared_src.push(src.target.index);
+                    if let Some(payload) = src.payload {
+                        detached_payloads.push(payload);
+                    }
                     orphaned.push(ReleasedItem::Dual {
                         backing: src.backing,
                         reservation: src.reservation,
@@ -2950,19 +3073,16 @@ impl DualMovePlan {
                     surviving.push((src, rem_kernel, rem_rw));
                 }
             }
-            if !orphaned.is_empty() {
-                let _ = ReleasedSegments {
-                    device: self.device,
-                    unmap_result: Ok(()),
-                    items: orphaned,
-                }
-                .release();
-            }
             return DualMoveOutcome {
                 kind: DualMoveOutcomeKind::UnmapFailed {
                     cleared_src,
+                    orphaned: ReleasedSegments {
+                        device: self.device,
+                        unmap_result: Ok(()),
+                        items: orphaned,
+                    },
+                    detached_payloads,
                     surviving,
-                    dst_indices,
                     error,
                 },
             };
@@ -2972,7 +3092,7 @@ impl DualMovePlan {
         let src_targets: Vec<DualSlotTarget> = self.sources.iter().map(|s| s.target).collect();
         let src_indices: Vec<usize> = src_targets.iter().map(|t| t.index).collect();
         self.sources.reverse();
-        let dst_pending: Vec<PendingMap> = self
+        let dst_pending: Vec<PendingMap<P>> = self
             .sources
             .into_iter()
             .zip(self.destinations.iter())
@@ -2981,6 +3101,7 @@ impl DualMovePlan {
                 bytes: src.target.bytes,
                 backing: src.backing,
                 reservation: src.reservation,
+                payload: src.payload,
             })
             .collect();
 
@@ -3000,10 +3121,10 @@ impl DualMovePlan {
                 },
             },
             Err((error, mut restored)) => {
-                // Roll back by restoring every unconsumed handle onto its original source slot
-                // outside the mapping mutex so handles are never silently dropped.
+                // Roll back by restoring every unconsumed handle (with its payload) onto its
+                // original source slot so handles are never silently dropped.
                 restored.reverse();
-                let src_pending: Vec<PendingMap> = restored
+                let src_pending: Vec<PendingMap<P>> = restored
                     .into_iter()
                     .zip(src_targets.iter())
                     .map(|(entry, src)| PendingMap {
@@ -3011,9 +3132,10 @@ impl DualMovePlan {
                         bytes: entry.bytes,
                         backing: entry.backing,
                         reservation: entry.reservation,
+                        payload: entry.payload,
                     })
                     .collect();
-                let remapped_src = map_targets_in_context(
+                let (remapped_src, orphaned, detached_payloads) = match map_targets_in_context(
                     self.device,
                     self.kernel_address,
                     self.rw_address,
@@ -3021,13 +3143,37 @@ impl DualMovePlan {
                     driver,
                     &src_targets,
                     src_pending,
-                )
-                .unwrap_or_else(|_| Vec::new());
+                ) {
+                    Ok(remapped) => (remapped, ReleasedSegments::empty(self.device), Vec::new()),
+                    Err((_, failed_pending)) => {
+                        let mut items = Vec::with_capacity(failed_pending.len());
+                        let mut payloads = Vec::with_capacity(failed_pending.len());
+                        for entry in failed_pending {
+                            if let Some(payload) = entry.payload {
+                                payloads.push(payload);
+                            }
+                            items.push(ReleasedItem::Dual {
+                                backing: entry.backing,
+                                reservation: entry.reservation,
+                            });
+                        }
+                        (
+                            Vec::new(),
+                            ReleasedSegments {
+                                device: self.device,
+                                unmap_result: Ok(()),
+                                items,
+                            },
+                            payloads,
+                        )
+                    }
+                };
                 DualMoveOutcome {
                     kind: DualMoveOutcomeKind::RolledBack {
                         src_indices,
-                        dst_indices,
                         remapped_src,
+                        orphaned,
+                        detached_payloads,
                         error,
                     },
                 }
@@ -3036,22 +3182,20 @@ impl DualMovePlan {
     }
 }
 
-impl DualMapParkedPlan {
-    /// Maps the extracted parked physical handles onto their reserved destination slots outside
-    /// any [`DualMapping`] mutex, unwinding cleanly on failure.
-    pub fn execute(self) -> DualMapParkedOutcome {
+impl<P> DualMapParkedPlan<P> {
+    /// Maps the extracted parked physical handles (with caller payloads) onto their destination
+    /// slots, unwinding cleanly on failure.
+    fn execute(self) -> DualMapParkedOutcome<P> {
         if self.selected.is_empty() {
             return DualMapParkedOutcome {
                 kind: DualMapParkedOutcomeKind::Mapped(DualMappedBatch { staged: Vec::new() }),
             };
         }
-        let indices: Vec<usize> = self.reservation.slots.iter().map(|s| s.index).collect();
         let context = match PrimaryContext::retain(self.reservation.device) {
             Ok(context) => context,
             Err(error) => {
                 return DualMapParkedOutcome {
                     kind: DualMapParkedOutcomeKind::Failed {
-                        indices,
                         restored: self.selected,
                         error,
                     },
@@ -3063,7 +3207,6 @@ impl DualMapParkedPlan {
             Err(error) => {
                 return DualMapParkedOutcome {
                     kind: DualMapParkedOutcomeKind::Failed {
-                        indices,
                         restored: self.selected,
                         error,
                     },
@@ -3075,7 +3218,6 @@ impl DualMapParkedPlan {
             Err(error) => {
                 return DualMapParkedOutcome {
                     kind: DualMapParkedOutcomeKind::Failed {
-                        indices,
                         restored: self.selected,
                         error,
                     },
@@ -3094,6 +3236,7 @@ impl DualMapParkedPlan {
                 bytes: parked.bytes,
                 backing: parked.backing,
                 reservation: parked.reservation,
+                payload: parked.payload,
             });
         }
 
@@ -3120,60 +3263,121 @@ impl DualMapParkedPlan {
                                 bytes: entry.bytes,
                                 backing: entry.backing,
                                 reservation: entry.reservation,
+                                payload: entry.payload,
                             },
                         )
                     })
                     .collect();
                 DualMapParkedOutcome {
-                    kind: DualMapParkedOutcomeKind::Failed {
-                        indices,
-                        restored,
-                        error,
-                    },
+                    kind: DualMapParkedOutcomeKind::Failed { restored, error },
                 }
             }
         }
     }
 }
 
-impl Drop for DualMapping {
+/// Target VA range sink for [`dispatch_dual_drop_plan`], implemented by [`VirtualRange`] in
+/// production and mocked in pure-CPU unit tests to verify async teardown ordering and quarantine.
+trait RangeDropTarget {
+    fn defer_unmap(&mut self, addr: u64, len: usize);
+    fn defer_backing(
+        &mut self,
+        backing: SegmentBacking,
+        reservation: Option<crate::private::PrivateReservation>,
+    );
+    fn defer_payload<T: Send + 'static>(&mut self, payload: T);
+    fn disarm(&mut self);
+}
+
+impl RangeDropTarget for VirtualRange {
+    fn defer_unmap(&mut self, addr: u64, len: usize) {
+        VirtualRange::defer_unmap(self, addr, len);
+    }
+
+    fn defer_backing(
+        &mut self,
+        backing: SegmentBacking,
+        reservation: Option<crate::private::PrivateReservation>,
+    ) {
+        defer_backing(self, backing, reservation);
+    }
+
+    fn defer_payload<T: Send + 'static>(&mut self, payload: T) {
+        VirtualRange::defer_payload(self, payload);
+    }
+
+    fn disarm(&mut self) {
+        VirtualRange::disarm(self);
+    }
+}
+
+/// Routes a drained [`DualDropPlan`] into `rw_range` and `kernel_range` (or `reclaim::quarantine`
+/// whenever either VA range is disarmed after a permission-map refusal).
+fn dispatch_dual_drop_plan<P: Send + 'static, R: RangeDropTarget>(
+    plan: DualDropPlan<P>,
+    rw_range: Option<&mut R>,
+    kernel_range: &mut R,
+) {
+    if let Some(rw_range) = rw_range {
+        for (addr, len) in plan.rw_unmaps {
+            rw_range.defer_unmap(addr, len);
+        }
+        if plan.rw_leaked {
+            rw_range.disarm();
+        }
+    }
+    for (addr, len) in plan.kernel_unmaps {
+        kernel_range.defer_unmap(addr, len);
+    }
+    for (backing, reservation, payload) in plan.quarantined {
+        reclaim::quarantine((backing, reservation, payload));
+    }
+    if plan.rw_leaked || plan.kernel_leaked {
+        // Disarming either VA range cancels `cuMemUnmap` for every segment in that range, so all
+        // remaining backings and caller payloads (`SlabLease` / `PrivateReservation`) must be
+        // quarantined to prevent releasing or returning still-mapped HBM to `SlabPool`.
+        if !plan.backings.is_empty() {
+            reclaim::quarantine(plan.backings);
+        }
+        if !plan.payloads.is_empty() {
+            reclaim::quarantine(plan.payloads);
+        }
+        if plan.kernel_leaked {
+            kernel_range.disarm();
+        }
+        return;
+    }
+    // Keep `plan.payloads` alive across `defer_backing` so pooled `SlabLease` handles stay
+    // refcount >= 2 (never falsely adopted into `kernel_range.handles` for `cuMemRelease`), then
+    // attach `plan.payloads` to `kernel_range` so `cuda-reclaim` drops them strictly after both
+    // `rw_range` and `kernel_range` finish unmapping and freeing in single-threaded FIFO order.
+    for (backing, reservation) in plan.backings {
+        kernel_range.defer_backing(backing, reservation);
+    }
+    if !plan.payloads.is_empty() {
+        kernel_range.defer_payload(plan.payloads);
+    }
+}
+
+impl<P: Send + 'static> Drop for DualMapping<P> {
     fn drop(&mut self) {
         self.table.view.clear_all();
         if reclaim::discarding() {
             return;
         }
         // Authorize every remaining mapped alias through the permission map before deferring it to
-        // the reclaimer. Defer all RW unmaps into `rw_range` (dropped first) and all kernel unmaps
-        // + unshared physical handles into `kernel_range` (dropped second), preserving strict FIFO
-        // unmap before release and never double-unmapping a half-unmapped slot.
+        // single-threaded FIFO `cuda-reclaim`: `rw_range` (dropped first) unmaps/frees all RW
+        // aliases, then `kernel_range` (dropped second) unmaps/frees all kernel aliases, releases
+        // unshared physical handles, and drops caller payloads `P` strictly AFTER every unmap.
         let plan = self.table.drain_for_drop();
-        if let Some(rw_range) = self.rw_range.as_mut() {
-            for (addr, len) in plan.rw_unmaps {
-                rw_range.defer_unmap(addr, len);
-            }
-            if plan.rw_leaked {
-                rw_range.disarm();
-            }
-        }
-        for (addr, len) in plan.kernel_unmaps {
-            self.kernel_range.defer_unmap(addr, len);
-        }
-        for (backing, reservation) in plan.quarantined {
-            reclaim::quarantine((backing, reservation));
-        }
-        for (backing, reservation) in plan.backings {
-            defer_backing(&mut self.kernel_range, backing, reservation);
-        }
-        if plan.kernel_leaked {
-            self.kernel_range.disarm();
-        }
+        dispatch_dual_drop_plan(plan, self.rw_range.as_mut(), &mut self.kernel_range);
     }
 }
 
-impl From<&DualMapping> for crate::DeviceRange {
+impl<P: Send + 'static> From<&DualMapping<P>> for crate::DeviceRange {
     /// The whole reserved kernel-facing range, mapped segments and guard pages alike, never the
     /// base-private writable alias.
-    fn from(mapping: &DualMapping) -> Self {
+    fn from(mapping: &DualMapping<P>) -> Self {
         Self::new(
             crate::DevicePtr::from_address(mapping.kernel_address()),
             mapping.kernel_len(),
@@ -3373,217 +3577,7 @@ mod tests {
         assert!(validate_slab_spans(dev0, slab, &[(dev0, slab, false)]).is_err());
     }
 
-    /// Pure-CPU deterministic concurrency & rollback test for split-phase `DualSlotTable`:
-    /// proves an out-of-lock `cuMemUnmap` (`DualUnmapPlan`) holds zero mapping mutex while
-    /// executing, hides unmapping slots from `DualView` immediately, refuses overlapping mutations
-    /// on the same in-flight slot, allows concurrent disjoint slots to prepare/commit/abort with
-    /// zero lock contention, and restores `DualView`, `in_flight`, and `parked` order verbatim on
-    /// simulated driver failures.
-    #[test]
-    fn split_phase_dual_slot_table_runs_unmap_outside_mutex_and_guards_in_flight_slots() {
-        use std::sync::{Barrier, Mutex};
-
-        let g = 2usize << 20;
-        let device = DeviceId(99);
-        let kernel_base = 0x7000_0000_0000_u64;
-        let rw_base = 0x7100_0000_0000_u64;
-        let (plans, _, _) = compute_dual_layout(
-            &[
-                (g, SegmentKind::DualReadOnly),
-                (g, SegmentKind::DualReadOnly),
-                (g, SegmentKind::Guard),
-                (g, SegmentKind::ReadWrite),
-                (g, SegmentKind::ReadWrite),
-            ],
-            g,
-        )
-        .unwrap();
-
-        let mut table = DualSlotTable::new(
-            device,
-            kernel_base,
-            Some(rw_base),
-            Arc::from([device]),
-            plans,
-        )
-        .unwrap();
-
-        // Populate mapped segments 0, 1 (DualReadOnly) and 3 (ReadWrite) using synthetic zero-raw
-        // handles (never invoke `cuMemRelease` on drop) with real `PermissionMap` regions.
-        let synthetic_backing = || {
-            // SAFETY: raw handle `0` is a drop no-op in `OwnedAllocationHandle`.
-            SegmentBacking::Owned(Arc::new(unsafe { OwnedAllocationHandle::from_raw(0) }))
-        };
-        let mut initial_staged = Vec::new();
-        for (order, idx) in [0usize, 1, 3].into_iter().enumerate() {
-            let target = table.validate_map_slot(idx, None).unwrap();
-            table.segments[idx].in_flight = true;
-            let kernel_addr = kernel_base + target.kernel_offset as u64;
-            let kernel_region = Region::map(
-                device,
-                kernel_addr,
-                target.bytes,
-                region_access(target.protection),
-            )
-            .unwrap();
-            let rw_region = target.rw_target.map(|(_, rw_addr)| {
-                Region::map(device, rw_addr, target.bytes, RegionAccess::ReadWrite).unwrap()
-            });
-            initial_staged.push(StagedMap {
-                order,
-                index: idx,
-                kernel_offset: target.kernel_offset,
-                kernel_addr,
-                rw_target: target.rw_target,
-                bytes: target.bytes,
-                protection: target.protection,
-                kernel_region,
-                rw_region,
-                backing: synthetic_backing(),
-                reservation: None,
-            });
-        }
-        table.commit_mapped(DualMappedBatch {
-            staged: initial_staged,
-        });
-        let view = table.view.clone();
-        assert!(view.is_mapped(0) && view.is_mapped(1) && view.is_mapped(3) && !view.is_mapped(4));
-
-        // Thread A prepares an out-of-lock unmap on slots `[0, 1]`, drops the mutex, and pauses
-        // on `in_driver` to simulate a long `cuMemUnmap` syscall outside the mutex.
-        let shared = Arc::new(Mutex::new(table));
-        let in_driver = Arc::new(Barrier::new(2));
-        let finish_driver = Arc::new(Barrier::new(2));
-
-        let shared_a = Arc::clone(&shared);
-        let in_driver_a = Arc::clone(&in_driver);
-        let finish_driver_a = Arc::clone(&finish_driver);
-        let worker_a = std::thread::spawn(move || {
-            let plan = shared_a
-                .lock()
-                .unwrap()
-                .prepare_unmap_release(&[0, 1])
-                .unwrap();
-            assert_eq!(plan.authorized, vec![0, 1]);
-            assert_eq!(plan.rw_spans.len(), 2);
-            assert_eq!(plan.kernel_spans.len(), 2);
-            // Mutex is NOT held here while simulated slow `cuMemUnmap` runs.
-            in_driver_a.wait();
-            finish_driver_a.wait();
-            // Simulate a driver refusal touching neither alias: commit must restore `DualView`
-            // and clear `in_flight` without detaching handles.
-            let refused = DualUnmapOutcome {
-                authorized: plan.authorized,
-                needs_rw: plan.needs_rw,
-                needs_kernel: plan.needs_kernel,
-                rw_unmapped: vec![false, false],
-                kernel_unmapped: vec![false, false],
-                check_result: plan.check_result,
-                unmap_result: Err(Error::invalid("simulated cuMemUnmap refusal")),
-            };
-            let (batch, detached) = shared_a.lock().unwrap().commit_unmap_release(refused);
-            assert!(detached.is_empty());
-            assert!(batch.unmap_result.is_err());
-        });
-
-        // Wait until Thread A is inside the simulated out-of-lock `cuMemUnmap`.
-        in_driver.wait();
-
-        // Unmapping slots `[0, 1]` are immediately hidden from lock-free `DualView`, while
-        // disjoint slot `3` stays visible and `shared` mutex is uncontended.
-        assert!(!view.is_mapped(0));
-        assert!(!view.is_mapped(1));
-        assert!(view.is_mapped(3));
-
-        {
-            let mut guard = shared
-                .try_lock()
-                .expect("mapping mutex must not be held during out-of-lock cuMemUnmap");
-            // Overlapping mutations on in-flight slots `[0, 1]` are refused cleanly.
-            assert!(guard.prepare_unmap_release(&[1]).is_err());
-            assert!(guard.prepare_map_slots(&[(0, None)]).is_err());
-            assert!(guard.prepare_move_range(0, 4, 1).is_err());
-
-            // Disjoint slot `4` reserves and aborts cleanly while `[0, 1]` remain in-flight.
-            let res4 = guard.prepare_map_slots(&[(4, None)]).unwrap();
-            assert!(guard.prepare_map_slots(&[(4, None)]).is_err());
-            guard.abort_mapped(res4.into_abort());
-            assert!(guard.prepare_map_slots(&[(4, None)]).is_ok());
-            guard.abort_mapped(DualMapAbort { indices: vec![4] });
-        }
-
-        finish_driver.wait();
-        worker_a.join().unwrap();
-
-        // After simulated refusal rollback, `[0, 1]` are restored in `DualView` and not in-flight.
-        assert!(view.is_mapped(0) && view.is_mapped(1));
-
-        // Now complete a successful split-phase park of `[0, 1]` and verify `prepare_map_parked`
-        // rollback restores `parked` order and clears `in_flight` cleanly.
-        let park_plan = shared.lock().unwrap().prepare_unmap_park(0, 2).unwrap();
-        let park_ok = DualUnmapOutcome {
-            authorized: park_plan.authorized,
-            needs_rw: park_plan.needs_rw,
-            needs_kernel: park_plan.needs_kernel,
-            rw_unmapped: vec![true, true],
-            kernel_unmapped: vec![true, true],
-            check_result: park_plan.check_result,
-            unmap_result: Ok(()),
-        };
-        let park_commit = shared
-            .lock()
-            .unwrap()
-            .commit_unmap_park(park_ok, false, false);
-        park_commit.result.unwrap();
-        assert!(park_commit.orphaned.items.is_empty());
-        assert!(park_commit.detached_indices.is_empty());
-        assert!(park_commit.intact_indices.is_empty());
-        assert_eq!(shared.lock().unwrap().parked.len(), 2);
-        assert!(!view.is_mapped(0) && !view.is_mapped(1));
-
-        let map_parked = shared.lock().unwrap().prepare_map_parked(4, &[1]).unwrap();
-        assert_eq!(shared.lock().unwrap().parked.len(), 1);
-        let failed_map = DualMapParkedOutcome {
-            kind: DualMapParkedOutcomeKind::Failed {
-                indices: map_parked
-                    .reservation
-                    .slots
-                    .iter()
-                    .map(|s| s.index)
-                    .collect(),
-                restored: map_parked.selected,
-                error: Error::invalid("simulated cuMemMap failure"),
-            },
-        };
-        assert!(
-            shared
-                .lock()
-                .unwrap()
-                .commit_map_parked(failed_map)
-                .is_err()
-        );
-        assert_eq!(shared.lock().unwrap().parked.len(), 2);
-        assert!(!shared.lock().unwrap().segments[4].in_flight);
-
-        // Clean up remaining `PermissionMap` regions so global `PERMISSIONS` stays spotless.
-        let rel3 = shared.lock().unwrap().prepare_unmap_release(&[3]).unwrap();
-        let ok3 = DualUnmapOutcome {
-            authorized: rel3.authorized,
-            needs_rw: rel3.needs_rw,
-            needs_kernel: rel3.needs_kernel,
-            rw_unmapped: vec![false],
-            kernel_unmapped: vec![true],
-            check_result: rel3.check_result,
-            unmap_result: Ok(()),
-        };
-        let (_b3, d3) = shared.lock().unwrap().commit_unmap_release(ok3);
-        assert_eq!(d3, vec![3]);
-        if let Some(guard_region) = shared.lock().unwrap().segments[2].kernel_region.take() {
-            guard_region.release_owned().unwrap();
-        }
-    }
-
-    fn make_synthetic_dual_table(device: DeviceId, mapped_indices: &[usize]) -> DualSlotTable {
+    fn make_synthetic_dual_table(device: DeviceId, mapped_indices: &[usize]) -> DualSlotTable<u64> {
         let g = 2usize << 20;
         let kernel_base = 0x7200_0000_0000_u64 + (device.0 as u64) * 0x1000_0000;
         let rw_base = 0x7300_0000_0000_u64 + (device.0 as u64) * 0x1000_0000;
@@ -3611,7 +3605,6 @@ mod tests {
         let mut staged = Vec::new();
         for (order, &idx) in mapped_indices.iter().enumerate() {
             let target = table.validate_map_slot(idx, None).unwrap();
-            table.segments[idx].in_flight = true;
             let kernel_addr = kernel_base + target.kernel_offset as u64;
             let kernel_region = Region::map(
                 device,
@@ -3638,17 +3631,146 @@ mod tests {
                 rw_region,
                 backing,
                 reservation: None,
+                payload: Some(100 + idx as u64),
             });
         }
         table.commit_mapped(DualMappedBatch { staged });
         table
     }
 
+    /// Pure-CPU regression verifying caller payload `P` travels atomically with physical handles
+    /// across park (including `front`/`reverse`), failed `map_parked` restoration in exact order,
+    /// successful `map_parked` commit, `take_release_parked_indices`, `commit_unmap_release`, and
+    /// `drain_for_drop` (retaining parked payloads until `DualSlotTable` drops) with zero
+    /// per-slot `in_flight` flags.
+    #[test]
+    fn dual_slot_table_carries_caller_payload_across_park_remap_rollback_and_release() {
+        let mut table = make_synthetic_dual_table(DeviceId(99), &[0, 1, 2, 4]);
+        let view = table.view.clone();
+        assert_eq!(table.segments[0].payload, Some(100));
+        assert_eq!(table.segments[1].payload, Some(101));
+        assert_eq!(table.segments[2].payload, Some(102));
+        assert_eq!(table.segments[4].payload, Some(104));
+
+        // Park `[0, 1, 2]` to front in reverse order: deque becomes `[100, 101, 102]`.
+        let park_plan = table.prepare_unmap_park(0, 3).unwrap();
+        let park_commit = table.commit_unmap_park(
+            DualUnmapOutcome {
+                authorized: park_plan.authorized,
+                needs_rw: park_plan.needs_rw,
+                needs_kernel: park_plan.needs_kernel,
+                rw_unmapped: vec![true, true, true],
+                kernel_unmapped: vec![true, true, true],
+                check_result: park_plan.check_result,
+                unmap_result: Ok(()),
+            },
+            true,
+            true,
+        );
+        park_commit.result.unwrap();
+        assert!(park_commit.detached_payloads.is_empty());
+        assert!(!view.is_mapped(0) && !view.is_mapped(1) && !view.is_mapped(2));
+        let parked_ids: Vec<Option<u64>> = table.parked.iter().map(|p| p.payload).collect();
+        assert_eq!(parked_ids, vec![Some(100), Some(101), Some(102)]);
+
+        // Failed `map_parked([2, 0])` restores exact pre-call order and payloads `[100, 101, 102]`.
+        let map_plan = table.prepare_map_parked(5, &[2, 0]).unwrap();
+        assert_eq!(
+            table.parked.iter().map(|p| p.payload).collect::<Vec<_>>(),
+            vec![Some(101)]
+        );
+        assert!(
+            table
+                .commit_map_parked(DualMapParkedOutcome {
+                    kind: DualMapParkedOutcomeKind::Failed {
+                        restored: map_plan.selected,
+                        error: Error::invalid("simulated cuMemMap failure"),
+                    },
+                })
+                .is_err()
+        );
+        assert_eq!(
+            table.parked.iter().map(|p| p.payload).collect::<Vec<_>>(),
+            vec![Some(100), Some(101), Some(102)]
+        );
+
+        // Successful `map_parked([2, 0])` installs payloads `[102, 100]` onto slots `[5, 6]`.
+        let map_plan = table.prepare_map_parked(5, &[2, 0]).unwrap();
+        let mut staged = Vec::new();
+        for (order, ((_, parked), slot)) in map_plan
+            .selected
+            .into_iter()
+            .zip(map_plan.reservation.slots.iter())
+            .enumerate()
+        {
+            let kernel_addr = table.kernel_address + slot.kernel_offset as u64;
+            let kernel_region = Region::map(
+                table.device,
+                kernel_addr,
+                slot.bytes,
+                region_access(slot.protection),
+            )
+            .unwrap();
+            staged.push(StagedMap {
+                order,
+                index: slot.index,
+                kernel_offset: slot.kernel_offset,
+                kernel_addr,
+                rw_target: slot.rw_target,
+                bytes: parked.bytes,
+                protection: slot.protection,
+                kernel_region,
+                rw_region: None,
+                backing: parked.backing,
+                reservation: parked.reservation,
+                payload: parked.payload,
+            });
+        }
+        table
+            .commit_map_parked(DualMapParkedOutcome {
+                kind: DualMapParkedOutcomeKind::Mapped(DualMappedBatch { staged }),
+            })
+            .unwrap();
+        assert_eq!(table.segments[5].payload, Some(102));
+        assert_eq!(table.segments[6].payload, Some(100));
+        assert_eq!(
+            table.parked.iter().map(|p| p.payload).collect::<Vec<_>>(),
+            vec![Some(101)]
+        );
+
+        // `take_release_parked` returns the detached parked payload `101`.
+        let (n, _batch, released_parked) = table.take_release_parked(1, false);
+        assert_eq!(n, 1);
+        assert_eq!(released_parked, vec![101]);
+
+        // `commit_unmap_release` on `[4, 5]` returns detached payloads `[104, 102]`.
+        let rel = table.prepare_unmap_release(&[4, 5]).unwrap();
+        let (rel_batch, rel_payloads) = table.commit_unmap_release(DualUnmapOutcome {
+            authorized: rel.authorized,
+            needs_rw: rel.needs_rw,
+            needs_kernel: rel.needs_kernel,
+            rw_unmapped: vec![false, false],
+            kernel_unmapped: vec![true, true],
+            check_result: rel.check_result,
+            unmap_result: Ok(()),
+        });
+        assert!(rel_batch.unmap_result.is_ok());
+        assert_eq!(rel_payloads, vec![104, 102]);
+
+        // Remaining slot `6` (payload `100`) is drained into `drop_plan.payloads` for deferred
+        // post-unmap teardown (never left on `table` to drop synchronously before `cuda-reclaim`).
+        let drop_plan = table.drain_for_drop();
+        assert_eq!(drop_plan.backings.len(), 1);
+        assert_eq!(drop_plan.payloads, vec![100]);
+        assert_eq!(table.segments[6].payload, None);
+    }
+
     /// Regression for Defect 3: a half-unmapped `DualReadOnly` slot (`rw` unmapped + `kernel`
-    /// failed, or `kernel` unmapped + `rw` failed) must reject park/move, emit ONLY the remaining
-    /// mapped alias on retry `prepare_unmap_release` (zero duplicate `cuMemUnmap`) and detach its
-    /// backing cleanly on retry, and emit ONLY the remaining mapped alias in `drain_for_drop`
-    /// (zero duplicate `cuMemUnmap` on `DualMapping::drop`).
+    /// failed, or `kernel` unmapped + `rw` failed) must reject park/move, retain its caller
+    /// payload while half-unmapped, emit ONLY the remaining mapped alias on retry
+    /// `prepare_unmap_release` (zero duplicate `cuMemUnmap`) and detach its backing + payload
+    /// cleanly on retry, and emit ONLY the remaining mapped alias in `drain_for_drop` (zero
+    /// duplicate `cuMemUnmap` on `DualMapping::drop`).
     #[test]
     fn half_unmapped_dual_slot_recovers_on_retry_and_drops_without_duplicate_unmap() {
         let mut table = make_synthetic_dual_table(DeviceId(101), &[0, 1, 2]);
@@ -3668,14 +3790,17 @@ mod tests {
             check_result: plan.check_result,
             unmap_result: Err(Error::invalid("simulated half-unmap failure")),
         };
-        let (batch, detached) = table.commit_unmap_release(half);
+        let (batch, detached_payloads) = table.commit_unmap_release(half);
         assert!(batch.unmap_result.is_err());
-        assert!(detached.is_empty());
+        assert!(detached_payloads.is_empty());
 
-        // All three half-unmapped slots stay hidden in `DualView`, retain `backing`, track exact
-        // per-alias flags, and reject park/move.
+        // All three half-unmapped slots stay hidden in `DualView`, retain `backing` and `payload`,
+        // track exact per-alias flags, and reject park/move.
         assert!(!view.is_mapped(0) && !view.is_mapped(1) && !view.is_mapped(2));
         assert!(table.segments[0].backing.is_some());
+        assert_eq!(table.segments[0].payload, Some(100));
+        assert_eq!(table.segments[1].payload, Some(101));
+        assert_eq!(table.segments[2].payload, Some(102));
         assert!(table.segments[0].kernel_mapped && !table.segments[0].rw_mapped);
         assert!(!table.segments[1].kernel_mapped && table.segments[1].rw_mapped);
         assert!(table.segments[2].kernel_mapped && !table.segments[2].rw_mapped);
@@ -3703,9 +3828,9 @@ mod tests {
             check_result: retry.check_result,
             unmap_result: Ok(()),
         };
-        let (retry_batch, retry_detached) = table.commit_unmap_release(retry_ok);
+        let (retry_batch, retry_payloads) = table.commit_unmap_release(retry_ok);
         assert!(retry_batch.unmap_result.is_ok());
-        assert_eq!(retry_detached, vec![0, 1]);
+        assert_eq!(retry_payloads, vec![100, 101]);
         assert_eq!(retry_batch.items.len(), 2);
         assert!(table.segments[0].backing.is_none() && table.segments[1].backing.is_none());
 
@@ -3727,15 +3852,16 @@ mod tests {
         assert!(!drop_plan.rw_leaked && !drop_plan.kernel_leaked);
     }
 
-    /// Regression for Defect 1: `commit_unmap_park` reports exact `detached_indices` and
-    /// `intact_indices` on both full refusal and partial unmap failure (including a half-unmapped
-    /// slot that is neither detached nor intact), keeping `DualView` and `parked` in exact sync.
+    /// Regression for partial-unmap divergence reporting: `commit_unmap_park` returns a plain
+    /// intact error when zero aliases unmapped, and returns `Error::PartialUnmap` with exact
+    /// `detached_indices`, `detached_payloads`, `intact_indices`, and `partial_indices` whenever
+    /// any alias unmapped.
     #[test]
-    fn commit_unmap_park_reports_exact_detached_and_intact_slots_on_partial_and_full_failure() {
+    fn commit_unmap_park_reports_exact_detached_partial_and_intact_slots_and_payloads() {
         let mut table = make_synthetic_dual_table(DeviceId(102), &[0, 1, 2]);
         let view = table.view.clone();
 
-        // Full refusal: all 3 slots stay intact, 0 detached, `DualView` restored for all 3.
+        // Full refusal: all 3 slots stay intact, 0 detached, 0 partial, NOT `PartialUnmap`.
         let plan_full = table.prepare_unmap_park(0, 3).unwrap();
         let full_refused = table.commit_unmap_park(
             DualUnmapOutcome {
@@ -3750,14 +3876,18 @@ mod tests {
             false,
             false,
         );
-        assert!(full_refused.result.is_err());
+        assert!(!full_refused.has_unmapped_loss());
+        assert!(!full_refused.result.as_ref().unwrap_err().is_partial_unmap());
         assert!(full_refused.detached_indices.is_empty());
+        assert!(full_refused.detached_payloads.is_empty());
+        assert!(full_refused.partial_indices.is_empty());
         assert!(full_refused.orphaned.items.is_empty());
         assert_eq!(full_refused.intact_indices, vec![0, 1, 2]);
         assert!(view.is_mapped(0) && view.is_mapped(1) && view.is_mapped(2));
 
-        // Partial failure: slot 0 fully unmapped (detached + orphaned), slot 1 untouched (intact),
-        // slot 2 half-unmapped (rw unmapped only -> hidden, neither detached nor intact).
+        // Partial failure: slot 0 fully unmapped (detached + orphaned + payload 100), slot 1
+        // untouched (intact, payload 101 stays), slot 2 half-unmapped (`partial_indices = [2]`,
+        // payload 102 stays coupled) -> `Error::PartialUnmap`.
         let plan_part = table.prepare_unmap_park(0, 3).unwrap();
         let partial = table.commit_unmap_park(
             DualUnmapOutcome {
@@ -3772,46 +3902,54 @@ mod tests {
             false,
             false,
         );
-        assert!(partial.result.is_err());
+        assert!(partial.has_unmapped_loss());
+        assert!(partial.result.as_ref().unwrap_err().is_partial_unmap());
         assert_eq!(partial.detached_indices, vec![0]);
+        assert_eq!(partial.detached_payloads, vec![100]);
         assert_eq!(partial.orphaned.items.len(), 1);
         assert_eq!(partial.intact_indices, vec![1]);
+        assert_eq!(partial.partial_indices, vec![2]);
         assert!(table.parked.is_empty());
         assert!(!view.is_mapped(0) && view.is_mapped(1) && !view.is_mapped(2));
-        assert!(table.segments[0].backing.is_none());
-        assert!(table.segments[1].is_fully_mapped());
-        assert!(table.segments[2].backing.is_some() && !table.segments[2].is_fully_mapped());
+        assert!(table.segments[0].backing.is_none() && table.segments[0].payload.is_none());
+        assert!(table.segments[1].is_fully_mapped() && table.segments[1].payload == Some(101));
+        assert!(
+            table.segments[2].backing.is_some()
+                && !table.segments[2].is_fully_mapped()
+                && table.segments[2].payload == Some(102)
+        );
 
         let _ = table.drain_for_drop();
     }
 
-    /// Regression for Defect 2: `commit_move_range` returns exact `cleared_src` and `intact_src`
-    /// across `RestoreIntact`, `UnmapFailed` (detached + intact + half-unmapped), successful
-    /// `RolledBack`, and failed `RolledBack` (`remapped_src` empty).
+    /// Regression for move-range payload tracking & partial-unmap divergence: `commit_move_range`
+    /// distinguishes intact rollbacks (`RestoreIntact`, clean `RolledBack`) from diverged partial
+    /// unmaps (`UnmapFailed`, failed `RolledBack` -> `Error::PartialUnmap`) while carrying caller
+    /// payloads accurately on every branch.
     #[test]
-    fn commit_move_range_reports_exact_cleared_and_intact_src_across_restore_unmap_and_rollback() {
+    fn commit_move_range_tracks_payloads_and_flags_partial_unmap_divergence() {
         let mut table = make_synthetic_dual_table(DeviceId(103), &[0, 1, 2]);
         let view = table.view.clone();
 
-        // 1. RestoreIntact: all 3 sources intact, 0 cleared, `DualView` restored.
+        // 1. RestoreIntact: all 3 sources and payloads intact, NOT `PartialUnmap`.
         let plan = table.prepare_move_range(0, 4, 3).unwrap();
-        let dst_indices: Vec<usize> = plan.destinations.iter().map(|d| d.index).collect();
         let restore = table.commit_move_range(DualMoveOutcome {
             kind: DualMoveOutcomeKind::RestoreIntact {
                 sources: plan.sources,
-                dst_indices,
                 error: Error::invalid("context enter failed"),
             },
         });
-        assert!(restore.result.is_err());
+        assert!(!restore.has_unmapped_loss());
+        assert!(!restore.result.as_ref().unwrap_err().is_partial_unmap());
         assert!(restore.detached_indices.is_empty());
         assert_eq!(restore.intact_indices, vec![0, 1, 2]);
+        assert_eq!(table.segments[0].payload, Some(100));
+        assert_eq!(table.segments[1].payload, Some(101));
+        assert_eq!(table.segments[2].payload, Some(102));
         assert!(view.is_mapped(0) && view.is_mapped(1) && view.is_mapped(2));
 
-        // 2. RolledBack (successful remap): all 3 sources remapped cleanly -> `intact_indices = [0, 1, 2]`,
-        // `detached_indices = []`.
+        // 2. RolledBack (successful remap): all 3 sources & payloads restored, NOT `PartialUnmap`.
         let plan = table.prepare_move_range(0, 4, 3).unwrap();
-        let dst_indices: Vec<usize> = plan.destinations.iter().map(|d| d.index).collect();
         let src_indices: Vec<usize> = plan.sources.iter().map(|s| s.target.index).collect();
         let mut remapped = Vec::new();
         for (order, src) in plan.sources.into_iter().enumerate() {
@@ -3828,72 +3966,101 @@ mod tests {
                 rw_region: src.rw_region,
                 backing: src.backing,
                 reservation: src.reservation,
+                payload: src.payload,
             });
         }
         let rb_ok = table.commit_move_range(DualMoveOutcome {
             kind: DualMoveOutcomeKind::RolledBack {
                 src_indices,
-                dst_indices,
                 remapped_src: remapped,
+                orphaned: ReleasedSegments::empty(table.device),
+                detached_payloads: Vec::new(),
                 error: Error::invalid("dst map failed, rollback succeeded"),
             },
         });
-        assert!(rb_ok.result.is_err());
+        assert!(!rb_ok.has_unmapped_loss());
+        assert!(!rb_ok.result.as_ref().unwrap_err().is_partial_unmap());
         assert!(rb_ok.detached_indices.is_empty());
         assert_eq!(rb_ok.intact_indices, vec![0, 1, 2]);
+        assert_eq!(table.segments[0].payload, Some(100));
+        assert_eq!(table.segments[1].payload, Some(101));
+        assert_eq!(table.segments[2].payload, Some(102));
         assert!(view.is_mapped(0) && view.is_mapped(1) && view.is_mapped(2));
 
-        // 3. UnmapFailed: slot 0 detached (`detached_indices = [0]`), slot 1 intact
-        // (`intact_indices = [1]`), slot 2 half-unmapped (`rw_mapped = false, kernel_mapped = true`,
-        // hidden & retryable).
+        // 3. UnmapFailed: slot 0 detached (payload 100 returned), slot 1 intact (payload 101),
+        // slot 2 half-unmapped (`partial_indices = [2]`, payload 102 coupled) -> `PartialUnmap`.
         let plan = table.prepare_move_range(0, 4, 3).unwrap();
-        let dst_indices: Vec<usize> = plan.destinations.iter().map(|d| d.index).collect();
         let mut iter = plan.sources.into_iter();
         let mut s0 = iter.next().unwrap();
         let s1 = iter.next().unwrap();
         let mut s2 = iter.next().unwrap();
-        // Release `PermissionMap` regions for aliases simulated as unmapped.
         s0.rw_region.take().unwrap().release_owned().unwrap();
         s0.kernel_region.take().unwrap().release_owned().unwrap();
         s2.rw_region.take().unwrap().release_owned().unwrap();
         let unmap_fail = table.commit_move_range(DualMoveOutcome {
             kind: DualMoveOutcomeKind::UnmapFailed {
                 cleared_src: vec![s0.target.index],
+                orphaned: ReleasedSegments {
+                    device: table.device,
+                    unmap_result: Ok(()),
+                    items: vec![ReleasedItem::Dual {
+                        backing: s0.backing,
+                        reservation: s0.reservation,
+                    }],
+                },
+                detached_payloads: s0.payload.into_iter().collect(),
                 surviving: vec![(s1, true, true), (s2, true, false)],
-                dst_indices,
                 error: Error::invalid("partial unmap during move"),
             },
         });
-        assert!(unmap_fail.result.is_err());
+        assert!(unmap_fail.has_unmapped_loss());
+        assert!(unmap_fail.result.as_ref().unwrap_err().is_partial_unmap());
         assert_eq!(unmap_fail.detached_indices, vec![0]);
+        assert_eq!(unmap_fail.detached_payloads, vec![100]);
         assert_eq!(unmap_fail.intact_indices, vec![1]);
+        assert_eq!(unmap_fail.partial_indices, vec![2]);
         assert!(!view.is_mapped(0) && view.is_mapped(1) && !view.is_mapped(2));
-        assert!(table.segments[0].backing.is_none());
-        assert!(table.segments[1].is_fully_mapped());
+        assert!(table.segments[0].backing.is_none() && table.segments[0].payload.is_none());
+        assert!(table.segments[1].is_fully_mapped() && table.segments[1].payload == Some(101));
         assert!(table.segments[2].kernel_mapped && !table.segments[2].rw_mapped);
+        assert_eq!(table.segments[2].payload, Some(102));
 
-        // 4. RolledBack (failed remap, `remapped_src` empty): slot 1 becomes detached
-        // (`detached_indices = [1]`, `intact_indices = []`, `in_flight` cleared).
+        // 4. RolledBack (failed remap): slot 1 becomes detached with `Error::PartialUnmap` and
+        // returns payload 101 in `detached_payloads`.
         let plan = table.prepare_move_range(1, 5, 1).unwrap();
-        let dst_indices: Vec<usize> = plan.destinations.iter().map(|d| d.index).collect();
         let src_indices: Vec<usize> = plan.sources.iter().map(|s| s.target.index).collect();
+        let mut items = Vec::new();
+        let mut payloads = Vec::new();
         for mut src in plan.sources {
             src.rw_region.take().unwrap().release_owned().unwrap();
             src.kernel_region.take().unwrap().release_owned().unwrap();
+            if let Some(p) = src.payload {
+                payloads.push(p);
+            }
+            items.push(ReleasedItem::Dual {
+                backing: src.backing,
+                reservation: src.reservation,
+            });
         }
         let rb_fail = table.commit_move_range(DualMoveOutcome {
             kind: DualMoveOutcomeKind::RolledBack {
                 src_indices,
-                dst_indices,
                 remapped_src: Vec::new(),
+                orphaned: ReleasedSegments {
+                    device: table.device,
+                    unmap_result: Ok(()),
+                    items,
+                },
+                detached_payloads: payloads,
                 error: Error::invalid("dst map and rollback remap both failed"),
             },
         });
-        assert!(rb_fail.result.is_err());
+        assert!(rb_fail.has_unmapped_loss());
+        assert!(rb_fail.result.as_ref().unwrap_err().is_partial_unmap());
         assert_eq!(rb_fail.detached_indices, vec![1]);
+        assert_eq!(rb_fail.detached_payloads, vec![101]);
         assert!(rb_fail.intact_indices.is_empty());
         assert!(!view.is_mapped(1) && table.segments[1].backing.is_none());
-        assert!(!table.segments[1].in_flight && !table.segments[5].in_flight);
 
         let _ = table.drain_for_drop();
     }
@@ -4021,5 +4188,308 @@ mod tests {
         stress_bg
             .join()
             .expect("concurrent VMM unmap stress must succeed");
+    }
+
+    /// Regression for `#2211` P0-1:
+    /// 1. On normal drop, caller payloads (`SlabLease` / `PrivateReservation`) stay alive across
+    ///    `defer_backing` (preserving pooled handle refcount `>= 2` so `cuMemRelease` is not
+    ///    adopted) and are deferred into `kernel_range` so single-threaded FIFO `cuda-reclaim`
+    ///    drops them strictly AFTER both `rw_range` and `kernel_range` finish unmapping.
+    /// 2. When either `rw_range` or `kernel_range` is disarmed after a `PermissionMap` refusal on
+    ///    any segment, ALL remaining non-refused backings and caller payloads (mapped and parked)
+    ///    are quarantined so zero still-mapped physical slabs ever return to `SlabPool`.
+    #[test]
+    fn dual_drop_defers_payloads_after_async_unmap_and_quarantines_on_leaked_range() {
+        use std::any::Any;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DropProbe {
+            label: &'static str,
+            events: Arc<Mutex<Vec<&'static str>>>,
+            drops: Arc<AtomicUsize>,
+            /// Simulates a `SlabLease` holding a second `Arc` reference alongside
+            /// `SegmentBacking::Owned` while `defer_backing` runs.
+            _shared_handle: Option<Arc<OwnedAllocationHandle>>,
+        }
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::AcqRel);
+                self.events.lock().unwrap().push(self.label);
+            }
+        }
+
+        struct MockRangeTarget {
+            label: &'static str,
+            events: Arc<Mutex<Vec<&'static str>>>,
+            unmaps: Vec<(u64, usize)>,
+            adopted_raw_handles: Vec<u64>,
+            observed_backing_refcounts: Vec<usize>,
+            deferred_backings: usize,
+            payloads: Vec<Box<dyn Any + Send>>,
+            disarmed: bool,
+        }
+
+        impl MockRangeTarget {
+            fn new(label: &'static str, events: Arc<Mutex<Vec<&'static str>>>) -> Self {
+                Self {
+                    label,
+                    events,
+                    unmaps: Vec::new(),
+                    adopted_raw_handles: Vec::new(),
+                    observed_backing_refcounts: Vec::new(),
+                    deferred_backings: 0,
+                    payloads: Vec::new(),
+                    disarmed: false,
+                }
+            }
+        }
+
+        impl RangeDropTarget for MockRangeTarget {
+            fn defer_unmap(&mut self, addr: u64, len: usize) {
+                self.unmaps.push((addr, len));
+            }
+
+            fn defer_backing(
+                &mut self,
+                backing: SegmentBacking,
+                _reservation: Option<crate::private::PrivateReservation>,
+            ) {
+                self.deferred_backings += 1;
+                if let SegmentBacking::Owned(handle) = backing {
+                    self.observed_backing_refcounts
+                        .push(Arc::strong_count(&handle));
+                    if let Some(unique) = Arc::into_inner(handle) {
+                        // Disarm sentinel raw handle so no real `cuMemRelease` runs on CPU.
+                        self.adopted_raw_handles.push(unique.into_raw());
+                    }
+                }
+            }
+
+            fn defer_payload<T: Send + 'static>(&mut self, payload: T) {
+                self.payloads.push(Box::new(payload));
+            }
+
+            fn disarm(&mut self) {
+                self.disarmed = true;
+                self.unmaps.clear();
+                let payloads = std::mem::take(&mut self.payloads);
+                if !payloads.is_empty() {
+                    reclaim::quarantine(payloads);
+                }
+            }
+        }
+
+        impl Drop for MockRangeTarget {
+            fn drop(&mut self) {
+                if self.disarmed {
+                    return;
+                }
+                let label = self.label;
+                let events = Arc::clone(&self.events);
+                let had_unmaps = !self.unmaps.is_empty();
+                let payloads = std::mem::take(&mut self.payloads);
+                reclaim::defer(move || {
+                    if had_unmaps {
+                        events.lock().unwrap().push(label);
+                    }
+                    drop(payloads);
+                    Ok(())
+                });
+            }
+        }
+
+        let make_probe_table = |device: DeviceId,
+                                kernel_base: u64,
+                                rw_base: u64,
+                                events: &Arc<Mutex<Vec<&'static str>>>,
+                                drops: &Arc<AtomicUsize>| {
+            let g = 2usize << 20;
+            let (plans, _, _) = compute_dual_layout(
+                &[
+                    (g, SegmentKind::DualReadOnly),
+                    (g, SegmentKind::DualReadOnly),
+                ],
+                g,
+            )
+            .unwrap();
+            let mut table = DualSlotTable::<DropProbe>::new(
+                device,
+                kernel_base,
+                Some(rw_base),
+                Arc::from([device]),
+                plans,
+            )
+            .unwrap();
+            let mut shared_handles = Vec::new();
+            for i in 0..2 {
+                // SAFETY: sentinel raw handle is disarmed before drop (`into_raw`) or quarantined.
+                let shared =
+                    Arc::new(unsafe { OwnedAllocationHandle::from_raw(0x7000 + i as u64) });
+                shared_handles.push(Arc::clone(&shared));
+                let seg = &mut table.segments[i];
+                let k_addr = kernel_base + seg.kernel_offset as u64;
+                let r_addr = rw_base + seg.rw_offset.unwrap() as u64;
+                seg.kernel_mapped = true;
+                seg.rw_mapped = true;
+                seg.backing = Some(SegmentBacking::Owned(Arc::clone(&shared)));
+                seg.kernel_region =
+                    Some(Region::map(device, k_addr, g, RegionAccess::ReadOnly).unwrap());
+                seg.rw_region =
+                    Some(Region::map(device, r_addr, g, RegionAccess::ReadWrite).unwrap());
+                seg.payload = Some(DropProbe {
+                    label: "payload_drop",
+                    events: Arc::clone(events),
+                    drops: Arc::clone(drops),
+                    _shared_handle: Some(shared),
+                });
+            }
+            // Add one parked segment carrying a payload as well.
+            // SAFETY: sentinel raw handle is disarmed via `into_raw` or quarantined before drop.
+            let parked_shared = Arc::new(unsafe { OwnedAllocationHandle::from_raw(0x7009) });
+            shared_handles.push(Arc::clone(&parked_shared));
+            table.parked.push_back(ParkedSegment {
+                bytes: g,
+                backing: SegmentBacking::Owned(Arc::clone(&parked_shared)),
+                reservation: None,
+                payload: Some(DropProbe {
+                    label: "payload_drop",
+                    events: Arc::clone(events),
+                    drops: Arc::clone(drops),
+                    _shared_handle: Some(parked_shared),
+                }),
+            });
+            (table, shared_handles)
+        };
+
+        // Case 1 (Mechanism A): normal drop keeps every `DropProbe` alive across `defer_backing`
+        // (refcount == 3: `backing` + `DropProbe` + `external_refs`, proving `plan.payloads` did
+        // not drop before `defer_backing`) and drops payloads on single-threaded FIFO
+        // `cuda-reclaim` strictly after `rw_unmap` and `kernel_unmap`.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (mut table, external_refs) = make_probe_table(
+            DeviceId(110),
+            0x10_0000_0000,
+            0x20_0000_0000,
+            &events,
+            &drops,
+        );
+        let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events));
+        let mut mock_kernel = MockRangeTarget::new("kernel_unmap", Arc::clone(&events));
+        let plan = table.drain_for_drop();
+        assert_eq!(plan.payloads.len(), 3);
+        dispatch_dual_drop_plan(plan, Some(&mut mock_rw), &mut mock_kernel);
+        assert!(
+            mock_kernel.adopted_raw_handles.is_empty(),
+            "pooled handles must not be adopted for cuMemRelease while payloads are alive"
+        );
+        assert_eq!(
+            mock_kernel.observed_backing_refcounts,
+            vec![3, 3, 3],
+            "plan.payloads must remain alive throughout defer_backing"
+        );
+        assert_eq!(mock_kernel.deferred_backings, 3);
+        assert_eq!(mock_kernel.payloads.len(), 1);
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            0,
+            "DualMapping::drop must NOT drop caller payloads synchronously before async unmap"
+        );
+        // Drop `mock_rw` first, then `mock_kernel` (exact field drop order of `DualMapping<P>`).
+        drop(mock_rw);
+        drop(mock_kernel);
+        reclaim::flush().expect("reclaimer flush succeeds");
+        assert_eq!(drops.load(Ordering::Acquire), 3);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "rw_unmap",
+                "kernel_unmap",
+                "payload_drop",
+                "payload_drop",
+                "payload_drop",
+            ]
+        );
+        for handle in external_refs {
+            let _ = Arc::into_inner(handle).unwrap().into_raw();
+        }
+
+        // Case 2 (Mechanism B — rw_range leaked): making segment 0's `rw_region` fail
+        // `release_owned` triggers `rw_range.disarm()` -> ALL 3 payloads (including authorized
+        // segment 1 and parked segment) MUST be quarantined (0 drops even after `reclaim::flush()`).
+        let events_rw = Arc::new(Mutex::new(Vec::new()));
+        let drops_rw = Arc::new(AtomicUsize::new(0));
+        let (mut table_rw, ext_rw) = make_probe_table(
+            DeviceId(111),
+            0x30_0000_0000,
+            0x40_0000_0000,
+            &events_rw,
+            &drops_rw,
+        );
+        table_rw.segments[0]
+            .rw_region
+            .take()
+            .unwrap()
+            .release_owned()
+            .unwrap();
+        table_rw.segments[0].rw_region = Some(Region::unknown_for_test(DeviceId(111)));
+        let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events_rw));
+        let mut mock_kernel = MockRangeTarget::new("kernel_unmap", Arc::clone(&events_rw));
+        let plan_rw = table_rw.drain_for_drop();
+        assert!(plan_rw.rw_leaked && !plan_rw.kernel_leaked);
+        dispatch_dual_drop_plan(plan_rw, Some(&mut mock_rw), &mut mock_kernel);
+        assert!(mock_rw.disarmed);
+        assert!(!mock_kernel.disarmed);
+        assert_eq!(mock_kernel.deferred_backings, 0);
+        assert!(mock_kernel.payloads.is_empty());
+        drop(mock_rw);
+        drop(mock_kernel);
+        reclaim::flush().expect("reclaimer flush succeeds");
+        assert_eq!(
+            drops_rw.load(Ordering::Acquire),
+            0,
+            "leaked rw_range must quarantine ALL segment & parked payloads to prevent SlabPool aliasing"
+        );
+        // External refs stay quarantined alongside the leaked backings (never calling CUDA).
+        reclaim::quarantine(ext_rw);
+
+        // Case 3 (Mechanism B — kernel_range leaked): making segment 0's `kernel_region` fail
+        // `release_owned` disarms `kernel_range` and quarantines ALL 3 payloads (0 drops).
+        let events_k = Arc::new(Mutex::new(Vec::new()));
+        let drops_k = Arc::new(AtomicUsize::new(0));
+        let (mut table_k, ext_k) = make_probe_table(
+            DeviceId(112),
+            0x50_0000_0000,
+            0x60_0000_0000,
+            &events_k,
+            &drops_k,
+        );
+        table_k.segments[0]
+            .kernel_region
+            .take()
+            .unwrap()
+            .release_owned()
+            .unwrap();
+        table_k.segments[0].kernel_region = Some(Region::unknown_for_test(DeviceId(112)));
+        let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events_k));
+        let mut mock_kernel = MockRangeTarget::new("kernel_unmap", Arc::clone(&events_k));
+        let plan_k = table_k.drain_for_drop();
+        assert!(!plan_k.rw_leaked && plan_k.kernel_leaked);
+        dispatch_dual_drop_plan(plan_k, Some(&mut mock_rw), &mut mock_kernel);
+        assert!(!mock_rw.disarmed);
+        assert!(mock_kernel.disarmed);
+        assert_eq!(mock_kernel.deferred_backings, 0);
+        assert!(mock_kernel.payloads.is_empty());
+        drop(mock_rw);
+        drop(mock_kernel);
+        reclaim::flush().expect("reclaimer flush succeeds");
+        assert_eq!(
+            drops_k.load(Ordering::Acquire),
+            0,
+            "leaked kernel_range must quarantine ALL segment & parked payloads"
+        );
+        reclaim::quarantine(ext_k);
     }
 }

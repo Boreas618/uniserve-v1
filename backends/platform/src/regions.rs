@@ -202,6 +202,15 @@ impl Region {
         self.active = false;
     }
 
+    #[cfg(test)]
+    pub(crate) fn unknown_for_test(device: DeviceId) -> Self {
+        Self {
+            device,
+            id: u64::MAX - 1,
+            active: false,
+        }
+    }
+
     /// Verifies under one [`PERMISSIONS`] lock that every region in `regions` can be retired and
     /// unmapped via [`Self::release_owned`] without mutating any state. When any region is not
     /// eligible (for example `Quiet`, `Suspended`, or unknown), records the refusal and returns

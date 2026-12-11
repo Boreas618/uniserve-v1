@@ -80,6 +80,12 @@ impl WeightBinding {
         first: u32,
         bounded_mapped: u32,
     ) -> Result<Vec<Option<CacheTable>>> {
+        // Acquire per-rank `vmm_gate` guards in ascending rank order outside `Mutex<KvStorage>`
+        // and worker closures so concurrent growth, reclaim, and epoch switches serialize cleanly
+        // without AB-BA deadlock (`vmm_gate[0] < ... < vmm_gate[N-1] < Worker/Extent/KvStorage`).
+        let vmm_gates = self.vmm_gates(groups);
+        let _vmm_guards: Vec<_> = vmm_gates.iter().map(|gate| lock(gate)).collect();
+
         // Phase 1 (on each rank's worker): settle active work and mark the tail segments
         // withdrawn under the cache lock (< 1 ms), releasing the worker immediately so serving
         // batches do not stall behind CUDA VMM unmaps and Storage Server retention updates.
@@ -155,21 +161,23 @@ impl WeightBinding {
                     let slot_ctx = slot_ctx.clone();
                     scope.spawn(move || {
                         let _ctx = slot_ctx.enter();
-                        let result = platform::reclaim::relaxed(|| {
+                        let result: Result<()> = platform::reclaim::relaxed(|| {
                             for work in &works {
                                 work.run(&*client)?;
                             }
                             Ok(())
                         });
                         if let Err(error) = result {
-                            if let Some(cache) = &cache {
-                                let mut cache = lock(cache);
-                                let _ = cache.reconcile_released();
-                                publish(gauge.as_deref(), &cache);
-                            }
-                            // The runs placed stay those of the segments the arena maps.
-                            if let Some(cache) = &cache {
-                                let _ = place_units(&client, cache);
+                            if !error.is_partial_unmap() {
+                                if let Some(cache) = &cache {
+                                    let mut cache = lock(cache);
+                                    let _ = cache.reconcile_released();
+                                    publish(gauge.as_deref(), &cache);
+                                }
+                                // The runs placed stay those of the segments the arena maps.
+                                if let Some(cache) = &cache {
+                                    let _ = place_units(&client, cache);
+                                }
                             }
                             return Err(error);
                         }
@@ -188,7 +196,7 @@ impl WeightBinding {
                     Err(Error::Invariant("a segment release thread panicked".into()))
                 });
                 if let Err(error) = ended {
-                    failure.get_or_insert(error);
+                    crate::error::merge_error(&mut failure, error);
                 }
             }
         });
@@ -377,6 +385,9 @@ impl WeightBinding {
         region: u8,
         to: Option<u32>,
     ) -> Result<Vec<Option<CacheTable>>> {
+        let vmm_gates = self.vmm_gates(groups);
+        let _vmm_guards: Vec<_> = vmm_gates.iter().map(|gate| lock(gate)).collect();
+
         let mut selected = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
             if let Some(groups) = groups
@@ -430,33 +441,51 @@ impl WeightBinding {
                 match ended {
                     Ok(entry) => staged.push(entry),
                     Err(error) => {
-                        failure.get_or_insert(error);
+                        crate::error::merge_error(&mut failure, error);
                     }
                 }
             }
         });
 
-        if let Some(error) = failure {
+        if let Some(mut primary) = failure {
             std::thread::scope(|scope| {
-                for entry in staged {
-                    if let Some((_, client, _, Some(restore))) = entry {
+                let handles: Vec<_> = staged
+                    .into_iter()
+                    .filter_map(|entry| match entry {
+                        Some((_, client, _, Some(restore))) => Some((client, restore)),
+                        _ => None,
+                    })
+                    .map(|(client, restore)| {
                         let slot_ctx = slot_ctx.clone();
                         scope.spawn(move || {
                             let _ctx = slot_ctx.enter();
-                            if let Err(undo) =
-                                platform::reclaim::relaxed(|| restore.rollback(&*client))
-                            {
-                                tracing::warn!(
-                                    region,
-                                    error = %format!("{undo:#}"),
-                                    "rolling back uncommitted segments after sibling rank failure failed"
-                                );
+                            platform::reclaim::relaxed(|| restore.rollback(&*client))
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(undo)) => {
+                            tracing::warn!(
+                                region,
+                                error = %format!("{undo:#}"),
+                                "rolling back uncommitted segments after sibling rank failure failed"
+                            );
+                            if undo.is_partial_unmap() && !primary.is_partial_unmap() {
+                                primary = undo;
                             }
-                        });
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                region,
+                                "rolling back uncommitted segments after sibling rank failure panicked"
+                            );
+                        }
                     }
                 }
             });
-            return Err(error);
+            return Err(primary);
         }
 
         // Phase 2: every rank succeeded, so commit `DualPool` ownership and publish unit placement
@@ -505,7 +534,7 @@ impl WeightBinding {
                 match ended {
                     Ok(table) => tables.push(table),
                     Err(error) => {
-                        commit_failure.get_or_insert(error);
+                        crate::error::merge_error(&mut commit_failure, error);
                     }
                 }
             }
@@ -542,6 +571,9 @@ impl WeightBinding {
         region: u8,
         to: u32,
     ) -> Result<Vec<Option<CacheTable>>> {
+        let vmm_gates = self.vmm_gates(groups);
+        let _vmm_guards: Vec<_> = vmm_gates.iter().map(|gate| lock(gate)).collect();
+
         let mut selected = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
             if let Some(groups) = groups
@@ -607,7 +639,7 @@ impl WeightBinding {
                 match ended {
                     Ok(table) => tables.push(table),
                     Err(error) => {
-                        failure.get_or_insert(error);
+                        crate::error::merge_error(&mut failure, error);
                     }
                 }
             }
@@ -1028,7 +1060,7 @@ impl WeightBinding {
                         crate::profiling::storage_remapped();
                         Ok(mapped)
                     },
-                    |guard| guard.cancel_map_free(),
+                    |_guard, _error| {},
                 )?;
                 if mapped.is_some_and(|n| n > 0) {
                     changed = true;
@@ -1100,7 +1132,7 @@ impl WeightBinding {
                     crate::profiling::storage_remapped();
                     Ok(n)
                 },
-                |guard| guard.cancel_map_free(),
+                |_guard, _error| {},
             )?;
             let pool = {
                 let guard = lock(cache);
@@ -1467,7 +1499,7 @@ impl WeightBinding {
                 match ended {
                     Ok(n) => total_mapped = total_mapped.saturating_add(n),
                     Err(error) => {
-                        failure.get_or_insert(error);
+                        crate::error::merge_error(&mut failure, error);
                     }
                 }
             }
@@ -1614,7 +1646,7 @@ impl WeightBinding {
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        failure.get_or_insert(error);
+                        crate::error::merge_error(&mut failure, error);
                     }
                 }
             }
@@ -2012,6 +2044,17 @@ impl WeightBinding {
         released
     }
 
+    /// Collects per-rank [`KvStorage::vmm_gate`] handles in strictly ascending rank-index order
+    /// so multi-rank VMM callers (`release_of`, `create_of`, `import_of`) acquire them outside
+    /// `Mutex<KvStorage>` without AB-BA deadlocks.
+    fn vmm_gates(&self, groups: Option<&[GroupId]>) -> Vec<Arc<Mutex<()>>> {
+        self.ranks
+            .iter()
+            .filter(|rank| groups.is_none_or(|groups| rank.of(groups)))
+            .filter_map(|rank| rank.cache.as_ref().map(|cache| lock(cache).vmm_gate()))
+            .collect()
+    }
+
     fn select_dual_ranks(&self, groups: &[GroupId]) -> Result<Vec<DualRankTarget>> {
         let mut selected = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
@@ -2043,38 +2086,11 @@ impl WeightBinding {
             ) -> Result<Option<(u32, u32, u32, u32)>>
             + Sync,
     {
-        let mut results = Vec::with_capacity(selected.len());
-        let mut failure = None;
-        let slot_ctx = crate::process::control::host::EpochContext::current();
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = selected
-                .into_iter()
-                .map(|(cache, client, gauge)| {
-                    let op = &op;
-                    let slot_ctx = slot_ctx.clone();
-                    scope.spawn(move || {
-                        let _ctx = slot_ctx.enter();
-                        op(&cache, &client, gauge.as_deref())
-                    })
-                })
-                .collect();
-            for handle in handles {
-                let ended = handle.join().unwrap_or_else(|_| {
-                    Err(Error::Invariant(
-                        "a dual-arena pool worker thread panicked".into(),
-                    ))
-                });
-                match ended {
-                    Ok(pool) => results.push(pool),
-                    Err(error) => {
-                        failure.get_or_insert(error);
-                    }
-                }
-            }
-        });
-        if let Some(error) = failure {
-            return Err(error);
-        }
+        let results = run_serialized_rank_ops(
+            selected,
+            |(cache, _, _)| lock(cache).vmm_gate(),
+            |(cache, client, gauge)| op(&cache, &client, gauge.as_deref()),
+        )?;
         let first = results.iter().flatten().copied().next();
         if let Some(expected) = first
             && results.iter().flatten().any(|&got| got != expected)
@@ -2085,6 +2101,59 @@ impl WeightBinding {
         }
         Ok(first)
     }
+}
+
+/// Acquires every selected rank's `vmm_gate` in strictly ascending rank order BEFORE spawning
+/// per-rank threads (matching `release_of`, `create_of`, and `import_of`:
+/// `vmm_gate[0] < ... < vmm_gate[N-1] < Worker/Extent/KvStorage`), executes `op` in parallel across
+/// all ranks inside `std::thread::scope`, and merges failures with fatal partial-unmap priority
+/// ([`crate::error::merge_error`]).
+pub(super) fn run_serialized_rank_ops<T, R, F>(
+    selected: Vec<T>,
+    gate_of: impl Fn(&T) -> Arc<Mutex<()>>,
+    op: F,
+) -> Result<Vec<R>>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> Result<R> + Sync,
+{
+    let vmm_gates: Vec<_> = selected.iter().map(gate_of).collect();
+    let _vmm_guards: Vec<_> = vmm_gates.iter().map(|gate| lock(gate)).collect();
+
+    let mut results = Vec::with_capacity(selected.len());
+    let mut failure = None;
+    let slot_ctx = crate::process::control::host::EpochContext::current();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = selected
+            .into_iter()
+            .map(|item| {
+                let op = &op;
+                let slot_ctx = slot_ctx.clone();
+                scope.spawn(move || {
+                    let _ctx = slot_ctx.enter();
+                    op(item)
+                })
+            })
+            .collect();
+        for handle in handles {
+            let ended = handle.join().unwrap_or_else(|_| {
+                Err(Error::Invariant(
+                    "a dual-arena pool worker thread panicked".into(),
+                ))
+            });
+            match ended {
+                Ok(val) => results.push(val),
+                Err(error) => {
+                    crate::error::merge_error(&mut failure, error);
+                }
+            }
+        }
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(results)
 }
 
 /// Releases parked free slabs across `devices` on `runtime`'s [`platform::runtime::SlabPool`]
@@ -2201,7 +2270,7 @@ pub(super) fn run_two_phase_dual_vmm<S, W, R>(
     prepare: impl FnOnce(&mut S) -> Result<Option<W>>,
     run_vmm: impl FnOnce(&W) -> Result<()>,
     commit: impl FnOnce(&mut S, W) -> Result<R>,
-    on_error: impl FnOnce(&mut S),
+    on_error: impl FnOnce(&mut S, &Error),
 ) -> Result<Option<R>> {
     let work = {
         let mut guard = lock(cache);
@@ -2212,7 +2281,7 @@ pub(super) fn run_two_phase_dual_vmm<S, W, R>(
     };
     if let Err(error) = run_vmm(&work) {
         let mut guard = lock(cache);
-        on_error(&mut guard);
+        on_error(&mut guard, &error);
         return Err(error);
     }
     let mut guard = lock(cache);
@@ -2305,7 +2374,13 @@ fn finish_dual_retire(
             crate::profiling::storage_remapped();
             Ok(guard.dual_pool_units())
         },
-        |guard| guard.cancel_dual_retire(),
+        |guard, error| {
+            // Never expand `DualPool` / `Extent` back over partially unmapped slots: leave
+            // `Extent` shrunk and `DualPool::pending()` active so the engine fails safely.
+            if !error.is_partial_unmap() {
+                guard.cancel_dual_retire();
+            }
+        },
     )?
     .flatten();
     place_units(client, cache)?;

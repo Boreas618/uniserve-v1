@@ -58,6 +58,11 @@ pub enum Error {
     Unsupported(String),
     #[error("{0}")]
     Invariant(String),
+    /// An unrecoverable fault (such as a partial VMM unmap divergence on a local or peer rank)
+    /// that leaves live mappings and pool metadata diverged; callers must fail the engine rather
+    /// than rolling back or continuing.
+    #[error("{0}")]
+    Fatal(String),
     /// A library, module or value does not satisfy the interface it is used
     /// under: a missing descriptor, a kernel whose metadata contradicts its
     /// launch, a module path that names no file.
@@ -129,6 +134,21 @@ impl Error {
         }
     }
 
+    /// Whether this error represents a partial VMM unmap/migration divergence (`PartialUnmap`) or
+    /// a peer-propagated fatal VMM fault (`Error::Fatal`) after which rolling back pool metadata
+    /// would expose unmapped virtual addresses.
+    pub(crate) fn is_partial_unmap(&self) -> bool {
+        match self {
+            Self::Cuda(error) => error.is_partial_unmap(),
+            Self::Fatal(_) => true,
+            Self::InFlight { error, .. } | Self::Copies { error, .. } => error.is_partial_unmap(),
+            Self::Shared(shared) => shared
+                .downcast_ref::<Error>()
+                .is_some_and(Error::is_partial_unmap),
+            _ => false,
+        }
+    }
+
     /// A transport failure `source` caused while the worker was doing
     /// `what`.
     pub fn transport_source(
@@ -156,6 +176,50 @@ impl From<crate::batch::ValidationError> for Error {
     fn from(error: crate::batch::ValidationError) -> Self {
         Self::Invalid(error.reason().to_owned())
     }
+}
+
+/// Returns `other` when it represents a fatal partial-unmap fault ([`Error::is_partial_unmap`])
+/// and `primary` does not; otherwise keeps `primary`.
+pub(crate) fn prefer_fatal(primary: Error, other: Error) -> Error {
+    if !primary.is_partial_unmap() && other.is_partial_unmap() {
+        other
+    } else {
+        primary
+    }
+}
+
+/// Merges `error` into `slot`, ensuring a fatal partial-unmap fault ([`Error::is_partial_unmap`])
+/// overrides any earlier non-fatal error so multi-rank or cross-host aggregation never masks an
+/// unrecoverable VMM divergence.
+pub(crate) fn merge_error(slot: &mut Option<Error>, error: Error) {
+    match slot.take() {
+        Some(existing) => *slot = Some(prefer_fatal(existing, error)),
+        None => *slot = Some(error),
+    }
+}
+
+/// Builds the combined error returned when rolling back after a failure also fails, preserving
+/// [`Error::Fatal`] whenever either the primary failure or any rollback failure represents a
+/// partial VMM unmap divergence (`fatal == true`).
+pub(crate) fn rollback_error(fatal: bool, message: String) -> Error {
+    if fatal {
+        Error::Fatal(message)
+    } else {
+        Error::Invariant(message)
+    }
+}
+
+/// Whether `error`'s causal chain carries an engine [`Error::is_partial_unmap`] or
+/// [`platform::Error::is_partial_unmap`] partial-unmap divergence.
+pub(crate) fn has_partial_unmap(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<Error>()
+            .is_some_and(Error::is_partial_unmap)
+            || cause
+                .downcast_ref::<platform::Error>()
+                .is_some_and(platform::Error::is_partial_unmap)
+    })
 }
 
 /// `error` and each of its sources, joined by `: `: the message of a failure

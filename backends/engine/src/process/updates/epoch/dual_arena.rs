@@ -823,6 +823,11 @@ pub(crate) fn expand_arena(
         let migrated = match binding.migrate_dual_segments(&groups, target, freed_segs) {
             Ok(migrated) => migrated,
             Err(error) => {
+                // Partial VMM unmap divergence leaves live mappings shrunk/partial: never restore
+                // donor `BufferPool` capacity over unmapped slots or resume expansion retries.
+                if error.is_partial_unmap() {
+                    return Err(error.into());
+                }
                 if new_donor_units != cur_donor
                     && let Err(restore_error) =
                         send_resize(donor, cur_donor.saturating_sub(donor_reserved))
@@ -1579,6 +1584,235 @@ mod tests {
         assert_eq!(rw_owned.load(Ordering::Acquire), 1);
         assert_eq!(rw_mapped.load(Ordering::Acquire), 1);
         assert_eq!(*resized.lock().unwrap(), vec![(rw_num, SEG_UNITS - 1)]);
+
+        drop(binding);
+        remote.close();
+        peer_thread.join().unwrap();
+        drop(head);
+        drop(server);
+    }
+
+    /// Regression for `#2156` Item 1: when `MigrateDualSegments` fails with a fatal partial-unmap
+    /// divergence (`MainProcessResponseError::fatal`), `expand_arena` MUST NOT restore donor
+    /// `BufferPool` capacity over unmapped slots and MUST surface an error carrying
+    /// `has_partial_unmap(&err) == true` so `EpochLoop` fails the engine immediately.
+    #[test]
+    fn expand_arena_partial_unmap_skips_donor_restore_and_surfaces_fatal_error() {
+        const SEG_UNITS: u32 = 8;
+        const MAX_SEGS: u32 = 4;
+        const UNIT_BYTES: u64 = 1024;
+        const G0: GroupId = GroupId(0);
+
+        let server = StorageServer::start();
+        let open = Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv_rw".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv_rw".to_owned(),
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 1,
+                    units: MAX_SEGS * SEG_UNITS - 1,
+                    limit: MAX_SEGS * SEG_UNITS,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv_ro".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv_ro".to_owned(),
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 1,
+                    units: MAX_SEGS * SEG_UNITS - 1,
+                    limit: MAX_SEGS * SEG_UNITS,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 4,
+                    limit: 5,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![runtime::Group {
+                id: G0,
+                memory: "m0".to_owned(),
+                slots: 2,
+                regions: vec![vec![0, 1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![G0]],
+        };
+
+        let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
+            .expect("head");
+        let _pairs = head.open(open).expect("open");
+        let (_, opened) = head.session().expect("session");
+        let rw_num = opened.regions[0].0;
+        let ro_num = opened.regions[1].0;
+
+        // Pool is full (`ro = 3`, `rw = 1`, `ro + rw = MAX_SEGS`), so growing `kv_rw` migrates
+        // 1 segment from `kv_ro` via `MigrateDualSegments`.
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let response = match &operation {
+                            DataOperation::DualPoolUnits { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::DualPool(Some((
+                                    3 * SEG_UNITS,
+                                    SEG_UNITS,
+                                    0,
+                                    SEG_UNITS,
+                                ))),
+                            },
+                            DataOperation::DualLayout { region, .. } => {
+                                let (mapped, peer_mapped, owned, peer_region) = if *region == rw_num
+                                {
+                                    (1, 3, 1, ro_num)
+                                } else {
+                                    (3, 1, 3, rw_num)
+                                };
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::DualLayout(Some(DualLayout {
+                                        peer_region,
+                                        mapped,
+                                        peer_mapped,
+                                        peer_borrowed: 0,
+                                        peer_borrowed_floor: 0,
+                                        parked_owned: 0,
+                                        peer_parked_owned: 0,
+                                        borrowed_tail: 0,
+                                        owned,
+                                        seg_units: SEG_UNITS,
+                                    })),
+                                }
+                            }
+                            DataOperation::SetDualRwDemand { .. } => {
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Unit,
+                                }
+                            }
+                            DataOperation::MigrateDualSegments { .. } => {
+                                MainProcessResponse::failed_error(
+                                    MainProcessResponseError::fatal(
+                                        "partial VMM unmap divergence (detached 1, partial 1)",
+                                    ),
+                                    &[],
+                                    0,
+                                )
+                            }
+                            other => panic!("unexpected peer op: {other:?}"),
+                        };
+                        channel
+                            .deliver(&FromPeer { id, response })
+                            .expect("deliver reply");
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer req: {other:?}"),
+                }
+            }
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let config = testkit::serving::launch().engine_config;
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![G0], Arc::clone(&remote))],
+        );
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let bounds = Arc::new(Mutex::new(Vec::<(u8, u32)>::new()));
+        let bounds_bg = Arc::clone(&bounds);
+        let resizes = Arc::new(Mutex::new(Vec::<(u8, u32)>::new()));
+        let resizes_bg = Arc::clone(&resizes);
+        let cancels = Arc::new(AtomicU32::new(0));
+        let cancels_bg = Arc::clone(&cancels);
+        let scheduler_thread = std::thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    Message::Bound(region, units, _deadline, _demote, reply) => {
+                        bounds_bg.lock().unwrap().push((region, units));
+                        let _ = reply.send(crate::scheduler::Bounded::Reached(units));
+                    }
+                    Message::Resize(region, units, reply) => {
+                        resizes_bg.lock().unwrap().push((region, units));
+                        let _ = reply.send(units);
+                    }
+                    Message::CancelExpand { .. } => {
+                        cancels_bg.fetch_add(1, Ordering::AcqRel);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let err = expand_arena(&tx, &head, &binding, false, rw_num, ro_num, SEG_UNITS)
+            .expect_err("partial unmap during migration must return error");
+        drop(tx);
+        scheduler_thread.join().unwrap();
+
+        assert!(
+            crate::error::has_partial_unmap(&err),
+            "peer fatal partial unmap must preserve has_partial_unmap(&err): {err:#}"
+        );
+        // Donor was shrunk via `Bound` before migration; NEVER restored via `Resize` after
+        // partial VMM unmap divergence!
+        assert_eq!(
+            *bounds.lock().unwrap(),
+            vec![(ro_num, 2 * SEG_UNITS - 1)],
+            "donor must be bounded down before migration"
+        );
+        assert!(
+            resizes.lock().unwrap().is_empty(),
+            "donor resize must NOT be restored after partial VMM unmap divergence: {:?}",
+            *resizes.lock().unwrap()
+        );
+        assert_eq!(
+            cancels.load(Ordering::Acquire),
+            0,
+            "CancelExpand must NOT resume expansion after partial VMM unmap divergence"
+        );
 
         drop(binding);
         remote.close();

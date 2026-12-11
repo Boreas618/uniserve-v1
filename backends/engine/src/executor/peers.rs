@@ -64,8 +64,8 @@ use crossbeam_channel::{Receiver, Sender};
 use service::{Connection, Listener};
 
 use super::messages::{
-    DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, PeerAccepted,
-    PeerReclaim, PeerRegistration, ToPeer,
+    DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, MainProcessResponseError,
+    OperatedReply, PeerAccepted, PeerReclaim, PeerRegistration, ToPeer,
 };
 use storage::runtime::{GroupId, Open, Opened};
 
@@ -580,7 +580,8 @@ pub(crate) fn session(
 
 /// What a peer responds to a request that is no job of a group (the relayed session, a data plane's
 /// operation): its response, or why there is none.
-pub(crate) type PendingResponse = Receiver<std::result::Result<MainProcessResponse, String>>;
+pub(crate) type PendingResponse =
+    Receiver<std::result::Result<MainProcessResponse, MainProcessResponseError>>;
 
 /// Callback fired once when a peer finishes or fails Phase-1 preparation for a coordinated batch
 /// (or when the link closes before Phase-1 completes).
@@ -603,7 +604,7 @@ struct InFlight {
     /// Group jobs and generation lifecycle calls awaiting completion, keyed by frame id.
     pending: HashMap<u64, PendingSubmission>,
     /// Non-group requests (session relay, data-plane operations) awaiting a response, by frame id.
-    asked: HashMap<u64, Sender<std::result::Result<MainProcessResponse, String>>>,
+    asked: HashMap<u64, Sender<std::result::Result<MainProcessResponse, MainProcessResponseError>>>,
     /// Set once `end_epoch` queues `Close` or the link fails and drains open entries.
     closed: Option<String>,
 }
@@ -1112,8 +1113,11 @@ pub(crate) fn operated(rank: u32, response: &PendingResponse) -> Result<Operated
             "rank {rank}'s engine process responded to an operation with {:?}",
             other.kind()
         ))),
-        Err(reason) => Err(Error::transport(format!(
-            "rank {rank}'s engine process failed the operation: {reason}"
+        Err(error) if error.fatal => Err(Error::Fatal(format!(
+            "rank {rank}'s engine process suffered a fatal operation fault: {error}"
+        ))),
+        Err(error) => Err(Error::transport(format!(
+            "rank {rank}'s engine process failed the operation: {error}"
         ))),
     }
 }
@@ -1305,7 +1309,7 @@ fn settle(rank: u32, sinks: &LinkSinks<'_>, FromPeer { id, response }: FromPeer)
     let question = lock(sinks.in_flight).asked.remove(&id);
     if let Some(question) = question {
         let _ = question.send(match response {
-            MainProcessResponse::Error { error, .. } => Err(error.message),
+            MainProcessResponse::Error { error, .. } => Err(error),
             response => Ok(response),
         });
         return;
@@ -1409,7 +1413,7 @@ fn fail_open(in_flight: &Mutex<InFlight>, reason: &str) {
         state.finish(Status::Failed(fault(Error::transport(reason.to_owned()))));
     }
     for (_, question) in asked {
-        let _ = question.send(Err(reason.to_owned()));
+        let _ = question.send(Err(MainProcessResponseError::non_fatal(reason)));
     }
 }
 
