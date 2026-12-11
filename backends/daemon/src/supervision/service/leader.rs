@@ -510,7 +510,8 @@ impl LeaderService {
             // What it started, and what it may have started for a spawn it never replied to, is
             // in doubt from now on until its lease expires, no earlier than the floor of an exec
             // this leader stated to it, through which it held its lease.
-            let expires = super::super::lease::expiry(member.heard, member.lease, member.held);
+            let expires = super::super::lease::LeaseConfig::from_term(member.lease)
+                .expiry(member.heard, member.held);
             let doubted: Vec<InDoubt> = member
                 .started
                 .iter()

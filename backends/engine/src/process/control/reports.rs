@@ -38,6 +38,7 @@ impl EpochLoop {
     pub(in crate::process) fn announce(&mut self, described: bool) {
         let info = if described {
             self.links.announced = self.engine_info();
+            self.announced_handler_metadata = self.services.handlers.metadata_version();
             self.links.announced.clone()
         } else {
             None
@@ -106,6 +107,10 @@ impl EpochLoop {
             u32::MAX => 0,
             tokens => u64::from(tokens),
         };
+        let host_responses = self.services.handlers.host_responses_bytes(
+            &self.launch.engine_config.builtins,
+            self.launch.engine_config.package.as_ref(),
+        );
         Some(wire::EngineInfo {
             limits: Some((&engine.schedulers.bounds.limits).into()),
             schedulers: u32::try_from(engine.schedulers.threads.len()).unwrap_or(u32::MAX),
@@ -126,6 +131,7 @@ impl EpochLoop {
                     .as_millis(),
             )
             .unwrap_or(u32::MAX),
+            host_responses,
         })
     }
 
@@ -567,6 +573,13 @@ impl EpochLoop {
         id: u64,
         reports: Result<Option<wire::operated::Reports>>,
     ) {
+        // Re-announce updated `HostResponses` whenever a pooled deployment handler faulted and
+        // fell back to built-ins during the completed call.
+        if self.engine.is_some()
+            && self.services.handlers.metadata_version() != self.announced_handler_metadata
+        {
+            self.announce(true);
+        }
         if let Ok(Some(wire::operated::Reports::ExpertAllocations(ref allocs))) = reports {
             self.storage.record_prepared_experts(allocs);
         }

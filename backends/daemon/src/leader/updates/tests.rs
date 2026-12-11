@@ -1228,7 +1228,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
         config: Box::new(options.clone()),
         epoch: 2,
         keep: false,
-        raised_fractions: Vec::new(),
+        fraction_boosts: crate::leader::replica::FractionBoosts::new(),
     };
     let (registry, first, follower, update_options) = (
         Arc::clone(&leader.replicas),
@@ -1295,21 +1295,24 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
     }
 }
 
-/// A replica whose lost engine does not start again keeps its requests waiting: the hold holds
-/// them while the start runs and goes on holding once it failed, rather than closing and refusing
-/// every request.
+/// A replica whose restart fails (`relaunch_lost`, `recover`, or `recover_with`) transitions
+/// through the single unified restart path and closes its hold with the failure reason instead of
+/// stranding waiting requests indefinitely in `HoldTarget::Holding`.
 #[tokio::test]
-async fn a_lost_engine_that_does_not_start_again_leaves_the_replica_holding() {
+async fn a_failed_replica_restart_closes_the_hold_and_wakes_waiters() {
     let leader = crate::test_support::scripted_leader();
     let replica = Arc::clone(&leader.replicas()[0]);
     assert_eq!(replica.status().engine, proto::admin::ServingState::Serving);
 
-    // The scripted replica has no engine control, so the start fails as it begins. It runs under
-    // the replica's replacement lock: held here until the start waits for it, then handed over,
-    // and taken again once the start ended.
+    // Hold the replacement lock so `relaunch_lost` enters `Holding`, park a caller waiting on
+    // `hold.ready(None)`, then release the lock so the launch fails (no engine control attached).
     let replacing = replica.lock_replacing().await;
     replica.relaunch_lost();
     assert_eq!(replica.status().engine, proto::admin::ServingState::Holding);
+    let waiter = tokio::spawn({
+        let replica = Arc::clone(&replica);
+        async move { replica.hold_ready_for_test().await }
+    });
     tokio::task::yield_now().await;
     drop(replacing);
     drop(replica.lock_replacing().await);
@@ -1317,11 +1320,272 @@ async fn a_lost_engine_that_does_not_start_again_leaves_the_replica_holding() {
     let status = replica.status();
     assert_eq!(
         status.engine,
-        proto::admin::ServingState::Holding,
-        "{:?}",
+        proto::admin::ServingState::Closed,
+        "failed relaunch_lost must close the hold rather than stranding in Holding: {:?}",
         status.reason
     );
+    assert!(
+        status
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("no engine control")),
+        "expected failure reason, got {:?}",
+        status.reason
+    );
+    let waited = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("waiting caller must wake promptly when restart closes hold")
+        .expect("waiter task did not panic");
+    assert!(
+        matches!(
+            waited,
+            Err(crate::engine::client::SubmitError::Unavailable(_))
+        ),
+        "expected Unavailable error, got {waited:?}"
+    );
+
+    // `recover_with` failing on a closed replica must ALSO restore prior config AND leave the
+    // hold closed (never stranded in `Holding`).
+    let config = replica.config();
+    let args = proto::config::EngineArgs::new(
+        crate::config::engine_config(&config).expect("default engine config"),
+    );
+    assert!(replica.recover_with(config, args).await.is_err());
+    assert_eq!(
+        replica.status().engine,
+        proto::admin::ServingState::Closed,
+        "failed recover_with must never strand the hold in Holding"
+    );
+
     leader.shutdown().await.unwrap();
+}
+
+/// Verifies the single-ledger RAII `FractionBoostGuard`:
+/// 1. Borrow raises fractions once and rejects concurrent double-borrows on the same replica;
+/// 2. Dropping the guard without commit/restore automatically sends `LowerFractions(baseline)`
+///    and clears the ledger;
+/// 3. If restoring `LowerFractions` fails on a live engine, the error is surfaced (never
+///    discarded) and the ledger retains the active boost so daemon state never diverges.
+#[tokio::test]
+async fn fraction_boost_guard_restores_on_drop_and_preserves_ledger_on_restore_error() {
+    use proto::request::wire::{self, from_engine, to_engine};
+    use std::os::unix::net::UnixStream;
+
+    let (daemon_stream, engine_stream) = UnixStream::pair().unwrap();
+    let reader = service::Connection::new(daemon_stream.try_clone().unwrap()).unwrap();
+    let writer = service::Connection::new(daemon_stream).unwrap();
+    let mut engine = service::Connection::new(engine_stream).unwrap();
+    let recorded: Arc<std::sync::Mutex<Vec<f64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fail_next_lower = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let recorded_bg = Arc::clone(&recorded);
+    let fail_bg = Arc::clone(&fail_next_lower);
+
+    let engine_thread = std::thread::spawn(move || {
+        while let Ok((frame, _)) = engine.recv_next_with::<wire::ToEngine>() {
+            match frame.kind {
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::ResizeCache(resize)),
+                })) => {
+                    service::lock(&recorded_bg).push(resize.deployment_fraction);
+                    let error = if fail_bg.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        "simulated lower failure".to_owned()
+                    } else {
+                        String::new()
+                    };
+                    let _ = engine.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Operated(wire::Operated {
+                            id: resize.id,
+                            error,
+                            reports: None,
+                        })),
+                    });
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Shutdown(_)),
+                })) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let client = Arc::new(
+        crate::engine::client::EngineClient::new(
+            reader,
+            writer,
+            1,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::test_support::unsupervised(1),
+        )
+        .expect("engine client"),
+    );
+    let mut config = Config::default();
+    config.engine.mem_fraction_static = Some(0.6);
+    let mut engine_cfg = crate::config::engine_config(&config).expect("engine config");
+    engine_cfg.mem_fraction_static = 0.6;
+
+    let leader = crate::test_support::leader_serving(
+        config,
+        crate::config::ModelKind::Chat,
+        vec![Arc::clone(&client)],
+    );
+    let replica = Arc::clone(&leader.replicas()[0]);
+    replica.set_served(proto::config::EngineArgs::new(engine_cfg.clone()));
+
+    let mut higher = engine_cfg.clone();
+    higher.mem_fraction_static = 0.85;
+
+    // 1. Borrow raises 0.6 -> 0.85, records in ledger, and rejects double-borrow.
+    let guard = replica
+        .borrow_fraction_boost(&higher)
+        .await
+        .expect("borrow boost")
+        .expect("higher target needs boost");
+    assert!(replica.has_active_fraction_boost());
+    assert!(
+        replica.borrow_fraction_boost(&higher).await.is_err(),
+        "single ledger must reject double borrow on the same replica"
+    );
+
+    // 2. Dropping the guard without commit/restore automatically spawns restore to 0.6.
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while replica.has_active_fraction_boost() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dropped FractionBoostGuard must restore automatically");
+    assert_eq!(*service::lock(&recorded), vec![0.85, 0.6]);
+
+    // 3. Explicit restore failure surfaces error AND keeps ledger active rather than silently
+    //    desynchronizing daemon state from the engine.
+    let guard2 = replica
+        .borrow_fraction_boost(&higher)
+        .await
+        .expect("second borrow")
+        .expect("boost guard");
+    let boosts = crate::leader::replica::FractionBoosts::new();
+    boosts.push(guard2);
+    fail_next_lower.store(true, std::sync::atomic::Ordering::SeqCst);
+    let failures = boosts.restore_except(&[]).await;
+    assert_eq!(failures.len(), 1, "restore failure must not be discarded");
+    assert!(
+        failures[0].1.contains("simulated lower failure"),
+        "expected failure reason, got {:?}",
+        failures
+    );
+    assert!(
+        replica.has_active_fraction_boost(),
+        "failed restore must keep ledger boost active so daemon state stays consistent"
+    );
+
+    // 4. Explicit reconciliation on the still-living engine retries LowerFractions(baseline=0.6)
+    //    and clears the ledger once the transient failure passes.
+    replica
+        .reconcile_fraction_boost()
+        .await
+        .expect("reconcile_fraction_boost must recover after transient failure");
+    assert!(!replica.has_active_fraction_boost());
+    assert_eq!(*service::lock(&recorded), vec![0.85, 0.6, 0.85, 0.6, 0.6]);
+
+    // 5. After another failed restore on the same live engine, a subsequent borrow reuses the
+    //    authoritative original baseline (0.6) instead of permanently bricking the replica.
+    let guard3 = replica
+        .borrow_fraction_boost(&higher)
+        .await
+        .expect("third borrow")
+        .expect("boost guard");
+    fail_next_lower.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(guard3.restore().await.is_err());
+    assert!(replica.has_active_fraction_boost());
+
+    let mut even_higher = engine_cfg.clone();
+    even_higher.mem_fraction_static = 0.90;
+    let guard4 = replica
+        .borrow_fraction_boost(&even_higher)
+        .await
+        .expect("borrow after transient restore failure must reuse original baseline")
+        .expect("boost guard");
+    guard4
+        .restore()
+        .await
+        .expect("subsequent restore returns to original 0.6 baseline");
+    assert!(!replica.has_active_fraction_boost());
+    assert_eq!(
+        *service::lock(&recorded),
+        vec![0.85, 0.6, 0.85, 0.6, 0.6, 0.85, 0.6, 0.90, 0.6]
+    );
+
+    // 6. After a failed restore whose boosted engine then dies / is replaced, the stale Weak
+    //    ledger entry auto-retires immediately so a fresh engine can borrow cleanly.
+    let guard5 = replica
+        .borrow_fraction_boost(&higher)
+        .await
+        .expect("fifth borrow")
+        .expect("boost guard");
+    fail_next_lower.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(guard5.restore().await.is_err());
+    assert!(replica.has_active_fraction_boost());
+
+    client.detach();
+    let _ = engine_thread.join();
+    // Wait briefly for `EngineClient::is_alive()` to observe link closure.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.is_alive() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("detached client terminates");
+    assert!(
+        !replica.has_active_fraction_boost(),
+        "dead boosted engine must auto-retire stale fraction ledger entry"
+    );
+
+    // Attach replacement engine B and verify borrow works immediately with zero bricking.
+    let (daemon_b, engine_b) = UnixStream::pair().unwrap();
+    let mut engine_conn_b = service::Connection::new(engine_b).unwrap();
+    let engine_thread_b = std::thread::spawn(move || {
+        while let Ok((msg, _)) = engine_conn_b.recv_next_with::<wire::ToEngine>() {
+            if let Some(to_engine::Kind::Engine(wire::EngineCommand {
+                kind: Some(wire::engine_command::Kind::ResizeCache(resize)),
+            })) = msg.kind
+            {
+                let _ = engine_conn_b.deliver(&wire::FromEngine {
+                    kind: Some(from_engine::Kind::Operated(wire::Operated {
+                        id: resize.id,
+                        error: String::new(),
+                        reports: None,
+                    })),
+                });
+            }
+        }
+    });
+    let client_b = Arc::new(
+        crate::engine::client::EngineClient::new(
+            service::Connection::new(daemon_b.try_clone().unwrap()).unwrap(),
+            service::Connection::new(daemon_b).unwrap(),
+            2,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::test_support::unsupervised(2),
+        )
+        .unwrap(),
+    );
+    replica.enter_update(Some(Arc::clone(&client_b)), false);
+    let guard_b = replica
+        .borrow_fraction_boost(&higher)
+        .await
+        .expect("replacement engine B must borrow cleanly after dead engine A")
+        .expect("boost guard on B");
+    guard_b.commit();
+    assert!(!replica.has_active_fraction_boost());
+
+    client_b.detach();
+    let _ = engine_thread_b.join();
 }
 
 /// An epoch update's target names the modules its predecessor serves: the packages that
@@ -4211,7 +4475,7 @@ async fn join_targets_fails_fast_when_one_replica_fails_and_abandons_hanging_sib
         config: Box::new(options),
         epoch: 2,
         keep: false,
-        raised_fractions: Vec::new(),
+        fraction_boosts: crate::leader::replica::FractionBoosts::new(),
     };
     let follow =
         follow::EpochFollow::new(Arc::clone(&leader.replicas), &leader.replicas()[0], target);
@@ -4311,7 +4575,7 @@ async fn join_targets_times_out_silent_engine_without_startup_progress() {
         config: Box::new(options),
         epoch: 2,
         keep: false,
-        raised_fractions: Vec::new(),
+        fraction_boosts: crate::leader::replica::FractionBoosts::new(),
     };
     let follow =
         follow::EpochFollow::new(Arc::clone(&leader.replicas), &leader.replicas()[0], target);
@@ -4436,7 +4700,7 @@ async fn join_targets_succeeds_across_join_timeout_when_engine_reports_starting_
         config: Box::new(options),
         epoch: 2,
         keep: false,
-        raised_fractions: Vec::new(),
+        fraction_boosts: crate::leader::replica::FractionBoosts::new(),
     };
     let follow =
         follow::EpochFollow::new(Arc::clone(&leader.replicas), &leader.replicas()[0], target);
@@ -4633,7 +4897,7 @@ async fn failed_rollback_relaunch_after_drain_command_failure_settles_kept_and_u
             config: Box::new(options.clone()),
             epoch: 2,
             keep: false,
-            raised_fractions: Vec::new(),
+            fraction_boosts: crate::leader::replica::FractionBoosts::new(),
         };
         let (registry, first, follower, update_options) = (
             Arc::clone(&leader.replicas),

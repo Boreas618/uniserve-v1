@@ -562,6 +562,8 @@ pub(crate) struct EpochLoop {
     /// Completion signal closed by the rank-start thread when it finishes (including on panic) so
     /// [`Self::end`] can bound `start_handle.join()` by `join_timeout` if startup wedges.
     start_done: Option<Receiver<()>>,
+    /// Last [`HandlerPool::metadata_version`] announced to connected fronts in `EngineInfo`.
+    pub(in crate::process) announced_handler_metadata: u64,
 }
 
 impl EpochLoop {
@@ -651,6 +653,7 @@ impl EpochLoop {
             start_handle: None,
             start_result: Arc::new(Mutex::new(None)),
             start_done: None,
+            announced_handler_metadata: 0,
         })
     }
 

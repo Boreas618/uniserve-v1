@@ -22,8 +22,7 @@ use tracing::warn;
 use super::checkpoint::StreamSnapshot;
 use super::responses::{
     ActiveStreams, Response, Resume, StreamPermit, drive_compute_request, drive_subscription,
-    end_unfinished, http_error_response, refuse_compute, response_head_deadline,
-    resume_compute_request, serve_job,
+    end_unfinished, refuse_compute, response_head_deadline, resume_compute_request, serve_job,
 };
 use crate::config::ServerConfig;
 use crate::connections::{ADMIN_LISTENER, ByteDecision, ConnectionManager, Consumer, StreamStart};
@@ -98,6 +97,14 @@ impl Bridge {
         dialed: CancellationToken,
         media: Arc<crate::media::Connector>,
     ) -> Arc<Self> {
+        if let Some(responses) = leader
+            .replicas()
+            .into_iter()
+            .filter_map(|replica| replica.client())
+            .find_map(|client| client.host_responses())
+        {
+            connections.set_host_responses(responses);
+        }
         Arc::new(Self {
             leader,
             recorder,
@@ -179,35 +186,97 @@ impl Bridge {
                 .collect()
         }
 
+        fn response_watchers(
+            clients: &[Weak<EngineClient>],
+        ) -> Vec<tokio::sync::watch::Receiver<Option<Arc<hlse::handler::HostResponses>>>> {
+            clients
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|client| {
+                    let mut rx = client.host_responses_changes();
+                    let _ = rx.borrow_and_update();
+                    rx
+                })
+                .collect()
+        }
+
+        async fn wait_any_response_change(
+            watchers: &mut [tokio::sync::watch::Receiver<
+                Option<Arc<hlse::handler::HostResponses>>,
+            >],
+        ) -> (usize, bool) {
+            if watchers.is_empty() {
+                std::future::pending::<(usize, bool)>().await
+            } else {
+                let futs = watchers
+                    .iter_mut()
+                    .map(|rx| Box::pin(async move { rx.changed().await.is_ok() }));
+                let (ok, index, _) = futures::future::select_all(futs).await;
+                (index, ok)
+            }
+        }
+
         let mut changes = self.leader.status_changes();
         let leader = Arc::downgrade(&self.leader);
         let connections = Weak::clone(&self.connections);
         let mut previous = live_clients(&self.leader);
+        let mut watchers = response_watchers(&previous);
         tokio::spawn(async move {
             loop {
-                tokio::select! {
-                    () = stop.cancelled() => break,
-                    () = changes.changed() => {}
+                enum Wake {
+                    Status,
+                    Responses(usize, bool),
                 }
+                let wake = tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = changes.changed() => Wake::Status,
+                    (idx, ok) = wait_any_response_change(&mut watchers) => Wake::Responses(idx, ok),
+                };
                 let (Some(leader), Some(connections)) = (leader.upgrade(), connections.upgrade())
                 else {
                     break;
                 };
 
-                let current = live_clients(&leader);
-                let had_serving = !previous.is_empty();
-                let departed = previous
-                    .iter()
-                    .any(|old| !current.iter().any(|now| old.ptr_eq(now)));
-                let arrived = current
-                    .iter()
-                    .any(|now| !previous.iter().any(|old| old.ptr_eq(now)));
-                if departed || (arrived && !had_serving) {
-                    connections.restart_engine();
-                } else if arrived {
-                    connections.drive_pending();
+                match wake {
+                    Wake::Responses(idx, ok) => {
+                        if ok {
+                            if let Some(responses) = watchers
+                                .get_mut(idx)
+                                .and_then(|rx| rx.borrow_and_update().clone())
+                            {
+                                connections.set_host_responses(responses);
+                            }
+                        } else if idx < watchers.len() {
+                            watchers.swap_remove(idx);
+                        }
+                    }
+                    Wake::Status => {
+                        let current = live_clients(&leader);
+                        if let Some(responses) = current
+                            .iter()
+                            .filter_map(Weak::upgrade)
+                            .find_map(|client| client.host_responses())
+                        {
+                            connections.set_host_responses(responses);
+                        }
+                        let had_serving = !previous.is_empty();
+                        let departed = previous
+                            .iter()
+                            .any(|old| !current.iter().any(|now| old.ptr_eq(now)));
+                        let arrived = current
+                            .iter()
+                            .any(|now| !previous.iter().any(|old| old.ptr_eq(now)));
+                        if departed || (arrived && !had_serving) {
+                            connections.restart_engine();
+                        } else if arrived {
+                            connections.drive_pending();
+                        }
+                        if departed || arrived {
+                            watchers = response_watchers(&current);
+                        }
+                        previous = current;
+                    }
                 }
-                previous = current;
             }
         })
     }
@@ -220,6 +289,13 @@ impl Bridge {
         if !call.admin {
             self.recorder.requests().ended(true);
         }
+    }
+
+    fn host_responses(&self) -> Arc<hlse::handler::HostResponses> {
+        self.connections
+            .upgrade()
+            .map(|conns| conns.host_responses())
+            .unwrap_or_else(|| Arc::new(hlse::handler::HostResponses::default()))
     }
 
     /// Decides what happens to `bytes`, the unread bytes of connection `conn_id`.
@@ -277,9 +353,8 @@ impl Bridge {
             warn!(conn_id, "HandleBytes timed out before response head");
             self.unanswered(&call);
             return ByteDecision::Close {
-                response: http_error_response(
+                response: self.host_responses().format_error(
                     504,
-                    "Gateway Timeout",
                     "request_timeout",
                     "Request timed out before response head was sent",
                     None,
@@ -343,9 +418,8 @@ impl Bridge {
                 warn!(?other, conn_id, "unexpected engine reply to HandleBytes");
                 self.unanswered(&call);
                 ByteDecision::Close {
-                    response: http_error_response(
+                    response: self.host_responses().format_error(
                         500,
-                        "Internal Server Error",
                         "internal_error",
                         "Unexpected engine response",
                         None,
@@ -366,9 +440,8 @@ impl Bridge {
                 } else {
                     self.unanswered(&call);
                     ByteDecision::Close {
-                        response: http_error_response(
+                        response: self.host_responses().format_error(
                             500,
-                            "Internal Server Error",
                             "internal_error",
                             &error,
                             None,
@@ -560,9 +633,8 @@ impl Bridge {
             self.recorder.requests().ended(true);
             return ByteDecision::Commit {
                 consumed,
-                response: http_error_response(
+                response: self.host_responses().format_error(
                     503,
-                    "Service Unavailable",
                     "server_overloaded",
                     "Too many concurrent requests",
                     Some(server.retry_after.as_secs().max(1)),
@@ -788,80 +860,28 @@ impl Bridge {
 /// (`ComputeTask::reply_to`): the peer that sent the request listens for it.
 const REPLY_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Extracts the HTTP request target path from the first line when complete enough to inspect
-/// routing hints without parsing headers or body in the daemon.
-fn request_path_prefix(bytes: &[u8]) -> Option<&str> {
-    let line_end = bytes
-        .iter()
-        .position(|&b| b == b'\r' || b == b'\n')
-        .unwrap_or(bytes.len().min(256));
-    let line = std::str::from_utf8(&bytes[..line_end]).ok()?;
-    let mut parts = line.split(' ');
-    let _method = parts.next()?;
-    let target = parts.next()?;
-    if !target.starts_with('/') {
-        return None;
-    }
-    Some(target.split_once('?').map_or(target, |(path, _)| path))
-}
-
-/// The `Retry-After` delay-seconds (RFC 9110, section 10.2.3) of the node's own `503`: how soon a
-/// client asks again while no engine of the deployment serves, an engine's start or a lost
-/// engine's replacement being seconds away.
-const RETRY_AFTER: u64 = 1;
-
 /// The node's own answer to `bytes`, the unread bytes of connection `conn_id` of `connections`,
-/// while no engine of its deployment serves them: as the deployment comes up, while a lost engine
-/// is replaced, after a rollback could not start the previous epoch again and kept no target
-/// serving, and as it comes down.
+/// while no engine of its deployment serves them.
 ///
-/// Every response comes from a package of the deployment (the client API's from its protocol
-/// packages, `/admin/query`'s from its query package, `sql-query`), which only a serving engine
-/// runs, so a request is answered at once, once its head arrived, with `503 Service Unavailable`
-/// (RFC 9110, section 15.6.4) and a `Retry-After` of [`RETRY_AFTER`]: on the admin socket with an
-/// error naming the reason, on the client listener with the error code `no_deployment`. Its
-/// connection then closes, which leaves the daemon no request body to frame. Until the head
-/// arrived the bytes stay unread.
+/// Framing, status codes, retry delay, and per-route messages come strictly from the protocol
+/// packages' compiled [`hlse::handler::HostResponses`] stored on `connections`, so the daemon
+/// hardcodes no client wire protocol or route paths.
 pub(super) fn service_unavailable(
     connections: &std::sync::Weak<ConnectionManager>,
     conn_id: hlse_core::connections::ConnId,
     bytes: &[u8],
 ) -> ByteDecision {
-    let Some(head) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+    let Some(conns) = connections.upgrade() else {
         return ByteDecision::NeedMore;
     };
-    let admin = connections
-        .upgrade()
-        .and_then(|connections| connections.listener_of(conn_id))
-        == Some(crate::connections::ADMIN_LISTENER);
-
-    let (code, message) = if admin {
-        let message = match request_path_prefix(bytes) {
-            Some("/admin/query") => "the deployment's query package (sql-query) is not serving: \
-                                     no engine of the deployment serves now"
-                .to_owned(),
-            Some(path) => {
-                format!("no engine of the deployment serves now, so no package answers {path}")
-            }
-            None => "no engine of the deployment serves now".to_owned(),
-        };
-        ("service_unavailable", message)
-    } else {
-        (
-            "no_deployment",
-            "no deployment serves this node now: no engine of the deployment serves".to_owned(),
-        )
-    };
-    ByteDecision::Commit {
-        consumed: head + 4,
-        response: http_error_response(
-            503,
-            "Service Unavailable",
-            code,
-            &message,
-            Some(RETRY_AFTER),
-            true,
-        ),
-        close_after: true,
+    let admin = conns.listener_of(conn_id) == Some(crate::connections::ADMIN_LISTENER);
+    let responses = conns.host_responses();
+    match responses.format_unavailable(bytes, admin) {
+        Some((consumed, response)) => ByteDecision::Commit {
+            consumed,
+            response,
+            close_after: true,
+        },
+        None => ByteDecision::NeedMore,
     }
 }

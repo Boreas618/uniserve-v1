@@ -31,6 +31,16 @@ pub use models::Models;
 pub use response::reply_only;
 pub use videos::{Capabilities, Videos};
 
+/// Shared [`hlse::handler::Declaration`] for OpenAI `/v1/*` HTTP endpoints requiring Bearer API
+/// key authentication when `server_config.api_key` is configured.
+pub(crate) fn api_declaration() -> hlse::handler::Declaration {
+    hlse::handler::Declaration {
+        auth: hlse::handler::AuthScope::ApiKey,
+        auth_prefixes: vec!["/v1".to_owned()],
+        ..hlse::handler::Declaration::default()
+    }
+}
+
 /// Registers every endpoint at its path.
 pub fn register() {
     hlse::register::protocol::handler("/v1/chat/completions", ChatCompletions);

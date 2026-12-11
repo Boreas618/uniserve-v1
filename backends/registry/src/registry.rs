@@ -188,6 +188,20 @@ impl Registry {
             .collect()
     }
 
+    /// Every key registered for `interface` by the built-in module (`Origin::Builtin`), sorted
+    /// and deduplicated, including keys currently covered by a deployment override.
+    pub fn builtin_keys(&self, interface: &str) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .builtins_registered
+            .iter()
+            .filter(|(iface, _, _)| iface == interface)
+            .map(|(_, key, _)| key.clone())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
     /// Why the deployment instance ended, if it trapped.
     pub fn deployment_ended(&self) -> Option<String> {
         self.store
@@ -461,7 +475,18 @@ impl Registry {
             let keep_path = observed || entry.origin == Origin::Deployment;
             (keep_path.then(|| path.to_owned()), *entry)
         };
+        self.invoke_entry((interface, key, path), entry, method, input, leased_point)
+    }
 
+    fn invoke_entry(
+        &mut self,
+        (interface, key, path): (&str, &str, Option<String>),
+        entry: Entry,
+        method: u32,
+        input: &[u8],
+        leased_point: Option<(&str, &str)>,
+    ) -> Result<Vec<u8>> {
+        let observed = self.store.data().observer.is_some();
         if entry.origin == Origin::Deployment
             && let Some(ended) = self.store.data().deployment_ended.clone()
         {
@@ -552,6 +577,42 @@ impl Registry {
         abi::decode(&output).map_err(|error| {
             Error::Call(format!(
                 "{interface}::{method} at `{key}` responded {error}"
+            ))
+        })
+    }
+
+    /// Calls method `method` directly on the built-in registration (`Origin::Builtin`) of
+    /// `(interface, key)`, bypassing any deployment override so the host can inspect built-in
+    /// baseline declarations underneath deployment overrides.
+    pub fn call_builtin<A: Serialize, R: DeserializeOwned>(
+        &mut self,
+        interface: &str,
+        key: &str,
+        method: u32,
+        arguments: &A,
+    ) -> Result<R> {
+        let entry = self
+            .builtins_registered
+            .iter()
+            .rev()
+            .find(|(iface, registered_key, _)| iface == interface && registered_key == key)
+            .map(|(_, _, entry)| *entry)
+            .ok_or_else(|| Error::Unresolved {
+                interface: interface.to_owned(),
+                key: key.to_owned(),
+            })?;
+        let input = abi::encode(arguments).map_err(|error| Error::Call(error.to_string()))?;
+        let output = self.invoke_entry(
+            (interface, key, Some(key.to_owned())),
+            entry,
+            method,
+            &input,
+            None,
+        )?;
+
+        abi::decode(&output).map_err(|error| {
+            Error::Call(format!(
+                "builtin {interface}::{method} at `{key}` responded {error}"
             ))
         })
     }

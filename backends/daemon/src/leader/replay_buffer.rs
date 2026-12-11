@@ -6,6 +6,7 @@
 //! [`ReplayBuffer::wait_for_matching`] waits until matching real traffic arrives (or times out).
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -27,26 +28,281 @@ const CALIBRATION_HALVES: usize = 2;
 const MIN_ROWS_PER_HALF: usize = 2;
 const TARGET_CALIBRATION_ROWS: usize = CALIBRATION_HALVES * MIN_ROWS_PER_HALF;
 
+/// Shared backing token log for a request recorded by reference in [`ReplayBuffer`].
+///
+/// Implementations borrow directly from the live WAL entry while the request runs (zero prompt or
+/// context copies per generated token) and take ownership of the existing `Vec<u32>` buffers by
+/// pointer move when the request ends, copying only the requested slice when
+/// [`ReplayBuffer::snapshot`] materializes selected rows.
+pub trait TokenRangeSource: Send + Sync {
+    /// Total tokens currently available in the request's log (`prompt + generated`).
+    fn total_len(&self) -> usize;
+
+    /// Appends tokens in `[start..start + len]` (clamped to `total_len()`) into `out`.
+    fn copy_range(&self, start: usize, len: usize, out: &mut Vec<u32>);
+
+    /// Records the exclusive maximum token index any registered [`WalRowRef`] may ever read from
+    /// this source (`prefix`, `step`, and up to [`MAX_FOLLOWUP_TOKENS`] follow-ups), allowing
+    /// detached backing buffers to truncate and release all tail tokens beyond that bound.
+    fn note_read_end(&self, _end: usize) {}
+}
+
+/// Zero-copy reference to one prefill or decode step inside a request's WAL token log.
+#[derive(Clone)]
+pub struct WalRowRef {
+    pub request_id: u64,
+    pub source: Arc<dyn TokenRangeSource>,
+    /// Number of prefix tokens (`0..prefix_len`) preceding this step.
+    pub prefix_len: usize,
+    /// Start offset and length of this step's tokens (`step_start..step_start + step_len`).
+    pub step_start: usize,
+    pub step_len: usize,
+    pub seed: Option<u64>,
+    pub kind: ReplayKind,
+    pub has_multimodal: bool,
+}
+
+impl WalRowRef {
+    /// Exclusive upper bound of token indices this row can ever read (`prefix`, `step`, and up to
+    /// [`MAX_FOLLOWUP_TOKENS`] follow-up tokens).
+    pub(crate) fn max_read_end(&self) -> usize {
+        self.prefix_len.max(
+            self.step_start
+                .saturating_add(self.step_len)
+                .saturating_add(MAX_FOLLOWUP_TOKENS),
+        )
+    }
+
+    fn followup_len(&self) -> usize {
+        let step_end = self.step_start.saturating_add(self.step_len);
+        self.source
+            .total_len()
+            .saturating_sub(step_end)
+            .min(MAX_FOLLOWUP_TOKENS)
+    }
+
+    fn total_tokens(&self) -> usize {
+        self.prefix_len
+            .saturating_add(self.step_len)
+            .saturating_add(self.followup_len())
+    }
+
+    fn metadata_bytes() -> usize {
+        std::mem::size_of::<Self>()
+    }
+
+    /// Materializes a full [`ReplayRow`] on demand from the referenced WAL token range.
+    fn materialize(&self) -> ReplayRow {
+        let step_end = self.step_start.saturating_add(self.step_len);
+        let followup_len = self.followup_len();
+
+        let mut prefix_tokens = Vec::with_capacity(self.prefix_len);
+        if self.prefix_len > 0 {
+            self.source
+                .copy_range(0, self.prefix_len, &mut prefix_tokens);
+        }
+
+        let mut step_tokens = Vec::with_capacity(self.step_len);
+        if self.step_len > 0 {
+            self.source
+                .copy_range(self.step_start, self.step_len, &mut step_tokens);
+        }
+
+        let mut followup_tokens = Vec::with_capacity(followup_len);
+        if followup_len > 0 {
+            self.source
+                .copy_range(step_end, followup_len, &mut followup_tokens);
+        }
+
+        ReplayRow {
+            request_id: self.request_id,
+            prefix_tokens,
+            step_tokens,
+            followup_tokens,
+            seed: self.seed,
+            kind: self.kind,
+            has_multimodal: self.has_multimodal,
+        }
+    }
+
+    /// Materializes only a contiguous position-0 prefix window of at most `budget` tokens without
+    /// copying the full context.
+    fn materialize_window(&self, budget: usize) -> Option<ReplayRow> {
+        let total = self.total_tokens();
+        if budget == 0 || total == 0 {
+            return None;
+        }
+        if total <= budget {
+            return Some(self.materialize());
+        }
+        if self.has_multimodal {
+            return None;
+        }
+
+        // Copy only `budget` contiguous tokens from position 0 rather than the full context.
+        let mut window = Vec::with_capacity(budget);
+        self.source.copy_range(0, budget, &mut window);
+        split_window_row(
+            self.request_id,
+            self.seed,
+            self.kind,
+            self.has_multimodal,
+            window,
+        )
+    }
+}
+
+/// Internal batch row representation: owned rows (for direct `record_batch`/`record_request_step`
+/// callers) or zero-copy [`WalRowRef`] references into shared request logs.
+enum RecordedRow {
+    Owned(ReplayRow),
+    Ref(WalRowRef),
+}
+
+impl RecordedRow {
+    fn request_id(&self) -> u64 {
+        match self {
+            Self::Owned(row) => row.request_id,
+            Self::Ref(row) => row.request_id,
+        }
+    }
+
+    fn kind(&self) -> ReplayKind {
+        match self {
+            Self::Owned(row) => row.kind,
+            Self::Ref(row) => row.kind,
+        }
+    }
+
+    fn has_multimodal(&self) -> bool {
+        match self {
+            Self::Owned(row) => row.has_multimodal,
+            Self::Ref(row) => row.has_multimodal,
+        }
+    }
+
+    fn total_tokens(&self) -> usize {
+        match self {
+            Self::Owned(row) => row.total_tokens(),
+            Self::Ref(row) => row.total_tokens(),
+        }
+    }
+
+    fn fixed_bytes(&self) -> usize {
+        match self {
+            Self::Owned(row) => row.host_bytes(),
+            Self::Ref(_) => WalRowRef::metadata_bytes(),
+        }
+    }
+
+    fn backing_bytes(&self) -> usize {
+        match self {
+            Self::Owned(_) => 0,
+            Self::Ref(r) => r.max_read_end().saturating_mul(std::mem::size_of::<u32>()),
+        }
+    }
+
+    fn materialize(&self) -> ReplayRow {
+        match self {
+            Self::Owned(row) => row.clone(),
+            Self::Ref(row) => row.materialize(),
+        }
+    }
+
+    fn materialize_window(&self, budget: usize) -> Option<ReplayRow> {
+        match self {
+            Self::Owned(row) => window_row(row, budget),
+            Self::Ref(row) => row.materialize_window(budget),
+        }
+    }
+}
+
+struct RecordedBatch {
+    seq: u64,
+    rows: Vec<RecordedRow>,
+    /// Fixed bytes charged directly to this batch (all `Owned` row bytes plus `WalRowRef`
+    /// metadata bytes; shared backing token slices are accounted once in `RingState::backed_logs`).
+    fixed_bytes: usize,
+}
+
 #[derive(Default)]
 struct RingState {
+    config_enabled: bool,
+    temp_enabled: usize,
+    next_epoch: u64,
     next_seq: u64,
     used_bytes: usize,
-    batches: VecDeque<ReplayBatch>,
+    batches: VecDeque<RecordedBatch>,
     /// Pending real rows coalesced per step kind so concurrent requests naturally form multi-row
     /// batches (`rows.len() >= 2`) while single-request warmup traffic still snapshots cleanly.
-    staged_prefill: Vec<ReplayRow>,
-    staged_decode: Vec<ReplayRow>,
-    /// Recent committed batch sequences per `request_id` whose row still has fewer than
-    /// [`MAX_FOLLOWUP_TOKENS`] real observed subsequent tokens attached.
+    staged_prefill: Vec<RecordedRow>,
+    staged_decode: Vec<RecordedRow>,
+    /// Recent committed batch sequences per `request_id` whose owned row still has fewer than
+    /// [`MAX_FOLLOWUP_TOKENS`] real observed subsequent tokens attached. (`WalRowRef` rows read
+    /// follow-up tokens directly from their shared WAL log on snapshot without per-step mutation.)
     followup_targets: HashMap<u64, Vec<u64>>,
+    /// Per-request reference count and uniquely accounted backing token bytes for `WalRowRef` rows
+    /// currently live in `batches`, so a single request's prompt/generated buffer is counted once
+    /// across all its decode steps rather than multiplied by step count.
+    backed_logs: HashMap<u64, (usize, usize)>,
+}
+
+impl RingState {
+    fn is_recording(&self) -> bool {
+        self.config_enabled || self.temp_enabled > 0
+    }
+
+    fn allocate_epoch(&mut self) -> u64 {
+        self.next_epoch = self.next_epoch.wrapping_add(1);
+        if self.next_epoch == 0 {
+            self.next_epoch = 1;
+        }
+        self.next_epoch
+    }
+
+    fn clear(&mut self) {
+        self.batches.clear();
+        self.staged_prefill.clear();
+        self.staged_decode.clear();
+        self.followup_targets.clear();
+        self.backed_logs.clear();
+        self.used_bytes = 0;
+    }
+}
+
+/// RAII guard returned by [`ReplayBuffer::enable_recording_temporarily`] that restores the prior
+/// recording state on drop.
+pub struct RecordingGuard {
+    buffer: Arc<ReplayBuffer>,
+}
+
+impl Drop for RecordingGuard {
+    fn drop(&mut self) {
+        let mut state = self.buffer.lock();
+        state.temp_enabled = state.temp_enabled.saturating_sub(1);
+        if !state.config_enabled && state.temp_enabled == 0 {
+            self.buffer.recording_epoch.store(0, Ordering::Release);
+            state.clear();
+        }
+    }
 }
 
 /// Thread-safe, pure host-RAM replay ring buffer owned by [`super::Leader`].
 pub struct ReplayBuffer {
     max_host_bytes: usize,
+    /// Lock-free hot-path recording gate and epoch counter:
+    /// - `0`: recording disabled (sanitizer off and no active sanitizer wait) — per-token hot path
+    ///   performs zero locks, zero copies, and zero allocations;
+    /// - `>= 1`: recording enabled at this epoch — each live request registers its prefill/decode
+    ///   [`WalRowRef`] once per epoch and skips acquiring `state` on every subsequent decode token.
+    recording_epoch: AtomicU64,
+    /// Number of threads currently blocked inside [`Self::wait_for_matching`]; updated while
+    /// holding `state` so producers skip `Condvar::notify_all()` on the hot path when no waiter
+    /// exists.
+    waiters: AtomicUsize,
     state: Mutex<RingState>,
     non_empty: Condvar,
-    async_notify: Arc<Notify>,
+    async_notify: Notify,
 }
 
 impl Default for ReplayBuffer {
@@ -56,13 +312,27 @@ impl Default for ReplayBuffer {
 }
 
 impl ReplayBuffer {
-    /// Creates an empty replay ring bounded strictly by `max_host_bytes` of exact host-RAM bytes.
+    /// Creates an empty replay ring bounded strictly by `max_host_bytes` with recording enabled.
     pub fn new(max_host_bytes: usize) -> Self {
+        Self::with_recording(max_host_bytes, true)
+    }
+
+    /// Creates an empty replay ring bounded by `max_host_bytes` with explicit initial `recording`
+    /// state (matching `engine.sanitizer.enabled`).
+    pub fn with_recording(max_host_bytes: usize, recording: bool) -> Self {
+        let initial_epoch = u64::from(recording);
+        let state = RingState {
+            config_enabled: recording,
+            next_epoch: initial_epoch,
+            ..RingState::default()
+        };
         Self {
             max_host_bytes,
-            state: Mutex::new(RingState::default()),
+            recording_epoch: AtomicU64::new(initial_epoch),
+            waiters: AtomicUsize::new(0),
+            state: Mutex::new(state),
             non_empty: Condvar::new(),
-            async_notify: Arc::new(Notify::new()),
+            async_notify: Notify::new(),
         }
     }
 
@@ -70,6 +340,48 @@ impl ReplayBuffer {
     /// (zero polling for steady-state async `GoldenRef` pre-publishing).
     pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.async_notify.notified()
+    }
+
+    /// Lock-free recording epoch (`0` when recording is disabled, non-zero when enabled).
+    #[inline]
+    pub fn recording_epoch(&self) -> u64 {
+        self.recording_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Whether real traffic recording is currently enabled (lock-free hot-path check).
+    #[inline]
+    pub fn is_recording(&self) -> bool {
+        self.recording_epoch() != 0
+    }
+
+    /// Enables or disables traffic recording according to the deployment's sanitizer setting.
+    /// When disabled (and no [`RecordingGuard`] is held), clears any retained batches and backing
+    /// log references so disabled deployments pin zero host RAM.
+    pub fn set_recording(&self, enabled: bool) {
+        let mut state = self.lock();
+        state.config_enabled = enabled;
+        let active = state.config_enabled || state.temp_enabled > 0;
+        if !active {
+            self.recording_epoch.store(0, Ordering::Release);
+            state.clear();
+        } else if self.recording_epoch.load(Ordering::Relaxed) == 0 {
+            let epoch = state.allocate_epoch();
+            self.recording_epoch.store(epoch, Ordering::Release);
+        }
+    }
+
+    /// Temporarily ensures recording is enabled while a sanitizer update waits for real traffic,
+    /// restoring the prior disabled state (and releasing retained memory) when the guard drops.
+    pub fn enable_recording_temporarily(self: &Arc<Self>) -> RecordingGuard {
+        let mut state = self.lock();
+        state.temp_enabled += 1;
+        if self.recording_epoch.load(Ordering::Relaxed) == 0 {
+            let epoch = state.allocate_epoch();
+            self.recording_epoch.store(epoch, Ordering::Release);
+        }
+        RecordingGuard {
+            buffer: Arc::clone(self),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RingState> {
@@ -100,31 +412,44 @@ impl ReplayBuffer {
     }
 
     /// Commits a complete real batch into the host-RAM ring, evicting oldest entries FIFO to stay
-    /// within [`Self::max_host_bytes`]. Returns `None` if `rows` is empty or exceeds the ring
-    /// ceiling by itself.
+    /// within [`Self::max_host_bytes`]. Returns `None` if recording is disabled, `rows` is empty,
+    /// or the batch exceeds the ring ceiling by itself.
     pub fn record_batch(&self, rows: Vec<ReplayRow>) -> Option<u64> {
-        if rows.is_empty() {
+        if !self.is_recording() || rows.is_empty() {
             return None;
         }
+        let rows: Vec<RecordedRow> = rows.into_iter().map(RecordedRow::Owned).collect();
         let mut state = self.lock();
+        if !state.is_recording() {
+            return None;
+        }
         let seq = self.push_committed(&mut state, rows)?;
+        let notify = self.waiters.load(Ordering::Relaxed) > 0;
         drop(state);
-        self.non_empty.notify_all();
+        if notify {
+            self.non_empty.notify_all();
+        }
         self.async_notify.notify_waiters();
         Some(seq)
     }
 
-    /// Records one real request step observed on the daemon event stream.
+    /// Records one real request step by owned [`ReplayRow`].
     ///
     /// Concurrent requests of the same [`ReplayKind`] coalesce into a multi-row batch until the
     /// same `request_id` advances to its next step or [`MAX_STAGED_ROWS`] is reached, at which
     /// point the staged batch commits into the ring. When a request generates subsequent decode
     /// tokens, up to [`MAX_FOLLOWUP_TOKENS`] real observed tokens are also attached to its most
-    /// recently committed row.
+    /// recently committed owned row.
     pub fn record_request_step(&self, row: ReplayRow) -> Option<u64> {
+        if !self.is_recording() || row.host_bytes() > self.max_host_bytes {
+            return None;
+        }
         let mut state = self.lock();
+        if !state.is_recording() {
+            return None;
+        }
 
-        // Attach observed real follow-up tokens to the request's latest committed row when
+        // Attach observed real follow-up tokens to the request's latest committed owned row when
         // recording a decode token.
         if row.kind == ReplayKind::Decode
             && let Some(&token) = row.step_tokens.first()
@@ -132,28 +457,79 @@ impl ReplayBuffer {
             self.append_followup(&mut state, row.request_id, token);
         }
 
-        let staged = match row.kind {
+        let committed = self.stage_locked(&mut state, RecordedRow::Owned(row));
+        let notify = self.waiters.load(Ordering::Relaxed) > 0;
+        drop(state);
+        if notify {
+            self.non_empty.notify_all();
+        }
+        self.async_notify.notify_waiters();
+        committed
+    }
+
+    /// Records one real request step as a zero-copy WAL token range reference ([`WalRowRef`]).
+    ///
+    /// Performs zero token copies on the hot path; follow-up tokens are read directly from the
+    /// referenced WAL log when [`Self::snapshot`] materializes selected rows. Skips condvar
+    /// signaling when no thread is waiting in [`Self::wait_for_matching`], while waking any async
+    /// [`Self::notified`] listener (such as steady-state `GoldenRef` pre-publishing).
+    pub fn record_request_ref(&self, row: WalRowRef) -> Option<u64> {
+        if !self.is_recording() {
+            return None;
+        }
+        let mut state = self.lock();
+        if !state.is_recording() {
+            return None;
+        }
+        let read_end = row.max_read_end();
+        let row_bytes = WalRowRef::metadata_bytes()
+            .saturating_add(read_end.saturating_mul(std::mem::size_of::<u32>()));
+        if row_bytes > self.max_host_bytes {
+            return None;
+        }
+        row.source.note_read_end(read_end);
+        let committed = self.stage_locked(&mut state, RecordedRow::Ref(row));
+        let notify = self.waiters.load(Ordering::Relaxed) > 0;
+        drop(state);
+        if notify {
+            self.non_empty.notify_all();
+        }
+        self.async_notify.notify_waiters();
+        committed
+    }
+
+    fn stage_locked(&self, state: &mut RingState, row: RecordedRow) -> Option<u64> {
+        let kind = row.kind();
+        let request_id = row.request_id();
+        let new_row_bytes = row.fixed_bytes().saturating_add(row.backing_bytes());
+        if new_row_bytes > self.max_host_bytes {
+            return None;
+        }
+        let staged = match kind {
             ReplayKind::Prefill => &mut state.staged_prefill,
             ReplayKind::Decode => &mut state.staged_decode,
         };
+        let staged_bytes: usize = staged
+            .iter()
+            .map(|r| r.fixed_bytes().saturating_add(r.backing_bytes()))
+            .fold(0usize, usize::saturating_add);
         let should_flush = staged.len() >= MAX_STAGED_ROWS
+            || (!staged.is_empty()
+                && staged_bytes.saturating_add(new_row_bytes) > self.max_host_bytes)
             || staged
                 .iter()
-                .any(|existing| existing.request_id == row.request_id);
+                .any(|existing| existing.request_id() == request_id);
         let mut committed = None;
         if should_flush {
             let flush = std::mem::take(staged);
-            committed = self.push_committed(&mut state, flush);
+            committed = self.push_committed(state, flush);
         }
 
-        let staged = match row.kind {
+        let staged = match kind {
             ReplayKind::Prefill => &mut state.staged_prefill,
             ReplayKind::Decode => &mut state.staged_decode,
         };
         staged.push(row);
-        drop(state);
-        self.non_empty.notify_all();
-        self.async_notify.notify_waiters();
         committed
     }
 
@@ -161,9 +537,12 @@ impl ReplayBuffer {
     pub fn flush(&self) {
         let mut state = self.lock();
         let flushed = self.flush_locked(&mut state);
+        let notify = flushed && self.waiters.load(Ordering::Relaxed) > 0;
         drop(state);
-        if flushed {
+        if notify {
             self.non_empty.notify_all();
+        }
+        if flushed {
             self.async_notify.notify_waiters();
         }
     }
@@ -175,12 +554,31 @@ impl ReplayBuffer {
         if filter.max_batches == 0 || filter.max_total_tokens == 0 {
             return Vec::new();
         }
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let deadline = Instant::now() + timeout;
         let mut state = self.lock();
+        // Register waiter while holding `state` so producers inspecting `waiters` under `state`
+        // can never miss notifying a thread that is about to sleep in `wait_timeout`.
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        let _waiter = WaiterGuard(&self.waiters);
+        let mut bumped_epoch = false;
         loop {
             let batches = self.snapshot_locked(&mut state, filter);
             if !batches.is_empty() {
                 return batches;
+            }
+            // If recording is active and nothing currently matches, bump the recording epoch once
+            // so already-streaming long-context requests register their live step on the very next
+            // token without having to re-lock on every steady-state token.
+            if !bumped_epoch && self.recording_epoch.load(Ordering::Relaxed) != 0 {
+                let epoch = state.allocate_epoch();
+                self.recording_epoch.store(epoch, Ordering::Release);
+                bumped_epoch = true;
             }
             let now = Instant::now();
             if now >= deadline {
@@ -249,41 +647,105 @@ impl ReplayBuffer {
         any
     }
 
-    fn push_committed(&self, state: &mut RingState, rows: Vec<ReplayRow>) -> Option<u64> {
+    fn push_committed(&self, state: &mut RingState, rows: Vec<RecordedRow>) -> Option<u64> {
         if rows.is_empty() {
             return None;
         }
-        let seq = state.next_seq;
-        let batch = ReplayBatch { seq, rows };
-        let bytes = batch.host_bytes();
-        if bytes > self.max_host_bytes {
+        let fixed_bytes: usize = rows.iter().map(RecordedRow::fixed_bytes).sum();
+        // Compute unique backing token bytes required for `WalRowRef` rows in this batch.
+        let mut batch_ref_logs: HashMap<u64, (usize, usize)> = HashMap::new();
+        for row in &rows {
+            if let RecordedRow::Ref(r) = row {
+                let backing_bytes = r.max_read_end().saturating_mul(std::mem::size_of::<u32>());
+                let entry = batch_ref_logs.entry(r.request_id).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.max(backing_bytes);
+            }
+        }
+        let standalone_bytes = fixed_bytes.saturating_add(
+            batch_ref_logs
+                .values()
+                .map(|&(_, bytes)| bytes)
+                .fold(0usize, usize::saturating_add),
+        );
+        if standalone_bytes > self.max_host_bytes {
             return None;
         }
-        state.next_seq = state.next_seq.wrapping_add(1);
-        while state.used_bytes.saturating_add(bytes) > self.max_host_bytes {
-            let Some(evicted) = state.batches.pop_front() else {
+
+        // Evict oldest committed batches FIFO until the incremental byte addition fits strictly
+        // inside `self.max_host_bytes`.
+        loop {
+            let incremental_backing: usize = batch_ref_logs
+                .iter()
+                .map(
+                    |(req_id, &(_, needed_bytes))| match state.backed_logs.get(req_id) {
+                        Some(&(_, charged)) => needed_bytes.saturating_sub(charged),
+                        None => needed_bytes,
+                    },
+                )
+                .fold(0usize, usize::saturating_add);
+            let added = fixed_bytes.saturating_add(incremental_backing);
+            if state.used_bytes.saturating_add(added) <= self.max_host_bytes {
+                state.used_bytes = state.used_bytes.saturating_add(added);
+                for (req_id, (count, needed_bytes)) in batch_ref_logs {
+                    let entry = state.backed_logs.entry(req_id).or_insert((0, 0));
+                    entry.0 += count;
+                    entry.1 = entry.1.max(needed_bytes);
+                }
                 break;
-            };
-            state.used_bytes = state.used_bytes.saturating_sub(evicted.host_bytes());
-            for row in &evicted.rows {
-                if let Some(seqs) = state.followup_targets.get_mut(&row.request_id) {
-                    seqs.retain(|&s| s != evicted.seq);
-                    if seqs.is_empty() {
-                        state.followup_targets.remove(&row.request_id);
+            }
+            let evicted = state.batches.pop_front()?;
+            self.account_evicted(state, &evicted);
+        }
+
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        for row in &rows {
+            if let RecordedRow::Owned(owned) = row {
+                state
+                    .followup_targets
+                    .entry(owned.request_id)
+                    .or_default()
+                    .push(seq);
+            }
+        }
+        state.batches.push_back(RecordedBatch {
+            seq,
+            rows,
+            fixed_bytes,
+        });
+        Some(seq)
+    }
+
+    fn account_evicted(&self, state: &mut RingState, evicted: &RecordedBatch) {
+        state.used_bytes = state.used_bytes.saturating_sub(evicted.fixed_bytes);
+        for row in &evicted.rows {
+            match row {
+                RecordedRow::Owned(owned) => {
+                    if let Some(seqs) = state.followup_targets.get_mut(&owned.request_id) {
+                        seqs.retain(|&s| s != evicted.seq);
+                        if seqs.is_empty() {
+                            state.followup_targets.remove(&owned.request_id);
+                        }
+                    }
+                }
+                RecordedRow::Ref(r) => {
+                    let mut drop_entry = false;
+                    let mut freed_backing = 0usize;
+                    if let Some((refcount, charged)) = state.backed_logs.get_mut(&r.request_id) {
+                        *refcount = refcount.saturating_sub(1);
+                        if *refcount == 0 {
+                            drop_entry = true;
+                            freed_backing = *charged;
+                        }
+                    }
+                    if drop_entry {
+                        state.backed_logs.remove(&r.request_id);
+                        state.used_bytes = state.used_bytes.saturating_sub(freed_backing);
                     }
                 }
             }
         }
-        for row in &batch.rows {
-            state
-                .followup_targets
-                .entry(row.request_id)
-                .or_default()
-                .push(seq);
-        }
-        state.used_bytes = state.used_bytes.saturating_add(bytes);
-        state.batches.push_back(batch);
-        Some(seq)
     }
 
     fn append_followup(&self, state: &mut RingState, request_id: u64, token: u32) {
@@ -294,12 +756,14 @@ impl ReplayBuffer {
         let mut remaining = Vec::with_capacity(target_seqs.len());
         for target_seq in target_seqs {
             if let Some(batch) = state.batches.iter_mut().rev().find(|b| b.seq == target_seq)
-                && let Some(row) = batch.rows.iter_mut().find(|r| r.request_id == request_id)
+                && let Some(RecordedRow::Owned(row)) =
+                    batch.rows.iter_mut().find(|r| r.request_id() == request_id)
             {
                 if row.followup_tokens.len() < MAX_FOLLOWUP_TOKENS
                     && state.used_bytes.saturating_add(extra) <= self.max_host_bytes
                 {
                     row.followup_tokens.push(token);
+                    batch.fixed_bytes = batch.fixed_bytes.saturating_add(extra);
                     state.used_bytes = state.used_bytes.saturating_add(extra);
                 }
                 if row.followup_tokens.len() < MAX_FOLLOWUP_TOKENS {
@@ -313,6 +777,53 @@ impl ReplayBuffer {
             state.followup_targets.insert(request_id, remaining);
         }
     }
+}
+
+/// Splits a contiguous position-0 prefix `window` into `(prefix, step, followup)` while preserving
+/// up to [`MAX_FOLLOWUP_TOKENS`] contiguous real follow-up decode tokens whenever at least two
+/// captured tokens precede them.
+fn split_window_row(
+    request_id: u64,
+    seed: Option<u64>,
+    kind: ReplayKind,
+    has_multimodal: bool,
+    window: Vec<u32>,
+) -> Option<ReplayRow> {
+    let len = window.len();
+    if len == 0 {
+        return None;
+    }
+
+    let followup_len = if len >= MAX_FOLLOWUP_TOKENS + 2 {
+        MAX_FOLLOWUP_TOKENS
+    } else if len >= 3 {
+        len - 2
+    } else {
+        0
+    };
+    let captured_end = len - followup_len;
+    let (prefix_tokens, step_tokens, followup_tokens) = match kind {
+        ReplayKind::Decode if captured_end >= 2 => (
+            window[..captured_end - 1].to_vec(),
+            window[captured_end - 1..captured_end].to_vec(),
+            window[captured_end..].to_vec(),
+        ),
+        ReplayKind::Decode | ReplayKind::Prefill => (
+            Vec::new(),
+            window[..captured_end].to_vec(),
+            window[captured_end..].to_vec(),
+        ),
+    };
+
+    Some(ReplayRow {
+        request_id,
+        prefix_tokens,
+        step_tokens,
+        followup_tokens,
+        seed,
+        kind,
+        has_multimodal,
+    })
 }
 
 /// Extracts a contiguous position-0 real prefix window of at most `budget` tokens from `row`,
@@ -337,43 +848,13 @@ fn window_row(row: &ReplayRow, budget: usize) -> Option<ReplayRow> {
         .take(budget)
         .copied()
         .collect();
-    let len = window.len();
-    if len == 0 {
-        return None;
-    }
-
-    // Preserve up to `MAX_FOLLOWUP_TOKENS` (4) contiguous real follow-up decode tokens whenever
-    // the window retains at least 2 captured tokens before them.
-    let followup_len = if len >= MAX_FOLLOWUP_TOKENS + 2 {
-        MAX_FOLLOWUP_TOKENS
-    } else if len >= 3 {
-        len - 2
-    } else {
-        0
-    };
-    let captured_end = len - followup_len;
-    let (prefix_tokens, step_tokens, followup_tokens) = match row.kind {
-        ReplayKind::Decode if captured_end >= 2 => (
-            window[..captured_end - 1].to_vec(),
-            window[captured_end - 1..captured_end].to_vec(),
-            window[captured_end..].to_vec(),
-        ),
-        ReplayKind::Decode | ReplayKind::Prefill => (
-            Vec::new(),
-            window[..captured_end].to_vec(),
-            window[captured_end..].to_vec(),
-        ),
-    };
-
-    Some(ReplayRow {
-        request_id: row.request_id,
-        prefix_tokens,
-        step_tokens,
-        followup_tokens,
-        seed: row.seed,
-        kind: row.kind,
-        has_multimodal: row.has_multimodal,
-    })
+    split_window_row(
+        row.request_id,
+        row.seed,
+        row.kind,
+        row.has_multimodal,
+        window,
+    )
 }
 
 /// Derives the per-row token budget when windowing `target_rows` rows inside `filter`: splits
@@ -388,7 +869,7 @@ fn windowed_row_budget(filter: &ReplayFilter, target_rows: usize) -> usize {
 /// `min_rows` rows per batch (`1` for on-demand snapshots, [`TARGET_CALIBRATION_ROWS`] for
 /// non-flushing background pre-publishing).
 fn select_committed(
-    batches: &VecDeque<ReplayBatch>,
+    batches: &VecDeque<RecordedBatch>,
     filter: &ReplayFilter,
     min_rows: usize,
 ) -> Vec<ReplayBatch> {
@@ -401,11 +882,11 @@ fn select_committed(
     let mut top_full_tokens = 0usize;
 
     for batch in batches.iter().rev() {
-        let eligible: Vec<&ReplayRow> = batch
+        let eligible: Vec<&RecordedRow> = batch
             .rows
             .iter()
             .filter(|row| {
-                if filter.exclude_multimodal && row.has_multimodal {
+                if filter.exclude_multimodal && row.has_multimodal() {
                     return false;
                 }
                 let total = row.total_tokens();
@@ -472,26 +953,29 @@ fn select_committed(
 /// - class 0: windowed single-row (only when `min_rows <= 1`).
 fn select_candidate(
     seq: u64,
-    eligible: &[&ReplayRow],
+    eligible: &[&RecordedRow],
     filter: &ReplayFilter,
     min_rows: usize,
 ) -> Option<(u8, ReplayBatch)> {
     let min_multi = min_rows.max(2);
-    let mut verbatim_rows = Vec::new();
+    let mut verbatim_refs = Vec::new();
     let mut verbatim_tokens = 0usize;
     for &row in eligible {
         let row_tokens = row.total_tokens();
         if verbatim_tokens.saturating_add(row_tokens) <= filter.max_total_tokens {
             verbatim_tokens = verbatim_tokens.saturating_add(row_tokens);
-            verbatim_rows.push(row.clone());
+            verbatim_refs.push(row);
         }
     }
-    if verbatim_rows.len() >= min_multi {
+    if verbatim_refs.len() >= min_multi {
         return Some((
             3,
             ReplayBatch {
                 seq,
-                rows: verbatim_rows,
+                rows: verbatim_refs
+                    .into_iter()
+                    .map(RecordedRow::materialize)
+                    .collect(),
             },
         ));
     }
@@ -504,12 +988,15 @@ fn select_candidate(
     if min_rows > 1 {
         return None;
     }
-    if !verbatim_rows.is_empty() {
+    if !verbatim_refs.is_empty() {
         return Some((
             1,
             ReplayBatch {
                 seq,
-                rows: verbatim_rows,
+                rows: verbatim_refs
+                    .into_iter()
+                    .map(RecordedRow::materialize)
+                    .collect(),
             },
         ));
     }
@@ -519,11 +1006,11 @@ fn select_candidate(
 /// Builds a bounded multi-row real prefix window from oversized `eligible` rows so long-context
 /// workloads stay within `filter.max_total_tokens` while keeping up to [`TARGET_CALIBRATION_ROWS`]
 /// real rows for `B/2 + B/2` self-calibration.
-fn window_batch(seq: u64, eligible: &[&ReplayRow], filter: &ReplayFilter) -> Option<ReplayBatch> {
-    let sliceable: Vec<&ReplayRow> = eligible
+fn window_batch(seq: u64, eligible: &[&RecordedRow], filter: &ReplayFilter) -> Option<ReplayBatch> {
+    let sliceable: Vec<&RecordedRow> = eligible
         .iter()
         .copied()
-        .filter(|row| !row.has_multimodal)
+        .filter(|row| !row.has_multimodal())
         .collect();
     if sliceable.is_empty() || filter.max_total_tokens == 0 {
         return None;
@@ -536,7 +1023,7 @@ fn window_batch(seq: u64, eligible: &[&ReplayRow], filter: &ReplayFilter) -> Opt
     let rows: Vec<ReplayRow> = sliceable
         .into_iter()
         .take(target_rows)
-        .filter_map(|row| window_row(row, row_budget))
+        .filter_map(|row| row.materialize_window(row_budget))
         .collect();
     if rows.is_empty() {
         return None;
@@ -907,6 +1394,19 @@ mod tests {
 
     #[tokio::test]
     async fn notified_wakes_immediately_on_record_batch_and_record_request_step() {
+        struct SliceSource(Vec<u32>);
+        impl TokenRangeSource for SliceSource {
+            fn total_len(&self) -> usize {
+                self.0.len()
+            }
+            fn copy_range(&self, start: usize, len: usize, out: &mut Vec<u32>) {
+                let end = start.saturating_add(len).min(self.0.len());
+                if start < end {
+                    out.extend_from_slice(&self.0[start..end]);
+                }
+            }
+        }
+
         let buf = Arc::new(ReplayBuffer::default());
         let woken = buf.notified();
         tokio::pin!(woken);
@@ -930,6 +1430,242 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(200), woken_step)
             .await
             .expect("notified must wake immediately on record_request_step");
+
+        let woken_ref = buf.notified();
+        tokio::pin!(woken_ref);
+        woken_ref.as_mut().enable();
+        buf.record_request_ref(WalRowRef {
+            request_id: 3,
+            source: Arc::new(SliceSource(vec![100, 101, 102])),
+            prefix_len: 0,
+            step_start: 0,
+            step_len: 3,
+            seed: None,
+            kind: ReplayKind::Prefill,
+            has_multimodal: false,
+        });
+        tokio::time::timeout(Duration::from_millis(200), woken_ref)
+            .await
+            .expect("notified must wake immediately on record_request_ref");
+    }
+
+    #[test]
+    fn disabled_recording_skips_all_records_and_releases_host_ram_until_temporary_guard() {
+        let buf = Arc::new(ReplayBuffer::with_recording(
+            DEFAULT_REPLAY_BUFFER_BYTES,
+            false,
+        ));
+        assert!(!buf.is_recording());
+        assert_eq!(buf.recording_epoch(), 0);
+
+        assert!(
+            buf.record_batch(vec![row(1, &[1, 2], &[3], ReplayKind::Decode)])
+                .is_none()
+        );
+        assert!(
+            buf.record_request_step(row(2, &[4, 5], &[6], ReplayKind::Decode))
+                .is_none()
+        );
+        assert!(buf.is_empty());
+        assert_eq!(buf.used_bytes(), 0);
+        assert!(buf.snapshot(&ReplayFilter::default()).is_empty());
+
+        {
+            let _guard = buf.enable_recording_temporarily();
+            assert!(buf.is_recording());
+            assert_ne!(buf.recording_epoch(), 0);
+            buf.record_request_step(row(3, &[7, 8], &[9], ReplayKind::Decode));
+            let snap = buf.snapshot(&ReplayFilter::default());
+            assert_eq!(snap.len(), 1);
+            assert_eq!(snap[0].rows[0].request_id, 3);
+            assert!(buf.used_bytes() > 0);
+        }
+
+        // Dropping the temporary guard returns to disabled mode and frees retained host RAM.
+        assert!(!buf.is_recording());
+        assert_eq!(buf.recording_epoch(), 0);
+        assert!(buf.is_empty());
+        assert_eq!(buf.used_bytes(), 0);
+    }
+
+    #[test]
+    fn wal_row_ref_materializes_only_on_snapshot_and_accounts_shared_backing_once() {
+        struct CountingSource {
+            tokens: Vec<u32>,
+            copy_calls: AtomicUsize,
+            tokens_copied: AtomicUsize,
+        }
+        impl TokenRangeSource for CountingSource {
+            fn total_len(&self) -> usize {
+                self.tokens.len()
+            }
+            fn copy_range(&self, start: usize, len: usize, out: &mut Vec<u32>) {
+                self.copy_calls.fetch_add(1, Ordering::Relaxed);
+                let end = start.saturating_add(len).min(self.tokens.len());
+                if start < end {
+                    let slice = &self.tokens[start..end];
+                    self.tokens_copied.fetch_add(slice.len(), Ordering::Relaxed);
+                    out.extend_from_slice(slice);
+                }
+            }
+        }
+
+        let prompt_len = 32_768usize;
+        let gen_len = 24usize;
+        let tokens: Vec<u32> = (0..(prompt_len + gen_len) as u32)
+            .map(|i| i + 100)
+            .collect();
+        let source = Arc::new(CountingSource {
+            tokens: tokens.clone(),
+            copy_calls: AtomicUsize::new(0),
+            tokens_copied: AtomicUsize::new(0),
+        });
+        let dyn_source: Arc<dyn TokenRangeSource> =
+            Arc::clone(&source) as Arc<dyn TokenRangeSource>;
+
+        let buf = ReplayBuffer::default();
+        buf.record_request_ref(WalRowRef {
+            request_id: 42,
+            source: Arc::clone(&dyn_source),
+            prefix_len: 0,
+            step_start: 0,
+            step_len: prompt_len,
+            seed: Some(7),
+            kind: ReplayKind::Prefill,
+            has_multimodal: false,
+        });
+        for step in 0..20usize {
+            let prefix_len = prompt_len + step;
+            buf.record_request_ref(WalRowRef {
+                request_id: 42,
+                source: Arc::clone(&dyn_source),
+                prefix_len,
+                step_start: prefix_len,
+                step_len: 1,
+                seed: Some(7),
+                kind: ReplayKind::Decode,
+                has_multimodal: false,
+            });
+        }
+        buf.flush();
+
+        // Recording 21 steps over a 32K prompt performed ZERO token copies and counted the shared
+        // backing buffer ONCE rather than multiplying by step count.
+        assert_eq!(source.copy_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(source.tokens_copied.load(Ordering::Relaxed), 0);
+        let one_backing_bytes = tokens.len() * std::mem::size_of::<u32>();
+        assert!(
+            buf.used_bytes() < one_backing_bytes + 4096,
+            "expected shared backing accounted once (~{} B), got {} B",
+            one_backing_bytes,
+            buf.used_bytes()
+        );
+
+        // Windowed snapshot copies ONLY the requested `max_total_tokens` prefix window, not 32K.
+        let windowed = buf.snapshot(&ReplayFilter {
+            max_total_tokens: 128,
+            max_row_tokens: Some(prompt_len + gen_len),
+            max_batches: 1,
+            exclude_multimodal: true,
+        });
+        assert_eq!(windowed.len(), 1);
+        assert_eq!(windowed[0].rows[0].total_tokens(), 128);
+        assert_eq!(
+            windowed[0].rows[0].followup_tokens.len(),
+            MAX_FOLLOWUP_TOKENS
+        );
+        assert!(
+            source.tokens_copied.load(Ordering::Relaxed) <= 21 * 128,
+            "windowed snapshot must copy only window-sized slices, copied {} tokens",
+            source.tokens_copied.load(Ordering::Relaxed)
+        );
+        let joined: Vec<u32> = windowed[0].rows[0]
+            .prefix_tokens
+            .iter()
+            .chain(&windowed[0].rows[0].step_tokens)
+            .chain(&windowed[0].rows[0].followup_tokens)
+            .copied()
+            .collect();
+        assert_eq!(joined, tokens[..128]);
+
+        // Full verbatim snapshot materializes exact prefix, step, and D=4 real follow-up tokens.
+        let verbatim = buf.snapshot(&ReplayFilter {
+            max_total_tokens: 100_000,
+            max_row_tokens: Some(100_000),
+            max_batches: 1,
+            exclude_multimodal: true,
+        });
+        assert_eq!(verbatim.len(), 1);
+        let last_decode = &verbatim[0].rows[0];
+        assert_eq!(last_decode.kind, ReplayKind::Decode);
+        assert_eq!(last_decode.prefix_tokens, tokens[..prompt_len + 19]);
+        assert_eq!(last_decode.step_tokens, vec![tokens[prompt_len + 19]]);
+        assert_eq!(
+            last_decode.followup_tokens,
+            tokens[prompt_len + 20..prompt_len + 24]
+        );
+    }
+
+    /// Regression for `#2208` Defect 4a: disabling recording re-checked under the ring lock
+    /// guarantees concurrent producers can never leak rows into a disabled `ReplayBuffer`.
+    #[test]
+    fn concurrent_disable_never_leaks_rows_after_recording_stops() {
+        use std::sync::atomic::AtomicBool;
+
+        let buf = Arc::new(ReplayBuffer::with_recording(1024 * 1024, true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for worker in 0..4u64 {
+            let b = Arc::clone(&buf);
+            let s = Arc::clone(&stop);
+            workers.push(std::thread::spawn(move || {
+                let mut i = 0u64;
+                while !s.load(Ordering::Relaxed) {
+                    i += 1;
+                    let req_id = worker * 10_000 + i;
+                    let _ = b.record_batch(vec![ReplayRow {
+                        request_id: req_id,
+                        prefix_tokens: vec![1, 2],
+                        step_tokens: vec![3],
+                        followup_tokens: Vec::new(),
+                        seed: None,
+                        kind: ReplayKind::Decode,
+                        has_multimodal: false,
+                    }]);
+                    let _ = b.record_request_step(ReplayRow {
+                        request_id: req_id,
+                        prefix_tokens: vec![1, 2],
+                        step_tokens: vec![4],
+                        followup_tokens: Vec::new(),
+                        seed: None,
+                        kind: ReplayKind::Decode,
+                        has_multimodal: false,
+                    });
+                }
+            }));
+        }
+
+        for _ in 0..50 {
+            buf.set_recording(true);
+            std::thread::yield_now();
+            buf.set_recording(false);
+            // Immediately after `set_recording(false)` returns, no late producer may push rows
+            // until re-enabled.
+            assert!(
+                buf.is_empty() && buf.used_bytes() == 0,
+                "disabled ReplayBuffer leaked rows: len={}, used_bytes={}",
+                buf.len(),
+                buf.used_bytes()
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        buf.set_recording(false);
+        assert!(buf.is_empty());
+        assert_eq!(buf.used_bytes(), 0);
     }
 
     #[test]

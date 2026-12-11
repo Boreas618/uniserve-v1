@@ -365,6 +365,7 @@ fn cold_start_update_start_and_adopt_preserve_initial_live_atomic_pages() {
                 segments: Vec::new(),
                 prefix_seeds: Vec::new(),
                 stats_period_ms: 1000,
+                host_responses: Vec::new(),
             }),
             error: String::new(),
             stage: String::new(),
