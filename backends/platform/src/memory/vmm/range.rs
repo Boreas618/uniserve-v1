@@ -1,6 +1,8 @@
 //! Reserved VMM virtual address ranges, access grants, local allocation helper, and teardown.
 
+use std::any::Any;
 use std::ffi::c_void;
+use std::sync::{Mutex, PoisonError};
 
 use super::handle::{OwnedAllocationHandle, Protection};
 use super::physical::count_created;
@@ -36,6 +38,12 @@ pub(crate) struct VirtualRange {
     /// reclaimer closure immediately after `cuMemRelease` completes so `Item::Private`
     /// lowers only once physical HBM has returned to the driver.
     private_reservations: Vec<crate::private::PrivateReservation>,
+    /// Opaque caller payloads (such as [`DualMapping`] segment `SlabLease` / `BufferRegistration`
+    /// payloads) dropped on the reclaimer thread strictly after `cuMemUnmap`, `cuMemAddressFree`,
+    /// and `cuMemRelease` complete — or quarantined alongside `private_reservations` if teardown
+    /// is disarmed or refused. Wrapped in a `Mutex` accessed solely via `&mut self` (`get_mut`,
+    /// zero runtime locking) so `VirtualRange` stays `Sync` for any `Send + 'static` payload.
+    payloads: Mutex<Vec<Box<dyn Any + Send>>>,
     /// The reservation's region in the permission map, from [`Self::reserve`] on.
     region: Option<Region>,
 }
@@ -51,6 +59,7 @@ impl VirtualRange {
             handles: Vec::new(),
             created_bytes: 0,
             private_reservations: Vec::new(),
+            payloads: Mutex::new(Vec::new()),
             region: None,
         }
     }
@@ -106,6 +115,16 @@ impl VirtualRange {
         self.private_reservations.push(reservation);
     }
 
+    /// Attaches an opaque caller payload to be dropped on the reclaimer thread strictly after
+    /// this range's `cuMemUnmap`, `cuMemAddressFree`, and `cuMemRelease` calls complete (or
+    /// quarantined alongside `private_reservations` if teardown is disarmed or refused).
+    pub(crate) fn defer_payload<T: Send + 'static>(&mut self, payload: T) {
+        self.payloads
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::new(payload));
+    }
+
     /// Reserves `bytes` of addresses, aligned to `alignment`, without registering the whole
     /// reservation as a single permission-map region (for owners like [`super::DualMapping`] that
     /// register and authorize each segment's region individually).
@@ -127,6 +146,14 @@ impl VirtualRange {
         let reservations = std::mem::take(&mut self.private_reservations);
         if !reservations.is_empty() {
             reclaim::quarantine(reservations);
+        }
+        let payloads = std::mem::take(
+            self.payloads
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if !payloads.is_empty() {
+            reclaim::quarantine(payloads);
         }
         if let Some(region) = self.region.take() {
             region.leak();
@@ -354,12 +381,18 @@ impl VirtualRange {
         let handles = std::mem::take(&mut self.handles);
         let created_bytes = std::mem::take(&mut self.created_bytes);
         let private_reservations = std::mem::take(&mut self.private_reservations);
+        let payloads = std::mem::take(
+            self.payloads
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         self.address = 0;
         self.reserved = 0;
         if (address == 0
             && handles.is_empty()
             && created_bytes == 0
-            && private_reservations.is_empty())
+            && private_reservations.is_empty()
+            && payloads.is_empty())
             || reclaim::discarding()
         {
             return None;
@@ -373,6 +406,9 @@ impl VirtualRange {
             region.leak();
             if !private_reservations.is_empty() {
                 reclaim::quarantine(private_reservations);
+            }
+            if !payloads.is_empty() {
+                reclaim::quarantine(payloads);
             }
             return None;
         }
@@ -423,6 +459,7 @@ impl VirtualRange {
                 result
             });
             drop(private_reservations);
+            drop(payloads);
             result
         })
     }

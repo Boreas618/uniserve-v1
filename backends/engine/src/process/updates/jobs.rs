@@ -573,7 +573,12 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
             }
             Err(error) => {
                 let message = format!("{error:#}");
-                tracing::warn!(error = %message, "growing the cache failed");
+                let partial = crate::error::has_partial_unmap(&error);
+                if partial {
+                    tracing::error!(error = %message, "partial VMM unmap divergence while growing the cache");
+                } else {
+                    tracing::warn!(error = %message, "growing the cache failed");
+                }
                 proc.storage.growth.in_flight = false;
                 proc.storage
                     .growth
@@ -581,6 +586,19 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                     .store(false, Ordering::Release);
                 for (front, id) in proc.storage.growth.take_all_waiters() {
                     proc.operated(front, id, Err(anyhow::anyhow!(message.clone())));
+                }
+                if partial {
+                    let reason = format!(
+                        "partial VMM unmap divergence while growing the cache: {message}"
+                    );
+                    proc.fail(
+                        reason.clone(),
+                        crate::process::control::lifecycle::fault(
+                            proto::process::FaultKind::Release,
+                            reason,
+                            None,
+                        ),
+                    );
                 }
             }
         },

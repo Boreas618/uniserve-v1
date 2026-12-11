@@ -62,7 +62,7 @@ mod split;
 mod tests;
 mod view;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use hlse_core::dual_pool::Subregion;
 use platform::{DeviceId, DeviceRange, Lease, ReadWrite, Stream};
@@ -203,6 +203,13 @@ pub(crate) struct Arena {
     /// The unified upper extent (`PrepareArgs::bound`) and `ImmutableArena` extent, updated on
     /// every segment change.
     extent: Extent,
+    /// Per-rank serialization gate acquired outside `Mutex<KvStorage>` around every multi-phase
+    /// VMM transition (`MapFree`, `MoveRange`, `ParkRange`, `SplitRelease`, `create_of`,
+    /// `import_of`), serializing concurrent growth, reclaim, and epoch switches without spurious
+    /// "in flight" contention errors.
+    ///
+    /// Acyclic lock order: `vmm_gate[0] < ... < vmm_gate[N-1] < (Worker | Extent | Mutex<KvStorage>) < Mutex<DualMapping>`.
+    vmm_gate: Arc<Mutex<()>>,
 }
 
 impl Arena {
@@ -287,6 +294,7 @@ impl Arena {
             guard_bytes,
             device: None,
             extent,
+            vmm_gate: Arc::new(Mutex::new(())),
         })
     }
 
@@ -471,9 +479,16 @@ impl Arena {
                 runs_rw,
             }),
             extent,
+            vmm_gate: Arc::new(Mutex::new(())),
         };
         arena.sync_extents();
         Ok(arena)
+    }
+
+    /// Per-rank VMM serialization gate acquired outside `Mutex<KvStorage>` so concurrent growth,
+    /// reclaim, and switches serialize cleanly without overlapping VMM transitions.
+    pub(crate) fn vmm_gate(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.vmm_gate)
     }
 
     /// Synchronizes `self.extent` (`bytes`, `ro_bytes`, and `step_end`) with currently mapped

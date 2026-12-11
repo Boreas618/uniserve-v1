@@ -284,22 +284,28 @@ impl SplitRestore {
             })();
             if let Err(error) = park_res {
                 let mut undo_errors = Vec::new();
+                let mut fatal = error.is_partial_unmap();
                 if parked > 0
                     && let Err(undo) = self.target.storage.release_parked(parked, park_front)
                 {
+                    fatal |= undo.is_partial_unmap();
                     undo_errors.push(format!("release_parked({parked}): {undo}"));
                 }
                 if let Err(undo) =
                     owner.release_segments(&config, &self.target.storage, &self.indices)
                 {
+                    fatal |= undo.is_partial_unmap();
                     undo_errors.push(format!("release_segments: {undo}"));
                 }
                 if !undo_errors.is_empty() {
-                    return Err(Error::Invariant(format!(
-                        "a parked wake failed ({error}), and rolling back restored segments \
-                         failed too ({})",
-                        undo_errors.join("; ")
-                    )));
+                    return Err(crate::error::rollback_error(
+                        fatal,
+                        format!(
+                            "a parked wake failed ({error}), and rolling back restored segments \
+                             failed too ({})",
+                            undo_errors.join("; ")
+                        ),
+                    ));
                 }
                 return Err(error);
             }
@@ -331,14 +337,16 @@ impl SplitRestore {
             Ok(())
         })();
         if let Err(error) = zero_res {
-            owner
-                .release_segments(&config, &self.target.storage, &self.indices)
-                .map_err(|undo| {
-                    Error::Invariant(format!(
+            if let Err(undo) = owner.release_segments(&config, &self.target.storage, &self.indices)
+            {
+                return Err(crate::error::rollback_error(
+                    error.is_partial_unmap() || undo.is_partial_unmap(),
+                    format!(
                         "a wake failed ({error}), and giving the segments it restored back \
                          failed too ({undo})"
-                    ))
-                })?;
+                    ),
+                ));
+            }
             return Err(error);
         }
 
@@ -1100,7 +1108,6 @@ pub(super) fn split(
             rw_warm_segments,
             rw_demand_segments: 0,
             pre_detach: None,
-            vmm_in_flight: false,
         };
         for (i, &seg) in all_ro_segments.iter().enumerate().take(ro_held as usize) {
             let handle = shell.alloc_handle(Subregion::Immutable, seg, i, runs.get(i).cloned());

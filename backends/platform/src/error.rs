@@ -163,6 +163,19 @@ pub enum Error {
     /// A storage accounting backend refused a reservation because it exceeds the device's quota.
     #[error("storage quota refused: {0}")]
     Quota(String),
+
+    /// A batched VMM unmap or migration failed partway through after unmapping one or more virtual
+    /// address aliases, leaving device address space diverged from the caller's model.
+    ///
+    /// Callers MUST NOT roll back their model to treat unmapped slots as mapped, and must fail the
+    /// owning engine instead.
+    #[error("partial VMM unmap diverged ({detached} detached, {partial} half-unmapped): {cause}")]
+    PartialUnmap {
+        detached: usize,
+        partial: usize,
+        #[source]
+        cause: Box<Error>,
+    },
 }
 
 impl Error {
@@ -173,6 +186,11 @@ impl Error {
     /// Whether this error indicates a device storage quota refusal from [`crate::private`].
     pub fn is_quota(&self) -> bool {
         matches!(self, Self::Quota(_))
+    }
+
+    /// Whether this error indicates an irreversible partial VMM unmap divergence.
+    pub fn is_partial_unmap(&self) -> bool {
+        matches!(self, Self::PartialUnmap { .. })
     }
 
     /// Whether this error indicates GPU out-of-memory (either CUDA driver

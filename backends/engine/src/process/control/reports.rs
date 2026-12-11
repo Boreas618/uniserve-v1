@@ -570,6 +570,7 @@ impl EpochLoop {
         if let Ok(Some(wire::operated::Reports::ExpertAllocations(ref allocs))) = reports {
             self.storage.record_prepared_experts(allocs);
         }
+        let mut fatal_unmap: Option<String> = None;
         let operated = match reports {
             // A program's modules are named by their digests: no module's bytes share the link
             // that carries the token events.
@@ -614,15 +615,30 @@ impl EpochLoop {
                 error: String::new(),
                 reports,
             },
-            Err(error) => wire::Operated {
-                id,
-                error: format!("{error:#}"),
-                reports: None,
-            },
+            Err(error) => {
+                let message = format!("{error:#}");
+                if crate::error::has_partial_unmap(&error) {
+                    fatal_unmap = Some(format!(
+                        "partial VMM unmap divergence during engine operation {id}: {message}"
+                    ));
+                }
+                wire::Operated {
+                    id,
+                    error: message,
+                    reports: None,
+                }
+            }
         };
         // A response too long for a message is refused at the sender and the connection carries
         // the next frame, so the daemon is told why instead of waiting for it.
         self.links.send_operated(front, id, operated);
+        if let Some(reason) = fatal_unmap {
+            tracing::error!(id, %reason);
+            self.fail(
+                reason.clone(),
+                lifecycle::fault(proto::process::FaultKind::Release, reason, None),
+            );
+        }
     }
 
     /// `Tune`: the step values of a configuration revision. Every peer holds them before any

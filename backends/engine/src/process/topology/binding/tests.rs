@@ -590,7 +590,7 @@ fn dual_vmm_two_phase_helper_releases_cache_lock_during_vmm_work() {
                 guard.committed += token;
                 Ok(guard.committed)
             },
-            |guard| {
+            |guard, _error| {
                 guard.in_flight = false;
                 guard.rolled_back += 1;
             },
@@ -623,14 +623,59 @@ fn dual_vmm_two_phase_helper_releases_cache_lock_during_vmm_work() {
             guard.committed += token;
             Ok(guard.committed)
         },
-        |guard| {
-            guard.in_flight = false;
-            guard.rolled_back += 1;
+        |guard, error| {
+            if !error.is_partial_unmap() {
+                guard.in_flight = false;
+                guard.rolled_back += 1;
+            }
         },
     );
     assert!(failed.is_err());
+    {
+        let guard = cache.lock().unwrap();
+        assert!(!guard.in_flight);
+        assert_eq!(guard.committed, 7);
+        assert_eq!(guard.rolled_back, 1);
+    }
+
+    // Partial unmap divergence must NOT trigger rollback in `on_error` (retaining shrunk extent
+    // and pending retire state until engine failure).
+    let partial = segments::run_two_phase_dual_vmm(
+        &cache,
+        |guard| {
+            guard.in_flight = true;
+            Ok(Some(11u32))
+        },
+        |_token| {
+            Err(Error::Cuda(platform::Error::PartialUnmap {
+                detached: 1,
+                partial: 1,
+                cause: Box::new(platform::Error::Driver {
+                    call: "cuMemUnmap",
+                    code: 1,
+                    name: "CUDA_ERROR_INVALID_VALUE",
+                    message: "injected cuMemUnmap failure",
+                }),
+            }))
+        },
+        |guard, token| {
+            guard.committed += token;
+            Ok(guard.committed)
+        },
+        |guard, error| {
+            if !error.is_partial_unmap() {
+                guard.in_flight = false;
+                guard.rolled_back += 1;
+            }
+        },
+    );
+    let partial_err = partial.expect_err("partial unmap must surface error");
+    assert!(partial_err.is_partial_unmap());
     let guard = cache.lock().unwrap();
-    assert!(!guard.in_flight);
+    assert!(
+        guard.in_flight,
+        "partial unmap must leave pending retire active instead of rolling back"
+    );
     assert_eq!(guard.committed, 7);
     assert_eq!(guard.rolled_back, 1);
 }
@@ -860,4 +905,221 @@ fn mapped_step_slots_fans_out_to_relevant_peers_and_takes_global_minimum() {
         },
     );
     assert_eq!(unchunked, Some(u32::MAX));
+}
+
+/// Regression for `#2211` P0-2 and P0-3a:
+/// 1. Concurrent multi-rank dual-pool operations executed through `run_serialized_rank_ops`
+///    acquire all `vmm_gate`s in ascending rank order before spawning, so two non-commutative
+///    operations ALWAYS observe the exact same order across every rank (zero cross-rank `DualPool`
+///    divergence) while preserving per-rank parallelism within each operation.
+/// 2. When rank 0 fails with a non-fatal error and rank 1 fails with `PartialUnmap` (or
+///    vice-versa), the fatal partial-unmap error always wins.
+#[test]
+fn run_serialized_rank_ops_serializes_concurrent_multi_rank_ops_and_preserves_partial_unmap() {
+    use std::sync::Barrier;
+
+    let gate0 = Arc::new(Mutex::new(()));
+    let gate1 = Arc::new(Mutex::new(()));
+
+    // 1. Intra-operation parallelism: both ranks execute concurrently inside one call (verified
+    //    via a 2-party `Barrier` that would deadlock under sequential execution).
+    let intra = Arc::new(Barrier::new(2));
+    let parallel_res = segments::run_serialized_rank_ops(
+        vec![(0usize, Arc::clone(&gate0)), (1usize, Arc::clone(&gate1))],
+        |(_, gate)| Arc::clone(gate),
+        |(rank, _)| {
+            intra.wait();
+            Ok(rank)
+        },
+    )
+    .expect("single multi-rank op runs ranks concurrently");
+    assert_eq!(parallel_res, vec![0, 1]);
+
+    // 2. Cross-operation atomicity: 64 rounds of two concurrent non-commutative ops (`'A'` and
+    //    `'B'`) racing across 2 ranks MUST apply in the identical order on both ranks every time.
+    for round in 0..64 {
+        let log0 = Arc::new(Mutex::new(Vec::<char>::new()));
+        let log1 = Arc::new(Mutex::new(Vec::<char>::new()));
+        let start = Arc::new(Barrier::new(2));
+
+        let g0_a = Arc::clone(&gate0);
+        let g1_a = Arc::clone(&gate1);
+        let l0_a = Arc::clone(&log0);
+        let l1_a = Arc::clone(&log1);
+        let s_a = Arc::clone(&start);
+        let t_a = std::thread::spawn(move || {
+            s_a.wait();
+            segments::run_serialized_rank_ops(
+                vec![(0usize, g0_a, l0_a), (1usize, g1_a, l1_a)],
+                |(_, gate, _)| Arc::clone(gate),
+                |(_, _, log)| {
+                    log.lock().unwrap().push('A');
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+
+        let g0_b = Arc::clone(&gate0);
+        let g1_b = Arc::clone(&gate1);
+        let l0_b = Arc::clone(&log0);
+        let l1_b = Arc::clone(&log1);
+        let s_b = Arc::clone(&start);
+        let t_b = std::thread::spawn(move || {
+            s_b.wait();
+            segments::run_serialized_rank_ops(
+                vec![(0usize, g0_b, l0_b), (1usize, g1_b, l1_b)],
+                |(_, gate, _)| Arc::clone(gate),
+                |(_, _, log)| {
+                    log.lock().unwrap().push('B');
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+
+        let seq0 = log0.lock().unwrap().clone();
+        let seq1 = log1.lock().unwrap().clone();
+        assert_eq!(seq0.len(), 2);
+        assert_eq!(
+            seq0, seq1,
+            "round {round}: concurrent dual-pool ops diverged across ranks ({seq0:?} vs {seq1:?})"
+        );
+    }
+
+    // 3. Fatal PartialUnmap overrides an earlier non-fatal error regardless of rank order.
+    let partial_err = || {
+        Error::Cuda(platform::Error::PartialUnmap {
+            detached: 1,
+            partial: 1,
+            cause: Box::new(platform::Error::Driver {
+                call: "cuMemUnmap",
+                code: 1,
+                name: "CUDA_ERROR_INVALID_VALUE",
+                message: "injected partial unmap",
+            }),
+        })
+    };
+    let rank1_fatal = segments::run_serialized_rank_ops(
+        vec![(0usize, Arc::clone(&gate0)), (1usize, Arc::clone(&gate1))],
+        |(_, gate)| Arc::clone(gate),
+        |(rank, _)| -> Result<()> {
+            if rank == 0 {
+                Err(Error::Invalid("rank 0 non-fatal timeout".into()))
+            } else {
+                Err(partial_err())
+            }
+        },
+    )
+    .expect_err("must fail with rank 1 fatal error");
+    assert!(
+        rank1_fatal.is_partial_unmap(),
+        "rank 0 non-fatal error must not mask rank 1 PartialUnmap: {rank1_fatal}"
+    );
+}
+
+/// Regression for `#2211` P0-3a & P0-3c:
+/// - `mesh::both` and `mesh::collect_replies` preserve a fatal peer/local `PartialUnmap` /
+///   `Error::Fatal` over any earlier non-fatal error.
+/// - `crate::error::merge_error` and `crate::error::rollback_error` never downgrade a fatal
+///   partial-unmap fault to `Error::Invariant` or a non-fatal error.
+#[test]
+fn cross_host_and_rollback_errors_preserve_fatal_partial_unmap_over_non_fatal() {
+    use crate::executor::messages::MainProcessResponseError;
+
+    let partial = || {
+        Error::Cuda(platform::Error::PartialUnmap {
+            detached: 1,
+            partial: 0,
+            cause: Box::new(platform::Error::Driver {
+                call: "cuMemUnmap",
+                code: 1,
+                name: "CUDA_ERROR_INVALID_VALUE",
+                message: "injected cuMemUnmap failure",
+            }),
+        })
+    };
+
+    // 1. `mesh::both`: non-fatal local + fatal peer => fatal wins; fatal local + non-fatal peer
+    //    => fatal wins.
+    let err = mesh::both::<(), ()>(
+        Err(Error::Invalid("local timeout".into())),
+        Err(Error::Fatal("peer partial unmap".into())),
+    )
+    .unwrap_err();
+    assert!(err.is_partial_unmap(), "both() masked peer Fatal: {err}");
+
+    let err = mesh::both::<(), ()>(Err(partial()), Err(Error::Invalid("peer timeout".into())))
+        .unwrap_err();
+    assert!(
+        err.is_partial_unmap(),
+        "both() masked local PartialUnmap: {err}"
+    );
+
+    // 2. `crate::error::rollback_error` preserves `Error::Fatal` when primary or undo is fatal.
+    let fatal_rb = crate::error::rollback_error(true, "rollback also failed".into());
+    assert!(fatal_rb.is_partial_unmap());
+    let nonfatal_rb = crate::error::rollback_error(false, "non-fatal rollback".into());
+    assert!(!nonfatal_rb.is_partial_unmap());
+
+    // 3. `mesh::collect_replies` over real TCP peer links: Peer 1 returns a non-fatal error while
+    //    Peer 2 returns `MainProcessResponseError::fatal(...)` -> fatal MUST win.
+    let spawn_err_peer = |rank: u32, resp_err: MainProcessResponseError| -> Peer {
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let thread = std::thread::spawn(move || {
+            let mut channel = register(&address, rank, 1, LONG).unwrap();
+            let mut operated = Vec::new();
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        operated.push(operation);
+                        channel
+                            .deliver(&FromPeer {
+                                id,
+                                response: MainProcessResponse::failed_error(
+                                    resp_err.clone(),
+                                    &[],
+                                    0,
+                                ),
+                            })
+                            .unwrap();
+                    }
+                    MainProcessRequest::Close => return operated,
+                    other => panic!("unexpected peer request: {other:?}"),
+                }
+            }
+        });
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        ((vec![GroupId(0)], remote), thread)
+    };
+
+    let _ = over(
+        vec![
+            spawn_err_peer(
+                1,
+                MainProcessResponseError::non_fatal("peer 1 non-fatal quota refusal"),
+            ),
+            spawn_err_peer(
+                2,
+                MainProcessResponseError::fatal("peer 2 partial VMM unmap divergence"),
+            ),
+        ],
+        |binding| {
+            let err = binding
+                .release_step_pages()
+                .expect_err("peer 2 fatal error must surface");
+            assert!(
+                err.is_partial_unmap(),
+                "peer 1 non-fatal error must not mask peer 2 fatal PartialUnmap: {err}"
+            );
+        },
+    );
 }

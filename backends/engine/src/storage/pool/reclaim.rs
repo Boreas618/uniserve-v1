@@ -83,9 +83,10 @@ impl KvStorage {
         self.arena.commit_map_free(target, requested, planned)
     }
 
-    /// Clears in-flight VMM marker after a failed out-of-lock `MapFree`.
-    pub(crate) fn cancel_map_free(&mut self) {
-        self.arena.cancel_map_free();
+    /// Per-rank VMM serialization gate acquired outside `Mutex<KvStorage>` around every
+    /// multi-phase VMM transition so concurrent growth, reclaim, and switches serialize cleanly.
+    pub(crate) fn vmm_gate(&self) -> Arc<std::sync::Mutex<()>> {
+        self.arena.vmm_gate()
     }
 
     /// Atomically transfers ownership of all peer-owned handles mapped inside `region`'s
