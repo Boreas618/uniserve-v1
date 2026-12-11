@@ -140,11 +140,12 @@ impl Scheduler {
     /// while paused launch their answer now.
     pub(super) fn resume(&mut self) {
         if self.handoff.has_holders() {
-            self.handoff.holders_until = self
+            let ttl = self
                 .policy
                 .config
                 .lease
-                .map(|lease| self.clock.now() + lease);
+                .unwrap_or(super::serving::DEFAULT_FOLLOWER_TTL);
+            self.handoff.holders_until = Some(self.clock.now() + ttl);
         }
         self.lifecycle.paused = false;
         if let Some(drain) = self.lifecycle.draining.take() {

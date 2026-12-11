@@ -361,6 +361,21 @@ impl PendingImport {
         )
     }
 
+    /// Whether this streaming follower holder still has in-flight pool operations (`follow: true`
+    /// import, zero-copy `Pin` chunks, or queued `pending_follow` ranges) that must settle before
+    /// a continuation adopts its `OwnerId`.
+    pub(super) fn is_follow_in_flight(&self) -> bool {
+        match &self.phase {
+            ImportPhase::Following {
+                follow_active,
+                pinning_pending,
+                pending_follow,
+                ..
+            } => *follow_active || *pinning_pending > 0 || !pending_follow.is_empty(),
+            _ => false,
+        }
+    }
+
     pub(super) fn is_precopy_waiting(&self) -> bool {
         match &self.phase {
             ImportPhase::Following {
