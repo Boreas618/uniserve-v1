@@ -512,9 +512,15 @@ impl Pair {
         });
     }
 
-    /// The groups with moves waiting for a step to start them.
-    pub(super) fn moving_groups(&self) -> impl Iterator<Item = GroupId> + '_ {
-        self.moves.iter().map(|(group, ..)| *group)
+    /// The groups with non-deferred moves waiting for a step to start them.
+    pub(super) fn moving_groups<'a>(
+        &'a self,
+        mut defer: impl FnMut(&Completion) -> bool + 'a,
+    ) -> impl Iterator<Item = GroupId> + 'a {
+        self.moves
+            .iter()
+            .filter(move |(_, _, completion)| !defer(completion))
+            .map(|(group, ..)| *group)
     }
 
     /// Maximum keys per `Request::Store` so both the request and its `Completion::Copy` response
@@ -1624,6 +1630,14 @@ impl Pair {
     /// Whether any pool-initiated move is queued waiting to be mapped onto a worker group.
     pub(super) fn has_moves(&self) -> bool {
         !self.moves.is_empty()
+    }
+
+    /// Whether any non-deferred pool-initiated move is queued waiting to be mapped onto a worker
+    /// group.
+    pub(super) fn has_active_moves(&self, mut defer: impl FnMut(&Completion) -> bool) -> bool {
+        self.moves
+            .iter()
+            .any(|(_, _, completion)| !defer(completion))
     }
 
     /// Passes the executor the moves the pool asked for, in order, at most `budget` bytes of them
