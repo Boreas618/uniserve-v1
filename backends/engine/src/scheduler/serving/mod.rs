@@ -2379,45 +2379,76 @@ impl Scheduler {
             "the buffer pool did not attach an owner"
         );
         let home = self.group_index(group);
-        match self.handoff.imports.get(&owner).map(|entry| &entry.phase) {
-            Some(ImportPhase::Moving { migrate, .. }) => {
-                let id = migrate.request();
-                self.clear_entry_owner(id, owner);
-                self.fail_group_move(
-                    owner,
-                    format!(
-                        "the buffer pool could not attach the request to group {}: {completion:?}",
-                        group.0
-                    ),
-                );
-                return;
-            }
-            Some(ImportPhase::Following { .. }) => {
-                let _ = self.handoff.imports.remove(&owner);
-                self.unhold(home);
-                self.finish_precopy_if_ready();
-                return;
-            }
-            Some(ImportPhase::Returning { .. }) => {
-                if let Some(pending) = self.handoff.imports.remove(&owner)
-                    && let ImportPhase::Returning { token } = pending.phase
-                {
-                    if let Some(token) = token {
-                        self.count_import(None);
-                        self.release_adopted(owner);
-                        self.take(token.failed());
-                        self.perform();
-                        self.wake_short_imports();
-                        if !self.serving.has_pending_imports() {
-                            self.admit();
-                        }
-                    } else {
-                        self.unhold(home);
+        if let Some(pending) = self.handoff.imports.remove(&owner) {
+            match pending.phase {
+                ImportPhase::Moving { ref migrate, .. } => {
+                    let id = migrate.request();
+                    self.handoff.imports.insert(owner, pending);
+                    self.clear_entry_owner(id, owner);
+                    self.fail_group_move(
+                        owner,
+                        format!(
+                            "the buffer pool could not attach the request to group {}: {completion:?}",
+                            group.0
+                        ),
+                    );
+                }
+                ImportPhase::Following { .. } => {
+                    self.unhold(home);
+                    self.finish_precopy_if_ready();
+                }
+                ImportPhase::Seed { .. } => {
+                    self.unhold(home);
+                    self.advance_prefix_seed_after_attach_failure();
+                }
+                ImportPhase::Returning { token: None } => {
+                    self.unhold(home);
+                }
+                ImportPhase::Adopting { token, .. }
+                | ImportPhase::Returning { token: Some(token) } => {
+                    self.handoff.adopted.remove(&owner);
+                    self.handoff.adoptions_done.remove(&owner);
+                    self.handoff.in_place.remove(&owner);
+                    let id = token.request();
+                    self.clear_entry_owner(id, owner);
+                    self.refuse(
+                        id,
+                        format!(
+                            "the buffer pool could not attach the request to group {}: {completion:?}",
+                            group.0
+                        ),
+                    );
+                    self.take(token.failed());
+                    self.perform();
+                    if !self.serving.has_pending_imports() {
+                        self.admit();
                     }
                 }
-                return;
+                ImportPhase::Handoff { token, transfer } => {
+                    let dropped_transfer = transfer.submitted_at.is_some();
+                    self.handoff.adopted.remove(&owner);
+                    self.handoff.adoptions_done.remove(&owner);
+                    self.handoff.in_place.remove(&owner);
+                    let id = token.request();
+                    self.clear_entry_owner(id, owner);
+                    self.refuse(
+                        id,
+                        format!(
+                            "the buffer pool could not attach the request to group {}: {completion:?}",
+                            group.0
+                        ),
+                    );
+                    self.take(token.failed());
+                    self.perform();
+                    if dropped_transfer {
+                        self.wake_short_imports();
+                    }
+                    if !self.serving.has_pending_imports() {
+                        self.admit();
+                    }
+                }
             }
-            _ => {}
+            return;
         }
         if let Some(id) = self.request_of(owner) {
             self.clear_entry_owner(id, owner);

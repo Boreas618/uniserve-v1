@@ -713,9 +713,18 @@ impl HandoffState {
         })
     }
 
-    /// Finds the target-group owner of an active intra-engine move for `request`.
-    pub(super) fn move_owner_for_request(&self, request: RequestId) -> Option<OwnerId> {
+    /// Finds the active import entry in `imports` belonging to `request` across all
+    /// request-owned phases (`Adopting`, `Handoff`, `Returning { token: Some(_) }`, and `Moving`).
+    pub(super) fn request_import_owner(&self, request: RequestId) -> Option<OwnerId> {
         self.imports.values().find_map(|entry| match &entry.phase {
+            ImportPhase::Adopting { token, .. } | ImportPhase::Handoff { token, .. }
+                if token.request() == request =>
+            {
+                Some(entry.owner)
+            }
+            ImportPhase::Returning { token: Some(token) } if token.request() == request => {
+                Some(entry.owner)
+            }
             ImportPhase::Moving { migrate, .. } if migrate.request() == request => {
                 Some(entry.owner)
             }

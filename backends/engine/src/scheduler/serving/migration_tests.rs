@@ -1969,3 +1969,253 @@ fn attach_shortage_during_move_unwinds_held_without_doomed_detach() {
         "request must receive a clean terminal Event::Error on Attach failure"
     );
 }
+
+/// Regression for P1 (`Scheduler::attach_failed` across `Handoff`, `Adopting`, and
+/// `Returning { token: Some(_) }`): when `BufferPool` answers `Request::Attach` with `Shortage`
+/// or `Refused` for a continuation in any of these phases, the scheduler must clear the entry from
+/// `handoff.imports` (plus `adopted`/`adoptions_done`/`in_place`), settle `Serving` without
+/// computing on an unattached owner, unwind `groups[home].held` cleanly, and NEVER emit a doomed
+/// `Request::Detach`.
+#[test]
+fn attach_shortage_during_handoff_adopting_and_returning_clears_imports_and_held() {
+    let make_cont = |id: u64, endpoint: Option<String>, root: [u8; 32]| {
+        Request::Generation(Box::new(GenerationRequest {
+            request_id: RequestId(id),
+            prompt_token_ids: (100..133).collect(),
+            multimodal_inputs: Default::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint,
+                session: 99,
+                owner: 700 + id,
+                tokens: 32,
+                stored: 0,
+                root: Some(root),
+            }),
+            extras: Default::default(),
+            trace: 0,
+        }))
+    };
+
+    // 1. `ImportPhase::Handoff` (remote-endpoint lend, no in-place `Take`):
+    {
+        let mut fix = TwoGroupFixture::new_attention_only(Some(Duration::from_secs(30)));
+        let root = fix.sched.lend_root_for_test(0);
+        fix.sched.apply(Message::AddRequest(
+            make_cont(10, Some("10.0.0.2:9000".to_owned()), root),
+            std::num::NonZeroU32::new(64).expect("nonzero window"),
+            Vec::new(),
+        ));
+        fix.sched.step();
+        let reqs = fix.flush_stamped_for(GroupId(0));
+        let (attach_id, owner) = reqs
+            .iter()
+            .find_map(|(pid, req)| match req {
+                PoolRequest::Attach { owner, .. } => Some((*pid, *owner)),
+                _ => None,
+            })
+            .expect("Handoff continuation submits Request::Attach");
+        let import_id = reqs.iter().find_map(|(pid, req)| match req {
+            PoolRequest::Import { owner: o, .. } if *o == owner => Some(*pid),
+            _ => None,
+        });
+        assert!(matches!(
+            fix.sched.handoff.imports.get(&owner).map(|e| &e.phase),
+            Some(crate::scheduler::handoff::ImportPhase::Handoff { .. })
+        ));
+        assert_eq!(fix.sched.groups[0].held, 1);
+
+        fix.push_completion(
+            attach_id,
+            Completion::Shortage {
+                owner: Some(owner),
+                rollback_pages: Vec::new(),
+            },
+        );
+        if let Some(import_id) = import_id {
+            fix.push_completion(
+                import_id,
+                Completion::Refused {
+                    cause: Cause::Owner,
+                },
+            );
+        }
+        fix.sched.step();
+
+        let follow_up = fix.drain_pool_requests();
+        assert!(
+            !follow_up
+                .iter()
+                .any(|(_, req)| matches!(req, PoolRequest::Detach { owner: o, .. } if *o == owner)),
+            "failed Handoff Attach must never submit a doomed Detach: {follow_up:?}"
+        );
+        assert!(
+            fix.sched.handoff.imports.is_empty(),
+            "failed Handoff Attach must remove Handoff entry from handoff.imports"
+        );
+        assert!(!fix.sched.handoff.has_pending_transfers());
+        assert_eq!(fix.sched.groups[0].held, 0);
+        assert!(fix.drain_outputs().iter().any(|out| matches!(
+            out,
+            Output::Events(events)
+                if events.iter().any(|(id, e)| *id == RequestId(10) && matches!(e, Event::Error { .. }))
+        )));
+    }
+
+    // 2. `ImportPhase::Adopting` (same-pool lend, pipelined `Request::Take`):
+    {
+        let mut fix = TwoGroupFixture::new_attention_only(Some(Duration::from_secs(30)));
+        let root = fix.sched.lend_root_for_test(0);
+        fix.sched.apply(Message::AddRequest(
+            make_cont(11, None, root),
+            std::num::NonZeroU32::new(64).expect("nonzero window"),
+            Vec::new(),
+        ));
+        fix.sched.step();
+        let reqs = fix.flush_stamped_for(GroupId(0));
+        let (attach_id, owner) = reqs
+            .iter()
+            .find_map(|(pid, req)| match req {
+                PoolRequest::Attach { owner, .. } => Some((*pid, *owner)),
+                _ => None,
+            })
+            .expect("Adopting continuation submits Request::Attach");
+        let take_ids: Vec<_> = reqs
+            .iter()
+            .filter_map(|(pid, req)| match req {
+                PoolRequest::Take { owner: o, .. } if *o == owner => Some(*pid),
+                _ => None,
+            })
+            .collect();
+        assert!(!take_ids.is_empty());
+        assert!(matches!(
+            fix.sched.handoff.imports.get(&owner).map(|e| &e.phase),
+            Some(crate::scheduler::handoff::ImportPhase::Adopting { .. })
+        ));
+        assert_eq!(fix.sched.groups[0].held, 1);
+
+        fix.push_completion(attach_id, Completion::Refused { cause: Cause::Size });
+        for take_id in take_ids {
+            fix.push_completion(
+                take_id,
+                Completion::Refused {
+                    cause: Cause::Owner,
+                },
+            );
+        }
+        fix.sched.step();
+
+        let follow_up = fix.drain_pool_requests();
+        assert!(
+            !follow_up
+                .iter()
+                .any(|(_, req)| matches!(req, PoolRequest::Detach { owner: o, .. } if *o == owner)),
+            "failed Adopting Attach must never submit a doomed Detach: {follow_up:?}"
+        );
+        assert!(
+            fix.sched.handoff.imports.is_empty(),
+            "failed Adopting Attach must remove Adopting entry from handoff.imports"
+        );
+        assert!(fix.sched.handoff.adopted.is_empty());
+        assert!(fix.sched.handoff.adoptions_done.is_empty());
+        assert!(fix.sched.handoff.in_place.is_empty());
+        assert_eq!(fix.sched.groups[0].held, 0);
+        assert!(fix.drain_outputs().iter().any(|out| matches!(
+            out,
+            Output::Events(events)
+                if events.iter().any(|(id, e)| *id == RequestId(11) && matches!(e, Event::Error { .. }))
+        )));
+    }
+
+    // 3. `ImportPhase::Returning { token: Some(_) }` (unsubmitted `Handoff` transitioned to
+    // zero-page return before its `Request::Attach` reply arrived):
+    {
+        let mut fix = TwoGroupFixture::new_attention_only(Some(Duration::from_secs(30)));
+        let root = fix.sched.lend_root_for_test(0);
+        fix.sched.apply(Message::AddRequest(
+            make_cont(12, Some("10.0.0.2:9000".to_owned()), root),
+            std::num::NonZeroU32::new(64).expect("nonzero window"),
+            Vec::new(),
+        ));
+        fix.sched.step();
+        let reqs = fix.flush_stamped_for(GroupId(0));
+        let (attach_id, owner) = reqs
+            .iter()
+            .find_map(|(pid, req)| match req {
+                PoolRequest::Attach { owner, .. } => Some((*pid, *owner)),
+                _ => None,
+            })
+            .expect("continuation submits Request::Attach");
+        let import_id = reqs.iter().find_map(|(pid, req)| match req {
+            PoolRequest::Import { owner: o, .. } if *o == owner => Some(*pid),
+            _ => None,
+        });
+        // Transition the pending `Handoff` entry into `ImportPhase::Returning { token: Some(_) }`
+        // as `return_failed_handoff` does before `Attach` replies.
+        let pending = fix
+            .sched
+            .handoff
+            .imports
+            .remove(&owner)
+            .expect("Handoff entry exists");
+        let crate::scheduler::handoff::ImportPhase::Handoff { token, .. } = pending.phase else {
+            panic!("expected ImportPhase::Handoff");
+        };
+        fix.sched.handoff.imports.insert(
+            owner,
+            crate::scheduler::handoff::PendingImport {
+                owner: pending.owner,
+                home: pending.home,
+                lender: pending.lender,
+                held: pending.held,
+                phase: crate::scheduler::handoff::ImportPhase::Returning { token: Some(token) },
+            },
+        );
+
+        fix.push_completion(
+            attach_id,
+            Completion::Shortage {
+                owner: Some(owner),
+                rollback_pages: Vec::new(),
+            },
+        );
+        if let Some(import_id) = import_id {
+            fix.push_completion(
+                import_id,
+                Completion::Refused {
+                    cause: Cause::Owner,
+                },
+            );
+        }
+        fix.sched.step();
+
+        let follow_up = fix.drain_pool_requests();
+        assert!(
+            !follow_up.iter().any(|(_, req)| match req {
+                PoolRequest::Detach { owner: o, .. } | PoolRequest::Pin { owner: o, .. } => {
+                    *o == owner
+                }
+                PoolRequest::Grow { .. } => true,
+                _ => false,
+            }),
+            "failed Returning(Some) Attach must refuse cleanly without Detach/Grow/Pin: {follow_up:?}"
+        );
+        assert!(
+            fix.sched.handoff.imports.is_empty(),
+            "failed Returning(Some) Attach must remove Returning entry from handoff.imports"
+        );
+        assert_eq!(fix.sched.groups[0].held, 0);
+        assert!(fix.take_batches().is_empty());
+        assert!(fix.drain_outputs().iter().any(|out| matches!(
+            out,
+            Output::Events(events)
+                if events.iter().any(|(id, e)| *id == RequestId(12) && matches!(e, Event::Error { .. }))
+        )));
+    }
+}
