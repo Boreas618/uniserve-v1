@@ -72,11 +72,9 @@ impl Sides {
 /// How a change converges, as an apply carried it out.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Convergence {
-    /// The target is the current configuration.
+    /// The change converged immediately without starting an update or daemon exec: either the
+    /// target matched the current configuration or every changed option took effect in place.
     Unchanged,
-    /// The replicas took the options that changed in place: at their engines' next step, or
-    /// from the daemon's next request on.
-    InPlace,
     /// The daemon's own options change: the daemon executes its image again serving `config`,
     /// the current configuration with the target's daemon options, and the next image applies
     /// the change again for the rest: the daemon changes before what it updates.

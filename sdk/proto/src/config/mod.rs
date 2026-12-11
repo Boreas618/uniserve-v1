@@ -24,6 +24,8 @@ pub use device::{
     DEFAULT_SANITIZER_TOLERANCE, DEFAULT_WATCHDOG_TIMEOUT, DeviceConfig, DeviceKind, GraphOptions,
     Kernels, MoeConfig, Package, PeakMemory, RankDevice, SanitizerConfig, WorkerConfig,
 };
+#[cfg(test)]
+pub(crate) use engine::sample_engine;
 pub use engine::{
     BuildPart, DEFAULT_MAX_BATCH, DEFAULT_MAX_NUM_BATCHED_TOKENS, DEFAULT_MAX_RUNNING_REQUESTS,
     DEFAULT_SCHEDULE_FUEL, Describing, Description, EngineArgs, EngineConfig, Layout, ModelConfig,

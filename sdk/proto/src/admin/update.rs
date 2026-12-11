@@ -1,52 +1,10 @@
-//! An update as its `log` events of source `update` report it: its phase, its form, what its
+//! An update as its `log` events of source `update` report it: its stage, its form, what its
 //! trial read and why it did not stand, and the update options it reports with it.
 
+pub use hlse_core::updater::Stage;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::process::FaultKind;
-
-/// Where an update is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Phase {
-    /// The new is made ready beside the old; serving is untouched.
-    Preparing,
-    /// Service moves at a boundary: to the new, or back to the kept side.
-    Switching,
-    /// The new serves and the old is kept.
-    Trial,
-    /// The new serves and the kept side is released.
-    Committed,
-    /// The kept side serves again and the new is released.
-    RolledBack,
-    /// The new was never ready: nothing changed.
-    Abandoned,
-}
-
-impl Phase {
-    /// The phase as the update's `log` events name it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Preparing => "preparing",
-            Self::Switching => "switching",
-            Self::Trial => "trial",
-            Self::Committed => "committed",
-            Self::RolledBack => "rolled_back",
-            Self::Abandoned => "abandoned",
-        }
-    }
-
-    /// Whether the update ended: nothing more moves it.
-    pub fn ended(self) -> bool {
-        matches!(self, Self::Committed | Self::RolledBack | Self::Abandoned)
-    }
-}
-
-impl std::fmt::Display for Phase {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.name())
-    }
-}
 
 /// The form of an update, as its report names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +47,7 @@ pub struct UpdateReport {
     pub change: ChangeForm,
     /// The update's number: the revision of the change that started it.
     pub update: u64,
-    pub phase: Phase,
+    pub phase: Stage,
     /// The epoch the update's side executes in.
     pub epoch: u64,
     /// Whether the update is rolling back or rolled back.
@@ -540,6 +498,27 @@ mod tests {
             },
         ] {
             assert_eq!(Failure::of_report(&acknowledged), None);
+        }
+    }
+
+    /// Core `Stage` preserves exact snake_case wire JSON and `Display` strings on `UpdateReport`.
+    #[test]
+    fn stage_preserves_snake_case_wire_encoding() {
+        for (stage, wire) in [
+            (Stage::Preparing, "preparing"),
+            (Stage::Switching, "switching"),
+            (Stage::Trial, "trial"),
+            (Stage::Committed, "committed"),
+            (Stage::RolledBack, "rolled_back"),
+            (Stage::Abandoned, "abandoned"),
+        ] {
+            assert_eq!(stage.to_string(), wire);
+            assert_eq!(serde_json::to_value(stage).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<Stage>(serde_json::Value::String(wire.to_owned()))
+                    .unwrap(),
+                stage
+            );
         }
     }
 }

@@ -288,10 +288,11 @@ async fn serving(directory: &std::path::Path) -> Leader {
     leader.replicas()[0].set_control(Arc::new(control));
     leader.epochs().record(
         1,
-        crate::epoch::EpochRecord {
-            config: crate::config::engine_config(&config).unwrap(),
+        EpochStatus {
+            epoch: 1,
+            engine_config: crate::config::engine_config(&config).unwrap(),
             previous: None,
-            status: proto::admin::EpochState::Serving,
+            status: hlse_core::updater::EpochStatus::Serving,
             generation: Some(1),
         },
     );
@@ -329,7 +330,7 @@ async fn an_unchanged_package_converges_unchanged() {
     });
     let moved = apply(&leader, fewer).await;
     assert!(
-        !matches!(moved, Ok(Convergence::Unchanged | Convergence::InPlace)),
+        !matches!(moved, Ok(Convergence::Unchanged)),
         "a change of the slot count is an epoch: {moved:?}"
     );
 }
@@ -352,7 +353,7 @@ async fn an_epoch_change_beside_a_busy_operations_thread_keeps_the_serving_engin
         .await
         .expect("the change ends");
     assert!(
-        !matches!(moved, Ok(Convergence::Unchanged | Convergence::InPlace)),
+        !matches!(moved, Ok(Convergence::Unchanged)),
         "a change of the slot count is an epoch: {moved:?}"
     );
 
@@ -376,7 +377,7 @@ async fn engines_of_another_build_than_the_daemons_image_are_an_epoch() {
     let leader = serving(directory.path()).await;
     let epochs = leader.epochs();
     let (serving, mut record) = epochs.serving().unwrap();
-    record.config.executable = "1.0.0+0123456789abcdef".to_owned();
+    record.engine_config.executable = "1.0.0+0123456789abcdef".to_owned();
     epochs.record(serving.number(), record);
 
     let current = changed(&leader, |_| {});
@@ -386,7 +387,7 @@ async fn engines_of_another_build_than_the_daemons_image_are_an_epoch() {
     );
     let applied = apply(&leader, current).await;
     assert!(
-        !matches!(applied, Ok(Convergence::Unchanged | Convergence::InPlace)),
+        !matches!(applied, Ok(Convergence::Unchanged)),
         "engines of another build are an epoch: {applied:?}"
     );
 }
@@ -409,15 +410,16 @@ async fn the_committed_serving_epoch_is_published_on_its_worlds_hosts() {
     )
     .unwrap();
     let engine_config = crate::config::engine_config(&config).unwrap();
-    let record = |status| crate::epoch::EpochRecord {
-        config: engine_config.clone(),
+    let record = |epoch, status| EpochStatus {
+        epoch,
+        engine_config: engine_config.clone(),
         previous: None,
         status,
         generation: Some(1),
     };
     let epochs = leader.epochs();
-    epochs.record(1, record(proto::admin::EpochState::Serving));
-    epochs.record(2, record(proto::admin::EpochState::Trial));
+    epochs.record(1, record(1, hlse_core::updater::EpochStatus::Serving));
+    epochs.record(2, record(2, hlse_core::updater::EpochStatus::Trial));
     let served = move |epoch| proto::config::EngineArgs {
         epoch,
         ..proto::config::EngineArgs::new(engine_config.clone())
@@ -521,10 +523,11 @@ async fn an_abandoned_program_update_restores_a_build_that_landed_after_it() {
     }
     let recorded = leader.epochs().record(
         1,
-        crate::epoch::EpochRecord {
-            config: serving.clone(),
+        EpochStatus {
+            epoch: 1,
+            engine_config: serving.clone(),
             previous: None,
-            status: proto::admin::EpochState::Serving,
+            status: hlse_core::updater::EpochStatus::Serving,
             generation: Some(1),
         },
     );
@@ -542,7 +545,7 @@ async fn an_abandoned_program_update_restores_a_build_that_landed_after_it() {
         1,
     );
     let number = 2;
-    let update = Update::program(
+    let update = update::program(
         number,
         target.clone(),
         recorded,
@@ -573,7 +576,7 @@ async fn an_abandoned_program_update_restores_a_build_that_landed_after_it() {
         proto::admin::FailureKind::Decision,
         "the command that submitted the change ended".to_owned(),
     ));
-    assert_eq!(updates.phase_of(number), Some(Phase::Abandoned));
+    assert_eq!(updates.phase_of(number), Some(Stage::Abandoned));
 
     // The build lands: the engine executes the target's program, which the update restores.
     engine.answers.send(true).unwrap();
@@ -589,7 +592,7 @@ async fn an_abandoned_program_update_restores_a_build_that_landed_after_it() {
     })
     .await;
     assert!(ended.is_ok(), "the update ends once the restore was taken");
-    assert_eq!(updates.phase_of(number), Some(Phase::Abandoned));
+    assert_eq!(updates.phase_of(number), Some(Stage::Abandoned));
     leader.shutdown().await.unwrap();
 }
 
@@ -1097,10 +1100,11 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
     let serving = Epoch::of(options.clone()).expect("the configuration resolves");
     let recorded = epochs.record(
         1,
-        crate::epoch::EpochRecord {
-            config: serving.engine.clone(),
+        EpochStatus {
+            epoch: 1,
+            engine_config: serving.engine.clone(),
             previous: None,
-            status: proto::admin::EpochState::Serving,
+            status: hlse_core::updater::EpochStatus::Serving,
             generation: Some(1),
         },
     );
@@ -1168,6 +1172,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
         ..Default::default()
     });
     let mut record = epochs.get(1).expect("the serving record");
+    record.epoch = 2;
     record.generation = None;
     let nodes = vec![Node::new(
         host.clone(),
@@ -1181,25 +1186,23 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
         target.engine.layout(),
         1,
     )];
-    let switch = EpochSwitch {
-        epoch: 2,
-        record,
-        launches: vec![(launch.clone(), Vec::new())],
-        recompute: false,
-        complete: false,
-        share: core::WHOLE,
-        relaunch: false,
-        target_layouts: vec![target.engine.layout()],
-        bystanders: Vec::new(),
-    };
-    let update = Update::epoch(
-        1,
+    let launches = vec![(launch.clone(), Vec::new())];
+    let target_layouts = vec![target.engine.layout()];
+    let plan = update::epoch_plan(
+        &record,
+        &launches,
+        &target_layouts,
+        &[],
+        (false, false, core::WHOLE, false),
+    );
+    let update = update::epoch(
+        (1, recorded, "engine".to_owned()),
         target,
-        recorded,
-        "engine".to_owned(),
         nodes,
-        switch,
         Duration::ZERO,
+        plan,
+        record,
+        launches,
     );
     updater.apply(update).expect("no update is in flight");
 
@@ -1246,7 +1249,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
         if let Some(promote) = promote.take_if(|_| {
             updater
                 .phase_of(1)
-                .is_some_and(|phase| phase != Phase::Preparing)
+                .is_some_and(|phase| phase != Stage::Preparing)
         }) {
             let _ = promote.send(());
         }
@@ -1259,7 +1262,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
     }
     assert_eq!(
         updater.phase_of(1),
-        Some(Phase::Committed),
+        Some(Stage::Committed),
         "the update committed"
     );
 
@@ -1430,10 +1433,11 @@ async fn run_generation_trial_rollback_scenario(
     let serving = Epoch::of(options.clone()).expect("the configuration resolves");
     let recorded = epochs.record(
         1,
-        crate::epoch::EpochRecord {
-            config: serving.engine.clone(),
+        EpochStatus {
+            epoch: 1,
+            engine_config: serving.engine.clone(),
             previous: None,
-            status: proto::admin::EpochState::Serving,
+            status: hlse_core::updater::EpochStatus::Serving,
             generation: Some(1),
         },
     );
@@ -1539,7 +1543,7 @@ async fn run_generation_trial_rollback_scenario(
         Some(Event::TextToken { .. })
     ));
 
-    // Start a generation update with a long trial and drive it into `Phase::Trial`.
+    // Start a generation update with a long trial and drive it into `Stage::Trial`.
     let mut target = serving.clone();
     target.engine.builtins.digest = "next-gen".to_owned();
     let node = Node::new(
@@ -1555,7 +1559,7 @@ async fn run_generation_trial_rollback_scenario(
         1,
     );
     let number = 1;
-    let update = Update::generation(
+    let update = update::generation(
         number,
         target.clone(),
         recorded,
@@ -1612,7 +1616,7 @@ async fn run_generation_trial_rollback_scenario(
             "follow_generation did not finish"
         );
     }
-    assert_eq!(updater.phase_of(number), Some(Phase::RolledBack));
+    assert_eq!(updater.phase_of(number), Some(Stage::RolledBack));
     assert_eq!(leader.wal().active_trial(), None);
 
     // Send post-rollback continuation tokens + clean finish on both streams.
@@ -2192,7 +2196,7 @@ fn spawn_swap_replica_with(
     }
 }
 
-async fn run_program_swap(leader: &Leader, number: u64, digest: &str, launches: &[u64]) -> Phase {
+async fn run_program_swap(leader: &Leader, number: u64, digest: &str, launches: &[u64]) -> Stage {
     let config = leader.serving_config();
     let serving = crate::config::engine_config(&config).unwrap();
     for replica in leader.replicas() {
@@ -2200,10 +2204,11 @@ async fn run_program_swap(leader: &Leader, number: u64, digest: &str, launches: 
     }
     let recorded = leader.epochs().record(
         1,
-        crate::epoch::EpochRecord {
-            config: serving,
+        EpochStatus {
+            epoch: 1,
+            engine_config: serving,
             previous: None,
-            status: proto::admin::EpochState::Serving,
+            status: hlse_core::updater::EpochStatus::Serving,
             generation: Some(1),
         },
     );
@@ -2224,7 +2229,7 @@ async fn run_program_swap(leader: &Leader, number: u64, digest: &str, launches: 
             )
         })
         .collect();
-    let update = Update::program(
+    let update = update::program(
         number,
         target.clone(),
         recorded,
@@ -2324,7 +2329,7 @@ async fn program_swap_commit_reevaluates_live_pd_topologies_and_clears_stale_dec
     // 1. Unified DP4 -> 2P2D (`S6`): replicas 0, 1 become P (handoff); replicas 2, 3 become D
     //    (keep).
     let phase = run_program_swap(&leader, 2, "2p2d", &launches).await;
-    assert_eq!(phase, Phase::Committed);
+    assert_eq!(phase, Stage::Committed);
 
     assert_eq!(
         replicas[0]
@@ -2373,7 +2378,7 @@ async fn program_swap_commit_reevaluates_live_pd_topologies_and_clears_stale_dec
 
     *next_policy.lock().unwrap() = Some(SwapRoutePolicy::PdSplit { prefills: 3 });
     let phase2 = run_program_swap(&leader, 3, "3p1d", &launches).await;
-    assert_eq!(phase2, Phase::Committed);
+    assert_eq!(phase2, Stage::Committed);
 
     // Replica 2 flipped D -> P so its active decode 1200 gets `handoff`; Replica 3 stays D (`keep`).
     let (mut r0_handoff, r0_keep) = replicas[0]
@@ -2474,7 +2479,7 @@ async fn program_swap_commit_reevaluates_live_pd_topologies_and_clears_stale_dec
     *next_policy.lock().unwrap() = Some(SwapRoutePolicy::PdSplit { prefills: 1 });
     assert_eq!(
         run_program_swap(&leader, 4, "1p3d", &launches).await,
-        Phase::Committed
+        Stage::Committed
     );
     for replica in &replicas {
         let _ = replica
@@ -2495,7 +2500,7 @@ async fn program_swap_commit_reevaluates_live_pd_topologies_and_clears_stale_dec
     *next_policy.lock().unwrap() = Some(SwapRoutePolicy::PdSplit { prefills: 2 });
     assert_eq!(
         run_program_swap(&leader, 5, "s1-2p2d", &launches).await,
-        Phase::Committed
+        Stage::Committed
     );
     let _ = replicas[0]
         .set_transfers
@@ -2613,7 +2618,7 @@ async fn program_swap_reverse_flip_clears_stale_decode_and_keeps_in_flight_reque
     assert!(transfer);
 
     let phase = run_program_swap(&leader, 2, "unified", &launches).await;
-    assert_eq!(phase, Phase::Committed);
+    assert_eq!(phase, Stage::Committed);
 
     assert_eq!(
         replicas[1]
@@ -2676,7 +2681,7 @@ async fn program_swap_custom_extras_schedule_routes_held_and_updates_transfer() 
         .unwrap();
 
     let phase = run_program_swap(&leader, 2, "custom-extras", &launches).await;
-    assert_eq!(phase, Phase::Committed);
+    assert_eq!(phase, Stage::Committed);
 
     let (handoff, keep) = replicas[0]
         .set_transfers
@@ -2707,7 +2712,7 @@ async fn program_swap_rollback_never_sends_set_transfer_or_clears_decode() {
     })));
     let launches = [41, 42];
     // Replica 0 succeeds on build/swap, then Replica 1 refuses ApplyProgram -> triggers full
-    // `Phase::RolledBack` with restore of Replica 0.
+    // `Stage::RolledBack` with restore of Replica 0.
     let replicas = [
         spawn_swap_replica(
             launches[0],
@@ -2738,7 +2743,7 @@ async fn program_swap_rollback_never_sends_set_transfer_or_clears_decode() {
         .unwrap();
 
     let phase = run_program_swap(&leader, 2, "failed-swap", &launches).await;
-    assert_eq!(phase, Phase::RolledBack);
+    assert_eq!(phase, Stage::RolledBack);
 
     assert!(
         replicas[0].held_routes.try_recv().is_err() && replicas[1].held_routes.try_recv().is_err(),
@@ -2886,7 +2891,7 @@ async fn program_swap_skips_route_held_and_set_transfer_on_older_engine_interfac
     )
     .await
     .expect("swap_programs over legacy engines must complete without hanging");
-    assert_eq!(phase, Phase::Committed);
+    assert_eq!(phase, Stage::Committed);
     assert!(
         replicas[0].held_routes.try_recv().is_err() && replicas[1].held_routes.try_recv().is_err(),
         "version-44 engine must never receive Route(held=Some)"
@@ -2956,7 +2961,7 @@ async fn program_swap_in_flight_submit_routed_closes_toctou_window() {
     // Commit `Unified -> 1P1D` while `submit_routed` is in flight: `swap_programs` advances
     // `program_epoch` to 1 and snapshots empty `Wal`.
     let phase = run_program_swap(&leader, 2, "toctou-1p1d", &launches).await;
-    assert_eq!(phase, Phase::Committed);
+    assert_eq!(phase, Stage::Committed);
     assert!(
         replicas[0].set_transfers.try_recv().is_err(),
         "swap_programs saw 0 active WAL entries before Accepted arrived"
@@ -3052,7 +3057,7 @@ async fn program_swap_back_to_back_aborts_stale_route_and_never_reorders_set_tra
     // `keep`) to completion.
     *next_policy.lock().unwrap() = Some(SwapRoutePolicy::Unified);
     let phase2 = run_program_swap(&leader, 3, "swap2-unified", &launches).await;
-    assert_eq!(phase2, Phase::Committed);
+    assert_eq!(phase2, Stage::Committed);
     assert_eq!(
         replicas[0]
             .set_transfers
@@ -3065,7 +3070,7 @@ async fn program_swap_back_to_back_aborts_stale_route_and_never_reorders_set_tra
     // Swap #1 must see `program_epoch` advanced and abort without sending any stale `SetTransfer`.
     route1_release_tx.send(()).unwrap();
     let phase1 = swap1_task.await.unwrap();
-    assert_eq!(phase1, Phase::Committed);
+    assert_eq!(phase1, Stage::Committed);
     assert!(
         replicas[0].set_transfers.try_recv().is_err(),
         "stale Swap #1 must NOT emit SetTransfer(handoff) after Swap #2 committed"
@@ -3121,7 +3126,7 @@ async fn program_swap_syncs_wal_transfer_for_drain_continuation_and_checkpoint()
 
     assert_eq!(
         run_program_swap(&leader1, 2, "drain-unified", &launches1).await,
-        Phase::Committed
+        Stage::Committed
     );
     assert_eq!(
         replicas1[0]
@@ -3237,7 +3242,7 @@ async fn program_swap_syncs_wal_transfer_for_drain_continuation_and_checkpoint()
 
     assert_eq!(
         run_program_swap(&leader2, 2, "drain-1p1d", &launches2).await,
-        Phase::Committed
+        Stage::Committed
     );
     let (mut h_ids, k_ids) = replicas2[0]
         .set_transfers
@@ -3416,7 +3421,7 @@ async fn program_swap_migrate_reevaluation_preserves_recv_cancel_safety() {
     // Commit `Unified -> 1P1D` while `migrate()` is awaiting Replica 0's `Accepted`.
     assert_eq!(
         run_program_swap(&leader, 2, "migrate-cancel-1p1d", &launches).await,
-        Phase::Committed
+        Stage::Committed
     );
     assert!(
         replicas[0].set_transfers.try_recv().is_err(),
@@ -3573,7 +3578,7 @@ async fn program_swap_pipelines_live_decode_handoffs_one_per_link_and_cancels_on
     // `11_001` and `11_002` decoding normally on Replica 0 without freezing together.
     assert_eq!(
         run_program_swap(&leader, 2, "paced-1p1d", &launches).await,
-        Phase::Committed
+        Stage::Committed
     );
     assert_eq!(
         replicas[0]
@@ -3649,7 +3654,7 @@ async fn program_swap_pipelines_live_decode_handoffs_one_per_link_and_cancels_on
     *next_policy.lock().unwrap() = Some(SwapRoutePolicy::Unified);
     assert_eq!(
         run_program_swap(&leader, 3, "paced-back-to-unified", &launches).await,
-        Phase::Committed
+        Stage::Committed
     );
     let (r0_handoff, mut r0_keep) = replicas[0]
         .set_transfers
@@ -3731,7 +3736,7 @@ async fn program_swap_set_transfer_rpc_failure_reverts_wal_and_aborts_failed_sou
 
     assert_eq!(
         run_program_swap(&leader, 2, "fail-set-transfer-1p1d", &launches).await,
-        Phase::Committed
+        Stage::Committed
     );
     // Wave 0 attempts `SetTransfer(handoff: [15_000])` ONCE and fails.
     assert_eq!(
@@ -3873,7 +3878,7 @@ devices = [0, 1, 2, 3]
 }
 
 /// Applies a live `Epoch` update (number `1`) to `updater` so `updater.phase_of(1)` is
-/// `Some(Phase::Preparing)` while `EpochFollow::join_targets` runs.
+/// `Some(Stage::Preparing)` while `EpochFollow::join_targets` runs.
 fn apply_preparing_epoch_update(
     updater: &crate::updates::Updater,
     epochs: &crate::epoch::Epochs,
@@ -3884,10 +3889,11 @@ fn apply_preparing_epoch_update(
     let serving = Epoch::of(options.clone()).expect("serving config resolves");
     let recorded = epochs.record(
         1,
-        crate::epoch::EpochRecord {
-            config: serving.engine.clone(),
+        EpochStatus {
+            epoch: 1,
+            engine_config: serving.engine.clone(),
             previous: None,
-            status: proto::admin::EpochState::Serving,
+            status: hlse_core::updater::EpochStatus::Serving,
             generation: Some(1),
         },
     );
@@ -3899,6 +3905,7 @@ fn apply_preparing_epoch_update(
         kernels: proto::config::Kernels::new(),
     });
     let mut record = epochs.get(1).expect("serving record");
+    record.epoch = 2;
     record.generation = None;
     let nodes = vec![Node::new(
         host.to_owned(),
@@ -3912,32 +3919,29 @@ fn apply_preparing_epoch_update(
         target.engine.layout(),
         1,
     )];
-    let launches = targets
+    let launches: Vec<_> = targets
         .iter()
         .map(|(launch, _)| (launch.clone(), Vec::new()))
         .collect();
-    let switch = EpochSwitch {
-        epoch: 2,
+    let target_layouts = vec![target.engine.layout(); targets.len()];
+    let plan = update::epoch_plan(
+        &record,
+        &launches,
+        &target_layouts,
+        &[],
+        (false, false, core::WHOLE, false),
+    );
+    let update = update::epoch(
+        (1, recorded, "engine".to_owned()),
+        target,
+        nodes,
+        Duration::ZERO,
+        plan,
         record,
         launches,
-        recompute: false,
-        complete: false,
-        share: core::WHOLE,
-        relaunch: false,
-        target_layouts: vec![target.engine.layout(); targets.len()],
-        bystanders: Vec::new(),
-    };
-    let update = Update::epoch(
-        1,
-        target,
-        recorded,
-        "engine".to_owned(),
-        nodes,
-        switch,
-        Duration::ZERO,
     );
     updater.apply(update).expect("update 1 applies");
-    assert_eq!(updater.phase_of(1), Some(Phase::Preparing));
+    assert_eq!(updater.phase_of(1), Some(Stage::Preparing));
 }
 
 /// Reproduces `HANDOFF.md:210-217` on the daemon side (`follow.rs::join_targets` +
@@ -4296,4 +4300,298 @@ async fn join_targets_succeeds_across_join_timeout_when_engine_reports_starting_
     let _ = done_tx.send(());
     target_thread.join().unwrap();
     leader.shutdown().await.unwrap();
+}
+
+/// Regression test for `EpochFollow::relaunch_previous_replica`:
+/// When `Drain` command delivery to a previous-epoch engine fails before rollback, core records
+/// that launch in `u.unserved` and stops it. On a subsequent rollback whose previous-epoch
+/// relaunch fails, the follower must still settle the replica on its first attempt rather than
+/// mistaking the earlier `u.unserved` entry for an already-settled relaunch:
+/// - for a non-`Incorrect` rollback (`Decision`), core keeps the target (`kept == true`) and the
+///   replica stays routed to the target engine instead of being blackholed;
+/// - for an `Incorrect` rollback (`NonFiniteLogits`), core rejects the target (`kept == false`)
+///   and the replica triggers `relaunch_lost()` recovery instead of staying stranded.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_rollback_relaunch_after_drain_command_failure_settles_kept_and_unkept_replicas() {
+    const BUILD: &str = "2.0.0+target";
+
+    for (failure, expect_kept) in [
+        (
+            proto::admin::Failure::new(
+                proto::admin::FailureKind::Decision,
+                "operator rollback".to_owned(),
+            ),
+            true,
+        ),
+        (
+            proto::admin::Failure::new(
+                proto::admin::FailureKind::NonFiniteLogits,
+                "non-finite logits on target".to_owned(),
+            ),
+            false,
+        ),
+    ] {
+        let mut options = crate::test_support::default_config();
+        options.checkpoint.model = Some("test-model".to_owned());
+        options.checkpoint.served_model_name = Some(crate::test_support::SERVED_MODEL.to_owned());
+        let host = crate::config::leader_host(&options);
+
+        let epochs = Arc::new(crate::epoch::Epochs::default());
+        let (mut engines, link) =
+            crate::test_support::Engines::link(testkit::process::Refusals::default());
+        let processes = crate::supervision::processes::Processes::new(
+            Arc::clone(&epochs),
+            "deployment".to_owned(),
+            link,
+            crate::test_support::recorder(),
+        );
+        let updater = Arc::new(crate::updates::Updater::new(Arc::clone(&epochs), processes));
+        let serving = Epoch::of(options.clone()).expect("serving config resolves");
+        let recorded = epochs.record(
+            1,
+            EpochStatus {
+                epoch: 1,
+                engine_config: serving.engine.clone(),
+                previous: None,
+                status: hlse_core::updater::EpochStatus::Serving,
+                generation: Some(1),
+            },
+        );
+        updater.adopt_records(Vec::new());
+
+        let (daemon_end, _engine_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = service::Connection::new(daemon_end).unwrap();
+        let writer = reader.writer().unwrap();
+        let predecessor = EngineClient::new(
+            reader,
+            writer,
+            1,
+            crate::engine::client::EngineInfo::try_from(wire_info()).expect("info"),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::test_support::unsupervised(PREDECESSOR),
+        )
+        .expect("predecessor client")
+        .on_host(&host);
+
+        let leader = Leader::new_optional(
+            vec![Some(Arc::new(predecessor))],
+            &options,
+            crate::config::ModelKind::Chat,
+            Arc::new(Observer::new(observe_span(&options))),
+            crate::test_support::recorder(),
+            Arc::clone(&updater),
+            Arc::clone(&epochs),
+        )
+        .expect("leader");
+
+        // `EpochTarget.control` points to an unlistening process socket so `relaunch_previous`
+        // fails fast, while `replica`'s own control points to a live fake supervision server so
+        // we can observe whether `replica.relaunch_lost()` invoked recovery.
+        let follow_dir = tempfile::tempdir().unwrap();
+        let follow_control = Arc::new(
+            EngineControl::new(
+                &follow_dir.path().join("requests.sock"),
+                service::Endpoint::unix(follow_dir.path().join("unlistening.sock")).to_string(),
+                host.clone(),
+                "deployment".to_owned(),
+            )
+            .unwrap(),
+        );
+        let recovery_dir = tempfile::tempdir().unwrap();
+        let recovery_supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+        let recovery_control = Arc::new(
+            EngineControl::new(
+                &recovery_dir.path().join("requests.sock"),
+                recovery_supervision.endpoint.to_string(),
+                host.clone(),
+                "deployment".to_owned(),
+            )
+            .unwrap(),
+        );
+        let replica = Arc::clone(&leader.replicas()[0]);
+        replica.set_control(recovery_control);
+        replica.set_served(proto::config::EngineArgs::new(serving.engine.clone()));
+
+        let mut target = serving.clone();
+        target.engine.package = Some(proto::config::Package {
+            directory: "/deployment".to_owned(),
+            digest: "next".to_owned(),
+            kernels: proto::config::Kernels::new(),
+        });
+        let mut launch = proto::config::EngineArgs::new(target.engine.clone());
+        launch.epoch = 2;
+        launch.host = host.clone();
+        launch.engine = SUCCESSOR;
+        launch.predecessor = Some(proto::request::wire::Predecessor {
+            epoch: 1,
+            ..Default::default()
+        });
+        let mut record = epochs.get(1).expect("serving record");
+        record.epoch = 2;
+        record.generation = None;
+        let nodes = vec![Node::new(
+            host.clone(),
+            0,
+            PREDECESSOR,
+            PREDECESSOR,
+            vec![proto::process::Scope {
+                group: "model".to_owned(),
+                rank: 0,
+            }],
+            target.engine.layout(),
+            1,
+        )];
+        let launches = vec![(launch.clone(), Vec::new())];
+        let target_layouts = vec![target.engine.layout()];
+        let plan = update::epoch_plan(
+            &record,
+            &launches,
+            &target_layouts,
+            &[],
+            (false, false, core::WHOLE, false),
+        );
+        let update = update::epoch(
+            (1, recorded, "engine".to_owned()),
+            target,
+            nodes,
+            Duration::from_secs(3600),
+            plan,
+            record,
+            launches,
+        );
+        // Pre-record `PREDECESSOR` under a mismatched host via the normal process start event so
+        // `Processes::command` rejects `Drain` delivery to `PREDECESSOR` on `host`
+        // (`command.undelivered`), triggering the exact core path in `answers.rs` that writes
+        // `PREDECESSOR` into `u.unserved` and stops it into `previous_exited` before rollback.
+        engines.start_controlled_at("stale-host", PREDECESSOR, BUILD, Some(1));
+        updater.advance();
+        updater.apply(update).expect("update applies");
+
+        let (promote, promoted) = std::sync::mpsc::channel();
+        let requests = follow_dir.path().join("requests.sock");
+        std::thread::spawn(move || target_engine(requests, SUCCESSOR, promoted));
+
+        let epoch_target = EpochTarget {
+            control: follow_control,
+            targets: vec![(launch, vec![(host.clone(), SUCCESSOR)])],
+            moved: vec![0],
+            config: Box::new(options.clone()),
+            epoch: 2,
+            keep: false,
+            raised_fractions: Vec::new(),
+        };
+        let (registry, first, follower, update_options) = (
+            Arc::clone(&leader.replicas),
+            Arc::clone(&replica),
+            Arc::clone(&updater),
+            options.service.update.clone(),
+        );
+        let mut following = tokio::spawn(async move {
+            Box::pin(registry.follow_epoch(&first, &follower, 1, &update_options, epoch_target))
+                .await;
+        });
+
+        // Drive until `SUCCESSOR` is serving (routed onto replica 0), `Drain` command delivery to
+        // `PREDECESSOR` has failed into `snap.unserved`, and the resulting `Stop(PREDECESSOR)` has
+        // settled (proving `PREDECESSOR` exited into `previous_exited`).
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut promote = Some(promote);
+        loop {
+            tokio::task::block_in_place(|| engines.run(&updater, BUILD));
+            if let Some(promote) = promote.take_if(|_| {
+                updater
+                    .phase_of(1)
+                    .is_some_and(|phase| phase != Stage::Preparing)
+            }) {
+                let _ = promote.send(());
+            }
+            let unserved_populated = updater.snapshot_of(1).is_some_and(|snap| {
+                snap.unserved
+                    .iter()
+                    .any(|(launch, _)| *launch == PREDECESSOR)
+            });
+            let target_routed = replica
+                .client()
+                .is_some_and(|client| client.engine() == Some(SUCCESSOR));
+            if unserved_populated
+                && target_routed
+                && !updater.awaits_replies()
+                && engines.stops().contains(&Some(PREDECESSOR))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "update did not populate unserved + route target (phase={:?}, stops={:?})",
+                updater.phase_of(1),
+                engines.stops()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pre_rollback_snap = updater.snapshot_of(1).expect("active update snapshot");
+        assert!(
+            pre_rollback_snap
+                .unserved
+                .iter()
+                .any(|(launch, _)| *launch == PREDECESSOR),
+            "failed Drain delivery must populate unserved before rollback: {:?}",
+            pre_rollback_snap.unserved
+        );
+
+        // Now the stopped previous engine exits on `host`, placing index 0 into
+        // `t.previous_exited` while `u.unserved` still carries the earlier failed-`Drain` entry.
+        engines.exit(&host, PREDECESSOR, "signal: 9");
+        tokio::task::block_in_place(|| engines.run(&updater, BUILD));
+
+        // Roll back the active update and drive `follow_epoch` to completion.
+        updater.rollback(failure).expect("rollback update");
+        loop {
+            tokio::task::block_in_place(|| engines.run(&updater, BUILD));
+            if let Ok(done) = tokio::time::timeout(Duration::from_millis(20), &mut following).await
+            {
+                done.expect("follow_epoch completed");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "follow_epoch did not finish rollback (phase={:?})",
+                updater.phase_of(1)
+            );
+        }
+        assert_eq!(updater.phase_of(1), Some(Stage::RolledBack));
+
+        if expect_kept {
+            let final_snap = updater.snapshot_of(1).expect("ended snapshot");
+            assert!(
+                final_snap
+                    .on_target
+                    .iter()
+                    .any(|(launch, _)| *launch == PREDECESSOR),
+                "core must keep PREDECESSOR on target after failed Decision rollback relaunch: pre={pre_rollback_snap:#?}\nfinal={final_snap:#?}"
+            );
+            let routed = replica
+                .client()
+                .expect("kept target must remain routed when relaunch fails after Drain failure");
+            assert_eq!(routed.engine(), Some(SUCCESSOR));
+            assert!(
+                recovery_supervision.spawns().is_empty(),
+                "kept replica must not invoke relaunch_lost recovery"
+            );
+        } else {
+            assert!(
+                replica.client().is_none(),
+                "unkept replica must not stay routed to an incorrect target"
+            );
+            while recovery_supervision.spawns().is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "unkept replica must invoke relaunch_lost recovery after failed relaunch"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        leader.begin_stopping();
+        drop(leader);
+    }
 }

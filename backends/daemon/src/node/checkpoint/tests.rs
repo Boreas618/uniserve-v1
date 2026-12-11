@@ -162,12 +162,12 @@ async fn a_job_survives_the_daemons_exec() {
 
 #[test]
 fn an_update_report_crosses_the_checkpoint() {
-    use proto::admin::{ChangeForm, Phase, UpdateReport};
+    use proto::admin::{ChangeForm, Stage, UpdateReport};
 
     let report = UpdateReport {
         change: ChangeForm::Epoch,
         update: 3,
-        phase: Phase::Trial,
+        phase: Stage::Trial,
         epoch: 2,
         rollback: false,
         switch_ms: Some(1_234),
@@ -207,9 +207,9 @@ fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() 
         (&options, &served),
     )
     .expect("the configuration resolves");
-    assert_eq!(record.config.executable, earlier);
+    assert_eq!(record.engine_config.executable, earlier);
     assert_eq!(process.build, earlier);
-    assert_eq!(record.status, proto::admin::EpochState::Serving);
+    assert_eq!(record.status, hlse_core::updater::EpochStatus::Serving);
     assert_eq!(record.generation, None);
     assert_eq!(process.generation, 12);
     assert_eq!(process.pid, Some(4321));
@@ -262,6 +262,25 @@ fn format_v7_rejects_v6_switchover_and_missing_previous_build() {
         serde_json::from_value::<PreviousSnapshot>(value).is_err(),
         "PreviousSnapshot without required build tag must be rejected"
     );
+}
+
+#[test]
+fn next_roundtrips_directly_through_msgpack() {
+    for next in [
+        Next::Serve,
+        Next::Converge(Change {
+            revision: 7,
+            force: true,
+        }),
+        Next::Apply(Submitted {
+            address: "/tmp/pkg".to_owned(),
+            force: false,
+        }),
+    ] {
+        let encoded = service::msgpack::encode(&next).expect("Next encodes");
+        let decoded: Next = service::msgpack::decode(&encoded).expect("Next decodes");
+        assert_eq!(decoded, next);
+    }
 }
 
 #[tokio::test]
@@ -419,7 +438,7 @@ fn switchover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() 
         stated: Vec<String>,
         api_key: Option<String>,
         revisions: crate::package::revision::ExportedRevisions,
-        replicas: Vec<SwitchoverReplica>,
+        replicas: Vec<ReplicaSnapshot>,
         adapters: std::collections::BTreeMap<String, Adapter>,
         admissions_paused: bool,
         jobs: Vec<JobSnapshot>,
@@ -477,7 +496,7 @@ fn checkpoint_and_switchover_preserve_all_four_policy_interfaces() {
     ];
 
     // 1. Cross-host leader switchover (`SwitchoverPayload`).
-    let mut config = Config::default();
+    let mut config = crate::test_support::default_config();
     config.checkpoint.model = Some("org/model".to_owned());
     config.placement.hosts = vec!["10.0.0.2".to_owned()];
     config.engine.mem_fraction_static = Some(0.7);

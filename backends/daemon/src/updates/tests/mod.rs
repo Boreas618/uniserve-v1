@@ -6,19 +6,33 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use proto::admin::{EpochState, Failure, FailureKind, Phase};
+use hlse_core::updater::{EpochStatus as CoreEpochStatus, UpdateSpec};
+use proto::admin::{EpochStatus, Failure, FailureKind, Stage};
 use proto::process::{self, command};
 use proto::report::SchedulerStats;
 use testkit::process::Refusals;
 
-use crate::epoch::{Epoch, EpochId, EpochRecord, Epochs};
+use crate::epoch::{Epoch, EpochId, Epochs};
 use crate::supervision::processes::Processes;
 use crate::test_support::{Engines, Seen};
 use crate::updates::change::{Serving, Sides};
 use crate::updates::observe::Observer;
 use crate::updates::observe::{Trial, TrialBaseline};
-use crate::updates::update::{EpochSwitch, Node, Recovery, Update};
+use crate::updates::update::{self, ActivePayload, Node};
 use crate::updates::{Transition, Updater};
+
+/// Mutable test fixture for assembling an epoch update plan before passing it to
+/// [`update::epoch_plan`] and [`update::epoch`].
+struct SwitchFixture {
+    record: EpochStatus,
+    launches: Vec<(proto::config::EngineArgs, Vec<u64>)>,
+    recompute: bool,
+    complete: bool,
+    share: u32,
+    relaunch: bool,
+    target_layouts: Vec<proto::config::Layout>,
+    bystanders: Vec<Node>,
+}
 
 /// A trial long enough that no test reaches its end, so only a decision ends it.
 const LONG: Duration = Duration::from_secs(3600);
@@ -74,10 +88,11 @@ impl Deployment {
             Epoch::of(crate::test_support::default_config()).expect("the configuration resolves");
         let recorded = epochs.record(
             SERVING,
-            EpochRecord {
-                config: serving.engine.clone(),
+            EpochStatus {
+                epoch: SERVING,
+                engine_config: serving.engine.clone(),
                 previous: None,
-                status: EpochState::Serving,
+                status: CoreEpochStatus::Serving,
                 generation: Some(1),
             },
         );
@@ -136,7 +151,7 @@ impl Deployment {
     /// Moves `switch`'s targets to another layout than the serving engines' (another slot
     /// count): their regions are their own, so the serving engines give their memory back as
     /// they drain and the targets grow into it.
-    fn across_layouts(&self, switch: &mut EpochSwitch) {
+    fn across_layouts(&self, switch: &mut SwitchFixture) {
         for (launch, _) in &mut switch.launches {
             launch.engine_config.max_running_requests = launch
                 .engine_config
@@ -152,9 +167,14 @@ impl Deployment {
     }
 
     /// A generation update numbered `number` over `engines` serving engines.
-    fn generation(&mut self, number: u64, engines: usize, trial: Duration) -> Update {
+    fn generation(
+        &mut self,
+        number: u64,
+        engines: usize,
+        trial: Duration,
+    ) -> (UpdateSpec, ActivePayload) {
         let nodes = self.nodes(engines);
-        Update::generation(
+        update::generation(
             number,
             self.target.clone(),
             self.recorded,
@@ -166,14 +186,19 @@ impl Deployment {
 
     /// An epoch update numbered `number` from the one serving engine to one
     /// target engine on the same node, which rolls back on a lost target.
-    fn epoch(&self, number: u64, trial: Duration) -> Update {
+    fn epoch(&self, number: u64, trial: Duration) -> (UpdateSpec, ActivePayload) {
         self.epoch_losing(number, trial, false)
     }
 
     /// [`Self::epoch`] whose plan starts a target lost once the switch began
-    /// again in its place when `relaunch` (`EpochSwitch::relaunch`, what the
+    /// again in its place when `relaunch` (`EpochPlan::relaunch`, what the
     /// serving controllers state of a lost target).
-    fn epoch_losing(&self, number: u64, trial: Duration, relaunch: bool) -> Update {
+    fn epoch_losing(
+        &self,
+        number: u64,
+        trial: Duration,
+        relaunch: bool,
+    ) -> (UpdateSpec, ActivePayload) {
         let mut switch = self.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
         switch.relaunch = relaunch;
         let nodes = vec![Node::new(
@@ -190,8 +215,9 @@ impl Deployment {
 
     /// The epoch form's target: epoch [`TARGET`], started from `launches`,
     /// with the default drain and the layout unchanged.
-    fn switch(&self, launches: Vec<(proto::config::EngineArgs, Vec<u64>)>) -> EpochSwitch {
+    fn switch(&self, launches: Vec<(proto::config::EngineArgs, Vec<u64>)>) -> SwitchFixture {
         let mut record = self.epochs.get(SERVING).expect("the serving record");
+        record.epoch = TARGET;
         record.generation = None;
         let launches = launches
             .into_iter()
@@ -200,8 +226,7 @@ impl Deployment {
                 (launch, inherit)
             })
             .collect();
-        EpochSwitch {
-            epoch: TARGET,
+        SwitchFixture {
             record,
             launches,
             recompute: false,
@@ -219,17 +244,29 @@ impl Deployment {
         &self,
         number: u64,
         nodes: Vec<Node>,
-        switch: EpochSwitch,
+        switch: SwitchFixture,
         trial: Duration,
-    ) -> Update {
-        Update::epoch(
-            number,
+    ) -> (UpdateSpec, ActivePayload) {
+        let plan = update::epoch_plan(
+            &switch.record,
+            &switch.launches,
+            &switch.target_layouts,
+            &switch.bystanders,
+            (
+                switch.recompute,
+                switch.complete,
+                switch.share,
+                switch.relaunch,
+            ),
+        );
+        update::epoch(
+            (number, self.recorded, "engine".to_owned()),
             self.target.clone(),
-            self.recorded,
-            "engine".to_owned(),
             nodes,
-            switch,
             trial,
+            plan,
+            switch.record,
+            switch.launches,
         )
     }
 
@@ -286,7 +323,7 @@ impl Deployment {
         serving: Vec<Serving>,
         targets: Vec<proto::config::EngineArgs>,
         complete: bool,
-    ) -> Update {
+    ) -> (UpdateSpec, ActivePayload) {
         let sides = Sides::of(serving, targets);
         let mut switch = self.switch(Vec::new());
         switch.complete = complete;
@@ -315,7 +352,7 @@ impl Deployment {
 
     /// Applies `update` and runs it as far as the fakes take it; returns the update as it
     /// stood when it started, as the admin API serializes it.
-    fn apply(&mut self, update: Update) -> serde_json::Value {
+    fn apply(&mut self, update: (UpdateSpec, ActivePayload)) -> serde_json::Value {
         let report = self.updater.apply(update).expect("no update is in flight");
         self.run();
         serde_json::to_value(report).expect("a report serializes")
@@ -397,7 +434,7 @@ impl Deployment {
     }
 
     /// The record of epoch `epoch`.
-    fn record(&self, epoch: u64) -> EpochRecord {
+    fn record(&self, epoch: u64) -> EpochStatus {
         self.epochs.get(epoch).expect("the epoch's record")
     }
 }
@@ -490,8 +527,8 @@ fn a_generation_update_serves_on_trial_and_a_commit_keeps_it() {
 
     // On trial the record names the new modules and keeps the previous ones.
     let record = deployment.record(SERVING);
-    assert_eq!(record.status, EpochState::Trial);
-    assert_eq!(record.config, deployment.target.engine);
+    assert_eq!(record.status, CoreEpochStatus::Trial);
+    assert_eq!(record.engine_config, deployment.target.engine);
     assert_eq!(record.previous, Some(deployment.serving.engine.clone()));
 
     assert!(deployment.updater.commit().is_some());
@@ -502,8 +539,8 @@ fn a_generation_update_serves_on_trial_and_a_commit_keeps_it() {
         ["prepare", "switch", "commit"]
     );
     let record = deployment.record(SERVING);
-    assert_eq!(record.status, EpochState::Serving);
-    assert_eq!(record.config, deployment.target.engine);
+    assert_eq!(record.status, CoreEpochStatus::Serving);
+    assert_eq!(record.engine_config, deployment.target.engine);
     assert_eq!(record.previous, None);
     assert_eq!(deployment.updater.in_flight(), None);
     assert_eq!(deployment.status()["phase"], "committed");
@@ -531,7 +568,7 @@ fn a_generation_update_converges_once_every_engine_released_what_it_kept() {
         names(&deployment.engines.received(SECOND)),
         ["prepare", "switch", "commit"]
     );
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Committed)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Committed)));
     let mut settled = Box::pin(deployment.updater.settled(1));
     let mut waiting = Box::pin(deployment.updater.committed_ended());
     assert!(
@@ -548,7 +585,7 @@ fn a_generation_update_converges_once_every_engine_released_what_it_kept() {
     }
     deployment.engines.run(&deployment.updater, BUILD);
     assert_eq!(deployment.updater.in_flight(), None);
-    assert_eq!(settled.now_or_never(), Some(Some(Phase::Committed)));
+    assert_eq!(settled.now_or_never(), Some(Some(Stage::Committed)));
     assert!(matches!(waiting.now_or_never(), Some(Ok(()))));
 
     // The next update prepares on both engines.
@@ -570,7 +607,7 @@ fn an_engine_that_exits_during_its_commit_is_awaited_no_more() {
     deployment.engines.engine(SECOND).withhold();
     deployment.updater.commit().expect("an update is on trial");
     deployment.run();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Committed)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Committed)));
 
     deployment.engines.exit(HOST, SECOND, "signal: 9 (SIGKILL)");
     deployment.run();
@@ -590,7 +627,7 @@ fn an_updates_end_stays_known_after_many_later_ends() {
         .rollback(decision("the target responds worse"))
         .expect("an update is on trial");
     deployment.run();
-    assert_eq!(deployment.updater.phase_of(1), Some(Phase::RolledBack));
+    assert_eq!(deployment.updater.phase_of(1), Some(Stage::RolledBack));
 
     for number in 2..=18 {
         let update = deployment.generation(number, 1, LONG);
@@ -606,7 +643,7 @@ fn an_updates_end_stays_known_after_many_later_ends() {
             "update {number} ended"
         );
     }
-    assert_eq!(deployment.updater.phase_of(1), Some(Phase::RolledBack));
+    assert_eq!(deployment.updater.phase_of(1), Some(Stage::RolledBack));
 }
 
 /// A preparation that fails abandons the update: nothing that serves
@@ -624,8 +661,8 @@ fn a_failed_preparation_abandons_the_update_and_nothing_changed() {
     assert_eq!(deployment.entered(), ["preparing", "abandoned"]);
     assert_eq!(deployment.engines.engine(PREVIOUS).generation(), 1);
     let record = deployment.record(SERVING);
-    assert_eq!(record.status, EpochState::Serving);
-    assert_eq!(record.config, deployment.serving.engine);
+    assert_eq!(record.status, CoreEpochStatus::Serving);
+    assert_eq!(record.engine_config, deployment.serving.engine);
     let status = deployment.status();
     assert_eq!(status["phase"], "abandoned");
     assert_eq!(status["failure"]["kind"], "prepare_failed");
@@ -694,10 +731,10 @@ fn every_engine_acknowledges_before_the_phase_moves() {
         });
     deployment.engines.report(PREVIOUS, prepared[0].clone());
     deployment.updater.advance();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Preparing)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Preparing)));
 
     deployment.run();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Trial)));
     assert_eq!(
         names(&deployment.engines.received(SECOND)),
         ["prepare", "switch"]
@@ -766,8 +803,8 @@ fn a_fault_on_trial_rolls_a_generation_update_back() {
         "the engine rolled back by itself"
     );
     let record = deployment.record(SERVING);
-    assert_eq!(record.status, EpochState::Serving);
-    assert_eq!(record.config, deployment.serving.engine);
+    assert_eq!(record.status, CoreEpochStatus::Serving);
+    assert_eq!(record.engine_config, deployment.serving.engine);
     assert_eq!(record.previous, None);
     let mark = deployment
         .updater
@@ -818,7 +855,7 @@ fn a_rollback_by_decision_returns_to_the_kept_generation() {
         .updater
         .rollback(decision("the responses got worse"))
         .expect("an update is on trial");
-    assert_eq!(report.phase, Phase::Switching);
+    assert_eq!(report.phase, Stage::Switching);
     assert!(report.rollback);
     deployment.run();
 
@@ -860,7 +897,7 @@ fn a_trial_commits_at_its_end() {
     let update = deployment.generation(2, 1, LONG);
     deployment.apply(update);
     deployment.updater.conclude(2);
-    assert_eq!(deployment.updater.in_flight(), Some((2, Phase::Trial)));
+    assert_eq!(deployment.updater.in_flight(), Some((2, Stage::Trial)));
     assert!(deployment.updater.ends(2).is_some());
 }
 
@@ -889,11 +926,11 @@ fn one_update_is_in_flight_and_an_early_commit_is_kept() {
     );
     // The slot is free again, and the update's follower still reads how
     // it ended once another is in flight.
-    assert_eq!(deployment.updater.phase_of(1), Some(Phase::Committed));
+    assert_eq!(deployment.updater.phase_of(1), Some(Stage::Committed));
     let third = deployment.generation(3, 1, LONG);
     assert!(deployment.updater.apply(third).is_ok());
-    assert_eq!(deployment.updater.phase_of(1), Some(Phase::Committed));
-    assert_eq!(deployment.updater.phase_of(3), Some(Phase::Preparing));
+    assert_eq!(deployment.updater.phase_of(1), Some(Stage::Committed));
+    assert_eq!(deployment.updater.phase_of(3), Some(Stage::Preparing));
     assert_eq!(deployment.updater.phase_of(2), None, "it never ran");
 }
 
@@ -909,7 +946,10 @@ fn an_engine_lost_on_trial_rolls_the_record_back() {
     deployment.run();
     assert_eq!(deployment.status()["phase"], "rolled_back");
     assert_eq!(deployment.status()["failure"]["kind"], "process_exit");
-    assert_eq!(deployment.record(SERVING).config, deployment.serving.engine);
+    assert_eq!(
+        deployment.record(SERVING).engine_config,
+        deployment.serving.engine
+    );
 }
 
 // --- the epoch form -----------------------------------------------------------------------------
@@ -987,7 +1027,7 @@ fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
     deployment.engines.start_spawned(BUILD);
     deployment.engines.engine(SPAWNED).withhold();
     deployment.run();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
     assert_eq!(names(&deployment.engines.received(SPAWNED)), ["promote"]);
     assert!(deployment.engines.received(PREVIOUS).is_empty());
     assert_eq!(*deployment.epochs.served().borrow(), 0);
@@ -1015,9 +1055,9 @@ fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
 
     // Trial: the drained previous epoch stays parked, so a rollback can promote it.
     assert_eq!(deployment.entered(), ["preparing", "switching", "trial"]);
-    assert_eq!(deployment.record(TARGET).status, EpochState::Trial);
+    assert_eq!(deployment.record(TARGET).status, CoreEpochStatus::Trial);
     assert_eq!(deployment.record(TARGET).generation, Some(1));
-    assert_eq!(deployment.record(TARGET).config.executable, BUILD);
+    assert_eq!(deployment.record(TARGET).engine_config.executable, BUILD);
     assert!(deployment.engines.stops().is_empty());
     assert_eq!(
         deployment.engines.engine(PREVIOUS).lifecycle(),
@@ -1031,7 +1071,7 @@ fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
     assert!(deployment.updater.commit().is_some());
     deployment.run();
     assert_eq!(deployment.entered(), ["committed"]);
-    assert_eq!(deployment.record(TARGET).status, EpochState::Serving);
+    assert_eq!(deployment.record(TARGET).status, CoreEpochStatus::Serving);
     assert_eq!(deployment.stopped(), vec![Some(PREVIOUS)]);
     let retiring = deployment
         .engines
@@ -1332,7 +1372,7 @@ fn a_rollback_grows_the_previous_epoch_into_what_the_targets_release_freed() {
     deployment.engines.engine(PREVIOUS).withhold();
     let update = deployment.epoch(1, LONG);
     deployment.apply(update);
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
     deployment
         .updater
         .rollback(decision("the target responds worse"))
@@ -1403,7 +1443,7 @@ fn a_relaunch_that_ends_the_rollback_grows_the_engine_it_started() {
     deployment.run();
     deployment.engines.exit(HOST, SPAWNED, "signal: 9");
     deployment.run();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
 
     deployment.relaunch(PREVIOUS, Ok(RELAUNCHED));
     // The target was proven ended as it exited: the rollback ends once its storage is retired.
@@ -1443,7 +1483,7 @@ fn the_next_update_grows_the_serving_epoch_into_what_a_dropped_epochs_release_fr
     let mut launch = target_launch(HOST, 0, NEXT_SPAWNED);
     launch.epoch = NEXT;
     let mut switch = deployment.switch(vec![(launch, Vec::new())]);
-    switch.epoch = NEXT;
+    switch.record.epoch = NEXT;
     let nodes = deployment.nodes(1);
     let update = deployment.epoch_over(2, nodes, switch, LONG);
     deployment
@@ -1451,7 +1491,7 @@ fn the_next_update_grows_the_serving_epoch_into_what_a_dropped_epochs_release_fr
         .apply(update)
         .expect("no update is in flight");
     deployment.settle();
-    assert_eq!(deployment.updater.in_flight(), Some((2, Phase::Preparing)));
+    assert_eq!(deployment.updater.in_flight(), Some((2, Stage::Preparing)));
     let timeline = deployment.engines.timeline();
     assert!(seen_at(&timeline, retiring(HOST, TARGET)) < seen_at(&timeline, grow_to(PREVIOUS)));
     deployment.run();
@@ -1505,26 +1545,24 @@ const RECOVERED: u64 = 12;
 #[test]
 fn a_recovery_records_and_publishes_its_epoch_from_the_updaters_outputs() {
     let mut deployment = Deployment::new(Refusals::default());
-    let record = EpochRecord {
-        config: deployment.target.engine.clone(),
+    let record = EpochStatus {
+        epoch: TARGET,
+        engine_config: deployment.target.engine.clone(),
         previous: None,
-        status: EpochState::Preparing,
+        status: CoreEpochStatus::Preparing,
         generation: None,
     };
-    let update = Update::recovery(
+    let update = update::recovery(
         4,
         deployment.target.clone(),
         SERVING,
         "engine".to_owned(),
-        Recovery {
-            epoch: TARGET,
-            record,
-            replicas: vec![(0, HOST.to_owned()), (1, OTHER.to_owned())],
-            hosts: vec![HOST.to_owned()],
-        },
+        record,
+        vec![(0, HOST.to_owned()), (1, OTHER.to_owned())],
+        vec![HOST.to_owned()],
     );
     deployment.apply(update);
-    assert_eq!(deployment.record(TARGET).status, EpochState::Preparing);
+    assert_eq!(deployment.record(TARGET).status, CoreEpochStatus::Preparing);
     assert!(deployment.engines.publications().is_empty());
 
     let restarts = deployment.updater.restarts();
@@ -1544,7 +1582,7 @@ fn a_recovery_records_and_publishes_its_epoch_from_the_updaters_outputs() {
         .done(|now_ns| second.failed("no device is free".to_owned(), now_ns));
     deployment.run();
 
-    assert_eq!(deployment.record(TARGET).status, EpochState::Serving);
+    assert_eq!(deployment.record(TARGET).status, CoreEpochStatus::Serving);
     let row = deployment
         .epochs
         .processes()
@@ -1780,10 +1818,11 @@ fn switching_a_program_marks_stale_probed_gauges_while_keeping_counters_and_new_
         Epoch::of(crate::test_support::default_config()).expect("the configuration resolves");
     epochs.record(
         SERVING,
-        EpochRecord {
-            config: serving.engine.clone(),
+        EpochStatus {
+            epoch: SERVING,
+            engine_config: serving.engine.clone(),
             previous: None,
-            status: EpochState::Serving,
+            status: CoreEpochStatus::Serving,
             generation: Some(1),
         },
     );
@@ -1833,7 +1872,7 @@ fn switching_a_program_marks_stale_probed_gauges_while_keeping_counters_and_new_
         serving.engine.layout(),
         SERVING,
     )];
-    let update = Update::program(
+    let update = update::program(
         1,
         serving,
         epochs.recorded(SERVING).expect("serving epoch id"),
@@ -1874,4 +1913,83 @@ fn switching_a_program_marks_stale_probed_gauges_while_keeping_counters_and_new_
         }],
     );
     assert_eq!(exposed("prefill_groups"), Some(2.0));
+}
+
+/// The unified leader request queue preserves FIFO ordering across variants, wakes subscribers via
+/// `watch_requests`, and selectively drains matching variants while keeping others intact;
+/// `snapshot_of` and `trial_began` expose the core machine's exact state both while active and
+/// after termination.
+#[test]
+fn unified_request_queue_and_snapshot_accessors_reflect_core_state() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let mut watch = deployment.updater.watch_requests();
+    let seq0 = *watch.borrow_and_update();
+
+    let record = EpochStatus {
+        epoch: TARGET,
+        engine_config: deployment.target.engine.clone(),
+        previous: None,
+        status: CoreEpochStatus::Preparing,
+        generation: None,
+    };
+    let update = update::recovery(
+        7,
+        deployment.target.clone(),
+        SERVING,
+        "engine".to_owned(),
+        record,
+        vec![(0, HOST.to_owned()), (1, OTHER.to_owned())],
+        vec![HOST.to_owned()],
+    );
+    deployment
+        .updater
+        .apply(update)
+        .expect("recovery update applies");
+    assert!(
+        *watch.borrow_and_update() > seq0,
+        "enqueueing leader requests must advance the unified request watch"
+    );
+
+    // Draining a non-matching variant leaves the queued restarts untouched and in FIFO order.
+    assert!(deployment.updater.relaunches().is_empty());
+    assert!(deployment.updater.hold_sanitizers().is_empty());
+    let first_only = deployment.updater.take_requests(|request| match request {
+        crate::updates::LeaderRequest::Restart(restart) if restart.replica() == 0 => Ok(restart),
+        other => Err(other),
+    });
+    assert_eq!(first_only.len(), 1);
+    assert_eq!(first_only[0].replica(), 0);
+    let remaining = deployment.updater.restarts();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].replica(), 1);
+
+    // Active snapshot is readable before completion, and retained after completion.
+    let active = deployment
+        .updater
+        .snapshot_of(7)
+        .expect("active recovery snapshot");
+    assert_eq!(active.number, 7);
+    assert!(active.recovery);
+    assert!(!deployment.updater.trial_began(7));
+
+    deployment.engines.start_controlled(HOST, RECOVERED, BUILD);
+    deployment
+        .updater
+        .restarted(first_only.into_iter().next().unwrap(), RECOVERED, Some(3));
+    deployment.updater.done(|now_ns| {
+        remaining
+            .into_iter()
+            .next()
+            .unwrap()
+            .failed("no device".to_owned(), now_ns)
+    });
+    deployment.run();
+
+    let ended = deployment
+        .updater
+        .snapshot_of(7)
+        .expect("ended recovery snapshot");
+    assert_eq!(ended.stage, Stage::Committed);
+    assert_eq!(ended.unserved.len(), 1);
+    assert!(!deployment.updater.trial_began(7));
 }

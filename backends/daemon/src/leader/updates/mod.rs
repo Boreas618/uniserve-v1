@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use proto::admin::{InFlight, Phase};
+use proto::admin::{EpochStatus, InFlight, Stage};
 use proto::config::EngineConfig;
 use proto::reload::{Effect, Effects, Reload as _};
 use tokio::sync::watch;
@@ -47,7 +47,7 @@ use crate::updates::interference::{InterferenceBaseline, control as throttle_con
 use crate::updates::observe::{
     Observer, Trial, TrialBaseline, controller_options, span as observe_span,
 };
-use crate::updates::update::{EpochSwitch, Node, Recovery, Update};
+use crate::updates::update::{self, Node};
 use hlse_core::updater as core;
 
 /// Whether `path` is a step-effect option the daemon applies itself, rather than one the
@@ -316,8 +316,9 @@ async fn swap_programs(
     built: Built,
 ) {
     let mut phases = updates.watch();
+    let mut requests = updates.watch_requests();
     loop {
-        let wanted = updates.program_wanted();
+        requests.borrow_and_update();
         let serving = replicas.list();
         for program in updates.programs(|program| of_update(&serving, program)) {
             let (serving, updater) = (replicas.list(), Arc::clone(&updates));
@@ -333,7 +334,7 @@ async fn swap_programs(
         // is no longer active (or went on as a generation's) it asks nothing more, and the
         // programs its end asked of the standbys were taken above.
         if !updates.swaps_program(number) {
-            if updates.phase_of(number) == Some(Phase::Committed) {
+            if updates.phase_of(number) == Some(Stage::Committed) {
                 let epoch = replicas.advance_program_epoch();
                 let active = wal.clear_decodes_and_snapshot_active();
                 replicas.reevaluate_transfers(epoch, &wal, active).await;
@@ -341,7 +342,11 @@ async fn swap_programs(
             return;
         }
         tokio::select! {
-            () = wanted => {}
+            changed = requests.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
             changed = phases.changed() => {
                 if changed.is_err() {
                     return;
@@ -688,7 +693,7 @@ impl Leader {
             ))
             .await?
             {
-                return Ok(Convergence::InPlace);
+                return Ok(Convergence::Unchanged);
             }
         }
         let effects = Effects::of(&changes);
@@ -706,14 +711,15 @@ impl Leader {
                 .apply_in_place(target, stated, checkpoints, revision)
                 .await;
         };
-        let form =
-            if effects.has(Effect::Epoch) || record.config.executable != next.engine.executable {
-                Effect::Epoch
-            } else if takes_generation(&changes) || graphs_move(&record.config, &next.engine) {
-                Effect::Generation
-            } else {
-                return Box::pin(self.apply_in_place(target, stated, checkpoints, revision)).await;
-            };
+        let form = if effects.has(Effect::Epoch)
+            || record.engine_config.executable != next.engine.executable
+        {
+            Effect::Epoch
+        } else if takes_generation(&changes) || graphs_move(&record.engine_config, &next.engine) {
+            Effect::Generation
+        } else {
+            return Box::pin(self.apply_in_place(target, stated, checkpoints, revision)).await;
+        };
         if !force && let Some(mark) = self.updates.unavailable(&next) {
             return Err(UpdateError::Refused(format!(
                 "the configuration was rolled back from epoch {} ({}); apply it again with force",
@@ -751,7 +757,7 @@ impl Leader {
             {
                 return Ok(applied);
             }
-            let program = modules_alone(&changes, &record.config, &next.engine);
+            let program = modules_alone(&changes, &record.engine_config, &next.engine);
             // A generation switches every request of an engine at once: no part of the new
             // requests stays on the previous generation, so a part share cannot be served.
             if !program && share_thousandths(options.share) != core::WHOLE {
@@ -769,9 +775,9 @@ impl Leader {
     /// Whether the serving epoch's engines run another build than the engines this daemon's
     /// image starts (`builder::sysroot::engine_build`).
     pub(crate) fn runs_other_build(&self) -> bool {
-        self.epochs
-            .serving()
-            .is_some_and(|(_, record)| record.config.executable != builder::sysroot::engine_build())
+        self.epochs.serving().is_some_and(|(_, record)| {
+            record.engine_config.executable != builder::sysroot::engine_build()
+        })
     }
 
     /// The per-replica path of a change that starts no update.
@@ -783,7 +789,6 @@ impl Leader {
         revision: u64,
     ) -> Result<Convergence, UpdateError> {
         let current = self.replicas()[0].config();
-        let mut changed = false;
         for replica in self.replicas() {
             match Box::pin(replica.apply(target.clone(), stated.clone(), checkpoints, revision))
                 .await?
@@ -791,7 +796,6 @@ impl Leader {
                 applied @ (Convergence::Daemon { .. } | Convergence::Update(_)) => {
                     return Ok(applied);
                 }
-                Convergence::InPlace => changed = true,
                 Convergence::Unchanged => {}
             }
         }
@@ -805,11 +809,7 @@ impl Leader {
         if target.controls.adapters != current.controls.adapters {
             self.hold_adapters(&target.controls.adapters).await?;
         }
-        Ok(if changed {
-            Convergence::InPlace
-        } else {
-            Convergence::Unchanged
-        })
+        Ok(Convergence::Unchanged)
     }
 
     /// Recovers the replicas whose engines are gone onto `target` as update `number`, in its
@@ -1034,26 +1034,30 @@ impl Leader {
         let closed = starts.len();
         let mut next = deployment(target)?;
         placed.apply(&mut next.engine);
-        let recovery = Recovery {
+        let record = EpochStatus {
             epoch: target_epoch,
-            record: crate::epoch::EpochRecord {
-                config: next.engine.clone(),
-                previous: None,
-                status: proto::admin::EpochState::Preparing,
-                generation: None,
-            },
-            replicas: starts
-                .iter()
-                .map(|(ordinal, (_, args))| (*ordinal, args.host.clone()))
-                .collect(),
-            hosts: starts_hosts,
+            engine_config: next.engine.clone(),
+            previous: None,
+            status: core::EpochStatus::Preparing,
+            generation: None,
         };
+        let recovery_replicas: Vec<(u64, String)> = starts
+            .iter()
+            .map(|(ordinal, (_, args))| (*ordinal, args.host.clone()))
+            .collect();
         let serving = self.epochs.serving().map_or(0, |(epoch, _)| epoch.number());
         let group = crate::engine::control::ENGINE_GROUP.to_owned();
-        self.updates
-            .apply(Update::recovery(number, next, serving, group, recovery))?;
+        self.updates.apply(update::recovery(
+            number,
+            next,
+            serving,
+            group,
+            record,
+            recovery_replicas,
+            starts_hosts,
+        ))?;
         let report = Box::pin(self.restart_replicas(number, target, starts)).await?;
-        if report.phase != Phase::Committed {
+        if report.phase != Stage::Committed {
             let reason = report.failure.map_or_else(
                 || "the recovery did not commit".to_owned(),
                 |failure| failure.reason,
@@ -1110,8 +1114,9 @@ impl Leader {
         mut starts: BTreeMap<u64, (Arc<Replica>, proto::config::EngineArgs)>,
     ) -> Result<proto::admin::UpdateReport, UpdateError> {
         let mut phases = self.updates.watch();
+        let mut requests = self.updates.watch_requests();
         loop {
-            let wanted = self.updates.restart_wanted();
+            requests.borrow_and_update();
             for restart in self.updates.restarts() {
                 let updater = Arc::clone(&self.updates);
                 let Some((replica, args)) = starts.remove(&restart.replica()) else {
@@ -1140,8 +1145,8 @@ impl Leader {
                 });
             }
             match self.updates.phase_of(number) {
-                Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
-                Some(Phase::Committed | Phase::RolledBack | Phase::Abandoned) | None => {
+                Some(Stage::Preparing | Stage::Switching | Stage::Trial) => {}
+                Some(Stage::Committed | Stage::RolledBack | Stage::Abandoned) | None => {
                     return self
                         .updates
                         .status()
@@ -1154,7 +1159,13 @@ impl Leader {
                 }
             }
             tokio::select! {
-                () = wanted => {}
+                changed = requests.changed() => {
+                    if changed.is_err() {
+                        return Err(UpdateError::Failed(anyhow::anyhow!(
+                            "the updater ended before the recovery did"
+                        )));
+                    }
+                }
                 changed = phases.changed() => {
                     if changed.is_err() {
                         return Err(UpdateError::Failed(anyhow::anyhow!(
@@ -1193,7 +1204,7 @@ impl Leader {
         } else {
             Vec::new()
         };
-        let update = if program {
+        let (spec, payload) = if program {
             // The parked standbys install the program once the update committed, as the
             // replicas' engines took it.
             let standbys = self
@@ -1205,7 +1216,7 @@ impl Leader {
                         .map(|(host, launch, _)| (host, launch))
                 })
                 .collect();
-            Update::program(
+            update::program(
                 number,
                 next.clone(),
                 serving,
@@ -1214,12 +1225,12 @@ impl Leader {
                 standbys,
                 options.trial,
             )
-            .with_replay_batches(replay_batches)
         } else {
-            Update::generation(number, next.clone(), serving, group, nodes, options.trial)
-                .with_replay_batches(replay_batches)
+            update::generation(number, next.clone(), serving, group, nodes, options.trial)
         };
-        let report = self.updates.apply(update)?;
+        let report = self
+            .updates
+            .apply((spec, payload.with_replay_batches(replay_batches)))?;
         self.replicas
             .retain_observer_span(observe_span(&next.config));
         // The target's program with the modules the first replica's engine built of it, once it
@@ -1486,7 +1497,8 @@ impl Leader {
             .get(serving.number())
             .expect("a recorded epoch's record is never removed");
         let mut record = serving_record;
-        record.config = next.engine.clone();
+        record.epoch = target_epoch;
+        record.engine_config = next.engine.clone();
         record.previous = None;
         record.generation = None;
 
@@ -1595,27 +1607,35 @@ impl Leader {
             }
         }
 
-        let update = Update::epoch(
-            number,
-            next.clone(),
-            serving,
-            crate::engine::control::ENGINE_GROUP.to_owned(),
-            nodes,
-            EpochSwitch {
-                epoch: target_epoch,
-                record,
-                launches,
-                recompute: options.in_flight == InFlight::Recompute,
-                complete: processes_otherwise,
-                share: share_thousandths(options.share),
+        let plan = update::epoch_plan(
+            &record,
+            &launches,
+            &target_layouts,
+            &bystanders,
+            (
+                options.in_flight == InFlight::Recompute,
+                processes_otherwise,
+                share_thousandths(options.share),
                 relaunch,
-                target_layouts,
-                bystanders,
-            },
+            ),
+        );
+        let (spec, payload) = update::epoch(
+            (
+                number,
+                serving,
+                crate::engine::control::ENGINE_GROUP.to_owned(),
+            ),
+            next.clone(),
+            nodes,
             options.trial,
-        )
-        .with_replay_batches(epoch_replay);
-        let report = match self.updates.apply(update) {
+            plan,
+            record,
+            launches,
+        );
+        let report = match self
+            .updates
+            .apply((spec, payload.with_replay_batches(epoch_replay)))
+        {
             Ok(report) => report,
             Err(error) => {
                 let expiring = Arc::clone(&control);
@@ -1756,17 +1776,23 @@ impl Leader {
     ) {
         self.spawn_sanitizer_prepublisher(stop);
         let weak = Arc::downgrade(self);
+        let mut requests = self.updates.watch_requests();
         let stop = stop.clone();
         tokio::spawn(async move {
             loop {
                 let Some(leader) = weak.upgrade() else {
                     return;
                 };
+                requests.borrow_and_update();
                 let asks = leader.updates.hold_sanitizers();
                 if asks.is_empty() {
                     tokio::select! {
                         () = stop.cancelled() => return,
-                        () = leader.updates.hold_sanitizer_wanted() => {}
+                        changed = requests.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                        }
                     }
                     continue;
                 }

@@ -94,37 +94,30 @@ pub(crate) enum Unstarted {
 }
 
 /// One engine process the daemon commands.
-struct Launch {
+///
+/// Serializes across daemon exec and leader switchover so evidence that a closed epoch's engines
+/// ended outlives the image that saw them end; runtime-only fields (`pid`, `interface`) are
+/// skipped on the wire and repopulated when live engines re-adopt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Launch {
+    pub(crate) generation: u64,
     /// The node it runs on.
-    host: String,
+    pub(crate) host: String,
     /// The worker group and rank it is one process of.
-    group: String,
-    rank: u64,
+    pub(crate) group: String,
+    pub(crate) rank: u64,
     /// The epoch it serves: the one its launch states for an engine the daemon's engine control
     /// started, or the one its drain or its recovery named.
-    epoch: Option<u64>,
+    pub(crate) epoch: Option<u64>,
     /// Its process id, once the node started it.
+    #[serde(skip)]
     pid: Option<u32>,
     /// The version of the engine interface its links agreed on, once its process link greeted
     /// the leader.
+    #[serde(skip)]
     interface: Option<u32>,
     /// Whether its node reaped it: its end is proven. The record stays once the process table
     /// drops the ended process's row.
-    ended: bool,
-}
-
-/// One launch as the updater knows it, which the leader's next image (a daemon's exec, a
-/// leader's handover) takes over ([`Processes::launch_records`], [`Processes::adopt_launches`]):
-/// the evidence that a closed epoch's engines ended outlives the image that saw them end, so the
-/// next image's retention can still prove them ended and return the epoch's storage. The
-/// process id and interface stay behind: a live engine the next image adopts states them again.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct LaunchRecord {
-    pub(crate) generation: u64,
-    pub(crate) host: String,
-    pub(crate) group: String,
-    pub(crate) rank: u64,
-    pub(crate) epoch: Option<u64>,
     pub(crate) ended: bool,
 }
 
@@ -369,6 +362,7 @@ impl Processes {
         self.launches.insert(
             generation,
             Launch {
+                generation,
                 host: spawn.host().to_owned(),
                 group: spawn.group().to_owned(),
                 rank: u64::from(spawn.rank()),
@@ -639,36 +633,20 @@ impl Processes {
 
     /// Every launch this updater knows, ended or not, for the leader's next image to take over
     /// ([`Self::adopt_launches`]).
-    pub(crate) fn launch_records(&self) -> Vec<LaunchRecord> {
-        self.launches
-            .iter()
-            .map(|(generation, launch)| LaunchRecord {
-                generation: *generation,
-                host: launch.host.clone(),
-                group: launch.group.clone(),
-                rank: launch.rank,
-                epoch: launch.epoch,
-                ended: launch.ended,
-            })
-            .collect()
+    pub(crate) fn launch_records(&self) -> Vec<Launch> {
+        self.launches.values().cloned().collect()
     }
 
-    /// Takes over the launches the leader's previous image knew (`records`,
+    /// Takes over the launches the leader's previous image knew (`launches`,
     /// [`Self::launch_records`]): an ended one stays proven ended, so a retention of its closed
     /// epoch names it as the previous image would have, and the exit of a live one, which this
     /// image's supervisor reaps once it adopted the process, proves its end here. A launch this
     /// image knows already keeps what it knows.
-    pub(crate) fn adopt_launches(&mut self, records: Vec<LaunchRecord>) {
-        for record in records {
-            self.launches.entry(record.generation).or_insert(Launch {
-                host: record.host,
-                group: record.group,
-                rank: record.rank,
-                epoch: record.epoch,
-                pid: None,
-                interface: None,
-                ended: record.ended,
-            });
+    pub(crate) fn adopt_launches(&mut self, launches: Vec<Launch>) {
+        for mut launch in launches {
+            launch.pid = None;
+            launch.interface = None;
+            self.launches.entry(launch.generation).or_insert(launch);
         }
     }
 
@@ -707,6 +685,7 @@ impl Processes {
         serving: Option<(u64, String, Option<u32>)>,
     ) {
         let launch = self.launches.entry(generation).or_insert_with(|| Launch {
+            generation,
             host: host.to_owned(),
             group: group.to_owned(),
             rank: u64::from(rank),
@@ -781,6 +760,7 @@ impl Processes {
         self.launches.insert(
             started.generation,
             Launch {
+                generation: started.generation,
                 host: started.host,
                 group: started.group,
                 rank: u64::from(started.rank),
@@ -1138,5 +1118,31 @@ mod tests {
         assert_eq!(claims[0].epoch, 12);
         assert_eq!(claims[0].scopes, scopes);
         assert_eq!(claims[0].retire, vec![11]);
+    }
+
+    /// `Launch` serializes directly for daemon checkpoints/switchover while skipping transient
+    /// runtime-only `pid` and `interface` handles.
+    #[test]
+    fn launch_roundtrips_msgpack_skipping_runtime_pid_and_interface() {
+        let launch = Launch {
+            generation: 19,
+            host: "host-2".to_owned(),
+            group: "engine".to_owned(),
+            rank: 3,
+            epoch: Some(4),
+            pid: Some(42_424),
+            interface: Some(14),
+            ended: true,
+        };
+        let encoded = service::msgpack::encode(&launch).expect("Launch encodes");
+        let decoded: Launch = service::msgpack::decode(&encoded).expect("Launch decodes");
+        assert_eq!(decoded.generation, 19);
+        assert_eq!(decoded.host, "host-2");
+        assert_eq!(decoded.group, "engine");
+        assert_eq!(decoded.rank, 3);
+        assert_eq!(decoded.epoch, Some(4));
+        assert!(decoded.ended);
+        assert_eq!(decoded.pid, None);
+        assert_eq!(decoded.interface, None);
     }
 }
