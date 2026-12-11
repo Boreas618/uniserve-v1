@@ -120,6 +120,28 @@ impl BlockStore {
         false
     }
 
+    /// Whether `entry` still holds a host copy or non-paged device copy residing in region `reg`.
+    pub(crate) fn entry_has_non_paged_in_region(&self, entry: &Entry, reg: u8) -> bool {
+        if let Some((hid, _, _)) = entry.host {
+            if self.region(hid) == reg {
+                return true;
+            }
+        }
+        let mut di: usize = 0;
+        while di < entry.device.len()
+            invariant
+                0 <= di <= entry.device@.len(),
+            decreases entry.device@.len() - di,
+        {
+            let dbid = entry.device[di].0;
+            if !self.paged(dbid) && self.region(dbid) == reg {
+                return true;
+            }
+            di = di + 1;
+        }
+        false
+    }
+
     /// Records `key` under non-paged region `region` in [`Self::non_paged_keys`] in O(1).
     pub(crate) fn non_paged_add(&mut self, region: u8, key: Key)
         requires
@@ -709,6 +731,7 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
@@ -2601,6 +2624,10 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
+            reclaim_frame(*old(self), *final(self)),
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.imported_sources.dom_spec().subset_of(old(self).handoffs.imported_sources.dom_spec()),
@@ -2823,8 +2850,11 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.cache == old(self).store.cache,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            final(self).store.blocks@[id as int].is_none(),
             forall|b: int| 0 <= b < final(self).store.blocks@.len() && b != id as int ==>
                 final(self).store.blocks@[b] == old(self).store.blocks@[b],
     {
@@ -2982,8 +3012,11 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.cache == old(self).store.cache,
                 self.store.blocks@.len() == old(self).store.blocks@.len(),
+                self.store.blocks@[id as int].is_none(),
                 forall|b: int| 0 <= b < self.store.blocks@.len() && b != id as int ==>
                     self.store.blocks@[b] == old(self).store.blocks@[b],
                 0 <= i <= runs@.len(),
@@ -3130,8 +3163,11 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.cache == old(self).store.cache,
                 self.store.blocks@.len() == old(self).store.blocks@.len(),
+                self.store.blocks@[id as int].is_none(),
                 forall|b: int| 0 <= b < self.store.blocks@.len() && b != id as int ==>
                     self.store.blocks@[b] == old(self).store.blocks@[b],
                 0 <= j <= runs@.len(),
@@ -3182,6 +3218,8 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
                 &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()

@@ -672,7 +672,7 @@ impl Driver {
                 Output::Allocate(question) => {
                     let demands: Vec<_> = question.demands().to_vec();
                     let mut offsets = Vec::new();
-                    for demand in &demands {
+                    for (_, demand) in &demands {
                         let tla_u = units.get(next).unwrap_or_else(|| {
                             panic!("the pool asks for a page the model placed no unit for: {demands:?}")
                         });

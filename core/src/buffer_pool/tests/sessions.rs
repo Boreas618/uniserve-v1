@@ -2283,7 +2283,7 @@ fn dual_arena_commit_publishes_to_immutable_frees_mutable_and_isolates_trial() {
     let Some(Output::Allocate(alloc_rw)) = pool.next_asked() else {
         panic!("Grow asks allocate in rw");
     };
-    assert_eq!(alloc_rw.demands()[0].arena, u32::from(rw_num));
+    assert_eq!(alloc_rw.demands()[0].1.arena, u32::from(rw_num));
     crate::machine::Machine::take(&mut pool, alloc_rw.answer(vec![Some(0)]));
     assert!(matches!(
         pool.next_completion(),
@@ -2311,9 +2311,9 @@ fn dual_arena_commit_publishes_to_immutable_frees_mutable_and_isolates_trial() {
         panic!("Commit triggers publish Allocate targeting ro");
     };
     assert_eq!(alloc_ro.demands().len(), 1);
-    assert_eq!(alloc_ro.demands()[0].arena, u32::from(ro_num));
+    assert_eq!(alloc_ro.demands()[0].1.arena, u32::from(ro_num));
     assert_eq!(
-        alloc_ro.demands()[0].copy_of,
+        alloc_ro.demands()[0].1.copy_of,
         Some(Location::Page(Page {
             arena: u32::from(rw_num),
             offset: 0,
@@ -2437,7 +2437,7 @@ fn dual_arena_commit_publishes_to_immutable_frees_mutable_and_isolates_trial() {
     let Some(Output::Allocate(alloc_trw)) = tpool.next_asked() else {
         panic!("trial grow asks allocate");
     };
-    assert_eq!(alloc_trw.demands()[0].arena, u32::from(trw));
+    assert_eq!(alloc_trw.demands()[0].1.arena, u32::from(trw));
     crate::machine::Machine::take(&mut tpool, alloc_trw.answer(vec![Some(0)]));
     let _ = tpool.next_completion();
     tpool.take(
@@ -2466,7 +2466,7 @@ fn dual_arena_commit_publishes_to_immutable_frees_mutable_and_isolates_trial() {
     let Some(promoted_pub) = next_allocate(&mut tpool) else {
         panic!("commit_update publishes promoted trial block to ro");
     };
-    assert_eq!(promoted_pub.demands()[0].arena, u32::from(tro));
+    assert_eq!(promoted_pub.demands()[0].1.arena, u32::from(tro));
 }
 
 /// When `ro` starts at 0 bytes (Option A lazy pool) or fills up, `Commit` does not fail or trigger
@@ -2541,7 +2541,7 @@ fn dual_arena_unpublished_retries_on_resize_and_freed() {
     let Some(retry0) = next_allocate(&mut pool) else {
         panic!("Resize(ro) retries unpublished block 0");
     };
-    assert_eq!(retry0.demands()[0].arena, u32::from(ro_num));
+    assert_eq!(retry0.demands()[0].1.arena, u32::from(ro_num));
     crate::machine::Machine::take(&mut pool, retry0.answer(vec![Some(0)]));
     let Some(Output::Move(mv0)) = pool.next_asked() else {
         panic!("retry0 starts Move");
@@ -2595,8 +2595,8 @@ fn dual_arena_unpublished_retries_on_resize_and_freed() {
             }
             Output::Allocate(q_retry)
                 if q_retry.demands().len() == 1
-                    && q_retry.demands()[0].arena == u32::from(ro_num)
-                    && q_retry.demands()[0].copy_of
+                    && q_retry.demands()[0].1.arena == u32::from(ro_num)
+                    && q_retry.demands()[0].1.copy_of
                         == Some(Location::Page(Page {
                             arena: u32::from(rw_num),
                             offset: PAGE,
@@ -3254,7 +3254,7 @@ fn dual_arena_resize_delivers_resized_strictly_before_retry_allocate() {
                     saw_resized,
                     "ResizeBeforeUpcall violated: retry Allocate delivered before Resized"
                 );
-                assert_eq!(retry.demands()[0].arena, u32::from(ro_num));
+                assert_eq!(retry.demands()[0].1.arena, u32::from(ro_num));
                 saw_retry = true;
             }
             _ => {}
@@ -3405,7 +3405,7 @@ fn dual_arena_three_epoch_same_layout_handoff_isolates_private_rw_and_preserves_
     let Some(pub_a) = next_allocate(&mut pool) else {
         panic!("publish A to kv_ro");
     };
-    assert_eq!(pub_a.demands()[0].arena, u32::from(ro_num));
+    assert_eq!(pub_a.demands()[0].1.arena, u32::from(ro_num));
     crate::machine::Machine::take(&mut pool, pub_a.answer(vec![Some(0)]));
     let Some(Output::Move(mv_a)) = pool.next_asked() else {
         panic!("publish A emits Move rw -> ro");
@@ -4190,7 +4190,7 @@ fn dual_arena_immutable_cache_survives_sole_session_end_and_relaunch_pin() {
         Some((q1, RequestId(5), Completion::Committed))
     );
     let pub1 = next_allocate(&mut pool).expect("publish key(41) to kv_ro");
-    assert_eq!(pub1.demands()[0].arena, u32::from(ro_num));
+    assert_eq!(pub1.demands()[0].1.arena, u32::from(ro_num));
     crate::machine::Machine::take(&mut pool, pub1.answer(vec![Some(0)]));
     let Some(Output::Move(mv1)) = pool.next_asked() else {
         panic!("publish key(41) move");
@@ -4678,7 +4678,7 @@ fn dual_arena_host_load_publishes_to_immutable_arena_and_keeps_trial_isolated() 
             other => panic!("expected commit publish Allocate in kv_ro, got {other:?}"),
         }
     };
-    assert_eq!(pub1.demands()[0].arena, u32::from(ro_num));
+    assert_eq!(pub1.demands()[0].1.arena, u32::from(ro_num));
     crate::machine::Machine::take(&mut pool, pub1.answer(vec![Some(0)]));
     let mv1 = loop {
         match pool.next_asked() {
@@ -4774,7 +4774,7 @@ fn dual_arena_host_load_publishes_to_immutable_arena_and_keeps_trial_isolated() 
     let Some(Output::Allocate(load_alloc)) = pool.next_asked() else {
         panic!("expected host load Allocate in kv_rw");
     };
-    assert_eq!(load_alloc.demands()[0].arena, u32::from(rw_num));
+    assert_eq!(load_alloc.demands()[0].1.arena, u32::from(rw_num));
     crate::machine::Machine::take(&mut pool, load_alloc.answer(vec![Some(PAGE)]));
     assert!(matches!(
         pool.next_completion(),
@@ -4802,7 +4802,7 @@ fn dual_arena_host_load_publishes_to_immutable_arena_and_keeps_trial_isolated() 
             }
         }
     };
-    assert_eq!(load_pub.demands()[0].arena, u32::from(ro_num));
+    assert_eq!(load_pub.demands()[0].1.arena, u32::from(ro_num));
     crate::machine::Machine::take(&mut pool, load_pub.answer(vec![Some(PAGE)]));
     let load_mv = loop {
         match pool.next_asked() {
@@ -5210,8 +5210,8 @@ fn dual_arena_cross_ledger_compaction_and_retry_unpublished_never_orphans_ro_pag
     assert!(saw_freed_ro, "evicting A must free its page in ro");
     let pub_b1 = pub_b1.expect("Freed on ro must retry unpublished B from refreshed p2");
     assert_eq!(pub_b1.demands().len(), 1);
-    assert_eq!(pub_b1.demands()[0].arena, u32::from(ro_num));
-    assert_eq!(pub_b1.demands()[0].copy_of, Some(Location::Page(p2)));
+    assert_eq!(pub_b1.demands()[0].1.arena, u32::from(ro_num));
+    assert_eq!(pub_b1.demands()[0].1.copy_of, Some(Location::Page(p2)));
 
     // Answer Publish #1 (`p2 -> (ro, 0)`) and finish its Move.
     crate::machine::Machine::take(&mut pool, pub_b1.answer(vec![Some(0)]));
@@ -5506,7 +5506,7 @@ fn dual_arena_retry_unpublished_defers_while_rw_compaction_in_flight() {
         }
     }
     let pub_b = pub_b.expect("post-compaction publish from p2");
-    assert_eq!(pub_b.demands()[0].copy_of, Some(Location::Page(p2)));
+    assert_eq!(pub_b.demands()[0].1.copy_of, Some(Location::Page(p2)));
     crate::machine::Machine::take(&mut pool, pub_b.answer(vec![Some(0)]));
     let mut mv_b = None;
     while let Some(out) = pool.next_asked() {
@@ -5814,7 +5814,7 @@ fn dual_arena_large_unpublished_compaction_and_retry_is_linear_and_lossless() {
     let retry_alloc = retry_alloc.expect("growing kv_ro must trigger retry_unpublished");
     assert_eq!(retry_alloc.demands().len(), COUNT);
     let mut seen_src_offsets = BTreeSet::new();
-    for d in retry_alloc.demands() {
+    for (_, d) in retry_alloc.demands() {
         assert_eq!(d.arena, u32::from(ro_num));
         let Some(Location::Page(src)) = d.copy_of else {
             panic!("expected Page copy_of on retried publish demand");
@@ -6327,7 +6327,7 @@ fn snapshot_persists_unpublished_retries_and_canonical_order() {
     );
     let retry_alloc = next_allocate(&mut resumed)
         .expect("growing kv_ro after resume must retry persisted unpublished block");
-    assert_eq!(retry_alloc.demands()[0].arena, u32::from(ro_num));
+    assert_eq!(retry_alloc.demands()[0].1.arena, u32::from(ro_num));
 }
 
 /// Regression for `S9-011`: verified `composed()` merges chained moves, cancels round-trips,
@@ -6361,8 +6361,8 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     const STATE: u8 = 2;
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(19, 19),
-        "snapshot format must be v19 (streaming follow + Import.follow)"
+        crate::storage::Versions::new(20, 20),
+        "snapshot format must be v20 (unified storage::Demand tuple)"
     );
 
     let mut layout = paged_layout(vec![stated(
@@ -6456,8 +6456,8 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     let alloc_rw = next_allocate(&mut pool).expect("grow allocates both classes in rw");
     assert_eq!(alloc_rw.demands().len(), 2);
     assert_eq!(
-        alloc_rw.demands()[0].block,
-        alloc_rw.demands()[1].block,
+        alloc_rw.demands()[0].0,
+        alloc_rw.demands()[1].0,
         "both classes in one Grow item share a page set"
     );
     crate::machine::Machine::take(&mut pool, alloc_rw.answer(vec![Some(0), Some(PAGE)]));

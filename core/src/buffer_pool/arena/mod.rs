@@ -83,14 +83,14 @@
 //! use hlse_core::storage::{GroupId, Medium, OwnerId};
 //!
 //! let mut arenas = Arenas::new((1, 0), &vec![(0, Medium::Device, 1 << 20)]).unwrap();
-//! let demand = Demand {
-//!     block: 1, owner: OwnerId(1), context: 0, position: 64, arena: 0,
+//! let demand = (1, Demand {
+//!     owner: OwnerId(1), context: 0, position: 64, arena: 0,
 //!     bytes: 4096, align: 4096, optional: false, copy_of: None,
-//! };
+//! });
 //! arenas.take(Input::Step { stamp: (1, GroupId(0), 1), queue: (1, 0), demands: vec![demand] });
 //! let Some(Output::Allocate(question)) = arenas.next() else { return };
-//! let first = question.answer(vec![Some(0)]);
-//! let second = question.answer(vec![Some(4096)]);
+//! let first = question.answer_ledger(vec![Some(0)]);
+//! let second = question.answer_ledger(vec![Some(4096)]);
 //! ```
 //!
 //! Nor one that carries a placement out twice:
@@ -103,13 +103,13 @@
 //! fn write_tables(_: Place) {}
 //!
 //! let mut arenas = Arenas::new((1, 0), &vec![(0, Medium::Device, 1 << 20)]).unwrap();
-//! let demand = Demand {
-//!     block: 1, owner: OwnerId(1), context: 0, position: 64, arena: 0,
+//! let demand = (1, Demand {
+//!     owner: OwnerId(1), context: 0, position: 64, arena: 0,
 //!     bytes: 4096, align: 4096, optional: false, copy_of: None,
-//! };
+//! });
 //! arenas.take(Input::Step { stamp: (1, GroupId(0), 1), queue: (1, 0), demands: vec![demand] });
 //! let Some(Output::Allocate(question)) = arenas.next() else { return };
-//! arenas.take(question.answer(vec![Some(0)]));
+//! arenas.take(question.answer_ledger(vec![Some(0)]));
 //! while let Some(output) = arenas.next() {
 //!     if let Output::Place(place) = output {
 //!         write_tables(place);
@@ -143,15 +143,15 @@
 //!                 let offsets = question
 //!                     .demands()
 //!                     .iter()
-//!                     .map(|demand| {
+//!                     .map(|(_, demand)| {
 //!                         let offset = self.next.div_ceil(demand.align) * demand.align;
 //!                         self.next = offset + demand.bytes;
 //!                         Some(offset)
 //!                     })
 //!                     .collect();
-//!                 self.events.push_back(question.answer(offsets));
+//!                 self.events.push_back(question.answer_ledger(offsets));
 //!             }
-//!             Output::Migrate(question) => self.events.push_back(question.answer(Vec::new())),
+//!             Output::Migrate(question) => self.events.push_back(question.answer_ledger(Vec::new())),
 //!             // The workers write the block's pages into the tables before the next batch.
 //!             Output::Place(place) => self.tables.push((place.block(), place.pages().to_vec())),
 //!             other => panic!("{other:?}"),
@@ -163,10 +163,10 @@
 //!     }
 //! }
 //!
-//! let page = |block, bytes| Demand {
-//!     block, owner: OwnerId(1), context: 0, position: 64, arena: 0,
+//! let page = |block, bytes| (block, Demand {
+//!     owner: OwnerId(1), context: 0, position: 64, arena: 0,
 //!     bytes, align: 4096, optional: false, copy_of: None,
-//! };
+//! });
 //! let mut arenas = Arenas::new((1, 0), &vec![(0, Medium::Device, 1 << 20)]).unwrap();
 //! let mut workers = Workers {
 //!     events: VecDeque::from([Input::Step {
@@ -229,7 +229,7 @@ use crate::storage::{GroupId, OwnerId};
 
 #[cfg(verus_keep_ghost)]
 pub(super) use super::seq_extends;
-use super::{BlockId, ClientId, QueueId};
+use super::{BlockId, ClientId, LedgerId, QueueId};
 
 mod alloc;
 pub(crate) mod extents;
@@ -267,6 +267,10 @@ pub struct Arenas {
     /// The queue pair whose admission made the ledger: its name in the composing pool, which
     /// every page set placed in its arenas records, whoever holds its lease since.
     pub(super) owner: QueueId,
+    /// Disambiguates multiple ledgers created by the same queue pair (`0` = shared/default,
+    /// `1` = epoch-private dual mutable); combined with `owner` to form the ledger's identity
+    /// stamped onto every outgoing `Allocate`, `Migrate`, and `Move`.
+    pub(super) tag: u8,
     /// The queue pair that holds the lease of the arenas: its allocator is asked every question,
     /// learns every free place and names every move, and only its steps place pages
     /// ([`Input::Lease`]).
@@ -312,10 +316,10 @@ pub struct Arenas {
     pub(super) flights: DenseMap<u64, Flight>,
     pub(super) question: Question,
     /// Demands that wait, in order, for the open question to close.
-    pub(super) pending: FifoQueue<Vec<Demand>>,
+    pub(super) pending: FifoQueue<Vec<(BlockId, Demand)>>,
     /// Publish relocation demands that wait behind active step demands for the open question to
     /// close.
-    pub(super) pending_publishes: FifoQueue<Vec<Demand>>,
+    pub(super) pending_publishes: FifoQueue<Vec<(BlockId, Demand)>>,
     /// Non-persisted flag recording that a step-end `Advance` arrived while another non-`Migrate`
     /// question (such as `Question::Publish`) occupied the question slot, so the next question
     /// closure opens a step-end `Migrate` ahead of queued `pending_publishes` (`#1440` T3).
@@ -333,6 +337,7 @@ impl Arenas {
     pub open(in crate::buffer_pool::arena) spec fn view(&self) -> ArenasView {
         ArenasView {
             owner: self.owner,
+            tag: self.tag,
             lessee: self.lessee,
             names: self.names.map_view(),
             page_pins: self.page_pins.map_view(),
@@ -350,6 +355,11 @@ impl Arenas {
             refusals: self.refusals,
             outputs: self.outputs.view(),
         }
+    }
+
+    /// The ledger's identity `(owner, tag)` in the composing pool, invariant across all steps.
+    pub open(in crate::buffer_pool) spec fn spec_ledger(&self) -> LedgerId {
+        (self.owner, self.tag)
     }
 
     /// Well-formedness of derived O(1) pin, late-tracking, flight, and publish-demand indices.
@@ -390,20 +400,28 @@ impl Arenas {
     pub fn new(owner: QueueId, arenas: &Vec<(u32, Medium, u64)>) -> (res: Option<Arenas>)
         ensures
             match res {
-                Some(m) => m.wf() && m.view().owner == owner && m.view().lessee == owner && m.view().arenas.len()
+                Some(m) => m.wf() && m.spec_ledger() == (owner, 0u8) && m.view().owner == owner && m.view().tag == 0u8
+                    && m.view().lessee == owner && m.view().arenas.len()
                     == arenas@.len() && forall|idx: u32, h: Held| !m.unheld_contains_spec(idx, h),
                 None => true,
             },
     {
-        Self::new_with_first_id(owner, arenas, 0)
+        Self::new_with_tag(owner, 0, arenas, 0)
     }
 
-    /// Like [`Self::new`], starting its question/move/retirement numbering at `first_id` so two
-    /// ledgers leased by the same queue pair emit disjoint wire identifiers.
-    pub(crate) fn new_with_first_id(owner: QueueId, arenas: &Vec<(u32, Medium, u64)>, first_id: u64) -> (res: Option<Arenas>)
+    /// Like [`Self::new`], carrying disambiguating ledger `tag` (`0` = shared/default, `1` =
+    /// epoch-private dual mutable) and starting its question/move/retirement numbering at
+    /// `first_id` so two ledgers leased by the same queue pair emit disjoint wire identifiers.
+    pub(crate) fn new_with_tag(
+        owner: QueueId,
+        tag: u8,
+        arenas: &Vec<(u32, Medium, u64)>,
+        first_id: u64,
+    ) -> (res: Option<Arenas>)
         ensures
             match res {
-                Some(m) => m.wf() && m.view().owner == owner && m.view().lessee == owner && m.view().arenas.len()
+                Some(m) => m.wf() && m.spec_ledger() == (owner, tag) && m.view().owner == owner && m.view().tag == tag
+                    && m.view().lessee == owner && m.view().arenas.len()
                     == arenas@.len() && forall|idx: u32, h: Held| !m.unheld_contains_spec(idx, h),
                 None => true,
             },
@@ -438,6 +456,7 @@ impl Arenas {
         }
         let m = Arenas {
             owner,
+            tag,
             lessee: owner,
             names: DenseMap::new(),
             page_pins: DenseMap::new(),
@@ -546,6 +565,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             final(self).view() == old(self).view(),
+            final(self).spec_ledger() == old(self).spec_ledger(),
             forall|idx: u32, h: Held| final(self).unheld_contains_spec(idx, h) ==> {
                 if idx == arena && h.offset == offset {
                     flag && extents::is_live(h.hold)
@@ -726,12 +746,14 @@ impl Arenas {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).spec_ledger() == old(self).spec_ledger(),
             unheld_monotone(*old(self), *final(self)),
     {
         let mut outputs: Vec<Output> = Vec::new();
         while self.outputs.len() > 0
             invariant
                 self.wf(),
+                self.spec_ledger() == old(self).spec_ledger(),
                 self.arenas@ == old(self).arenas@,
             decreases self.outputs.view().len(),
         {
@@ -853,7 +875,7 @@ impl Arenas {
 
     /// Asks `allocate(demands)` under the next number, and reports them short once numbers ran
     /// out.
-    pub(in crate::buffer_pool::arena) fn ask(&mut self, demands: Vec<Demand>, second: bool)
+    pub(in crate::buffer_pool::arena) fn ask(&mut self, demands: Vec<(BlockId, Demand)>, second: bool)
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
@@ -898,7 +920,14 @@ impl Arenas {
         self.question = Question::Allocate { id, demands: copy_demands(&demands), second };
         self.next_id = id + 1;
         self.fresh = false;
-        self.outputs.push_back(Output::Allocate(Allocate { id, owner: self.lessee, demands, held }));
+        self.outputs.push_back(Output::Allocate(Allocate {
+            id,
+            owner: self.lessee,
+            ledger: (self.owner, self.tag),
+            arena: None,
+            demands,
+            held,
+        }));
         proof {
             reveal(spec_publish_index_wf);
             assert forall|k: (u32, u64, u64)|
@@ -908,7 +937,7 @@ impl Arenas {
 
     /// Asks publish relocation `allocate(demands)` under the next number, clearing queued
     /// publishes without destructive shortages if numbers ran out.
-    pub(in crate::buffer_pool::arena) fn ask_publish(&mut self, demands: Vec<Demand>)
+    pub(in crate::buffer_pool::arena) fn ask_publish(&mut self, demands: Vec<(BlockId, Demand)>)
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
@@ -998,7 +1027,14 @@ impl Arenas {
         self.question = Question::Publish { id, demands: copied };
         self.next_id = id + 1;
         self.fresh = false;
-        self.outputs.push_back(Output::Allocate(Allocate { id, owner: self.lessee, demands, held }));
+        self.outputs.push_back(Output::Allocate(Allocate {
+            id,
+            owner: self.lessee,
+            ledger: (self.owner, self.tag),
+            arena: None,
+            demands,
+            held,
+        }));
         proof {
             reveal(spec_publish_index_wf);
             assert(copied@ =~= demands@);
@@ -1010,7 +1046,7 @@ impl Arenas {
 
 
     /// Reports `demands` and every waiting demand short, and closes the question: numbers ran out.
-    pub(in crate::buffer_pool::arena) fn shorten(&mut self, demands: Vec<Demand>)
+    pub(in crate::buffer_pool::arena) fn shorten(&mut self, demands: Vec<(BlockId, Demand)>)
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
@@ -1115,6 +1151,7 @@ impl Arenas {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).spec_ledger() == old(self).spec_ledger(),
             ledger_state(final(self).view()) == ledger_state(old(self).view()),
             unheld_monotone(*old(self), *final(self)),
     {
@@ -1135,6 +1172,7 @@ impl Arenas {
         proof {
             let post = self.view();
             assert(post.owner == pre.owner);
+            assert(post.tag == pre.tag);
             assert(post.lessee == pre.lessee);
             assert(post.names == pre.names);
             assert(post.lessee_open == pre.lessee_open);
@@ -1182,7 +1220,7 @@ impl Arenas {
                     0 <= i <= demands@.len(),
                 decreases demands@.len() - i,
             {
-                if let Some(Location::Page(src)) = demands[i].copy_of {
+                if let Some(Location::Page(src)) = demands[i].1.copy_of {
                     if position(&self.arenas, src.arena).is_none() {
                         pages.push(src);
                     }
@@ -1206,7 +1244,7 @@ impl Arenas {
                         0 <= i <= batch@.len(),
                     decreases batch@.len() - i,
                 {
-                    if let Some(Location::Page(src)) = batch[i].copy_of {
+                    if let Some(Location::Page(src)) = batch[i].1.copy_of {
                         if position(&self.arenas, src.arena).is_none() {
                             pages.push(src);
                         }
@@ -1980,8 +2018,8 @@ impl Arenas {
         proof {
             let post = self.view();
             lemma_fixity_chain(s3, s4, post, s3);
-            assert(post.pending =~= Seq::<Vec<Demand>>::empty());
-            assert(post.pending_publishes =~= Seq::<Vec<Demand>>::empty());
+            assert(post.pending =~= Seq::<Vec<(BlockId, Demand)>>::empty());
+            assert(post.pending_publishes =~= Seq::<Vec<(BlockId, Demand)>>::empty());
             assert(post.arenas == pre.arenas);
             lemma_held_unchanged(pre, post, input);
             lemma_records_same(pre, post, input);
@@ -2548,7 +2586,9 @@ impl Machine for Arenas {
 
     /// The step relation over the abstraction [`ArenasView`], outputs included: [`spec_take`].
     open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
-        spec_take(pre.view(), post.view(), input) && unheld_monotone(pre, post)
+        spec_take(pre.view(), post.view(), input)
+            && post.spec_ledger() == pre.spec_ledger()
+            && unheld_monotone(pre, post)
     }
 
     fn take(&mut self, input: Input) {

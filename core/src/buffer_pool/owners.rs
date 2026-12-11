@@ -42,6 +42,9 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             forall|bid: BlockId| bid_seq_count(blocks@, bid) == owner_refs(found, bid),
     {
         self.disown_block(found.slot);
@@ -69,6 +72,9 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
                 0 <= ti <= found.tables@.len(),
                 forall|bid: BlockId|
                     bid_seq_count(blocks@, bid)
@@ -91,6 +97,9 @@ impl BufferPool {
                     self.workload.groups == old(self).workload.groups,
                     self.workload.owners == old(self).workload.owners,
                     self.workload.copies == old(self).workload.copies,
+                    self.handoffs.borrows == old(self).handoffs.borrows,
+                    self.paging.placing == old(self).paging.placing,
+                    blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
                     0 <= ti < found.tables@.len(),
                     table@ == found.tables@[ti as int]@,
                     0 <= tj <= table@.len(),
@@ -206,6 +215,8 @@ impl BufferPool {
             final(self).store.cache == old(self).store.cache,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
     {
@@ -441,6 +452,8 @@ impl BufferPool {
             final(self).store.cache == old(self).store.cache,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
     {
@@ -678,6 +691,9 @@ impl BufferPool {
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec().remove((client, owner)),
     {
         let ghost pre_owners = self.workload.owners.vals_spec();
@@ -1828,6 +1844,9 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
     {
         let mut writes: Vec<BlockId> = Vec::new();
         let mut ci: usize = 0;
@@ -1881,6 +1900,9 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
                 0 <= wi <= writes@.len(),
             decreases writes@.len() - wi,
         {

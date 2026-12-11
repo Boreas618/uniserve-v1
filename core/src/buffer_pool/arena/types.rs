@@ -2,12 +2,12 @@
 
 use vstd::prelude::*;
 
-use crate::storage::{GroupId, Medium, OwnerId};
+use crate::storage::{GroupId, Medium};
 
 use super::extents::Extents;
 #[cfg(verus_keep_ghost)]
 use super::invariants::ordered;
-use super::{BlockId, ClientId, QueueId};
+use super::{BlockId, ClientId, LedgerId, QueueId};
 
 verus! {
 
@@ -22,39 +22,9 @@ pub type Stamp = (ClientId, GroupId, u64);
 
 /// A page's place ([`crate::storage::Page`]): plain data that grants nothing. An allocator states
 /// places with it, and only the arena's ledger decides what a place holds. Where a page's bytes
-/// are, or go: [`crate::storage::Location`].
-pub use crate::storage::{Location, Page};
-
-/// A page a step needs, or a copy the base may keep: the allocator's `Demand`, with the block it
-/// is a page of.
-///
-/// The ledger reads `block`, `arena`, `bytes`, `align` and `optional`; it carries `owner`,
-/// `context`, `position` and `copy_of` to the allocator untouched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
-#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
-pub struct Demand {
-    /// The page set the page belongs to. The demands of one block are listed one after another,
-    /// and a block is placed whole or not at all.
-    pub block: BlockId,
-    /// The request whose context grows, or whose page the copy duplicates.
-    pub owner: OwnerId,
-    /// The context, as its index in the model's declaration.
-    pub context: u32,
-    /// The position after the page's last one.
-    pub position: u32,
-    /// The arena the page goes in.
-    pub arena: u32,
-    /// The page's bytes; a page of no bytes cannot be placed.
-    pub bytes: u64,
-    /// The alignment its kernel reads it at: the offset must be a multiple of it, and 0 cannot be
-    /// placed.
-    pub align: u64,
-    /// Whether the base may go without the page: a copy kept only for later reuse.
-    pub optional: bool,
-    /// What the page copies: `None` for bytes a step computes, else where they are now.
-    pub copy_of: Option<Location>,
-}
+/// are, or go: [`crate::storage::Location`]. A page a step needs or copies:
+/// [`crate::storage::Demand`] (paired internally with its [`BlockId`] as `(BlockId, Demand)`).
+pub use crate::storage::{Demand, Location, Page};
 
 /// What a held range of an arena is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,18 +102,18 @@ pub enum Question {
     /// No question is open.
     Idle,
     /// `allocate(demands)` is asked; `second` when it is asked again after migrating.
-    Allocate { id: u64, demands: Vec<Demand>, second: bool },
+    Allocate { id: u64, demands: Vec<(BlockId, Demand)>, second: bool },
     /// `migrate(unplaced)` is asked for the demands `allocate` left without an offset, and
     /// `retry` holds every demand of their blocks, which `allocate` is asked for again; with none
     /// unplaced, at a step's end.
-    Migrate { id: u64, unplaced: Vec<Demand>, retry: Vec<Demand> },
+    Migrate { id: u64, unplaced: Vec<(BlockId, Demand)>, retry: Vec<(BlockId, Demand)> },
     /// The moves `migrate(unplaced)` answered are in flight, or their sources wait for their
     /// readers: once none is left, `allocate(retry)` is asked again.
-    Waiting { retry: Vec<Demand>, flights: Vec<u64>, retirements: Vec<u64> },
+    Waiting { retry: Vec<(BlockId, Demand)>, flights: Vec<u64>, retirements: Vec<u64> },
     /// `allocate(demands)` asked to relocate existing live pages (`copy_of = Some(Page(src))`)
     /// into another arena or below a bound: accepted offsets start `Move` flights, and unplaced
     /// demands leave their sources live and emit [`Output::Unpublished`].
-    Publish { id: u64, demands: Vec<Demand> },
+    Publish { id: u64, demands: Vec<(BlockId, Demand)> },
 }
 
 /// One arena: memory mapped once, a GPU's or a host's share, whose bytes its owner's allocator
@@ -163,24 +133,34 @@ pub struct ArenaState {
 // ---------------------------------------------------------------------------------------------
 
 /// The question `allocate(demands)`, put to the owner's allocator. Answering it consumes it
-/// ([`Allocate::answer`]).
+/// ([`Allocate::answer`] in the buffer pool or [`Allocate::answer_ledger`] on a standalone
+/// [`super::Arenas`]).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Allocate {
     pub(super) id: u64,
     pub(super) owner: QueueId,
-    pub(super) demands: Vec<Demand>,
+    /// The ledger that asked: its identity `(owner, tag)` in the composing pool.
+    pub(in crate::buffer_pool) ledger: LedgerId,
+    /// Target arena identifying the asking ledger when a queue pair leases dual ledgers.
+    pub(in crate::buffer_pool) arena: Option<u32>,
+    pub(super) demands: Vec<(BlockId, Demand)>,
     /// Every place the owner's arenas hold, for an allocator instance that answers its first
     /// question and knows nothing of them.
     pub(super) held: Option<Vec<Page>>,
 }
 
 /// The question `migrate(unplaced)`, put to the owner's allocator. Answering it consumes it
-/// ([`Migrate::answer`]).
+/// ([`Migrate::answer`] in the buffer pool or [`Migrate::answer_ledger`] on a standalone
+/// [`super::Arenas`]).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Migrate {
     pub(super) id: u64,
     pub(super) owner: QueueId,
-    pub(super) unplaced: Vec<Demand>,
+    /// The ledger that asked: its identity `(owner, tag)` in the composing pool.
+    pub(in crate::buffer_pool) ledger: LedgerId,
+    /// Target arena identifying the asking ledger when a queue pair leases dual ledgers.
+    pub(in crate::buffer_pool) arena: Option<u32>,
+    pub(super) unplaced: Vec<(BlockId, Demand)>,
 }
 
 /// The pages of a block that its readers and writers address from now on: the workers write
@@ -192,12 +172,15 @@ pub struct Place {
 }
 
 /// A copy of a block's page to `to`, then the repointing of its tables; reporting its end
-/// consumes it ([`Move::finished`]).
+/// consumes it ([`Move::finished`] in the buffer pool or [`Move::finished_ledger`] on a
+/// standalone [`super::Arenas`]).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Move {
     pub(super) id: u64,
     /// The queue pair whose workers carry the move out: the lessee whose allocator named it.
     pub(super) owner: QueueId,
+    /// The ledger whose move it is: its identity `(owner, tag)` in the composing pool.
+    pub(in crate::buffer_pool) ledger: LedgerId,
     pub(super) block: BlockId,
     pub(super) page: Page,
     pub(super) to: Location,
@@ -254,14 +237,14 @@ pub struct Fixed {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Shortage {
     pub(super) owner: QueueId,
-    pub(super) unplaced: Vec<Demand>,
+    pub(super) unplaced: Vec<(BlockId, Demand)>,
 }
 
 /// The demands of a publish relocation that found no room in their destination arena: their source
 /// pages stay live where they are and may be retried once room opens.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Unpublished {
-    pub(super) demands: Vec<Demand>,
+    pub(super) demands: Vec<(BlockId, Demand)>,
 }
 
 /// Values the ledger refused in one step: offsets and moves that break its invariants, and
@@ -320,7 +303,7 @@ pub enum Input {
     /// pages it needs. A step of a session that does not hold the lease (`stamp.0` is not the
     /// lessee's client) is placed by the lessee's allocator, but `queue`'s tables name the pages:
     /// `queue` names the blocks of its demands from now on, which fixes them ([`fixed`]).
-    Step { stamp: Stamp, queue: QueueId, demands: Vec<Demand> },
+    Step { stamp: Stamp, queue: QueueId, demands: Vec<(BlockId, Demand)> },
     /// The allocator's offsets ([`Allocate::answer`]).
     Answered(Answered),
     /// The allocator's moves ([`Migrate::answer`]).
@@ -366,7 +349,7 @@ pub enum Input {
     /// Relocation demands for existing live pages (`copy_of = Some(Page(src))`, `block` matching
     /// the live page's block): asks the lessee's allocator for destinations and starts `Move`
     /// flights for accepted offsets without emitting destructive shortages on lack of room.
-    Publish { demands: Vec<Demand> },
+    Publish { demands: Vec<(BlockId, Demand)> },
 }
 
 impl Allocate {
@@ -374,8 +357,24 @@ impl Allocate {
         self.id
     }
 
-    pub open(in crate::buffer_pool::arena) spec fn spec_demands(&self) -> Seq<Demand> {
+    pub open(in crate::buffer_pool::arena) spec fn spec_ledger(&self) -> LedgerId {
+        self.ledger
+    }
+
+    pub open(in crate::buffer_pool::arena) spec fn spec_demands(&self) -> Seq<(BlockId, Demand)> {
         self.demands@
+    }
+
+    /// Stamps the disambiguating target arena onto an outgoing `Allocate` upcall when its lessee
+    /// leases dual ledgers.
+    pub(in crate::buffer_pool) fn with_arena(mut self, arena: Option<u32>) -> (res: Self)
+        ensures
+            res.spec_id() == self.spec_id(),
+            res.spec_ledger() == self.spec_ledger(),
+            res.spec_demands() == self.spec_demands(),
+    {
+        self.arena = arena;
+        self
     }
 }
 
@@ -384,8 +383,24 @@ impl Migrate {
         self.id
     }
 
-    pub open(in crate::buffer_pool::arena) spec fn spec_unplaced(&self) -> Seq<Demand> {
+    pub open(in crate::buffer_pool::arena) spec fn spec_ledger(&self) -> LedgerId {
+        self.ledger
+    }
+
+    pub open(in crate::buffer_pool::arena) spec fn spec_unplaced(&self) -> Seq<(BlockId, Demand)> {
         self.unplaced@
+    }
+
+    /// Stamps the disambiguating target arena onto an outgoing `Migrate` upcall when its lessee
+    /// leases dual ledgers.
+    pub(in crate::buffer_pool) fn with_arena(mut self, arena: Option<u32>) -> (res: Self)
+        ensures
+            res.spec_id() == self.spec_id(),
+            res.spec_ledger() == self.spec_ledger(),
+            res.spec_unplaced() == self.spec_unplaced(),
+    {
+        self.arena = arena;
+        self
     }
 }
 
@@ -406,6 +421,10 @@ impl Move {
 
     pub open(in crate::buffer_pool::arena) spec fn spec_owner(&self) -> QueueId {
         self.owner
+    }
+
+    pub open(in crate::buffer_pool::arena) spec fn spec_ledger(&self) -> LedgerId {
+        self.ledger
     }
 
     pub open(in crate::buffer_pool::arena) spec fn spec_block(&self) -> BlockId {
@@ -597,14 +616,14 @@ impl Fixed {
 
 impl Shortage {
     /// The demands of the blocks found no room.
-    pub(crate) fn into_unplaced(self) -> (unplaced: Vec<Demand>) {
+    pub(crate) fn into_unplaced(self) -> (unplaced: Vec<(BlockId, Demand)>) {
         self.unplaced
     }
 }
 
 impl Unpublished {
     /// The publish relocation demands that found no room.
-    pub(crate) fn into_demands(self) -> (demands: Vec<Demand>) {
+    pub(crate) fn into_demands(self) -> (demands: Vec<(BlockId, Demand)>) {
         self.demands
     }
 }
@@ -633,6 +652,7 @@ pub ghost struct ArenaView {
 /// queued and not yet taken.
 pub ghost struct ArenasView {
     pub owner: QueueId,
+    pub tag: u8,
     pub lessee: QueueId,
     pub names: Map<BlockId, Vec<QueueId>>,
     pub page_pins: Map<(u32, u64, u64), u8>,
@@ -643,8 +663,8 @@ pub ghost struct ArenasView {
     pub retirements: Seq<Retirement>,
     pub flights: Seq<Flight>,
     pub question: Question,
-    pub pending: Seq<Vec<Demand>>,
-    pub pending_publishes: Seq<Vec<Demand>>,
+    pub pending: Seq<Vec<(BlockId, Demand)>>,
+    pub pending_publishes: Seq<Vec<(BlockId, Demand)>>,
     pub fresh: bool,
     pub next_id: u64,
     pub refusals: u64,
@@ -694,48 +714,36 @@ impl ArenaState {
 // What an output states, and the responses made by consuming it. None of these constructs an
 // effect, or a response other than the one its output answers.
 
-impl Demand {
-    /// The demand as the queue pair's allocator is asked it (`storage::Demand`): without the
-    /// block, which is the ledger's.
-    pub(crate) fn stated(&self) -> crate::storage::Demand {
-        crate::storage::Demand {
-            owner: self.owner,
-            context: self.context,
-            position: self.position,
-            arena: self.arena,
-            bytes: self.bytes,
-            align: self.align,
-            optional: self.optional,
-            copy_of: self.copy_of,
-        }
-    }
-}
-
 impl Allocate {
     /// The question's number, which its answer carries.
-    pub(crate) fn id(&self) -> u64 {
+    pub fn id(&self) -> u64 {
         self.id
     }
 
     /// The queue pair whose allocator answers.
-    pub(crate) fn owner(&self) -> QueueId {
+    pub fn owner(&self) -> QueueId {
         self.owner
     }
 
     /// The pages asked for, in order: one block's demands after another.
-    pub fn demands(&self) -> &[Demand] {
+    pub fn demands(&self) -> &[(BlockId, Demand)] {
         &self.demands
     }
 
     /// Every place the owner's arenas hold, for an allocator instance that has answered no
     /// question yet; `None` otherwise.
-    pub(crate) fn held(&self) -> Option<&[Page]> {
+    pub fn held(&self) -> Option<&[Page]> {
         self.held.as_deref()
     }
 
+    /// Target arena identifying the asking ledger when a queue pair leases dual ledgers.
+    pub fn arena(&self) -> Option<u32> {
+        self.arena
+    }
+
     /// The allocator's offsets for the demands, in their order (`None` where it found no room or
-    /// leaves an optional page out), as an input of the ledger.
-    pub fn answer(self, offsets: Vec<Option<u64>>) -> Input {
+    /// leaves an optional page out), as an input of a standalone [`super::Arenas`] ledger.
+    pub fn answer_ledger(self, offsets: Vec<Option<u64>>) -> Input {
         Input::Answered(Answered {
             id: self.id,
             offsets,
@@ -745,23 +753,28 @@ impl Allocate {
 
 impl Migrate {
     /// The question's number, which its answer carries.
-    pub(crate) fn id(&self) -> u64 {
+    pub fn id(&self) -> u64 {
         self.id
     }
 
     /// The queue pair whose allocator answers.
-    pub(crate) fn owner(&self) -> QueueId {
+    pub fn owner(&self) -> QueueId {
         self.owner
     }
 
     /// The required pages `allocate` left without room; none at a step's end.
-    pub fn unplaced(&self) -> &[Demand] {
+    pub fn unplaced(&self) -> &[(BlockId, Demand)] {
         &self.unplaced
     }
 
+    /// Target arena identifying the asking ledger when a queue pair leases dual ledgers.
+    pub fn arena(&self) -> Option<u32> {
+        self.arena
+    }
+
     /// The pages the allocator moves, each to its new place, in the order the base moves them,
-    /// as an input of the ledger.
-    pub fn answer(self, moves: Vec<(Page, Location)>) -> Input {
+    /// as an input of a standalone [`super::Arenas`] ledger.
+    pub fn answer_ledger(self, moves: Vec<(Page, Location)>) -> Input {
         Input::Migrated(Migrated { id: self.id, moves })
     }
 }
@@ -780,36 +793,36 @@ impl Place {
 
 impl Move {
     /// The move's number, which its end carries.
-    pub(crate) fn id(&self) -> u64 {
+    pub fn id(&self) -> u64 {
         self.id
     }
 
     /// The queue pair whose workers carry the move out and report its end: the lessee whose
     /// allocator named it, whoever holds the lease since.
-    pub(crate) fn owner(&self) -> QueueId {
+    pub fn owner(&self) -> QueueId {
         self.owner
     }
 
     /// The page's place now.
-    pub(crate) fn page(&self) -> Page {
+    pub fn page(&self) -> Page {
         self.page
     }
 
     /// Where the page goes.
-    pub(crate) fn to(&self) -> Location {
+    pub fn to(&self) -> Location {
         self.to
     }
 
-    /// The stamps of every batch stated to write the owner's pages when the move was accepted:
-    /// the copy starts after them.
-    pub(crate) fn after(&self) -> &[Stamp] {
+    /// The cross-session stamps of every batch stated to write the owner's pages when the move
+    /// was accepted: the copy starts after them.
+    pub(crate) fn stamps(&self) -> &[Stamp] {
         &self.after
     }
 
     /// The copy and the repointing of the block's tables ended (`ok` when both succeeded);
     /// `after` holds the stamps of the last batches launched with the page's old place. An input
-    /// of the ledger.
-    pub fn finished(self, ok: bool, after: Vec<Stamp>) -> Input {
+    /// of a standalone [`super::Arenas`] ledger.
+    pub fn finished_ledger(self, ok: bool, after: Vec<Stamp>) -> Input {
         Input::Finished(Finished {
             id: self.id,
             ok,
@@ -888,7 +901,7 @@ impl Fixed {
 #[cfg(test)]
 impl Shortage {
     /// The required pages left without room.
-    pub(crate) fn unplaced(&self) -> &[Demand] {
+    pub(crate) fn unplaced(&self) -> &[(BlockId, Demand)] {
         &self.unplaced
     }
 }
@@ -896,7 +909,7 @@ impl Shortage {
 #[cfg(test)]
 impl Unpublished {
     /// The publish relocation demands that found no room.
-    pub(crate) fn demands(&self) -> &[Demand] {
+    pub(crate) fn demands(&self) -> &[(BlockId, Demand)] {
         &self.demands
     }
 }

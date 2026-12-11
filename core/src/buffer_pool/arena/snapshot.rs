@@ -57,8 +57,8 @@ pub(crate) struct LedgerSnapshot {
     pub retirements: Vec<Retirement>,
     pub flights: Vec<Flight>,
     pub question: Question,
-    pub pending: Vec<Vec<Demand>>,
-    pub pending_publishes: Vec<Vec<Demand>>,
+    pub pending: Vec<Vec<(BlockId, Demand)>>,
+    pub pending_publishes: Vec<Vec<(BlockId, Demand)>>,
     pub fresh: bool,
     pub next_id: u64,
     pub refusals: u64,
@@ -68,10 +68,10 @@ pub(crate) struct LedgerSnapshot {
 #[cfg(verus_keep_ghost)]
 pub(crate) ghost enum QuestionState {
     Idle,
-    Allocate { id: u64, demands: Seq<Demand>, second: bool },
-    Migrate { id: u64, unplaced: Seq<Demand>, retry: Seq<Demand> },
-    Waiting { retry: Seq<Demand>, flights: Seq<u64>, retirements: Seq<u64> },
-    Publish { id: u64, demands: Seq<Demand> },
+    Allocate { id: u64, demands: Seq<(BlockId, Demand)>, second: bool },
+    Migrate { id: u64, unplaced: Seq<(BlockId, Demand)>, retry: Seq<(BlockId, Demand)> },
+    Waiting { retry: Seq<(BlockId, Demand)>, flights: Seq<u64>, retirements: Seq<u64> },
+    Publish { id: u64, demands: Seq<(BlockId, Demand)> },
 }
 
 /// What an image keeps of a ledger, each list by its values: every field of its abstraction but
@@ -79,6 +79,7 @@ pub(crate) ghost enum QuestionState {
 #[cfg(verus_keep_ghost)]
 pub(crate) ghost struct LedgerState {
     pub owner: QueueId,
+    pub tag: u8,
     pub lessee: QueueId,
     pub names: ISet<(BlockId, QueueId)>,
     pub lessee_open: bool,
@@ -88,8 +89,8 @@ pub(crate) ghost struct LedgerState {
     pub retirements: Seq<(u64, Seq<Stamp>, Option<QueueId>)>,
     pub flights: Seq<(u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>, QueueId, bool)>,
     pub question: QuestionState,
-    pub pending: Seq<Seq<Demand>>,
-    pub pending_publishes: Seq<Seq<Demand>>,
+    pub pending: Seq<Seq<(BlockId, Demand)>>,
+    pub pending_publishes: Seq<Seq<(BlockId, Demand)>>,
     pub fresh: bool,
     pub next_id: u64,
     pub refusals: u64,
@@ -132,7 +133,7 @@ pub(crate) open spec fn arena_snapshot_state(a: ArenaSnapshot) -> (u32, Medium, 
     (a.index, a.medium, a.bytes, a.held@)
 }
 
-pub(crate) open spec fn demands_state(d: Vec<Demand>) -> Seq<Demand> {
+pub(crate) open spec fn demands_state(d: Vec<(BlockId, Demand)>) -> Seq<(BlockId, Demand)> {
     d@
 }
 
@@ -145,6 +146,7 @@ pub(crate) open spec fn names_state(names: Map<BlockId, Vec<QueueId>>) -> ISet<(
 pub(crate) open spec fn ledger_state(v: ArenasView) -> LedgerState {
     LedgerState {
         owner: v.owner,
+        tag: v.tag,
         lessee: v.lessee,
         names: names_state(v.names),
         lessee_open: v.lessee_open,
@@ -154,8 +156,8 @@ pub(crate) open spec fn ledger_state(v: ArenasView) -> LedgerState {
         retirements: v.retirements.map_values(|r: Retirement| retirement_state(r)),
         flights: v.flights.map_values(|f: Flight| flight_state(f)),
         question: question_state(v.question),
-        pending: v.pending.map_values(|d: Vec<Demand>| demands_state(d)),
-        pending_publishes: v.pending_publishes.map_values(|d: Vec<Demand>| demands_state(d)),
+        pending: v.pending.map_values(|d: Vec<(BlockId, Demand)>| demands_state(d)),
+        pending_publishes: v.pending_publishes.map_values(|d: Vec<(BlockId, Demand)>| demands_state(d)),
         fresh: v.fresh,
         next_id: v.next_id,
         refusals: v.refusals,
@@ -167,6 +169,7 @@ impl LedgerSnapshot {
     pub(crate) open spec fn state(&self) -> LedgerState {
         LedgerState {
             owner: self.owner,
+            tag: self.tag,
             lessee: self.lessee,
             names: ISet::new(|e: (BlockId, QueueId)| self.names@.contains(e)),
             lessee_open: self.lessee_open,
@@ -176,8 +179,8 @@ impl LedgerSnapshot {
             retirements: self.retirements@.map_values(|r: Retirement| retirement_state(r)),
             flights: self.flights@.map_values(|f: Flight| flight_state(f)),
             question: question_state(self.question),
-            pending: self.pending@.map_values(|d: Vec<Demand>| demands_state(d)),
-            pending_publishes: self.pending_publishes@.map_values(|d: Vec<Demand>| demands_state(d)),
+            pending: self.pending@.map_values(|d: Vec<(BlockId, Demand)>| demands_state(d)),
+            pending_publishes: self.pending_publishes@.map_values(|d: Vec<(BlockId, Demand)>| demands_state(d)),
             fresh: self.fresh,
             next_id: self.next_id,
             refusals: self.refusals,
@@ -326,12 +329,14 @@ impl Arenas {
         ensures
             match res {
                 Some(m) => m.wf()
+                    && m.spec_ledger() == (image.owner, image.tag)
                     && ledger_state(m.view()) == image.state()
                     && forall|idx: u32, h: Held| !m.unheld_contains_spec(idx, h),
                 None => true,
             },
     {
         let owner = image.owner;
+        let tag = image.tag;
         let mut arenas: Vec<ArenaState> = Vec::new();
         let mut a: usize = 0;
         while a < image.arenas.len()
@@ -417,7 +422,7 @@ impl Arenas {
             f = f + 1;
         }
 
-        let mut pending: FifoQueue<Vec<Demand>> = FifoQueue::new();
+        let mut pending: FifoQueue<Vec<(BlockId, Demand)>> = FifoQueue::new();
         let mut p: usize = 0;
         while p < image.pending.len()
             invariant
@@ -439,7 +444,7 @@ impl Arenas {
             p = p + 1;
         }
 
-        let mut pending_publishes: FifoQueue<Vec<Demand>> = FifoQueue::new();
+        let mut pending_publishes: FifoQueue<Vec<(BlockId, Demand)>> = FifoQueue::new();
         let mut pp: usize = 0;
         while pp < image.pending_publishes.len()
             invariant
@@ -577,7 +582,7 @@ impl Arenas {
         let mut publish_demand_counts: DenseMap<(u32, u64, u64), u64> = DenseMap::new();
         proof {
             reveal(spec_publish_index_wf);
-            assert(pending_publishes.view().subrange(0, 0) =~= Seq::<Vec<Demand>>::empty());
+            assert(pending_publishes.view().subrange(0, 0) =~= Seq::<Vec<(BlockId, Demand)>>::empty());
         }
         if let Question::Publish { demands, .. } = &question {
             super::publish::index_demands_into(
@@ -688,6 +693,7 @@ impl Arenas {
 
         let m = Arenas {
             owner,
+            tag,
             lessee: image.lessee,
             names,
             page_pins: DenseMap::new(),
@@ -1140,9 +1146,8 @@ impl Arenas {
 
 impl Arenas {
     /// The ledger as an image states it ([`Arenas::restore`]); `None` while outputs wait to be
-    /// taken, which an image does not keep. `tag` identifies the ledger on its owning queue pair
-    /// (`0` = shared/default, `1` = epoch-private dual mutable).
-    pub(crate) fn stated(&self, tag: u8) -> Option<LedgerSnapshot> {
+    /// taken, which an image does not keep.
+    pub(crate) fn stated(&self) -> Option<LedgerSnapshot> {
         if !self.outputs.is_empty() {
             return None;
         }
@@ -1167,7 +1172,7 @@ impl Arenas {
         late_retired.sort_unstable_by_key(|p| (p.arena, p.offset, p.bytes));
         Some(LedgerSnapshot {
             owner: self.owner,
-            tag,
+            tag: self.tag,
             lessee: self.lessee,
             names,
             lessee_open: self.lessee_open,
@@ -1262,11 +1267,14 @@ impl Arenas {
     /// its writers.
     pub(crate) fn outstanding(&self) -> Vec<Output> {
         let mut outstanding = Vec::new();
+        let ledger = (self.owner, self.tag);
         match &self.question {
             Question::Allocate { id, demands, .. } | Question::Publish { id, demands } => {
                 outstanding.push(Output::Allocate(Allocate {
                     id: *id,
                     owner: self.lessee,
+                    ledger,
+                    arena: None,
                     demands: demands.clone(),
                     held: None,
                 }))
@@ -1274,6 +1282,8 @@ impl Arenas {
             Question::Migrate { id, unplaced, .. } => outstanding.push(Output::Migrate(Migrate {
                 id: *id,
                 owner: self.lessee,
+                ledger,
+                arena: None,
                 unplaced: unplaced.clone(),
             })),
             Question::Idle | Question::Waiting { .. } => {}
@@ -1284,6 +1294,7 @@ impl Arenas {
             Output::Move(Move {
                 id: flight.id,
                 owner: flight.owner,
+                ledger,
                 block: flight.block,
                 page: flight.from,
                 to: flight.to,

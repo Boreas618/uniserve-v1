@@ -19,22 +19,22 @@ pub(super) type TakeAnswer = (
     Vec<Vec<Held>>,
     Vec<Vec<Held>>,
     Vec<Place>,
-    Vec<Demand>,
-    Vec<Demand>,
+    Vec<(BlockId, Demand)>,
+    Vec<(BlockId, Demand)>,
     u64,
 );
 
 /// The range `x` of the arena at position `p` is a live page of a demand of `demands`.
-pub open spec fn of_demand(v: ArenasView, p: int, x: Held, demands: Seq<Demand>) -> bool {
+pub open spec fn of_demand(v: ArenasView, p: int, x: Held, demands: Seq<(BlockId, Demand)>) -> bool {
     exists|d: int|
-        0 <= d < demands.len() && x.hold == Hold::Live((#[trigger] demands[d]).block) && demands[d].arena
-            == v.arenas[p].index && demands[d].bytes == x.bytes && demands[d].align == x.align
+        0 <= d < demands.len() && x.hold == Hold::Live((#[trigger] demands[d]).0) && demands[d].1.arena
+            == v.arenas[p].index && demands[d].1.bytes == x.bytes && demands[d].1.align == x.align
 }
 
 /// What an answer has staged so far, per arena: the ranges it accepted (`temp`) and those of
 /// blocks it could not place whole (`undone`), each ordered and inside the arena, apart from each
 /// other and from what the arena holds; every accepted range a live page of a demand.
-pub open spec fn staged(v: ArenasView, temp: Seq<Vec<Held>>, undone: Seq<Vec<Held>>, demands: Seq<Demand>) -> bool {
+pub open spec fn staged(v: ArenasView, temp: Seq<Vec<Held>>, undone: Seq<Vec<Held>>, demands: Seq<(BlockId, Demand)>) -> bool {
     &&& temp.len() == v.arenas.len()
     &&& undone.len() == v.arenas.len()
     &&& forall|p: int|
@@ -77,7 +77,7 @@ pub open spec fn candidate_ok(
     v: ArenasView,
     temp: Seq<Vec<Held>>,
     undone: Seq<Vec<Held>>,
-    demands: Seq<Demand>,
+    demands: Seq<(BlockId, Demand)>,
     block: BlockId,
     c: (usize, Held),
 ) -> bool {
@@ -97,7 +97,7 @@ pub open spec fn run_ok(
     v: ArenasView,
     temp: Seq<Vec<Held>>,
     undone: Seq<Vec<Held>>,
-    demands: Seq<Demand>,
+    demands: Seq<(BlockId, Demand)>,
     block: BlockId,
     run: Seq<(usize, Held)>,
 ) -> bool {
@@ -112,7 +112,7 @@ pub open spec fn run_ok(
 }
 
 /// Some offset of the first `n` demands breaks I1 against what the arenas hold.
-pub open spec fn some_broken(v: ArenasView, demands: Seq<Demand>, offsets: Seq<Option<u64>>, n: int) -> bool {
+pub open spec fn some_broken(v: ArenasView, demands: Seq<(BlockId, Demand)>, offsets: Seq<Option<u64>>, n: int) -> bool {
     exists|i: int| 0 <= i < n && i < demands.len() && i < offsets.len() && breaks(v, #[trigger] demands[i], offsets[i])
 }
 
@@ -138,7 +138,7 @@ pub(super) proof fn lemma_stage_accepted(
     temp0: Seq<Vec<Held>>,
     temp1: Seq<Vec<Held>>,
     undone: Seq<Vec<Held>>,
-    demands: Seq<Demand>,
+    demands: Seq<(BlockId, Demand)>,
     block: BlockId,
     run: Seq<(usize, Held)>,
     placed: Seq<Place>,
@@ -245,7 +245,7 @@ pub(super) proof fn lemma_stage_undone(
     temp: Seq<Vec<Held>>,
     undone0: Seq<Vec<Held>>,
     undone1: Seq<Vec<Held>>,
-    demands: Seq<Demand>,
+    demands: Seq<(BlockId, Demand)>,
     block: BlockId,
     run: Seq<(usize, Held)>,
 )
@@ -354,7 +354,7 @@ pub(super) proof fn lemma_answered_done(
     o: ArenasView,
     post: ArenasView,
     ans: Answered,
-    demands: Seq<Demand>,
+    demands: Seq<(BlockId, Demand)>,
     second: bool,
     temp: Seq<Vec<Held>>,
     undone: Seq<Vec<Held>>,
@@ -389,6 +389,7 @@ pub(super) proof fn lemma_answered_done(
         post.completed == o.completed,
         post.writers == o.writers,
         post.owner == o.owner,
+        post.tag == o.tag,
         post.lessee == o.lessee,
         post.names == o.names,
         post.page_pins == o.page_pins,
@@ -587,7 +588,7 @@ pub(super) proof fn lemma_answered_done(
 impl Arenas {
     /// Asks `migrate(unplaced)` under the next number, to ask `allocate(retry)` again once its
     /// moves are done, and reports `retry` short once numbers ran out.
-    pub(super) fn ask_migrate(&mut self, unplaced: Vec<Demand>, retry: Vec<Demand>)
+    pub(super) fn ask_migrate(&mut self, unplaced: Vec<(BlockId, Demand)>, retry: Vec<(BlockId, Demand)>)
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
@@ -629,7 +630,13 @@ impl Arenas {
         self.pending_migrate = false;
         self.question = Question::Migrate { id, unplaced: copy_demands(&unplaced), retry };
         self.next_id = id + 1;
-        self.outputs.push_back(Output::Migrate(Migrate { id, owner: self.lessee, unplaced }));
+        self.outputs.push_back(Output::Migrate(Migrate {
+            id,
+            owner: self.lessee,
+            ledger: (self.owner, self.tag),
+            arena: None,
+            unplaced,
+        }));
         proof {
             reveal(spec_publish_index_wf);
             assert forall|k: (u32, u64, u64)|
@@ -1003,7 +1010,7 @@ impl Arenas {
     /// placed by the lessee's allocator, but `queue`'s tables name its pages: `queue` names the
     /// blocks of its demands, and the live pages of a block that becomes fixed are stated fixed
     /// before the question asks for its demands.
-    pub(super) fn step(&mut self, stamp: Stamp, queue: QueueId, demands: Vec<Demand>)
+    pub(super) fn step(&mut self, stamp: Stamp, queue: QueueId, demands: Vec<(BlockId, Demand)>)
         requires
             old(self).wf(),
         ensures
@@ -1027,14 +1034,14 @@ impl Arenas {
                     self.names.wf(),
                     self.view() == (ArenasView { names: self.view().names, ..pre }),
                     names_kept(pre.names, self.view().names),
-                    forall|i: int| 0 <= i < d ==> named(self.view(), #[trigger] demands@[i].block, queue),
+                    forall|i: int| 0 <= i < d ==> named(self.view(), #[trigger] demands@[i].0, queue),
                     forall|b: BlockId, q: QueueId| #[trigger] named(self.view(), b, q) ==> named(pre, b, q) || (q == queue
-                        && exists|i: int| 0 <= i < d && (#[trigger] demands@[i]).block == b),
+                        && exists|i: int| 0 <= i < d && (#[trigger] demands@[i]).0 == b),
                     forall|k: int| 0 <= k < newly@.len() ==> fixed(self.view(), #[trigger] newly@[k]),
                 decreases demands@.len() - d,
             {
                 let ghost before = self.view();
-                let block = demands[d].block;
+                let block = demands[d].0;
                 let was = self.is_fixed(block);
                 name_block(&mut self.names, block, queue);
                 proof {
@@ -1043,16 +1050,16 @@ impl Arenas {
                     assert forall|k: int| 0 <= k < newly@.len() implies fixed(cur, #[trigger] newly@[k]) by {
                         lemma_fixed_kept(before.names, cur.names, pre.lessee, newly@[k]);
                     };
-                    assert forall|i: int| 0 <= i < d + 1 implies named(cur, #[trigger] demands@[i].block, queue) by {
+                    assert forall|i: int| 0 <= i < d + 1 implies named(cur, #[trigger] demands@[i].0, queue) by {
                         if i < d {
-                            assert(named(before, demands@[i].block, queue));
+                            assert(named(before, demands@[i].0, queue));
                         }
                     };
                     assert forall|b: BlockId, q: QueueId| #[trigger] named(cur, b, q) implies named(pre, b, q) || (q == queue
-                        && exists|i: int| 0 <= i < d + 1 && (#[trigger] demands@[i]).block == b) by {
+                        && exists|i: int| 0 <= i < d + 1 && (#[trigger] demands@[i]).0 == b) by {
                         if !named(before, b, q) {
                             assert(b == block && q == queue);
-                            assert(demands@[d as int].block == b);
+                            assert(demands@[d as int].0 == b);
                         }
                     };
                 }
@@ -1143,7 +1150,7 @@ impl Arenas {
         temp: &Vec<Vec<Held>>,
         undone: &Vec<Vec<Held>>,
         run: &Vec<(usize, Held)>,
-        demands: &Vec<Demand>,
+        demands: &Vec<(BlockId, Demand)>,
         i: usize,
         o: u64,
     ) -> (res: Option<(usize, Held)>)
@@ -1154,7 +1161,7 @@ impl Arenas {
         ensures
             match res {
                 Some(c) => {
-                    &&& candidate_ok(self.view(), temp@, undone@, demands@, demands@[i as int].block, c)
+                    &&& candidate_ok(self.view(), temp@, undone@, demands@, demands@[i as int].0, c)
                     &&& c.1.offset == o
                     &&& forall|j: int| 0 <= j < run@.len() && (#[trigger] run@[j]).0 == c.0 ==> apart(run@[j].1, c.1.offset as int, c.1.bytes as int)
                 },
@@ -1164,7 +1171,7 @@ impl Arenas {
     {
         let ghost v = self.view();
         let d = demands[i];
-        let p = match position(&self.arenas, d.arena) {
+        let p = match position(&self.arenas, d.1.arena) {
             Some(p) => p,
             None => return None,
         };
@@ -1174,21 +1181,21 @@ impl Arenas {
             assert(ordered(temp@[p as int]@) && ordered(undone@[p as int]@));
         }
         let bytes = self.arenas[p].bytes;
-        if d.bytes == 0 || d.align == 0 || d.bytes > bytes || o > bytes - d.bytes || o % d.align != 0 {
+        if d.1.bytes == 0 || d.1.align == 0 || d.1.bytes > bytes || o > bytes - d.1.bytes || o % d.1.align != 0 {
             return None;
         }
-        if !self.arenas[p].held.fits(o, d.bytes) || !fits(&temp[p], o, d.bytes) || !fits(&undone[p], o, d.bytes) {
+        if !self.arenas[p].held.fits(o, d.1.bytes) || !fits(&temp[p], o, d.1.bytes) || !fits(&undone[p], o, d.1.bytes) {
             return None;
         }
-        if !run_apart(run, p, o, d.bytes) {
+        if !run_apart(run, p, o, d.1.bytes) {
             return None;
         }
-        let e = Held { offset: o, bytes: d.bytes, align: d.align, hold: Hold::Live(d.block) };
+        let e = Held { offset: o, bytes: d.1.bytes, align: d.1.align, hold: Hold::Live(d.0) };
         proof {
             assert(of_demand(v, p as int, e, demands@));
             assert(within(e, v.arenas[p as int].bytes));
-            assert(at_arena(v, p as int, d.arena));
-            assert(free_in(v.arenas[p as int].held, o as int, d.bytes as int));
+            assert(at_arena(v, p as int, d.1.arena));
+            assert(free_in(v.arenas[p as int].held, o as int, d.1.bytes as int));
             assert(!breaks(v, d, Some(o)));
         }
         Some((p, e))
@@ -1201,7 +1208,7 @@ impl Arenas {
     /// asked to make room for) and all its demands are asked of `allocate` again. Returns the
     /// accepted and undone ranges per arena, the `Place`s, the unplaced demands, the retried
     /// demands and the count of refused offsets.
-    pub(super) fn take_answer(&self, demands: &Vec<Demand>, offsets: &Vec<Option<u64>>) -> (res: TakeAnswer)
+    pub(super) fn take_answer(&self, demands: &Vec<(BlockId, Demand)>, offsets: &Vec<Option<u64>>) -> (res: TakeAnswer)
         requires
             spec_arenas_wf(self.view()),
         ensures
@@ -1243,8 +1250,8 @@ impl Arenas {
             };
         }
         let mut placed: Vec<Place> = Vec::new();
-        let mut unplaced: Vec<Demand> = Vec::new();
-        let mut retry: Vec<Demand> = Vec::new();
+        let mut unplaced: Vec<(BlockId, Demand)> = Vec::new();
+        let mut retry: Vec<(BlockId, Demand)> = Vec::new();
         let mut refused: u64 = 0;
         let mut i: usize = 0;
         while i < demands.len()
@@ -1258,13 +1265,13 @@ impl Arenas {
             decreases demands@.len() - i,
         {
             let start = i;
-            let block = demands[i].block;
+            let block = demands[i].0;
             let mut run: Vec<(usize, Held)> = Vec::new();
             // The block's demands that found no candidate: what it lacks room for.
-            let mut failing: Vec<Demand> = Vec::new();
+            let mut failing: Vec<(BlockId, Demand)> = Vec::new();
             let mut whole = true;
             let mut required = false;
-            while i < demands.len() && demands[i].block == block
+            while i < demands.len() && demands[i].0 == block
                 invariant
                     start <= i <= demands@.len(),
                     v == self.view(),
@@ -1275,7 +1282,7 @@ impl Arenas {
                     some_broken(v, demands@, offsets@, i as int) ==> refused > 0,
                 decreases demands@.len() - i,
             {
-                if !demands[i].optional {
+                if !demands[i].1.optional {
                     required = true;
                 }
                 let offset = if i < offsets.len() { offsets[i] } else { None };
@@ -1290,7 +1297,7 @@ impl Arenas {
                             Some(c) => {
                                 run.push(c);
                                 proof {
-                                    assert(demands@[i as int].block == block);
+                                    assert(demands@[i as int].0 == block);
                                     assert forall|j: int, k: int|
                                         #![trigger run@[j], run@[k]]
                                         0 <= j < run@.len() && 0 <= k < run@.len() && j != k && run@[j].0 == run@[k].0

@@ -241,12 +241,20 @@ impl Revoke {
 
     /// The answer to this revocation: nothing reads the borrowed blocks any more, and nothing
     /// can. The backend makes it only once it saw that, and only from the revocation it answers.
-    pub fn revoked(self) -> Revoked {
+    pub fn revoked(self) -> (res: Revoked)
+        ensures
+            res.spec_key() == self.spec_key(),
+    {
         Revoked {
             peer: self.peer,
             client: self.client,
             owner: self.owner,
         }
+    }
+
+    /// Specification identity `(peer, client, owner)` of the revoked borrow requested by `self`.
+    pub closed spec fn spec_key(&self) -> (u64, ClientId, OwnerId) {
+        (self.peer, self.client, self.owner)
     }
 }
 
@@ -257,6 +265,13 @@ pub struct Revoked {
     peer: u64,
     client: ClientId,
     owner: OwnerId,
+}
+
+impl Revoked {
+    /// Specification identity `(peer, client, owner)` of the revoked borrow answered by `self`.
+    pub closed spec fn spec_key(&self) -> (u64, ClientId, OwnerId) {
+        (self.peer, self.client, self.owner)
+    }
 }
 
 /// Opaque predicate asserting every `BlockId` in a lent-blocks lookup map is live in `blocks`.
@@ -794,6 +809,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let client = queue.0;
         if self.workload.owners_find(client, owner).is_some() {
@@ -819,10 +835,17 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         let lender = match self.lends_remove(client, owner) {
             Some(queue) => queue,
-            None => return false,
+            None => {
+                proof {
+                    super::lemma_reclaim_frame_preserves(*old(self), *self);
+                }
+                return false;
+            }
         };
         self.orphan(client, owner);
         if let Some(found) = self.owners_remove(client, owner) {
@@ -852,6 +875,7 @@ impl BufferPool {
                 invariant
                     self.inv(),
                     super::keeps_outputs(*old(self), *self),
+                    super::reclaim_frame(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
                     self._ghost_priv@ == old(self)._ghost_priv@,
@@ -898,8 +922,20 @@ impl BufferPool {
             }
         }
         self.sweep();
+        let ghost after_sweep = *self;
+        proof {
+            super::lemma_reclaim_frame_preserves(*old(self), after_sweep);
+        }
         self.settle();
+        let ghost after_settle = *self;
         self.complete(lender, RequestId(0), Completion::Returned { owner });
+        proof {
+            super::lemma_borrows_preserved_trans(*old(self), after_sweep, after_settle);
+            super::lemma_live_copies_preserved_trans(*old(self), after_sweep, after_settle);
+            super::lemma_reclaim_frame_preserves(after_settle, *self);
+            super::lemma_borrows_preserved_trans(*old(self), after_settle, *self);
+            super::lemma_live_copies_preserved_trans(*old(self), after_settle, *self);
+        }
         true
     }
 
@@ -916,16 +952,15 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         let mut due: Vec<(ClientId, OwnerId)> = Vec::new();
         let mut i: usize = 0;
         while i < self.handoffs.lends.len()
             invariant
                 self.inv(),
-                self._ghost_held@ == old(self)._ghost_held@,
-                self._ghost_priv@ == old(self)._ghost_priv@,
-                self._ghost_commit@ == old(self)._ghost_commit@,
-                super::keeps_outputs(*old(self), *self),
+                *self == *old(self),
                 0 <= i <= self.handoffs.lends.keys_spec().len(),
             decreases self.handoffs.lends.keys_spec().len() - i,
         {
@@ -962,6 +997,9 @@ impl BufferPool {
             }
             si = si + 1;
         }
+        proof {
+            super::lemma_preserved_refl(*self);
+        }
         let mut j: usize = 0;
         while j < due.len()
             invariant
@@ -972,11 +1010,18 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::borrows_preserved(*old(self), *self),
+                super::live_copies_preserved(*old(self), *self),
                 0 <= j <= due@.len(),
             decreases due@.len() - j,
         {
+            let ghost pre_gb = *self;
             let (client, owner) = due[j];
             let _ = self.give_back(client, owner);
+            proof {
+                super::lemma_borrows_preserved_trans(*old(self), pre_gb, *self);
+                super::lemma_live_copies_preserved_trans(*old(self), pre_gb, *self);
+            }
             j = j + 1;
         }
         due.len() > 0
@@ -1785,6 +1830,12 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            peer < REVOKING ==> super::borrow_released_frame(
+                *old(self),
+                *final(self),
+                (peer, client, owner),
+            ),
+            peer >= REVOKING ==> super::borrows_unchanged_frame(*old(self), *final(self)),
     {
         if peer >= REVOKING {
             return false;
@@ -1807,6 +1858,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            super::borrower_gone_frame(*old(self), *final(self)),
     {
         let mut asked: Vec<Revoke> = Vec::new();
         if peer >= REVOKING {
@@ -1856,6 +1908,16 @@ impl BufferPool {
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
+                self.store.blocks@ == old(self).store.blocks@,
+                self.store.cache == old(self).store.cache,
+                self.store.holds == old(self).store.holds,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.copies == old(self).workload.copies,
+                self.paging.placing == old(self).paging.placing,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                forall|k: int| 0 <= k < gone@.len() ==> (#[trigger] gone@[k]).0 == peer,
                 0 <= i <= self.handoffs.borrows.keys_spec().len(),
             decreases self.handoffs.borrows.keys_spec().len() - i,
         {
@@ -1909,12 +1971,24 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.store.blocks@ == old(self).store.blocks@,
+                self.store.cache == old(self).store.cache,
+                self.store.holds == old(self).store.holds,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.copies == old(self).workload.copies,
+                self.paging.placing == old(self).paging.placing,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                super::borrows_modulo_peer_eq(old(self).handoffs.borrows, self.handoffs.borrows),
+                forall|k: int| 0 <= k < gone@.len() ==> (#[trigger] gone@[k]).0 == peer,
                 peer < REVOKING,
                 0 <= j <= gone@.len(),
             decreases gone@.len() - j,
         {
+            let ghost pre_iter_borrows = self.handoffs.borrows;
             let (_, client, owner) = gone[j];
             if let Some(blocks) = self.borrows_remove(gone[j]) {
+                let ghost after_rm1 = self.handoffs.borrows;
                 // The same borrow taken again on another connection of the same number cannot
                 // be, but a revocation already asked under this key keeps its blocks as well:
                 // its answer releases both.
@@ -1933,6 +2007,20 @@ impl BufferPool {
                 proof {
                     assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
                     assert(held@ =~= blocks@);
+                }
+                let ghost prior_opt: Option<Vec<BlockId>> = if pre_iter_borrows.dom_spec().contains(held_by) {
+                    Some(pre_iter_borrows.map_view()[held_by])
+                } else {
+                    None
+                };
+                proof {
+                    assert(gone@[j as int] == (peer, client, owner));
+                    assert(held_by != gone@[j as int]);
+                    assert(after_rm1.dom_spec().contains(held_by)
+                        == pre_iter_borrows.dom_spec().contains(held_by));
+                    if pre_iter_borrows.dom_spec().contains(held_by) {
+                        assert(after_rm1.map_view()[held_by] == pre_iter_borrows.map_view()[held_by]);
+                    }
                 }
                 if let Some(prior) = self.borrows_remove(held_by) {
                     let ghost base_held = held@;
@@ -1956,6 +2044,7 @@ impl BufferPool {
                         };
                     }
                 }
+                let ghost after_rm2 = self.handoffs.borrows;
                 let (memories, pages) = self.held_extent(held.as_slice());
                 proof {
                     assert forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b) + bid_seq_count(held@, b)
@@ -1965,7 +2054,60 @@ impl BufferPool {
                         <= held_at(self._ghost_held@, b)
                     by {};
                 }
+                let ghost ins_held = held@;
                 let _ = self.borrows_insert(held_by, held);
+                proof {
+                    assert(gone@[j as int] == (peer, client, owner));
+                    assert forall|rp: u64, c: ClientId, o: OwnerId, bid: BlockId|
+                        #[trigger] super::borrows_has_share(self.handoffs.borrows, rp, c, o, bid)
+                            == super::borrows_has_share(pre_iter_borrows, rp, c, o, bid)
+                    by {
+                        if rp < REVOKING {
+                            if rp == peer && c == client && o == owner {
+                                assert(!after_rm1.dom_spec().contains((peer, client, owner)));
+                                assert(!after_rm2.dom_spec().contains((peer, client, owner)));
+                                assert(!self.handoffs.borrows.dom_spec().contains((peer, client, owner)));
+                                assert(self.handoffs.borrows.dom_spec().contains(held_by));
+                                assert(self.handoffs.borrows.map_view()[held_by]@ =~= ins_held);
+                                match prior_opt {
+                                    Some(pr) => {
+                                        assert(pre_iter_borrows.dom_spec().contains(held_by));
+                                        assert(after_rm1.dom_spec().contains(held_by));
+                                        assert(after_rm1.map_view()[held_by] == pr);
+                                        assert(ins_held =~= blocks@ + pr@);
+                                        lemma_seq_sum_concat(blocks@, pr@, f_bid_count(bid));
+                                    }
+                                    None => {
+                                        assert(!pre_iter_borrows.dom_spec().contains(held_by));
+                                        assert(!after_rm1.dom_spec().contains(held_by));
+                                        assert(ins_held =~= blocks@);
+                                    }
+                                }
+                            } else {
+                                let k1 = (rp, c, o);
+                                let k2 = ((rp + REVOKING) as u64, c, o);
+                                assert(k1 != (peer, client, owner) && k1 != held_by);
+                                assert(k2 != (peer, client, owner) && k2 != held_by);
+                                assert(after_rm1.dom_spec().contains(k1) == pre_iter_borrows.dom_spec().contains(k1));
+                                assert(after_rm2.dom_spec().contains(k1) == after_rm1.dom_spec().contains(k1));
+                                assert(self.handoffs.borrows.dom_spec().contains(k1) == after_rm2.dom_spec().contains(k1));
+                                if pre_iter_borrows.dom_spec().contains(k1) {
+                                    assert(after_rm1.map_view()[k1] == pre_iter_borrows.map_view()[k1]);
+                                    assert(after_rm2.map_view()[k1] == after_rm1.map_view()[k1]);
+                                    assert(self.handoffs.borrows.map_view()[k1] == after_rm2.map_view()[k1]);
+                                }
+                                assert(after_rm1.dom_spec().contains(k2) == pre_iter_borrows.dom_spec().contains(k2));
+                                assert(after_rm2.dom_spec().contains(k2) == after_rm1.dom_spec().contains(k2));
+                                assert(self.handoffs.borrows.dom_spec().contains(k2) == after_rm2.dom_spec().contains(k2));
+                                if pre_iter_borrows.dom_spec().contains(k2) {
+                                    assert(after_rm1.map_view()[k2] == pre_iter_borrows.map_view()[k2]);
+                                    assert(after_rm2.map_view()[k2] == after_rm1.map_view()[k2]);
+                                    assert(self.handoffs.borrows.map_view()[k2] == after_rm2.map_view()[k2]);
+                                }
+                            }
+                        }
+                    };
+                }
                 asked.push(Revoke {
                     peer,
                     client,
@@ -1973,6 +2115,30 @@ impl BufferPool {
                     memories,
                     pages,
                 });
+            } else {
+                proof {
+                    assert(!pre_iter_borrows.dom_spec().contains(gone@[j as int]));
+                    assert forall|rp: u64, c: ClientId, o: OwnerId, bid: BlockId|
+                        #[trigger] super::borrows_has_share(self.handoffs.borrows, rp, c, o, bid)
+                            == super::borrows_has_share(pre_iter_borrows, rp, c, o, bid)
+                    by {
+                        if rp < REVOKING {
+                            assert(self.handoffs.borrows.dom_spec().contains((rp, c, o))
+                                == pre_iter_borrows.dom_spec().contains((rp, c, o)));
+                            assert(self.handoffs.borrows.dom_spec().contains(((rp + REVOKING) as u64, c, o))
+                                == pre_iter_borrows.dom_spec().contains(((rp + REVOKING) as u64, c, o)));
+                        }
+                    };
+                }
+            }
+            proof {
+                assert forall|rp: u64, c: ClientId, o: OwnerId, bid: BlockId|
+                    #[trigger] super::borrows_has_share(self.handoffs.borrows, rp, c, o, bid)
+                        == super::borrows_has_share(old(self).handoffs.borrows, rp, c, o, bid)
+                by {
+                    assert(super::borrows_has_share(self.handoffs.borrows, rp, c, o, bid)
+                        == super::borrows_has_share(pre_iter_borrows, rp, c, o, bid));
+                };
             }
             j = j + 1;
         }
@@ -1992,6 +2158,12 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            answer.spec_key().0 < REVOKING ==> super::borrow_released_frame(
+                *old(self),
+                *final(self),
+                ((answer.spec_key().0 + REVOKING) as u64, answer.spec_key().1, answer.spec_key().2),
+            ),
+            answer.spec_key().0 >= REVOKING ==> super::borrows_unchanged_frame(*old(self), *final(self)),
     {
         if answer.peer >= REVOKING {
             return false;
@@ -2012,12 +2184,22 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::borrows_removed_key(old(self).handoffs.borrows, final(self).handoffs.borrows, key),
+            super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
+            super::non_placing_copies_kept(
+                old(self).paging.placing,
+                old(self).workload.copies,
+                final(self).paging.placing,
+                final(self).workload.copies,
+            ),
+            final(self).workload.groups == old(self).workload.groups,
     {
         let blocks = match self.borrows_remove(key) {
             Some(blocks) => blocks,
             None => return false,
         };
         let ghost after_rm = self._ghost_held@;
+        let ghost after_rm_borrows = self.handoffs.borrows;
         proof {
             assert forall|b: BlockId|
                 #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
@@ -2063,6 +2245,11 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.handoffs.borrows == after_rm_borrows,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.copies == old(self).workload.copies,
+                self.paging.placing == old(self).paging.placing,
+                super::blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 entry_held == old(self)._ghost_held@,
@@ -2271,6 +2458,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let mut blocks: Vec<(u8, u32)> = Vec::new();
         let mut runs: Vec<crate::storage::Page> = Vec::new();
@@ -2282,6 +2470,7 @@ impl BufferPool {
                 held_eq(self._ghost_priv@, old(self)._ghost_priv@),
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
+                super::reclaim_frame(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= si <= slots@.len(),
@@ -2750,6 +2939,8 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         let client = queue.0;
         proof {
@@ -2804,6 +2995,8 @@ impl BufferPool {
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 self.workload.copies == old(self).workload.copies,
                 self.workload.groups == old(self).workload.groups,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.topology.classes == old(self).topology.classes,
                 self.store.blocks@ == old(self).store.blocks@,
                 super::keeps_outputs(*old(self), *self),
@@ -2845,6 +3038,8 @@ impl BufferPool {
                     self._ghost_commit@ == old(self)._ghost_commit@,
                     self.workload.copies == old(self).workload.copies,
                     self.workload.groups == old(self).workload.groups,
+                    self.handoffs.borrows == old(self).handoffs.borrows,
+                    self.paging.placing == old(self).paging.placing,
                     self.topology.classes == old(self).topology.classes,
                     self.store.blocks@ == old(self).store.blocks@,
                     super::keeps_outputs(*old(self), *self),
@@ -2927,6 +3122,9 @@ impl BufferPool {
         // Transfer Server copies. Mount all blocks directly as `Held::Shared`.
         if !slots.is_empty() && miss_runs.is_empty() {
             let (blocks, runs) = self.mount_reused_import(client, owner, &slots);
+            proof {
+                super::lemma_reclaim_frame_preserves(*old(self), *self);
+            }
             return BatchLaunch::Reused(blocks, runs);
         }
 
@@ -2939,15 +3137,20 @@ impl BufferPool {
         let mut wi: usize = 0;
         while wi < miss_runs.len()
             invariant
+                old(self).inv(),
                 self.inv(),
                 self.workload.copies == old(self).workload.copies,
+                self.workload.groups == old(self).workload.groups,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b),
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
                 miss_runs@.len() > 0 ==> memory.0 != 0,
                 self.store.blocks@.len() >= old(self).store.blocks@.len(),
-                forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
-                    ==> self.store.blocks@[b].is_some(),
+                forall|b: int| 0 <= b < old(self).store.blocks@.len() && (#[trigger] old(self).store.blocks@[b]).is_some()
+                    ==> self.store.blocks@[b].is_some()
+                        && self.store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@,
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
@@ -2993,8 +3196,17 @@ impl BufferPool {
                             lemma_seq_sum_push(pre_taken, alloc_v, f_vec_bid_refs(b));
                         };
                     }
+                    let ghost before_rec = *self;
+                    proof {
+                        super::lemma_monotone_alloc_preserves(*old(self), before_rec);
+                    }
                     self.reclaim_all(gone);
                     self.evict_client_imported_in_region(client, region);
+                    proof {
+                        super::lemma_reclaim_frame_preserves(before_rec, *self);
+                        super::lemma_borrows_preserved_trans(*old(self), before_rec, *self);
+                        super::lemma_live_copies_preserved_trans(*old(self), before_rec, *self);
+                    }
                     return BatchLaunch::Shortage;
                 }
             }
@@ -3019,15 +3231,23 @@ impl BufferPool {
         let mut wp: usize = 0;
         while wp < miss_runs.len()
             invariant
+                old(self).inv(),
                 self.inv(),
                 self.workload.copies == old(self).workload.copies,
+                self.workload.groups == old(self).workload.groups,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                forall|t: (QueueId, RequestId)|
+                    t != (queue, request) ==>
+                        #[trigger] super::task_is_placing(self.paging.placing, t)
+                            == super::task_is_placing(old(self).paging.placing, t),
                 self.topology.classes == old(self).topology.classes,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
                     && held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
                 self.store.blocks@.len() >= old(self).store.blocks@.len(),
-                forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
-                    ==> self.store.blocks@[b].is_some(),
+                forall|b: int| 0 <= b < old(self).store.blocks@.len() && (#[trigger] old(self).store.blocks@[b]).is_some()
+                    ==> self.store.blocks@[b].is_some()
+                        && self.store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@,
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
@@ -3099,20 +3319,26 @@ impl BufferPool {
             self.owner_set_moving(oidx, true);
         }
 
+        let ghost after_wp_placing = self.paging.placing;
         let ghost after_alloc = self._ghost_held@;
         let deadline = Some(Deadline::At(sat_add_u64(self.workload.now, self.workload.limits.0)));
         let mut copies: Vec<Copy> = Vec::new();
         let mut wi2: usize = 0;
         while wi2 < miss_runs.len()
             invariant
+                old(self).inv(),
                 self.inv(),
                 self.workload.copies == old(self).workload.copies,
+                self.workload.groups == old(self).workload.groups,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == after_wp_placing,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
                     && held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
                 self.store.blocks@.len() >= old(self).store.blocks@.len(),
-                forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
-                    ==> self.store.blocks@[b].is_some(),
+                forall|b: int| 0 <= b < old(self).store.blocks@.len() && (#[trigger] old(self).store.blocks@[b]).is_some()
+                    ==> self.store.blocks@[b].is_some()
+                        && self.store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@,
                 reads_index.wf(),
                 reads_index_live(*reads_index, old(self).store.blocks@),
                 super::keeps_outputs(*old(self), *self),
@@ -3155,10 +3381,14 @@ impl BufferPool {
                 invariant
                     self.inv(),
                     self.workload.copies == old(self).workload.copies,
+                    self.workload.groups == old(self).workload.groups,
+                    self.handoffs.borrows == old(self).handoffs.borrows,
+                    self.paging.placing == after_wp_placing,
                     self._ghost_commit@ == old(self)._ghost_commit@,
                     self.store.blocks@.len() >= old(self).store.blocks@.len(),
-                    forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
-                        ==> self.store.blocks@[b].is_some(),
+                    forall|b: int| 0 <= b < old(self).store.blocks@.len() && (#[trigger] old(self).store.blocks@[b]).is_some()
+                        ==> self.store.blocks@[b].is_some()
+                            && self.store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@,
                     reads_index.wf(),
                     reads_index_live(*reads_index, old(self).store.blocks@),
                     super::keeps_outputs(*old(self), *self),
@@ -3352,7 +3582,23 @@ impl BufferPool {
             self.begin_span(task);
             self.outbox.started.push_back(task);
         }
+        let ghost before_apply = *self;
+        proof {
+            assert forall|t: (QueueId, RequestId)| #[trigger] super::copy_task_live(*old(self), t) implies ({
+                &&& !super::task_is_placing(before_apply.paging.placing, t)
+                &&& before_apply.workload.copies.dom_spec().contains(t)
+                &&& before_apply.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
+            }) by {
+                assert(t != task);
+            };
+            super::lemma_monotone_alloc_preserves(*old(self), before_apply);
+        }
         self.apply(effects);
+        proof {
+            super::lemma_reclaim_frame_preserves(before_apply, *self);
+            super::lemma_borrows_preserved_trans(*old(self), before_apply, *self);
+            super::lemma_live_copies_preserved_trans(*old(self), before_apply, *self);
+        }
         BatchLaunch::Started
     }
 
@@ -3459,6 +3705,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::reclaim_frame(*old(self), *final(self)),
             forall|b: BlockId|
                 #[trigger] held_at(old(self)._ghost_held@, b) >= 1
                     && (b as int) < old(self).store.blocks@.len()
@@ -3564,6 +3811,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::reclaim_frame(*old(self), *final(self)),
             forall|b: BlockId|
                 #[trigger] held_at(old(self)._ghost_held@, b) >= 1
                     && (b as int) < old(self).store.blocks@.len()
@@ -3718,6 +3966,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::reclaim_frame(*old(self), *final(self)),
             forall|b: BlockId|
                 #[trigger] held_at(old(self)._ghost_held@, b) >= 1
                     && (b as int) < old(self).store.blocks@.len()
@@ -3815,6 +4064,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::reclaim_frame(*old(self), *final(self)),
             forall|b: BlockId|
                 #[trigger] held_at(old(self)._ghost_held@, b) >= 1
                     && (b as int) < old(self).store.blocks@.len()
@@ -3893,6 +4143,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let importing = match self.imports_remove(task) {
             Some(imp) => imp,
@@ -3943,6 +4194,7 @@ impl BufferPool {
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
+                super::reclaim_frame(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 self.store.blocks@ == old(self).store.blocks@,
@@ -4030,6 +4282,7 @@ impl BufferPool {
                         ==> held_at(self._ghost_priv@, b) == held_at(old(self)._ghost_priv@, b))
                     && held_at(self._ghost_priv@, b) <= held_at(old(self)._ghost_priv@, b),
                 super::keeps_outputs(*old(self), *self),
+                super::reclaim_frame(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= si <= importing.slots@.len(),
@@ -4666,16 +4919,29 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         if self.workload.copies_find(task).is_some() {
+            proof {
+                super::lemma_preserved_refl(*self);
+            }
             return;
         }
         let mut fl = match self.follows_remove(task) {
             Some(f) => f,
-            None => return,
+            None => {
+                proof {
+                    super::lemma_reclaim_frame_preserves(*old(self), *self);
+                }
+                return;
+            }
         };
         if fl.in_flight {
             self.follows_insert(task, fl);
+            proof {
+                super::lemma_reclaim_frame_preserves(*old(self), *self);
+            }
             return;
         }
         let client = task.0.0;
@@ -4698,6 +4964,9 @@ impl BufferPool {
                         done: true,
                     },
                 );
+                proof {
+                    super::lemma_reclaim_frame_preserves(*old(self), *self);
+                }
                 return;
             }
         };
@@ -4722,6 +4991,9 @@ impl BufferPool {
                             done: true,
                         },
                     );
+                    proof {
+                        super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    }
                     return;
                 }
             };
@@ -4761,6 +5033,7 @@ impl BufferPool {
                 held_eq(self._ghost_priv@, old(self)._ghost_priv@),
                 held_eq(self._ghost_commit@, old(self)._ghost_commit@),
                 super::keeps_outputs(*old(self), *self),
+                super::reclaim_frame(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 !self.workload.copies.dom_spec().contains(task),
@@ -4817,12 +5090,19 @@ impl BufferPool {
             } else {
                 self.follows_insert(task, fl);
             }
+            proof {
+                super::lemma_reclaim_frame_preserves(*old(self), *self);
+            }
             return;
         }
 
         let owner = fl.owner;
         let transport = fl.transport;
         let lender = clone_lender(&fl.lender);
+        let ghost before_launch = *self;
+        proof {
+            super::lemma_reclaim_frame_preserves(*old(self), before_launch);
+        }
         let launch = self.launch_import_batch(
             task.0,
             task.1,
@@ -4831,6 +5111,7 @@ impl BufferPool {
             (lender, true, transport, true),
             &reads_index,
         );
+        let ghost after_launch = *self;
         match launch {
             BatchLaunch::Shortage => {
                 if is_remote {
@@ -4875,6 +5156,13 @@ impl BufferPool {
                 self.follows_insert(task, fl);
             }
         }
+        proof {
+            super::lemma_borrows_preserved_trans(*old(self), before_launch, after_launch);
+            super::lemma_live_copies_preserved_trans(*old(self), before_launch, after_launch);
+            super::lemma_reclaim_frame_preserves(after_launch, *self);
+            super::lemma_borrows_preserved_trans(*old(self), after_launch, *self);
+            super::lemma_live_copies_preserved_trans(*old(self), after_launch, *self);
+        }
     }
 
     /// Wakes all idle same-host follows and cross-host peer follows (e.g. after `settle` or
@@ -4890,8 +5178,13 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         if self.handoffs.follows.len() == 0 && self.handoffs.peer_follows.len() == 0 {
+            proof {
+                super::lemma_preserved_refl(*self);
+            }
             return;
         }
         let mut tasks: Vec<(QueueId, RequestId)> = Vec::new();
@@ -4899,6 +5192,7 @@ impl BufferPool {
         while i < self.handoffs.follows.len()
             invariant
                 self.inv(),
+                *self == *old(self),
                 0 <= i <= self.handoffs.follows.keys_spec().len(),
             decreases self.handoffs.follows.keys_spec().len() - i,
         {
@@ -4907,6 +5201,9 @@ impl BufferPool {
                 tasks.push(*self.handoffs.follows.key_at(i));
             }
             i = i + 1;
+        }
+        proof {
+            super::lemma_preserved_refl(*self);
         }
         let mut ti: usize = 0;
         while ti < tasks.len()
@@ -4918,17 +5215,26 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::borrows_preserved(*old(self), *self),
+                super::live_copies_preserved(*old(self), *self),
                 0 <= ti <= tasks@.len(),
             decreases tasks@.len() - ti,
         {
+            let ghost pre_af = *self;
             self.advance_follow(tasks[ti]);
+            proof {
+                super::lemma_borrows_preserved_trans(*old(self), pre_af, *self);
+                super::lemma_live_copies_preserved_trans(*old(self), pre_af, *self);
+            }
             ti = ti + 1;
         }
+        let ghost after_follows = *self;
         let mut peers: Vec<(u64, ClientId, OwnerId)> = Vec::new();
         let mut pi: usize = 0;
         while pi < self.handoffs.peer_follows.len()
             invariant
                 self.inv(),
+                *self == after_follows,
                 0 <= pi <= self.handoffs.peer_follows.keys_spec().len(),
             decreases self.handoffs.peer_follows.keys_spec().len() - pi,
         {
@@ -4945,10 +5251,17 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::borrows_preserved(*old(self), *self),
+                super::live_copies_preserved(*old(self), *self),
                 0 <= pj <= peers@.len(),
             decreases peers@.len() - pj,
         {
+            let ghost pre_apf = *self;
             self.advance_peer_follow(peers[pj]);
+            proof {
+                super::lemma_borrows_preserved_trans(*old(self), pre_apf, *self);
+                super::lemma_live_copies_preserved_trans(*old(self), pre_apf, *self);
+            }
             pj = pj + 1;
         }
     }
@@ -5055,6 +5368,8 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         if self.handoffs.follows.len() > 0 {
@@ -5063,6 +5378,7 @@ impl BufferPool {
             while i < self.handoffs.follows.len()
                 invariant
                     self.inv(),
+                    *self == *old(self),
                     0 <= i <= self.handoffs.follows.keys_spec().len(),
                 decreases self.handoffs.follows.keys_spec().len() - i,
             {
@@ -5089,6 +5405,8 @@ impl BufferPool {
                     self.workload.groups == old(self).workload.groups,
                     self.workload.owners == old(self).workload.owners,
                     self.workload.copies == old(self).workload.copies,
+                    self.handoffs.borrows == old(self).handoffs.borrows,
+                    self.paging.placing == old(self).paging.placing,
                     self.store.blocks@ == old(self).store.blocks@,
                     0 <= wi <= watching@.len(),
                 decreases watching@.len() - wi,
@@ -5114,11 +5432,13 @@ impl BufferPool {
             }
         }
         if self.handoffs.peer_follows.len() > 0 {
+            let ghost before_pf = *self;
             let mut peers: Vec<(u64, ClientId, OwnerId)> = Vec::new();
             let mut pi: usize = 0;
             while pi < self.handoffs.peer_follows.len()
                 invariant
                     self.inv(),
+                    *self == before_pf,
                     0 <= pi <= self.handoffs.peer_follows.keys_spec().len(),
                 decreases self.handoffs.peer_follows.keys_spec().len() - pi,
             {
@@ -5142,6 +5462,8 @@ impl BufferPool {
                     self.workload.groups == old(self).workload.groups,
                     self.workload.owners == old(self).workload.owners,
                     self.workload.copies == old(self).workload.copies,
+                    self.handoffs.borrows == old(self).handoffs.borrows,
+                    self.paging.placing == old(self).paging.placing,
                     self.store.blocks@ == old(self).store.blocks@,
                     0 <= pj <= peers@.len(),
                 decreases peers@.len() - pj,
@@ -5405,6 +5727,11 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
             final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).paging.placing == old(self).paging.placing,
     {
         if self.handoffs.peer_follows.len() == 0 {
             return;
@@ -5437,6 +5764,11 @@ impl BufferPool {
                 self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
                 self.store.blocks@ == old(self).store.blocks@,
+                self.store.cache == old(self).store.cache,
+                self.store.holds == old(self).store.holds,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                self.paging.placing == old(self).paging.placing,
                 0 <= j <= gone@.len(),
             decreases gone@.len() - j,
         {
@@ -5661,12 +5993,22 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         let mut pf = match self.peer_follows_remove(key) {
             Some(p) => p,
-            None => return,
+            None => {
+                proof {
+                    super::lemma_reclaim_frame_preserves(*old(self), *self);
+                }
+                return;
+            }
         };
         if !self.handoffs.borrows.contains_key(&key) {
+            proof {
+                super::lemma_reclaim_frame_preserves(*old(self), *self);
+            }
             return;
         }
         let (_, blocks) = match self.committed_blocks(key.1, key.2) {
@@ -5677,14 +6019,19 @@ impl BufferPool {
                     client: key.1,
                     owner: key.2,
                 });
+                proof {
+                    super::lemma_reclaim_frame_preserves(*old(self), *self);
+                }
                 return;
             }
         };
+        let ghost after_pf_rm = *self;
         let mut fresh: Vec<LentBlock> = Vec::new();
         let mut bi: usize = 0;
         while bi < blocks.len()
             invariant
                 self.inv(),
+                *self == after_pf_rm,
                 0 <= bi <= blocks@.len(),
                 forall|j: int| 0 <= j < blocks@.len() ==>
                     (#[trigger] blocks@[j].2 as int) < self.store.blocks@.len()
@@ -5702,6 +6049,9 @@ impl BufferPool {
         }
         if fresh.len() == 0 {
             self.peer_follows_insert(key, pf);
+            proof {
+                super::lemma_reclaim_frame_preserves(*old(self), *self);
+            }
             return;
         }
         proof {
@@ -5745,6 +6095,10 @@ impl BufferPool {
             invariant
                 self.inv(),
                 self.handoffs.borrows.dom_spec().contains(key),
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.copies == old(self).workload.copies,
+                self.paging.placing == old(self).paging.placing,
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
@@ -5753,8 +6107,11 @@ impl BufferPool {
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b),
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
                 self.store.blocks@.len() == old(self).store.blocks@.len(),
-                forall|b: int| 0 <= b < self.store.blocks@.len() ==>
-                    self.store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some(),
+                forall|b: int| 0 <= b < self.store.blocks@.len() ==> {
+                    &&& self.store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
+                    &&& (old(self).store.blocks@[b].is_some() ==>
+                        self.store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@)
+                },
                 forall|j: int| 0 <= j < fresh@.len() ==>
                     (#[trigger] fresh@[j].2 as int) < old(self).store.blocks@.len()
                     && old(self).store.blocks@[fresh@[j].2 as int].is_some(),
@@ -5796,6 +6153,11 @@ impl BufferPool {
                 assert(held_at(self._ghost_commit@, b) == held_at(old(self)._ghost_commit@, b));
             };
         }
+        let ghost pre_ext = *self;
+        let ghost extra_seq = extra@;
+        proof {
+            super::lemma_reclaim_frame_preserves(*old(self), pre_ext);
+        }
         self.borrows_extend(key, extra);
         self.peer_follows_insert(key, pf);
         self.outbox.asked.push_back(super::machine::Output::FollowBatch {
@@ -5804,6 +6166,11 @@ impl BufferPool {
             owner: key.2,
             blocks: stated,
         });
+        proof {
+            super::lemma_borrows_extend_preserves(pre_ext, *self, key, extra_seq);
+            super::lemma_borrows_preserved_trans(*old(self), pre_ext, *self);
+            super::lemma_live_copies_preserved_trans(*old(self), pre_ext, *self);
+        }
     }
 
     /// Feeds newly committed remote lender positions into receiver-side follow `task` and

@@ -25,11 +25,12 @@ use crate::storage::{
     Completion, GroupId, HostAttachment, Lender, Open, OwnerId, Page, Request, RequestId, Segment,
 };
 
+use super::arena::{Allocate, Migrate, Move};
 #[cfg(verus_keep_ghost)]
 use super::bridge::{
     spec_kv_conserved, spec_p2_integrity_except_pins, spec_p2_pins_except_validity,
 };
-use super::pages::{Allocate, Migrate, Move, Reply};
+use super::pages::Reply;
 use super::spec::SpecPoolState;
 #[cfg(verus_keep_ghost)]
 use super::spec::{spec_p1_isolation, spec_p5_trial_visibility};
@@ -387,6 +388,10 @@ impl BufferPool {
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            final(self).store == old(self).store,
+            final(self).workload == old(self).workload,
+            final(self).handoffs == old(self).handoffs,
+            final(self).paging == old(self).paging,
             final(self).spec_view() == old(self).spec_view(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).outbox.completions.view() == old(self).outbox.completions.view(),
@@ -416,6 +421,10 @@ impl BufferPool {
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            final(self).store == old(self).store,
+            final(self).workload == old(self).workload,
+            final(self).handoffs == old(self).handoffs,
+            final(self).paging == old(self).paging,
             final(self).spec_view() == old(self).spec_view(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).outbox.completions.view() == old(self).outbox.completions.view(),
@@ -441,6 +450,10 @@ impl BufferPool {
                 self._ghost_held@ == old(self)._ghost_held@,
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
+                self.store == old(self).store,
+                self.workload == old(self).workload,
+                self.handoffs == old(self).handoffs,
+                self.paging == old(self).paging,
                 self.spec_view() == old(self).spec_view(),
                 self.num_regions_spec() == old(self).num_regions_spec(),
                 self.outbox.completions.view() == old(self).outbox.completions.view(),
@@ -477,6 +490,116 @@ impl BufferPool {
     }
 }
 
+/// Concrete state-transition frame proved directly from [`BufferPool`]'s executable methods
+/// for cross-host disconnect, revocation, normal borrow return, clock tick, executor loss, and
+/// lend return.
+#[verifier::opaque]
+pub open(crate) spec fn spec_step_frame(
+    pre: BufferPool,
+    post: BufferPool,
+    input: Input,
+) -> bool {
+    match input {
+        Input::BorrowerGone { .. } => super::borrower_gone_frame(pre, post),
+        Input::Revoked(answer) => {
+            &&& answer.spec_key().0 < super::lends::REVOKING ==> super::borrow_released_frame(
+                pre,
+                post,
+                (
+                    (answer.spec_key().0 + super::lends::REVOKING) as u64,
+                    answer.spec_key().1,
+                    answer.spec_key().2,
+                ),
+            )
+            &&& answer.spec_key().0 >= super::lends::REVOKING
+                ==> super::borrows_unchanged_frame(pre, post)
+        }
+        Input::ReleaseBorrows { peer, lend } => {
+            &&& peer < super::lends::REVOKING
+                ==> super::borrow_released_frame(pre, post, (peer, lend.0, lend.1))
+            &&& peer >= super::lends::REVOKING
+                ==> super::borrows_unchanged_frame(pre, post)
+        }
+        Input::Tick(_) | Input::Lost { .. } | Input::GiveBack { .. } => {
+            &&& super::borrows_preserved(pre, post)
+            &&& super::live_copies_preserved(pre, post)
+        }
+        _ => true,
+    }
+}
+
+/// Outbox-only updates (`respond`, `ask_revocations`) leave `store`, `workload`, `handoffs`,
+/// and `paging` untouched and therefore preserve `spec_step_frame`.
+proof fn lemma_outbox_preserves_step_frame(
+    pre: BufferPool,
+    mid: BufferPool,
+    post: BufferPool,
+    input: Input,
+)
+    requires
+        post.store == mid.store,
+        post.workload == mid.workload,
+        post.handoffs == mid.handoffs,
+        post.paging == mid.paging,
+        spec_step_frame(pre, mid, input),
+    ensures
+        spec_step_frame(pre, post, input),
+{
+    reveal(spec_step_frame);
+}
+
+/// Every non-framed `Input` trivially satisfies `spec_step_frame`.
+proof fn lemma_other_input_step_frame(pre: BufferPool, post: BufferPool, input: Input)
+    requires
+        !(input is BorrowerGone
+            || input is Revoked
+            || input is ReleaseBorrows
+            || input is Tick
+            || input is Lost
+            || input is GiveBack),
+    ensures
+        spec_step_frame(pre, post, input),
+{
+    reveal(spec_step_frame);
+}
+
+/// Establishing `spec_step_frame` from each framed `BufferPool` method's postcondition without
+/// unfolding frame quantifiers across `BufferPool::take`'s 26-way dispatch.
+proof fn lemma_framed_input_step_frame(pre: BufferPool, post: BufferPool, input: Input)
+    requires
+        match input {
+            Input::BorrowerGone { .. } => super::borrower_gone_frame(pre, post),
+            Input::Revoked(answer) => {
+                &&& answer.spec_key().0 < super::lends::REVOKING ==> super::borrow_released_frame(
+                    pre,
+                    post,
+                    (
+                        (answer.spec_key().0 + super::lends::REVOKING) as u64,
+                        answer.spec_key().1,
+                        answer.spec_key().2,
+                    ),
+                )
+                &&& answer.spec_key().0 >= super::lends::REVOKING
+                    ==> super::borrows_unchanged_frame(pre, post)
+            }
+            Input::ReleaseBorrows { peer, lend } => {
+                &&& peer < super::lends::REVOKING
+                    ==> super::borrow_released_frame(pre, post, (peer, lend.0, lend.1))
+                &&& peer >= super::lends::REVOKING
+                    ==> super::borrows_unchanged_frame(pre, post)
+            }
+            Input::Tick(_) | Input::Lost { .. } | Input::GiveBack { .. } => {
+                &&& super::borrows_preserved(pre, post)
+                &&& super::live_copies_preserved(pre, post)
+            }
+            _ => true,
+        },
+    ensures
+        spec_step_frame(pre, post, input),
+{
+    reveal(spec_step_frame);
+}
+
 impl Machine for BufferPool {
     type Input = Input;
     type Output = Output;
@@ -486,46 +609,80 @@ impl Machine for BufferPool {
     }
 
     /// The step of the abstract machine ([`spec_take`]) over the pool's abstraction
-    /// ([`BufferPool::view`]), between pools that hold the representation invariant.
+    /// ([`BufferPool::view`]), together with the executable concrete state-transition frame
+    /// ([`spec_step_frame`]), between pools that hold the representation invariant.
     open spec fn spec_step(pre: Self, post: Self, input: Input) -> bool {
-        &&& pre.inv()
-        &&& post.inv()
+        &&& BufferPool::safe_inv(&pre)
+        &&& BufferPool::safe_inv(&post)
         &&& spec_take(pre.view(), post.view(), input)
+        &&& spec_step_frame(pre, post, input)
     }
 
     fn take(&mut self, input: Input) {
+        let ghost pre_pool = *self;
+        let ghost orig_input = input;
         match input {
             Input::Admit { client, open } => {
                 let result = self.admit(client, &open);
                 self.respond(Output::Admitted(result));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
-            Input::Close(client) => self.close(client),
-            Input::Request { queue, id, request } => BufferPool::take(self, queue, id, request),
+            Input::Close(client) => {
+                self.close(client);
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::Request { queue, id, request } => {
+                BufferPool::take(self, queue, id, request);
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
             Input::Advance {
                 client,
                 group,
                 completed,
-            } => self.advance(client, group, completed),
+            } => {
+                self.advance(client, group, completed);
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
             Input::Tick(now) => {
                 let changed = self.tick(now);
+                let ghost mid = *self;
+                proof { lemma_framed_input_step_frame(pre_pool, mid, orig_input); }
                 self.respond(Output::Changed(changed));
+                proof { lemma_outbox_preserves_step_frame(pre_pool, mid, *self, orig_input); }
             }
             Input::Done {
                 queue,
                 request,
                 tokens,
-            } => self.done((queue, request), tokens),
-            Input::Ended { queue, request, ok } => self.ended((queue, request), ok),
-            Input::Lost { queue, request } => self.lost((queue, request)),
-            Input::CommitUpdate(epoch) => self.commit_update(epoch),
-            Input::RollBack(epoch) => self.roll_back(epoch),
+            } => {
+                self.done((queue, request), tokens);
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::Ended { queue, request, ok } => {
+                self.ended((queue, request), ok);
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::Lost { queue, request } => {
+                self.lost((queue, request));
+                proof { lemma_framed_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::CommitUpdate(epoch) => {
+                self.commit_update(epoch);
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::RollBack(epoch) => {
+                self.roll_back(epoch);
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
             Input::Hold { holder, keys } => {
                 let places = self.hold(holder, keys.as_slice());
                 self.respond(Output::Held(places));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::ReleaseHolds(holder) => {
                 let changed = self.release_holds(holder);
                 self.respond(Output::Changed(changed));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::GrantSegments {
                 region,
@@ -534,10 +691,12 @@ impl Machine for BufferPool {
             } => {
                 let result = self.grant_segments(region, first, segments.as_slice());
                 self.respond(Output::Segment(result));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::WithdrawSegment { region, segment } => {
                 let result = self.withdraw_segment(region, segment);
                 self.respond(Output::Segment(result));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::Borrow {
                 peer,
@@ -546,6 +705,7 @@ impl Machine for BufferPool {
             } => {
                 let lent = self.borrow(peer, client, owner);
                 self.respond(Output::Borrowed(lent));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::BorrowFollow {
                 peer,
@@ -554,41 +714,66 @@ impl Machine for BufferPool {
             } => {
                 let lent = self.borrow_follow(peer, client, owner);
                 self.respond(Output::Borrowed(lent));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::FollowBatch {
                 queue,
                 request,
                 positions,
-            } => self.follow_remote_batch((queue, request), positions),
-            Input::FollowEnded { queue, request } => self.follow_remote_ended((queue, request)),
+            } => {
+                self.follow_remote_batch((queue, request), positions);
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::FollowEnded { queue, request } => {
+                self.follow_remote_ended((queue, request));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
             Input::GiveBack { client, owner } => {
                 let changed = self.give_back(client, owner);
+                let ghost mid = *self;
+                proof { lemma_framed_input_step_frame(pre_pool, mid, orig_input); }
                 self.respond(Output::Changed(changed));
+                proof { lemma_outbox_preserves_step_frame(pre_pool, mid, *self, orig_input); }
             }
             Input::ReleaseBorrows { peer, lend } => {
                 let changed = self.release_borrows(peer, lend);
+                let ghost mid = *self;
+                proof { lemma_framed_input_step_frame(pre_pool, mid, orig_input); }
                 self.respond(Output::Changed(changed));
+                proof { lemma_outbox_preserves_step_frame(pre_pool, mid, *self, orig_input); }
             }
             Input::BorrowerGone { peer } => {
                 let asked = self.borrower_gone(peer);
+                let ghost mid = *self;
+                proof { lemma_framed_input_step_frame(pre_pool, mid, orig_input); }
                 self.ask_revocations(asked);
+                proof { lemma_outbox_preserves_step_frame(pre_pool, mid, *self, orig_input); }
             }
             Input::Revoked(answer) => {
                 let released = self.revoked(answer);
+                let ghost mid = *self;
+                proof { lemma_framed_input_step_frame(pre_pool, mid, orig_input); }
                 self.respond(Output::Changed(released));
+                proof { lemma_outbox_preserves_step_frame(pre_pool, mid, *self, orig_input); }
             }
-            Input::Reply(answer) => self.answered(answer),
+            Input::Reply(answer) => {
+                self.answered(answer);
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
             Input::RetireRegion(region) => {
                 let retired = self.retire_region(region);
                 self.respond(Output::Changed(retired));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::AttachHost { client, attach } => {
                 let result = self.attach_host(client, &attach);
                 self.respond(Output::HostAttached(result));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::DetachHost { client, region } => {
                 let (retired, unnamed) = self.detach_host(client, region);
                 self.respond(Output::HostDetached { retired, unnamed });
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
         }
         proof {
