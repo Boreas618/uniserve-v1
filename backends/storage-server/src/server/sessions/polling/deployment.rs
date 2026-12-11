@@ -21,7 +21,7 @@ use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 
 use super::super::{PoolTask, Session};
 use crate::buffer_pool::log::Log;
-use crate::buffer_pool::outstanding::{Outstanding, ReplyKind};
+use crate::buffer_pool::outstanding::{Outstanding, ReplyKind, ReplyOutcome};
 use crate::buffer_pool::trace::{Input, Trace};
 use crate::buffer_pool::{
     BufferPool, ClientId, ImportWork, Input as PoolInput, LentBlocks, NamedPage, Output, QueueId,
@@ -1445,16 +1445,27 @@ impl Turn<'_> {
                         let qid = service::span::pool_id(id.0, *question);
                         service::span::end(service::span::Stage::Question, qid);
                     }
-                    if let Some((kind, input)) = self.to.outstanding.reply_with_kind(id, request) {
-                        self.reply_kind = Some(kind);
-                        return Some(input);
+                    match self.to.outstanding.reply_outcome(id, request) {
+                        ReplyOutcome::Accepted(kind, input) => {
+                            self.reply_kind = Some(kind);
+                            return Some(input);
+                        }
+                        ReplyOutcome::Displaced => {
+                            tracing::debug!(
+                                deployment,
+                                scheduler = id.1,
+                                "dropped late allocator reply to a question displaced by lease takeover"
+                            );
+                        }
+                        ReplyOutcome::Unknown => {
+                            *self.to.refused = self.to.refused.saturating_add(1);
+                            tracing::warn!(
+                                deployment,
+                                scheduler = id.1,
+                                "a scheduler replied to nothing the buffer pool asked; the reply is dropped"
+                            );
+                        }
                     }
-                    *self.to.refused = self.to.refused.saturating_add(1);
-                    tracing::warn!(
-                        deployment,
-                        scheduler = id.1,
-                        "a scheduler replied to nothing the buffer pool asked; the reply is dropped"
-                    );
                 }
                 Ok((number, request)) => {
                     let li = lane_index(lane);

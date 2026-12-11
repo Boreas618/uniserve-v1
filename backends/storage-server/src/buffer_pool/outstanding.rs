@@ -9,7 +9,7 @@
 //! for that queue pair (forged, answered already, or another queue pair's) makes none, and the
 //! pool never sees it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use storage::runtime::{Completion, Request};
 
@@ -51,6 +51,10 @@ fn upcall_arena(stated: &Completion) -> Option<u32> {
 #[derive(Debug, Default)]
 pub(crate) struct Outstanding {
     questions: BTreeMap<(QueueId, u64), HeldQuestion>,
+    /// Question IDs displaced from a previous lessee by a legitimate `Request::Lease` takeover,
+    /// kept until either that lessee's already-in-flight `Request::Reply` arrives (absorbed once
+    /// without counting as a protocol refusal) or the lessee's session closes.
+    displaced_questions: BTreeSet<(QueueId, u64)>,
     moves: BTreeMap<(QueueId, u64), Move>,
 }
 
@@ -60,6 +64,18 @@ pub(crate) enum ReplyKind {
     Answered,
     Migrated,
     Moved,
+}
+
+/// Result of resolving an incoming `Request::Reply` or `Request::Moved` against [`Outstanding`].
+pub(crate) enum ReplyOutcome {
+    /// Consumed a live held token and produced a [`BufferPool`] input.
+    Accepted(ReplyKind, Input),
+    /// Late reply to a question legitimately displaced by a `Request::Lease` takeover on another
+    /// queue pair; consumed once and dropped without protocol refusal.
+    Displaced,
+    /// Reply named no live or displaced token on this queue pair (forged, duplicate, or wrong
+    /// queue).
+    Unknown,
 }
 
 impl Outstanding {
@@ -128,30 +144,42 @@ impl Outstanding {
     /// An answer gives the token's question what it asks for: `offsets` to `allocate`, `moves`
     /// to `migrate`.
     pub(crate) fn reply(&mut self, queue: QueueId, request: Request) -> Option<Input> {
-        self.reply_with_kind(queue, request).map(|(_, input)| input)
+        match self.reply_outcome(queue, request) {
+            ReplyOutcome::Accepted(_, input) => Some(input),
+            ReplyOutcome::Displaced | ReplyOutcome::Unknown => None,
+        }
     }
 
-    /// Like [`Self::reply`], also returning the consumed token's [`ReplyKind`] for latency
-    /// accounting.
-    pub(crate) fn reply_with_kind(
-        &mut self,
-        queue: QueueId,
-        request: Request,
-    ) -> Option<(ReplyKind, Input)> {
+    /// Resolves a scheduler reply against live and lease-displaced tokens, distinguishing a
+    /// legitimate late reply from a displaced lessee ([`ReplyOutcome::Displaced`]) from an
+    /// unrecognized or duplicate reply ([`ReplyOutcome::Unknown`]).
+    pub(crate) fn reply_outcome(&mut self, queue: QueueId, request: Request) -> ReplyOutcome {
         match request {
             Request::Reply {
                 question,
                 offsets,
                 moves,
-            } => match self.questions.remove(&(queue, question))?.question {
-                Question::Allocate(asked) => Some((ReplyKind::Answered, asked.answer(offsets))),
-                Question::Migrate(asked) => Some((ReplyKind::Migrated, asked.answer(moves))),
+            } => {
+                if let Some(held) = self.questions.remove(&(queue, question)) {
+                    match held.question {
+                        Question::Allocate(asked) => {
+                            ReplyOutcome::Accepted(ReplyKind::Answered, asked.answer(offsets))
+                        }
+                        Question::Migrate(asked) => {
+                            ReplyOutcome::Accepted(ReplyKind::Migrated, asked.answer(moves))
+                        }
+                    }
+                } else if self.displaced_questions.remove(&(queue, question)) {
+                    ReplyOutcome::Displaced
+                } else {
+                    ReplyOutcome::Unknown
+                }
+            }
+            Request::Moved { id, ok, after } => match self.moves.remove(&(queue, id)) {
+                Some(moved) => ReplyOutcome::Accepted(ReplyKind::Moved, moved.finished(ok, after)),
+                None => ReplyOutcome::Unknown,
             },
-            Request::Moved { id, ok, after } => Some((
-                ReplyKind::Moved,
-                self.moves.remove(&(queue, id))?.finished(ok, after),
-            )),
-            _ => None,
+            _ => ReplyOutcome::Unknown,
         }
     }
 
@@ -165,10 +193,16 @@ impl Outstanding {
 
     /// Drops held questions for `arena` belonging to queues other than `new_lessee` after
     /// `Request::Lease { arena }` transfers ownership of the arena's ledger to `new_lessee`
-    /// (`Arenas::lease` resets the previous lessee's open question to `Question::Idle`).
+    /// (`Arenas::lease` resets the previous lessee's open question to `Question::Idle`), recording
+    /// each displaced `(queue, question)` so an already-in-flight reply from the displaced lessee
+    /// is absorbed cleanly once instead of counted as a protocol refusal.
     pub(crate) fn clear_other_lessee_questions(&mut self, new_lessee: QueueId, arena: u32) {
-        self.questions.retain(|&(queue, _), held| {
-            queue == new_lessee || (held.arena.is_some() && held.arena != Some(arena))
+        self.questions.retain(|&(queue, question), held| {
+            let keep = queue == new_lessee || (held.arena.is_some() && held.arena != Some(arena));
+            if !keep {
+                self.displaced_questions.insert((queue, question));
+            }
+            keep
         });
     }
 
@@ -177,6 +211,8 @@ impl Outstanding {
     /// unfinished, its source kept and its destination free. Returns the inputs that end them.
     pub(crate) fn close(&mut self, client: ClientId) -> Vec<Input> {
         self.questions.retain(|(queue, _), _| queue.0 != client);
+        self.displaced_questions
+            .retain(|(queue, _)| queue.0 != client);
         let (closed, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut self.moves)
             .into_iter()
             .partition(|((queue, _), _)| queue.0 == client);
