@@ -815,17 +815,16 @@ impl Sanitizer {
         } else {
             None
         };
-        let batches = if let Some(pinned) = pinned_batch {
-            if !batches.is_empty() {
-                *service::lock(&self.last_batches) = batches;
-            }
-            vec![pinned]
-        } else if !batches.is_empty() {
+        let fresh_present = !batches.is_empty();
+        if fresh_present {
             *service::lock(&self.last_batches) = batches.clone();
-            batches
+        }
+        let last = if fresh_present {
+            Vec::new()
         } else {
             service::lock(&self.last_batches).clone()
         };
+        let batches = select_verify_batches(pinned_batch, batches, &last);
         if batches.is_empty() {
             self.complete_run(false, false, false);
             bail!(
@@ -1329,4 +1328,95 @@ pub(super) fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -
     let mut payload = vec![0_u8; length];
     stream.read_exact(&mut payload)?;
     service::msgpack::decode(&payload).context("decoding a sanitizer frame")
+}
+
+/// Minimum row count (`B/2 + B/2` with at least 2 rows per half) at which a pinned same-epoch
+/// Gen 0 `GoldenRef` batch is retained verbatim without upgrading when wider multi-row traffic
+/// arrives.
+const TARGET_CALIBRATION_ROWS: usize = 4;
+
+/// Chooses the real `ReplayBatch` list for [`Sanitizer::verify`].
+///
+/// Reuses an already-published same-epoch Gen 0 batch verbatim once it already reaches
+/// [`TARGET_CALIBRATION_ROWS`] (avoiding batch drift and redundant `B/2` calibration across
+/// multi-generation updates) or when `fresh` offers no wider multi-row batch. If an earlier
+/// single-row or undersized warmup published a `< TARGET_CALIBRATION_ROWS` baseline and live
+/// traffic now provides a strictly wider multi-row batch (`rows >= 2`), upgrades to `fresh` so
+/// self-calibration reflects real multi-row `B/2 + B/2` variance rather than staying trapped at
+/// `B == 1`.
+fn select_verify_batches(
+    pinned: Option<ReplayBatch>,
+    fresh: Vec<ReplayBatch>,
+    last: &[ReplayBatch],
+) -> Vec<ReplayBatch> {
+    if let Some(pinned) = pinned {
+        let fresh_max_rows = fresh
+            .iter()
+            .map(|batch| batch.rows.len())
+            .max()
+            .unwrap_or(0);
+        if pinned.rows.len() < TARGET_CALIBRATION_ROWS
+            && fresh_max_rows >= 2
+            && fresh_max_rows > pinned.rows.len()
+        {
+            return fresh;
+        }
+        return vec![pinned];
+    }
+    if !fresh.is_empty() {
+        fresh
+    } else {
+        last.to_vec()
+    }
+}
+
+#[cfg(test)]
+mod verify_batch_tests {
+    use proto::replay::{ReplayKind, ReplayRow};
+
+    use super::*;
+
+    fn batch(seq: u64, rows: usize) -> ReplayBatch {
+        ReplayBatch {
+            seq,
+            rows: (0..rows)
+                .map(|idx| ReplayRow {
+                    request_id: idx as u64 + 1,
+                    prefix_tokens: vec![1, 2, 3],
+                    step_tokens: vec![4 + idx as u32],
+                    followup_tokens: Vec::new(),
+                    seed: Some(idx as u64),
+                    kind: ReplayKind::Decode,
+                    has_multimodal: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn select_verify_batches_upgrades_undersized_pinned_batch_and_keeps_calibrated_pin() {
+        // Degraded `B == 1` published batch upgrades when live traffic supplies multi-row batches.
+        let upgraded = select_verify_batches(Some(batch(0, 1)), vec![batch(5, 4)], &[]);
+        assert_eq!(upgraded.len(), 1);
+        assert_eq!(upgraded[0].seq, 5);
+        assert_eq!(upgraded[0].rows.len(), 4);
+
+        // Once pinned at `>= TARGET_CALIBRATION_ROWS` (`4`), reuse pinned Gen 0 verbatim even if
+        // later traffic has more rows, avoiding cross-generation calibration drift.
+        let kept = select_verify_batches(Some(batch(2, 4)), vec![batch(9, 8)], &[]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].seq, 2);
+        assert_eq!(kept[0].rows.len(), 4);
+
+        // Pure single-row deployments keep the pinned single-row batch verbatim.
+        let single_kept = select_verify_batches(Some(batch(0, 1)), vec![batch(3, 1)], &[]);
+        assert_eq!(single_kept.len(), 1);
+        assert_eq!(single_kept[0].seq, 0);
+
+        // Without a pinned batch, prefer `fresh` and fall back to `last`.
+        let from_fresh = select_verify_batches(None, vec![batch(4, 2)], &[batch(1, 1)]);
+        assert_eq!(from_fresh[0].seq, 4);
+        let from_last = select_verify_batches(None, Vec::new(), &[batch(1, 1)]);
+        assert_eq!(from_last[0].seq, 1);
+    }
 }

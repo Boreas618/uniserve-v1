@@ -23,8 +23,9 @@ readiness record states (:attr:`hlse_testing.servers.Server.admin_socket`):
 Beside them, what several cases read of what the deployment executes: the
 state of a replica (:func:`replica`), the latest state of every process it
 launched (:func:`processes`) and the main process that serves
-(:func:`serving_engine`), and the daemon that serves the admin socket
-(:func:`daemon_pid`), which the daemon's exec keeps.
+(:func:`serving_engine`), and the admin socket's listener identity
+(:func:`daemon_pid`, :func:`admin_socket_identity`), which the daemon's
+switchover passes in place.
 """
 
 from __future__ import annotations
@@ -709,10 +710,15 @@ def serving_engine(server: Server, after: int | None = None) -> dict[str, Any]:
 
 
 def daemon_pid(server: Server) -> int:
-    """The process of the daemon that serves `server`'s admin socket now: the
-    credentials of its listener (``SO_PEERCRED``). The daemon's exec hands
-    the socket to its next image in the same process, so this names the same
-    process across it.
+    """The process that originally bound `server`'s admin socket: the
+    credentials of its listener (``SO_PEERCRED``).
+
+    Under the two-process supervisor shell (`hlse serve`), the foreground
+    shell process (`server.pid`) spawns the serving daemon child that binds
+    `admin.sock`. On Linux, ``SO_PEERCRED`` on an ``AF_UNIX`` stream socket
+    stays fixed at the process that called ``listen()`` across ``SCM_RIGHTS``
+    descriptor transfer, so this value stays identical across in-place daemon
+    switchover and changes only if a new listener rebinds the socket.
     """  # noqa: D205
     credentials = struct.Struct("3i")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
@@ -723,3 +729,34 @@ def daemon_pid(server: Server) -> int:
             )
         )
     return pid
+
+
+def parent_pid(pid: int) -> int | None:
+    """The parent process identifier of `pid` from ``/proc/<pid>/stat``, or
+    ``None`` when `pid` is no longer present in ``/proc``.
+    """  # noqa: D205
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    # Process names in `/proc/<pid>/stat` are parenthesized and may contain
+    # spaces or parentheses; parse fields starting after the final ')'.
+    closing = stat.rfind(")")
+    if closing < 0:
+        return None
+    fields = stat[closing + 1 :].split()
+    if len(fields) < 2:
+        return None
+    return int(fields[1])
+
+
+def admin_socket_identity(server: Server) -> tuple[int, int]:
+    """The ``(listener_pid, inode)`` identity of `server`'s admin socket.
+
+    In-place daemon switchover hands the listening socket descriptor over via
+    ``SCM_RIGHTS`` without unlinking or rebinding `server.admin_socket`, so
+    both the ``SO_PEERCRED`` listener PID and the socket inode stay identical
+    across switchovers; an out-of-band restart that rebinds the socket changes
+    them.
+    """
+    return (daemon_pid(server), server.admin_socket.stat().st_ino)

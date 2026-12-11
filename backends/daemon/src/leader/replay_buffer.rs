@@ -196,7 +196,8 @@ impl ReplayBuffer {
 
     /// Returns a snapshot of recent real batches matching `filter`.
     ///
-    /// Ranks eligible batches across four non-mixing classes (highest non-empty class wins):
+    /// Flushes any staged rows first and ranks eligible batches across four non-mixing classes
+    /// (highest non-empty class wins):
     /// 1. Verbatim multi-row (`rows >= 2`, prioritizing `rows >= TARGET_CALIBRATION_ROWS` for full
     ///    `B/2 + B/2` calibration, then newest `seq`),
     /// 2. Windowed multi-row (contiguous position-0 real prefix windows derived from
@@ -214,82 +215,25 @@ impl ReplayBuffer {
         self.snapshot_locked(&mut state, filter)
     }
 
+    /// Non-flushing snapshot for steady-state background `GoldenRef` pre-publishing: inspects only
+    /// already-committed ring batches and returns only full calibration batches
+    /// (`rows >= TARGET_CALIBRATION_ROWS`) so speculative pre-publishing never prematurely flushes
+    /// coalescing staged rows and never pins an epoch onto a degraded `B == 1` (`halves == 1`)
+    /// baseline while concurrent traffic is arriving.
+    pub fn snapshot_calibrated(&self, filter: &ReplayFilter) -> Vec<ReplayBatch> {
+        if filter.max_batches == 0 || filter.max_total_tokens == 0 {
+            return Vec::new();
+        }
+        let state = self.lock();
+        select_committed(&state.batches, filter, TARGET_CALIBRATION_ROWS)
+    }
+
     fn snapshot_locked(&self, state: &mut RingState, filter: &ReplayFilter) -> Vec<ReplayBatch> {
         if filter.max_batches == 0 || filter.max_total_tokens == 0 {
             return Vec::new();
         }
         self.flush_locked(state);
-
-        // Single priority pass over newest-first real batches; keep only the highest non-empty
-        // class (verbatim multi-row > windowed multi-row > verbatim single-row > windowed
-        // single-row), preferring full calibration rows (`>= TARGET_CALIBRATION_ROWS`) then newest.
-        let mut best_class: u8 = 0;
-        let mut best_candidates: Vec<(bool, ReplayBatch)> = Vec::new();
-        let mut top_full_count = 0usize;
-        let mut top_full_tokens = 0usize;
-
-        for batch in state.batches.iter().rev() {
-            let eligible: Vec<&ReplayRow> = batch
-                .rows
-                .iter()
-                .filter(|row| {
-                    if filter.exclude_multimodal && row.has_multimodal {
-                        return false;
-                    }
-                    let total = row.total_tokens();
-                    total > 0 && filter.max_row_tokens.is_none_or(|cap| total <= cap)
-                })
-                .collect();
-            if eligible.is_empty() {
-                continue;
-            }
-
-            let Some((class, candidate)) = select_candidate(batch.seq, &eligible, filter) else {
-                continue;
-            };
-            if class < best_class {
-                continue;
-            }
-            if class > best_class {
-                best_class = class;
-                best_candidates.clear();
-                top_full_count = 0;
-                top_full_tokens = 0;
-            }
-            let full_calibration = candidate.rows.len() >= TARGET_CALIBRATION_ROWS;
-            if class == 3 && full_calibration {
-                let batch_tokens = candidate.total_tokens();
-                if top_full_tokens.saturating_add(batch_tokens) <= filter.max_total_tokens {
-                    top_full_tokens = top_full_tokens.saturating_add(batch_tokens);
-                    top_full_count += 1;
-                }
-            }
-            best_candidates.push((full_calibration, candidate));
-            if best_class == 3 && top_full_count >= filter.max_batches {
-                break;
-            }
-        }
-
-        // Within the winning class, rank full calibration batches first (preserving newest-first
-        // order within each sub-tier).
-        best_candidates.sort_by_key(|(full, batch)| (!*full, std::cmp::Reverse(batch.seq)));
-
-        let mut selected = Vec::with_capacity(filter.max_batches);
-        let mut tokens_used = 0usize;
-        for (_, batch) in best_candidates {
-            if selected.len() >= filter.max_batches {
-                break;
-            }
-            let batch_tokens = batch.total_tokens();
-            if tokens_used.saturating_add(batch_tokens) > filter.max_total_tokens {
-                continue;
-            }
-            tokens_used = tokens_used.saturating_add(batch_tokens);
-            selected.push(batch);
-        }
-        // Return in chronological order (oldest selected first).
-        selected.sort_by_key(|batch| batch.seq);
-        selected
+        select_committed(&state.batches, filter, 1)
     }
 
     fn flush_locked(&self, state: &mut RingState) -> bool {
@@ -440,16 +384,99 @@ fn windowed_row_budget(filter: &ReplayFilter, target_rows: usize) -> usize {
     (per_batch.min(filter.max_total_tokens) / target_rows.max(1)).max(1)
 }
 
-/// Builds the highest-class candidate from one batch's `eligible` rows:
-/// - class 3: verbatim multi-row (`>= 2` rows fitting inside `filter.max_total_tokens`),
-/// - class 2: windowed multi-row (when `eligible.len() >= 2` cannot fit `>= 2` verbatim),
-/// - class 1: verbatim single-row,
-/// - class 0: windowed single-row.
+/// Selects the highest-priority committed batches from `batches` matching `filter` with at least
+/// `min_rows` rows per batch (`1` for on-demand snapshots, [`TARGET_CALIBRATION_ROWS`] for
+/// non-flushing background pre-publishing).
+fn select_committed(
+    batches: &VecDeque<ReplayBatch>,
+    filter: &ReplayFilter,
+    min_rows: usize,
+) -> Vec<ReplayBatch> {
+    // Single priority pass over newest-first real batches; keep only the highest non-empty
+    // class (verbatim multi-row > windowed multi-row > verbatim single-row > windowed
+    // single-row), preferring full calibration rows (`>= TARGET_CALIBRATION_ROWS`) then newest.
+    let mut best_class: u8 = 0;
+    let mut best_candidates: Vec<(bool, ReplayBatch)> = Vec::new();
+    let mut top_full_count = 0usize;
+    let mut top_full_tokens = 0usize;
+
+    for batch in batches.iter().rev() {
+        let eligible: Vec<&ReplayRow> = batch
+            .rows
+            .iter()
+            .filter(|row| {
+                if filter.exclude_multimodal && row.has_multimodal {
+                    return false;
+                }
+                let total = row.total_tokens();
+                total > 0 && filter.max_row_tokens.is_none_or(|cap| total <= cap)
+            })
+            .collect();
+        if eligible.len() < min_rows {
+            continue;
+        }
+
+        let Some((class, candidate)) = select_candidate(batch.seq, &eligible, filter, min_rows)
+        else {
+            continue;
+        };
+        if class < best_class {
+            continue;
+        }
+        if class > best_class {
+            best_class = class;
+            best_candidates.clear();
+            top_full_count = 0;
+            top_full_tokens = 0;
+        }
+        let full_calibration = candidate.rows.len() >= TARGET_CALIBRATION_ROWS;
+        if class == 3 && full_calibration {
+            let batch_tokens = candidate.total_tokens();
+            if top_full_tokens.saturating_add(batch_tokens) <= filter.max_total_tokens {
+                top_full_tokens = top_full_tokens.saturating_add(batch_tokens);
+                top_full_count += 1;
+            }
+        }
+        best_candidates.push((full_calibration, candidate));
+        if best_class == 3 && top_full_count >= filter.max_batches {
+            break;
+        }
+    }
+
+    // Within the winning class, rank full calibration batches first (preserving newest-first
+    // order within each sub-tier).
+    best_candidates.sort_by_key(|(full, batch)| (!*full, std::cmp::Reverse(batch.seq)));
+
+    let mut selected = Vec::with_capacity(filter.max_batches);
+    let mut tokens_used = 0usize;
+    for (_, batch) in best_candidates {
+        if selected.len() >= filter.max_batches {
+            break;
+        }
+        let batch_tokens = batch.total_tokens();
+        if tokens_used.saturating_add(batch_tokens) > filter.max_total_tokens {
+            continue;
+        }
+        tokens_used = tokens_used.saturating_add(batch_tokens);
+        selected.push(batch);
+    }
+    // Return in chronological order (oldest selected first).
+    selected.sort_by_key(|batch| batch.seq);
+    selected
+}
+
+/// Builds the highest-class candidate from one batch's `eligible` rows with at least `min_rows`:
+/// - class 3: verbatim multi-row (`>= max(2, min_rows)` rows fitting inside `filter.max_total_tokens`),
+/// - class 2: windowed multi-row (when `eligible` cannot fit `>= max(2, min_rows)` verbatim),
+/// - class 1: verbatim single-row (only when `min_rows <= 1`),
+/// - class 0: windowed single-row (only when `min_rows <= 1`).
 fn select_candidate(
     seq: u64,
     eligible: &[&ReplayRow],
     filter: &ReplayFilter,
+    min_rows: usize,
 ) -> Option<(u8, ReplayBatch)> {
+    let min_multi = min_rows.max(2);
     let mut verbatim_rows = Vec::new();
     let mut verbatim_tokens = 0usize;
     for &row in eligible {
@@ -459,7 +486,7 @@ fn select_candidate(
             verbatim_rows.push(row.clone());
         }
     }
-    if verbatim_rows.len() >= 2 {
+    if verbatim_rows.len() >= min_multi {
         return Some((
             3,
             ReplayBatch {
@@ -468,11 +495,14 @@ fn select_candidate(
             },
         ));
     }
-    if eligible.len() >= 2
+    if eligible.len() >= min_multi
         && let Some(windowed) = window_batch(seq, eligible, filter)
-        && windowed.rows.len() >= 2
+        && windowed.rows.len() >= min_multi
     {
         return Some((2, windowed));
+    }
+    if min_rows > 1 {
+        return None;
     }
     if !verbatim_rows.is_empty() {
         return Some((
@@ -900,5 +930,96 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(200), woken_step)
             .await
             .expect("notified must wake immediately on record_request_step");
+    }
+
+    #[test]
+    fn snapshot_calibrated_does_not_prematurely_flush_or_select_under_target_rows() {
+        let buf = ReplayBuffer::default();
+        let filter = ReplayFilter::default();
+
+        // Recording request 1's prefill stages 1 row; `snapshot_calibrated` must neither flush it
+        // nor emit a degraded `B == 1` batch while concurrent requests are arriving.
+        buf.record_request_step(row(1, &[], &[10, 11, 12], ReplayKind::Prefill));
+        assert!(buf.snapshot_calibrated(&filter).is_empty());
+
+        // Requests 2..=4 arrive and coalesce into the exact same staged prefill batch because
+        // `snapshot_calibrated` did not prematurely flush row 1.
+        for req_id in 2..=4_u64 {
+            buf.record_request_step(row(
+                req_id,
+                &[],
+                &[10 + req_id as u32, 20, 30],
+                ReplayKind::Prefill,
+            ));
+        }
+        assert!(
+            buf.snapshot_calibrated(&filter).is_empty(),
+            "staged rows are not prematurely flushed by snapshot_calibrated"
+        );
+
+        // A committed batch smaller than `TARGET_CALIBRATION_ROWS` (e.g. 2 rows) is also skipped
+        // by speculative pre-publishing while on-demand `snapshot()` still accepts it.
+        buf.record_batch(vec![
+            row(10, &[1, 2], &[3], ReplayKind::Decode),
+            row(11, &[4, 5], &[6], ReplayKind::Decode),
+        ]);
+        assert!(buf.snapshot_calibrated(&filter).is_empty());
+
+        // Once concurrent decode step 2 commits a `>= TARGET_CALIBRATION_ROWS` batch naturally,
+        // `snapshot_calibrated` immediately returns it (and preserves the coalesced 4-row staged
+        // prefill until an explicit flush / on-demand snapshot).
+        for req_id in 1..=4_u64 {
+            buf.record_request_step(row(
+                req_id,
+                &[10 + req_id as u32, 20, 30],
+                &[40 + req_id as u32],
+                ReplayKind::Decode,
+            ));
+        }
+        // Step 2 of request 1 naturally commits the 4-row decode batch.
+        buf.record_request_step(row(1, &[11, 20, 30, 41], &[51], ReplayKind::Decode));
+
+        let calibrated = buf.snapshot_calibrated(&filter);
+        assert_eq!(calibrated.len(), 1);
+        assert_eq!(calibrated[0].rows.len(), TARGET_CALIBRATION_ROWS);
+
+        // On-demand `snapshot()` flushes the untouched 4-row coalesced prefill batch intact (not
+        // chopped into `1 + 3` by earlier `snapshot_calibrated` calls).
+        let on_demand = buf.snapshot(&filter);
+        assert!(
+            on_demand
+                .iter()
+                .any(|batch| batch.rows.len() == TARGET_CALIBRATION_ROWS
+                    && batch.rows[0].kind == ReplayKind::Prefill),
+            "coalesced 4-row staged prefill must remain intact: {on_demand:?}"
+        );
+    }
+
+    #[test]
+    fn snapshot_calibrated_windows_oversized_four_row_batch_when_verbatim_fits_fewer() {
+        let buf = ReplayBuffer::default();
+        // 4 concurrent 600-token rows (2400 total > 2048): verbatim fits only 3 rows (< 4), so
+        // `snapshot_calibrated` must select a 4-row windowed batch rather than returning empty.
+        let rows: Vec<ReplayRow> = (1..=4_u64)
+            .map(|id| {
+                row(
+                    id,
+                    &vec![id as u32; 599],
+                    &[id as u32 + 100],
+                    ReplayKind::Decode,
+                )
+            })
+            .collect();
+        buf.record_batch(rows).unwrap();
+
+        let filter = ReplayFilter {
+            max_total_tokens: 2048,
+            max_batches: 1,
+            ..ReplayFilter::default()
+        };
+        let calibrated = buf.snapshot_calibrated(&filter);
+        assert_eq!(calibrated.len(), 1);
+        assert_eq!(calibrated[0].rows.len(), TARGET_CALIBRATION_ROWS);
+        assert!(calibrated[0].total_tokens() <= filter.max_total_tokens);
     }
 }
