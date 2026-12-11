@@ -109,7 +109,11 @@ pub(super) fn start_peer(
         )?;
 
         // A peer holds no queue pair: its ended sequences reach the scheduler node over its link.
-        let (watermarks, workers) = spawn_workers(
+        let crate::process::topology::ranks::SpawnedWorkers {
+            watermarks,
+            workers,
+            coupled_groups,
+        } = spawn_workers(
             &mut ranks,
             (&open, &opened),
             &|_| Ok(Vec::new()),
@@ -122,7 +126,11 @@ pub(super) fn start_peer(
         let closing = crate::worker::Closing::new(&workers);
         progress.stage("warming_up");
         warm_up(&workers, warmup_profile(launch))?;
-        let route = Arc::new(Route::new(watermarks, workers.clone(), Vec::new())?);
+        let mut route = Route::new(watermarks, workers.clone(), Vec::new())?;
+        for coupled in coupled_groups {
+            route.add_coupled_groups(coupled);
+        }
+        let route = Arc::new(route);
 
         let streams: Vec<(&'static str, platform::Stream)> = ranks
             .iter()

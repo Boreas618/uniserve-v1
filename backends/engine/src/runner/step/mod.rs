@@ -1597,6 +1597,45 @@ impl ModelRunner {
         Ok(Box::new(self.instance(shape)))
     }
 
+    /// Launches this member's `expert_join` forward for an already-agreed union step `agreed`.
+    fn run_agreed_join(&mut self, agreed: Agreed) -> Result<Instant> {
+        if agreed.kernels > 0 {
+            self.active.graphs.stamp(agreed.kernels);
+        }
+        // Key the union's collective launch barrier on `agreed.round` so this rank waits for
+        // sibling union members to finish lazy graph instantiation before calling `cuGraphLaunch`.
+        self.active.graphs.set_align_step(agreed.round);
+
+        (|| -> Result<Instant> {
+            let join_bucket = self
+                .active
+                .buckets
+                .iter()
+                .find(|bucket| bucket.is_expert_join())
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "expert step {} asks a runner without a join bucket to join a step",
+                        agreed.round
+                    ))
+                })?;
+            let bucket = at_capacity(&self.active.buckets, &join_bucket, agreed)?;
+            if let (Some(member), Some(stream)) = (self.union.as_mut(), &self.stream) {
+                member.write(agreed.capacity, stream)?;
+            }
+
+            let writer = self.writer(&bucket);
+            self.active
+                .graphs
+                .prepare_inputs(writer, &bucket, |columns| self.join_inputs(columns))?;
+
+            let launched = Instant::now();
+            self.active.graphs.launch_step(writer, &bucket, false)?;
+            Ok(launched)
+        })()
+        .inspect_err(|_| self.active.graphs.abort_pending_launch(None))
+    }
+
     /// One step of a member with no batch of its own: the join of the step `batch` asks it to
     /// take part in, or nothing when the member already took part in that step.
     fn join_step(
@@ -1618,38 +1657,7 @@ impl ModelRunner {
             // The member took part in the step already, and issues nothing for it.
             return Ok(Event::pending(BatchOutput::default(), Vec::new(), Vec::new()).wait()?);
         };
-        // Key the union's collective launch barrier on `agreed.round` so this rank waits for
-        // sibling union members to finish lazy graph instantiation before calling `cuGraphLaunch`.
-        self.active.graphs.set_align_step(agreed.round);
-
-        let launched = (|| -> Result<Instant> {
-            let join_bucket = self
-                .active
-                .buckets
-                .iter()
-                .find(|bucket| bucket.is_expert_join())
-                .cloned()
-                .ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "batch {} asks a runner without a join bucket to join a step",
-                        batch.id.0
-                    ))
-                })?;
-            let bucket = at_capacity(&self.active.buckets, &join_bucket, agreed)?;
-            if let (Some(member), Some(stream)) = (self.union.as_mut(), &self.stream) {
-                member.write(agreed.capacity, stream)?;
-            }
-
-            let writer = self.writer(&bucket);
-            self.active
-                .graphs
-                .prepare_inputs(writer, &bucket, |columns| self.join_inputs(columns))?;
-
-            let launched = Instant::now();
-            self.active.graphs.launch_step(writer, &bucket, false)?;
-            Ok(launched)
-        })()
-        .inspect_err(|_| self.active.graphs.abort_pending_launch(None))?;
+        let launched = self.run_agreed_join(agreed)?;
         let end = self.active.graphs.observe()?;
 
         Ok(end.map(|()| BatchOutput {

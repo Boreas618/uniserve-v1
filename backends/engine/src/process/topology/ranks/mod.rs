@@ -23,7 +23,7 @@ pub(crate) use self::model::{
     read_checkpoint, standby,
 };
 pub(crate) use self::open::{
-    Place, Placing, bind, capacities, open_ranks_with, served, spawn_workers,
+    Place, Placing, SpawnedWorkers, bind, capacities, open_ranks_with, served, spawn_workers,
 };
 #[cfg(test)]
 pub(crate) use self::open::{open_ranks, spawn};
