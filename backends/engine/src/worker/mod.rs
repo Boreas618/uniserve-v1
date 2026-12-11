@@ -458,6 +458,123 @@ impl Drop for PassGuard {
     }
 }
 
+/// Decision broadcast by the cross-host batch prepare barrier once every participating rank has
+/// either completed Phase-1 preparation or at least one rank failed / disconnected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PrepareOutcome {
+    /// Every participating rank across all hosts completed pre-collective preparation; proceed
+    /// into collective execution.
+    Proceed,
+    /// At least one rank failed preparation, closed, or disconnected; abort before entering any
+    /// collective kernel.
+    Abort(String),
+}
+
+/// One-shot decision gate awaited by workers of a cross-host coordinated batch after completing
+/// Phase-1 preparation (`write_tables` + [`Runner::prepare_batch`]) and before launching any
+/// cross-rank collective.
+#[derive(Default)]
+pub(crate) struct PrepareGate {
+    decision: Mutex<Option<PrepareOutcome>>,
+    ready: Condvar,
+}
+
+impl PrepareGate {
+    /// Creates an undecided prepare gate.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Records the first terminal decision and wakes every waiting worker. Returns `true` if this
+    /// call settled the gate, or `false` if a decision was already recorded.
+    pub(crate) fn decide(&self, outcome: PrepareOutcome) -> bool {
+        let mut decision = service::lock(&self.decision);
+        if decision.is_some() {
+            return false;
+        }
+        *decision = Some(outcome);
+        self.ready.notify_all();
+        true
+    }
+
+    /// Releases all waiting workers to proceed into collective execution.
+    pub(crate) fn proceed(&self) -> bool {
+        self.decide(PrepareOutcome::Proceed)
+    }
+
+    /// Aborts the coordinated batch for all waiting workers with `reason`.
+    pub(crate) fn abort(&self, reason: impl Into<String>) -> bool {
+        self.decide(PrepareOutcome::Abort(reason.into()))
+    }
+
+    /// Blocks until the gate is decided and returns the terminal [`PrepareOutcome`].
+    pub(crate) fn wait(&self) -> PrepareOutcome {
+        let mut decision = service::lock(&self.decision);
+        loop {
+            if let Some(outcome) = decision.as_ref() {
+                return outcome.clone();
+            }
+            decision = self
+                .ready
+                .wait(decision)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Callback invoked at most once when a local worker finishes or aborts Phase-1 batch preparation.
+type PrepareReport = Box<dyn FnOnce(std::result::Result<(), String>) + Send>;
+
+/// RAII Phase-1 preparation ticket attached to a coordinated cross-host [`Job::Execute`].
+///
+/// If the job is dropped before [`Self::report_prepared`] is called (for example, cancelled by
+/// `Queue::begin_close`, skipped on a sticky device error, failed in preparation, or unwound on
+/// panic), [`Drop`] automatically reports a preparation failure so no peer host can ever hang
+/// waiting for this rank.
+pub(crate) struct PrepareTicket {
+    gate: Arc<PrepareGate>,
+    on_prepared: Option<PrepareReport>,
+}
+
+impl PrepareTicket {
+    /// Creates a preparation ticket linked to `gate` and reporting via `on_prepared`.
+    pub(crate) fn new(
+        gate: Arc<PrepareGate>,
+        on_prepared: impl FnOnce(std::result::Result<(), String>) + Send + 'static,
+    ) -> Self {
+        Self {
+            gate,
+            on_prepared: Some(Box::new(on_prepared)),
+        }
+    }
+
+    /// Reports Phase-1 preparation success and returns the [`PrepareGate`] to await for the
+    /// group's release/abort decision.
+    pub(crate) fn report_prepared(mut self) -> Arc<PrepareGate> {
+        if let Some(callback) = self.on_prepared.take() {
+            callback(Ok(()));
+        }
+        Arc::clone(&self.gate)
+    }
+
+    /// Explicitly reports a Phase-1 preparation error with its exact diagnostic message.
+    pub(crate) fn fail(mut self, reason: String) {
+        if let Some(callback) = self.on_prepared.take() {
+            callback(Err(reason));
+        }
+    }
+}
+
+impl Drop for PrepareTicket {
+    fn drop(&mut self) {
+        if let Some(callback) = self.on_prepared.take() {
+            callback(Err(
+                "worker aborted or closed before completing batch preparation".to_owned(),
+            ));
+        }
+    }
+}
+
 /// The streams of each kind a worker makes for each runner (and each group's side streams) at
 /// its start for the generation updates beside serving to take ([`Worker::spawn`]): an update's
 /// profile instances, its model's instance and the capture instances its commit renews take a
@@ -473,6 +590,7 @@ pub(crate) enum Job {
         batch: Arc<ScheduleOutput>,
         sequence: Option<u64>,
         guard: Option<PassGuard>,
+        prepare: Option<PrepareTicket>,
     },
     /// End `batch`, numbered `sequence`, whose host work its runner started and which ended:
     /// the runner writes what the work produced, and the batch ends with the copies that started
@@ -1081,20 +1199,22 @@ impl Worker {
         sequence: u64,
         batch: impl Into<Arc<ScheduleOutput>>,
     ) -> Result<Submission> {
-        self.submit_guarded(sequence, batch, None)
+        self.submit_prepared(sequence, batch, None, None)
     }
 
-    /// Submits `batch` with an optional [`PassGuard`] released once the batch completes or drops.
-    pub(crate) fn submit_guarded(
+    /// Submits `batch` with an optional [`PassGuard`] and cross-host [`PrepareTicket`].
+    pub(crate) fn submit_prepared(
         &self,
         sequence: u64,
         batch: impl Into<Arc<ScheduleOutput>>,
         guard: Option<PassGuard>,
+        prepare: Option<PrepareTicket>,
     ) -> Result<Submission> {
         self.queue.submit(Job::Execute {
             batch: batch.into(),
             sequence: Some(sequence),
             guard,
+            prepare,
         })
     }
 
@@ -1125,6 +1245,7 @@ impl Worker {
             batch: Arc::new(batch),
             sequence: None,
             guard: None,
+            prepare: None,
         })
     }
 

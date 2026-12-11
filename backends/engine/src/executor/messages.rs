@@ -65,7 +65,10 @@ pub(crate) enum MainProcessRequest {
     },
     /// Submits a batch to the process's ranks of its group. Responds with
     /// [`MainProcessResponse::Result`]: the batch's output and the `Finish` of
-    /// each copy the ranks ran with it.
+    /// each copy the ranks ran with it. When `coordinated` is set, the peer
+    /// executes Phase-1 preparation on all participating local ranks, reports
+    /// [`MainProcessResponse::BatchPrepared`], and waits for [`Self::ReleaseBatch`]
+    /// before entering collective execution.
     Submit {
         /// The batch's number among the group's jobs that address its device
         /// block tables, which the scheduler node gave it.
@@ -73,8 +76,21 @@ pub(crate) enum MainProcessRequest {
         /// Whether the process's ranks only take the number: another rank of
         /// the group runs the batch alone.
         pass: bool,
+        /// Whether this batch participates in the cross-host two-phase prepare/release barrier.
+        #[serde(default)]
+        coordinated: bool,
         /// The batch.
         batch: Box<ScheduleOutput>,
+    },
+    /// Releases (when `proceed == true`) or aborts (when `proceed == false`) a previously
+    /// submitted coordinated batch (`Submit { coordinated: true }`) once every participating host
+    /// has reported Phase-1 readiness or any host failed preparation. Carries no response frame
+    /// (`ToPeer::id == 0`).
+    ReleaseBatch {
+        group: GroupId,
+        sequence: u64,
+        proceed: bool,
+        reason: Option<String>,
     },
     /// Maps a completion of the buffer pool, with the request it responds, into
     /// the device block tables of the process's ranks of `group`, under
@@ -156,11 +172,38 @@ pub(crate) enum MainProcessRequest {
 impl MainProcessRequest {
     /// Constructs a batch-submission request of the batch numbered
     /// `sequence`, which the process's ranks only number when `pass` is set.
+    #[cfg(test)]
     pub(crate) fn submit(sequence: u64, pass: bool, batch: ScheduleOutput) -> Self {
+        Self::submit_coordinated(sequence, pass, false, batch)
+    }
+
+    /// Constructs a batch-submission request with explicit cross-host prepare coordination.
+    pub(crate) fn submit_coordinated(
+        sequence: u64,
+        pass: bool,
+        coordinated: bool,
+        batch: ScheduleOutput,
+    ) -> Self {
         Self::Submit {
             sequence,
             pass,
+            coordinated,
             batch: Box::new(batch),
+        }
+    }
+
+    /// Constructs a Phase-2 release or abort directive for a coordinated cross-host batch.
+    pub(crate) fn release_batch(
+        group: GroupId,
+        sequence: u64,
+        proceed: bool,
+        reason: Option<String>,
+    ) -> Self {
+        Self::ReleaseBatch {
+            group,
+            sequence,
+            proceed,
+            reason,
         }
     }
 
@@ -559,6 +602,8 @@ pub(crate) enum ResponseKind {
     Placed,
     /// Partial or terminal batch result.
     Result,
+    /// Phase-1 prepare outcome for a coordinated cross-host batch.
+    BatchPrepared,
     /// The value of a data plane's operation.
     Operated,
     /// Unsolicited Storage Server `Event::Reclaim` relayed from a peer host.
@@ -633,6 +678,15 @@ pub(crate) enum MainProcessResponse {
         /// process has ended, with every earlier one ended.
         ended: u64,
     },
+    /// Phase-1 prepare completion for a coordinated [`MainProcessRequest::Submit`] (sent under the
+    /// same frame `id` before the terminal [`Self::Result`] or [`Self::Error`]).
+    BatchPrepared {
+        /// `true` once every participating local rank on the peer completed pre-collective
+        /// preparation; `false` as soon as any local rank failed preparation.
+        ok: bool,
+        /// Failure diagnostic when `ok == false`.
+        reason: Option<String>,
+    },
     /// Responds to a data plane's operation ([`MainProcessRequest::Data`]).
     Operated {
         /// The operation's typed reply.
@@ -682,6 +736,7 @@ impl MainProcessResponse {
         match self {
             Self::Placed { .. } => ResponseKind::Placed,
             Self::Result { .. } => ResponseKind::Result,
+            Self::BatchPrepared { .. } => ResponseKind::BatchPrepared,
             Self::Operated { .. } => ResponseKind::Operated,
             Self::Reclaim { .. } => ResponseKind::Reclaim,
             Self::LiftReclaim { .. } => ResponseKind::LiftReclaim,
@@ -1125,6 +1180,14 @@ mod link_tests {
             MainProcessRequest::session(&open, &opened),
             MainProcessRequest::submit(12, false, group_batch()),
             MainProcessRequest::submit(13, true, group_batch()),
+            MainProcessRequest::submit_coordinated(14, false, true, group_batch()),
+            MainProcessRequest::release_batch(GroupId(2), 14, true, None),
+            MainProcessRequest::release_batch(
+                GroupId(2),
+                15,
+                false,
+                Some("rank 0 failed prepare".into()),
+            ),
             MainProcessRequest::map(
                 GroupId(2),
                 3,
@@ -1199,6 +1262,14 @@ mod link_tests {
                 ended: 12,
             },
             MainProcessResponse::result(batch::BatchOutput::default(), &stamped(), 14),
+            MainProcessResponse::BatchPrepared {
+                ok: true,
+                reason: None,
+            },
+            MainProcessResponse::BatchPrepared {
+                ok: false,
+                reason: Some("page table missing entry".into()),
+            },
             MainProcessResponse::Operated {
                 reply: OperatedReply::Devices(vec![3]),
             },
@@ -1295,6 +1366,7 @@ mod link_tests {
         for kind in [
             ResponseKind::Placed,
             ResponseKind::Result,
+            ResponseKind::BatchPrepared,
             ResponseKind::Operated,
             ResponseKind::Reclaim,
             ResponseKind::LiftReclaim,

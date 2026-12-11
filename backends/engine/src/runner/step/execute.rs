@@ -82,7 +82,12 @@ impl ModelRunner {
 
         let id = batch.id.0;
         span::begin(Stage::CopyIn, id);
-        let (base, refused, direct) = self.stage_batch_inputs(batch, tables)?;
+        let (base, refused, direct) = match self.staged.take() {
+            Some(staged) if staged.batch_id == batch.id => {
+                (staged.base, staged.refused, staged.direct)
+            }
+            _ => self.stage_batch_inputs(batch, tables)?,
+        };
         let (bucket, union_agreed) = self.align_union_bucket(batch, base)?;
         if !direct && let Err(error) = self.write_inputs(&bucket) {
             if union_agreed {
@@ -1198,6 +1203,58 @@ impl Runner for ModelRunner {
         }
         self.fill(batch, &bucket)?;
         Ok(bucket)
+    }
+
+    fn prepare_batch(&mut self, batch: &ScheduleOutput, tables: &PageTable) -> Result<()> {
+        self.staged = None;
+        if !batch.media.is_empty() {
+            return Err(Error::Invalid(format!(
+                "batch {} carries media rows, which a token step serves none of",
+                batch.id.0
+            )));
+        }
+        if batch.shape.is_expert_join() || (batch.requests.is_empty() && batch.columns.calls() == 0)
+        {
+            return Ok(());
+        }
+        if self.union.as_ref().is_some_and(Member::experts_only) {
+            return Err(Error::Invalid(format!(
+                "batch {} reached a member of an expert union that holds experts alone and \
+                 serves no request",
+                batch.id.0
+            )));
+        }
+        if !batch.columns.state_copies.is_empty() && self.page_work.is_none() {
+            return Err(Error::Invalid(format!(
+                "batch {} carries state copies, and the runner was given nothing that issues \
+                 them",
+                batch.id.0
+            )));
+        }
+        let _ = self.flight.readback()?;
+        if self.stream.is_none() {
+            return Err(Error::State(
+                "the runner's graphs hold no device to read a step from",
+            ));
+        }
+        if self.overlaps(batch) {
+            self.flight.ensure_lander()?;
+        }
+        let (base, refused, direct) = self.stage_batch_inputs(batch, tables)?;
+        self.staged = Some(StagedBatch {
+            batch_id: batch.id,
+            base,
+            refused,
+            direct,
+        });
+        Ok(())
+    }
+
+    fn abort_prepared(&mut self, batch: crate::batch::BatchId) {
+        if self.staged.as_ref().is_some_and(|s| s.batch_id == batch) {
+            self.staged = None;
+            self.active.graphs.clear_prepared();
+        }
     }
 
     /// Launches the step of `batch` without waiting for it, when the batch overlaps

@@ -370,6 +370,7 @@ fn upstream_link(
     } = lanes;
     let failure = loop {
         if closing.load(Ordering::Acquire) {
+            route.abort_all_prepared("the peer link closed in order");
             let sent = channel.send(&FromPeer {
                 id: 0,
                 response: MainProcessResponse::Closing,
@@ -411,8 +412,34 @@ fn upstream_link(
                 MainProcessRequest::Submit {
                     sequence,
                     pass,
+                    coordinated,
                     batch,
-                } => (Some(batch.group), route.run(sequence, *batch, pass)),
+                } => {
+                    let group = batch.group;
+                    let submitted = if coordinated {
+                        let responses = responses.clone();
+                        let wake = wake.clone();
+                        let on_prepared = Box::new(move |ok: bool, reason: Option<String>| {
+                            let response = MainProcessResponse::BatchPrepared { ok, reason };
+                            if responses.send(FromPeer { id, response }).is_ok() {
+                                wake.wake();
+                            }
+                        });
+                        route.run_coordinated(sequence, *batch, pass, on_prepared)
+                    } else {
+                        route.run(sequence, *batch, pass)
+                    };
+                    (Some(group), submitted)
+                }
+                MainProcessRequest::ReleaseBatch {
+                    group,
+                    sequence,
+                    proceed,
+                    reason,
+                } => {
+                    route.release_batch(group, sequence, proceed, reason);
+                    continue;
+                }
                 MainProcessRequest::Map {
                     group,
                     slot,
@@ -545,6 +572,7 @@ fn upstream_link(
                     )),
                 ),
                 MainProcessRequest::Close => {
+                    route.abort_all_prepared("the scheduler node closed the peer link");
                     // Two-phase orderly shutdown (Phase 1): acknowledge immediately that this
                     // peer stopped accepting new batches and initiated orderly teardown so the
                     // scheduler node and all peers close their worker queues and enter collective
@@ -597,6 +625,7 @@ fn upstream_link(
         }
     };
 
+    route.abort_all_prepared(&failure);
     if !closing.load(Ordering::Acquire) {
         link_lost.store(true, Ordering::Release);
         liveness.lose(failure);

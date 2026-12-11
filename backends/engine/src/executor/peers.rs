@@ -453,9 +453,17 @@ pub(crate) fn session(channel: &mut Connection) -> Result<(u64, Open, Opened)> {
 /// operation): its response, or why there is none.
 pub(crate) type PendingResponse = Receiver<std::result::Result<MainProcessResponse, String>>;
 
+/// Callback fired once when a peer finishes or fails Phase-1 preparation for a coordinated batch
+/// (or when the link closes before Phase-1 completes).
+pub(super) type PrepareCallback = Box<dyn FnOnce(bool, Option<String>) + Send>;
+
 /// One in-flight group job or generation lifecycle submission paired with its optional watermark
-/// reporter.
-type PendingSubmission = (Arc<SubmissionState>, Option<(Arc<Watermark>, usize)>);
+/// reporter and optional cross-host Phase-1 prepare callback.
+struct PendingSubmission {
+    state: Arc<SubmissionState>,
+    reporting: Option<(Arc<Watermark>, usize)>,
+    on_prepared: Option<PrepareCallback>,
+}
 
 /// All in-flight submissions and non-group requests awaiting a response on one peer link, paired
 /// with the terminal close reason once the link stops accepting work. Keeping both maps and the
@@ -775,6 +783,18 @@ impl Remote {
         request: MainProcessRequest,
         reporting: Option<(&Arc<Watermark>, usize)>,
     ) -> Result<Submission> {
+        self.send_coordinated(request, reporting, None)
+    }
+
+    /// Sends `request` like [`Self::send`], attaching an optional Phase-1 prepare callback fired
+    /// once when the peer reports [`MainProcessResponse::BatchPrepared`], fails before preparing,
+    /// or disconnects.
+    pub(super) fn send_coordinated(
+        &self,
+        request: MainProcessRequest,
+        reporting: Option<(&Arc<Watermark>, usize)>,
+        on_prepared: Option<PrepareCallback>,
+    ) -> Result<Submission> {
         self.live()?;
 
         let reporting = reporting.map(|(watermark, rank)| (Arc::clone(watermark), rank));
@@ -791,11 +811,39 @@ impl Remote {
             if self.outbox.send(ToPeer { id, request }).is_err() {
                 return Err(Error::State("the peer link's thread has ended"));
             }
-            in_flight.pending.insert(id, (state, reporting));
+            in_flight.pending.insert(
+                id,
+                PendingSubmission {
+                    state,
+                    reporting,
+                    on_prepared,
+                },
+            );
             submission
         };
         self.wake.wake();
         Ok(submission)
+    }
+
+    /// Enqueues a lock-free Phase-2 [`MainProcessRequest::ReleaseBatch`] directive (`id == 0`) to
+    /// release or abort a coordinated batch on the peer without acquiring `in_flight`.
+    pub(super) fn release_batch(
+        &self,
+        group: GroupId,
+        sequence: u64,
+        proceed: bool,
+        reason: Option<String>,
+    ) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let frame = ToPeer {
+            id: 0,
+            request: MainProcessRequest::release_batch(group, sequence, proceed, reason),
+        };
+        if self.outbox.send(frame).is_ok() {
+            self.wake.wake();
+        }
     }
 
     /// Ends the epoch on the peer (Phase 1): sends `MainProcessRequest::Close`, which tells the
@@ -1048,6 +1096,16 @@ fn settle(rank: u32, sinks: &LinkSinks<'_>, FromPeer { id, response }: FromPeer)
             deliver_cold(sinks.cold, group, generation, key);
             return;
         }
+        MainProcessResponse::BatchPrepared { ok, reason } => {
+            let callback = lock(sinks.in_flight)
+                .pending
+                .get_mut(&id)
+                .and_then(|entry| entry.on_prepared.take());
+            if let Some(callback) = callback {
+                callback(ok, reason);
+            }
+            return;
+        }
         _ => {}
     }
 
@@ -1106,7 +1164,20 @@ fn settle(rank: u32, sinks: &LinkSinks<'_>, FromPeer { id, response }: FromPeer)
 
     let entry = lock(sinks.in_flight).pending.remove(&id);
     match entry {
-        Some((state, reporting)) => {
+        Some(PendingSubmission {
+            state,
+            reporting,
+            on_prepared,
+        }) => {
+            if let Some(callback) = on_prepared {
+                let reason = match &status {
+                    Status::Failed(fault) => Some(fault.to_string()),
+                    _ => Some(format!(
+                        "rank {rank}'s engine process settled batch without prepare handshake"
+                    )),
+                };
+                callback(false, reason);
+            }
             // The group's word covers what the peer's ranks ended before anyone reads the job's
             // status.
             if let (Some((watermark, reporting)), Some(ended)) = (reporting, ended) {
@@ -1133,7 +1204,16 @@ fn fail_open(in_flight: &Mutex<InFlight>, reason: &str) {
             guard.asked.drain().collect::<Vec<_>>(),
         )
     };
-    for (_, (state, _)) in pending {
+    for (
+        _,
+        PendingSubmission {
+            state, on_prepared, ..
+        },
+    ) in pending
+    {
+        if let Some(callback) = on_prepared {
+            callback(false, Some(reason.to_owned()));
+        }
         state.finish(Status::Failed(fault(Error::transport(reason.to_owned()))));
     }
     for (_, question) in asked {
