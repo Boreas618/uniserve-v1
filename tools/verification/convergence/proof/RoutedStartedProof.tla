@@ -778,7 +778,7 @@ LEMMA RouteNext ==
                    rep(y) == [k |-> "report", host |-> Info[l].host, launch |-> l, r |-> y]
         <4>1. DOMAIN eng = Launches /\ DOMAIN eng[l] = EFields
           BY <1>0 DEF StreamInv, StreamTypeOK
-        <4>2. CASE Alive(l) /\ mm.k = "promote" /\ e.life = "parked"
+        <4>2. CASE Alive(l) /\ mm.k = "promote" /\ e.life \in {"parked", "draining", "serving"}
           <5>1. eng' = [eng EXCEPT ![l].life = "serving"]
                 /\ reports' = Append(reports, rep([k |-> "serving", g |-> e.gen]))
             BY <3>1, <4>2 DEF Receive, Report
@@ -786,7 +786,7 @@ LEMMA RouteNext ==
             BY <4>1, <5>1 DEF EFields
           <5> QED
             BY <5>1, <5>2
-        <4>3. CASE ~(Alive(l) /\ mm.k = "promote" /\ e.life = "parked")
+        <4>3. CASE ~(Alive(l) /\ mm.k = "promote" /\ e.life \in {"parked", "draining", "serving"})
           \* Only a promotion of a parked engine reports serving; the switch and the rollbacks
           \* report otherwise, and every other command reports nothing.
           <5>1. \/ UNCHANGED reports
@@ -814,7 +814,7 @@ LEMMA RouteNext ==
             <6>4. CASE Alive(l) /\ ~(mm.k = "switch" /\ e.gst = "prepared" /\ e.next = mm.g)
                        /\ ~(mm.k = "rollback" /\ e.gst \in {"preparing", "prepared", "switching", "trial"})
                        /\ mm.k # "prepare"
-              <7>1. ~(mm.k = "promote" /\ e.life = "parked")
+              <7>1. ~(mm.k = "promote" /\ e.life \in {"parked", "draining", "serving"})
                 BY <4>3, <6>4
               <7>2. UNCHANGED reports
                 BY <3>1, <6>4, <7>1 DEF Receive

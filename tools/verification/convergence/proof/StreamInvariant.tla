@@ -301,7 +301,14 @@ LEMMA StreamInit == Init => StreamInv
   <1>4. GraphAt(<< >>, 0) = [b \in Buckets |-> 1] /\ ReleasedAt(<< >>, 0) = {}
     BY GraphAtZero DEF ReleasedAt
   <1>5. StreamTypeOK
-    BY <1>1, <1>2, <1>3 DEF StreamTypeOK, Init, GStates
+    <2>1. /\ DOMAIN eng = Launches /\ DOMAIN stream = Worlds /\ DOMAIN pos = Launches
+          /\ DOMAIN graph = Launches /\ DOMAIN installed = Launches /\ DOMAIN released = Launches
+          /\ DOMAIN switching = Worlds /\ (\A w \in Worlds : switching[w] = {})
+      BY DEF Init
+    <2>2. \A l \in Launches : pos[l] \in 1..Len(stream[Info[l].head]) + 1
+      BY <1>1, <1>3
+    <2> QED
+      BY <1>1, <1>2, <2>1, <2>2 DEF StreamTypeOK, GStates
   <1>6. \A w \in Worlds : WorldStreamInv(w)
     <2> SUFFICES ASSUME NEW w \in Worlds PROVE WorldStreamInv(w)
       OBVIOUS
@@ -1599,7 +1606,7 @@ LEMMA StepReceive ==
           BY <1>1, <1>2, <3>1, <3>3, <4>1, <4>2, EngStep DEF EFields, GStates
       <3> QED
         BY <3>2, <3>3
-    <2>6. CASE m.k = "promote" /\ e.life = "parked"
+    <2>6. CASE m.k = "promote" /\ e.life \in {"parked", "draining", "serving"}
       <3>1. eng' = [eng EXCEPT ![l].life = "serving"] /\ UNCHANGED <<stream, graph, released, switching>>
         BY <1>4, <2>6 DEF Receive
       <3> QED
@@ -1622,7 +1629,7 @@ LEMMA StepReceive ==
                /\ ~(m.k = "commit" /\ e.gst = "trial")
                /\ ~(m.k = "rollback" /\ e.gst \in {"preparing", "prepared"})
                /\ ~(m.k = "rollback" /\ e.gst \in {"switching", "trial"})
-               /\ ~(m.k = "promote" /\ e.life = "parked")
+               /\ ~(m.k = "promote" /\ e.life \in {"parked", "draining", "serving"})
                /\ ~(m.k = "drain" /\ e.life = "serving")
                /\ m.k # "grow"
       <3>1. UNCHANGED <<eng, stream, graph, released, switching>>

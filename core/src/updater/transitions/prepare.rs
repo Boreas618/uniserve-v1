@@ -158,7 +158,6 @@ impl Updater {
             back: false,
             failure: None,
             commit_asked: false,
-            rollback_asked: None,
             trial_ns: spec.trial_ns,
             switch_began_ns: None,
             switched_in_ns: None,

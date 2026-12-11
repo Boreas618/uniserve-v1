@@ -149,7 +149,6 @@ fn active(m: &ActiveModel) -> JsonValue {
         ("failed", JsonValue::Bool(m.failed)),
         ("incorrect", JsonValue::Bool(m.incorrect)),
         ("commitAsked", JsonValue::Bool(m.commit_asked)),
-        ("rollbackAsked", JsonValue::Bool(m.rollback_asked)),
         ("trialBegan", JsonValue::Bool(m.trial_began)),
         ("switchBegan", JsonValue::Bool(m.switch_began)),
         ("nodes", nodes(&m.nodes)),
@@ -787,6 +786,10 @@ fn parse_event(v: &JsonValue) -> EngineEvent {
                 },
                 "drained" => EngineReport::Drained {
                     epoch: r.get("epoch").as_u64(),
+                },
+                "drain_failed" => EngineReport::DrainFailed {
+                    epoch: r.get("epoch").as_u64(),
+                    reason: "drain failed".to_owned(),
                 },
                 "shrunk" => EngineReport::Shrunk {
                     host: r.get("host").as_str().to_owned(),

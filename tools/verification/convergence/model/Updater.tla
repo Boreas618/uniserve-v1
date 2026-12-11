@@ -106,7 +106,7 @@ NoProgram == [on |-> FALSE, replicas |-> << >>, swapped |-> << >>, switched |-> 
 
 NoUpdate ==
     [n |-> 0, form |-> "generation", digest |-> "", se |-> 0, phase |-> "committed", back |-> FALSE,
-     failed |-> FALSE, incorrect |-> FALSE, commitAsked |-> FALSE, rollbackAsked |-> FALSE, trialBegan |-> FALSE,
+     failed |-> FALSE, incorrect |-> FALSE, commitAsked |-> FALSE, trialBegan |-> FALSE,
      switchBegan |-> FALSE, nodes |-> << >>, acked |-> {}, tmods |-> "", source |-> FALSE, te |-> 0,
      launches |-> << >>, targets |-> << >>, build |-> "", parked |-> {}, tserving |-> {},
      draining |-> FALSE, drained |-> {}, tdraining |-> FALSE, tleft |-> {}, texited |-> {},
@@ -559,8 +559,7 @@ ProgramRolledBack(w) ==
 \* one, beside the program effects `rest` still in flight.
 ProgramRollBack(w, rest) ==
     LET u == U(w)
-        w1 == Enter(SetU(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "rollbackAsked", FALSE), "back", TRUE),
-                    "switching")
+        w1 == Enter(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "back", TRUE), "switching")
         st == Fold(u.program.swapped, [w |-> w1, p |-> rest], LAMBDA s, i :
                      [w |-> ProgramAsk(s.w, u.program.replicas[i].launch, FALSE, TRUE),
                       p |-> Append(s.p, Pending(Ticket(s.w), i, TRUE, 0))])
@@ -612,8 +611,7 @@ ProgramUnbuilt(w, rest) == Abandon(SetCont(w, IF rest # << >> THEN ProgramsCont(
 ProgramInstalled(w, i, rest, ok) ==
     IF ~ok THEN ProgramRollBack(w, rest)
     ELSE LET w1 == MarkSwapped(w, i, TRUE)
-         IN IF U(w1).rollbackAsked THEN ProgramRollBack(w1, rest)
-            ELSE IF rest = << >> THEN CommitProgram(SetCont(w1, NoCont))
+         IN IF rest = << >> THEN CommitProgram(SetCont(w1, NoCont))
             ELSE SetCont(w1, ProgramsCont(rest))
 
 \* A program effect of an update going back ended: a replica that took the target's program
@@ -676,8 +674,7 @@ RollBack(w, failed) ==
                                       ELSE [st EXCEPT !.w = SetU(@, "relaunchDue", U(@).relaunchDue \cup {i}),
                                                       !.relaunch = Append(@, i)]
                                  ELSE IF ~u.draining THEN [st EXCEPT !.still = Append(@, i)]
-                                 ELSE IF i \in u.drained THEN [st EXCEPT !.promote = Append(@, i)]
-                                 ELSE st)
+                                 ELSE [st EXCEPT !.promote = Append(@, i)])
                 w4 == Fold(p.relaunch, p.w, LAMBDA x, i :
                              Ask(x, [k |-> "relaunch", ticket |-> Ticket(x), launch |-> u.nodes[i].launch]))
                 w5 == Fold(p.promote, w4, LAMBDA x, i : PromotePrevious(x, i))
@@ -730,16 +727,12 @@ ProgressSwitch(w) ==
                                              /\ u1.trelaunchDue = {}
                 ELSE u1.acked = DOMAIN u1.nodes
     IN IF ~done THEN w1
-       ELSE LET asked == u1.rollbackAsked
-                commit == ~asked /\ u1.commitAsked
+       ELSE LET commit == u1.commitAsked
                 \* The previous epoch stays parked (or serving its part) through the trial.
                 w2 == IF u.form # "epoch" THEN OnRecords(w1, PreviousRecords(w1), "switched")
                       ELSE SetRec(w1, u.te, "status", "trial")
-                w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE,
-                                       !.d.u.rollbackAsked = FALSE,
-                                       !.d.u.commitAsked = IF asked THEN @ ELSE FALSE], "trial")
-            IN IF asked THEN RollBack(w3, 0)
-               ELSE IF commit THEN CommitTrial(w3) ELSE w3
+                w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.commitAsked = FALSE], "trial")
+            IN IF commit THEN CommitTrial(w3) ELSE w3
 
 Progress(w) ==
     LET u == U(w)
@@ -799,7 +792,7 @@ TargetReport(w, j, r) ==
        THEN LET w1 == SetU(w, "targets", [u.targets EXCEPT ![j].gen = r.g, ![j].shares = r.shares])
                 w2 == SetRec(w1, u.te, "gen", r.g)
             IN SetU(w2, "parked", u.parked \cup {j})
-       ELSE IF u.phase = "preparing" THEN (IF IsFailure(r) \/ r.k = "prepare_failed" THEN Abandon(w) ELSE w)
+       ELSE IF u.phase = "preparing" THEN (IF IsFailure(r) \/ r.k \in {"prepare_failed", "drain_failed"} THEN Abandon(w) ELSE w)
        ELSE IF u.phase = "switching" /\ ~u.back /\ r.k = "serving"
             THEN IF w.d.recs[u.te].gen # 0 /\ w.d.recs[u.te].gen # r.g THEN RollBack(w, j)
                  ELSE SetU(IF u.tserving = {} THEN Route(w, u.te, u.share) ELSE w, "tserving", u.tserving \cup {j})
@@ -807,8 +800,10 @@ TargetReport(w, j, r) ==
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "shrunk"
             THEN GrowOn(w, {r.host}, Filter(u.nodes, LAMBDA n : DrainsAcross(u, n)))
        ELSE IF u.phase = "switching" /\ u.back
-            THEN IF IsFailure(r) /\ j \notin u.tleft THEN Stop(SetU(w, "tleft", u.tleft \cup {j}), t.launch) ELSE w
-       ELSE IF ((u.phase = "switching" /\ ~u.back) \/ u.phase = "trial") /\ IsFailure(r)
+            THEN IF (IsFailure(r) \/ (r.k = "drain_failed" /\ (r.epoch = 0 \/ r.epoch = t.epoch)))
+                    /\ j \notin u.tleft
+                 THEN Stop(SetU(w, "tleft", u.tleft \cup {j}), t.launch) ELSE w
+       ELSE IF ((u.phase = "switching" /\ ~u.back) \/ u.phase = "trial") /\ (IsFailure(r) \/ r.k = "drain_failed")
             THEN RollBack(FailsOn(w, r), j)
        ELSE w
 
@@ -816,8 +811,10 @@ PreviousReport(w, i, r) ==
     LET u == U(w)
     IN IF (u.phase = "switching" \/ (u.phase = "trial" /\ u.draining)) /\ r.k = "drained"
           /\ r.epoch = u.nodes[i].epoch
-       THEN LET w1 == SetU(w, "drained", u.drained \cup {i})
-            IN IF u.back /\ i \notin u.relaunchDue THEN PromotePrevious(w1, i) ELSE w1
+       THEN SetU(w, "drained", u.drained \cup {i})
+       ELSE IF (u.phase = "switching" \/ u.phase = "trial") /\ ~u.back /\ u.draining
+               /\ r.k = "drain_failed" /\ (r.epoch = 0 \/ r.epoch = u.nodes[i].epoch)
+            THEN RollBack(w, 0)
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "serving" THEN PreviousServes(w, i)
        ELSE IF u.phase \in {"switching", "trial"} /\ ~u.back /\ r.k = "shrunk"
             THEN GrowOn(w, {r.host}, Filter(u.targets, LAMBDA t : GrowsAcross(u, t)))
@@ -1308,8 +1305,7 @@ RollbackUpdate(w) ==
     LET u == U(w)
     IN IF ~w.d.active \/ u.form = "recovery" THEN w
        ELSE IF u.phase = "preparing" THEN Settle(Abandon(w))
-       ELSE IF u.phase = "switching" /\ ~u.back THEN SetU(w, "rollbackAsked", TRUE)
-       ELSE IF u.phase = "trial" THEN Settle(RollBack(w, 0))
+       ELSE IF (u.phase = "switching" /\ ~u.back) \/ u.phase = "trial" THEN Settle(RollBack(w, 0))
        ELSE w
 
 (***************************************************************************)

@@ -62,22 +62,7 @@ impl Updater {
                 self.abandon(failure, now_ns);
                 self.finish_if_ended(now_ns);
             }
-            (Stage::Switching, false) => {
-                if let Some(mut u) = self.active.take() {
-                    if u.rollback_asked.is_none() {
-                        u.rollback_asked = Some(failure);
-                    }
-                    self.active = Some(u);
-                }
-                self.finish_if_ended(now_ns);
-                proof {
-                    assert(self.spec_view().active == Some(SpecActiveUpdate {
-                        rollback_asked: true,
-                        ..old(self).spec_view().active.unwrap()
-                    }));
-                }
-            }
-            (Stage::Trial, _) => {
+            (Stage::Switching, false) | (Stage::Trial, _) => {
                 self.roll_back(failure, None, now_ns);
                 self.finish_if_ended(now_ns);
             }
@@ -422,7 +407,10 @@ impl Updater {
                             }
                         } else if !t.draining {
                             still_serving.push(index);
-                        } else if idx_set_contains(&t.drained, index) {
+                        } else {
+                            // Promote every surviving previous engine once draining has started —
+                            // both already-drained (parked) and not-yet-drained engines resume
+                            // serving immediately rather than waiting on a stuck drain.
                             let node = &u.nodes[index];
                             promotes.push((
                                 clone_string(&node.host),

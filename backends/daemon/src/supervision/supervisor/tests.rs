@@ -1373,18 +1373,25 @@ fn exited_draining_process_next_look_never_spins_at_zero() {
     assert!(reaped(pid));
 }
 
-/// Regression test: when a shared host process keeps `--host-control` open (because a sibling
-/// epoch is still `Running`) yet a stopped epoch never replies `EpochExited` within
-/// `TERMINATE_GRACE` (e.g. wedged CUDA context), the supervisor must quarantine the shared
-/// process (`shared = false`), escalate it to `Draining` (`SIGTERM` -> `SIGKILL`), route new
-/// launches to a fresh OS process, and settle the pending `Stop` cleanly before `STOP_BOUND`.
+/// Regression test: when a shared host process keeps `--host-control` open and still hosts a live
+/// sibling epoch (`has_live_work() == true`), a hosted `Stopping` epoch taking longer than
+/// `TERMINATE_GRACE` must NEVER kill the shared process or sever its `--host-control` channel.
+///
+/// Covers both paths:
+/// 1. Slow-but-healthy stop past `TERMINATE_GRACE`: the live sibling stays running, `next_look()`
+///    never spins at `Duration::ZERO`, a concurrent launch routes to a fresh OS process while the
+///    stop is overdue, and a late `EpochExited` settles `Stop` cleanly and restores shared
+///    eligibility.
+/// 2. Truly wedged stop past `STOP_BOUND`: `Stop` settles with `alive = [1]` without killing the
+///    serving sibling; once the live sibling itself stops (`!has_live_work()`), the process
+///    drains to OS reap and reports both epochs cleanly.
 #[test]
-fn wedged_stop_on_shared_process_escalates_quarantines_and_settles_before_stop_bound() {
+fn slow_or_wedged_stop_on_shared_process_never_kills_live_sibling_epoch() {
     let _ = shell();
     let dir = tempfile::tempdir().unwrap();
     let mut supervisor = supervisor(dir.path());
     let build = supervisor.build.clone();
-    let (pid, _host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+    let (pid, mut host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
 
     // Add a second live epoch on the same shared OS process (`has_live_work() == true`).
     let process = supervisor.processes.values_mut().next().unwrap();
@@ -1400,21 +1407,23 @@ fn wedged_stop_on_shared_process_escalates_quarantines_and_settles_before_stop_b
         state: EpochState::Running,
     });
 
-    // Stopping epoch 1 sends `StopEpoch` over the open control channel without draining yet.
+    // Stopping epoch 1 sends `StopEpoch` over the open control channel without draining the OS
+    // process while sibling epoch 2 is still serving.
     supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(1)), 301);
+    let (frame, _) = host_peer.recv_next_with::<ToHost>().unwrap();
+    assert!(
+        matches!(frame.kind, Some(to_host::Kind::StopEpoch(ref stop)) if stop.engine == 1),
+        "expected StopEpoch(1) over healthy control channel, got {frame:?}"
+    );
     {
         let process = supervisor.processes.values().next().unwrap();
         assert!(
             process.draining.is_none(),
-            "shared process with live sibling must wait grace before terminating"
+            "shared process with live sibling must not enter draining when only epoch 1 stops"
         );
     }
-    let look = supervisor
-        .next_look()
-        .expect("stopping epoch must schedule a TERMINATE_GRACE wakeup");
-    assert!(look <= TERMINATE_GRACE, "unexpected wakeup delay: {look:?}");
 
-    // Deterministically advance past `TERMINATE_GRACE` without sleeping.
+    // Deterministically advance epoch 1 past `TERMINATE_GRACE` without sleeping.
     {
         let process = supervisor.processes.values_mut().next().unwrap();
         let epoch1 = process
@@ -1426,46 +1435,72 @@ fn wedged_stop_on_shared_process_escalates_quarantines_and_settles_before_stop_b
             panic!("expected epoch 1 in Stopping");
         };
         *started = Instant::now()
-            .checked_sub(TERMINATE_GRACE)
+            .checked_sub(TERMINATE_GRACE + Duration::from_secs(1))
             .expect("monotonic clock has room for TERMINATE_GRACE");
     }
 
-    let _ = supervisor.exits();
+    // `exits()` must NOT kill or drain the shared process or close its control channel.
+    assert!(
+        supervisor.exits().is_empty(),
+        "slow stop with live sibling must not kill or report exits"
+    );
     {
-        let old_proc = supervisor
+        let proc = supervisor
             .processes
             .values()
             .find(|p| p.child.id() == pid)
-            .expect("wedged process stays tracked until OS reap");
+            .expect("shared process must remain alive while sibling serves");
         assert!(
-            !old_proc.shared,
-            "wedged shared process must be quarantined"
+            proc.draining.is_none(),
+            "shared process with live sibling must NEVER enter draining past TERMINATE_GRACE"
         );
-        assert!(old_proc.control.is_none());
         assert!(
-            old_proc.draining.as_ref().is_some_and(|d| d.sticky_fault),
-            "wedged stop must escalate into sticky-fault draining"
+            proc.control.is_some(),
+            "healthy --host-control channel must stay open for the live sibling"
         );
+        assert_eq!(supervisor.pid_of("engine", 0, 2), Some(pid));
     }
 
-    // Subsequent launches must NEVER land in the quarantined wedged process.
+    // `next_look()` must wait for `STOP_BOUND`, never spin at `Duration::ZERO`.
+    let look = supervisor
+        .next_look()
+        .expect("in-flight stop must schedule its STOP_BOUND deadline");
+    assert!(
+        look > Duration::ZERO && look <= STOP_BOUND,
+        "next_look past TERMINATE_GRACE must wait on STOP_BOUND without zero-delay spin: {look:?}"
+    );
+
+    // While epoch 1's stop is overdue, new launches avoid multiplexing onto this process so a
+    // wedged stop cannot strand future epochs inside it.
     let next = supervisor
         .spawn_or_defer(Owner::Head, Asker::Updater, 302, &build_spawn(3, &build))
         .unwrap();
     let SpawnOutcome::Spawned(fresh_pid) = next else {
-        panic!("expected fresh OS process after wedged-stop quarantine, got {next:?}");
+        panic!("expected fresh OS process while sibling process has overdue stop, got {next:?}");
     };
     assert_ne!(fresh_pid, pid);
 
-    // The wedged process exits on SIGTERM/SIGKILL and settles Stop 301 cleanly with exited=[1].
-    let exits = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
+    // Late `EpochExited(1)` arrives after `TERMINATE_GRACE` over the still-open control channel:
+    // epoch 1 settles cleanly while live sibling epoch 2 stays undisturbed and process becomes
+    // eligible for shared launches again.
+    host_peer
+        .deliver(&FromHost {
+            kind: Some(from_host::Kind::EpochExited(proto::process::EpochExited {
+                engine: 1,
+                code: 0,
+                reason: String::new(),
+                sticky_fault: false,
+            })),
+        })
+        .unwrap();
+    let exits = supervisor.exits();
     assert!(
-        exits.iter().any(|(_, exit)| exit.generation == 1),
-        "wedged epoch 1 must report exit on reap: {exits:?}"
+        exits.iter().any(|(_, r)| r.exit.generation == 1),
+        "late EpochExited(1) must be reported: {exits:?}"
     );
     assert!(
-        exits.iter().any(|(_, exit)| exit.generation == 2),
-        "sibling epoch 2 must report exit on reap: {exits:?}"
+        !exits.iter().any(|(_, r)| r.exit.generation == 2),
+        "live sibling epoch 2 must NOT exit: {exits:?}"
     );
     let stopped = supervisor.stopped();
     assert!(
@@ -1477,11 +1512,100 @@ fn wedged_stop_on_shared_process_escalates_quarantines_and_settles_before_stop_b
                     Some(proto::process::reply::Kind::Stopped(ref s)) if s.exited == [1]
                 )
         }),
-        "stop 301 must settle cleanly with exited=[1] before STOP_BOUND: {stopped:?}"
+        "late EpochExited(1) must settle Stop 301 cleanly: {stopped:?}"
+    );
+    assert_eq!(
+        supervisor.pid_of("engine", 0, 2),
+        Some(pid),
+        "live sibling epoch 2 must keep serving undisturbed"
+    );
+    // Once epoch 1 exited and no overdue stop remains, a new same-build launch multiplexes onto
+    // the healthy shared process again (`SpawnOutcome::Pending` + `ToHost::SpawnEpoch`).
+    // Ensure fresh_pid (epoch 3) has finished reaping so only `pid` hosts live epochs.
+    if !reaped(fresh_pid) {
+        supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(3)), 305);
+        let _ = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
+        assert!(reaped(fresh_pid));
+    }
+    let reused = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 306, &build_spawn(5, &build))
+        .unwrap();
+    assert_eq!(
+        reused,
+        SpawnOutcome::Pending,
+        "shared process must resume multiplexing once its overdue stop completes"
+    );
+    let (frame, _) = host_peer.recv_next_with::<ToHost>().unwrap();
+    let Some(to_host::Kind::SpawnEpoch(req)) = frame.kind else {
+        panic!("expected SpawnEpoch(5) on resumed shared process, got {frame:?}");
+    };
+    assert_eq!(req.engine, 5);
+    host_peer
+        .deliver(&FromHost {
+            kind: Some(from_host::Kind::EpochSpawned(
+                proto::process::EpochSpawned {
+                    request_id: req.request_id,
+                    engine: 5,
+                    error: String::new(),
+                },
+            )),
+        })
+        .unwrap();
+    assert!(supervisor.exits().is_empty());
+    assert_eq!(supervisor.pid_of("engine", 0, 5), Some(pid));
+
+    // Now test a truly wedged stop: stop epoch 5, let STOP_BOUND pass without EpochExited(5).
+    // Stop 303 settles with alive=[5], sibling epoch 2 stays alive, and once sibling epoch 2
+    // finally stops (!has_live_work), the OS process drains and reaps both.
+    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(5)), 303);
+    let (frame, _) = host_peer.recv_next_with::<ToHost>().unwrap();
+    assert!(matches!(
+        frame.kind,
+        Some(to_host::Kind::StopEpoch(ref stop)) if stop.engine == 5
+    ));
+    for stopping in &mut supervisor.stopping {
+        if stopping.request == 303 {
+            stopping.deadline = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("monotonic clock has room for 1s");
+        }
+    }
+    assert!(supervisor.exits().is_empty());
+    let stopped = supervisor.stopped();
+    assert!(
+        stopped
+            .iter()
+            .any(|(_, reply)| reply.id == 303 && reply.error.contains("[5]")),
+        "wedged stop must settle at STOP_BOUND reporting alive=[5] without killing sibling: {stopped:?}"
+    );
+    assert_eq!(
+        supervisor.pid_of("engine", 0, 2),
+        Some(pid),
+        "sibling epoch 2 must remain running even after epoch 5 hits STOP_BOUND"
+    );
+
+    // Stopping the last live epoch (epoch 2) drops `has_live_work()` to false and immediately
+    // drives the OS process into `Draining` so both epoch 2 and wedged epoch 5 are reaped.
+    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(2)), 304);
+    {
+        let proc = supervisor
+            .processes
+            .values()
+            .find(|p| p.child.id() == pid)
+            .unwrap();
+        assert!(
+            proc.draining.is_some(),
+            "once no live sibling remains, the process must enter draining immediately"
+        );
+    }
+    let exits = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
+    assert!(
+        exits.iter().any(|(_, exit)| exit.generation == 2),
+        "reaped process must report epoch 2: {exits:?}"
+    );
+    assert!(
+        exits.iter().any(|(_, exit)| exit.generation == 5),
+        "reaped process must report wedged epoch 5: {exits:?}"
     );
     assert!(reaped(pid));
-
-    supervisor.terminate_all();
-    let _ = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
-    assert!(reaped(fresh_pid));
 }

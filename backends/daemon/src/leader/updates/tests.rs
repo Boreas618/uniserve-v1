@@ -3940,7 +3940,8 @@ fn apply_preparing_epoch_update(
 async fn join_targets_fails_fast_when_one_replica_fails_and_abandons_hanging_sibling() {
     use proto::request::wire::{self, from_engine};
 
-    let options = Config::default();
+    let mut options = Config::default();
+    options.engine.mem_fraction_static = Some(0.7);
     let host = crate::config::leader_host(&options);
     let epochs = Arc::new(crate::epoch::Epochs::default());
     let (mut engines, link) =
@@ -4071,6 +4072,7 @@ async fn join_targets_times_out_silent_engine_without_startup_progress() {
     use proto::request::wire::{self, from_engine};
 
     let mut options = Config::default();
+    options.engine.mem_fraction_static = Some(0.7);
     options.engine.worker.join_timeout = Duration::from_millis(200);
     let host = crate::config::leader_host(&options);
     let epochs = Arc::new(crate::epoch::Epochs::default());
@@ -4169,6 +4171,7 @@ async fn join_targets_succeeds_across_join_timeout_when_engine_reports_starting_
     use proto::request::wire::{self, from_engine};
 
     let mut options = Config::default();
+    options.engine.mem_fraction_static = Some(0.7);
     options.engine.worker.join_timeout = Duration::from_millis(160);
     let host = crate::config::leader_host(&options);
     let epochs = Arc::new(crate::epoch::Epochs::default());

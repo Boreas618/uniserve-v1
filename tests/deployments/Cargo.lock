@@ -780,6 +780,7 @@ dependencies = [
 name = "hlse-core"
 version = "2.0.0"
 dependencies = [
+ "serde",
  "verus_builtin",
  "verus_builtin_macros",
  "vstd",
