@@ -957,6 +957,7 @@ fn derive(
         key: key(9),
         location: 1,
         bytes,
+        len: bytes,
         sources,
         meta: vec![3; 4],
         tag: 5,

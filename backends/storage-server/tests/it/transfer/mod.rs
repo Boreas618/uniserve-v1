@@ -1041,7 +1041,7 @@ pub(crate) mod device;
 /// tensors publishes neither, and leaves no storage on either GPU.
 #[test]
 fn a_derivation_across_gpus_publishes_every_tensor_on_its_gpu_or_none() {
-    use crate::server::{GPU, device, epoch_worker, publish_whole, with_stand_in};
+    use crate::server::{GPU, device, epoch_worker, publish_whole};
 
     const OTHER: [u8; 16] = [0x5b; 16];
     let (near, far) = (
@@ -1057,7 +1057,7 @@ fn a_derivation_across_gpus_publishes_every_tensor_on_its_gpu_or_none() {
             .map_or(0, ::storage::Quota::usage)
     };
 
-    let server = with_stand_in();
+    let server = crate::server::with_stand_in_gpus(&[GPU, OTHER]);
     let mut head = head(&server.socket);
     let claim = head
         .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())

@@ -103,8 +103,9 @@ struct Follow {
 pub(super) enum Ended {
     /// The fence's process exited and left every GPU (`true`), or did not (`false`).
     Fence(Kill, bool),
-    /// Every followed process of the session's engine is out.
-    Follow(Close),
+    /// Every followed process of the session's engine is out (`true`), or at least one failed to
+    /// leave its GPU by the deadline / NVML could not tell (`false`).
+    Follow(Close, bool),
 }
 
 /// The fences and follows under way.
@@ -246,9 +247,10 @@ impl ShootDowns {
         }
         self.fences = fences;
 
-        // A follow ends once every process is out. One whose process failed to leave a GPU
-        // stays: its session closes only once a process the server can no longer tell is out
-        // would be, which no later question tells.
+        // A follow ends as `true` once every process is out, or as `false` as soon as any process
+        // failed to leave its GPU by the deadline or NVML could not tell (since a failed watch is
+        // terminal and the follow can never succeed, keeping it in `self.follows` would permanently
+        // block live handover convergence).
         let mut follows = Vec::with_capacity(self.follows.len());
         for follow in std::mem::take(&mut self.follows) {
             if follow
@@ -256,7 +258,13 @@ impl ShootDowns {
                 .iter()
                 .all(|process| process.end == Some(true))
             {
-                ended.push(Ended::Follow(follow.close));
+                ended.push(Ended::Follow(follow.close, true));
+            } else if follow
+                .processes
+                .iter()
+                .any(|process| process.end == Some(false))
+            {
+                ended.push(Ended::Follow(follow.close, false));
             } else {
                 follows.push(follow);
             }
@@ -583,5 +591,86 @@ mod tests {
             kill_via_pidfd(raw_pid, pidfd.as_fd()),
             Err(rustix::io::Errno::SRCH)
         );
+    }
+
+    fn close_of_a_session() -> Close {
+        use hlse_core::device_storage::{DeviceStorage, Input, Output};
+        use hlse_core::machine::Machine as _;
+
+        let mut ledger = DeviceStorage::new(Vec::new());
+        ledger.take(Input::HeadConnect {
+            head: 1,
+            deployment: 1,
+        });
+        ledger.take(Input::Claim {
+            head: 1,
+            claimant: 1,
+            epoch: 1,
+            scopes: Vec::new(),
+            retire: Vec::new(),
+            secret: 1,
+        });
+        ledger.take(Input::OpenSession {
+            head: 1,
+            epoch: 1,
+            generation: 1,
+            token: Some(1),
+        });
+        let _ = hlse_core::machine::drain(&mut ledger);
+        ledger.take(Input::HeadDisconnect { head: 1 });
+        hlse_core::machine::drain(&mut ledger)
+            .into_iter()
+            .find_map(|output| match output {
+                Output::Close(close) => Some(close),
+                _ => None,
+            })
+            .expect("disconnecting an opener emits Close with follow=true")
+    }
+
+    /// A follow whose processes partially fail (either alongside an exited sibling or an unexited
+    /// sibling) must terminate immediately as `Ended::Follow(_, false)` and drain `self.follows`
+    /// so `ShootDowns::is_empty()` becomes `true` and live handover is never blocked for 60s.
+    #[test]
+    fn failed_session_follow_terminates_cleanly_and_empties_shootdowns() {
+        let own_pid = rustix::process::getpid();
+        let pidfd = Arc::new(
+            rustix::process::pidfd_open(own_pid, rustix::process::PidfdFlags::empty()).unwrap(),
+        );
+        let raw_pid = own_pid.as_raw_nonzero().get();
+
+        // Case 1: one process succeeded (`Some(true)`), sibling failed (`Some(false)`).
+        let mut shoot_downs = ShootDowns::new(Duration::from_secs(30)).unwrap();
+        let mut ok_proc = Watched::new(raw_pid, Arc::clone(&pidfd), Vec::new(), false);
+        ok_proc.end = Some(true);
+        let mut failed_proc = Watched::new(raw_pid, Arc::clone(&pidfd), Vec::new(), false);
+        failed_proc.end = Some(false);
+        shoot_downs.follows.push(Follow {
+            close: close_of_a_session(),
+            processes: vec![ok_proc, failed_proc],
+        });
+        assert!(!shoot_downs.is_empty());
+
+        let ended = shoot_downs.advance();
+        assert_eq!(ended.len(), 1);
+        assert!(matches!(ended[0], Ended::Follow(_, false)));
+        assert!(
+            shoot_downs.is_empty(),
+            "failed follow must leave ShootDowns empty so handover can converge"
+        );
+
+        // Case 2: one process still unexited (`None`), sibling already failed (`Some(false)`).
+        let mut still_running = Watched::new(raw_pid, Arc::clone(&pidfd), Vec::new(), false);
+        still_running.end = None;
+        let mut failed_sibling = Watched::new(raw_pid, pidfd, Vec::new(), false);
+        failed_sibling.end = Some(false);
+        shoot_downs.follows.push(Follow {
+            close: close_of_a_session(),
+            processes: vec![still_running, failed_sibling],
+        });
+
+        let ended = shoot_downs.advance();
+        assert_eq!(ended.len(), 1);
+        assert!(matches!(ended[0], Ended::Follow(_, false)));
+        assert!(shoot_downs.is_empty());
     }
 }

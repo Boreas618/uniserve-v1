@@ -804,7 +804,7 @@ impl Server {
             match end {
                 super::shoot::Ended::Fence(kill, true) => self.report(kill.exited()),
                 super::shoot::Ended::Fence(kill, false) => self.report(kill.failed()),
-                super::shoot::Ended::Follow(close) => {
+                super::shoot::Ended::Follow(close, true) => {
                     let (deployment, epoch, generation) = close.session();
                     let engine = (
                         self.store.names.deployment(deployment).to_owned(),
@@ -819,6 +819,17 @@ impl Server {
                     );
                     self.close_engine(&engine);
                     self.report(close.closed());
+                }
+                super::shoot::Ended::Follow(close, false) => {
+                    let (deployment, epoch, generation) = close.session();
+                    let engine = self.store.names.deployment(deployment).to_owned();
+                    tracing::error!(
+                        deployment = engine,
+                        epoch,
+                        generation,
+                        "an engine's processes failed to leave their GPUs; keeping its buffer-pool \
+                         session quarantined and ending the follow"
+                    );
                 }
             }
         }

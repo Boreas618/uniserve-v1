@@ -351,6 +351,14 @@ impl Server {
         } else {
             0
         };
+        // Reject reservations that already violate `OutsideBound` before queuing behind any
+        // window or reclaim waiter: reclaiming in-quota KV cache cannot admit an outside-quota
+        // request that exceeds its own `outside_limit`.
+        if let Some(err) =
+            self.outside_bound_refusal(id, &reserver, gpu, location, outside_limit, items)
+        {
+            return Err(err);
+        }
         if (raises_bytes > 0 && self.must_queue_on(location, owner)) || physical_shortfall > 0 {
             if let Some(held) = self.try_enqueue_admission(
                 (id, request_id),
@@ -425,6 +433,67 @@ impl Server {
             }
             Err(ReserveError::Reclaimable(err) | ReserveError::Immediate(err)) => Err(err),
         }
+    }
+
+    /// Checks whether a worker reservation already violates `OutsideBound` on `location` so
+    /// `reserve` fails immediately instead of queuing in `Waiter::Quota` behind a window or
+    /// reclaim waiter.
+    fn outside_bound_refusal(
+        &self,
+        id: ClientId,
+        reserver: &Reserver,
+        gpu: [u8; 16],
+        location: hlse_core::device_storage::LocationId,
+        outside_limit: Option<u64>,
+        items: &[(StorageTag, u64)],
+    ) -> Option<(ErrorKind, String)> {
+        let Reserver::Worker { deployment } = reserver else {
+            return None;
+        };
+        let dep_id = self.store.names.find_deployment(deployment);
+        let effective_limit = match outside_limit {
+            Some(0) => None,
+            Some(cap) => Some(cap),
+            None => dep_id.and_then(|dep| self.store.ledger.outside_limit(dep, location)),
+        }?;
+        let what = format!("reserving on GPU {}", ::storage::protocol::gpu_name(&gpu));
+        // Tightening `outside_limit` below existing outside usage is immediately refused by
+        // `Input::SetOutsideLimit` before `Input::Reserve` runs.
+        if let (Some(cap), Some(dep)) = (outside_limit.filter(|&c| c > 0), dep_id)
+            && self
+                .store
+                .ledger
+                .outside_usage(dep, location)
+                .is_none_or(|used| used > cap)
+        {
+            return Some(refused(Refusal::OutsideExceeded, &what));
+        }
+        // Compute this worker process's own post-request outside-quota bytes on `location`: if
+        // this single process already exceeds `effective_limit`, `DeviceStorage` will always
+        // refuse with `Refusal::OutsideExceeded` regardless of other epochs' in-quota usage.
+        let mut proc_outside: BTreeMap<hlse_core::device_storage::ItemId, u64> = BTreeMap::new();
+        if let Some(st) = self.store.ledger.proc(id) {
+            for &((loc, iid), bytes) in &st.reservations {
+                if loc == location && !hlse_core::device_storage::item_quota_class(iid).in_quota() {
+                    proc_outside.insert(iid, bytes);
+                }
+            }
+        }
+        for &(tag, bytes) in items {
+            if !tag.in_quota()
+                && let Some(iid) = tag.slot_id()
+            {
+                proc_outside.insert(iid, bytes);
+            }
+        }
+        let proc_total: u64 = proc_outside
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        if proc_total > effective_limit {
+            return Some(refused(Refusal::OutsideExceeded, &what));
+        }
+        None
     }
 
     /// Computes the exact positive raise in bytes (`0` if non-increasing) and whether any raised

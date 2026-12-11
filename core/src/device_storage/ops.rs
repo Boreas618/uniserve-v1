@@ -192,10 +192,11 @@ impl TensorRecord {
     }
 }
 
-/// A derivation as the spec states it: the key derived and the tensors its copies read.
-pub open spec fn derivation_view(d: Option<Derivation>) -> Option<(TensorKey, Set<TensorId>)> {
+/// A derivation as the spec states it: the key derived, its logical byte length, and the tensors
+/// its copies read.
+pub open spec fn derivation_view(d: Option<Derivation>) -> Option<(TensorKey, nat, Set<TensorId>)> {
     match d {
-        Some(d) => Some((d.key, d.sources@.to_set())),
+        Some(d) => Some((d.key, d.len as nat, d.sources@.to_set())),
         None => None,
     }
 }

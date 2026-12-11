@@ -329,7 +329,7 @@ pub ghost struct SpecStorage {
     pub owner: DeploymentId,
     pub state: StorageState,
     pub origin: Option<LocationId>,
-    pub derive: Option<(TensorKey, Set<TensorId>)>,
+    pub derive: Option<(TensorKey, nat, Set<TensorId>)>,
 }
 
 impl SpecStorage {
@@ -864,6 +864,15 @@ impl DeviceStorageSpec {
             && self.storages[s].state == StorageState::Retained ==>
             exists|id: (TensorKey, LocationId)|
                 #[trigger] self.tensors.contains_key(id) && self.tensors[id].storage == s
+        &&& forall|s: StorageId| #[trigger] self.storages.contains_key(s) ==>
+            match self.storages[s].derive {
+                Some((_, len, _)) => len <= self.storages[s].size
+                    && match self.storages[s].state {
+                        StorageState::Allocating(StorageHolder::Derive(_)) => true,
+                        _ => false,
+                    },
+                None => true,
+            }
     }
 
     /// Deployment & quota invariant + D4 (`published <= epochs` and `epochs` disjoint from

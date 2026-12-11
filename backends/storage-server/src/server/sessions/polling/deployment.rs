@@ -149,6 +149,18 @@ pub(in crate::server::sessions) enum Notice {
         deployment: String,
         task: PoolTask,
     },
+    /// Helper thread queried a peer Storage Server's real measured [`TransferListing`] via
+    /// `Request::List` before planning a cross-host import targeting GPUs on `endpoint`.
+    PeerCalibration {
+        endpoint: String,
+        result: Result<super::super::PeerCalibration, String>,
+    },
+    /// Buffer-pool thread finished computing a migration import's copy manifest off the main loop.
+    ImportPlanned {
+        number: u64,
+        elapsed: Duration,
+        result: Result<(super::super::imports::Tasks, super::super::imports::Cost), String>,
+    },
 }
 
 /// A host part as a task names it: the host, as the session's layout names

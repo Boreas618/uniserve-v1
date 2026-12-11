@@ -21,22 +21,25 @@
 //! running owner of this host's shared blocks (`ImportWork::lent` false, an update's pre-copy)
 //! ends no lend.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use storage::Location;
 use storage::client::Wait;
-use storage::protocol::{Event, Lent, LentRank, Priority, Region, Span};
-use storage::runtime::{Lender, OwnerId};
+use storage::protocol::{Event, Lent, LentRank, LinkEnd, Priority, Region, Span};
+use storage::runtime::{Lender, OwnerId, TransportCode};
 use storage::{Client, Result};
 
 use super::arena;
 use super::hosts::{self, Here};
 use super::placement::Rank;
 use super::polling::{Notice, Notifier};
-use super::{Calibration, Dispatch, PoolTask, Running, Session, Sessions};
+use super::{
+    Calibration, Dispatch, OwnedCalibration, PeerCalibration, PoolTask, Running, Session, Sessions,
+};
 use crate::ClientId;
 use crate::Secrets;
 use crate::buffer_pool::{ImportWork, NamedPage};
@@ -70,7 +73,7 @@ impl RemoteFollowState {
 }
 
 /// The spans of an import, by the host whose Transfer Server runs them (`None` for this one).
-type Tasks = BTreeMap<Option<String>, Vec<(Span, Here)>>;
+pub(super) type Tasks = BTreeMap<Option<String>, Vec<(Span, Here)>>;
 
 /// The lender's ranks of each region its lent blocks lie in, by part.
 type Sources = BTreeMap<String, BTreeMap<u32, Rank>>;
@@ -84,6 +87,54 @@ struct ImportPage {
     reads: Vec<(u32, Vec<NamedPage>)>,
     /// The importing owner's pages of the block.
     destination: Vec<NamedPage>,
+}
+
+/// Owned per-region input extracted on the main loop for off-main-loop copy-manifest planning on
+/// the buffer-pool thread.
+pub(super) struct PlanRegion {
+    from_region: String,
+    to_region: String,
+    from_ranks: BTreeMap<u32, Rank>,
+    to_ranks: BTreeMap<u32, Rank>,
+    pages: Vec<ImportPage>,
+}
+
+/// Complete owned planning input sent from the main loop to the buffer-pool thread
+/// ([`super::polling::Pools::plan_import`]).
+pub(super) struct PlanInput {
+    regions: Vec<PlanRegion>,
+    transport: TransportCode,
+    calibration: OwnedCalibration,
+}
+
+/// Main-loop metadata for an import that is either waiting for peer calibration measurement or
+/// currently being planned on the buffer-pool thread.
+pub(super) struct PendingImportPlan {
+    session: Session,
+    task: PoolTask,
+    work: ImportWork,
+    priority: Priority,
+    local_heads: Option<(ClientId, ClientId)>,
+    /// Present while waiting for one or more peer Storage Servers to report their real measured
+    /// [`storage::protocol::TransferListing`]; `None` once dispatched to the buffer-pool thread.
+    waiting: Option<WaitingCalibration>,
+}
+
+impl PendingImportPlan {
+    /// Whether this import is still waiting on remote peer calibration before entering the
+    /// buffer-pool thread.
+    pub(super) fn is_waiting_calibration(&self) -> bool {
+        self.waiting.is_some()
+    }
+}
+
+struct WaitingCalibration {
+    regions: Vec<PlanRegion>,
+    transport: TransportCode,
+    local_calibration: OwnedCalibration,
+    remote_endpoints: BTreeSet<String>,
+    remaining_endpoints: BTreeSet<String>,
+    error: Option<String>,
 }
 
 impl ImportPage {
@@ -232,11 +283,7 @@ impl Sessions {
 
         match &lender.endpoint {
             None => match self.import_local(&session, number, &work, calibration) {
-                Ok(Some(dispatch)) => Some(dispatch),
-                Ok(None) => {
-                    self.end_pool_task(number, true);
-                    None
-                }
+                Ok(()) => None,
                 Err(LocalImportError::PreCopyOwnerGone(reason)) => {
                     // During live pre-copy (`!work.lent`), the predecessor request can finish
                     // naturally between `Owners` listing and `Import` execution; there will be no
@@ -349,20 +396,25 @@ impl Sessions {
             }
             Ok((state.source.clone(), pages))
         })();
-        let started = prepared.and_then(|(source, pages)| {
-            let tasks = self.plan_import(
-                number,
-                session,
-                work,
-                (&source, &pages),
-                (Some(endpoint), calibration),
-            )?;
-            Ok(self.prepare_transfer_with_heads(session, number, tasks, Priority::Warming, None))
+        let regions = prepared.and_then(|(source, pages)| {
+            let _ = endpoint;
+            self.prepare_plan_regions(session, work, &source, pages)
         });
-        match started {
-            Ok(Some(dispatch)) => Some(dispatch),
-            Ok(None) => {
-                self.end_pool_task(number, true);
+        match regions {
+            Ok(regions) => {
+                self.schedule_import_plan(
+                    number,
+                    PendingImportPlan {
+                        session: session.clone(),
+                        task,
+                        work: work.clone(),
+                        priority: Priority::Warming,
+                        local_heads: None,
+                        waiting: None,
+                    },
+                    regions,
+                    calibration,
+                );
                 None
             }
             Err(reason) => {
@@ -380,9 +432,10 @@ impl Sessions {
         number: u64,
         work: &ImportWork,
         calibration: Calibration<'_>,
-    ) -> std::result::Result<Option<Dispatch>, LocalImportError> {
+    ) -> std::result::Result<(), LocalImportError> {
         if work.pages.is_empty() {
-            return Ok(None);
+            self.end_pool_task(number, true);
+            return Ok(());
         }
         let memory = work
             .lender_memory
@@ -414,14 +467,8 @@ impl Sessions {
                 .collect();
             source.insert(region, ranks);
         }
-        let tasks = self
-            .plan_import(
-                number,
-                session,
-                work,
-                (&source, &pages),
-                (None, calibration),
-            )
+        let regions = self
+            .prepare_plan_regions(session, work, &source, pages)
             .map_err(LocalImportError::Refused)?;
         let priority = if work.follow {
             Priority::Warming
@@ -440,7 +487,25 @@ impl Sessions {
             let lender_head = self.session_head_client(&session.0, work.lender.session);
             dst_head.zip(lender_head)
         };
-        Ok(self.prepare_transfer_with_heads(session, number, tasks, priority, local_heads))
+        let task = self
+            .running
+            .get(&number)
+            .map(|running| running.task)
+            .ok_or_else(|| LocalImportError::Refused("the import task is gone".to_owned()))?;
+        self.schedule_import_plan(
+            number,
+            PendingImportPlan {
+                session: session.clone(),
+                task,
+                work: work.clone(),
+                priority,
+                local_heads,
+                waiting: None,
+            },
+            regions,
+            calibration,
+        );
+        Ok(())
     }
 
     /// Returns a remote host's standing lend after a zero-page final import (every block of the
@@ -502,7 +567,7 @@ impl Sessions {
         if let Some(clock) = running.import.as_mut() {
             clock.mark_borrowed();
         }
-        let started = lent.and_then(|lent| {
+        let prepared = lent.and_then(|lent| {
             if work.pages.is_empty() {
                 return Ok(None);
             }
@@ -543,17 +608,26 @@ impl Sessions {
                     },
                 );
             }
-            let tasks = self.plan_import(
-                number,
-                &session,
-                work,
-                (&source, &pages),
-                (Some(endpoint), calibration),
-            )?;
-            Ok(self.prepare_transfer(&session, number, tasks, Priority::Request))
+            let regions = self.prepare_plan_regions(&session, work, &source, pages)?;
+            Ok(Some(regions))
         });
-        match started {
-            Ok(Some(dispatch)) => Some(dispatch),
+        match prepared {
+            Ok(Some(regions)) => {
+                self.schedule_import_plan(
+                    number,
+                    PendingImportPlan {
+                        session,
+                        task,
+                        work: work.clone(),
+                        priority: Priority::Request,
+                        local_heads: None,
+                        waiting: None,
+                    },
+                    regions,
+                    calibration,
+                );
+                None
+            }
             Ok(None) => {
                 self.end_pool_task(number, true);
                 None
@@ -566,63 +640,27 @@ impl Sessions {
         }
     }
 
-    /// [`Self::import_tasks`] for the import `number`, whose clock records how long the plan
-    /// took and the spans it planned.
-    fn plan_import(
-        &mut self,
-        number: u64,
+    /// Snapshots each `(from_region, to_region)` pair's placed ranks and pages on the main loop
+    /// so copy-manifest computation can run completely off the main loop on the buffer-pool
+    /// thread.
+    fn prepare_plan_regions(
+        &self,
         session: &Session,
         work: &ImportWork,
-        (source, pages): (&Sources, &[ImportPage]),
-        (lender, calibration): (Option<&str>, Calibration<'_>),
-    ) -> std::result::Result<Tasks, String> {
-        let planning = Instant::now();
-        let (tasks, cost) =
-            self.import_tasks(session, work, (source, pages), (lender, calibration))?;
-        if let Some(clock) = self
-            .running
-            .get_mut(&number)
-            .and_then(|running| running.import.as_mut())
-        {
-            clock.mark_planned(planning.elapsed(), tasks.values().map(Vec::len).sum(), cost);
-        }
-        Ok(tasks)
-    }
-
-    /// The spans of an import, by the host that runs them (each destination's host, reading the
-    /// lender's units via receiver-side RDMA READ), with what their copies cost. `pages` are the
-    /// import's blocks; `source` the lender's ranks by region and part; `lender` the host of the
-    /// lender's server, `None` for this one.
-    ///
-    /// The blocks of each pair of regions, the lender's and the importer's, are copied through
-    /// one copy manifest of the two sides' layouts, which every rank of both states of each
-    /// class (`UnitLayout::paged`, [`arena::plan`]), planned by this host's `calibration`.
-    ///
-    /// # Errors
-    ///
-    /// A region a side placed no unit of; a class a rank of either side does not describe;
-    /// whatever [`arena::plan`] refuses.
-    fn import_tasks(
-        &mut self,
-        session: &Session,
-        work: &ImportWork,
-        (source, pages): (&Sources, &[ImportPage]),
-        (_lender, calibration): (Option<&str>, Calibration<'_>),
-    ) -> std::result::Result<(Tasks, Cost), String> {
-        // The blocks of each pair of regions, the lender's and the importer's.
-        let mut regions: BTreeMap<(String, String), Vec<&ImportPage>> = BTreeMap::new();
+        source: &Sources,
+        pages: Vec<ImportPage>,
+    ) -> std::result::Result<Vec<PlanRegion>, String> {
+        let mut by_pair: BTreeMap<(String, String), Vec<ImportPage>> = BTreeMap::new();
         for page in pages {
             let from = region_of(page.read_pages())?;
             let to = region_of(&page.destination)?;
-            regions.entry((from, to)).or_default().push(page);
+            by_pair.entry((from, to)).or_default().push(page);
         }
-
-        let transport = storage::runtime::transport_from_code(work.transport);
-        let mut placed = Vec::new();
-        let mut cost = Cost::default();
-        for ((from_region, to_region), pages) in regions {
+        let mut regions = Vec::with_capacity(by_pair.len());
+        for ((from_region, to_region), pair_pages) in by_pair {
             let from_ranks = source
                 .get(&from_region)
+                .cloned()
                 .ok_or_else(|| format!("the lender placed no unit of {from_region}"))?;
             let to_ranks: BTreeMap<u32, Rank> = self
                 .ranks(&session.0, Some(session.1), &to_region, &work.memory)
@@ -632,80 +670,191 @@ impl Sessions {
             if from_ranks.is_empty() || to_ranks.is_empty() {
                 return Err("a side of the handoff placed no unit".into());
             }
-
-            // Each class's lent blocks and imported blocks, by position: a block the lend reads
-            // for several of the import's is one block of the lender's.
-            let mut blocks: BTreeMap<u8, arena::Blocks<'_>> = BTreeMap::new();
-            for page in pages {
-                let class = page.class;
-                if let Some((part, _)) = from_ranks
-                    .iter()
-                    .chain(&to_ranks)
-                    .find(|(_, rank)| arena::described(rank, class).is_none())
-                {
-                    return Err(format!(
-                        "rank {part} of {from_region} or {to_region} describes no page of class                          {class}, which no copy manifest then states"
-                    ));
-                }
-                let class_blocks = blocks.entry(class).or_insert_with(|| arena::Blocks {
-                    class,
-                    lent: BTreeMap::new(),
-                    imported: BTreeMap::new(),
-                });
-                for (position, pages) in &page.reads {
-                    class_blocks.lent.insert(*position, pages.as_slice());
-                }
-                class_blocks
-                    .imported
-                    .insert(page.position, page.destination.as_slice());
-            }
-            let blocks: Vec<arena::Blocks<'_>> = blocks.into_values().collect();
-            // The import brings every position its blocks hold.
-            let plan = arena::plan_cached(
+            regions.push(PlanRegion {
+                from_region,
+                to_region,
                 from_ranks,
-                &to_ranks,
-                &blocks,
-                (u32::MAX, transport),
-                calibration,
-                &mut self.import_templates,
-            )?;
-            cost.moved += plan.moved;
-            cost.minimum += plan.minimum;
-            cost.bound += plan.bound;
-            placed.extend(plan.spans);
+                to_ranks,
+                pages: pair_pages,
+            });
+        }
+        Ok(regions)
+    }
+
+    /// Measures any unmeasured remote destination endpoints off the main loop before dispatching
+    /// copy-manifest planning onto the buffer-pool thread (`polling::Pools::plan_import`).
+    fn schedule_import_plan(
+        &mut self,
+        number: u64,
+        mut plan: PendingImportPlan,
+        regions: Vec<PlanRegion>,
+        calibration: Calibration<'_>,
+    ) {
+        let remote_endpoints: BTreeSet<String> = regions
+            .iter()
+            .flat_map(|region| region.to_ranks.values())
+            .filter_map(|rank| rank.endpoint.clone())
+            .collect();
+        let local_calibration = OwnedCalibration::from_local(calibration);
+        let mut merged = local_calibration.clone();
+        for endpoint in &remote_endpoints {
+            if let Some(peer) = self.peer_calibrations.get(endpoint) {
+                merged.merge_peer(peer);
+            }
+        }
+        let unmeasured = unmeasured_remote_endpoints(&regions, &merged);
+        let transport = plan.work.transport;
+        if unmeasured.is_empty() {
+            plan.waiting = None;
+            self.pending_plans.insert(number, plan);
+            let input = PlanInput {
+                regions,
+                transport,
+                calibration: merged,
+            };
+            self.thread
+                .send(move |pools| pools.plan_import(number, input));
+            return;
         }
 
-        let mut tasks = Tasks::new();
-        for mut span in placed {
-            // The host of a region another host's Storage Server holds; `None` for this host.
-            let host = |region: &Region| match region {
-                Region::Remote { endpoint, .. } => Some(endpoint.clone()),
-                _ => None,
-            };
-            // Every import runs on each destination's host (receiver-side RDMA READ).
-            let runs_on = host(&span.destination);
-            let mut here = Here::Neither;
-            let transport = storage::runtime::transport_from_code(work.transport);
-            let mut name = |region: Region, destination: bool| match region {
-                // The host that runs the span reaches its own region as its own.
-                Region::Remote {
-                    endpoint, region, ..
-                } if runs_on.as_ref() == Some(&endpoint) => *region,
-                remote @ Region::Remote { .. } => remote,
-                // This host's storage, which the host that runs the span reaches by address,
-                // unless the span runs here.
-                region => {
-                    if runs_on.is_some() && !destination {
-                        here = Here::Source(transport);
-                    }
-                    region
-                }
-            };
-            span.source = name(span.source, false);
-            span.destination = name(span.destination, true);
-            tasks.entry(runs_on).or_default().push((span, here));
+        let deployment = plan.session.0.clone();
+        plan.waiting = Some(WaitingCalibration {
+            regions,
+            transport,
+            local_calibration,
+            remote_endpoints,
+            remaining_endpoints: unmeasured.clone(),
+            error: None,
+        });
+        self.pending_plans.insert(number, plan);
+        for endpoint in unmeasured {
+            if self.measuring_peers.insert(endpoint.clone())
+                && let Err(error) = measure_peer_at(
+                    (self.thread.notifier(), self.secrets.clone()),
+                    deployment.clone(),
+                    endpoint.clone(),
+                )
+            {
+                self.peer_calibrated(
+                    endpoint,
+                    Err(format!("measuring peer calibration cannot start: {error}")),
+                );
+            }
         }
-        Ok((tasks, cost))
+    }
+
+    /// Applies a peer Storage Server's real measured [`TransferListing`] (or query error) from a
+    /// `peer-calibration` helper thread and dispatches every parked import plan whose remote
+    /// endpoints have all reported.
+    pub(super) fn peer_calibrated(
+        &mut self,
+        endpoint: String,
+        result: std::result::Result<PeerCalibration, String>,
+    ) {
+        self.measuring_peers.remove(&endpoint);
+        let err_msg = match result {
+            Ok(peer) => {
+                if !peer.links.is_empty() || !peer.reads.is_empty() {
+                    self.peer_calibrations.insert(endpoint.clone(), peer);
+                }
+                None
+            }
+            Err(error) => Some(error),
+        };
+        let mut ready = Vec::new();
+        for (&number, plan) in &mut self.pending_plans {
+            let Some(waiting) = plan.waiting.as_mut() else {
+                continue;
+            };
+            if waiting.remaining_endpoints.remove(&endpoint) {
+                if let Some(error) = &err_msg
+                    && waiting.error.is_none()
+                {
+                    waiting.error = Some(error.clone());
+                }
+                if waiting.remaining_endpoints.is_empty() {
+                    ready.push(number);
+                }
+            }
+        }
+        for number in ready {
+            let Some(running) = self.running.get(&number) else {
+                self.pending_plans.remove(&number);
+                continue;
+            };
+            if running.stopped {
+                self.pending_plans.remove(&number);
+                self.end_pool_task(number, false);
+                continue;
+            }
+            let Some(plan) = self.pending_plans.get_mut(&number) else {
+                continue;
+            };
+            let Some(mut waiting) = plan.waiting.take() else {
+                continue;
+            };
+            if let Some(reason) = waiting.error {
+                let Some(plan) = self.pending_plans.remove(&number) else {
+                    continue;
+                };
+                refused(&plan.session, plan.task, &plan.work, &reason);
+                self.end_pool_task(number, false);
+                continue;
+            }
+            for ep in &waiting.remote_endpoints {
+                if let Some(peer) = self.peer_calibrations.get(ep) {
+                    waiting.local_calibration.merge_peer(peer);
+                }
+            }
+            let input = PlanInput {
+                regions: waiting.regions,
+                transport: waiting.transport,
+                calibration: waiting.local_calibration,
+            };
+            self.thread
+                .send(move |pools| pools.plan_import(number, input));
+        }
+    }
+
+    /// Consumes the copy manifest computed off the main loop on the buffer-pool thread for import
+    /// `number` and either dispatches its transfer spans or ends the task cleanly.
+    pub(super) fn import_planned(
+        &mut self,
+        number: u64,
+        elapsed: Duration,
+        result: std::result::Result<(Tasks, Cost), String>,
+    ) -> Option<Dispatch> {
+        let plan = self.pending_plans.remove(&number)?;
+        let running = self.running.get_mut(&number)?;
+        if running.stopped {
+            self.end_pool_task(number, false);
+            return None;
+        }
+        match result {
+            Ok((tasks, cost)) => {
+                if let Some(clock) = running.import.as_mut() {
+                    clock.mark_planned(elapsed, tasks.values().map(Vec::len).sum(), cost);
+                }
+                match self.prepare_transfer_with_heads(
+                    &plan.session,
+                    number,
+                    tasks,
+                    plan.priority,
+                    plan.local_heads,
+                ) {
+                    Some(dispatch) => Some(dispatch),
+                    None => {
+                        self.end_pool_task(number, true);
+                        None
+                    }
+                }
+            }
+            Err(reason) => {
+                refused(&plan.session, plan.task, &plan.work, &reason);
+                self.end_pool_task(number, false);
+                None
+            }
+        }
     }
 
     /// See [`storage::protocol::Request::Follow`], from peer `id`: opens a single-borrow
@@ -986,6 +1135,185 @@ impl Sessions {
             Vec::new(),
         ))
     }
+}
+
+/// Computes the spans and cost of an import completely off the main loop on the buffer-pool
+/// thread, using `templates` for cached 1-block handoff plans.
+pub(super) fn compute_import_tasks(
+    input: &PlanInput,
+    templates: &mut arena::TemplateCache,
+) -> std::result::Result<(Tasks, Cost), String> {
+    let transport = storage::runtime::transport_from_code(input.transport);
+    let calibration = input.calibration.as_borrowed();
+    let mut placed = Vec::new();
+    let mut cost = Cost::default();
+    for region in &input.regions {
+        // Each class's lent blocks and imported blocks, by position: a block the lend reads for
+        // several of the import's is one block of the lender's.
+        let mut blocks: BTreeMap<u8, arena::Blocks<'_>> = BTreeMap::new();
+        for page in &region.pages {
+            let class = page.class;
+            if let Some((part, _)) = region
+                .from_ranks
+                .iter()
+                .chain(&region.to_ranks)
+                .find(|(_, rank)| arena::described(rank, class).is_none())
+            {
+                return Err(format!(
+                    "rank {part} of {} or {} describes no page of class {class}, which no copy \
+                     manifest then states",
+                    region.from_region, region.to_region
+                ));
+            }
+            let class_blocks = blocks.entry(class).or_insert_with(|| arena::Blocks {
+                class,
+                lent: BTreeMap::new(),
+                imported: BTreeMap::new(),
+            });
+            for (position, pages) in &page.reads {
+                class_blocks.lent.insert(*position, pages.as_slice());
+            }
+            class_blocks
+                .imported
+                .insert(page.position, page.destination.as_slice());
+        }
+        let blocks: Vec<arena::Blocks<'_>> = blocks.into_values().collect();
+        // The import brings every position its blocks hold.
+        let plan = arena::plan_cached(
+            &region.from_ranks,
+            &region.to_ranks,
+            &blocks,
+            (u32::MAX, transport),
+            calibration,
+            templates,
+        )?;
+        cost.moved += plan.moved;
+        cost.minimum += plan.minimum;
+        cost.bound += plan.bound;
+        placed.extend(plan.spans);
+    }
+
+    let mut tasks = Tasks::new();
+    for mut span in placed {
+        // The host of a region another host's Storage Server holds; `None` for this host.
+        let host = |region: &Region| match region {
+            Region::Remote { endpoint, .. } => Some(endpoint.clone()),
+            _ => None,
+        };
+        // Every import runs on each destination's host (receiver-side RDMA READ).
+        let runs_on = host(&span.destination);
+        let mut here = Here::Neither;
+        let mut name = |region: Region, destination: bool| match region {
+            // The host that runs the span reaches its own region as its own.
+            Region::Remote {
+                endpoint, region, ..
+            } if runs_on.as_ref() == Some(&endpoint) => *region,
+            remote @ Region::Remote { .. } => remote,
+            // This host's storage, which the host that runs the span reaches by address,
+            // unless the span runs here.
+            region => {
+                if runs_on.is_some() && !destination {
+                    here = Here::Source(transport);
+                }
+                region
+            }
+        };
+        span.source = name(span.source, false);
+        span.destination = name(span.destination, true);
+        tasks.entry(runs_on).or_default().push((span, here));
+    }
+    Ok((tasks, cost))
+}
+
+/// Returns every remote destination endpoint in `regions` that holds at least one importing GPU
+/// lacking a measured link or cross-host READ rate in `calibration`.
+fn unmeasured_remote_endpoints(
+    regions: &[PlanRegion],
+    calibration: &OwnedCalibration,
+) -> BTreeSet<String> {
+    let mut unmeasured = BTreeSet::new();
+    for region in regions {
+        let source_gpus: Vec<[u8; 16]> = region
+            .from_ranks
+            .values()
+            .filter_map(|rank| {
+                rank.runs.iter().find_map(|run| match run.location {
+                    Location::Device { gpu } => Some(gpu),
+                    Location::Host { .. } => None,
+                })
+            })
+            .collect();
+        for rank in region.to_ranks.values() {
+            let Some(endpoint) = &rank.endpoint else {
+                continue;
+            };
+            let Some(dst_gpu) = rank.runs.iter().find_map(|run| match run.location {
+                Location::Device { gpu } => Some(gpu),
+                Location::Host { .. } => None,
+            }) else {
+                continue;
+            };
+            let has_read = calibration.reads.iter().any(|read| {
+                read.destination == LinkEnd::Device { gpu: dst_gpu } && read.bytes_per_second > 0
+            });
+            let covered = source_gpus.iter().all(|&src_gpu| {
+                let has_link = calibration.links.iter().any(|measured| {
+                    if measured.bytes_per_second == 0 {
+                        return false;
+                    }
+                    let matches_source = match &measured.link.source {
+                        LinkEnd::Device { gpu } => *gpu == src_gpu,
+                        LinkEnd::Remote { gpu: Some(gpu), .. } => *gpu == src_gpu,
+                        _ => false,
+                    };
+                    matches_source && measured.link.destination == LinkEnd::Device { gpu: dst_gpu }
+                });
+                has_link || (src_gpu != dst_gpu && has_read)
+            });
+            if !covered {
+                unmeasured.insert(endpoint.clone());
+            }
+        }
+    }
+    unmeasured
+}
+
+/// Helper thread querying a peer Storage Server's real measured [`TransferListing`] via
+/// `Request::List` off the main loop before planning a cross-host import targeting GPUs there.
+fn measure_peer_at(
+    (notifier, secrets): (Notifier, Secrets),
+    deployment: String,
+    endpoint: String,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("peer-calibration".into())
+        .spawn(move || {
+            let result = secrets
+                .get(&deployment)
+                .ok_or_else(|| {
+                    storage::Error::Protocol(format!(
+                        "no peer secret of {deployment} was stated, which the peer server \
+                         at {endpoint} asks this host to prove"
+                    ))
+                })
+                .and_then(|secret| Client::connect_peer(&endpoint, &deployment, &secret))
+                .and_then(|mut client| client.list())
+                .map_err(|error| format!("measuring peer calibration at {endpoint}: {error}"))
+                .and_then(|listing| match listing.transfer {
+                    Some(transfer) => Ok(PeerCalibration {
+                        links: transfer.links,
+                        ends: transfer.ends,
+                        reads: transfer.reads,
+                        pools: transfer.pools,
+                        rows: transfer.rows,
+                    }),
+                    None => Err(format!(
+                        "the peer Storage Server at {endpoint} has no calibrated Transfer Server"
+                    )),
+                });
+            notifier.send(Notice::PeerCalibration { endpoint, result });
+        })?;
+    Ok(())
 }
 
 /// Outcome of failing to plan a local import: distinguishes benign pre-copy races (a live
@@ -1282,5 +1610,346 @@ mod tests {
             local_missing_lender(true, "the lender's session is gone"),
             LocalImportError::Refused("the lender's session is gone".to_owned())
         );
+    }
+
+    /// Regression test (`HANDOFF.md:1125-1129`):
+    /// 1. When an import targets a remote importing rank whose GPU has no measured bandwidth yet,
+    ///    `schedule_import_plan` does NOT fabricate a minimum-read-rate fallback; it queries that
+    ///    peer Storage Server's real `TransferListing` off the main loop via `Request::List` and
+    ///    then computes the copy manifest off the main loop on the buffer-pool thread.
+    /// 2. When a peer Storage Server has no calibrated Transfer Server, the import is cleanly
+    ///    refused without fabricating any link bandwidth or leaving pending state behind.
+    #[test]
+    fn unmeasured_remote_endpoint_is_queried_off_main_loop_and_planned_on_buffer_pool_thread() {
+        use std::os::fd::AsRawFd as _;
+        use std::sync::Arc;
+
+        use storage::manifest::Segment;
+        use storage::manifest::pages::{EntryField, Part};
+        use storage::manifest::region::IndexRange as Indices;
+        use storage::protocol::{
+            ArenaClass, ArenaPage, Key, Link, LinkBandwidth, PeerSecret, ReadBandwidth,
+            Request as ServerRequest, Response as ServerResponse, Role, UnitLayout, UnitRun,
+        };
+        use storage::runtime::RequestId;
+        use storage::{Claimant, ServerSettings};
+
+        use crate::server::Control;
+        use crate::server::tests::{bound, hello, running, server_on, transfer_server};
+
+        let secret = PeerSecret([0x7C; 32]);
+        let local_gpu = [0x21u8; 16];
+        let remote_gpu = [0x32u8; 16];
+
+        // Start a real peer Storage Server on TCP with a calibrated Transfer Server reporting
+        // a real cross-host `ReadBandwidth` for `remote_gpu`.
+        let dir = tempfile::tempdir().unwrap();
+        let peer_sock = dir.path().join("peer.sock");
+        let (peer_listener, peer_lock) = bound(&peer_sock);
+        let peer_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer_server = server_on(peer_listener);
+        let peer_endpoint = match peer_server.listen_tcp(peer_tcp).unwrap() {
+            ::service::Endpoint::Tcp { host, port } => format!("{host}:{port}"),
+            other => panic!("expected TCP endpoint, got {other:?}"),
+        };
+        let peer_transfer_stream = transfer_server(&mut peer_server);
+        let peer_control = Arc::new(Control::new().unwrap());
+        let peer_thread = running(peer_server, Arc::clone(&peer_control), peer_lock);
+
+        let mut peer_transfer = hello(peer_transfer_stream);
+        let (resp, _) = peer_transfer
+            .call(
+                &ServerRequest::Measured {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Device { gpu: remote_gpu },
+                            destination: LinkEnd::Device { gpu: remote_gpu },
+                        },
+                        bytes_per_second: 100_000_000_000,
+                    }],
+                    ends: Vec::new(),
+                    reads: vec![ReadBandwidth {
+                        destination: LinkEnd::Device { gpu: remote_gpu },
+                        bytes_per_second: 12_500_000_000,
+                    }],
+                    contexts: Vec::new(),
+                    platform: None,
+                    pools: Vec::new(),
+                    rows: Vec::new(),
+                    granularities: vec![(remote_gpu, 1024)],
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(resp, ServerResponse::Noted));
+
+        let mut peer_head = Client::connect(
+            &peer_sock,
+            Role::Head {
+                deployment: "model".into(),
+                epoch: 0,
+                generation: 0,
+                claim: None,
+            },
+        )
+        .unwrap();
+        let _ = peer_head
+            .claim(Claimant::Head, 0, Vec::new(), Vec::new())
+            .unwrap();
+        peer_head.admit_peers(secret).unwrap();
+
+        // Build minimal valid 1-layer 2-head attention layouts: lender 1 local rank (2 heads) ->
+        // importer 2 ranks (rank 0 local on `local_gpu`, rank 1 remote on `remote_gpu`).
+        let make_rank = |key_byte: u8,
+                         gpu: [u8; 16],
+                         endpoint: Option<&str>,
+                         head_start: u64,
+                         head_count: u64| {
+            let class = ArenaClass {
+                class: 0,
+                positions: 4,
+                pages: vec![ArenaPage {
+                    bytes: 256,
+                    parts: vec![Part {
+                        offset: 0,
+                        per_page: 4,
+                        entry_bytes: head_count * 16,
+                        fields: vec![EntryField {
+                            tensor: "kv/0/keys/0".into(),
+                            dtype: "bfloat16".into(),
+                            element: 2,
+                            offset: 0,
+                            entry: vec![2, 8],
+                            dims: vec!["h".into(), "d".into()],
+                            units: vec![1, 0],
+                            held: vec![
+                                vec![Segment {
+                                    span: Indices::range(head_start, head_count),
+                                    local: 0,
+                                }],
+                                vec![Segment {
+                                    span: Indices::range(0, 8),
+                                    local: 0,
+                                }],
+                            ],
+                            strides: vec![8, 1],
+                        }],
+                        scaled: false,
+                        local: false,
+                    }],
+                }],
+                scales: Vec::new(),
+            };
+            Rank {
+                endpoint: endpoint.map(str::to_owned),
+                runs: vec![UnitRun {
+                    field: "arena/0".into(),
+                    key: Key([key_byte; 32]),
+                    location: Location::Device { gpu },
+                    first: 0,
+                    count: 4,
+                    offset: 0,
+                    bytes: 512,
+                }],
+                layout: Some(UnitLayout { paged: vec![class] }),
+            }
+        };
+
+        let make_region = |endpoint: &str| {
+            let mut from_ranks = BTreeMap::new();
+            from_ranks.insert(0, make_rank(1, local_gpu, None, 0, 2));
+            let mut to_ranks = BTreeMap::new();
+            to_ranks.insert(0, make_rank(2, local_gpu, None, 0, 1));
+            to_ranks.insert(1, make_rank(3, remote_gpu, Some(endpoint), 1, 1));
+            PlanRegion {
+                from_region: "kv".into(),
+                to_region: "kv".into(),
+                from_ranks,
+                to_ranks,
+                pages: vec![ImportPage {
+                    class: 0,
+                    position: 0,
+                    reads: vec![(0, vec![("kv".into(), 0, 256)])],
+                    destination: vec![("kv".into(), 0, 256)],
+                }],
+            }
+        };
+
+        let mut sessions = Sessions::new(&ServerSettings::default()).unwrap();
+        sessions.secrets.set("model", secret);
+
+        // Local calibration only knows `local_gpu`, NOT `remote_gpu`.
+        let local_links = [LinkBandwidth {
+            link: Link {
+                source: LinkEnd::Device { gpu: local_gpu },
+                destination: LinkEnd::Device { gpu: local_gpu },
+            },
+            bytes_per_second: 100_000_000_000,
+        }];
+        let local_reads = [ReadBandwidth {
+            destination: LinkEnd::Device { gpu: local_gpu },
+            bytes_per_second: 5_000_000_000,
+        }];
+        let local_cal = Calibration {
+            links: &local_links,
+            ends: &[],
+            reads: &local_reads,
+            pools: &[],
+            rows: &[],
+            task_ns: 0,
+        };
+
+        let dummy_work = ImportWork {
+            memory: "kv".into(),
+            lender: Lender {
+                endpoint: None,
+                session: 1,
+                owner: OwnerId(1),
+            },
+            lender_memory: Some("kv".into()),
+            pages: Vec::new(),
+            lent: true,
+            follow: false,
+            transport: TransportCode(0),
+        };
+        let session = ("model".to_owned(), 2);
+        let task = ((2, 0), RequestId(1));
+        let number = 10;
+        sessions
+            .running
+            .insert(number, Running::new(session.clone(), task, Vec::new()));
+
+        // Scheduling the import must NOT block or fabricate a link: it parks the plan and starts
+        // an off-main-loop `peer-calibration` query against `peer_endpoint`.
+        sessions.schedule_import_plan(
+            number,
+            PendingImportPlan {
+                session: session.clone(),
+                task,
+                work: dummy_work.clone(),
+                priority: Priority::Request,
+                local_heads: None,
+                waiting: None,
+            },
+            vec![make_region(&peer_endpoint)],
+            local_cal,
+        );
+        assert!(sessions.measuring_peers.contains(&peer_endpoint));
+        assert!(
+            sessions
+                .pending_plans
+                .get(&number)
+                .unwrap()
+                .is_waiting_calibration()
+        );
+        assert!(!sessions.peer_weights_idle());
+
+        // Pump notices from `sessions.wake()` until `Notice::ImportPlanned` produces a transfer.
+        let wait_notice = |sessions: &Sessions| {
+            let mut fds = [::service::readable_fd(sessions.wake().as_raw_fd())];
+            ::service::wait_ready(&mut fds, Some(Duration::from_secs(5))).unwrap();
+            sessions.take_notices()
+        };
+
+        let mut dispatch = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dispatch.is_none() && Instant::now() < deadline {
+            for pending in wait_notice(&sessions) {
+                if let Some(d) = sessions.prepare_notice(pending, false, local_cal) {
+                    dispatch = Some(d);
+                }
+            }
+        }
+        assert!(
+            sessions.peer_calibrations.contains_key(&peer_endpoint),
+            "peer calibration must be populated from peer TransferListing"
+        );
+        match dispatch.expect("off-main-loop planning must yield Dispatch::Transfer") {
+            Dispatch::Transfer {
+                number: dispatched,
+                local,
+                remote,
+                ..
+            } => {
+                assert_eq!(dispatched, number);
+                assert!(local.is_some_and(|spans| !spans.is_empty()));
+                assert!(
+                    remote
+                        .0
+                        .iter()
+                        .any(|(ep, spans)| ep == &peer_endpoint && !spans.is_empty()),
+                    "remote importing rank must produce spans routed to {peer_endpoint}"
+                );
+            }
+            _ => panic!("expected Dispatch::Transfer"),
+        }
+        assert!(sessions.peer_weights_idle());
+
+        // Negative case: a peer server with NO Transfer Server must refuse the import cleanly
+        // without fabricating any link bandwidth.
+        let uncal_sock = dir.path().join("uncal.sock");
+        let (uncal_listener, uncal_lock) = bound(&uncal_sock);
+        let uncal_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut uncal_server = server_on(uncal_listener);
+        let uncal_endpoint = match uncal_server.listen_tcp(uncal_tcp).unwrap() {
+            ::service::Endpoint::Tcp { host, port } => format!("{host}:{port}"),
+            other => panic!("expected TCP endpoint, got {other:?}"),
+        };
+        let uncal_control = Arc::new(Control::new().unwrap());
+        let uncal_thread = running(uncal_server, Arc::clone(&uncal_control), uncal_lock);
+        let mut uncal_head = Client::connect(
+            &uncal_sock,
+            Role::Head {
+                deployment: "model".into(),
+                epoch: 0,
+                generation: 0,
+                claim: None,
+            },
+        )
+        .unwrap();
+        let _ = uncal_head
+            .claim(Claimant::Head, 0, Vec::new(), Vec::new())
+            .unwrap();
+        uncal_head.admit_peers(secret).unwrap();
+
+        let number_fail = 11;
+        let task_fail = ((2, 0), RequestId(2));
+        sessions.running.insert(
+            number_fail,
+            Running::new(session.clone(), task_fail, Vec::new()),
+        );
+        sessions.schedule_import_plan(
+            number_fail,
+            PendingImportPlan {
+                session,
+                task: task_fail,
+                work: dummy_work,
+                priority: Priority::Request,
+                local_heads: None,
+                waiting: None,
+            },
+            vec![make_region(&uncal_endpoint)],
+            local_cal,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sessions.peer_weights_idle() && Instant::now() < deadline {
+            for pending in wait_notice(&sessions) {
+                assert!(
+                    sessions.prepare_notice(pending, false, local_cal).is_none(),
+                    "uncalibrated peer import must be refused, not dispatched"
+                );
+            }
+        }
+        assert!(sessions.peer_weights_idle());
+        assert!(!sessions.running.contains_key(&number_fail));
+        assert!(!sessions.peer_calibrations.contains_key(&uncal_endpoint));
+
+        drop(uncal_head);
+        uncal_control.stop();
+        assert!(!uncal_thread.join().unwrap().0);
+        drop(peer_head);
+        drop(peer_transfer);
+        peer_control.stop();
+        assert!(!peer_thread.join().unwrap().0);
     }
 }

@@ -1649,8 +1649,10 @@ pub open spec fn spec_derive(
     key: TensorKey,
     location: LocationId,
     bytes: nat,
+    len: nat,
     sources: Set<TensorId>,
 ) -> bool {
+    &&& len <= bytes
     &&& pre.is_connected(proc_id)
     &&& pre.is_held(proc_id)
     &&& !pre.storages.contains_key(storage)
@@ -1668,7 +1670,7 @@ pub open spec fn spec_derive(
             owner: pre.procs[proc_id].identity.deployment,
             state: StorageState::Allocating(StorageHolder::Derive(proc_id)),
             origin: None,
-            derive: Some((key, sources)),
+            derive: Some((key, len, sources)),
         },
     )
     &&& spec_fits_at(post, pre.procs[proc_id].identity.deployment, location)
@@ -1683,7 +1685,7 @@ pub open spec fn spec_derive(
 pub open spec fn spec_derive_ok(pre: DeviceStorageSpec, storage: StorageId, observed: nat) -> bool {
     let st = pre.storages[storage];
     match (st.state, st.derive) {
-        (StorageState::Allocating(StorageHolder::Derive(p)), Some((key, sources))) => {
+        (StorageState::Allocating(StorageHolder::Derive(p)), Some((key, _len, sources))) => {
             &&& st.size <= observed
             &&& pre.is_connected(p)
             &&& pre.is_held(p)
@@ -1697,8 +1699,14 @@ pub open spec fn spec_derive_ok(pre: DeviceStorageSpec, storage: StorageId, obse
 }
 
 /// The derived key's copy once derivation `storage` publishes: read-only, retained by its
-/// worker's scope and epoch, published by that epoch, the whole of the storage as asked.
-pub open spec fn spec_derived_tensor(pre: DeviceStorageSpec, storage: StorageId, p: ProcId) -> SpecTensor {
+/// worker's scope and epoch, published by that epoch, of logical byte length `len` within the
+/// storage.
+pub open spec fn spec_derived_tensor(
+    pre: DeviceStorageSpec,
+    storage: StorageId,
+    p: ProcId,
+    len: nat,
+) -> SpecTensor {
     SpecTensor {
         access: TensorAccess::Shared,
         retainers: Set::empty().insert(pre.retainer_of(p)),
@@ -1708,7 +1716,7 @@ pub open spec fn spec_derived_tensor(pre: DeviceStorageSpec, storage: StorageId,
         storage,
         wrote: Set::empty(),
         offset: 0,
-        len: pre.storages[storage].size,
+        len,
     }
 }
 
@@ -1724,12 +1732,12 @@ pub open spec fn spec_derived(
 ) -> bool {
     &&& pre.storages.contains_key(storage)
     &&& match (pre.storages[storage].state, pre.storages[storage].derive) {
-        (StorageState::Allocating(StorageHolder::Derive(p)), Some((key, _sources))) => {
+        (StorageState::Allocating(StorageHolder::Derive(p)), Some((key, len, _sources))) => {
             let st = pre.storages[storage];
             ||| match observed {
                 Some(b) => {
                     &&& spec_derive_ok(pre, storage, b)
-                    &&& post.tensors == pre.tensors.insert((key, st.location), spec_derived_tensor(pre, storage, p))
+                    &&& post.tensors == pre.tensors.insert((key, st.location), spec_derived_tensor(pre, storage, p, len))
                     &&& post.storages == pre.storages.insert(
                         storage,
                         SpecStorage { size: b, state: StorageState::Retained, derive: None, ..st },
@@ -1899,8 +1907,8 @@ pub open spec fn spec_next(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> b
     ||| exists|h: HeadId, ts: Map<StorageId, (StorageId, LocationId, Option<LocationId>)>|
             spec_move_begin(pre, post, h, ts)
     ||| exists|src: StorageId, tgt: StorageId, b: nat| spec_relocate(pre, post, src, tgt, b)
-    ||| exists|p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, srcs: Set<TensorId>|
-            spec_derive(pre, post, p, sto, k, loc, b, srcs)
+    ||| exists|p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, len: nat, srcs: Set<TensorId>|
+            spec_derive(pre, post, p, sto, k, loc, b, len, srcs)
     ||| exists|sto: StorageId, b: Option<nat>| spec_derived(pre, post, sto, b)
     ||| exists|h: HeadId, e: EpochId, g: u64, c: nat| spec_open_session(pre, post, h, e, g, c)
     ||| exists|h: HeadId, k: SessionId| spec_close_session(pre, post, h, k)
