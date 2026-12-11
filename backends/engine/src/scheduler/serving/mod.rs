@@ -50,6 +50,7 @@ mod events;
 #[cfg(test)]
 mod migration_tests;
 mod precopy;
+pub(in crate::scheduler) use precopy::DEFAULT_FOLLOWER_TTL;
 mod relief;
 mod reserve;
 mod tier;
