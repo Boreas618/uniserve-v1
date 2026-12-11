@@ -1084,6 +1084,23 @@ where
     Ok(())
 }
 
+/// Executes a `cuMemRelease` closure on the `cuda-reclaim` worker thread and decrements
+/// `state.created_bytes()` atomically on success without acquiring `lock_device_window_entry`.
+///
+/// `MeasuredWindow` holds `lock_device_window(device)` while synchronously calling
+/// `reclaim::flush()` to drain `cuda-reclaim`; taking the device window lock inside a deferred
+/// reclaim callback would form an ABBA deadlock. Because every `MeasuredWindow` flushes
+/// `cuda-reclaim` before sampling NVML, updating `created_bytes` immediately after `cuMemRelease`
+/// keeps NVML and `created_bytes` exact without window-lock contention.
+fn release_pool_handle_deferred<F>(state: &DeviceState, bytes: usize, release: F) -> Result<()>
+where
+    F: FnOnce() -> Result<()>,
+{
+    release()?;
+    state.sub_created_bytes(bytes);
+    Ok(())
+}
+
 /// Uncommitted mapped chunk of a [`VirtualPool`].
 ///
 /// Dropping it before [`Self::commit`] unmaps the virtual range (if mapped), releases its
@@ -1200,7 +1217,7 @@ impl Drop for VirtualPool {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let released = release_pool_handle_accounted(context.state(), bytes, || {
+                    let released = release_pool_handle_deferred(context.state(), bytes, || {
                         let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                         // SAFETY: each handle is this pool's reference.
                         driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease")
@@ -1531,6 +1548,45 @@ mod tests {
         release_pool_handle_accounted(&state, 100 << 20, || Ok(())).unwrap();
         assert_eq!(crate::created_bytes(device), 200 << 20);
         release_pool_handle_accounted(&state, 200 << 20, || Ok(())).unwrap();
+        assert_eq!(crate::created_bytes(device), 0);
+    }
+
+    #[test]
+    fn deferred_pool_release_under_reclaim_flush_never_deadlocks_with_device_window() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use super::{create_pool_handle_accounted, release_pool_handle_deferred};
+
+        let scope = crate::context::TestDeviceScope::new();
+        let _entered = scope.enter();
+        let device = crate::DeviceId(0);
+        let state = crate::context::device_state(device);
+
+        create_pool_handle_accounted(&state, 64 << 20, || Ok(99)).unwrap();
+        assert_eq!(crate::created_bytes(device), 64 << 20);
+
+        // Queue a deferred pool handle release onto the process-wide `cuda-reclaim` thread,
+        // matching `VirtualPool::drop`, then hold `lock_device_window(device)` while calling
+        // `reclaim::flush()` (matching `MeasuredWindow::enter` / `settle`). Must complete without
+        // ABBA deadlock and decrement `created_bytes` back to zero.
+        let deferred_state = std::sync::Arc::clone(&state);
+        crate::reclaim::defer(move || {
+            release_pool_handle_deferred(&deferred_state, 64 << 20, || Ok(()))
+        });
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let scope_for_thread = scope.clone();
+        let handle = std::thread::spawn(move || {
+            let _entered = scope_for_thread.enter();
+            let _window = crate::memory::private::lock_device_window(device);
+            crate::reclaim::flush().unwrap();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reclaim::flush() under lock_device_window must not deadlock");
+        handle.join().unwrap();
         assert_eq!(crate::created_bytes(device), 0);
     }
 }

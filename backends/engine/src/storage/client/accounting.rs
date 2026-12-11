@@ -5,6 +5,7 @@
 //! ([`SanitizerAccounting`]), and per-slot RAII unregister guard ([`AccountingGuard`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -265,6 +266,35 @@ pub(super) struct PredecessorTracking {
     snapshots: BTreeMap<u64, CoResidentPredecessor>,
 }
 
+impl PredecessorTracking {
+    /// Updates co-resident predecessor snapshots when `retired_epoch` exits, leaving `min_epoch`
+    /// as the oldest remaining active epoch (if any).
+    ///
+    /// Because each snapshot `snapshots[ep]` records the cumulative retiring footprint of all
+    /// active epochs strictly older than `ep` at the moment `ep` registered, the marginal footprint
+    /// contributed by `retired_epoch` equals `snapshots[next_ep] - snapshots[retired_epoch]` for
+    /// the smallest surviving `next_ep > retired_epoch`. Subtracting that marginal delta from
+    /// every `ep >= next_ep` preserves exact predecessor accounting across arbitrary retirement
+    /// orders for any number of co-resident epochs.
+    pub(super) fn retire_epoch(&mut self, retired_epoch: u64, min_epoch: Option<u64>) {
+        let retired_below = self.snapshots.remove(&retired_epoch).unwrap_or_default();
+        if let Some((&next_ep, &next_snap)) = self
+            .snapshots
+            .range((Bound::Excluded(retired_epoch), Bound::Unbounded))
+            .next()
+        {
+            let delta_process = next_snap.process.saturating_sub(retired_below.process);
+            let delta_private = next_snap.private.saturating_sub(retired_below.private);
+            for (_, snap) in self.snapshots.range_mut(next_ep..) {
+                snap.process = snap.process.saturating_sub(delta_process);
+                snap.private = snap.private.saturating_sub(delta_private);
+            }
+        }
+        self.snapshots
+            .retain(|&ep, _| min_epoch.is_some_and(|min| min < ep));
+    }
+}
+
 /// Process-wide per-device multiplexer keeping `platform::private` accounting live across
 /// overlapping co-resident epochs inside one `hlse engine` host.
 ///
@@ -365,7 +395,7 @@ impl DeviceAccounting {
             }
             let prevs: Vec<Arc<ServingAccounting>> =
                 slots.iter().map(|(_, _, slot)| Arc::clone(slot)).collect();
-            if !prevs.is_empty() {
+            if slots.iter().any(|(_, existing, _)| *existing < epoch) {
                 self.capture_predecessor_snapshot(epoch);
             }
             for prev in &prevs {
@@ -533,11 +563,7 @@ impl Drop for AccountingGuard {
             if let Some((_, retired_epoch, ref retiring)) = removed {
                 retiring.active.store(false, Ordering::Release);
                 let min_epoch = slots.iter().map(|(_, ep, _)| *ep).min();
-                let mut tracking = lock(&hub.predecessor);
-                tracking.snapshots.remove(&retired_epoch);
-                tracking
-                    .snapshots
-                    .retain(|&ep, _| min_epoch.is_some_and(|min| min < ep));
+                lock(&hub.predecessor).retire_epoch(retired_epoch, min_epoch);
             }
             let last_idx = slots.len().checked_sub(1);
             for (idx, (_, _, slot)) in slots.iter().enumerate() {
