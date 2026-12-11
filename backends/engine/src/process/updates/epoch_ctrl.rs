@@ -60,24 +60,46 @@ impl EpochLoop {
         let binding = Arc::clone(&engine.execution.binding);
         let switch_host = Arc::clone(&self.storage.switch_host);
         let config = self.launch.engine_config.clone();
-        self.dispatch(SilentJob::on(Lane::Detached("reclaim"), move || {
-            if let Err(error) = operations::reclaim::reclaim_queued_gpu(
-                &schedulers,
-                &head,
-                &binding,
-                &switch_host,
-                &config,
-                gpu,
-            ) {
-                tracing::warn!(
-                    gpu = %platform::DeviceUuid(gpu),
-                    bytes,
-                    %error,
-                    "handling Storage Server GPU reclaim failed"
+        self.dispatch(FnJob::new(
+            Lane::Detached("reclaim"),
+            move || {
+                let result = operations::reclaim::reclaim_queued_gpu(
+                    &schedulers,
+                    &head,
+                    &binding,
+                    &switch_host,
+                    &config,
+                    gpu,
                 );
-                let _ = operations::reclaim::report_reclaimed(&head, &binding, gpu, true);
-            }
-        }));
+                if let Err(error) = &result
+                    && !crate::error::has_partial_unmap(error)
+                {
+                    tracing::warn!(
+                        gpu = %platform::DeviceUuid(gpu),
+                        bytes,
+                        %error,
+                        "handling Storage Server GPU reclaim failed"
+                    );
+                    let _ = operations::reclaim::report_reclaimed(&head, &binding, gpu, true);
+                }
+                result
+            },
+            move |result, proc: &mut EpochLoop| {
+                if let Err(error) = result
+                    && crate::error::has_partial_unmap(&error)
+                {
+                    let reason = format!(
+                        "partial VMM unmap divergence during GPU reclaim on {}: {error:#}",
+                        platform::DeviceUuid(gpu)
+                    );
+                    tracing::error!(gpu = %platform::DeviceUuid(gpu), bytes, %reason);
+                    proc.fail(
+                        reason.clone(),
+                        lifecycle::fault(proto::process::FaultKind::Release, reason, None),
+                    );
+                }
+            },
+        ));
     }
 
     /// Handles an unsolicited Storage Server `Event::LiftReclaim { gpu }`: cancels only the
@@ -750,27 +772,45 @@ impl EpochLoop {
         };
         let binding = Arc::clone(&engine.execution.binding);
         let switch_host = Arc::clone(&self.storage.switch_host);
-        self.dispatch(SilentJob::serial(move || {
-            let reclaim_active = lock(&switch_host).has_active_reclaim();
-            if let Err(error) = epoch::expand_arena(
-                &inbox,
-                &head,
-                &binding,
-                reclaim_active,
-                target,
-                donor,
-                units,
-            ) {
-                tracing::warn!(
-                    scheduler,
+        self.dispatch(FnJob::new(
+            Lane::Serial,
+            move || {
+                let reclaim_active = lock(&switch_host).has_active_reclaim();
+                epoch::expand_arena(
+                    &inbox,
+                    &head,
+                    &binding,
+                    reclaim_active,
                     target,
                     donor,
                     units,
-                    error = %format!("{error:#}"),
-                    "dual-arena expansion failed"
-                );
-            }
-        }));
+                )
+            },
+            move |result, proc: &mut EpochLoop| {
+                if let Err(error) = result {
+                    if crate::error::has_partial_unmap(&error) {
+                        let reason = format!(
+                            "partial VMM unmap divergence during dual-arena expansion \
+                             (target={target}, donor={donor}): {error:#}"
+                        );
+                        tracing::error!(scheduler, target, donor, units, %reason);
+                        proc.fail(
+                            reason.clone(),
+                            lifecycle::fault(proto::process::FaultKind::Release, reason, None),
+                        );
+                    } else {
+                        tracing::warn!(
+                            scheduler,
+                            target,
+                            donor,
+                            units,
+                            error = %format!("{error:#}"),
+                            "dual-arena expansion failed"
+                        );
+                    }
+                }
+            },
+        ));
     }
 
     /// `Drain`: every scheduler admits nothing more and steps its requests in flight until each
@@ -826,11 +866,13 @@ impl EpochLoop {
         let binding = Arc::clone(&engine.execution.binding);
         // Only the leader process that owns the epoch's schedulers may trigger
         // `binding.release_step_pages()` (which fans out `DataOperation::ReleaseStepPages` to all
-        // peer processes after every scheduler reaches `running == 0 && in_flight == 0`). A peer
-        // process has `schedulers.is_empty()`: firing `release_step_pages()` locally on an empty
-        // scheduler list would unmap `column = 1` step pages immediately while the leader is still
-        // launching GPU steps on the peer (`CUDA_ERROR_ILLEGAL_ADDRESS`).
-        let release_steps = !schedulers.is_empty() && (drain.shrink || !drain.complete);
+        // peer processes after every scheduler reaches `running == 0 && in_flight == 0`), and ONLY
+        // when the drain is shrinking to free GPU quota for a successor epoch (`drain.shrink`). A
+        // non-shrinking drain (such as a same-layout switch or admission pause) keeps step pages
+        // mapped so rollback resumes with zero step-page churn. A peer process has
+        // `schedulers.is_empty()`: firing `release_step_pages()` locally on an empty scheduler
+        // list would unmap `column = 1` step pages while the leader is still launching GPU steps.
+        let release_steps = !schedulers.is_empty() && drain.shrink;
         let (epoch, shrink) = (drain.epoch, drain.shrink);
         self.dispatch(FnJob::new(
             Lane::Serial,
@@ -854,25 +896,36 @@ impl EpochLoop {
                 } else {
                     None
                 };
-                let parked_freed = if shrink && let Some(head) = head.as_ref() {
-                    match epoch::release_parked_dual_segments(head, &binding) {
-                        Ok(freed) => freed,
-                        Err(error) => {
-                            tracing::warn!(
-                                error = %format!("{error:#}"),
-                                "releasing parked dual-arena segments at drain start failed"
-                            );
-                            Vec::new()
+                let parked_result = if shrink && let Some(head) = head.as_ref() {
+                    epoch::release_parked_dual_segments(head, &binding)
+                } else {
+                    Ok(Vec::new())
+                };
+                (replies, idle_replies, parked_result)
+            },
+            move |(replies, idle_replies, parked_result), proc: &mut EpochLoop| {
+                match parked_result {
+                    Ok(parked_freed) => {
+                        for (devices, bytes) in parked_freed {
+                            proc.report_shrunk(devices, bytes);
                         }
                     }
-                } else {
-                    Vec::new()
-                };
-                (replies, idle_replies, parked_freed)
-            },
-            move |(replies, idle_replies, parked_freed), proc: &mut EpochLoop| {
-                for (devices, bytes) in parked_freed {
-                    proc.report_shrunk(devices, bytes);
+                    Err(error) if crate::error::has_partial_unmap(&error) => {
+                        let reason = format!(
+                            "releasing parked dual-arena segments at drain start left partially \
+                             unmapped VMM slots: {error:#}"
+                        );
+                        return proc.fail(
+                            reason.clone(),
+                            lifecycle::fault(proto::process::FaultKind::Release, reason, None),
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %format!("{error:#}"),
+                            "releasing parked dual-arena segments at drain start failed"
+                        );
+                    }
                 }
                 proc.draining(
                     epoch,
@@ -951,7 +1004,12 @@ impl EpochLoop {
                 move |all_idle, proc: &mut EpochLoop| {
                     if !all_idle
                         || proc.storage.drain_gen != drain_gen
-                        || !matches!(proc.lifecycle, Lifecycle::Draining { .. })
+                        || !matches!(
+                            proc.lifecycle,
+                            Lifecycle::Draining {
+                                serves_again: false
+                            }
+                        )
                     {
                         return;
                     }
@@ -977,6 +1035,21 @@ impl EpochLoop {
                                 }
                             }
                             Ok(_) => {}
+                            Err(error) if error.is_partial_unmap() => {
+                                let reason = format!(
+                                    "partial VMM unmap divergence releasing idle step pages \
+                                     during drain: {error:#}"
+                                );
+                                tracing::error!(epoch, drain_gen, %reason);
+                                proc.fail(
+                                    reason.clone(),
+                                    lifecycle::fault(
+                                        proto::process::FaultKind::Release,
+                                        reason,
+                                        None,
+                                    ),
+                                );
+                            }
                             Err(error) => {
                                 tracing::warn!(
                                     epoch,
@@ -1005,8 +1078,12 @@ impl EpochLoop {
                 proc.outputs_sent();
                 let binding = if release_steps
                     && has_schedulers
-                    && matches!(proc.lifecycle, Lifecycle::Draining { .. })
-                {
+                    && matches!(
+                        proc.lifecycle,
+                        Lifecycle::Draining {
+                            serves_again: false
+                        }
+                    ) {
                     proc.engine
                         .as_ref()
                         .map(|engine| Arc::clone(&engine.execution.binding))
@@ -1015,26 +1092,37 @@ impl EpochLoop {
                 };
                 proc.dispatch(FnJob::new(
                     Lane::Serial,
-                    move || {
-                        binding.and_then(|binding| match binding.release_step_pages() {
-                            Ok((devices, bytes)) if bytes > 0 => Some((devices, bytes)),
-                            Ok(_) => None,
-                            Err(error) => {
+                    move || binding.map(|binding| binding.release_step_pages()),
+                    move |released, proc: &mut EpochLoop| {
+                        match released {
+                            Some(Ok((devices, bytes))) if bytes > 0 && shrink => {
+                                proc.report_shrunk(devices, bytes);
+                            }
+                            Some(Err(error)) if error.is_partial_unmap() => {
+                                let reason = format!(
+                                    "partial VMM unmap divergence releasing remaining idle step \
+                                     pages before Drained: {error:#}"
+                                );
+                                tracing::error!(epoch, drain_gen, %reason);
+                                proc.fail(
+                                    reason.clone(),
+                                    lifecycle::fault(
+                                        proto::process::FaultKind::Release,
+                                        reason,
+                                        None,
+                                    ),
+                                );
+                                return;
+                            }
+                            Some(Err(error)) => {
                                 tracing::warn!(
                                     epoch,
                                     drain_gen,
                                     error = %format!("{error:#}"),
                                     "releasing remaining idle step pages before Drained failed"
                                 );
-                                None
                             }
-                        })
-                    },
-                    move |released, proc: &mut EpochLoop| {
-                        if let Some((devices, bytes)) = released
-                            && shrink
-                        {
-                            proc.report_shrunk(devices, bytes);
+                            _ => {}
                         }
                         proc.drained(epoch, drain_gen);
                     },
@@ -1437,17 +1525,21 @@ mod tests {
         );
 
         // Drain #1's `replies` finishes FIRST while its `idle_replies` is still in flight:
-        // drives Drain #1 through pre-`Drained` `release_step_pages` -> `drained(1, 1)` ->
-        // `open_admission()` -> `Lifecycle::Serving`.
+        // because `serves_again = true` (rollback Promote already arrived), Drain #1 must SKIP
+        // `release_step_pages` completely and transition straight back to `Lifecycle::Serving`.
         drain1_tx.send(()).unwrap();
         while main.lifecycle != Lifecycle::Serving {
             let finish = done.recv_timeout(LONG).expect("Drain #1 completion");
             finish.apply(&mut main);
         }
-        assert_eq!(release_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            release_calls.load(Ordering::Acquire),
+            0,
+            "drain with serves_again=true must never release step pages right before re-promoting"
+        );
 
-        // Drain #2 begins from Serving, bumping `drain_gen` to `2` with active requests in flight
-        // (`drain2_tx` and `idle2_tx` both held open).
+        // Drain #2 begins from Serving (`serves_again = false`), bumping `drain_gen` to `2` with
+        // active requests in flight (`drain2_tx` and `idle2_tx` both held open).
         assert_eq!(lifecycle::drain(&mut main.lifecycle, 2), Ok(true));
         main.storage.drain_gen = main.storage.drain_gen.wrapping_add(1);
         let gen2 = main.storage.drain_gen;
@@ -1486,32 +1578,39 @@ mod tests {
         }
         assert_eq!(
             release_calls.load(Ordering::Acquire),
-            1,
+            0,
             "stale Drain #1 idle_replies must never release step pages during active Drain #2"
         );
-        assert!(matches!(main.lifecycle, Lifecycle::Draining { .. }));
+        assert!(matches!(
+            main.lifecycle,
+            Lifecycle::Draining {
+                serves_again: false
+            }
+        ));
 
-        // Now Drain #2's own `idle_replies` fires: must release step pages immediately.
+        // Now Drain #2's own `idle_replies` fires while `serves_again = false`: must release step
+        // pages immediately.
         idle2_tx.send(()).unwrap();
-        while release_calls.load(Ordering::Acquire) < 2 {
+        while release_calls.load(Ordering::Acquire) < 1 {
             let finish = done.recv_timeout(LONG).expect("Drain #2 idle completion");
             finish.apply(&mut main);
         }
-        assert_eq!(release_calls.load(Ordering::Acquire), 2);
+        assert_eq!(release_calls.load(Ordering::Acquire), 1);
 
-        // Complete Drain #2 cleanly and verify `EpochLoop::drain` itself bumps `drain_gen` on a
-        // subsequent Serving -> Draining transition.
+        // Complete Drain #2 cleanly and verify `EpochLoop::drain` bumps `drain_gen` without
+        // releasing step pages on a non-shrinking drain (`shrink: false, complete: false`).
         drain2_tx.send(()).unwrap();
         while main.lifecycle != Lifecycle::Parked {
             let finish = done.recv_timeout(LONG).expect("Drain #2 finish");
             finish.apply(&mut main);
         }
+        let after_drain2 = release_calls.load(Ordering::Acquire);
         main.lifecycle = Lifecycle::Serving;
         main.drain(proto::process::Drain {
             epoch: 3,
             shrink: false,
-            lend: false,
-            complete: true,
+            lend: true,
+            complete: false,
         });
         assert_eq!(
             main.storage.drain_gen, 3,
@@ -1521,6 +1620,11 @@ mod tests {
             let finish = done.recv_timeout(LONG).expect("Drain #3 finish");
             finish.apply(&mut main);
         }
+        assert_eq!(
+            release_calls.load(Ordering::Acquire),
+            after_drain2,
+            "non-shrinking drain (shrink=false) must never release step pages"
+        );
 
         drop(main);
         remote.close();
@@ -1661,5 +1765,347 @@ mod tests {
         drop(main);
         remote.close();
         peer_thread.join().unwrap();
+    }
+
+    /// Regression for `#2156` Item 1: a fatal partial-unmap error reported by a peer during
+    /// `release_step_pages` MUST immediately fail the `EpochLoop` (`Lifecycle::Failed`) rather
+    /// than logging a warning and continuing.
+    #[test]
+    fn partial_unmap_during_drain_step_release_fails_epoch_immediately() {
+        use crate::executor::messages::MainProcessResponseError;
+
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data {
+                        operation: DataOperation::ReleaseStepPages,
+                    } => {
+                        channel
+                            .deliver(&FromPeer {
+                                id,
+                                response: MainProcessResponse::failed_error(
+                                    MainProcessResponseError::fatal(
+                                        "partial VMM unmap divergence (detached 1, partial 1)",
+                                    ),
+                                    &[],
+                                    0,
+                                ),
+                            })
+                            .expect("deliver fatal error");
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
+                }
+            }
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let launch = testkit::serving::launch();
+        let config = &launch.engine_config;
+        let mut main = EpochLoop::new(
+            Connection::new(engine_requests).unwrap(),
+            NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+
+        let scheduling = proto::config::SchedulerConfig::of(
+            config,
+            config.scheduler.max_batch.get(),
+            config
+                .max_num_batched_tokens
+                .map_or(1024, std::num::NonZeroUsize::get),
+        );
+        main.engine = Some(Engine {
+            schedulers: SchedulerPlane {
+                threads: Vec::new(),
+                bounds: Bounds::of(
+                    Vec::new(),
+                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                    config.model.generation_limits.clone(),
+                    (scheduling, None),
+                ),
+                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                    config, 0,
+                ))),
+                max_running_requests: config.scheduler.max_batch.get(),
+                served: Arc::new(crate::batch::Generations::new(0, 0)),
+                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+            },
+            execution: ExecutionPlane {
+                workers: Vec::new(),
+                groups: None,
+                binding: Arc::new(WeightBinding::new(
+                    Vec::new(),
+                    LoadTarget::of(config, BTreeMap::new()),
+                    vec![(vec![GroupId(0)], Arc::clone(&remote))],
+                )),
+                head: None,
+                session: Box::new(|| Ok(())),
+            },
+            peers: PeerLinks::standalone(),
+            transition: EpochTransition::none(),
+            observability: Observability::for_config(config, None),
+        });
+        main.requests.warmed = true;
+        main.lifecycle = Lifecycle::Serving;
+        assert_eq!(lifecycle::drain(&mut main.lifecycle, 1), Ok(true));
+        main.storage.drain_gen = 1;
+        let done = main.jobs.completions();
+
+        let (_drain_tx, drain_rx) = crossbeam_channel::bounded(1);
+        let (idle_tx, idle_rx) = crossbeam_channel::bounded(1);
+        main.draining(1, 1, true, true, Ok(vec![drain_rx]), Some(vec![idle_rx]));
+        idle_tx.send(()).unwrap();
+
+        while main.lifecycle != Lifecycle::Failed {
+            let finish = done
+                .recv_timeout(LONG)
+                .expect("fatal partial-unmap failure");
+            finish.apply(&mut main);
+        }
+        assert_eq!(main.lifecycle, Lifecycle::Failed);
+
+        drop(main);
+        remote.close();
+        peer_thread.join().unwrap();
+    }
+
+    /// Regression for `#2211` P0-3d: a fatal partial-unmap error returned by
+    /// `release_parked_dual_segments` at `EpochLoop::drain` start MUST immediately fail the
+    /// `EpochLoop` (`Lifecycle::Failed`) rather than being logged and swallowed as `Vec::new()`.
+    #[test]
+    fn partial_unmap_during_drain_parked_dual_release_fails_epoch_immediately() {
+        use crate::executor::messages::MainProcessResponseError;
+        use crate::storage::client::StorageClient;
+        use crate::storage::pool::info::DualLayout;
+        use storage::runtime::{Class, Group, Medium, Open, Region};
+        use testkit::serving::{DEPLOYMENT, StorageServer};
+
+        let server = StorageServer::start();
+        let head =
+            StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
+        let unit_bytes = 64u64;
+        let seg_units = 16u32;
+        let kv_units = 64u32;
+        let ro_segments: Vec<_> = (0..kv_units / seg_units)
+            .map(|ordinal| {
+                (
+                    storage::Segment { epoch: 1, ordinal },
+                    ordinal * seg_units,
+                    seg_units,
+                )
+            })
+            .collect();
+        let open = Open {
+            oldest: storage::runtime::VERSIONS.oldest(),
+            newest: Some(storage::runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv-rw-drain-fatal".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv-rw-drain-fatal".to_owned(),
+                    unit_bytes,
+                    part_bytes: unit_bytes,
+                    reserved: 1,
+                    units: kv_units - 1,
+                    limit: kv_units,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv-ro-drain-fatal".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv-ro-drain-fatal".to_owned(),
+                    unit_bytes,
+                    part_bytes: unit_bytes,
+                    reserved: 1,
+                    units: kv_units - 1,
+                    limit: kv_units,
+                    segments: ro_segments,
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots 1".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots 1".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 4,
+                    limit: 5,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            }],
+            trajectory: 0,
+            groups: vec![Group {
+                id: GroupId(0),
+                memory: "memory".to_owned(),
+                slots: 2,
+                regions: vec![vec![0, 1]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        };
+        let _pairs = head.open(open).unwrap();
+
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data {
+                        operation: DataOperation::DualLayout { region, .. },
+                    } => {
+                        // Report 1 parked owned handle on `kv_rw` (region 0) so
+                        // `release_parked_dual_segments` invokes `release_segments_bounded`.
+                        let info = DualLayout {
+                            peer_region: u8::from(region == 0),
+                            mapped: 2,
+                            peer_mapped: 2,
+                            peer_borrowed: 0,
+                            peer_borrowed_floor: 2,
+                            parked_owned: u32::from(region == 0),
+                            peer_parked_owned: 0,
+                            borrowed_tail: 0,
+                            owned: if region == 0 { 3 } else { 2 },
+                            seg_units,
+                        };
+                        channel
+                            .deliver(&FromPeer {
+                                id,
+                                response: MainProcessResponse::Operated {
+                                    reply: OperatedReply::DualLayout(Some(info)),
+                                },
+                            })
+                            .expect("deliver DualLayout");
+                    }
+                    MainProcessRequest::Data {
+                        operation: DataOperation::ReleaseSegments { .. },
+                    } => {
+                        channel
+                            .deliver(&FromPeer {
+                                id,
+                                response: MainProcessResponse::failed_error(
+                                    MainProcessResponseError::fatal(
+                                        "partial VMM unmap during drain parked release",
+                                    ),
+                                    &[],
+                                    0,
+                                ),
+                            })
+                            .expect("deliver fatal ReleaseSegments error");
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
+                }
+            }
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let launch = testkit::serving::launch();
+        let config = &launch.engine_config;
+        let mut main = EpochLoop::new(
+            Connection::new(engine_requests).unwrap(),
+            NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+
+        let scheduling = proto::config::SchedulerConfig::of(
+            config,
+            config.scheduler.max_batch.get(),
+            config
+                .max_num_batched_tokens
+                .map_or(1024, std::num::NonZeroUsize::get),
+        );
+        main.engine = Some(Engine {
+            schedulers: SchedulerPlane {
+                threads: Vec::new(),
+                bounds: Bounds::of(
+                    Vec::new(),
+                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                    config.model.generation_limits.clone(),
+                    (scheduling, None),
+                ),
+                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                    config, 0,
+                ))),
+                max_running_requests: config.scheduler.max_batch.get(),
+                served: Arc::new(crate::batch::Generations::new(0, 0)),
+                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+            },
+            execution: ExecutionPlane {
+                workers: Vec::new(),
+                groups: None,
+                binding: Arc::new(WeightBinding::new(
+                    Vec::new(),
+                    LoadTarget::of(config, BTreeMap::new()),
+                    vec![(vec![GroupId(0)], Arc::clone(&remote))],
+                )),
+                head: Some(head),
+                session: Box::new(|| Ok(())),
+            },
+            peers: PeerLinks::standalone(),
+            transition: EpochTransition::none(),
+            observability: Observability::for_config(config, None),
+        });
+        main.requests.warmed = true;
+        main.lifecycle = Lifecycle::Serving;
+        let done = main.jobs.completions();
+
+        main.drain(proto::process::Drain {
+            epoch: 1,
+            shrink: true,
+            lend: false,
+            complete: false,
+        });
+
+        while main.lifecycle != Lifecycle::Failed {
+            let finish = done
+                .recv_timeout(LONG)
+                .expect("fatal partial-unmap failure from drain parked release");
+            finish.apply(&mut main);
+        }
+        assert_eq!(main.lifecycle, Lifecycle::Failed);
+
+        drop(main);
+        remote.close();
+        peer_thread.join().unwrap();
+        drop(server);
     }
 }

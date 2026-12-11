@@ -717,7 +717,7 @@ impl WeightBinding {
             match ended {
                 Ok(value) => values.push(value),
                 Err(error) => {
-                    failure.get_or_insert(error);
+                    crate::error::merge_error(&mut failure, error);
                 }
             }
         }

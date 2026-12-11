@@ -138,7 +138,6 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
             rw_warm_segments: super::split::balanced_dual_rw(capacity as u32),
             rw_demand_segments: 0,
             pre_detach: None,
-            vmm_in_flight: false,
         };
         let rw_start = shell.pool.rw_start_index();
         for i in 0..ro_seed {
@@ -479,7 +478,6 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
             rw_warm_segments: super::split::balanced_dual_rw(6),
             rw_demand_segments: 0,
             pre_detach: None,
-            vmm_in_flight: false,
         };
         let rw_start = shell.pool.rw_start_index();
         for (i, &seg) in all_ro.iter().take(4).enumerate() {
@@ -757,7 +755,6 @@ fn dual_shell_table_segments_budgets_working_set_rw_and_expands_on_live_demand()
         rw_warm_segments: 17,
         rw_demand_segments: 0,
         pre_detach: None,
-        vmm_in_flight: false,
     };
     let all_ro: Vec<CacheSegment> = (0..capacity as u32)
         .map(|ordinal| CacheSegment {
@@ -876,8 +873,8 @@ fn pre_reclaim_counts_only_initially_mapped_local_step_chunks() {
 
 /// Two-phase `DualShell` VMM preparation (`plan_map_free`, `plan_complete_retire`) keeps live
 /// `ro_held`, `rw_held`, `free_held`, and `pending()` strictly unchanged while out-of-lock VMM
-/// remapping runs, refuses overlapping VMM mutations while `vmm_in_flight` is set, and advances
-/// `DualPool` and derived views atomically only on commit (or restores cleanly on cancel).
+/// remapping runs under `Arena::vmm_gate`, relies solely on `DualPool::pending()` as the retire
+/// state flag, and advances `DualPool` and derived views atomically only on commit.
 #[test]
 fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
     use std::collections::HashMap;
@@ -904,7 +901,6 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
         rw_warm_segments: super::split::balanced_dual_rw(6),
         rw_demand_segments: 0,
         pre_detach: None,
-        vmm_in_flight: false,
     };
     let rw_start = shell.pool.rw_start_index();
     for (i, &seg) in all_ro.iter().take(2).enumerate() {
@@ -949,7 +945,7 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
     });
     let _ = shell.pool.next();
 
-    // 1. `plan_map_free` leaves live `ro_held`/`rw_held`/`free_held` untouched while in flight.
+    // 1. `plan_map_free` leaves live `ro_held`/`rw_held`/`free_held` untouched until commit.
     let (requested, plan) = shell
         .plan_map_free(Subregion::Mutable, 1)
         .unwrap()
@@ -962,7 +958,6 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
             ..
         } if parked_indices.len() == 1
     ));
-    assert!(shell.vmm_in_flight);
     assert_eq!(
         (
             shell.pool.ro_held(),
@@ -972,17 +967,12 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
         (2, 1, 2),
         "live mapped extents must not advance before out-of-lock VMM map_parked_indices finishes"
     );
-    assert!(
-        shell.plan_map_free(Subregion::Immutable, 1).is_err(),
-        "overlapping VMM operation must be refused while vmm_in_flight"
-    );
 
-    // Commit advances `rw_held` 1 -> 2 and clears `vmm_in_flight`.
+    // Commit advances `rw_held` 1 -> 2.
     let committed = shell
         .commit_map_free(Subregion::Mutable, requested, &plan)
         .unwrap();
     assert_eq!(committed, 1);
-    assert!(!shell.vmm_in_flight);
     assert_eq!(
         (
             shell.pool.ro_held(),
@@ -993,7 +983,8 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
     );
 
     // 2. `BeginRetire(Migrate(RoToRw))` -> drained -> `plan_complete_retire` keeps `pending()`
-    //    and pre-remap extents intact until `commit_complete_retire`.
+    //    and pre-remap extents intact until `commit_complete_retire`, while `DualPool::pending()`
+    //    alone rejects any overlapping `BeginRetire`.
     shell.pool.take(DualPoolInput::BeginRetire {
         kind: RetireKind::Migrate(MigrateDir::RoToRw),
         count: 1,
@@ -1006,17 +997,33 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
 
     let op = shell.plan_complete_retire().unwrap();
     assert!(matches!(op, DualPoolOutput::MoveRange { count: 1, .. }));
-    assert!(shell.vmm_in_flight);
     assert!(
         shell.pool.pending().is_some(),
         "pending retire must stay active while out-of-lock move_segments_range executes"
+    );
+    shell.pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Park(Subregion::Mutable),
+        count: 1,
+    });
+    assert!(
+        matches!(shell.pool.next(), Some(DualPoolOutput::Refused { .. })),
+        "DualPool::pending() alone must block overlapping BeginRetire"
     );
     assert_eq!((shell.pool.ro_held(), shell.pool.rw_held()), (2, 2));
 
     let (ro, rw) = shell.commit_complete_retire().unwrap();
     assert_eq!((ro, rw), (1, 3));
-    assert!(!shell.vmm_in_flight);
     assert!(shell.pool.pending().is_none());
+
+    // 3. `Arena::vmm_gate()` returns a shared per-rank mutex that serializes concurrent VMM ops
+    //    outside `Mutex<KvStorage>`.
+    let arena = Arena::meta(4, 1 << 20, 0, ArenaProtection::default()).unwrap();
+    let gate_a = arena.vmm_gate();
+    let gate_b = arena.vmm_gate();
+    let guard = gate_a.lock().unwrap();
+    assert!(gate_b.try_lock().is_err());
+    drop(guard);
+    assert!(gate_b.try_lock().is_ok());
 }
 
 /// Regression for MNNVL `E02`/`E04`/`E06` 60s `split.rs:498` self-deadlock:

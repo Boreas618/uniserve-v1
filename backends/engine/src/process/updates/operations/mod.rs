@@ -28,7 +28,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::executor::messages::{DataOperation, OperatedReply, RankOperation, RankReports};
+use crate::executor::messages::{
+    DataOperation, MainProcessResponseError, OperatedReply, RankOperation, RankReports,
+};
 use crate::executor::upstream::Operate;
 use crate::process::topology::binding::WeightsUpdated;
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -530,7 +532,14 @@ pub(crate) fn operator(
             (&nvtx_ranges, &kernel_records, probing.as_deref()),
             operation,
         )
-        .map_err(|error| format!("{error:#}"))
+        .map_err(|error| {
+            let message = format!("{error:#}");
+            if crate::error::has_partial_unmap(&error) {
+                MainProcessResponseError::fatal(message)
+            } else {
+                MainProcessResponseError::non_fatal(message)
+            }
+        })
     })
 }
 

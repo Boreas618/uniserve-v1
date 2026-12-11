@@ -43,10 +43,6 @@ pub(super) struct DualShell {
     /// Whole cloned [`DualPool`] and metadata saved right before `detach_release_subregion`, used
     /// only if its [`SplitRelease::run`] fails mid-way and triggers [`Arena::reconcile_released`].
     pub(super) pre_detach: Option<(DualPool, HashMap<u64, HandleMeta>)>,
-    /// True while a two-phase out-of-lock VMM operation (`MapFree`, `MoveRange`, or `ParkRange`)
-    /// is executing outside `Mutex<KvStorage>`, preventing overlapping mutation of `self.pool`
-    /// before the physical VMM call commits or rolls back.
-    pub(super) vmm_in_flight: bool,
 }
 
 impl DualShell {
@@ -349,23 +345,16 @@ impl DualShell {
         }
         self.pool = pool;
         self.meta = meta;
-        self.vmm_in_flight = false;
     }
 
     /// Previews a `DualPoolInput::MapFree` transition on a cloned [`DualPool`] without advancing
     /// `self.pool`'s live mapped extents, returning `(requested, DualPoolOutput::MapFree { .. })`
-    /// and marking `vmm_in_flight = true` while the physical VMM remap executes outside
-    /// `Mutex<KvStorage>`.
+    /// while callers hold `Arena::vmm_gate` across the out-of-lock physical VMM remap.
     pub(super) fn plan_map_free(
         &mut self,
         target: Subregion,
         count: u32,
     ) -> Result<Option<(usize, DualPoolOutput)>> {
-        if self.vmm_in_flight {
-            return Err(Error::State(
-                "another dual-arena VMM operation is already in flight",
-            ));
-        }
         let req = (count as usize).min(self.pool.free_held());
         if req == 0 {
             return Ok(None);
@@ -373,10 +362,7 @@ impl DualShell {
         let mut preview = self.pool.clone();
         preview.take(DualPoolInput::MapFree { target, count: req });
         match preview.next() {
-            Some(output @ DualPoolOutput::MapFree { .. }) => {
-                self.vmm_in_flight = true;
-                Ok(Some((req, output)))
-            }
+            Some(output @ DualPoolOutput::MapFree { .. }) => Ok(Some((req, output))),
             Some(DualPoolOutput::Refused { rule }) => Err(Error::Invalid(format!(
                 "DualPool refused MapFree({target:?}, {req}): {rule:?}"
             ))),
@@ -394,7 +380,6 @@ impl DualShell {
         requested: usize,
         planned: &DualPoolOutput,
     ) -> Result<u32> {
-        self.vmm_in_flight = false;
         let DualPoolOutput::MapFree {
             dst_start: expected_dst,
             parked_indices: expected_parked,
@@ -436,36 +421,26 @@ impl DualShell {
 
     /// Previews `DualPoolInput::CompleteRetire` on a cloned [`DualPool`] without advancing live
     /// `self.pool` (keeping `pending().is_some()` and pre-remap extents intact while physical VMM
-    /// unmap/remap runs outside `Mutex<KvStorage>`).
+    /// unmap/remap runs under `Arena::vmm_gate` outside `Mutex<KvStorage>`).
     pub(super) fn plan_complete_retire(&mut self) -> Result<DualPoolOutput> {
-        if self.vmm_in_flight {
-            return Err(Error::State(
-                "another dual-arena VMM operation is already in flight",
-            ));
-        }
         let mut preview = self.pool.clone();
         preview.take(DualPoolInput::CompleteRetire);
-        let op = match preview.next() {
-            Some(op @ (DualPoolOutput::MoveRange { .. } | DualPoolOutput::ParkRange { .. })) => op,
-            Some(DualPoolOutput::Refused { rule }) => {
-                return Err(Error::Invalid(format!(
-                    "DualPool refused CompleteRetire: {rule:?}"
-                )));
+        match preview.next() {
+            Some(op @ (DualPoolOutput::MoveRange { .. } | DualPoolOutput::ParkRange { .. })) => {
+                Ok(op)
             }
-            other => {
-                return Err(Error::Invariant(format!(
-                    "unexpected DualPool output for CompleteRetire: {other:?}"
-                )));
-            }
-        };
-        self.vmm_in_flight = true;
-        Ok(op)
+            Some(DualPoolOutput::Refused { rule }) => Err(Error::Invalid(format!(
+                "DualPool refused CompleteRetire: {rule:?}"
+            ))),
+            other => Err(Error::Invariant(format!(
+                "unexpected DualPool output for CompleteRetire: {other:?}"
+            ))),
+        }
     }
 
     /// Commits `DualPoolInput::CompleteRetire` onto live `self.pool` after the physical VMM range
     /// move/park succeeded outside `Mutex<KvStorage>`.
     pub(super) fn commit_complete_retire(&mut self) -> Result<(u32, u32)> {
-        self.vmm_in_flight = false;
         self.pool.take(DualPoolInput::CompleteRetire);
         match self.pool.next() {
             Some(DualPoolOutput::MoveRange { .. } | DualPoolOutput::ParkRange { .. }) => {}
@@ -629,19 +604,6 @@ impl Arena {
         Ok(mapped)
     }
 
-    /// Clears `vmm_in_flight` if out-of-lock `MapFree` failed outside `Mutex<KvStorage>`, leaving
-    /// [`DualPool`] unchanged at its pre-map state.
-    pub(crate) fn cancel_map_free(&mut self) {
-        if let Some(dual) = self
-            .device
-            .as_mut()
-            .and_then(|d| d.segments.as_mut())
-            .and_then(|s| s.dual.as_mut())
-        {
-            dual.vmm_in_flight = false;
-        }
-    }
-
     /// Atomically transfers ownership of every peer-owned handle currently mapped inside
     /// `target` to `target` via [`DualPoolInput::Rehome`], driving `peer_borrowed(peer)` to
     /// `0` without moving any slot or VMM mapping. Returns the number of handles rehomed.
@@ -657,11 +619,6 @@ impl Arena {
             .dual
             .as_mut()
             .ok_or(Error::State("dual pool missing"))?;
-        if dual.vmm_in_flight {
-            return Err(Error::State(
-                "another dual-arena VMM operation is already in flight",
-            ));
-        }
         dual.pool.take(DualPoolInput::Rehome { target });
         let rehomed = match dual.pool.next() {
             Some(DualPoolOutput::Rehomed { count, .. }) => count as u32,
@@ -714,11 +671,6 @@ impl Arena {
             .dual
             .as_mut()
             .ok_or(Error::State("dual pool missing"))?;
-        if dual.vmm_in_flight {
-            return Err(Error::State(
-                "another dual-arena VMM operation is already in flight",
-            ));
-        }
         dual.pool.take(DualPoolInput::BeginRetire {
             kind: RetireKind::Park(sub),
             count: count as usize,
@@ -767,11 +719,6 @@ impl Arena {
             .dual
             .as_mut()
             .ok_or(Error::State("dual pool missing"))?;
-        if dual.vmm_in_flight {
-            return Err(Error::State(
-                "another dual-arena VMM operation is already in flight",
-            ));
-        }
         dual.pool.take(DualPoolInput::BeginRetire {
             kind: RetireKind::Migrate(direction),
             count: count as usize,
@@ -923,7 +870,9 @@ impl Arena {
     pub(crate) fn complete_dual_retire(&mut self) -> Result<(u32, u32)> {
         let (storage, op) = self.prepare_complete_dual_retire()?;
         if let Err(error) = storage.apply_dual_pool_output(&op) {
-            self.cancel_dual_retire();
+            if !error.is_partial_unmap() {
+                self.cancel_dual_retire();
+            }
             return Err(error);
         }
         self.commit_dual_retire()
@@ -936,12 +885,10 @@ impl Arena {
             .as_mut()
             .and_then(|d| d.segments.as_mut())
             .and_then(|s| s.dual.as_mut())
+            && dual.pool.pending().is_some()
         {
-            dual.vmm_in_flight = false;
-            if dual.pool.pending().is_some() {
-                dual.pool.take(DualPoolInput::CancelRetire);
-                let _ = dual.pool.next();
-            }
+            dual.pool.take(DualPoolInput::CancelRetire);
+            let _ = dual.pool.next();
         }
         self.sync_extents();
     }

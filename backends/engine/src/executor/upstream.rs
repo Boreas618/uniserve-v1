@@ -11,19 +11,21 @@ use service::{Connection, lock};
 use storage::runtime::{Completion, GroupId, Request};
 
 use super::messages::{
-    self, DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply,
-    PeerReclaim, ToPeer,
+    self, DataOperation, FromPeer, MainProcessRequest, MainProcessResponse,
+    MainProcessResponseError, OperatedReply, PeerReclaim, ToPeer,
 };
 use super::peers::Liveness;
 use super::route::Route;
 use crate::worker::completion::{Status, Submission};
 use crate::worker::{Error, Result};
 
-/// What a peer runs a data plane's operation with: its typed [`OperatedReply`], or its failure in
-/// words. It runs on the peer's operations thread, one operation at a time, and [`Upstream`]
-/// frames the reply directly into [`MainProcessResponse::Operated`].
-pub(crate) type Operate =
-    Box<dyn FnMut(DataOperation) -> std::result::Result<OperatedReply, String> + Send>;
+/// What a peer runs a data plane's operation with: its typed [`OperatedReply`], or a structured
+/// [`MainProcessResponseError`] (preserving `fatal` across the wire). It runs on the peer's
+/// operations thread, one operation at a time, and [`Upstream`] frames the reply directly into
+/// [`MainProcessResponse::Operated`] or [`MainProcessResponse::Error`].
+pub(crate) type Operate = Box<
+    dyn FnMut(DataOperation) -> std::result::Result<OperatedReply, MainProcessResponseError> + Send,
+>;
 
 /// Out-of-band rendezvous hooks invoked directly on [`Upstream`]'s link thread so generation
 /// prepare cancellations and link disconnects wake blocked peer waiters immediately without
@@ -95,7 +97,11 @@ impl Upstream {
             channel,
             route,
             liveness,
-            Box::new(|_| Err("this peer runs no operation".to_owned())),
+            Box::new(|_| {
+                Err(MainProcessResponseError::non_fatal(
+                    "this peer runs no operation",
+                ))
+            }),
             PeerCancelHooks::default(),
         )
     }
@@ -191,7 +197,7 @@ impl Upstream {
                     for (id, operation) in operating {
                         let response = match operate(operation) {
                             Ok(reply) => MainProcessResponse::Operated { reply },
-                            Err(reason) => MainProcessResponse::failed(reason, &[], 0),
+                            Err(error) => MainProcessResponse::failed_error(error, &[], 0),
                         };
                         if responses.send(FromPeer { id, response }).is_err() {
                             return;
@@ -1250,7 +1256,12 @@ mod tests {
                     DataOperation::AwaitModules { generation } => {
                         Ok(OperatedReply::Bool(generation % 2 == 1))
                     }
-                    _ => Err("this peer refuses the operation".to_owned()),
+                    DataOperation::GrowStepPages => Err(MainProcessResponseError::fatal(
+                        "partial VMM unmap divergence on peer",
+                    )),
+                    _ => Err(MainProcessResponseError::non_fatal(
+                        "this peer refuses the operation",
+                    )),
                 }
             });
             let upstream = Upstream::serve(
@@ -1274,6 +1285,7 @@ mod tests {
             DataOperation::Sleep,
             DataOperation::AwaitModules { generation: 1 },
             DataOperation::AwaitModules { generation: 2 },
+            DataOperation::GrowStepPages,
         ];
         let responses: Vec<PendingResponse> = sent
             .iter()
@@ -1284,21 +1296,22 @@ mod tests {
             })
             .collect();
 
-        // Each reply comes back under its own request, a refusal as the operation's error.
-        let replies: Vec<std::result::Result<OperatedReply, String>> = responses
+        // Each reply comes back under its own request, preserving fatal vs non-fatal errors.
+        let results: Vec<Result<OperatedReply>> = responses
             .iter()
-            .map(|response| operated(1, response).map_err(|error| error.to_string()))
+            .map(|response| operated(1, response))
             .collect();
-        assert_eq!(replies[0], Ok(OperatedReply::Bool(true)));
+        assert_eq!(results[0].as_ref().unwrap(), &OperatedReply::Bool(true));
+        let non_fatal = results[1].as_ref().unwrap_err();
+        assert!(non_fatal.to_string().contains("refuses"), "{non_fatal}");
+        assert!(!non_fatal.is_partial_unmap());
+        assert_eq!(results[2].as_ref().unwrap(), &OperatedReply::Bool(true));
+        assert_eq!(results[3].as_ref().unwrap(), &OperatedReply::Bool(false));
+        let fatal = results[4].as_ref().unwrap_err();
         assert!(
-            replies[1]
-                .as_ref()
-                .is_err_and(|error| error.contains("refuses")),
-            "{:?}",
-            replies[1]
+            fatal.is_partial_unmap(),
+            "fatal peer error must propagate as Error::Fatal / is_partial_unmap: {fatal}"
         );
-        assert_eq!(replies[2], Ok(OperatedReply::Bool(true)));
-        assert_eq!(replies[3], Ok(OperatedReply::Bool(false)));
         assert_eq!(*lock(&operated_log), sent);
 
         remote.close();
@@ -1478,7 +1491,9 @@ mod tests {
             let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
             let operate: Operate = Box::new(|op| match op {
                 DataOperation::ReportReclaimed { .. } => Ok(OperatedReply::Unit),
-                other => Err(format!("unexpected op {other:?}")),
+                other => Err(MainProcessResponseError::non_fatal(format!(
+                    "unexpected op {other:?}"
+                ))),
             });
             Upstream::serve(
                 channel,

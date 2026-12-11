@@ -92,10 +92,8 @@ pub use memory::pinned::{PinnedBuffer, warm_pinned};
 pub use memory::pool::{Budget, PoolKind};
 pub use memory::private;
 pub use memory::vmm::{
-    DualMapAbort, DualMapParkedOutcome, DualMapParkedPlan, DualMapReservation, DualMappedBatch,
-    DualMapping, DualMoveOutcome, DualMovePlan, DualParkCommit, DualUnmapOutcome, DualUnmapPlan,
-    DualView, HandleType, PhysicalAllocation, Protection, ReleasedSegments, SegmentKind,
-    ShareableHandle, created_bytes,
+    DualMapping, DualParkCommit, DualView, HandleType, PhysicalAllocation, Protection,
+    ReleasedSegments, SegmentKind, ShareableHandle, created_bytes,
 };
 pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{

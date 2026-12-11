@@ -1679,3 +1679,230 @@ fn ask_resizes_queries_peer_mapped_step_slots_grows_remote_group_and_caps_slots(
     drop(head);
     drop(server);
 }
+
+/// Regression for `#2156` Item 3: `epoch::promote(..., readied = false)` (rollback / standby
+/// promotion) MUST pre-map trailing step pages via `DataOperation::GrowStepPages` on the control
+/// thread BEFORE sending `Resize` and `Resume` even when `mapped_step_slots` is non-zero but
+/// partial, and MUST fail promotion without resuming if `GrowStepPages` returns a non-quota error.
+#[test]
+fn promote_unready_premaps_step_pages_on_control_thread_before_resuming_and_fails_on_error() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, MainProcessResponseError,
+        OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::topology::binding::{Target, WeightBinding};
+    use crate::scheduler::Message;
+    use crate::storage::client::StorageClient;
+    use storage::runtime::{self, Class, Group, GroupId, Medium, Open, Region};
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    const G_REMOTE: GroupId = GroupId(0);
+    const SEGMENT_UNITS: u32 = 8;
+
+    let server = StorageServer::start();
+    let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
+        .expect("head");
+    let open = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: 1024,
+                part_bytes: 1024,
+                reserved: 1,
+                units: SEGMENT_UNITS - 1,
+                limit: SEGMENT_UNITS,
+                segments: vec![(
+                    storage::Segment {
+                        epoch: 1,
+                        ordinal: 0,
+                    },
+                    0,
+                    SEGMENT_UNITS,
+                )],
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 1,
+                units: 64,
+                limit: 65,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0; 32],
+            encoding: [0; 32],
+            context: None,
+            pages: Vec::new(),
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: G_REMOTE,
+            memory: "node-b/0".to_owned(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![G_REMOTE]],
+    };
+    let _pairs = head.open(open).expect("open session");
+    let (_, opened) = head.session().expect("session");
+    let slots_num = opened.regions[1].0;
+
+    let peer_slots = Arc::new(AtomicU32::new(8));
+    let fail_grow = Arc::new(AtomicBool::new(false));
+    let grow_calls = Arc::new(AtomicUsize::new(0));
+    let op_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    let peer_slots_bg = Arc::clone(&peer_slots);
+    let fail_grow_bg = Arc::clone(&fail_grow);
+    let grow_calls_bg = Arc::clone(&grow_calls);
+    let op_order_bg = Arc::clone(&op_order);
+
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let response = match operation {
+                        DataOperation::RestoreGraphs => {
+                            op_order_bg.lock().unwrap().push("restore");
+                            MainProcessResponse::Operated {
+                                reply: OperatedReply::Unit,
+                            }
+                        }
+                        DataOperation::ReserveServing => {
+                            op_order_bg.lock().unwrap().push("reserve");
+                            MainProcessResponse::Operated {
+                                reply: OperatedReply::Unit,
+                            }
+                        }
+                        DataOperation::GrowStepPages => {
+                            op_order_bg.lock().unwrap().push("grow_step_pages");
+                            grow_calls_bg.fetch_add(1, Ordering::AcqRel);
+                            if fail_grow_bg.load(Ordering::Acquire) {
+                                MainProcessResponse::failed_error(
+                                    MainProcessResponseError::non_fatal(
+                                        "simulated driver failure mapping step pages",
+                                    ),
+                                    &[],
+                                    0,
+                                )
+                            } else {
+                                peer_slots_bg.store(24, Ordering::Release);
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Count(2),
+                                }
+                            }
+                        }
+                        DataOperation::MappedStepSlots { .. } => {
+                            op_order_bg.lock().unwrap().push("mapped_step_slots");
+                            MainProcessResponse::Operated {
+                                reply: OperatedReply::Count(peer_slots_bg.load(Ordering::Acquire)),
+                            }
+                        }
+                        DataOperation::DualPoolUnits { .. } => MainProcessResponse::Operated {
+                            reply: OperatedReply::DualPool(None),
+                        },
+                        other => panic!("unexpected peer operation: {other:?}"),
+                    };
+                    channel.deliver(&FromPeer { id, response }).unwrap();
+                }
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            }
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let config = testkit::serving::launch().engine_config;
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![G_REMOTE], Arc::clone(&remote))],
+    );
+
+    // Pass 1: `readied = false` with partial step pages (`8 < 64`) MUST run `GrowStepPages` on
+    // the control thread BEFORE querying `MappedStepSlots`, sending `Resize(slots, 24)`, and
+    // sending `Resume`.
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let resized_slots = Arc::new(Mutex::new(None::<u32>));
+    let saw_resume = Arc::new(AtomicBool::new(false));
+    let resized_slots_bg = Arc::clone(&resized_slots);
+    let saw_resume_bg = Arc::clone(&saw_resume);
+    let sched = std::thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                Message::Resize(region, units, reply) => {
+                    if region == slots_num {
+                        *resized_slots_bg.lock().unwrap() = Some(units);
+                    }
+                    let _ = reply.send(units);
+                }
+                Message::Resume => {
+                    saw_resume_bg.store(true, Ordering::Release);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    super::promote(std::slice::from_ref(&tx), Some(&head), &binding, false)
+        .expect("promote with readied=false succeeds");
+    drop(tx);
+    sched.join().unwrap();
+
+    assert_eq!(grow_calls.load(Ordering::Acquire), 1);
+    assert_eq!(*resized_slots.lock().unwrap(), Some(24));
+    assert!(saw_resume.load(Ordering::Acquire));
+    assert_eq!(
+        *op_order.lock().unwrap(),
+        vec!["restore", "reserve", "grow_step_pages", "mapped_step_slots"]
+    );
+
+    // Pass 2: non-quota failure in `GrowStepPages` fails `promote` BEFORE sending `Resume`.
+    fail_grow.store(true, Ordering::Release);
+    let (tx2, rx2) = crossbeam_channel::unbounded();
+    let err = super::promote(std::slice::from_ref(&tx2), Some(&head), &binding, false)
+        .expect_err("non-quota step-page mapping error must fail promote");
+    assert!(
+        format!("{err:#}").contains("pre-mapping the promoted engine's step pages"),
+        "{err:#}"
+    );
+    assert!(
+        rx2.try_recv().is_err(),
+        "failed promote must never send Resize or Resume"
+    );
+
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+    drop(head);
+    drop(server);
+}
