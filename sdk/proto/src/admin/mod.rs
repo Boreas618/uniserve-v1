@@ -11,7 +11,7 @@
 //! - [`ManagedProcess`]: an engine process as its `process` events state it.
 //! - [`ServingState`]: a replica's engine state, as the `hlse_replica_state` gauge and the
 //!   `log` events of source `engine` name it.
-//! - [`EpochState`], [`NodeUsage`]: an epoch's state and a node's storage, which the sampled
+//! - [`EpochStatus`], [`NodeUsage`]: an epoch's state and a node's storage, which the sampled
 //!   gauges state.
 
 mod config;
@@ -19,11 +19,10 @@ mod state;
 mod update;
 
 pub use config::{
-    EpochState, EpochStatus, Gpu, GpuMemory, GpuUuid, InFlight, ManagedProcess, NodeUsage,
-    ProcessState,
+    EpochStatus, Gpu, GpuMemory, GpuUuid, InFlight, ManagedProcess, NodeUsage, ProcessState,
 };
 pub use state::ServingState;
 pub use update::{
-    ChangeForm, EngineCounts, EpochSwitchReport, Failure, FailureKind, Phase, Rates,
-    ReplicaReading, StepTime, Throttles, TrialReport, Unavailable, UpdateReport,
+    ChangeForm, EngineCounts, EpochSwitchReport, Failure, FailureKind, Rates, ReplicaReading,
+    Stage, StepTime, Throttles, TrialReport, Unavailable, UpdateReport,
 };

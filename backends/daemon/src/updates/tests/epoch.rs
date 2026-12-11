@@ -51,8 +51,8 @@ fn an_epoch_update_moves_a_deployment_to_another_host_and_retires_the_old_host()
     assert!(deployment.updater.commit().is_some());
     deployment.run();
     assert_eq!(deployment.stopped(), vec![Some(PREVIOUS)]);
-    assert_eq!(deployment.record(TARGET).status, EpochState::Serving);
-    assert_eq!(deployment.record(SERVING).status, EpochState::Released);
+    assert_eq!(deployment.record(TARGET).status, CoreEpochStatus::Serving);
+    assert_eq!(deployment.record(SERVING).status, CoreEpochStatus::Released);
 
     let retired: Vec<_> = deployment
         .engines
@@ -305,10 +305,10 @@ fn an_epoch_update_moves_one_replica_and_the_other_serves_on() {
     assert!(deployment.updater.commit().is_some());
     deployment.run();
     assert_eq!(deployment.stopped(), vec![Some(PREVIOUS)]);
-    assert_eq!(deployment.record(TARGET).status, EpochState::Serving);
+    assert_eq!(deployment.record(TARGET).status, CoreEpochStatus::Serving);
     assert_eq!(
         deployment.record(SERVING).status,
-        EpochState::Serving,
+        CoreEpochStatus::Serving,
         "an epoch another replica still serves stays serving"
     );
     let claims = deployment.engines.claims();
@@ -573,11 +573,11 @@ fn requests_go_to_the_target_from_its_first_serving() {
 
     assert_eq!(*deployment.epochs.served().borrow(), TARGET);
     assert!(deployment.engines.received(PREVIOUS).is_empty());
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
 
     deployment.release(SPAWNED_PEER);
     assert_eq!(names(&deployment.engines.received(PREVIOUS)), ["drain"]);
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Trial)));
 }
 
 /// A node that refuses the spawn or the claim abandons the update: the
@@ -593,7 +593,7 @@ fn a_refused_spawn_or_claim_abandons_the_update() {
     assert_eq!(deployment.status()["phase"], "abandoned");
     assert_eq!(deployment.status()["failure"]["kind"], "spawn_failed");
     assert!(deployment.engines.received(PREVIOUS).is_empty());
-    assert_eq!(deployment.record(TARGET).status, EpochState::Released);
+    assert_eq!(deployment.record(TARGET).status, CoreEpochStatus::Released);
 
     let mut deployment = Deployment::new(Refusals {
         claim: Some("the Storage Server refused".to_owned()),
@@ -745,7 +745,7 @@ fn a_rollback_while_switching_promotes_the_previous_epoch_before_the_target_drai
     deployment.engines.engine(PREVIOUS).withhold();
     let update = deployment.epoch(1, LONG);
     deployment.apply(update);
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
     deployment.entered();
 
     // Rollback takes effect immediately while PREVIOUS is still withholding its drain reply:
@@ -766,7 +766,7 @@ fn a_rollback_while_switching_promotes_the_previous_epoch_before_the_target_drai
     );
     assert_eq!(names(&deployment.engines.received(SPAWNED)), ["promote"]);
     assert_eq!(*deployment.epochs.served().borrow(), TARGET);
-    assert_eq!(deployment.record(TARGET).status, EpochState::Released);
+    assert_eq!(deployment.record(TARGET).status, CoreEpochStatus::Released);
 
     // Releasing PREVIOUS's withheld reports (`Drained`, `Serving`) returns traffic to SERVING,
     // drains and stops SPAWNED, and retires TARGET without ever entering `trial`.
@@ -783,7 +783,7 @@ fn a_rollback_while_switching_promotes_the_previous_epoch_before_the_target_drai
     );
     assert_eq!(deployment.entered(), ["switching", "rolled_back"]);
     assert_eq!(deployment.engines.stops(), vec![Some(SPAWNED)]);
-    assert_eq!(deployment.record(TARGET).status, EpochState::Released);
+    assert_eq!(deployment.record(TARGET).status, CoreEpochStatus::Released);
     // The target's storage is retired on the node that keeps the previous epoch.
     let retiring = deployment
         .engines
@@ -871,7 +871,7 @@ fn a_trial_publishes_its_readings_from_the_switchs_end_and_the_status_keeps_them
     deployment.engines.start_spawned(BUILD);
     deployment.engines.engine(SPAWNED).withhold();
     deployment.run();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
 
     // The target's first batches, while the serving epoch still steps.
     observer.record(TARGET, 0, &steps(29_744, 3));
@@ -884,7 +884,7 @@ fn a_trial_publishes_its_readings_from_the_switchs_end_and_the_status_keeps_them
     assert!(deployment.updater.sample_trial(1, (0, 0)).is_none());
 
     deployment.release(SPAWNED);
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Trial)));
     std::thread::sleep(Duration::from_millis(2));
     assert!(
         deployment
@@ -982,7 +982,7 @@ fn a_target_lost_on_trial_starts_only_the_previous_epoch_again() {
 
     deployment.engines.exit(HOST, SPAWNED, "signal: 9");
     deployment.run();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
     deployment.relaunch(PREVIOUS, Ok(RELAUNCHED));
     assert_eq!(*deployment.epochs.served().borrow(), SERVING);
     deployment.settle();
@@ -1006,7 +1006,7 @@ fn a_target_lost_while_switching_rolls_the_update_back_without_starting_it_again
     deployment.engines.start_spawned(BUILD);
     deployment.engines.engine(SPAWNED).withhold();
     deployment.run();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
 
     deployment.engines.exit(HOST, SPAWNED, "signal: 9");
     deployment.run();
@@ -1085,7 +1085,7 @@ fn a_target_lost_while_switching_starts_again_and_the_switch_goes_on() {
 
     deployment.engines.exit(HOST, SPAWNED, "signal: 9");
     deployment.run();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
     assert_ne!(*deployment.epochs.served().borrow(), TARGET);
 
     deployment.relaunch(SPAWNED, Ok(STARTED));
@@ -1137,7 +1137,7 @@ fn a_serving_engine_whose_regions_the_target_maps_rolls_the_update_back_when_it_
     deployment.engines.engine(PREVIOUS).withhold();
     let update = deployment.epoch(1, LONG);
     deployment.apply(update);
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
 
     let fault = deployment
         .engines
@@ -1173,10 +1173,10 @@ fn a_serving_engine_whose_regions_no_target_maps_leaves_the_update_going_when_it
         .fault("an illegal address");
     deployment.engines.report(PREVIOUS, fault);
     deployment.run();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
 
     deployment.release(PREVIOUS);
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Trial)));
     assert_eq!(*deployment.epochs.served().borrow(), TARGET);
 }
 
@@ -1192,7 +1192,7 @@ fn a_drain_fault_during_cross_layout_switch_rolls_back_immediately_and_unblocks_
     deployment.engines.engine(PREVIOUS).withhold();
     let update = deployment.epoch(1, LONG);
     deployment.apply(update);
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
 
     let drain_fault = proto::process::Report {
         kind: Some(proto::process::report::Kind::Fault(proto::process::Fault {
@@ -1227,7 +1227,7 @@ fn a_drain_fault_during_cross_layout_switch_rolls_back_immediately_and_unblocks_
     // A subsequent update is accepted once the failed switch settles.
     let next = deployment.epoch(2, LONG);
     deployment.apply(next);
-    assert_eq!(deployment.updater.in_flight(), Some((2, Phase::Trial)));
+    assert_eq!(deployment.updater.in_flight(), Some((2, Stage::Trial)));
 }
 
 /// An epoch update on trial commits at its trial's end as a decision does: the target serves on.
@@ -1251,7 +1251,7 @@ fn a_rollback_on_trial_promotes_the_parked_previous_epoch_and_only_a_commit_stop
     let mut rolled_back = Deployment::new(Refusals::default());
     let update = rolled_back.epoch(1, LONG);
     rolled_back.apply(update);
-    assert_eq!(rolled_back.updater.in_flight(), Some((1, Phase::Trial)));
+    assert_eq!(rolled_back.updater.in_flight(), Some((1, Stage::Trial)));
     assert!(rolled_back.engines.stops().is_empty());
 
     // The previous engine is slow to acknowledge its promotion.
@@ -1296,7 +1296,7 @@ fn a_rollback_on_trial_promotes_the_parked_previous_epoch_and_only_a_commit_stop
     let mut committed = Deployment::new(Refusals::default());
     let update = committed.epoch(1, LONG);
     committed.apply(update);
-    assert_eq!(committed.updater.in_flight(), Some((1, Phase::Trial)));
+    assert_eq!(committed.updater.in_flight(), Some((1, Stage::Trial)));
     assert!(committed.engines.stops().is_empty());
     committed.updater.commit().expect("an update is on trial");
     committed.run();
@@ -1316,14 +1316,14 @@ fn a_previous_engine_that_exited_on_trial_is_started_again_for_a_rollback() {
     deployment.apply(update);
     deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
     deployment.run();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Trial)));
 
     deployment
         .updater
         .rollback(decision("worse"))
         .expect("an update is on trial");
     deployment.run();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
     assert_eq!(*deployment.epochs.served().borrow(), TARGET);
     assert_eq!(names(&deployment.engines.received(SPAWNED)), ["promote"]);
 
@@ -1358,7 +1358,7 @@ fn a_serving_engine_lost_during_the_switch_is_not_drained() {
 
     deployment.engines.exit(HOST, PREVIOUS, "signal: 9");
     deployment.release(SPAWNED);
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Trial)));
     assert!(deployment.engines.received(PREVIOUS).is_empty());
 }
 
@@ -1416,7 +1416,7 @@ fn a_rollback_whose_target_stop_is_unproven_ends_once_the_target_is_revoked() {
     let mut deployment = Deployment::new(Refusals::default());
     let update = deployment.epoch(1, LONG);
     deployment.apply(update);
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Trial)));
     deployment.engines.refuse(Refusals {
         stop: Some("host-0: the processes of launch generations [9] did not end".to_owned()),
         ..Refusals::default()
@@ -1429,7 +1429,7 @@ fn a_rollback_whose_target_stop_is_unproven_ends_once_the_target_is_revoked() {
     deployment.run();
     // The rollback promotes the parked previous epoch and stops the target alone.
     assert_eq!(deployment.stopped(), vec![Some(SPAWNED)]);
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
     let revocations = deployment.updater.revocations();
     let launches: Vec<u64> = revocations.iter().map(|revoke| revoke.launch()).collect();
     assert_eq!(launches, [SPAWNED]);
@@ -1537,7 +1537,7 @@ fn a_replica_whose_previous_engine_does_not_start_again_stays_on_its_target() {
     );
     assert_eq!(names(&deployment.engines.received(SPAWNED)), ["promote"]);
     assert!(!deployment.stopped().contains(&Some(SPAWNED)));
-    assert_eq!(deployment.record(TARGET).status, EpochState::Serving);
+    assert_eq!(deployment.record(TARGET).status, CoreEpochStatus::Serving);
     assert!(
         deployment
             .engines
@@ -1584,7 +1584,7 @@ fn a_rollback_for_a_wrong_value_keeps_no_replica_on_a_target() {
     switch.target_layouts = vec![deployment.layout(), deployment.layout()];
     let update = deployment.epoch_over(1, nodes, switch, LONG);
     deployment.apply(update);
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Trial)));
     deployment.engines.exit(HOST, SECOND, "exit status: 0");
     deployment.run();
 
@@ -1630,7 +1630,7 @@ fn a_rollback_for_a_wrong_value_keeps_no_replica_on_a_target() {
         stopped.contains(&Some(SPAWNED)) && stopped.contains(&Some(SPAWNED_PEER)),
         "{stopped:?}"
     );
-    assert_eq!(deployment.record(TARGET).status, EpochState::Released);
+    assert_eq!(deployment.record(TARGET).status, CoreEpochStatus::Released);
 }
 
 /// A relaunch stated started at the launch it replaces is no start: the replica serves nothing,
@@ -1676,7 +1676,7 @@ fn a_stop_without_proof_leaves_the_previous_epochs_storage_held() {
     });
     let update = deployment.epoch(1, LONG);
     deployment.apply(update);
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Trial)));
 
     assert!(deployment.updater.commit().is_some());
     deployment.run();
@@ -1688,7 +1688,7 @@ fn a_stop_without_proof_leaves_the_previous_epochs_storage_held() {
         "a claim retires the unproven epoch: {claims:?}"
     );
     let report = deployment.updater.status().expect("the update ran");
-    assert_eq!(report.phase, Phase::Committed);
+    assert_eq!(report.phase, Stage::Committed);
     let kept = report.storage_kept;
     assert!(
         kept.iter()
@@ -1717,7 +1717,7 @@ fn a_change_waits_for_a_committed_update_in_flight_to_end() {
     ));
 
     deployment.updater.commit().expect("an update is on trial");
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Committed)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Committed)));
     let mut waiting = Box::pin(deployment.updater.committed_ended());
     assert!((&mut waiting).now_or_never().is_none());
 
@@ -1740,7 +1740,7 @@ fn a_committed_update_is_settled_once_it_left_the_flight() {
     assert!((&mut settled).now_or_never().is_none(), "settled on trial");
 
     deployment.updater.commit().expect("an update is on trial");
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Committed)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Committed)));
     assert!(
         (&mut settled).now_or_never().is_none(),
         "settled while its committed phase is in flight"
@@ -1748,7 +1748,7 @@ fn a_committed_update_is_settled_once_it_left_the_flight() {
 
     deployment.engines.run(&deployment.updater, BUILD);
     assert_eq!(deployment.updater.in_flight(), None);
-    assert_eq!(settled.now_or_never(), Some(Some(Phase::Committed)));
+    assert_eq!(settled.now_or_never(), Some(Some(Stage::Committed)));
 }
 
 /// A change an epoch update carries renames the deployment once the update commits: the name
@@ -1873,7 +1873,7 @@ fn an_epoch_update_with_no_target_is_abandoned_at_preparation() {
 }
 
 /// An epoch update whose target takes half of the new requests at first.
-fn part_share(deployment: &mut Deployment) -> Update {
+fn part_share(deployment: &mut Deployment) -> (UpdateSpec, ActivePayload) {
     let nodes = deployment.nodes(1);
     let mut switch = deployment.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
     switch.share = WHOLE / 2;
@@ -1919,7 +1919,7 @@ fn a_commit_makes_a_part_share_whole_and_drains_the_previous_epoch_first() {
 
 /// [`Updater::wait_quiescent`] waits for an abandoned update's cleanup effects (stopping failed
 /// targets and retiring their claims) rather than failing immediately with an in-progress error,
-/// so rollback image re-exec (`execute_previous`) does not race with `Phase::Abandoned`, while
+/// so rollback image re-exec (`execute_previous`) does not race with `Stage::Abandoned`, while
 /// still rejecting a genuinely active update immediately.
 #[tokio::test]
 async fn wait_quiescent_waits_for_abandoned_update_to_clear() {
@@ -1930,7 +1930,7 @@ async fn wait_quiescent_waits_for_abandoned_update_to_clear() {
         .apply(update)
         .expect("no update is in flight");
     deployment.settle();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Preparing)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Preparing)));
     // An active (non-terminal) update fails immediately.
     assert!(
         deployment
@@ -1940,11 +1940,11 @@ async fn wait_quiescent_waits_for_abandoned_update_to_clear() {
             .is_err()
     );
 
-    // Target exits during prepare -> enters Phase::Abandoned with cleanup effects pending until
+    // Target exits during prepare -> enters Stage::Abandoned with cleanup effects pending until
     // `deployment.run()` drives them to completion.
     deployment.engines.exit(HOST, SPAWNED, "signal: 9");
     deployment.updater.advance();
-    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Abandoned)));
+    assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Abandoned)));
     // Waiting on an abandoned update blocks for cleanup instead of failing immediately.
     let pending = tokio::time::timeout(
         Duration::from_millis(50),

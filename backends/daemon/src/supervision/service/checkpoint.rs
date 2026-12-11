@@ -30,20 +30,11 @@ pub(crate) enum ServiceSnapshot {
         members: Vec<MemberSnapshot>,
         /// The deployment's nodes (`proto::process::Node`, encoded).
         nodes: Vec<Vec<u8>>,
-        /// Each pending stop: its asker and request, its reply so far (encoded) and the members
-        /// that have not replied.
-        stops: Vec<(Asker, u64, Vec<u8>, Vec<u32>)>,
-        /// The pending stops this node has not replied to yet, by asker and request: their
-        /// processes are ending in the supervisor's snapshot.
-        #[serde(default)]
-        stopping: Vec<(Asker, u64)>,
+        /// Each pending stop: its asker, request id, and full [`PendingStop`] state.
+        stops: Vec<(Asker, u64, PendingStop)>,
         /// The launches of the nodes the leader lost ([`InDoubt`]).
         #[serde(default)]
         in_doubt: Vec<InDoubt>,
-        /// What each pending stop names and the leases of lost nodes it awaits, by asker and
-        /// request ([`PendingStop`]).
-        #[serde(default)]
-        stop_leases: Vec<StopLeaseSnapshot>,
         /// The lease the members that join from now on run their processes under; the next
         /// image grants its own (`Daemon::restore`), and a failed exec goes on with this one.
         #[serde(default = "super::super::lease::default_node_lease")]
@@ -62,18 +53,6 @@ pub(crate) enum ServiceSnapshot {
         lease: Option<Lease>,
         local: Box<LocalSnapshot>,
     },
-}
-
-/// What a pending stop names and the leases of lost nodes it awaits, beside its reply in the
-/// leader's snapshot.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct StopLeaseSnapshot {
-    asker: Asker,
-    request: u64,
-    group: String,
-    generation: Option<u64>,
-    until: Option<u64>,
-    fenced: Vec<u64>,
 }
 
 impl ServiceSnapshot {
@@ -284,32 +263,9 @@ impl LeaderService {
             next_connection,
             members: member_snaps,
             nodes: nodes.iter().map(prost::Message::encode_to_vec).collect(),
-            stopping: stops
-                .iter()
-                .filter(|(_, pending)| !pending.here)
-                .map(|(key, _)| *key)
-                .collect(),
-            stop_leases: stops
-                .iter()
-                .map(|((asker, request), pending)| StopLeaseSnapshot {
-                    asker: *asker,
-                    request: *request,
-                    group: pending.group.clone(),
-                    generation: pending.generation,
-                    until: pending.until,
-                    fenced: pending.fenced.clone(),
-                })
-                .collect(),
             stops: stops
                 .into_iter()
-                .map(|((asker, request), pending)| {
-                    (
-                        asker,
-                        request,
-                        pending.reply.encode_to_vec(),
-                        pending.awaiting,
-                    )
-                })
+                .map(|((asker, request), pending)| (asker, request, pending))
                 .collect(),
             in_doubt,
             node_lease,
@@ -397,9 +353,7 @@ pub(crate) fn restore(
             members,
             nodes,
             stops,
-            stopping,
             in_doubt,
-            stop_leases,
             node_lease,
             local,
         } => {
@@ -512,26 +466,10 @@ pub(crate) fn restore(
                     node.storage_tcp.clone_from(tcp);
                 }
             }
-            let stops = stops
+            let stops: HashMap<(Asker, u64), PendingStop> = stops
                 .into_iter()
-                .map(|(asker, request, reply, awaiting)| {
-                    let lease = stop_leases
-                        .iter()
-                        .find(|lease| (lease.asker, lease.request) == (asker, request));
-                    Ok((
-                        (asker, request),
-                        PendingStop {
-                            reply: Reply::decode(reply.as_slice())?,
-                            here: !stopping.contains(&(asker, request)),
-                            awaiting,
-                            group: lease.map(|lease| lease.group.clone()).unwrap_or_default(),
-                            generation: lease.and_then(|lease| lease.generation),
-                            until: lease.and_then(|lease| lease.until),
-                            fenced: lease.map(|lease| lease.fenced.clone()).unwrap_or_default(),
-                        },
-                    ))
-                })
-                .collect::<anyhow::Result<HashMap<_, _>>>()?;
+                .map(|(asker, request, pending)| ((asker, request), pending))
+                .collect();
             tracing::info!(
                 connections = adopted.len(),
                 members = adopted_members.len(),
@@ -582,5 +520,40 @@ pub(crate) fn restore(
             tracing::info!("the service goes on from the previous daemon");
             serve_member(local, leader, version, lease, stop)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `PendingStop` serializes directly into `ServiceSnapshot::Leader::stops` (preserving its
+    /// prost `Reply`, awaiting members, and lease fence) without a parallel lease list.
+    #[test]
+    fn pending_stop_roundtrips_directly_through_msgpack() {
+        let stop = PendingStop {
+            reply: Reply {
+                id: 9,
+                error: "member 2 timed out".to_owned(),
+                kind: Some(reply::Kind::Stopped(Stopped { exited: vec![4, 7] })),
+                lost: false,
+            },
+            here: true,
+            awaiting: vec![1, 2],
+            group: "engine".to_owned(),
+            generation: Some(4),
+            until: Some(123_456_789),
+            fenced: vec![4, 5],
+        };
+        let encoded = ::service::msgpack::encode(&stop).expect("PendingStop encodes");
+        let decoded: PendingStop =
+            ::service::msgpack::decode(&encoded).expect("PendingStop decodes");
+        assert_eq!(decoded.reply, stop.reply);
+        assert_eq!(decoded.here, stop.here);
+        assert_eq!(decoded.awaiting, stop.awaiting);
+        assert_eq!(decoded.group, stop.group);
+        assert_eq!(decoded.generation, stop.generation);
+        assert_eq!(decoded.until, stop.until);
+        assert_eq!(decoded.fenced, stop.fenced);
     }
 }

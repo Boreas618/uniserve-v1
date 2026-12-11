@@ -18,19 +18,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use proto::admin::{EpochState, Failure, FailureKind};
+use hlse_core::updater::{EpochStatus as CoreEpochStatus, WHOLE};
+use proto::admin::{EpochStatus, Failure, FailureKind};
 use proto::process::{self, report};
 use serde_json::Value;
 use testkit::process::Refusals;
 
-use crate::epoch::{Epoch, EpochRecord, Epochs};
+use crate::epoch::{Epoch, Epochs};
 use crate::package::trace::Trace;
 use crate::supervision::processes::Processes;
 use crate::test_support::Engines;
 use crate::updates::Updater;
 use crate::updates::observe::Trial;
-use crate::updates::update::{EpochSwitch, Node, Recovery, Update};
-use hlse_core::updater::WHOLE;
+use crate::updates::update::{self, Node};
 
 const SERVING: u64 = 1;
 const TARGET: u64 = 2;
@@ -66,7 +66,7 @@ struct Configuration {
     targets: Vec<Engine>,
     across: bool,
     /// Whether the continuations of the requests a drain migrates recompute their state rather
-    /// than keep it (`EpochSwitch::recompute`); across layouts a drain lends them only when not.
+    /// than keep it (`EpochPlan::recompute`); across layouts a drain lends them only when not.
     recompute: bool,
     /// The thousandths of new requests the targets take at first; below `WHOLE` the operator
     /// may set it whole (`Input::Steer`).
@@ -318,10 +318,11 @@ impl Deployment {
             Epoch::of(crate::test_support::default_config()).expect("the configuration resolves");
         let recorded = epochs.record(
             SERVING,
-            EpochRecord {
-                config: serving.engine.clone(),
+            EpochStatus {
+                epoch: SERVING,
+                engine_config: serving.engine.clone(),
                 previous: None,
-                status: EpochState::Serving,
+                status: CoreEpochStatus::Serving,
                 generation: Some(1),
             },
         );
@@ -348,7 +349,7 @@ impl Deployment {
         let nodes: Vec<Node> = configuration.serving.iter().map(node).collect();
         let update = match configuration.form {
             Form::Retention => None,
-            Form::Program => Some(Update::program(
+            Form::Program => Some(update::program(
                 1,
                 target,
                 recorded,
@@ -358,30 +359,29 @@ impl Deployment {
                 LONG,
             )),
             Form::Recovery => {
-                let record = EpochRecord {
-                    config: target.engine.clone(),
+                let record = EpochStatus {
+                    epoch: TARGET,
+                    engine_config: target.engine.clone(),
                     previous: None,
-                    status: EpochState::Preparing,
+                    status: CoreEpochStatus::Preparing,
                     generation: None,
                 };
-                let recovery = Recovery {
-                    epoch: TARGET,
-                    record,
-                    replicas: RECOVERED
-                        .iter()
-                        .map(|(replica, host, _)| (*replica, (*host).to_owned()))
-                        .collect(),
-                    hosts: vec![HOST.to_owned(), OTHER.to_owned()],
-                };
-                Some(Update::recovery(
+                let replicas = RECOVERED
+                    .iter()
+                    .map(|(replica, host, _)| (*replica, (*host).to_owned()))
+                    .collect();
+                let hosts = vec![HOST.to_owned(), OTHER.to_owned()];
+                Some(update::recovery(
                     1,
                     target,
                     SERVING,
                     "engine".to_owned(),
-                    recovery,
+                    record,
+                    replicas,
+                    hosts,
                 ))
             }
-            Form::Generation => Some(Update::generation(
+            Form::Generation => Some(update::generation(
                 1,
                 target,
                 recorded,
@@ -391,6 +391,7 @@ impl Deployment {
             )),
             Form::Epoch => {
                 let mut record = epochs.get(SERVING).expect("the serving record");
+                record.epoch = TARGET;
                 record.generation = None;
                 let mut target_config = target.engine.clone();
                 if configuration.across {
@@ -424,34 +425,37 @@ impl Deployment {
                         (args, Vec::new())
                     })
                     .collect();
-                let target_layouts = launches
+                let target_layouts: Vec<_> = launches
                     .iter()
                     .map(|(args, _)| args.engine_config.layout())
                     .collect();
-                let switch = EpochSwitch {
-                    epoch: TARGET,
+                let bystanders: Vec<_> = configuration.bystanders.iter().map(node).collect();
+                let relaunch = configuration.relaunch.is_some_and(|(previous, _)| {
+                    configuration
+                        .targets
+                        .iter()
+                        .any(|target| target.launch == previous)
+                });
+                let plan = update::epoch_plan(
+                    &record,
+                    &launches,
+                    &target_layouts,
+                    &bystanders,
+                    (
+                        configuration.recompute,
+                        false,
+                        configuration.share,
+                        relaunch,
+                    ),
+                );
+                Some(update::epoch(
+                    (1, recorded, "engine".to_owned()),
+                    target,
+                    nodes,
+                    LONG,
+                    plan,
                     record,
                     launches,
-                    recompute: configuration.recompute,
-                    complete: false,
-                    share: configuration.share,
-                    relaunch: configuration.relaunch.is_some_and(|(previous, _)| {
-                        configuration
-                            .targets
-                            .iter()
-                            .any(|target| target.launch == previous)
-                    }),
-                    target_layouts,
-                    bystanders: configuration.bystanders.iter().map(node).collect(),
-                };
-                Some(Update::epoch(
-                    1,
-                    target,
-                    recorded,
-                    "engine".to_owned(),
-                    nodes,
-                    switch,
-                    LONG,
                 ))
             }
         };

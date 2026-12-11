@@ -12,13 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use proto::admin::Phase;
+use proto::admin::Stage;
 use proto::checkpoint::Locks;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::bridge::{Bridge, service_unavailable};
-use super::checkpoint::{self, Change, ExecContext, Next, Resumed, StreamSnapshot, Submitted};
+use super::checkpoint::{self, Change, ExecContext, Next, StreamSnapshot, Submitted};
 use super::responses::ActiveStreams;
 use super::status::{self, NodeState};
 use crate::config::{AdminConfig, Config, ServerConfig, Stated};
@@ -85,7 +85,10 @@ pub(crate) struct Deployment {
     pub(crate) token: CancellationToken,
     pub(crate) next: Next,
     pub(crate) commanded: Option<OwnedFd>,
-    pub(crate) previous: Option<checkpoint::Previous>,
+    pub(crate) previous: Option<(
+        crate::supervision::PreviousImage,
+        crate::supervision::Within,
+    )>,
 }
 
 /// What a node serves first.
@@ -316,59 +319,6 @@ pub async fn serve(
     run_with_admin(start, listener, admin, command, first).await
 }
 
-/// Runs a deployment restored across an in-place exec.
-pub(crate) async fn run_resumed(resumed: Resumed, shutdown: CancellationToken) -> Result<()> {
-    let Resumed {
-        config,
-        stated,
-        deployment,
-        revisions,
-        recorder,
-        instance,
-        ready,
-        leader,
-        connections,
-        streams,
-        daemon,
-        listener,
-        admin,
-        command,
-        next,
-        commanded,
-        previous,
-    } = resumed;
-    let token = shutdown.clone();
-    let start = Start {
-        options: config.clone(),
-        deployment,
-        revisions,
-        recorder,
-        instance,
-        ready,
-        connections,
-        shutdown,
-    };
-    let brought = Deployment {
-        config,
-        stated,
-        leader,
-        daemon: Some(daemon),
-        streams,
-        token,
-        next,
-        commanded,
-        previous,
-    };
-    run_with_admin(
-        start,
-        listener,
-        admin,
-        command,
-        First::Serving(Box::new(brought)),
-    )
-    .await
-}
-
 /// Runs a node started with `start` on `listener` and `command`, binding its admin Unix socket in
 /// `start.instance`, and serving `first`.
 #[cfg(test)]
@@ -557,7 +507,7 @@ impl Node {
         *service::lock(&self.serving) = serving;
     }
 
-    pub(crate) fn phases(&self) -> Option<tokio::sync::watch::Receiver<Option<(u64, Phase)>>> {
+    pub(crate) fn phases(&self) -> Option<tokio::sync::watch::Receiver<Option<(u64, Stage)>>> {
         self.live().map(|live| live.leader.update_watch())
     }
 
@@ -1731,7 +1681,7 @@ impl Node {
         let Some((number, phase)) = leader.updater().in_flight() else {
             return Ok(None);
         };
-        if phase.ended() || phase == Phase::Committed {
+        if phase.ended() || phase == Stage::Committed {
             return Ok(None);
         }
         let revisions = Arc::clone(&self.revisions);
@@ -1833,7 +1783,7 @@ impl Node {
         // How the update the change started committed, which the change's end reports.
         let mut followed = None;
         let ended = match applied {
-            Ok(Convergence::Unchanged | Convergence::InPlace) => Ok(()),
+            Ok(Convergence::Unchanged) => Ok(()),
             Ok(Convergence::Update(_)) => {
                 match Self::follow_update(leader, id, &mut phases, held.as_ref()).await {
                     Ok(update) => {
@@ -1931,7 +1881,10 @@ impl Node {
         self: Arc<Self>,
         change: Change,
         commanded: Option<OwnedFd>,
-        previous: Option<checkpoint::Previous>,
+        previous: Option<(
+            crate::supervision::PreviousImage,
+            crate::supervision::Within,
+        )>,
     ) {
         let Change {
             revision: number,

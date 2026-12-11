@@ -12,13 +12,12 @@ use std::time::Duration;
 
 use hlse_core::updater as core;
 use proto::admin::{
-    ChangeForm, EngineCounts, EpochState, EpochSwitchReport, Failure, FailureKind, Phase,
-    UpdateReport,
+    ChangeForm, EngineCounts, EpochStatus, EpochSwitchReport, Failure, FailureKind, UpdateReport,
 };
 use proto::process::{self, Report, command, report};
 use serde_json::{Value, json};
 
-use crate::epoch::{Epoch, EpochId, EpochRecord};
+use crate::epoch::{Epoch, EpochId};
 use crate::package::trace::{config_name, name_of, scopes as trace_scopes};
 use crate::supervision::processes::{Event, scope_from_core};
 
@@ -73,324 +72,207 @@ impl Node {
     }
 }
 
-/// What the epoch form states of its target, beside the serving engines.
-pub(crate) struct EpochSwitch {
-    pub(crate) epoch: u64,
-    pub(crate) record: EpochRecord,
-    pub(crate) launches: Vec<(proto::config::EngineArgs, Vec<u64>)>,
-    pub(crate) recompute: bool,
-    pub(crate) complete: bool,
-    /// The thousandths of new requests the targets take while the previous epoch serves the
-    /// rest beside them ([`core::WHOLE`]: every one).
-    pub(crate) share: u32,
-    /// Whether a target lost once the switch began is started again in its place
-    /// ([`core::EpochPlan::relaunch`]): what the serving engine's controllers state of a lost
-    /// target (`hlse::controller::TargetLost::Relaunch`); otherwise the loss rolls the update
-    /// back.
-    pub(crate) relaunch: bool,
-    pub(crate) target_layouts: Vec<proto::config::Layout>,
-    pub(crate) bystanders: Vec<Node>,
-}
-
-/// What a recovery states: the replicas whose engines are gone, each started again at `epoch`,
-/// whose record is `record`, and the hosts that publish the epoch.
-pub(crate) struct Recovery {
-    pub(crate) epoch: u64,
-    pub(crate) record: EpochRecord,
-    /// Each replica to start again, by its ordinal and the host of its engine's first rank.
-    pub(crate) replicas: Vec<(u64, String)>,
-    pub(crate) hosts: Vec<String>,
-}
-
 /// Non-core daemon payload retained while an update is in flight so backend effects
 /// (`CopySource`, `Spawn`, `Prepare`, `EpochRecorded`, `EpochSwitched`) carry full protobuf and
 /// configuration objects.
 pub(crate) struct ActivePayload {
     pub(crate) target: Epoch,
     pub(crate) launches: Vec<(proto::config::EngineArgs, Vec<u64>)>,
-    /// The target epoch of an epoch update, and its record, which the machine's records of the
-    /// epoch write in the epoch table.
+    /// The target epoch of an epoch or recovery update, and its record, which the machine's
+    /// records of the epoch write in the epoch table.
     pub(crate) target_epoch: Option<u64>,
-    pub(crate) epoch_record: Option<EpochRecord>,
+    pub(crate) epoch_record: Option<EpochStatus>,
     /// MessagePack-encoded `Vec<proto::replay::ReplayBatch>` captured from the leader's
     /// real-traffic `ReplayBuffer` for pre-switch `Sanitizer` verification.
     pub(crate) replay_batches: Vec<u8>,
 }
 
-/// One update request prepared by the leader and handed to [`super::Updater::apply`].
-pub(crate) struct Update {
-    number: u64,
-    target: Epoch,
-    /// The number of the epoch the deployment serves.
-    serving: u64,
-    group: String,
-    nodes: Vec<Node>,
-    trial: Duration,
-    switch: Option<Box<EpochSwitch>>,
-    /// Whether the serving engines first try to take the target's modules as a program at their
-    /// next step ([`core::UpdateForm::Program`]).
-    program: bool,
-    /// The parked standbys of a program update, each by the host and launch of its world's first
-    /// rank, which install the target's program once the update committed.
-    standbys: Vec<(String, u64)>,
-    /// The recovery the update is ([`core::UpdateForm::Recovery`]), if it is one.
-    recovery: Option<Box<Recovery>>,
-    /// Encoded real `ReplayBuffer` batches to pass on `Prepare` commands.
-    replay_batches: Vec<u8>,
-}
-
-impl Update {
-    /// A generation update: the serving engines `nodes` prepare `target`'s root package's module
-    /// and graphs and switch to them.
-    pub(crate) fn generation(
-        number: u64,
-        target: Epoch,
-        serving: EpochId,
-        group: String,
-        nodes: Vec<Node>,
-        trial: Duration,
-    ) -> Self {
-        Self {
-            number,
-            target,
-            serving: serving.number(),
-            group,
-            nodes,
-            trial,
-            switch: None,
-            program: false,
-            standbys: Vec::new(),
-            recovery: None,
-            replay_batches: Vec::new(),
-        }
-    }
-
+impl ActivePayload {
     /// Attaches MessagePack-encoded real `ReplayBatch` snapshots from `Leader::replay_buffer()`
-    /// to carry on `Prepare` commands for pre-switch `Sanitizer` verification.
+    /// to carry on `Prepare` / `HoldSanitizer` commands for pre-switch `Sanitizer` verification.
     pub(crate) fn with_replay_batches(mut self, replay_batches: Vec<u8>) -> Self {
         self.replay_batches = replay_batches;
         self
     }
+}
 
-    /// A program update: a generation update whose target's modules differ from the serving
-    /// ones in the program alone, as far as the daemon tells; the serving engines `nodes` take
-    /// the target's program at their next step, and the update goes on as a generation's when
-    /// the first replica's engine finds the modules computing otherwise on the devices. Once it
-    /// committed, the parked standbys `standbys` install the target's program too.
-    pub(crate) fn program(
-        number: u64,
-        target: Epoch,
-        serving: EpochId,
-        group: String,
-        nodes: Vec<Node>,
-        standbys: Vec<(String, u64)>,
-        trial: Duration,
-    ) -> Self {
-        Self {
-            number,
-            target,
-            serving: serving.number(),
-            group,
-            nodes,
-            trial,
-            switch: None,
-            program: true,
-            standbys,
-            recovery: None,
-            replay_batches: Vec::new(),
-        }
-    }
+/// Builds a [`core::UpdateSpec`] and [`ActivePayload`] for a generation update: the serving
+/// engines `nodes` prepare `target`'s root package's module and graphs and switch to them.
+pub(crate) fn generation(
+    number: u64,
+    target: Epoch,
+    serving: EpochId,
+    group: String,
+    nodes: Vec<Node>,
+    trial: Duration,
+) -> (core::UpdateSpec, ActivePayload) {
+    build_spec(
+        (number, serving.number(), group),
+        target,
+        nodes,
+        trial,
+        core::UpdateForm::Generation,
+        Vec::new(),
+        None,
+    )
+}
 
-    /// A recovery: the replicas whose engines are gone, `recovery`'s, start again directly at its
-    /// epoch, `target`'s configuration, which no engine served before; `serving` is the epoch the
-    /// deployment served last.
-    pub(crate) fn recovery(
-        number: u64,
-        target: Epoch,
-        serving: u64,
-        group: String,
-        recovery: Recovery,
-    ) -> Self {
-        Self {
-            number,
-            target,
-            serving,
-            group,
-            nodes: Vec::new(),
-            trial: Duration::ZERO,
-            switch: None,
-            program: false,
-            standbys: Vec::new(),
-            recovery: Some(Box::new(recovery)),
-            replay_batches: Vec::new(),
-        }
-    }
+/// Builds a [`core::UpdateSpec`] and [`ActivePayload`] for a program update: the serving engines
+/// `nodes` take `target`'s program at their next step, and once committed the parked standbys
+/// `standbys` install it too.
+pub(crate) fn program(
+    number: u64,
+    target: Epoch,
+    serving: EpochId,
+    group: String,
+    nodes: Vec<Node>,
+    standbys: Vec<(String, u64)>,
+    trial: Duration,
+) -> (core::UpdateSpec, ActivePayload) {
+    build_spec(
+        (number, serving.number(), group),
+        target,
+        nodes,
+        trial,
+        core::UpdateForm::Program { standbys },
+        Vec::new(),
+        None,
+    )
+}
 
-    /// An epoch update: `switch`'s target engines start beside the serving engines `nodes`, and
-    /// service moves to them.
-    pub(crate) fn epoch(
-        number: u64,
-        target: Epoch,
-        serving: EpochId,
-        group: String,
-        nodes: Vec<Node>,
-        switch: EpochSwitch,
-        trial: Duration,
-    ) -> Self {
-        Self {
-            number,
-            target,
-            serving: serving.number(),
-            group,
-            nodes,
-            trial,
-            switch: Some(Box::new(switch)),
-            program: false,
-            standbys: Vec::new(),
-            recovery: None,
-            replay_batches: Vec::new(),
-        }
-    }
+/// Builds a [`core::UpdateSpec`] and [`ActivePayload`] for a recovery: the replicas whose engines
+/// are gone start again directly at `record.epoch` (`target`'s configuration), which no engine
+/// served before; `serving` is the epoch the deployment served last.
+pub(crate) fn recovery(
+    number: u64,
+    target: Epoch,
+    serving: u64,
+    group: String,
+    record: EpochStatus,
+    replicas: Vec<(u64, String)>,
+    hosts: Vec<String>,
+) -> (core::UpdateSpec, ActivePayload) {
+    let epoch = record.epoch;
+    build_spec(
+        (number, serving, group),
+        target,
+        Vec::new(),
+        Duration::ZERO,
+        core::UpdateForm::Recovery {
+            epoch,
+            replicas,
+            hosts,
+        },
+        Vec::new(),
+        Some(record),
+    )
+}
 
-    /// Converts this daemon update request into `(core::UpdateSpec, ActivePayload, apply_json)`.
-    /// `queued_retire` holds epochs dropped by earlier updates that the epoch form folds into its
-    /// first claim (matching `Updater.tla`'s `Apply` input record).
-    pub(crate) fn into_core(
-        self,
-        queued_retire: &[u64],
-    ) -> (core::UpdateSpec, ActivePayload, Value) {
-        let digest = super::target_digest(&self.target);
-        let target_modules = config_name(&self.target.engine);
-        let has_package_source = self.target.engine.package.is_some();
-        let trial_ns = u64::try_from(self.trial.as_nanos()).unwrap_or(u64::MAX);
-        let core_nodes: Vec<core::Node> = self.nodes.iter().map(Node::to_core).collect();
-
-        let (form, launches, target_epoch, epoch_record) = match self.switch {
-            None if let Some(recovery) = self.recovery => {
-                let Recovery {
-                    epoch,
-                    record,
-                    replicas,
-                    hosts,
-                } = *recovery;
-                (
-                    core::UpdateForm::Recovery {
-                        epoch,
-                        replicas,
-                        hosts,
-                    },
-                    Vec::new(),
-                    Some(epoch),
-                    Some(record),
-                )
+/// Builds a [`core::EpochPlan`] from daemon launch descriptors, layouts, bystanders, and switch
+/// options `(recompute, complete, share, relaunch)`.
+pub(crate) fn epoch_plan(
+    record: &EpochStatus,
+    launches: &[(proto::config::EngineArgs, Vec<u64>)],
+    target_layouts: &[proto::config::Layout],
+    bystanders: &[Node],
+    (recompute, complete, share, relaunch): (bool, bool, u32, bool),
+) -> core::EpochPlan {
+    let target_launches: Vec<core::TargetLaunch> = launches
+        .iter()
+        .map(|(args, _)| {
+            let scopes = crate::engine::control::host_scopes(&args.engine_config, &args.host);
+            core::TargetLaunch {
+                host: args.host.clone(),
+                rank: args.rank,
+                launch: args.engine,
+                head: args
+                    .world
+                    .as_ref()
+                    .map_or(args.engine, |world| world.scheduler),
+                scopes: scopes.iter().map(scope_to_core).collect(),
+                layout: name_of(&args.engine_config.layout()),
+                epoch: args.epoch,
             }
-            None if self.program => (
-                core::UpdateForm::Program {
-                    standbys: self.standbys,
-                },
-                Vec::new(),
-                None,
-                None,
-            ),
-            None => (core::UpdateForm::Generation, Vec::new(), None, None),
-            Some(switch) => {
-                let target_launches: Vec<core::TargetLaunch> = switch
-                    .launches
-                    .iter()
-                    .map(|(args, _)| {
-                        let scopes =
-                            crate::engine::control::host_scopes(&args.engine_config, &args.host);
-                        core::TargetLaunch {
-                            host: args.host.clone(),
-                            rank: args.rank,
-                            launch: args.engine,
-                            head: args
-                                .world
-                                .as_ref()
-                                .map_or(args.engine, |world| world.scheduler),
-                            scopes: scopes.iter().map(scope_to_core).collect(),
-                            layout: name_of(&args.engine_config.layout()),
-                            epoch: args.epoch,
-                        }
-                    })
-                    .collect();
-                let target_layouts: Vec<String> =
-                    switch.target_layouts.iter().map(name_of).collect();
-                let bystanders: Vec<core::Node> =
-                    switch.bystanders.iter().map(Node::to_core).collect();
-                let plan = core::EpochPlan {
-                    epoch: switch.epoch,
-                    modules: config_name(&switch.record.config),
-                    launches: target_launches,
-                    recompute: switch.recompute,
-                    complete: switch.complete,
-                    share: switch.share,
-                    relaunch: switch.relaunch,
-                    target_layouts,
-                    bystanders,
-                };
-                (
-                    core::UpdateForm::Epoch(Box::new(plan)),
-                    switch.launches,
-                    Some(switch.epoch),
-                    Some(switch.record),
-                )
-            }
-        };
-
-        let spec = core::UpdateSpec {
-            number: self.number,
-            digest,
-            serving_epoch: self.serving,
-            group: self.group,
-            target_modules,
-            has_package_source,
-            nodes: core_nodes,
-            trial_ns,
-            form,
-        };
-        let mut apply_json = spec_model_json(&spec, queued_retire);
-        if let Some(fields) = apply_json.as_object_mut() {
-            fields.insert("k".to_owned(), json!("apply"));
-        }
-        let payload = ActivePayload {
-            target: self.target,
-            launches,
-            target_epoch,
-            epoch_record,
-            replay_batches: self.replay_batches,
-        };
-        (spec, payload, apply_json)
+        })
+        .collect();
+    core::EpochPlan {
+        epoch: record.epoch,
+        modules: config_name(&record.engine_config),
+        launches: target_launches,
+        recompute,
+        complete,
+        share,
+        relaunch,
+        target_layouts: target_layouts.iter().map(name_of).collect(),
+        bystanders: bystanders.iter().map(Node::to_core).collect(),
     }
 }
 
-pub(crate) fn stage_to_phase(stage: core::Stage) -> Phase {
-    match stage {
-        core::Stage::Preparing => Phase::Preparing,
-        core::Stage::Switching => Phase::Switching,
-        core::Stage::Trial => Phase::Trial,
-        core::Stage::Committed => Phase::Committed,
-        core::Stage::RolledBack => Phase::RolledBack,
-        core::Stage::Abandoned => Phase::Abandoned,
-    }
+/// Builds a [`core::UpdateSpec`] and [`ActivePayload`] for an epoch update: `plan`'s target
+/// engines start beside the serving engines `nodes`, and service moves to them.
+pub(crate) fn epoch(
+    (number, serving, group): (u64, EpochId, String),
+    target: Epoch,
+    nodes: Vec<Node>,
+    trial: Duration,
+    plan: core::EpochPlan,
+    record: EpochStatus,
+    launches: Vec<(proto::config::EngineArgs, Vec<u64>)>,
+) -> (core::UpdateSpec, ActivePayload) {
+    build_spec(
+        (number, serving.number(), group),
+        target,
+        nodes,
+        trial,
+        core::UpdateForm::Epoch(Box::new(plan)),
+        launches,
+        Some(record),
+    )
 }
 
-pub(crate) fn epoch_status_to_state(status: core::EpochStatus) -> EpochState {
-    match status {
-        core::EpochStatus::Preparing => EpochState::Preparing,
-        core::EpochStatus::Serving => EpochState::Serving,
-        core::EpochStatus::Trial => EpochState::Trial,
-        core::EpochStatus::Released => EpochState::Released,
-    }
+fn build_spec(
+    (number, serving_epoch, group): (u64, u64, String),
+    target: Epoch,
+    nodes: Vec<Node>,
+    trial: Duration,
+    form: core::UpdateForm,
+    launches: Vec<(proto::config::EngineArgs, Vec<u64>)>,
+    epoch_record: Option<EpochStatus>,
+) -> (core::UpdateSpec, ActivePayload) {
+    let digest = super::target_digest(&target);
+    let target_modules = config_name(&target.engine);
+    let has_package_source = target.engine.package.is_some();
+    let trial_ns = u64::try_from(trial.as_nanos()).unwrap_or(u64::MAX);
+    let core_nodes: Vec<core::Node> = nodes.iter().map(Node::to_core).collect();
+    let target_epoch = epoch_record.as_ref().map(|record| record.epoch);
+    let spec = core::UpdateSpec {
+        number,
+        digest,
+        serving_epoch,
+        group,
+        target_modules,
+        has_package_source,
+        nodes: core_nodes,
+        trial_ns,
+        form,
+    };
+    let payload = ActivePayload {
+        target,
+        launches,
+        target_epoch,
+        epoch_record,
+        replay_batches: Vec::new(),
+    };
+    (spec, payload)
 }
 
-pub(crate) fn epoch_state_to_status(state: EpochState) -> core::EpochStatus {
-    match state {
-        EpochState::Preparing => core::EpochStatus::Preparing,
-        EpochState::Serving => core::EpochStatus::Serving,
-        EpochState::Trial => core::EpochStatus::Trial,
-        EpochState::Released => core::EpochStatus::Released,
+/// Formats `spec` and `queued_retire` as the convergence trace's `apply` input record.
+pub(crate) fn apply_json(spec: &core::UpdateSpec, queued_retire: &[u64]) -> Value {
+    let mut record = spec_model_json(spec, queued_retire);
+    if let Some(fields) = record.as_object_mut() {
+        fields.insert("k".to_owned(), json!("apply"));
     }
+    record
 }
 
 pub(crate) fn scope_to_core(scope: &process::Scope) -> core::Scope {
@@ -624,7 +506,7 @@ pub(crate) fn snapshot_to_report(
             ChangeForm::Generation
         },
         update: snap.number,
-        phase: stage_to_phase(snap.stage),
+        phase: snap.stage,
         epoch: snap.target_epoch,
         rollback: snap.back,
         switch_ms: snap.switched_in_ns.map(|ns| ns / 1_000_000),

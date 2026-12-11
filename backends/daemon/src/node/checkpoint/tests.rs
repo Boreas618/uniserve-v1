@@ -162,12 +162,12 @@ async fn a_job_survives_the_daemons_exec() {
 
 #[test]
 fn an_update_report_crosses_the_checkpoint() {
-    use proto::admin::{ChangeForm, Phase, UpdateReport};
+    use proto::admin::{ChangeForm, Stage, UpdateReport};
 
     let report = UpdateReport {
         change: ChangeForm::Epoch,
         update: 3,
-        phase: Phase::Trial,
+        phase: Stage::Trial,
         epoch: 2,
         rollback: false,
         switch_ms: Some(1_234),
@@ -207,9 +207,9 @@ fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() 
         (&options, &served),
     )
     .expect("the configuration resolves");
-    assert_eq!(record.config.executable, earlier);
+    assert_eq!(record.engine_config.executable, earlier);
     assert_eq!(process.build, earlier);
-    assert_eq!(record.status, proto::admin::EpochState::Serving);
+    assert_eq!(record.status, hlse_core::updater::EpochStatus::Serving);
     assert_eq!(record.generation, None);
     assert_eq!(process.generation, 12);
     assert_eq!(process.pid, Some(4321));
@@ -217,49 +217,22 @@ fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() 
 }
 
 #[test]
-fn inferred_previous_build_finds_adopted_replica_build_when_checkpoint_predates_previous_build() {
-    let options = crate::test_support::default_config();
-    let current = "2.0.0+newbuild00000000";
-    let old = "2.0.0+oldbuild00000000";
-
-    let mut old_engine = crate::config::engine_config(&options).expect("config resolves");
-    old_engine.executable = old.to_owned();
-    let old_replica = ReplicaSnapshot {
-        control: None,
-        peer_controls: Vec::new(),
-        engine: 1,
-        next_engine: 2,
-        processes: Vec::new(),
-        served: proto::config::EngineArgs::new(old_engine),
-        config: String::new(),
-        paused: false,
-        asleep: false,
-        sleep_paused: false,
-        unavailable: Vec::new(),
-        relaunch: false,
-    };
-    assert_eq!(
-        inferred_previous_build(&[old_replica], current).as_deref(),
-        Some(old)
-    );
-
-    let mut current_engine = crate::config::engine_config(&options).expect("config resolves");
-    current_engine.executable = current.to_owned();
-    let current_replica = ReplicaSnapshot {
-        control: None,
-        peer_controls: Vec::new(),
-        engine: 2,
-        next_engine: 3,
-        processes: Vec::new(),
-        served: proto::config::EngineArgs::new(current_engine),
-        config: String::new(),
-        paused: false,
-        asleep: false,
-        sleep_paused: false,
-        unavailable: Vec::new(),
-        relaunch: false,
-    };
-    assert_eq!(inferred_previous_build(&[current_replica], current), None);
+fn next_roundtrips_directly_through_msgpack() {
+    for next in [
+        Next::Serve,
+        Next::Converge(Change {
+            revision: 7,
+            force: true,
+        }),
+        Next::Apply(Submitted {
+            address: "/tmp/pkg".to_owned(),
+            force: false,
+        }),
+    ] {
+        let encoded = service::msgpack::encode(&next).expect("Next encodes");
+        let decoded: Next = service::msgpack::decode(&encoded).expect("Next decodes");
+        assert_eq!(decoded, next);
+    }
 }
 
 #[tokio::test]
@@ -417,7 +390,7 @@ fn switchover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() 
         stated: Vec<String>,
         api_key: Option<String>,
         revisions: crate::package::revision::ExportedRevisions,
-        replicas: Vec<SwitchoverReplica>,
+        replicas: Vec<ReplicaSnapshot>,
         adapters: std::collections::BTreeMap<String, Adapter>,
         admissions_paused: bool,
         jobs: Vec<JobSnapshot>,
@@ -475,7 +448,7 @@ fn checkpoint_and_switchover_preserve_all_four_policy_interfaces() {
     ];
 
     // 1. Cross-host leader switchover (`SwitchoverPayload`).
-    let mut config = Config::default();
+    let mut config = crate::test_support::default_config();
     config.checkpoint.model = Some("org/model".to_owned());
     config.placement.hosts = vec!["10.0.0.2".to_owned()];
     let payload = SwitchoverPayload {
@@ -522,8 +495,9 @@ fn checkpoint_and_switchover_preserve_all_four_policy_interfaces() {
     assert_eq!(decoded_serving.policy_states, policy_states);
 
     // 3. `EngineArgs` JSON round-trip (epoch launches).
-    let mut args =
-        proto::config::EngineArgs::new(crate::config::engine_config(&Config::default()).unwrap());
+    let mut args = proto::config::EngineArgs::new(
+        crate::config::engine_config(&crate::test_support::default_config()).unwrap(),
+    );
     args.policy_states = policy_states.clone();
     let json = serde_json::to_string(&args).unwrap();
     let decoded_args: proto::config::EngineArgs = serde_json::from_str(&json).unwrap();

@@ -1703,10 +1703,34 @@ pub(crate) fn serve_member(
     }
 }
 
+/// Serde codec for protobuf [`Reply`] fields embedded in serializable supervision records.
+mod reply_bytes {
+    use prost::Message as _;
+    use serde::{Deserialize as _, Deserializer, Serializer};
+
+    use super::Reply;
+
+    pub(super) fn serialize<S: Serializer>(
+        reply: &Reply,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&reply.encode_to_vec())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Reply, D::Error> {
+        let bytes = serde_bytes::ByteBuf::deserialize(deserializer)?;
+        Reply::decode(bytes.as_slice()).map_err(serde::de::Error::custom)
+    }
+}
+
 /// A stop the leader asked of every node whose members have not all replied yet.
-struct PendingStop {
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingStop {
     /// The reply so far: every launch generation a node that replied reaped for the stop, and
     /// every node's error.
+    #[serde(with = "reply_bytes")]
     reply: Reply,
     /// Whether this node replied: it reaped what it ended, or its bound passed.
     here: bool,

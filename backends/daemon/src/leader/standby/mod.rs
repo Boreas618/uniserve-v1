@@ -34,7 +34,8 @@
 
 use std::collections::BTreeMap;
 
-use proto::admin::{EpochState, Failure};
+use hlse_core::updater::EpochStatus;
+use proto::admin::Failure;
 
 use crate::config::StandbyStorage;
 
@@ -311,11 +312,11 @@ impl Standbys {
     /// keeps the domain from starting one.
     pub fn serve(
         &mut self,
-        status: EpochState,
+        status: EpochStatus,
         options: StandbyOptions,
         facts: &BTreeMap<String, StandbyRoom>,
     ) -> Vec<Action> {
-        if !options.enabled || status != EpochState::Serving {
+        if !options.enabled || status != EpochStatus::Serving {
             return Vec::new();
         }
         let mut actions = Vec::new();

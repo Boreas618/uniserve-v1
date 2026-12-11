@@ -260,30 +260,30 @@ impl Replica {
             }
             serving.1 = target;
         }
-        Ok(Convergence::InPlace)
+        Ok(Convergence::Unchanged)
     }
 
     /// Resolves once update `number` ended, or once the updater states another update or none.
     async fn ended(
         updater: &crate::updates::Updater,
         number: u64,
-        phases: &mut watch::Receiver<Option<(u64, Phase)>>,
+        phases: &mut watch::Receiver<Option<(u64, Stage)>>,
     ) {
-        while !updater.phase_of(number).is_none_or(Phase::ended) {
+        while !updater.phase_of(number).is_none_or(Stage::ended) {
             if phases.changed().await.is_err() {
                 return;
             }
         }
     }
 
-    /// Waits for the next thing an update's follower acts on: the update's next phase, or the
+    /// Waits for the next thing an update's follower acts on: the update's next stage, or the
     /// end of its trial, which commits it. The controllers judge the trial apart from its
     /// followers (`updates::controllers`).
     async fn next_phase(
         updater: &crate::updates::Updater,
         number: u64,
-        phases: &mut watch::Receiver<Option<(u64, Phase)>>,
-    ) -> Option<Phase> {
+        phases: &mut watch::Receiver<Option<(u64, Stage)>>,
+    ) -> Option<Stage> {
         let ends = updater.ends(number);
         let expiry = async {
             match ends {
@@ -320,12 +320,11 @@ impl Replica {
             engine: target,
         } = target;
         let mut phases = updater.watch();
-        let mut began = false;
         let mut phase = updater.phase_of(number);
         let kept_config = self.config();
         loop {
             match phase {
-                Some(Phase::Trial) if !began => {
+                Some(Stage::Trial) if !updater.trial_began(number) => {
                     let epoch = self.hold.client().map(|client| client.epoch());
                     let target_opts = controller_options(&config, None);
                     let kept_opts = controller_options(&kept_config, Some("kept"));
@@ -349,12 +348,11 @@ impl Replica {
                         )
                         .over(self.recorder.clone())
                     });
-                    began = began_trial;
-                    if began {
+                    if began_trial {
                         self.wal.enter_trial(number);
                     }
                 }
-                Some(Phase::Committed) => {
+                Some(Stage::Committed) => {
                     self.wal.commit_trial(number);
                     {
                         let mut serving = service::lock(&self.serving);
@@ -371,14 +369,14 @@ impl Replica {
                     }
                     return;
                 }
-                Some(Phase::RolledBack | Phase::Abandoned) => {
-                    if began {
+                Some(Stage::RolledBack | Stage::Abandoned) => {
+                    if updater.trial_began(number) {
                         settle_rolled_back_trial(&self.wal, updater, number, "generation");
                     }
                     return;
                 }
                 None => return,
-                Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
+                Some(Stage::Preparing | Stage::Switching | Stage::Trial) => {}
             }
             phase = Self::next_phase(updater, number, &mut phases).await;
         }
@@ -434,34 +432,32 @@ impl Replica {
     }
 }
 
-/// Private execution state for one epoch update followed by [`Replicas::follow_epoch`].
+/// Private follower-owned execution state for one epoch update followed by
+/// [`Replicas::follow_epoch`].
 ///
-/// Decomposes the 6 stages of an epoch transition (preparation throttling, target join, pre-switch
-/// wait, target activation, trial/rollback loop, and finalization/drain) into focused methods.
+/// State owned by [`hlse_core::updater::Updater`] (trial start, kept-on-target and unserved
+/// replicas) is read directly from [`crate::updates::Updater::snapshot_of`] and
+/// [`crate::updates::Updater::trial_began`] instead of being mirrored here.
 pub(super) struct EpochFollow {
     replicas: Arc<Replicas>,
     control: Arc<EngineControl>,
     targets: Vec<(proto::config::EngineArgs, Vec<(String, u64)>)>,
     deployment: Vec<Arc<Replica>>,
     previous: Vec<Arc<Replica>>,
-    partial: bool,
     config: Config,
     epoch: u64,
     keep: bool,
     raised_fractions: Vec<(usize, f64, std::collections::BTreeMap<String, f64>)>,
     observers: Vec<Arc<Observer>>,
     recorder: Recorder,
-    // Post-switch trial/rollback tracking, populated once `served >= epoch`.
+    // Post-switch follower-owned routing handles, populated once `served >= epoch`.
     before: Vec<(Option<Arc<EngineClient>>, Option<proto::config::EngineArgs>)>,
     config_before: Config,
     beside: Vec<Arc<Replica>>,
     routed: Vec<Arc<Replica>>,
     serving_again: Vec<Option<Arc<EngineClient>>>,
     relaunched: Vec<Option<Result<Vec<u64>, String>>>,
-    on_target: Vec<bool>,
-    recovering: Vec<bool>,
     returned: bool,
-    began: bool,
     wal_settled: bool,
 }
 
@@ -481,7 +477,6 @@ impl EpochFollow {
             .iter()
             .filter_map(|index| deployment.get(*index).cloned())
             .collect();
-        let partial = previous.len() < deployment.len();
         let observers: Vec<Arc<Observer>> = (0..targets.len())
             .map(|index| match previous.get(index) {
                 Some(replica) => replica.observer(),
@@ -495,7 +490,6 @@ impl EpochFollow {
             targets,
             deployment,
             previous,
-            partial,
             config: *config,
             epoch,
             keep,
@@ -508,12 +502,31 @@ impl EpochFollow {
             routed: Vec::new(),
             serving_again: Vec::new(),
             relaunched: vec![None; previous_len],
-            on_target: vec![false; previous_len],
-            recovering: vec![false; previous_len],
             returned: false,
-            began: false,
             wal_settled: false,
         }
+    }
+
+    fn is_partial(&self) -> bool {
+        self.previous.len() < self.deployment.len()
+    }
+
+    fn replica_previous_launches(&self, index: usize) -> Vec<u64> {
+        self.before
+            .get(index)
+            .and_then(|(client, _)| client.as_deref())
+            .map(launches)
+            .unwrap_or_default()
+    }
+
+    fn is_on_target(&self, snap: Option<&core::UpdateSnapshot>, index: usize) -> bool {
+        let Some(snap) = snap else {
+            return false;
+        };
+        let previous = self.replica_previous_launches(index);
+        snap.on_target
+            .iter()
+            .any(|(launch, _)| previous.contains(launch))
     }
 
     /// Expires pending Storage Server requests of an abandoned/rolled-back target epoch and
@@ -606,7 +619,7 @@ impl EpochFollow {
         &self,
         updater: &Arc<crate::updates::Updater>,
         number: u64,
-        phases: &mut watch::Receiver<Option<(u64, Phase)>>,
+        phases: &mut watch::Receiver<Option<(u64, Stage)>>,
     ) -> Option<Vec<Arc<EngineClient>>> {
         let (abandon, abandoned) = match service::Cancel::new() {
             Ok(pair) => pair,
@@ -699,15 +712,16 @@ impl EpochFollow {
         number: u64,
         clients: &mut [Arc<EngineClient>],
         served: &mut watch::Receiver<u64>,
-        phases: &mut watch::Receiver<Option<(u64, Phase)>>,
+        phases: &mut watch::Receiver<Option<(u64, Stage)>>,
     ) -> Option<Vec<core::Relaunch>> {
+        let mut requests = updater.watch_requests();
         let mut phase = updater.phase_of(number);
         let mut deferred: Vec<core::Relaunch> = Vec::new();
         loop {
             if *served.borrow_and_update() >= self.epoch {
                 return Some(deferred);
             }
-            if phase.is_none_or(Phase::ended) {
+            if phase.is_none_or(Stage::ended) {
                 for relaunch in deferred {
                     updater.done(|now_ns| {
                         relaunch.failed("the update ended before it was started".to_owned(), now_ns)
@@ -716,6 +730,7 @@ impl EpochFollow {
                 self.restore_serving(Vec::new()).await;
                 return None;
             }
+            requests.borrow_and_update();
             // A target lost on the way to serving starts again in its place before any request
             // reaches it; the world it started is the one the switch routes to.
             for relaunch in updater.relaunches() {
@@ -746,7 +761,11 @@ impl EpochFollow {
                         return None;
                     }
                 }
-                () = updater.relaunch_wanted() => {}
+                changed = requests.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                }
                 next = Replica::next_phase(updater, number, phases) => {
                     phase = next;
                 }
@@ -764,7 +783,7 @@ impl EpochFollow {
         for (index, replica) in replicas.iter().enumerate() {
             replica.enter_update(routed_client(clients, index), keeps);
         }
-        if self.partial {
+        if self.is_partial() {
             self.replicas.replace_serving(self.deployment.clone());
         } else {
             self.replicas.replace_serving(serving.to_vec());
@@ -872,11 +891,9 @@ impl EpochFollow {
 
     /// Returns unkept moved replicas to their previous epoch configuration and routes to
     /// `self.serving_again`.
-    fn go_back(&self) {
-        for ((replica, (_, args)), kept) in
-            self.previous.iter().zip(&self.before).zip(&self.on_target)
-        {
-            if *kept {
+    fn go_back(&self, snap: Option<&core::UpdateSnapshot>) {
+        for (index, (replica, (_, args))) in self.previous.iter().zip(&self.before).enumerate() {
+            if self.is_on_target(snap, index) {
                 continue;
             }
             replica.set_serving_state(args.clone(), self.config_before.clone());
@@ -889,7 +906,7 @@ impl EpochFollow {
         }
     }
 
-    /// Begins trial observation and WAL trial tracking on the first entry into [`Phase::Trial`].
+    /// Begins trial observation and WAL trial tracking on the first entry into [`Stage::Trial`].
     fn begin_trial_if_needed(
         &mut self,
         first: &Arc<Replica>,
@@ -898,7 +915,7 @@ impl EpochFollow {
         options: &crate::config::UpdateConfig,
         previous_epoch: Option<u64>,
     ) {
-        if self.began {
+        if updater.trial_began(number) {
             return;
         }
         let target_opts = controller_options(&self.config, None);
@@ -926,8 +943,7 @@ impl EpochFollow {
             )
             .over(self.recorder.clone())
         });
-        self.began = began_trial;
-        if self.began {
+        if began_trial {
             first.wal.enter_trial(number);
         }
     }
@@ -1007,7 +1023,12 @@ impl EpochFollow {
         index: usize,
         relaunches: Vec<core::Relaunch>,
     ) {
-        if self.relaunched[index].is_none() {
+        // `self.relaunched[index]` records whether this follower has already attempted (and
+        // settled) relaunching `index`; reading `snap.unserved` instead would misclassify a
+        // previous engine whose `Drain` command failed delivery before rollback as already
+        // settled on its first rollback relaunch attempt.
+        let first_attempt = self.relaunched[index].is_none();
+        if first_attempt {
             let replica = &self.previous[index];
             let started = replica
                 .relaunch_previous(&self.control, self.before[index].1.clone())
@@ -1028,11 +1049,7 @@ impl EpochFollow {
             });
         }
         let serving_targets = clients.get(index).map(|client| launches(client));
-        let stopped = self.before[index]
-            .0
-            .as_deref()
-            .map(launches)
-            .unwrap_or_default();
+        let stopped = self.replica_previous_launches(index);
         let mut kept = false;
         for relaunch in relaunches {
             let place = stopped
@@ -1060,10 +1077,7 @@ impl EpochFollow {
                 }
             }
         }
-        if !matches!(self.relaunched[index], Some(Err(_)))
-            || self.on_target[index]
-            || self.recovering[index]
-        {
+        if !matches!(self.relaunched[index], Some(Err(_))) || !first_attempt {
             return;
         }
         let replica = &self.previous[index];
@@ -1074,7 +1088,6 @@ impl EpochFollow {
                 tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(&client)));
             }
             self.serving_again[index] = Some(client);
-            self.on_target[index] = true;
             warn!(
                 epoch = self.epoch,
                 replica = replica.ordinal(),
@@ -1083,7 +1096,6 @@ impl EpochFollow {
         } else {
             replica.set_serving_state(self.before[index].1.clone(), self.config_before.clone());
             replica.relaunch_lost();
-            self.recovering[index] = true;
         }
     }
 
@@ -1116,28 +1128,29 @@ impl EpochFollow {
         first: &Arc<Replica>,
         updater: &Arc<crate::updates::Updater>,
         number: u64,
-        phase: Option<Phase>,
+        phase: Option<Stage>,
         clients: Vec<Arc<EngineClient>>,
     ) {
-        if phase == Some(Phase::Committed) {
+        if phase == Some(Stage::Committed) {
             first.wal.commit_trial(number);
             if !self.returned && self.routed.is_empty() {
                 self.make_whole(&clients);
                 self.retire_beside(&self.routed);
             }
         } else {
-            if self.began && !self.wal_settled {
+            if updater.trial_began(number) && !self.wal_settled {
                 settle_rolled_back_trial(&first.wal, updater, number, "epoch");
             }
+            let snap = updater.snapshot_of(number);
             if !self.returned {
-                self.go_back();
+                self.go_back(snap.as_ref());
             }
             let kept = self
                 .previous
                 .iter()
-                .zip(&self.on_target)
-                .filter(|(_, kept)| **kept)
-                .map(|(replica, _)| Arc::clone(replica))
+                .enumerate()
+                .filter(|(index, _)| self.is_on_target(snap.as_ref(), *index))
+                .map(|(_, replica)| Arc::clone(replica))
                 .collect();
             self.restore_serving(kept).await;
         }
@@ -1183,6 +1196,7 @@ impl Replicas {
     ) {
         let mut follow = EpochFollow::new(Arc::clone(self), first, target);
         let mut phases = updater.watch();
+        let mut requests = updater.watch_requests();
         let preparation = follow.spawn_throttle(options, updater);
 
         let Some(mut clients) = follow.join_targets(updater, number, &mut phases).await else {
@@ -1215,9 +1229,10 @@ impl Replicas {
             .map(|client| client.epoch());
         let mut phase = updater.phase_of(number);
         while phase.is_some_and(|phase| !phase.ended()) {
-            if phase == Some(Phase::Trial) {
+            if phase == Some(Stage::Trial) {
                 follow.begin_trial_if_needed(first, updater, number, options, previous_epoch);
             }
+            requests.borrow_and_update();
             let mut asked = std::mem::take(&mut deferred);
             asked.extend(updater.relaunches());
             if !asked.is_empty() {
@@ -1227,11 +1242,12 @@ impl Replicas {
             }
             if !follow.returned && *served.borrow_and_update() < follow.epoch {
                 follow.returned = true;
-                if follow.began && !follow.wal_settled {
+                if updater.trial_began(number) && !follow.wal_settled {
                     settle_rolled_back_trial(&first.wal, updater, number, "epoch");
                     follow.wal_settled = true;
                 }
-                follow.go_back();
+                let snap = updater.snapshot_of(number);
+                follow.go_back(snap.as_ref());
                 warn!(
                     epoch = follow.epoch,
                     "the update returns the deployment to the previous epoch"
@@ -1258,8 +1274,11 @@ impl Replicas {
                         break;
                     }
                 }
-                () = updater.relaunch_wanted() => {}
-                () = updater.revocation_wanted() => {}
+                changed = requests.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
                 changed = share.changed(), if follow.routed.is_empty() && !follow.returned => {
                     if changed.is_err() {
                         break;

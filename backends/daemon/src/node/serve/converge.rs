@@ -209,7 +209,7 @@ impl Node {
             ))
             .await;
             let step_result = match applied {
-                Ok(Convergence::Unchanged | Convergence::InPlace) => Ok(()),
+                Ok(Convergence::Unchanged) => Ok(()),
                 Ok(Convergence::Update(_)) => {
                     Self::follow_update(leader, number, &mut phases, held.as_ref())
                         .await
@@ -335,26 +335,23 @@ impl Node {
         };
         let spoken: Vec<u32> = engines
             .iter()
-            .filter_map(|replica| replica.client.as_ref())
+            .filter_map(|(_, client)| client.as_ref())
             .flat_map(|client| client.interfaces().collect::<Vec<_>>())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let replicas: Vec<checkpoint::SwitchoverReplica> = engines
-            .iter()
+        let (replicas, clients): (Vec<checkpoint::ReplicaSnapshot>, Vec<_>) = engines
+            .into_iter()
             .enumerate()
-            .map(|(index, replica)| checkpoint::SwitchoverReplica {
-                engine: replica.engine,
-                next_engine: replica.next_engine,
-                processes: replica.processes.clone(),
-                served: replica.served.clone(),
-                config: target_config_printed.clone(),
-                paused: pre_freeze_paused.get(index).copied().unwrap_or(false),
-                asleep: replica.asleep,
-                sleep_paused: replica.sleep_paused,
-                unavailable: replica.unavailable.clone(),
+            .map(|(index, (mut snapshot, client))| {
+                snapshot.control = None;
+                snapshot.peer_controls.clear();
+                snapshot.config.clone_from(&target_config_printed);
+                snapshot.paused = pre_freeze_paused.get(index).copied().unwrap_or(false);
+                snapshot.relaunch = false;
+                (snapshot, client)
             })
-            .collect();
+            .unzip();
         let jobs = match checkpoint::save_jobs(kept_jobs, None) {
             Ok(jobs) => jobs,
             Err(error) => return rollback(format!("{error:#}")).await,
@@ -470,10 +467,8 @@ impl Node {
 
                 // Direct every serving engine to attach its process & request links to the new
                 // leader while our links are still open.
-                for replica in &engines {
-                    if let Some(client) = &replica.client {
-                        client.attach_to(&requests, Some(&process));
-                    }
+                for client in clients.iter().flatten() {
+                    client.attach_to(&requests, Some(&process));
                 }
 
                 // Redirect any remaining members, await `HandoverDone` from target, reap every
@@ -521,14 +516,14 @@ impl Node {
     pub(super) async fn follow_update(
         leader: &Leader,
         id: u64,
-        phases: &mut tokio::sync::watch::Receiver<Option<(u64, Phase)>>,
+        phases: &mut tokio::sync::watch::Receiver<Option<(u64, Stage)>>,
         held: Option<&CancellationToken>,
     ) -> Result<Followed, ChangeError> {
         let mut switched = None;
         loop {
             phases.borrow_and_update();
             match leader.update_phase(id) {
-                Some(Phase::Committed) => {
+                Some(Stage::Committed) => {
                     let status = leader.update_status().filter(|update| update.update == id);
                     let followed = Followed {
                         program: status.as_ref().is_some_and(|update| {
@@ -545,11 +540,11 @@ impl Node {
                     // next change agree on its end. A committed update is not rolled back, so
                     // the command's end no longer interrupts the wait.
                     return match leader.updater().settled(id).await {
-                        Some(Phase::Committed) => Ok(followed),
+                        Some(Stage::Committed) => Ok(followed),
                         _ => Err(ChangeError::new("the updater ended before the update did")),
                     };
                 }
-                Some(Phase::RolledBack | Phase::Abandoned) | None => {
+                Some(Stage::RolledBack | Stage::Abandoned) | None => {
                     let reason = leader
                         .update_status()
                         .and_then(|update| update.failure)
@@ -559,10 +554,10 @@ impl Node {
                         );
                     return Err(ChangeError::new(reason));
                 }
-                Some(Phase::Preparing) => {}
+                Some(Stage::Preparing) => {}
                 // The switch begins the update's serving of its generation: the first phase seen
                 // past the preparation marks it.
-                Some(Phase::Switching | Phase::Trial) => {
+                Some(Stage::Switching | Stage::Trial) => {
                     switched.get_or_insert_with(Instant::now);
                 }
             }
@@ -673,7 +668,10 @@ impl Node {
         self: Arc<Self>,
         submitted: Submitted,
         commanded: Option<OwnedFd>,
-        previous: Option<checkpoint::Previous>,
+        previous: Option<(
+            crate::supervision::PreviousImage,
+            crate::supervision::Within,
+        )>,
     ) {
         // Keep a duplicated descriptor so if `apply_address` triggers a second exec (for example,
         // a new binary submission that also changes `hosts` or `storage_config`), the CLI's
@@ -731,9 +729,9 @@ impl Node {
                                     held,
                                     connection: chained_connection,
                                     executed: true,
-                                    previous: previous
-                                        .as_ref()
-                                        .and_then(|prev| prev.clone_backup().ok()),
+                                    previous: previous.as_ref().and_then(|(prev, _)| {
+                                        checkpoint::clone_previous_image(prev).ok()
+                                    }),
                                 };
                                 Box::pin(self.apply(
                                     package,
@@ -776,7 +774,13 @@ impl Node {
     /// on to this one, with the current revision's configuration, after a change this image was
     /// passed it for did not converge. The successor goes on only once it accepted the proposal,
     /// and this daemon serves on should it not, so the deployment goes on either way.
-    pub(super) async fn execute_previous(&self, previous: checkpoint::Previous) {
+    pub(super) async fn execute_previous(
+        &self,
+        previous: (
+            crate::supervision::PreviousImage,
+            crate::supervision::Within,
+        ),
+    ) {
         Box::pin(self.execute_previous_image(previous)).await;
         // The succession returns only when the successor did not serve, and this daemon serves
         // on: the engines lost while its launches were held start here.
@@ -804,8 +808,18 @@ impl Node {
 
     /// Passes the deployment back to a successor of `previous` ([`Self::execute_previous`]);
     /// returns only when the successor did not serve.
-    async fn execute_previous_image(&self, previous: checkpoint::Previous) {
-        let (previous, sysroot, _within) = previous.into_parts();
+    async fn execute_previous_image(
+        &self,
+        (previous, _within): (
+            crate::supervision::PreviousImage,
+            crate::supervision::Within,
+        ),
+    ) {
+        let crate::supervision::PreviousImage {
+            image: previous,
+            sysroot,
+            ..
+        } = previous;
         let current = self
             .revisions
             .current()
@@ -816,7 +830,7 @@ impl Node {
             return;
         };
         // A rolled-back or abandoned update may still be finishing its target-stop cleanup
-        // effects (`Phase::Abandoned` / `Phase::RolledBack`) when `converge` returns `Err`.
+        // effects (`Stage::Abandoned` / `Stage::RolledBack`) when `converge` returns `Err`.
         // Wait for those terminal effects to settle before capturing the exec handoff.
         if let Err(error) = live
             .leader
