@@ -45,11 +45,11 @@ use super::{
 
 /// The snapshot formats this build reads, of which it writes the newest.
 ///
-/// Format 20 unifies arena ledger demands on [`crate::storage::Demand`] paired with their
-/// [`BlockId`] as `(BlockId, crate::storage::Demand)`, superseding format 19's flat 9-field
-/// `arena::Demand` encoding so older binaries are refused during version negotiation rather than
-/// failing mid-deserialization.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(20, 20);
+/// Format 21 pairs segmented maintenance log/trace records (`StepMaintenance` kind 35 and budgeted
+/// record kinds `36..=40`, retiring legacy unbudgeted kinds `2/3/11/29/31`) with the snapshot
+/// format so cross-version live handovers are refused cleanly during `Message::Versions`
+/// negotiation rather than misinterpreting `Message::Log` frames.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 21);
 
 verus! {
 

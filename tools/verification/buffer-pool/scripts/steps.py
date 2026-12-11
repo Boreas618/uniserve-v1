@@ -605,8 +605,12 @@ ACTS = {"attach": ["Attach"], "allocate": ["Allocate"], "pin": ["Pin"], "clone":
         "close-session": ["Lose", "Advance"],
         # A resize of a KV region, a group's slot region or the host region:
         # it takes free units from the region or gives it outside ones, and
-        # evicts nothing.
-        "resize": ["Shrink", "Grow"]}
+        # a shrinking `set_target` may evict cached tail blocks inline.
+        "resize": ["Shrink", "Grow"],
+        "set_target": ["Evict", "Shrink", "Grow"],
+        # One bounded maintenance slice advancing queued evictions, tail shrinks,
+        # closed-region drains, rollback sweeps, or deferred update commits.
+        "step-maintenance": ["Evict", "EvictHost", "Shrink", "CommitUpdate"]}
 
 
 def acts(text):
@@ -1251,7 +1255,7 @@ def step_windows(step, before, after, layouts_of, text):
         if any(before.free.runs.get(region) != after.free.runs.get(region) for region in lacked):
             raise Outside("units of a region the model lacks taken or freed")
         chunks, partners, mixed = memory_of(layouts_of[0])
-        if mixed and text.startswith("resize"):
+        if mixed and text.startswith(("resize", "set_target", "step-maintenance")):
             raise Outside("a resize over KV regions of two unit sizes in one memory")
     except Outside as reason:
         return [], str(reason), None

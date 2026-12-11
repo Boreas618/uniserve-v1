@@ -52,14 +52,21 @@ pub enum SpanEvent {
 pub enum Input {
     /// Admit a session opening with layout `open`.
     Admit { client: ClientId, open: Open },
-    /// Close session `client`.
-    Close(ClientId),
-    /// Take one queue-pair request.
+    /// Close session `client` and advance closing-region eviction by up to `budget` entries
+    /// inline ([`BufferPool::end_budgeted`]; remaining entries drain via [`Input::StepMaintenance`]).
+    Close { client: ClientId, budget: usize },
+    /// Take one queue-pair request with inline maintenance work bounded by `budget`
+    /// ([`BufferPool::take_budgeted`]; remaining entries drain via [`Input::StepMaintenance`]).
     Request {
         queue: QueueId,
         id: RequestId,
         request: Request,
+        budget: usize,
     },
+    /// Advance queued bounded maintenance work (`List`, shrinking `SetTarget`, batch `Evict`,
+    /// `CloseRegion`, `RollBackSweep`, `CommitUpdate`) by up to `budget.max(1)` entries
+    /// ([`BufferPool::step_maintenance`]).
+    StepMaintenance { budget: usize },
     /// Advance a group's `completed` sequence word.
     Advance {
         client: ClientId,
@@ -85,8 +92,10 @@ pub enum Input {
     Lost { queue: QueueId, request: RequestId },
     /// Publish copies produced by trial epoch `epoch`.
     CommitUpdate(u64),
-    /// Roll back trial epoch `epoch` and sweep its unshared copies.
-    RollBack(u64),
+    /// Roll back trial epoch `epoch` and advance its unshared copy sweep by up to `budget`
+    /// entries inline ([`BufferPool::roll_back_budgeted`]; remaining entries drain via
+    /// [`Input::StepMaintenance`]).
+    RollBack { epoch: u64, budget: usize },
     /// Hold host copies for KV-program holder `holder`.
     Hold { holder: u64, keys: Vec<Key> },
     /// Release all host copies held by `holder`.
@@ -141,15 +150,21 @@ pub enum Input {
     /// An allocator's answer to a question the pool asked, or the end of a move, made by consuming
     /// the token ([`Allocate::answer`], [`Migrate::answer`], [`Move::finished`]).
     Reply(Reply),
-    /// Retire host region `region`, which no open session names ([`BufferPool::retire_region`]).
-    RetireRegion(u8),
+    /// Retire host region `region`, which no open session names, advancing eviction by up to
+    /// `budget` entries inline ([`BufferPool::retire_region_budgeted`]).
+    RetireRegion { region: u8, budget: usize },
     /// Attach a host region to open session `client` ([`BufferPool::attach_host`]).
     AttachHost {
         client: ClientId,
         attach: HostAttachment,
     },
-    /// Detach host region `region` from open session `client` ([`BufferPool::detach_host`]).
-    DetachHost { client: ClientId, region: u8 },
+    /// Detach host region `region` from open session `client`, advancing eviction by up to
+    /// `budget` entries inline ([`BufferPool::detach_host_budgeted`]).
+    DetachHost {
+        client: ClientId,
+        region: u8,
+        budget: usize,
+    },
 }
 
 /// Every output [`BufferPool`] produces through [`Machine::next`].
@@ -330,7 +345,7 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
     &&& spec_p5_trial_visibility(post.kv)
     &&& spec_tasks_kept(pre, post)
     &&& match input {
-        Input::Close(client) => seq_extends(
+        Input::Close { client, .. } => seq_extends(
             completions_of_others(pre.completions, client),
             post.completions,
         ),
@@ -345,7 +360,7 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
         | Input::GiveBack { .. }
         | Input::ReleaseBorrows { .. }
         | Input::Revoked(_)
-        | Input::RetireRegion(_) => spec_responds(pre, post, |o: Output| o is Changed),
+        | Input::RetireRegion { .. } => spec_responds(pre, post, |o: Output| o is Changed),
         Input::BorrowerGone { .. } => spec_revokes(pre.responses, post.responses),
         Input::Hold { .. } => spec_responds(pre, post, |o: Output| o is Held),
         Input::GrantSegments { .. } | Input::WithdrawSegment { .. } => spec_responds(
@@ -356,14 +371,15 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
         Input::Borrow { .. } | Input::BorrowFollow { .. } => {
             spec_responds(pre, post, |o: Output| o is Borrowed)
         }
-        Input::Close(_)
+        Input::Close { .. }
         | Input::Request { .. }
+        | Input::StepMaintenance { .. }
         | Input::Advance { .. }
         | Input::Done { .. }
         | Input::Ended { .. }
         | Input::Lost { .. }
         | Input::CommitUpdate(_)
-        | Input::RollBack(_)
+        | Input::RollBack { .. }
         | Input::FollowBatch { .. }
         | Input::FollowEnded { .. }
         | Input::Reply(_) => post.responses == pre.responses,
@@ -520,7 +536,10 @@ pub open(crate) spec fn spec_step_frame(
             &&& peer >= super::lends::REVOKING
                 ==> super::borrows_unchanged_frame(pre, post)
         }
-        Input::Tick(_) | Input::Lost { .. } | Input::GiveBack { .. } => {
+        Input::Tick(_)
+        | Input::Lost { .. }
+        | Input::GiveBack { .. }
+        | Input::StepMaintenance { .. } => {
             &&& super::borrows_preserved(pre, post)
             &&& super::live_copies_preserved(pre, post)
         }
@@ -556,7 +575,8 @@ proof fn lemma_other_input_step_frame(pre: BufferPool, post: BufferPool, input: 
             || input is ReleaseBorrows
             || input is Tick
             || input is Lost
-            || input is GiveBack),
+            || input is GiveBack
+            || input is StepMaintenance),
     ensures
         spec_step_frame(pre, post, input),
 {
@@ -564,7 +584,7 @@ proof fn lemma_other_input_step_frame(pre: BufferPool, post: BufferPool, input: 
 }
 
 /// Establishing `spec_step_frame` from each framed `BufferPool` method's postcondition without
-/// unfolding frame quantifiers across `BufferPool::take`'s 26-way dispatch.
+/// unfolding frame quantifiers across `BufferPool::take`'s 27-way dispatch.
 proof fn lemma_framed_input_step_frame(pre: BufferPool, post: BufferPool, input: Input)
     requires
         match input {
@@ -588,7 +608,10 @@ proof fn lemma_framed_input_step_frame(pre: BufferPool, post: BufferPool, input:
                 &&& peer >= super::lends::REVOKING
                     ==> super::borrows_unchanged_frame(pre, post)
             }
-            Input::Tick(_) | Input::Lost { .. } | Input::GiveBack { .. } => {
+            Input::Tick(_)
+            | Input::Lost { .. }
+            | Input::GiveBack { .. }
+            | Input::StepMaintenance { .. } => {
                 &&& super::borrows_preserved(pre, post)
                 &&& super::live_copies_preserved(pre, post)
             }
@@ -627,13 +650,22 @@ impl Machine for BufferPool {
                 self.respond(Output::Admitted(result));
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
-            Input::Close(client) => {
-                self.close(client);
+            Input::Close { client, budget } => {
+                self.end_budgeted(client, budget);
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
-            Input::Request { queue, id, request } => {
-                BufferPool::take(self, queue, id, request);
+            Input::Request {
+                queue,
+                id,
+                request,
+                budget,
+            } => {
+                self.take_budgeted(queue, id, request, budget);
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::StepMaintenance { budget } => {
+                let _ = self.step_maintenance(budget);
+                proof { lemma_framed_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::Advance {
                 client,
@@ -670,8 +702,8 @@ impl Machine for BufferPool {
                 self.commit_update(epoch);
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
-            Input::RollBack(epoch) => {
-                self.roll_back(epoch);
+            Input::RollBack { epoch, budget } => {
+                self.roll_back_budgeted(epoch, budget);
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::Hold { holder, keys } => {
@@ -760,8 +792,8 @@ impl Machine for BufferPool {
                 self.answered(answer);
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
-            Input::RetireRegion(region) => {
-                let retired = self.retire_region(region);
+            Input::RetireRegion { region, budget } => {
+                let retired = self.retire_region_budgeted(region, budget);
                 self.respond(Output::Changed(retired));
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
@@ -770,8 +802,12 @@ impl Machine for BufferPool {
                 self.respond(Output::HostAttached(result));
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
-            Input::DetachHost { client, region } => {
-                let (retired, unnamed) = self.detach_host(client, region);
+            Input::DetachHost {
+                client,
+                region,
+                budget,
+            } => {
+                let (retired, unnamed) = self.detach_host_budgeted(client, region, budget);
                 self.respond(Output::HostDetached { retired, unnamed });
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }

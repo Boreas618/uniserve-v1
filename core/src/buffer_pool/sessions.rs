@@ -5244,6 +5244,11 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
             final(self).store.cache.keys_spec() == old(self).store.cache.keys_spec(),
             final(self).store.cache.vals_spec().len() == old(self).store.cache.vals_spec().len(),
             forall|c: int|

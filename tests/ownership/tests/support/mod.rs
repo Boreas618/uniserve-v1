@@ -160,6 +160,7 @@ impl Pool {
                 queue: QUEUE,
                 id,
                 request,
+                budget: usize::MAX,
             },
         );
         id
