@@ -337,7 +337,7 @@ impl GateTally {
             }
             let mut diverged = BTreeSet::new();
             for (&(index, step), &kept) in plan_scored.iter().zip(&ref_scored) {
-                let expected_rows = plan.buckets[step.bucket].logits() as usize;
+                let expected_rows = step.active_logits_rows(&plan.buckets[step.bucket]);
                 tally.expected_rows += expected_rows;
                 let next = &candidate.steps[index];
                 let valid_shape = expected_rows > 0
