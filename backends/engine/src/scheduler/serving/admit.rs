@@ -520,6 +520,12 @@ impl Scheduler {
         }) {
             return Err("generation request requires worker KV resources".to_owned());
         }
+        if request.extras.contains_key(super::super::ISOLATION_KEY) {
+            return Err(format!(
+                "request extras must not set reserved key `{}`",
+                super::super::ISOLATION_KEY
+            ));
+        }
         if let Err(error) = request.validate() {
             return Err(format!("invalid generation request: {error:?}"));
         }
@@ -934,8 +940,11 @@ impl Scheduler {
         home: usize,
         prompt_len: usize,
     ) -> Option<usize> {
-        let mut inputs = self.inputs();
-        inputs.set_decode_probe(id.0, u32::try_from(prompt_len).unwrap_or(u32::MAX));
+        self.sync_schedule_inputs();
+        let mut previous = None;
+        self.schedule.update_inputs(|inputs| {
+            previous = inputs.set_decode_probe(id.0, u32::try_from(prompt_len).unwrap_or(u32::MAX));
+        });
         let budget = self.step_budget();
         let groups: Vec<Group> = (0..self.groups.len())
             .map(|pos| {
@@ -949,8 +958,13 @@ impl Scheduler {
             })
             .collect();
         let views = vec![View::new(id, Some(home))];
-        self.schedule.serve(inputs);
-        let answered = self.schedule.pick(views, groups, budget).ok()?;
+        let answered = self.schedule.pick(views, groups, budget).ok();
+        self.schedule.update_inputs(|inputs| {
+            if let Some(fields) = previous {
+                inputs.restore_fields(id.0, fields);
+            }
+        });
+        let answered = answered?;
         for (group_idx, work) in answered {
             if work.iter().any(|&(req_idx, _)| req_idx == 0) {
                 return Some(group_idx);
@@ -1016,8 +1030,7 @@ impl Scheduler {
     fn reject_waiting(&mut self) {
         let ids: Vec<RequestId> = self.requests.waiting.iter().copied().collect();
         let views = ids.iter().map(|&id| View::new(id, None)).collect();
-        let inputs = self.inputs();
-        self.schedule.serve(inputs);
+        self.sync_schedule_inputs();
         match self.schedule.reject(views) {
             Ok(rejected) => {
                 for position in rejected {
@@ -1148,6 +1161,12 @@ impl Scheduler {
         self.perform();
         // The rows set aside that the pool placed since launch first, as the open answer of this
         // decision; the schedule is asked once no answer waits.
+        let aside_ids = self.serving.aside();
+        if !aside_ids.is_empty() {
+            for id in aside_ids {
+                self.requests.mark_record_dirty(id);
+            }
+        }
         self.serving.rejoin();
         self.perform();
         if self.serving.deciding() {
@@ -1156,29 +1175,33 @@ impl Scheduler {
         }
         // Break a mutual shortage-wait stall before asking `Serving` for ready candidates.
         if self.serving.resolve_shortage_stall(self.returning()) {
+            self.requests.mark_records_full_resync();
             self.perform();
         }
         let (active_requests, groups) = self.serving.candidates();
         // A request is judged for starvation only while it is ready (not shortage-parked inside
         // `Serving`) and a group has room.
-        self.requests
-            .passed_over
-            .retain(|request, _| !groups.is_empty() && active_requests.contains(request));
-        // The requests the scheduler preempted that wait still: one that ended meanwhile (a
-        // cancellation, a drain) is forgotten. While handoff imports are pending, defer
-        // re-admitting brand-new non-continuations so they do not re-fill `kv_rw` ahead of imports.
-        let waiting: HashSet<RequestId> = self.serving.preempted().into_iter().collect();
-        self.requests
-            .preempted
-            .retain(|request| waiting.contains(request));
+        if !self.requests.passed_over.is_empty() {
+            if groups.is_empty() {
+                self.requests.passed_over.clear();
+            } else {
+                let active_set: HashSet<RequestId> = active_requests.iter().copied().collect();
+                self.requests
+                    .passed_over
+                    .retain(|request, _| active_set.contains(request));
+            }
+        }
+        // Authoritative preempted requests from `Serving` (single source of truth), excluding
+        // requests currently awaiting an emitted host-tier `Load` or arrival `List`. While
+        // handoff imports are pending, defer re-admitting brand-new non-continuations so they do
+        // not re-fill `kv_rw` ahead of imports.
         let mut preempted: Vec<RequestId> = self
-            .requests
-            .preempted
-            .iter()
-            .filter(|id| {
+            .resumable_preempted()
+            .into_iter()
+            .filter(|&req_id| {
                 let is_continuation = self
                     .requests
-                    .get(id)
+                    .get(&req_id)
                     .is_some_and(|entry| entry.input.lend.is_some());
                 if !self.serving.allow_admission(is_continuation) {
                     return false;
@@ -1188,7 +1211,7 @@ impl Scheduler {
                 // capacity; doing so would thrash it back into `Shortage` before smaller
                 // requests finish and before growth arrives.
                 if let (Some(&home), Some(entry)) =
-                    (self.requests.homes.get(id), self.requests.get(id))
+                    (self.requests.homes.get(&req_id), self.requests.get(&req_id))
                     && self.below_reach(home)
                     && !self.fits_now(home, entry.prompt.len(), entry.binding.writes)
                 {
@@ -1196,7 +1219,6 @@ impl Scheduler {
                 }
                 true
             })
-            .copied()
             .collect();
         preempted.sort_unstable();
         // The arrivals that contend for the slots, in arrival order ([`Scheduler::contended`]):
@@ -1222,8 +1244,7 @@ impl Scheduler {
             .map(|&id| (id, reached(&self.serving, id)))
             .collect();
 
-        let inputs = self.inputs();
-        self.schedule.serve(inputs);
+        self.sync_schedule_inputs();
         let budget = self.step_budget();
         // A pick of a request with images holds its blocks whole (`images::hold_whole`).
         let reaches = self.reaches(&active_requests);
@@ -1240,17 +1261,17 @@ impl Scheduler {
             .map(|&group| (group, self.room_positions(group as usize)))
             .collect();
         // A request whose positions are being copied to another group is lent to no decision
-        // until the copy ends.
-        let moving: std::collections::HashSet<RequestId> = self
-            .requests
-            .iter()
-            .filter(|(_, entry)| entry.handoff.moving)
-            .map(|(&id, _)| id)
-            .collect();
-        let preempted: Vec<RequestId> = preempted
-            .into_iter()
-            .filter(|id| !moving.contains(id))
-            .collect();
+        // until the copy ends. Prune the incrementally-tracked `moving` set in O(moving.len()).
+        self.requests.prune_moving();
+        let moving = &self.requests.moving;
+        let preempted: Vec<RequestId> = if moving.is_empty() {
+            preempted
+        } else {
+            preempted
+                .into_iter()
+                .filter(|id| !moving.contains(id))
+                .collect()
+        };
 
         let schedule = &mut self.schedule;
         let mut fault = None;
@@ -1378,6 +1399,7 @@ impl Scheduler {
         let now = self.clock.now();
         for (id, reached_before) in before {
             if reached(&self.serving, id) != reached_before {
+                self.requests.mark_record_dirty(id);
                 self.requests.passed_over.remove(&id);
             } else {
                 self.requests.passed_over.entry(id).or_insert(now);

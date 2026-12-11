@@ -524,13 +524,15 @@ impl Pair {
     }
 
     /// Maximum keys per `Request::Store` so both the request and its `Completion::Copy` response
-    /// fit comfortably within a quarter of the queue ring.
+    /// fit comfortably within a quarter of the queue ring, derived from `storage::runtime::wire`.
     pub(super) fn max_store_keys(&self) -> usize {
         let pages = self.max_class_pages();
-        // `Completion::Copy` fields: group (1) + encodings tag (1) + 4 list headers + per-key
-        // digest, source/destination pages, and written parts mask, plus record framing.
-        let per_key = KEY + 2 * PAGE * pages + 8;
-        let overhead = 8 + 1 + 2 + 4 * LIST + 8 + LENGTH_WORD;
+        let overhead = runtime::wire::framed_record_bytes(
+            usize::MAX,
+            runtime::wire::max_store_copy_payload(0, pages),
+        );
+        let per_key = runtime::wire::max_store_copy_payload(1, pages)
+            .saturating_sub(runtime::wire::max_store_copy_payload(0, pages));
         let budget = self.ring() / 4;
         budget
             .saturating_sub(overhead)
@@ -540,13 +542,20 @@ impl Pair {
     }
 
     /// Maximum keys per `Request::Pin` on `class` so both the request and its `Completion::Pinned`
-    /// response fit comfortably within a quarter of the queue ring.
+    /// response fit comfortably within a quarter of the queue ring, derived from
+    /// `storage::runtime::wire`.
     pub(super) fn max_pin_keys(&self, class: u8) -> usize {
         let pages = self
             .shape(class)
             .map_or_else(|| self.max_class_pages(), |shape| shape.pages.max(1));
-        let per_key = KEY.max(LIST + PAGE * pages);
-        let overhead = 8 + 1 + 8 + 1 + 4 + LIST + 4 + LENGTH_WORD;
+        let per_block = runtime::wire::max_pinned_payload(1, pages)
+            .saturating_sub(runtime::wire::max_pinned_payload(0, pages));
+        let per_key = runtime::wire::KEY_BYTES.max(per_block);
+        let overhead = runtime::wire::framed_record_bytes(
+            usize::MAX,
+            runtime::wire::max_pinned_payload(0, pages),
+        )
+        .saturating_add(16);
         let budget = self.ring() / 4;
         budget
             .saturating_sub(overhead)
@@ -675,7 +684,9 @@ impl Pair {
             return;
         }
         let bound = self.ring_on(Lane::Hot) / 4;
-        let max_keys = (bound.saturating_sub(64) / KEY).max(1);
+        let overhead =
+            runtime::wire::framed_record_bytes(usize::MAX, runtime::wire::max_evicted_payload(0));
+        let max_keys = (bound.saturating_sub(overhead) / runtime::wire::KEY_BYTES).max(1);
         if keys.len() <= max_keys {
             self.submit(runtime::Request::Evict { keys });
             return;
@@ -1745,12 +1756,14 @@ impl Pair {
         }
     }
 
-    /// The most bytes the completion of `request` takes in the completion queue, with its number,
-    /// variant and length word, padded, at most a whole ring.
+    /// The most bytes the completion of `request` takes in the completion queue, derived directly
+    /// from the protocol's authoritative wire bounds (`storage::runtime::wire`), padded, at most a
+    /// whole ring.
     fn response_bytes(&self, lane: Lane, request: &runtime::Request) -> usize {
+        use runtime::wire;
         let ring = self.ring_on(lane);
 
-        let fields = match request {
+        let payload = match request {
             runtime::Request::Detach { .. }
             | runtime::Request::Release { .. }
             | runtime::Request::Commit { .. }
@@ -1758,28 +1771,21 @@ impl Pair {
             | runtime::Request::Reply { .. }
             | runtime::Request::Moved { .. }
             | runtime::Request::Instance
-            | runtime::Request::Lease { .. } => Some(0),
-            // `Finish` answers `Done`, `Cloned`, `Loaded`, `Duplicate`, `Saved`, `Restored`,
-            // `Refused`, or `Stored { keys: [] }`: at most an empty list header.
-            runtime::Request::Finish { .. } => Some(LIST),
-            runtime::Request::Attach { .. } => Some(4),
-            // `Resized` states the arena's bytes.
-            runtime::Request::SetTarget { .. } => Some(8),
-            runtime::Request::Evict { keys } => Some(LIST + KEY.saturating_mul(keys.len())),
-            // `Store` answers `Stored { keys }`, `Shortage`, `Refused`, or `Copy` whose source and
-            // destination each hold at most `max_class_pages` pages per key with `encodings = None`.
+            | runtime::Request::Lease { .. } => Some(wire::max_status_payload()),
+            runtime::Request::Finish { .. } => Some(wire::max_finish_payload()),
+            runtime::Request::Attach { .. } => Some(wire::max_attached_payload()),
+            runtime::Request::SetTarget { .. } => Some(wire::max_resized_payload()),
+            runtime::Request::Evict { keys } => Some(wire::max_evicted_payload(keys.len())),
             runtime::Request::Store { keys, .. } => {
                 let pages = self.max_class_pages();
-                Some(2 + 4 * LIST + keys.len().saturating_mul(KEY + 2 * PAGE * pages + 8))
+                Some(wire::max_store_copy_payload(keys.len(), pages))
             }
-            // Each key's block: its pages.
             runtime::Request::Pin { class, keys, .. } => self
                 .shape(*class)
-                .map(|shape| LIST + keys.len().saturating_mul(LIST + PAGE * shape.pages) + 4),
-            // Each taken position's block: its pages.
+                .map(|shape| wire::max_pinned_payload(keys.len(), shape.pages)),
             runtime::Request::Take { class, count, .. } => self
                 .shape(*class)
-                .map(|shape| LIST + (*count as usize).saturating_mul(LIST + PAGE * shape.pages)),
+                .map(|shape| wire::max_taken_payload(*count as usize, shape.pages)),
             // One `Imported { pages }` (or incremental `Followed { blocks, pages, done }` / smaller
             // `Shortage`/`Failed`/`Refused`), plus allocator `Upcall`s.
             runtime::Request::Import { tables, follow, .. } => {
@@ -1803,14 +1809,17 @@ impl Pair {
                     };
                     let pages = (count as usize).saturating_mul(shape.pages);
                     total_pages = total_pages.saturating_add(pages);
-                    let ask = record_bytes(ring, 8 + 1 + LIST + DEMAND.saturating_mul(pages) + 1);
+                    let ask = wire::framed_record_bytes(ring, wire::max_upcall_payload(pages, 0));
                     upcalls = upcalls.saturating_add(ask);
                 }
-                let imported = record_bytes(ring, LIST + PAGE.saturating_mul(total_pages));
+                let imported = wire::framed_record_bytes(
+                    ring,
+                    wire::max_imported_payload(total_pages)
+                        .max(wire::max_shortage_payload(total_pages)),
+                );
                 return imported.saturating_add(upcalls).min(ring);
             }
-            // One `Place` (or `Shortage`) per item, and before them the allocator's question
-            // about their pages ([`GrowBytes`]).
+            // One `Place` (or `Shortage`) per item, plus the allocator's `Upcall` over their pages.
             runtime::Request::Grow { items, .. } => {
                 return items
                     .iter()
@@ -1822,7 +1831,7 @@ impl Pair {
             _ => None,
         };
 
-        fields.map_or(ring, |fields| record_bytes(ring, fields))
+        payload.map_or(ring, |bytes| wire::framed_record_bytes(ring, bytes))
     }
 
     /// The block shape of context class `class`.
@@ -1840,45 +1849,40 @@ impl Pair {
         self.ring_on(Lane::Hot)
     }
 
-    /// The most a `Grow` item of `reaches` adds to its request's response: its `Place` record
-    /// (the blocks of each reach it may place, each its class, position and pages) and the pages
-    /// it may ask the allocator for. `None` for a reach of no context class.
+    /// The most a `Grow` item of `reaches` adds to its request's response: the larger of its
+    /// `Place` and `Shortage` payloads, and the pages it may ask the allocator for. `None` for a
+    /// reach of no context class.
     fn item_bytes(&self, reaches: &[(u8, u32)]) -> Option<GrowBytes> {
-        let (fields, pages) = reaches.iter().try_fold(
-            (8 + 4 + LIST, 0usize),
-            |(fields, pages), (class, through)| {
+        use runtime::wire;
+        let (place_payload, pages) = reaches.iter().try_fold(
+            (wire::PLACE_HEADER_BYTES, 0usize),
+            |(payload, pages), (class, through)| {
                 let shape = self.shape(*class)?;
                 let blocks = match shape.positions {
                     Some(positions) => through.div_ceil(positions.max(1)) as usize,
                     None => 1,
                 };
-                let block = 1 + 4 + LIST + PAGE * shape.pages;
+                let block = wire::placed_block_bytes(shape.pages);
                 Some((
-                    fields.saturating_add(blocks.saturating_mul(block)),
+                    payload.saturating_add(blocks.saturating_mul(block)),
                     pages.saturating_add(blocks.saturating_mul(shape.pages)),
                 ))
             },
         )?;
+        let item_payload = place_payload.max(wire::max_shortage_payload(pages));
         Some(GrowBytes {
-            places: record_bytes(self.ring(), fields),
+            places: wire::framed_record_bytes(self.ring(), item_payload),
             pages,
         })
     }
 }
 
-// The fields of the records (`hlse_core::storage`): a key, a page, a list's length, a demand.
-const KEY: usize = 32;
-const PAGE: usize = 20;
-const LIST: usize = 4;
-const DEMAND: usize = 39;
-
 /// The most a `Grow`'s response takes of the completion queue, summed over its items: a `Place`
-/// record per item (a `Shortage` is smaller), and the one question about every page the items
-/// may need, which the pool writes under number 0 and which must find room too (an `Upcall` of one
-/// demand per page, `Reply` consuming it).
+/// (or `Shortage`) record per item, and the allocator's `Upcall` over every page the items may
+/// need.
 #[derive(Clone, Copy, Debug, Default)]
 struct GrowBytes {
-    /// The bytes of the items' `Place` records, each padded.
+    /// The framed bytes of the items' `Place`/`Shortage` records.
     places: usize,
     /// The pages the items may ask for.
     pages: usize,
@@ -1895,18 +1899,12 @@ impl GrowBytes {
 
     /// The bytes of the whole response in a ring of `ring` bytes, at most the ring.
     fn total(self, ring: usize) -> usize {
-        let ask = record_bytes(ring, 8 + 1 + LIST + DEMAND * self.pages + 1);
+        let ask = runtime::wire::framed_record_bytes(
+            ring,
+            runtime::wire::max_upcall_payload(self.pages, 0),
+        );
         self.places.saturating_add(ask).min(ring)
     }
-}
-
-/// The bytes a completion record of `fields` bytes takes in a ring of `ring` bytes: its number
-/// and variant, padded to 8 bytes, with its length word; at most the whole ring.
-fn record_bytes(ring: usize, fields: usize) -> usize {
-    let record = 8usize.saturating_add(1).saturating_add(fields.max(1));
-    record
-        .checked_next_multiple_of(8)
-        .map_or(ring, |padded| (padded + LENGTH_WORD).min(ring))
 }
 
 /// Whether two requests are the same but for their stamps, without cloning.
@@ -2256,7 +2254,11 @@ mod tests {
     #[test]
     fn bulk_evicts_split_into_bounded_slices() {
         let (mut pair, mut pool) = test_pair();
-        let cap = ((pair.ring_on(Lane::Cold) / 4).saturating_sub(64) / KEY).max(1);
+        let overhead =
+            runtime::wire::framed_record_bytes(usize::MAX, runtime::wire::max_evicted_payload(0));
+        let cap = ((pair.ring_on(Lane::Hot) / 4).saturating_sub(overhead)
+            / runtime::wire::KEY_BYTES)
+            .max(1);
         let total = cap * 2 + 5;
         let keys: Vec<storage::Key> = (0..total)
             .map(|index| {
@@ -2756,5 +2758,108 @@ mod tests {
             matches!((lease_pos, target_pos, evict_pos, list_pos), (Some(l), Some(t), Some(e), Some(li)) if l < t && t < e && e < li),
             "Lease -> SetTarget -> Evict -> waiting List must travel in strict FIFO on Lane::Hot: {hot_seen:?}"
         );
+    }
+
+    /// Parity test: verifies `Pair::response_bytes` strictly covers the actual worst-case framed
+    /// wire length of every `Completion` the buffer pool can return (including dual-arena
+    /// `Upcall { arena: Some, copy_of: Some(Page) }` and `Copy { encodings: Some }`).
+    #[test]
+    fn response_bytes_covers_worst_case_encoded_completions() {
+        let (pair, _pool) = test_pair();
+        let framed = |comp: runtime::Completion| -> usize {
+            let mut buf = Vec::new();
+            comp.encode(runtime::RequestId(u64::MAX), &mut buf);
+            buf.len().next_multiple_of(8) + LENGTH_WORD
+        };
+        let sample_page = runtime::Page {
+            arena: 1,
+            offset: 4096,
+            bytes: 2 * 1024 * 1024,
+        };
+        let worst_demand = runtime::Demand {
+            owner: OwnerId(u64::MAX),
+            context: 0,
+            position: 9,
+            arena: 1,
+            bytes: 2 * 1024 * 1024,
+            align: 4096,
+            optional: true,
+            copy_of: Some(runtime::Location::Page(sample_page)),
+        };
+
+        // `Request::Grow` with 2 blocks (32 positions): `Place` + `Upcall` (with arena=Some and
+        // copy_of=Some(Page)).
+        let grow_req = runtime::Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 32)])],
+        };
+        let place_bytes = framed(runtime::Completion::Place {
+            owner: OwnerId(1),
+            through: 32,
+            blocks: vec![(0, 0, vec![sample_page]), (0, 1, vec![sample_page])],
+        });
+        let upcall_bytes = framed(runtime::Completion::Upcall {
+            question: 1,
+            migrate: false,
+            demands: vec![worst_demand, worst_demand],
+            held: None,
+            arena: Some(1),
+        });
+        assert!(
+            pair.response_bytes(Lane::Hot, &grow_req) >= place_bytes + upcall_bytes,
+            "Grow budget {} must cover Place ({place_bytes}) + Upcall ({upcall_bytes})",
+            pair.response_bytes(Lane::Hot, &grow_req)
+        );
+
+        // `Request::Store` with 2 keys: `Completion::Copy` with `encodings: Some`.
+        let store_req = runtime::Request::Store {
+            group: GroupId(0),
+            keys: vec![storage::Key([1; 32]), storage::Key([2; 32])],
+            tier: runtime::Medium::Host,
+        };
+        let copy_bytes = framed(runtime::Completion::Copy {
+            group: GroupId(0),
+            keys: vec![storage::Key([1; 32]), storage::Key([2; 32])],
+            from: vec![sample_page, sample_page],
+            to: vec![sample_page, sample_page],
+            encodings: Some(([0xaa; 32], [0xbb; 32])),
+            parts: vec![u64::MAX, u64::MAX],
+        });
+        assert!(
+            pair.response_bytes(Lane::Hot, &store_req) >= copy_bytes,
+            "Store budget {} must cover Copy ({copy_bytes})",
+            pair.response_bytes(Lane::Hot, &store_req)
+        );
+
+        // `Request::Import` with 2 blocks: `Imported` + `Upcall`.
+        let import_req = runtime::Request::Import {
+            owner: OwnerId(1),
+            tables: vec![(0, 0, 2)],
+            lender: runtime::Lender {
+                endpoint: None,
+                session: 1,
+                owner: OwnerId(2),
+            },
+            follow: false,
+            transport: runtime::TransportCode(0),
+            trace: 0,
+        };
+        let imported_bytes = framed(runtime::Completion::Imported {
+            pages: vec![sample_page, sample_page],
+        });
+        assert!(
+            pair.response_bytes(Lane::Hot, &import_req) >= imported_bytes + upcall_bytes,
+            "Import budget {} must cover Imported ({imported_bytes}) + Upcall ({upcall_bytes})",
+            pair.response_bytes(Lane::Hot, &import_req)
+        );
+
+        // `Request::SetTarget`: `Completion::Resized`.
+        let target_req = runtime::Request::SetTarget {
+            arena: 0,
+            bytes: 1 << 30,
+        };
+        let resized_bytes = framed(runtime::Completion::Resized { bytes: 1 << 30 });
+        assert!(pair.response_bytes(Lane::Cold, &target_req) >= resized_bytes);
     }
 }

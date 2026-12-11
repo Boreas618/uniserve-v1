@@ -193,26 +193,15 @@ impl OwnerLedger {
 
 /// Minimal host view served exclusively to custom third-party WebAssembly allocators via
 /// `hlse::allocator::{arenas, held}`. Built-in `Slabs` never allocates this structure.
+///
+/// Capacity authority (`arenas`, `bounds`, `mapped`) lives solely in [`LedgerAllocator`];
+/// `WasmPlaces::arenas` holds only the pre-computed effective quota bytes synchronized from
+/// [`LedgerAllocator::effective_quota`].
 #[derive(Debug, Default)]
 struct WasmPlaces {
     arenas: Vec<Arena>,
-    bounds: BTreeMap<u32, u64>,
-    mapped: BTreeMap<u32, u64>,
     held: BTreeMap<(u32, u64), u64>,
     fetched: BTreeMap<u32, u64>,
-}
-
-impl WasmPlaces {
-    fn quota(&self, arena: &Arena) -> u64 {
-        let mut cap = arena.bytes;
-        if let Some(&bound) = self.bounds.get(&arena.index) {
-            cap = cap.min(bound);
-        }
-        if let Some(&mapped) = self.mapped.get(&arena.index) {
-            cap = cap.min(mapped);
-        }
-        cap
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -251,15 +240,7 @@ impl Scheduler for AllocatorScheduler {
     }
 
     fn arenas(&self) -> Vec<Arena> {
-        let places = lock(&self.host.0);
-        places
-            .arenas
-            .iter()
-            .map(|arena| Arena {
-                bytes: places.quota(arena),
-                ..arena.clone()
-            })
-            .collect()
+        lock(&self.host.0).arenas.clone()
     }
 
     fn held(&self, arena: u32, from: u64) -> Vec<Page> {
@@ -326,7 +307,7 @@ impl CustomWasm {
         let places = lock(&self.host.0);
         let mut items: u64 = 0;
         for arena in &places.arenas {
-            let bytes = places.quota(arena);
+            let bytes = arena.bytes;
             let (indexed, counted) = if named.contains(&arena.index) {
                 let indexed = self.indexed.insert(arena.index, bytes);
                 (indexed, every || indexed != Some(bytes))
@@ -525,6 +506,10 @@ impl Allocator {
         self.instances[idx].set_mapped_limit(arena, bytes);
     }
 
+    pub(super) fn mapped_limit(&self, arena: u32) -> Option<u64> {
+        self.instances[self.instance_of(arena)].mapped_limit(arena)
+    }
+
     pub(super) fn usage(&self, arena: u32) -> (u64, u64) {
         self.instances[self.instance_of(arena)].usage(arena)
     }
@@ -719,6 +704,33 @@ impl Allocator {
         Ok((fits, answers))
     }
 
+    /// Read-only slot-level room query for native `Slabs` instances without mutating compaction
+    /// state; returns `None` when any queried arena is backed by a custom WebAssembly allocator.
+    pub(super) fn room_readonly(&self, sizes: &[Room]) -> Option<Vec<Fit>> {
+        if sizes.is_empty() {
+            return Some(Vec::new());
+        }
+        if self.instances.len() == 1 {
+            return self.instances[0].room_readonly(sizes);
+        }
+        let mut grouped: Vec<Vec<(usize, Room)>> = vec![Vec::new(); self.instances.len()];
+        for (pos, &size) in sizes.iter().enumerate() {
+            grouped[self.instance_of(size.arena)].push((pos, size));
+        }
+        let mut out: Vec<Option<Fit>> = vec![None; sizes.len()];
+        for (idx, group) in grouped.into_iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            let group_sizes: Vec<Room> = group.iter().map(|&(_, s)| s).collect();
+            let fits = self.instances[idx].room_readonly(&group_sizes)?;
+            for ((pos, _), fit) in group.into_iter().zip(fits) {
+                out[pos] = Some(fit);
+            }
+        }
+        out.into_iter().collect()
+    }
+
     pub(super) fn vacancy(&mut self, sizes: &[(u32, u64, u64)]) -> Option<Vec<Vacancy>> {
         if sizes.is_empty() {
             return None;
@@ -854,8 +866,6 @@ impl LedgerAllocator {
         let backend = if let Some(deployment) = module {
             let host = WasmHost(Arc::new(Mutex::new(WasmPlaces {
                 arenas: arenas.clone(),
-                bounds: BTreeMap::new(),
-                mapped: BTreeMap::new(),
                 held: BTreeMap::new(),
                 fetched: BTreeMap::new(),
             })));
@@ -918,36 +928,14 @@ impl LedgerAllocator {
         cap
     }
 
-    fn effective_arenas(&self) -> Vec<Arena> {
-        self.arenas
-            .iter()
-            .map(|arena| Arena {
-                bytes: self.effective_quota(arena.index),
-                ..arena.clone()
-            })
-            .collect()
-    }
-
     fn sync_arena_quota(&mut self, arena: u32) {
         let quota = self.effective_quota(arena);
-        let ledger_bytes = self.bytes(arena);
         match &mut self.backend {
             Backend::Native(slabs) => slabs.set_arena_quota(arena, quota),
             Backend::Custom(wasm) => {
                 let mut places = lock(&wasm.host.0);
                 if let Some(known) = places.arenas.iter_mut().find(|known| known.index == arena) {
-                    known.bytes = ledger_bytes;
-                }
-                match self.bounds.get(&arena) {
-                    Some(&b) => {
-                        places.bounds.insert(arena, b);
-                    }
-                    None => {
-                        places.bounds.remove(&arena);
-                    }
-                }
-                if let Some(&m) = self.mapped.get(&arena) {
-                    places.mapped.insert(arena, m);
+                    known.bytes = quota;
                 }
             }
         }
@@ -974,10 +962,11 @@ impl LedgerAllocator {
 
     fn set_mapped_limit(&mut self, arena: u32, bytes: u64) {
         self.mapped.insert(arena, bytes);
-        if let Backend::Native(slabs) = &mut self.backend {
-            slabs.set_arena_mapped(arena, bytes);
-        }
         self.sync_arena_quota(arena);
+    }
+
+    fn mapped_limit(&self, arena: u32) -> Option<u64> {
+        self.mapped.get(&arena).copied()
     }
 
     fn reach(&self, arena: u32) -> (u64, u64) {
@@ -1321,7 +1310,7 @@ impl LedgerAllocator {
             Backend::Native(slabs) => {
                 if migrate {
                     let moves = slabs
-                        .migrate_native(&asked, self.copy_budget)
+                        .migrate_native(&asked, self.copy_budget, &self.mapped)
                         .into_iter()
                         .map(|moved| self.move_of(moved))
                         .collect::<Result<Vec<_>, Fault>>()?;
@@ -1338,29 +1327,8 @@ impl LedgerAllocator {
                 match self.ask_custom(&asked, migrate) {
                     Ok(answer) => answer,
                     Err(fault) => {
-                        tracing::warn!(%fault, method, items, "the deployment's allocator faulted: native slab allocator answers");
-                        self.fall_back_to_native();
-                        answers.push(runtime::Request::Instance);
-                        match &mut self.backend {
-                            Backend::Native(slabs) => {
-                                if migrate {
-                                    let moves = slabs
-                                        .migrate_native(&asked, self.copy_budget)
-                                        .into_iter()
-                                        .map(|moved| self.move_of(moved))
-                                        .collect::<Result<Vec<_>, Fault>>()?;
-                                    Asked::Moves(moves)
-                                } else {
-                                    let offsets = slabs.allocate_native(&asked, |req_id| {
-                                        pending(RequestId(req_id.0))
-                                    });
-                                    Asked::Offsets(offsets)
-                                }
-                            }
-                            Backend::Custom(_) => {
-                                unreachable!("fall_back_to_native installs Native")
-                            }
-                        }
+                        tracing::error!(%fault, method, items, "the deployment's custom allocator faulted");
+                        return Err(fault);
                     }
                 }
             }
@@ -1530,9 +1498,8 @@ impl LedgerAllocator {
         match told {
             Ok(()) => Ok(Vec::new()),
             Err(fault) => {
-                tracing::warn!(%fault, method = "fix", items, "the deployment's allocator faulted: native slab allocator answers");
-                self.fall_back_to_native();
-                Ok(vec![runtime::Request::Instance])
+                tracing::error!(%fault, method = "fix", items, "the deployment's custom allocator faulted");
+                Err(fault)
             }
         }
     }
@@ -1577,15 +1544,24 @@ impl LedgerAllocator {
         match deallocated {
             Ok(()) => Ok(Vec::new()),
             Err(fault) => {
-                tracing::warn!(%fault, method = "deallocate", items, "the deployment's allocator faulted: native slab allocator answers");
-                self.fall_back_to_native();
-                Ok(vec![runtime::Request::Instance])
+                tracing::error!(%fault, method = "deallocate", items, "the deployment's custom allocator faulted");
+                Err(fault)
             }
         }
     }
 
+    fn room_readonly(&self, sizes: &[Room]) -> Option<Vec<Fit>> {
+        match &self.backend {
+            Backend::Native(slabs) => {
+                let fits = slabs.room_readonly_native(sizes);
+                (fits.len() == sizes.len()).then_some(fits)
+            }
+            Backend::Custom(_) => None,
+        }
+    }
+
     fn room(&mut self, sizes: &[Room]) -> Result<(Option<Vec<Fit>>, Vec<runtime::Request>), Fault> {
-        let mut answers = self.sync_fixed_if_uncalled()?;
+        let answers = self.sync_fixed_if_uncalled()?;
         let counted = match &mut self.backend {
             Backend::Native(slabs) => slabs.room_native(sizes),
             Backend::Custom(wasm) => {
@@ -1599,28 +1575,24 @@ impl LedgerAllocator {
                 ) {
                     Ok(counted) => counted,
                     Err(fault) => {
-                        tracing::warn!(%fault, method = "room", items, "the deployment's allocator faulted: native slab allocator answers");
-                        self.fall_back_to_native();
-                        if !answers.contains(&runtime::Request::Instance) {
-                            answers.push(runtime::Request::Instance);
-                        }
-                        match &mut self.backend {
-                            Backend::Native(slabs) => slabs.room_native(sizes),
-                            Backend::Custom(_) => {
-                                unreachable!("fall_back_to_native installs Native")
-                            }
-                        }
+                        tracing::error!(%fault, method = "room", items, "the deployment's custom allocator faulted");
+                        return Err(fault);
                     }
                 }
             }
         };
-        let counted = (counted.len() == sizes.len()).then_some(counted);
-        self.compacting = counted.as_ref().is_some_and(|fits| {
-            fits.iter()
-                .zip(sizes)
-                .any(|(fit, size)| fit.now < size.enough && fit.after_moves > fit.now)
-        });
-        Ok((counted, answers))
+        if counted.len() != sizes.len() {
+            return Err(Fault::Illegal(format!(
+                "the allocator answered {} room fits for {} queried sizes",
+                counted.len(),
+                sizes.len()
+            )));
+        }
+        self.compacting = counted
+            .iter()
+            .zip(sizes)
+            .any(|(fit, size)| fit.now < size.enough && fit.after_moves > fit.now);
+        Ok((Some(counted), answers))
     }
 
     fn vacancy(&mut self, sizes: &[(u32, u64, u64)]) -> Option<Vec<Vacancy>> {
@@ -1728,52 +1700,6 @@ impl LedgerAllocator {
             }
         };
         Ok((moved.page, to))
-    }
-
-    /// Replaces a faulted custom deployment WebAssembly allocator with native Rust `Slabs`,
-    /// hydrating every arena from the custom host's authoritative `held` and `fixed` places.
-    fn fall_back_to_native(&mut self) {
-        let held_snapshot: BTreeMap<(u32, u64), u64> = match &self.backend {
-            Backend::Custom(wasm) => lock(&wasm.host.0).held.clone(),
-            Backend::Native(_) => return,
-        };
-        let mut slabs = Slabs::new_native(
-            self.checkpoint_interval,
-            self.copy_budget,
-            self.effective_arenas(),
-        );
-        for (&arena, &mapped) in &self.mapped {
-            slabs.set_arena_mapped(arena, mapped);
-        }
-        let mut by_arena: BTreeMap<u32, Vec<Page>> = BTreeMap::new();
-        for (&(arena, offset), &bytes) in &held_snapshot {
-            by_arena.entry(arena).or_default().push(Page {
-                arena,
-                offset,
-                bytes,
-            });
-        }
-        for arena in &self.arenas {
-            let pages = by_arena.remove(&arena.index).unwrap_or_default();
-            slabs.adopt_held(arena.index, pages);
-        }
-        for (arena, pages) in by_arena {
-            slabs.adopt_held(arena, pages);
-        }
-        if !self.fixed.is_empty() {
-            let fixed_pages: Vec<Page> = self
-                .fixed
-                .iter()
-                .map(|(&(arena, offset), &bytes)| Page {
-                    arena,
-                    offset,
-                    bytes,
-                })
-                .collect();
-            slabs.fix_native(&fixed_pages, true);
-        }
-        self.unstarted.clear();
-        self.backend = Backend::Native(slabs);
     }
 }
 
@@ -2346,7 +2272,7 @@ mod tests {
     }
 
     #[test]
-    fn vacancy_is_asked_of_native_allocator_and_custom_fault_falls_back_to_native() {
+    fn vacancy_is_asked_of_native_allocator_and_custom_fault_propagates() {
         const PAGE: u64 = 2 * MIB;
         let sizes = [(0, PAGE, PAGE)];
         let question = Room {
@@ -2372,10 +2298,10 @@ mod tests {
         assert!(answers.is_empty());
         assert!(!deployed.uses_builtin());
 
-        // Triggering `allocate` on the trapping custom deployment falls back cleanly to native
-        // `Slabs` hydrated from `held`, emits `Request::Instance`, and places the page.
+        // Triggering `allocate` on a trapping custom deployment must propagate a visible
+        // `Fault::Package` error rather than silently switching to the built-in slab allocator.
         let held = vec![page(0, PAGE)];
-        let fallback = deployed
+        let err = deployed
             .answer(
                 (1, false),
                 None,
@@ -2384,26 +2310,17 @@ mod tests {
                 |_| None,
                 |_| 0,
             )
-            .expect("fallback to native slabs succeeds");
-        assert!(deployed.uses_builtin());
-        assert!(fallback.contains(&runtime::Request::Instance));
+            .expect_err("custom deployment allocator fault must propagate visibly");
+        assert!(matches!(err, Fault::Package(_)), "got {err:?}");
         assert!(
-            matches!(
-                fallback.first(),
-                Some(runtime::Request::Reply { offsets, .. }) if offsets == &[Some(PAGE)]
-            ),
-            "fallback native allocator avoided held page at 0: {fallback:?}"
+            !deployed.uses_builtin(),
+            "faulted custom allocator must not silently fall back to built-in slabs"
         );
-
-        let vacancy = deployed
-            .vacancy(&sizes)
-            .expect("native allocator states vacancy after fallback");
-        assert_eq!(vacancy.len(), 1);
-        assert_eq!(vacancy[0].cells, 2);
+        assert_eq!(deployed.vacancy(&sizes), None);
     }
 
     #[test]
-    fn room_fault_falls_back_to_native_and_returns_real_fits() {
+    fn room_fault_propagates_visibly_without_silent_native_fallback() {
         const PAGE: u64 = 2 * MIB;
         let text = format!(
             r#"(module
@@ -2450,9 +2367,8 @@ mod tests {
         )
         .expect("custom deployment allocator instantiates");
 
-        // Record a mapped limit before fallback so we also verify `fall_back_to_native` preserves
-        // `self.mapped` into the native `Slabs` instance.
         deployed.set_mapped_limit(0, 3 * PAGE);
+        assert_eq!(deployed.mapped_limit(0), Some(3 * PAGE));
         assert!(!deployed.uses_builtin());
 
         let question = Room {
@@ -2461,18 +2377,13 @@ mod tests {
             align: PAGE,
             enough: 4,
         };
-        let (fits, answers) = deployed
+        let err = deployed
             .room(std::slice::from_ref(&question))
-            .expect("room fault falls back cleanly to native slabs");
-        assert!(deployed.uses_builtin());
-        assert!(answers.contains(&runtime::Request::Instance));
-        assert_eq!(
-            fits,
-            Some(vec![Fit {
-                now: 3,
-                after_moves: 3,
-            }]),
-            "fallback room() must return live native Fit immediately instead of None"
+            .expect_err("room fault in custom allocator must propagate visibly");
+        assert!(matches!(err, Fault::Package(_)), "got {err:?}");
+        assert!(
+            !deployed.uses_builtin(),
+            "room fault must not silently replace custom allocator with built-in slabs"
         );
     }
 

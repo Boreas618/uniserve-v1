@@ -91,10 +91,10 @@ pub(super) type Answered = Vec<(usize, Vec<(usize, NonZeroU32)>)>;
 
 /// The fields of a request record a schedule reads (`hlse::base::RequestField`, in its
 /// order): priority, arrival, last output, generated tokens, pending tokens, the positions
-/// whose results landed and those its steps on the device may commit, and whether its admission
-/// is under way.
-#[derive(Clone, Copy, Debug, Default)]
-struct Fields {
+/// whose results landed and those its steps on the device may commit, whether its admission
+/// is under way, and its typed cache isolation key (never sourced from client `extras`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Fields {
     priority: i32,
     arrived_at: u64,
     emitted_at: u64,
@@ -103,18 +103,19 @@ struct Fields {
     computed: u32,
     in_flight: u32,
     admitting: bool,
+    isolation_key: Option<u64>,
 }
 
 /// The inputs the base serves a schedule's calls from during one call: the fields of every request
 /// the queue states, the options that serve, and per group the positions of a request it holds.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Inputs {
     /// The instant of the step on the base's clock (`registry::clock`), as every instant the
     /// fields state: nanoseconds since the UNIX epoch. `None` before the scheduler's first step
     /// (a module's `main`), where a schedule reads the base's clock as it runs.
     now: Option<u64>,
     fields: HashMap<u64, Fields>,
-    extras: HashMap<u64, Vec<(String, String)>>,
+    extras: HashMap<u64, Arc<[(String, String)]>>,
     options: Vec<u8>,
     hits: HashMap<(u32, u64), u32>,
 }
@@ -122,14 +123,20 @@ pub(crate) struct Inputs {
 impl Inputs {
     /// Marks request `id` as a hypothetical decode-ready view (`computed = prompt_len`,
     /// `generated = 1`, `pending = 1`, `in_flight = 0`) for intra-engine multi-group decode
-    /// prediction.
-    pub(super) fn set_decode_probe(&mut self, id: u64, prompt_len: u32) {
-        if let Some(fields) = self.fields.get_mut(&id) {
-            fields.computed = prompt_len;
-            fields.generated = 1;
-            fields.pending = 1;
-            fields.in_flight = 0;
-        }
+    /// prediction, returning the previous [`Fields`] snapshot so the caller can restore it.
+    pub(super) fn set_decode_probe(&mut self, id: u64, prompt_len: u32) -> Option<Fields> {
+        let fields = self.fields.get_mut(&id)?;
+        let previous = *fields;
+        fields.computed = prompt_len;
+        fields.generated = 1;
+        fields.pending = 1;
+        fields.in_flight = 0;
+        Some(previous)
+    }
+
+    /// Restores a previously saved [`Fields`] snapshot after a temporary decode probe.
+    pub(super) fn restore_fields(&mut self, id: u64, fields: Fields) {
+        self.fields.insert(id, fields);
     }
 }
 
@@ -143,6 +150,11 @@ impl Records {
     /// call, on the clock its requests' instants are stated in.
     pub(super) fn now(&self) -> u64 {
         lock(&self.0).now.unwrap_or_else(registry::clock::now)
+    }
+
+    #[cfg(test)]
+    pub(super) fn snapshot(&self) -> Inputs {
+        lock(&self.0).clone()
     }
 }
 
@@ -184,6 +196,16 @@ impl SchedulerHost for Records {
 
     fn request_extra(&self, request: u64, name: &str) -> Option<String> {
         let inputs = lock(&self.0);
+        // The cache isolation key is served strictly from the typed `Fields::isolation_key`
+        // (sourced from `CachePolicy::isolation_key`) so client-supplied `extras` can never
+        // spoof another tenant's isolation domain.
+        if name == ISOLATION_KEY {
+            return inputs
+                .fields
+                .get(&request)
+                .and_then(|fields| fields.isolation_key)
+                .map(|key| key.to_string());
+        }
         let extras = inputs.extras.get(&request)?;
         extras
             .iter()
@@ -276,6 +298,15 @@ impl Schedule {
             store,
             egress,
         })
+    }
+
+    /// The checkpoint path/name currently opened for `Model::next`, or empty when no checkpoint
+    /// has been bound to this schedule yet.
+    pub(super) fn model_name(&self) -> String {
+        self.checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.root().to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 
     /// What every registry's host serves its calls from, which the allocator's registry reads
@@ -604,8 +635,16 @@ impl Schedule {
     /// Responds the schedule's calls from `inputs`, the fields of the queue they are asked on,
     /// until the next `serve`: what every `reject`, `pick` and `preempt` reads its requests
     /// through.
+    #[cfg(test)]
     pub(super) fn serve(&mut self, inputs: Inputs) {
         *lock(&self.records.0) = inputs;
+    }
+
+    /// Updates the persistent host [`Inputs`] in place without rebuilding unchanged request
+    /// records, option encodings, or shared extras.
+    pub(super) fn update_inputs(&mut self, update: impl FnOnce(&mut Inputs)) {
+        let mut inputs = lock(&self.records.0);
+        update(&mut inputs);
     }
 
     /// The stub of the serving schedule, called through the serving registry (`&mut self` prevents
@@ -885,23 +924,14 @@ fn served(
     })
 }
 
-/// The extra fields a schedule or allocator reads of `entry` (`Request::extra`): all opaque
-/// handler extras carried on `entry.input.extras`, plus the cache isolation key under
-/// [`ISOLATION_KEY`] when present and not already set.
-fn extras(inputs: &mut Inputs, entry: &Entry) {
-    let mut fields: Vec<(String, String)> = entry
-        .input
-        .extras
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    if let Some(key) = entry.input.cache.isolation_key
-        && !entry.input.extras.contains_key(ISOLATION_KEY)
-    {
-        fields.push((ISOLATION_KEY.to_owned(), key.to_string()));
-    }
-    if !fields.is_empty() {
-        inputs.extras.insert(entry.id().0, fields);
+/// Attaches pre-normalized shared extras of `entry` to `inputs` without cloning any strings.
+/// `ISOLATION_KEY` is excluded on `Entry::new` and served strictly from `Fields::isolation_key`.
+#[cfg(test)]
+fn attach_extras(inputs: &mut Inputs, entry: &Entry) {
+    if !entry.extras.is_empty() {
+        inputs
+            .extras
+            .insert(entry.input.request_id.0, Arc::clone(&entry.extras));
     }
 }
 
@@ -929,9 +959,165 @@ impl Scheduler {
         .map(drop)
     }
 
-    /// What the schedule's and the allocator's calls read of the requests: the fields of every
-    /// request the scheduler holds, the machine's record of each it admitted, the options and
-    /// the step's instant.
+    /// Computes the schedule-visible [`Fields`] for a single live request `id`.
+    fn request_fields(&self, id: proto::request::RequestId, entry: &Entry) -> Fields {
+        let view = self.serving.view(id);
+        let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        let prompt = count(entry.prompt.len());
+        // A preempted request holds no position: admitted again, it computes its whole record,
+        // the tokens it generated included, before it samples on. Derived directly from `Serving`
+        // (admitted, not ended, not currently running) rather than a duplicated host set.
+        let record = self
+            .serving
+            .requests()
+            .get(id)
+            .filter(|_| !entry.delivery.ended);
+        let (computed, in_flight, generated) = match (view, record) {
+            (Some(view), _) => (
+                count(view.computed),
+                count(view.in_flight),
+                count(view.generated),
+            ),
+            (None, Some(record)) => (0, 0, count(record.generated.len())),
+            (None, None) => (0, 0, 0),
+        };
+        let pending = match (view, record) {
+            (Some(_), _) => self.serving.stated(id).unwrap_or(0),
+            (None, Some(record)) => count(record.prompt.len() + record.generated.len()),
+            (None, None) => prompt,
+        };
+        Fields {
+            priority: entry.input.priority,
+            arrived_at: registry::clock::at(entry.timing.arrival),
+            emitted_at: registry::clock::at(entry.timing.emitted),
+            generated,
+            pending,
+            computed,
+            in_flight,
+            admitting: false,
+            isolation_key: entry.input.cache.isolation_key,
+        }
+    }
+
+    /// Synchronizes only changed requests, home-group hit entries, step timestamp, and (only
+    /// when configuration or model changed) encoded options into the persistent host [`Inputs`]
+    /// shared by schedule and custom allocator calls.
+    pub(super) fn sync_schedule_inputs(&mut self) {
+        let now = registry::clock::at(self.clock.now());
+        let encoded_options = if self.policy.options_dirty {
+            self.policy.options_dirty = false;
+            Some(hlse::abi::encode(&self.options()).unwrap_or_default())
+        } else {
+            None
+        };
+        let delta = self.requests.take_record_delta();
+        if delta.full_resync {
+            let mut fields = HashMap::with_capacity(self.requests.len());
+            let mut extras = HashMap::new();
+            let mut hits = HashMap::new();
+            for (&id, entry) in &self.requests {
+                let f = self.request_fields(id, entry);
+                fields.insert(id.0, f);
+                if !entry.extras.is_empty() {
+                    extras.insert(id.0, Arc::clone(&entry.extras));
+                }
+                if let Some(&home) = self.requests.homes.get(&id) {
+                    hits.insert((u32::try_from(home).unwrap_or(u32::MAX), id.0), f.computed);
+                }
+            }
+            self.schedule.update_inputs(|inputs| {
+                inputs.now = Some(now);
+                if let Some(options) = encoded_options {
+                    inputs.options = options;
+                }
+                inputs.fields = fields;
+                inputs.extras = extras;
+                inputs.hits = hits;
+            });
+            return;
+        }
+
+        struct RequestRecordUpdate {
+            id: u64,
+            fields: Fields,
+            extras: Option<Arc<[(String, String)]>>,
+            home: Option<u32>,
+        }
+
+        let mut dirty = delta.dirty;
+        let mut stale_hits: Vec<(u32, u64)> = Vec::new();
+        for (id, prev_home) in delta.home_changes {
+            if let Some(home) = prev_home {
+                stale_hits.push((u32::try_from(home).unwrap_or(u32::MAX), id.0));
+            }
+            dirty.insert(id);
+        }
+        for &id in &delta.removed {
+            if let Some(&home) = self.requests.homes.get(&id) {
+                stale_hits.push((u32::try_from(home).unwrap_or(u32::MAX), id.0));
+            }
+        }
+
+        let mut updates: Vec<RequestRecordUpdate> = Vec::with_capacity(dirty.len());
+        let mut missing_from_dirty: Vec<u64> = Vec::new();
+        for id in dirty {
+            if let Some(entry) = self.requests.get(&id) {
+                let fields = self.request_fields(id, entry);
+                let extras = (!entry.extras.is_empty()).then(|| Arc::clone(&entry.extras));
+                let home = self
+                    .requests
+                    .homes
+                    .get(&id)
+                    .map(|&h| u32::try_from(h).unwrap_or(u32::MAX));
+                updates.push(RequestRecordUpdate {
+                    id: id.0,
+                    fields,
+                    extras,
+                    home,
+                });
+            } else {
+                missing_from_dirty.push(id.0);
+            }
+        }
+        let removed = delta.removed;
+
+        self.schedule.update_inputs(|inputs| {
+            inputs.now = Some(now);
+            if let Some(options) = encoded_options {
+                inputs.options = options;
+            }
+            for key in stale_hits {
+                inputs.hits.remove(&key);
+            }
+            for id in removed {
+                inputs.fields.remove(&id.0);
+                inputs.extras.remove(&id.0);
+            }
+            for id in missing_from_dirty {
+                inputs.fields.remove(&id);
+                inputs.extras.remove(&id);
+            }
+            for update in updates {
+                inputs.fields.insert(update.id, update.fields);
+                match update.extras {
+                    Some(extras) => {
+                        inputs.extras.insert(update.id, extras);
+                    }
+                    None => {
+                        inputs.extras.remove(&update.id);
+                    }
+                }
+                if let Some(home) = update.home {
+                    inputs
+                        .hits
+                        .insert((home, update.id), update.fields.computed);
+                }
+            }
+        });
+    }
+
+    /// Builds a fresh full [`Inputs`] snapshot for tests verifying incremental sync equivalence.
+    #[cfg(test)]
     pub(super) fn inputs(&self) -> Inputs {
         let mut inputs = Inputs {
             now: Some(registry::clock::at(self.clock.now())),
@@ -939,49 +1125,13 @@ impl Scheduler {
             ..Inputs::default()
         };
         for (&id, entry) in &self.requests {
-            let view = self.serving.view(id);
-            let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
-            let prompt = count(entry.prompt.len());
-            // A preempted request holds no position: admitted again, it computes its whole record,
-            // the tokens it generated included, before it samples on.
-            let record = self
-                .serving
-                .requests()
-                .get(id)
-                .filter(|_| self.requests.preempted.contains(&id));
-            let (computed, in_flight, generated) = match (view, record) {
-                (Some(view), _) => (
-                    count(view.computed),
-                    count(view.in_flight),
-                    count(view.generated),
-                ),
-                (None, Some(record)) => (0, 0, count(record.generated.len())),
-                (None, None) => (0, 0, 0),
-            };
-            let pending = match (view, record) {
-                (Some(_), _) => self.serving.stated(id).unwrap_or(0),
-                (None, Some(record)) => count(record.prompt.len() + record.generated.len()),
-                (None, None) => prompt,
-            };
-            inputs.fields.insert(
-                id.0,
-                Fields {
-                    priority: entry.input.priority,
-                    arrived_at: registry::clock::at(entry.timing.arrival),
-                    emitted_at: registry::clock::at(entry.timing.emitted),
-                    generated,
-                    pending,
-                    computed,
-                    in_flight,
-                    admitting: false,
-                },
-            );
-            extras(&mut inputs, entry);
-            // The positions of a request its group holds: what it computed.
+            let f = self.request_fields(id, entry);
+            inputs.fields.insert(id.0, f);
+            attach_extras(&mut inputs, entry);
             if let Some(&home) = self.requests.homes.get(&id) {
                 inputs
                     .hits
-                    .insert((u32::try_from(home).unwrap_or(u32::MAX), id.0), computed);
+                    .insert((u32::try_from(home).unwrap_or(u32::MAX), id.0), f.computed);
             }
         }
         inputs
@@ -1066,7 +1216,9 @@ impl Scheduler {
         let drafts = u32::try_from(self.policy.config.draft_tokens).unwrap_or(u32::MAX);
         self.schedule
             .ask_model(checkpoint, drafts)
-            .map_err(super::Error::Schedule)
+            .map_err(super::Error::Schedule)?;
+        self.policy.options_dirty = true;
+        Ok(())
     }
 
     /// The step's budget: its tokens and calls, and the shapes the groups' runners serve, each
@@ -1090,17 +1242,25 @@ impl Scheduler {
         }
     }
 
-    /// The options a schedule reads (`hlse::options::Options`), as this scheduler holds them.
-    fn options(&self) -> Options {
+    /// The options a schedule reads (`hlse::options::Options`), populated from real worker-group
+    /// tensor parallelism, session data parallelism, and the opened checkpoint model name.
+    pub(super) fn options(&self) -> Options {
         let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        let tensor_parallel_size = self
+            .groups
+            .iter()
+            .map(|group| count(group.config.ranks.len()))
+            .max()
+            .unwrap_or(1)
+            .max(1);
         Options {
-            model: String::new(),
+            model: self.schedule.model_name(),
             max_model_len: count(self.policy.max_len),
             max_num_batched_tokens: self.policy.budget.tokens,
             max_running_requests: count(self.policy.config.max_running_requests),
             chunked_prefill_size: self.policy.budget.chunk,
-            tensor_parallel_size: 1,
-            data_parallel_size: 1,
+            tensor_parallel_size,
+            data_parallel_size: self.policy.data_parallel_size.max(1),
             extra: std::collections::BTreeMap::new(),
         }
     }
@@ -1275,7 +1435,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_records_expose_arbitrary_request_extras_and_isolation_key_fallback() {
+    fn scheduler_records_expose_arbitrary_request_extras_and_typed_isolation_key() {
         let mut req = proto::request::GenerationRequest {
             request_id: proto::request::RequestId(42),
             trace: 0,
@@ -1299,7 +1459,14 @@ mod tests {
         };
         let entry = Entry::new(req.clone(), 1, Instant::now(), 16, false);
         let mut inputs = Inputs::default();
-        extras(&mut inputs, &entry);
+        inputs.fields.insert(
+            42,
+            Fields {
+                isolation_key: entry.input.cache.isolation_key,
+                ..Fields::default()
+            },
+        );
+        attach_extras(&mut inputs, &entry);
 
         let records = Records::default();
         *service::lock(&records.0) = inputs;
@@ -1320,16 +1487,24 @@ mod tests {
             None
         );
 
-        // Explicit `isolation_key` extra is preserved without duplicate insertion.
+        // Even if a request carried a forged `isolation_key` entry in `extras`, the typed
+        // `Fields::isolation_key` always wins and `Entry::extras` strips the reserved key.
         req.extras
-            .insert(ISOLATION_KEY.to_owned(), "override".to_owned());
+            .insert(ISOLATION_KEY.to_owned(), "forged".to_owned());
         let entry = Entry::new(req, 1, Instant::now(), 16, false);
         let mut inputs = Inputs::default();
-        extras(&mut inputs, &entry);
+        inputs.fields.insert(
+            42,
+            Fields {
+                isolation_key: entry.input.cache.isolation_key,
+                ..Fields::default()
+            },
+        );
+        attach_extras(&mut inputs, &entry);
         *service::lock(&records.0) = inputs;
         assert_eq!(
             hlse::objects::Scheduler::request_extra(&records, 42, ISOLATION_KEY).as_deref(),
-            Some("override")
+            Some("77")
         );
     }
 

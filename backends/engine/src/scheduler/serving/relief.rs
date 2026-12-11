@@ -112,13 +112,19 @@ impl Scheduler {
     /// The most blocks of every context a request writing the cache can take in `arena` of
     /// `group` (index `index`) within the arena's room; `u64::MAX` when its needs stop growing
     /// within the room (every appended context there is windowed, or none is), and 0 when the
-    /// fixed pages alone do not fit. See [`Scheduler::room_positions`].
+    /// fixed pages alone do not fit.
+    ///
+    /// Computes both the allocator's exact slot-level bound (via `Allocator::room_readonly`,
+    /// respecting slab geometry, alignment, and fragmentation) and the joint arena byte bound
+    /// (preventing uncarved shared slabs from being double-counted across distinct page sizes),
+    /// returning their minimum so admission capacity always agrees with `Allocator::room`.
     fn arena_blocks(&self, index: usize, group: &super::super::WorkerGroup, arena: u32) -> u64 {
-        // The arena's joint room (across `[rw, ro]` + unmapped shared pool when dual-arena) and
-        // the pages its overwritten contexts take whatever the length.
+        // 1. Joint byte-level capacity bound across `[rw, ro]` + unmapped free pool + unheld blocks
+        //    (ensures distinct page sizes sharing uncarved slabs are never double-counted).
         let (held, size) = self.joint_usage(arena);
         let mut room = size.saturating_sub(held);
         let mut fixed: u64 = 0;
+        let mut size_shapes: Vec<(u64, u64)> = Vec::new();
         for (context, &class) in self.arenas.contexts.iter().enumerate() {
             let Some((at, bytes, pages, _)) = self.context_pages(group, context, class) else {
                 continue;
@@ -129,6 +135,13 @@ impl Scheduler {
             let unheld = self.effective_unheld_named_count(index, context) as u64;
             room = room.saturating_add(unheld.saturating_mul(bytes));
             fixed = fixed.saturating_add(pages.saturating_mul(bytes));
+            if let Some(shape) = self.arenas.layout_classes.get(usize::from(class)) {
+                for &(page_bytes, align) in &shape.pages {
+                    if page_bytes > 0 && !size_shapes.contains(&(page_bytes, align)) {
+                        size_shapes.push((page_bytes, align));
+                    }
+                }
+            }
         }
         if fixed > room {
             return 0;
@@ -137,7 +150,7 @@ impl Scheduler {
         // Walk the segments between the appended contexts' window ends: on each, the need grows
         // by the bytes of every appended context still growing per block.
         let (mut reached, mut need) = (0u64, fixed);
-        loop {
+        let joint_byte_blocks = loop {
             let (mut slope, mut next) = (0u64, u64::MAX);
             for (context, &class) in self.arenas.contexts.iter().enumerate() {
                 let Some((at, bytes, _, most)) = self.context_pages(group, context, class) else {
@@ -150,7 +163,7 @@ impl Scheduler {
                 next = next.min(most);
             }
             if slope == 0 {
-                return u64::MAX;
+                break u64::MAX;
             }
 
             let left = room - need;
@@ -160,8 +173,128 @@ impl Scheduler {
                 reached = next;
                 continue;
             }
-            return reached.saturating_add(left / slope);
+            break reached.saturating_add(left / slope);
+        };
+
+        // 2. Allocator slot-level bound per `(page_bytes, align)` so fragmented slabs never report
+        //    phantom capacity that `Allocator::room` cannot actually place.
+        //
+        //    Query each distinct `(page_bytes, align)` in its own `room_readonly` call: inside a
+        //    single `room_readonly` call, multiple rooms on the same `arena` share `Promised` free
+        //    cells serially, so passing `enough: u64::MAX` for multiple page shapes on a shared
+        //    hybrid arena (e.g. KV + GDN/Mamba state) would let the first shape claim every free
+        //    cell and starve later shapes to 0. Joint byte conservation across all shapes is
+        //    already bounded by `joint_byte_blocks` above.
+        if size_shapes.is_empty() {
+            return joint_byte_blocks;
         }
+        let dual_ro = self
+            .dual_pair(arena)
+            .filter(|&(rw, _)| rw == arena)
+            .map(|(_, ro)| ro);
+        let free_pool = dual_ro.map_or(0, |ro| self.free_pool_bytes(arena, ro));
+        let mut slot_blocks = joint_byte_blocks;
+        let mut rooms = Vec::with_capacity(1 + usize::from(dual_ro.is_some()));
+        for &(page_bytes, align) in &size_shapes {
+            rooms.clear();
+            rooms.push(hlse::allocator::Room {
+                arena,
+                bytes: page_bytes,
+                align,
+                enough: u64::MAX,
+            });
+            if let Some(ro) = dual_ro {
+                rooms.push(hlse::allocator::Room {
+                    arena: ro,
+                    bytes: page_bytes,
+                    align,
+                    enough: u64::MAX,
+                });
+            }
+            let Some(fits) = self.allocator.room_readonly(&rooms) else {
+                return joint_byte_blocks;
+            };
+            let mut avail = fits[0].after_moves;
+            if dual_ro.is_some() {
+                avail = avail
+                    .saturating_add(fits[1].after_moves)
+                    .saturating_add(free_pool / page_bytes.max(1));
+            }
+            let mut fixed_slots = 0u64;
+            for (context, &class) in self.arenas.contexts.iter().enumerate() {
+                let Some((at, _, fixed_blocks, _)) = self.context_pages(group, context, class)
+                else {
+                    continue;
+                };
+                if at != arena {
+                    continue;
+                }
+                let per_block =
+                    self.arenas
+                        .layout_classes
+                        .get(usize::from(class))
+                        .map_or(0u64, |shape| {
+                            shape
+                                .pages
+                                .iter()
+                                .filter(|&&(b, a)| b == page_bytes && a == align)
+                                .count() as u64
+                        });
+                if per_block == 0 {
+                    continue;
+                }
+                let unheld = self.effective_unheld_named_count(index, context) as u64;
+                avail = avail.saturating_add(unheld.saturating_mul(per_block));
+                fixed_slots = fixed_slots.saturating_add(fixed_blocks.saturating_mul(per_block));
+            }
+            if fixed_slots > avail {
+                return 0;
+            }
+            let (mut s_reached, mut s_need) = (0u64, fixed_slots);
+            let per_size_blocks = loop {
+                let (mut slope, mut next) = (0u64, u64::MAX);
+                for (context, &class) in self.arenas.contexts.iter().enumerate() {
+                    let Some((at, _, _, most)) = self.context_pages(group, context, class) else {
+                        continue;
+                    };
+                    if at != arena || most <= s_reached {
+                        continue;
+                    }
+                    let per_block =
+                        self.arenas
+                            .layout_classes
+                            .get(usize::from(class))
+                            .map_or(0u64, |shape| {
+                                shape
+                                    .pages
+                                    .iter()
+                                    .filter(|&&(b, a)| b == page_bytes && a == align)
+                                    .count() as u64
+                            });
+                    if per_block == 0 {
+                        continue;
+                    }
+                    slope = slope.saturating_add(per_block);
+                    next = next.min(most);
+                }
+                if slope == 0 {
+                    break u64::MAX;
+                }
+                let left = avail - s_need;
+                let span = next - s_reached;
+                if next != u64::MAX && slope.checked_mul(span).is_some_and(|grow| grow <= left) {
+                    s_need += slope * span;
+                    s_reached = next;
+                    continue;
+                }
+                break s_reached.saturating_add(left / slope);
+            };
+            slot_blocks = slot_blocks.min(per_size_blocks);
+            if slot_blocks == 0 {
+                return 0;
+            }
+        }
+        slot_blocks
     }
 
     /// Where context `context` (of class `class`) of a request on `group` keeps its pages and how
@@ -434,13 +567,6 @@ impl Scheduler {
             if let Some((rw, ro)) = self.dual_pair(arena)
                 && arena == rw
             {
-                if bytes > 0 {
-                    self.arenas
-                        .rw_shortage_bytes
-                        .entry(rw)
-                        .and_modify(|current| *current = (*current).max(bytes))
-                        .or_insert(bytes);
-                }
                 let free_pool = self.free_pool_bytes(rw, ro);
                 let (ro_held, ro_size) = self.allocator.usage(ro);
                 let ro_reclaimable = ro_size.saturating_sub(ro_held).saturating_add(unheld_bytes);
@@ -481,9 +607,9 @@ impl Scheduler {
         // giving way once their copies in flight end: the request waits for them rather than
         // take more victims than its step lacks.
         let mut freed = credited;
-        for request in &self.exec.yielding {
-            if self.requests.homes.get(request) == Some(&index) {
-                freed.add_all(&held_places(*request), 1);
+        for request in self.all_yielding() {
+            if self.requests.homes.get(&request) == Some(&index) {
+                freed.add_all(&held_places(request), 1);
             }
         }
         for (placed, _) in loads.values().filter(|(_, yielding)| *yielding) {
@@ -499,7 +625,7 @@ impl Scheduler {
         }
         let alone = self.groups.get(index).is_some_and(|group| group.held <= 1);
         let growing = self.below_reach(index);
-        let preempted_now = self.serving.preempted();
+        let preempted_now = self.resumable_preempted();
         let is_continuation = |req: RequestId| {
             self.requests
                 .get(&req)
@@ -562,7 +688,7 @@ impl Scheduler {
         let mut candidates: Vec<ReliefCandidate> = Vec::new();
         for (&request, &home) in &self.requests.homes {
             if home != index
-                || self.exec.yielding.contains(&request)
+                || self.is_yielding(request)
                 || preempted_now.contains(&request)
                 || self.serving.view(request).is_none()
             {
@@ -748,8 +874,7 @@ impl Scheduler {
             .map(|(request, _)| View::new(*request, Some(index)))
             .collect();
         let (ids, lent_blocks): (Vec<usize>, Vec<Block>) = blocks.into_iter().unzip();
-        let inputs = self.inputs();
-        self.schedule.serve(inputs);
+        self.sync_schedule_inputs();
         let positions = u32::try_from(top).unwrap_or(u32::MAX);
         let victims =
             match self
@@ -974,11 +1099,7 @@ impl Scheduler {
                     .requests
                     .get(&id)
                     .is_some_and(|entry| !entry.cursor.seen)
-                    && !self
-                        .exec
-                        .launched
-                        .values()
-                        .any(|launched| launched.pending_bound(id, None) > 0);
+                    && !self.exec.has_launched_request(id);
                 let writes_checkpoint = self.checkpoint(id, base, top) > 0;
                 blocks = blocks
                     .saturating_add(u64::from(starts))
@@ -1164,25 +1285,101 @@ impl Scheduler {
         self.flush_stores();
     }
 
-    /// Preempts each request giving way ([`Scheduler::yielding`]) whose steps in flight ended,
-    /// and forgets one that ended meanwhile. Its group resumes nothing in this step, as in the
-    /// step of a shortage that preempted at once.
+    /// Whether `id` is currently waiting for an emitted host-tier `Load` (queued or in flight) or
+    /// arrival catalogue `List` while still in `RequestState::Waiting` inside `Serving`.
+    pub(in crate::scheduler) fn is_awaiting_tier_or_list(&self, id: RequestId) -> bool {
+        self.tier.loading.iter().any(|l| l.load.request() == id)
+            || self.tier.loads_waiting.iter().any(|l| l.request() == id)
+            || self
+                .tier
+                .listing
+                .iter()
+                .any(|entry| matches!(entry, super::Listing::Arrival(list) if list.request() == id))
+    }
+
+    /// Authoritative preempted requests eligible for `Input::Resume`: every waiting request in
+    /// `Serving::preempted()` not currently awaiting an emitted `Load` or `List`.
+    pub(in crate::scheduler) fn resumable_preempted(&self) -> Vec<RequestId> {
+        self.serving
+            .preempted()
+            .into_iter()
+            .filter(|&id| !self.is_awaiting_tier_or_list(id))
+            .collect()
+    }
+
+    /// Live unplaced byte demand targeting `arena` from currently waiting requests: sums
+    /// currently scheduled unplaced grows/loads/imports plus the next-step page deficit of any
+    /// request currently parked in shortage wait (`Serving::is_shortage_waiting`). Drops to zero
+    /// immediately once waiting requests are satisfied, reclaimed, or cancelled.
+    pub(in crate::scheduler) fn live_shortage_bytes(&self, arena: u32) -> u64 {
+        let mut total: u64 = 0;
+        for group_idx in 0..self.groups.len() {
+            let mut classes = self.arenas.contexts.clone();
+            classes.sort_unstable();
+            classes.dedup();
+            for class in classes {
+                let blocks = self.scheduled_grow_blocks(group_idx, class);
+                if blocks == 0 {
+                    continue;
+                }
+                if let Some(places) = self.class_places(group_idx, class) {
+                    let bytes = places
+                        .times(blocks)
+                        .bytes()
+                        .get(&arena)
+                        .copied()
+                        .unwrap_or(0);
+                    total = total.saturating_add(bytes);
+                }
+            }
+        }
+        for (&id, &home) in &self.requests.homes {
+            if !self.serving.is_shortage_waiting(id) {
+                continue;
+            }
+            let Some(view) = self.serving.view(id) else {
+                continue;
+            };
+            let writes = self
+                .requests
+                .get(&id)
+                .is_none_or(|entry| entry.binding.writes);
+            let held_pos = view.computed.saturating_add(view.in_flight);
+            let step_tokens = usize::try_from(self.serving.stated(id).unwrap_or(1))
+                .unwrap_or(1)
+                .max(1);
+            let target_pos = held_pos.saturating_add(step_tokens);
+            let need_target = self
+                .needs_places(home, target_pos, writes)
+                .unwrap_or_default();
+            let need_held = self
+                .needs_places(home, held_pos, writes)
+                .unwrap_or_default();
+            let delta = need_target.beyond(&need_held);
+            let delta_bytes = delta.bytes().get(&arena).copied().unwrap_or(0);
+            total = total.saturating_add(delta_bytes);
+        }
+        total
+    }
+
+    /// Preempts each request giving way (either shortage/import `exec.yielding` or an active
+    /// yielding [`Bound`]) whose steps in flight ended, and forgets one that ended meanwhile. Its
+    /// group resumes nothing in this step, as in the step of a shortage that preempted at once.
     pub(in crate::scheduler) fn preempt_yielding(&mut self) {
-        if self.exec.yielding.is_empty() {
+        if !self.has_yielding() {
             return;
         }
         let preemptible = self.serving.preemptible();
-        let mut yielding: Vec<RequestId> = self.exec.yielding.iter().copied().collect();
-        yielding.sort_unstable_by_key(|request| request.0);
+        let yielding = self.all_yielding();
         for request in yielding {
             if self.serving.view(request).is_none() || self.serving.preempted().contains(&request) {
-                self.exec.yielding.remove(&request);
+                self.remove_yielding(request);
                 continue;
             }
             if !preemptible.contains(&request) || self.has_in_flight_pins(request) {
                 continue;
             }
-            self.exec.yielding.remove(&request);
+            self.remove_yielding(request);
             // The places its pages hold, which its preemption gives back.
             let home = self.requests.homes.get(&request).copied();
             let places = home.map(|home| {
@@ -1224,7 +1421,7 @@ impl Scheduler {
         let preemptible = self.serving.preemptible();
         let mut victims: Vec<RequestId> = holders
             .into_iter()
-            .filter(|req| !self.exec.yielding.contains(req))
+            .filter(|req| !self.is_yielding(*req))
             .collect();
         if victims.is_empty() {
             return;
@@ -1425,16 +1622,76 @@ impl Scheduler {
             || !self.tier.eviction_demotes.is_empty()
     }
 
-    /// Whether the free bytes of group `index`'s arenas, what they hold now less what is held
-    /// there, take the pages of a `top`-position context of a request that `writes` the cache or
-    /// not: a shortage answered before the arena grew finds room once it did.
-    pub(super) fn free_holds(&self, index: usize, top: usize, writes: bool) -> bool {
-        self.needs(index, top, writes).is_some_and(|needs| {
-            needs.into_iter().all(|(arena, need)| {
-                let (held, bytes) = self.joint_usage(arena);
-                need <= bytes.saturating_sub(held)
-            })
-        })
+    /// Whether the free slots of group `index`'s arenas hold the pages of a `top`-position
+    /// context of a request that `writes` the cache or not: checked against both the allocator's
+    /// slot-level room (`Allocator::room_readonly`) and joint arena capacity so fragmented arenas
+    /// never falsely claim free room.
+    pub(in crate::scheduler) fn free_holds(&self, index: usize, top: usize, writes: bool) -> bool {
+        let Some(places) = self.needs_places(index, top, writes) else {
+            return false;
+        };
+        let bytes_ok = places.bytes().into_iter().all(|(arena, need)| {
+            let (held, bytes) = self.joint_usage(arena);
+            need <= bytes.saturating_sub(held)
+        });
+        if !bytes_ok || places.is_empty() {
+            return bytes_ok;
+        }
+        struct HoldCheck {
+            arena: u32,
+            page_bytes: u64,
+            need: u64,
+            dual_ro: Option<u32>,
+        }
+
+        let mut rooms: Vec<hlse::allocator::Room> = Vec::new();
+        let mut entries: Vec<HoldCheck> = Vec::new();
+        for (&(arena, page_bytes, align), &need) in places.iter() {
+            let dual_ro = self
+                .dual_pair(arena)
+                .filter(|&(rw, _)| rw == arena)
+                .map(|(_, ro)| ro);
+            rooms.push(hlse::allocator::Room {
+                arena,
+                bytes: page_bytes,
+                align,
+                enough: need,
+            });
+            if let Some(ro) = dual_ro {
+                rooms.push(hlse::allocator::Room {
+                    arena: ro,
+                    bytes: page_bytes,
+                    align,
+                    enough: need,
+                });
+            }
+            entries.push(HoldCheck {
+                arena,
+                page_bytes,
+                need,
+                dual_ro,
+            });
+        }
+        let Some(fits) = self.allocator.room_readonly(&rooms) else {
+            return true;
+        };
+        let mut cursor = 0usize;
+        for check in entries {
+            let mut avail = fits[cursor].after_moves;
+            cursor += 1;
+            if let Some(ro) = check.dual_ro {
+                avail = avail
+                    .saturating_add(fits[cursor].after_moves)
+                    .saturating_add(
+                        self.free_pool_bytes(check.arena, ro) / check.page_bytes.max(1),
+                    );
+                cursor += 1;
+            }
+            if avail < check.need {
+                return false;
+            }
+        }
+        true
     }
 
     /// The bytes the pages of a `top`-position context of a request that `writes` the cache or
@@ -1573,7 +1830,6 @@ impl Scheduler {
         }
         self.take(Input::Preempt { request: id });
         if self.serving.preempted().contains(&id) {
-            self.requests.preempted.insert(id);
             self.count_preempted();
         }
     }
@@ -1604,7 +1860,7 @@ impl Scheduler {
         // head-of-line blocking preempted requests belonging to other groups with spare room.
         let mut blocked_groups = std::collections::HashSet::new();
         for id in named {
-            if !self.requests.preempted.contains(&id) || !self.serving.preempted().contains(&id) {
+            if !self.serving.preempted().contains(&id) {
                 continue;
             }
             let Some(&home) = self.requests.homes.get(&id) else {
@@ -1634,7 +1890,6 @@ impl Scheduler {
                 blocked_groups.insert(home);
                 continue;
             }
-            self.requests.preempted.remove(&id);
             self.take(Input::Resume { request: id });
             self.perform();
         }

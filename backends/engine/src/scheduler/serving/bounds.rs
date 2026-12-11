@@ -127,6 +127,10 @@ pub(in crate::scheduler) struct Bound {
     /// host-tier stores they wait for, and whether one of them failed; `None` for a bound that
     /// waits for its requests, and once they gave way.
     keeping: Option<(HashSet<Key>, bool)>,
+    /// Running requests marked to yield specifically for this bound once its host stores landed;
+    /// owned by this `Bound` so ending, expiring, reaching, or unkeeping the bound clears them
+    /// automatically without leaking stale marks into `exec.yielding`.
+    pub(in crate::scheduler) yielding: BTreeSet<RequestId>,
 }
 
 impl Scheduler {
@@ -290,12 +294,7 @@ impl Scheduler {
             .values()
             .filter_map(|imp| imp.transfer()?.needs.get(&arena).copied())
             .fold(0u64, u64::saturating_add);
-        let shortage_bytes = self
-            .arenas
-            .rw_shortage_bytes
-            .get(&arena)
-            .copied()
-            .unwrap_or(0);
+        let shortage_bytes = self.live_shortage_bytes(arena);
         let pending_demand =
             u32::try_from(import_bytes.max(shortage_bytes).div_ceil(part)).unwrap_or(u32::MAX);
         let _ = reply.send(TailState {
@@ -370,6 +369,7 @@ impl Scheduler {
             dirty_unheld: Vec::new(),
             offloading: HashSet::new(),
             keeping: None,
+            yielding: BTreeSet::new(),
         });
         self.sync_expand_bound(arena);
     }
@@ -407,6 +407,7 @@ impl Scheduler {
             dirty_unheld: Vec::new(),
             offloading: HashSet::new(),
             keeping: None,
+            yielding: BTreeSet::new(),
         });
         self.sync_expand_bound(arena);
         self.approach_bounds(Some(&[]));
@@ -591,10 +592,61 @@ impl Scheduler {
                 requests = holders.len(),
                 "the requests past a bound give way, their KV kept in the host tier"
             );
-            self.exec.yielding.extend(holders);
+            self.arenas.bounds[index].yielding.extend(holders);
         }
         for (arena, requests) in unkept {
             self.unkept(arena, requests);
+        }
+    }
+
+    /// Whether `id` is currently marked to yield — either by shortage/import relief
+    /// (`exec.yielding`) or by an active yielding [`Bound`].
+    pub(super) fn is_yielding(&self, id: RequestId) -> bool {
+        self.exec.yielding.contains(&id)
+            || self
+                .arenas
+                .bounds
+                .iter()
+                .any(|bound| bound.yielding.contains(&id))
+    }
+
+    /// Whether any request is currently marked to yield (shortage/import or active bound).
+    pub(super) fn has_yielding(&self) -> bool {
+        !self.exec.yielding.is_empty()
+            || self
+                .arenas
+                .bounds
+                .iter()
+                .any(|bound| !bound.yielding.is_empty())
+    }
+
+    /// All requests currently marked to yield (shortage/import and active bounds), sorted and
+    /// deduplicated for deterministic preemption order.
+    pub(super) fn all_yielding(&self) -> Vec<RequestId> {
+        let mut yielding: Vec<RequestId> = self.exec.yielding.iter().copied().collect();
+        for bound in &self.arenas.bounds {
+            yielding.extend(bound.yielding.iter().copied());
+        }
+        yielding.sort_unstable_by_key(|request| request.0);
+        yielding.dedup();
+        yielding
+    }
+
+    /// Clears `id`'s yielding mark from both `exec.yielding` and every active [`Bound`].
+    pub(super) fn remove_yielding(&mut self, id: RequestId) {
+        self.exec.yielding.remove(&id);
+        for bound in &mut self.arenas.bounds {
+            bound.yielding.remove(&id);
+        }
+    }
+
+    /// Releases any held model questions for requests whose yielding mark vanished when their
+    /// owning [`Bound`] ended, expired, reached its target, or failed to keep blocks.
+    fn release_bound_yielding(&mut self, yielding: BTreeSet<RequestId>) {
+        for req in yielding {
+            if !self.is_yielding(req) {
+                self.release_held(req);
+            }
         }
     }
 
@@ -612,9 +664,39 @@ impl Scheduler {
         let bound = self.arenas.bounds.remove(position);
         self.sync_expand_bound(arena);
         self.allocator.bound(arena, None);
+        self.release_bound_yielding(bound.yielding);
         // A yielding bound is a `Message::Bound`'s, which always has a reply.
         if let Some(reply) = bound.reply {
             let _ = reply.send(Bounded::Unkept { requests });
+        }
+    }
+
+    /// Event-driven trigger for active `hold_shrink` bounds (`reply.is_none()`): marks any
+    /// eligible bound whose arena still exceeds its target ready and approaches it immediately
+    /// when a buffer-pool completion or session-count drop reports progress. Skips arenas whose
+    /// `SetTarget` just stopped short with no reduction in the same batch so stalled shrinks
+    /// never spin.
+    pub(in crate::scheduler) fn trigger_hold_shrink(&mut self, stalled_arenas: &[u32]) {
+        if self.arenas.bounds.is_empty() {
+            return;
+        }
+        let mut any = false;
+        for bound in &mut self.arenas.bounds {
+            if bound.reply.is_none()
+                && !stalled_arenas.contains(&bound.arena)
+                && self.allocator.bytes(bound.arena) > bound.bytes
+                && !self
+                    .arenas
+                    .resizing
+                    .iter()
+                    .any(|entry| entry.arena == bound.arena)
+            {
+                bound.freed = true;
+                any = true;
+            }
+        }
+        if any {
+            self.approach_bounds(Some(&[]));
         }
     }
 
@@ -831,6 +913,7 @@ impl Scheduler {
         let bound = self.arenas.bounds.remove(position);
         self.sync_expand_bound(arena);
         self.allocator.bound(arena, None);
+        self.release_bound_yielding(bound.yielding);
         if let Some(reply) = bound.reply {
             let _ = reply.send(Bounded::Reached(self.units_of(arena, bytes)));
         }
@@ -852,6 +935,7 @@ impl Scheduler {
         self.arenas.bounds = kept;
         for bound in expired {
             self.sync_expand_bound(bound.arena);
+            self.release_bound_yielding(bound.yielding);
             // Only a bound with a deadline expires, and each such bound has a reply.
             let Some(reply) = bound.reply else {
                 continue;
@@ -884,6 +968,7 @@ impl Scheduler {
         for bound in ended {
             self.sync_expand_bound(bound.arena);
             self.allocator.bound(bound.arena, None);
+            self.release_bound_yielding(bound.yielding);
             let (_, holds) = self.allocator.usage(bound.arena);
             if let Some(reply) = bound.reply {
                 let _ = reply.send(Bounded::Ended(self.units_of(bound.arena, holds)));
@@ -961,11 +1046,12 @@ impl Scheduler {
     }
 
     /// The owner of every running request the scheduler holds, with its request. A preempted
-    /// request holds no place until it resumes, and is none.
-    fn running_owners(&self) -> HashMap<OwnerId, RequestId> {
+    /// request holds no place until it resumes, and is none (derived directly from `Serving`).
+    pub(super) fn running_owners(&self) -> HashMap<OwnerId, RequestId> {
+        let preempted: HashSet<RequestId> = self.serving.preempted().into_iter().collect();
         self.requests
             .iter()
-            .filter(|(id, entry)| !entry.delivery.ended && !self.requests.preempted.contains(*id))
+            .filter(|(id, entry)| !entry.delivery.ended && !preempted.contains(id))
             .filter_map(|(id, entry)| entry.owner.map(|(owner, _)| (owner, *id)))
             .collect()
     }
@@ -2071,5 +2157,183 @@ mod tests {
         push_completion(&mut pool, resizes[0].0, Completion::Resized { bytes: part });
         sched.step();
         assert_eq!(bound_rx.try_recv(), Ok(Bounded::Reached(1)));
+    }
+
+    /// Regression for `Bound`-owned yielding marks: when a yielding bound marks a running request
+    /// to yield and then expires or ends before the request is preempted, the yielding mark must
+    /// disappear automatically with the bound so `preempt_yielding()` never preempts it later.
+    #[test]
+    fn bound_yielding_clears_automatically_on_bound_expiry_and_end() {
+        let mut pool = QueuePair::create(1 << 20, 1).expect("QueuePair::create");
+        let engine = QueuePair::open(pool.duplicate().expect("QueuePair::duplicate"), true)
+            .expect("QueuePair::open");
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).expect("drain init") {}
+
+        let part = 2 * PAGE;
+        let group_id = GroupId(0);
+        let layout = Open {
+            oldest: storage::runtime::VERSIONS.oldest(),
+            newest: Some(storage::runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: part,
+                    part_bytes: part,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(Context::Appended { positions: 16 }),
+                    pages: vec![(PAGE, 64)],
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![Group {
+                id: group_id,
+                memory: "memory".to_owned(),
+                slots: 16,
+                regions: vec![vec![0], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![group_id]],
+        };
+        let opened = Opened {
+            regions: vec![(0, 4), (1, 4)],
+            segments: vec![Segments::default(), Segments::default()],
+            limits: vec![4, 4],
+            registers: vec![Registers { completed: vec![0] }],
+            session: 1,
+            version: Some(storage::runtime::VERSIONS.newest()),
+            transports: Vec::new(),
+        };
+        let mut cap = capacity();
+        cap.kv_cache = Some(KvCacheConfig {
+            block_size: NonZeroU32::new(16),
+            host_tier: false,
+            ..KvCacheConfig::default()
+        });
+        cap.cache_groups = vec![(ContextDecl::append(), 16)];
+        cap.functions.insert("prefill".to_owned(), 16);
+        cap.functions.insert("decode".to_owned(), 16);
+        cap.buckets = CapturedShapes::from(vec![
+            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+            Shape::decode(16, false),
+        ]);
+        let group_cfg = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            DeviceKind::Cpu,
+            1,
+            1,
+            1,
+            BTreeMap::new(),
+        )
+        .remove(0);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let clock = crate::scheduler::Clock::driven();
+        let mut sched = Scheduler::new(
+            SchedulerConfig::default(),
+            GenerationLimits {
+                features: GenerationFeatures::UNDERSTANDING,
+                ..GenerationLimits::default()
+            },
+            &layout,
+            &opened,
+            0,
+            engine,
+            vec![(group_cfg, cap)],
+            built_in(),
+            Box::new(TestExecutor::default()),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuned(),
+        )
+        .expect("scheduler builds on CPU");
+        sched.set_clock(clock.clone());
+        finish_initial_listing(&mut sched, &mut pool);
+
+        let req_id = ProtoRequestId(42);
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.arenas.bounds.push(super::Bound {
+            arena: 0,
+            bytes: part,
+            deadline: Some(clock.now() + Duration::from_secs(5)),
+            reply: Some(bound_tx),
+            freed: false,
+            last_resize_reach_units: u64::MAX,
+            mapping: std::collections::BTreeSet::new(),
+            yields: true,
+            held_at_start: std::collections::HashSet::default(),
+            dirty_unheld: Vec::new(),
+            offloading: std::collections::HashSet::new(),
+            keeping: None,
+            yielding: std::collections::BTreeSet::from([req_id]),
+        });
+        assert!(sched.is_yielding(req_id));
+        assert!(sched.has_yielding());
+        assert!(!sched.exec.yielding.contains(&req_id));
+
+        // Expiring the bound drops its yielding marks automatically.
+        clock.advance(Duration::from_secs(10));
+        sched.expire_bounds();
+        assert!(matches!(bound_rx.try_recv(), Ok(Bounded::Held { .. })));
+        assert!(!sched.is_yielding(req_id));
+        assert!(!sched.has_yielding());
+
+        // Ending a bound early also clears its yielding marks automatically.
+        let (end_tx, end_rx) = crossbeam_channel::bounded(1);
+        sched.arenas.bounds.push(super::Bound {
+            arena: 0,
+            bytes: part,
+            deadline: None,
+            reply: Some(end_tx),
+            freed: false,
+            last_resize_reach_units: u64::MAX,
+            mapping: std::collections::BTreeSet::new(),
+            yields: true,
+            held_at_start: std::collections::HashSet::default(),
+            dirty_unheld: Vec::new(),
+            offloading: std::collections::HashSet::new(),
+            keeping: None,
+            yielding: std::collections::BTreeSet::from([req_id]),
+        });
+        assert!(sched.is_yielding(req_id));
+        sched.end_bounds(Some(0));
+        assert!(matches!(end_rx.try_recv(), Ok(Bounded::Ended(_))));
+        assert!(!sched.is_yielding(req_id));
     }
 }

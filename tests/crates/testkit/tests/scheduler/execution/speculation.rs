@@ -521,3 +521,76 @@ fn a_verification_kept_behind_store_copies_while_the_one_before_it_lands_writes_
         serve_behind_stores(count, stagger, pace, right);
     }
 }
+
+/// Regression for invariant A4 when `queue_depth == 1` and a pipelined speculative continuation
+/// (`step k+1`, `staged == None`) waits in `groups[index].queued` while `step k` (`bound = 4`)
+/// lands rejecting drafts (`tokens.len() < bound`): `step k+1` MUST wait for `finish_launch`
+/// settlement and block release before submission so `restate` rewrites its `cache_positions`,
+/// `positions`, `seq_lens`, and `draws[0].position` to the true post-rejection position rather
+/// than the stale optimistic `base + 4` position.
+#[test]
+fn queued_speculative_continuation_restates_positions_and_draw_after_draft_rejection() {
+    let mut harness = Deployment::tokens()
+        .speculative(3)
+        .verifying()
+        .queue_depth(1)
+        .build();
+    // Drafter proposes 0 correct drafts, so every `bound = 4` verification commits only 1 token.
+    drafter(&harness, 0);
+    harness.fake.hold();
+
+    let id = harness.submit(token(1, 6, 8));
+    // Run until the prefill batch is held on the fake device, release it, then step so step k
+    // (`verify`) is in flight (`in_flight == 1 == queue_depth`) while step k+1 (`verify`) queues
+    // behind it in `groups[0].queued`.
+    for _ in 0..120 {
+        harness.step();
+        if harness.fake.held() > 0 {
+            harness.fake.release(1);
+        }
+        if harness.terminal(id).is_some() {
+            break;
+        }
+    }
+    assert!(
+        matches!(harness.terminal(id), Some(Event::Finished { .. })),
+        "request must finish cleanly: {}",
+        harness.summary()
+    );
+    assert_eq!(harness.tokens(id).len(), 8);
+
+    // Every submitted `verify` batch after the first must start at `previous_start + 1` (not
+    // `previous_start + 4` from stale un-restated speculative positions), with matching `positions`,
+    // `seq_lens`, and `draws[0].position`.
+    let verifies = harness.batches_of_function(id, "verify");
+    assert!(
+        verifies.len() >= 4,
+        "expected multiple verification steps, got {}",
+        verifies.len()
+    );
+    for (expected_start, batch) in (6i32..).zip(verifies.iter()) {
+        let expected_positions: Vec<i32> = (expected_start..expected_start + 4).collect();
+        assert_eq!(
+            batch.columns.rows.cache_positions, expected_positions,
+            "verify batch {} must restate cache_positions after draft rejection",
+            batch.id.0
+        );
+        assert_eq!(
+            batch.columns.rows.positions, expected_positions,
+            "verify batch {} must restate rotary positions after draft rejection",
+            batch.id.0
+        );
+        assert_eq!(
+            batch.columns.rows.seq_lens,
+            vec![expected_start + 4],
+            "verify batch {} must restate seq_lens after draft rejection",
+            batch.id.0
+        );
+        assert_eq!(
+            batch.columns.draws[0].position,
+            (expected_start + 4) as u64,
+            "verify batch {} must restate Philox draw position after draft rejection",
+            batch.id.0
+        );
+    }
+}

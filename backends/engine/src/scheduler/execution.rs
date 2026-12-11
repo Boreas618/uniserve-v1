@@ -123,6 +123,9 @@ pub(super) struct ExecutionState {
     pub(super) deferred_places: Vec<Grow>,
     /// The launched steps whose batches have not all returned, keyed by `(step, group_index)`.
     pub(super) launched: HashMap<(u64, usize), Launched>,
+    /// Secondary O(1) index from request ID to `(step, bound)` entries across `launched`,
+    /// avoiding O(launched × rows) scans in `continued_start` and `scheduled_grow_blocks`.
+    launched_by_request: HashMap<RequestId, Vec<(u64, usize)>>,
     /// Each batch in flight: its launched step's key and the positions of its rows there.
     pub(super) batches: HashMap<BatchId, ((u64, usize), Vec<usize>)>,
     /// The owners whose slot row is on its way back to the pool, each with the index of its home
@@ -169,6 +172,7 @@ impl ExecutionState {
             queued_at: HashMap::new(),
             deferred_places: Vec::new(),
             launched: HashMap::new(),
+            launched_by_request: HashMap::new(),
             batches: HashMap::new(),
             detaching: HashMap::new(),
             retiring: Vec::new(),
@@ -232,6 +236,52 @@ impl ExecutionState {
             .entry(group)
             .and_modify(|existing| *existing |= urgent)
             .or_insert(urgent);
+    }
+
+    /// Inserts `launched` under `key` and indexes every row's `(step, bound)` by request ID.
+    pub(super) fn insert_launched(&mut self, key: (u64, usize), launched: Launched) {
+        let step = launched.step();
+        for row in launched.rows() {
+            self.launched_by_request
+                .entry(row.request)
+                .or_default()
+                .push((step, row.bound));
+        }
+        self.launched.insert(key, launched);
+    }
+
+    /// Removes the launched step at `key` and drops its entries from `launched_by_request`.
+    pub(super) fn remove_launched(&mut self, key: &(u64, usize)) -> Option<Launched> {
+        let launched = self.launched.remove(key)?;
+        let step = launched.step();
+        for row in launched.rows() {
+            if let Some(entries) = self.launched_by_request.get_mut(&row.request) {
+                entries.retain(|&(s, _)| s != step);
+                if entries.is_empty() {
+                    self.launched_by_request.remove(&row.request);
+                }
+            }
+        }
+        Some(launched)
+    }
+
+    /// Summed position bounds of `request` across all in-flight launches preceding `before_step`
+    /// (or across all in-flight launches when `before_step` is `None`), in O(steps of `request`).
+    pub(super) fn pending_bound_for(&self, request: RequestId, before_step: Option<u64>) -> usize {
+        self.launched_by_request.get(&request).map_or(0, |entries| {
+            entries
+                .iter()
+                .filter(|&&(step, _)| before_step.is_none_or(|before| step < before))
+                .map(|&(_, bound)| bound)
+                .sum()
+        })
+    }
+
+    /// Whether `request` has at least one non-empty row in an in-flight launch (O(1) lookup).
+    pub(super) fn has_launched_request(&self, request: RequestId) -> bool {
+        self.launched_by_request
+            .get(&request)
+            .is_some_and(|entries| entries.iter().any(|&(_, bound)| bound > 0))
     }
 
     /// Clears per-owner in-flight reservation and shortage-credit state when an owner leaves.

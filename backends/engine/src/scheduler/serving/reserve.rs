@@ -195,76 +195,106 @@ pub(in crate::scheduler) fn choose<T>(
     chosen
 }
 
-/// Evictions the reserve made whose pages the pool has not yet freed: per group and page size,
-/// the pages evicted and the group's completed batches when they were, oldest first. They are
-/// never room: the refill evicts what the room now lacks less these places, so that a lack is
-/// evicted once, while the steps place their pages only in room that arrived. A place leaves
-/// the set when the pool frees a page of its size ([`Reserve::arrived`]), as it then counts in
-/// the allocator's room.
+/// Evictions the reserve made whose pages the pool has not yet freed, tracked strictly by pool
+/// receipts (`Completion::Evicted` and `Completion::Freed`) with no magic-number batch timeout.
+///
+/// Each submitted eviction enters `awaiting_evict` under its block [`Key`]. When
+/// `Completion::Evicted { keys }` returns from the pool:
+/// - keys confirmed evicted move their remaining places into `awaiting_free` until
+///   `Completion::Freed` arrives;
+/// - keys kept by the pool (absent from `Completion::Evicted::keys`) are dropped immediately so
+///   they never hold off later evictions.
 #[derive(Default)]
 pub(in crate::scheduler) struct Reserve {
-    pending: BTreeMap<(usize, Size), Vec<(u64, u64)>>,
+    awaiting_evict: std::collections::HashMap<Key, (usize, Places)>,
+    awaiting_free: BTreeMap<(usize, Size), u64>,
 }
 
 impl Reserve {
-    /// The places of each size evicted on group `index` whose pages the pool has not freed, given
-    /// the group's `completed` batches.
-    ///
-    /// An eviction is dropped two completed batches after it was made even when no page of its
-    /// size was freed: the pool keeps a block a release still retains (`Completion::Evicted`
-    /// names the keys it evicted), and a kept block's pages return only once the machine evicts
-    /// it again, so its places would otherwise hold off every later eviction of their size. An
-    /// evicted block's pages retire behind no batch and return on the pool's next advance, which
-    /// the group's next completed batch follows, so two batches bound the wait of a block that
-    /// was evicted.
-    pub(in crate::scheduler) fn returning(&mut self, index: usize, completed: u64) -> Places {
+    /// The places of each size evicted on group `index` whose pages the pool has not freed yet.
+    pub(in crate::scheduler) fn returning(&self, index: usize) -> Places {
         let mut returning = Places::default();
-        self.pending.retain(|&(group, size), pending| {
-            if group != index {
-                return true;
+        for (group, places) in self.awaiting_evict.values() {
+            if *group == index {
+                returning.add_all(places, 1);
             }
-            pending.retain(|&(at, _)| completed < at.saturating_add(2));
-            returning.add(size, pending.iter().map(|&(_, pages)| pages).sum());
-            !pending.is_empty()
-        });
+        }
+        for (&(group, size), &pages) in &self.awaiting_free {
+            if group == index && pages > 0 {
+                returning.add(size, pages);
+            }
+        }
         returning
     }
 
-    /// Records an eviction of group `index` made with the group's `completed` batches: `places`
-    /// of the evicted blocks' pages, which the pool frees once their releases retire.
-    pub(in crate::scheduler) fn evicted(&mut self, index: usize, completed: u64, places: &Places) {
+    /// Records a block `key` evicted on group `index` whose `Request::Evict` has been queued;
+    /// cleared on [`Self::kept`] if the pool keeps the block, or promoted into `awaiting_free` on
+    /// [`Self::confirm_evicted`] until its pages return via [`Self::arrived`].
+    pub(in crate::scheduler) fn evicted(&mut self, index: usize, key: Key, places: &Places) {
+        if places.is_empty() {
+            return;
+        }
+        self.awaiting_evict.insert(key, (index, places.clone()));
+    }
+
+    /// The pool confirmed `key` was evicted (`Completion::Evicted`): moves its remaining unfreed
+    /// places into `awaiting_free` until `Completion::Freed` returns them.
+    pub(in crate::scheduler) fn confirm_evicted(&mut self, key: &Key) {
+        let Some((index, places)) = self.awaiting_evict.remove(key) else {
+            return;
+        };
         for (&size, &pages) in places.iter() {
-            self.pending
-                .entry((index, size))
-                .or_default()
-                .push((completed, pages));
+            if pages > 0 {
+                *self.awaiting_free.entry((index, size)).or_insert(0) += pages;
+            }
         }
     }
 
-    /// The pool freed `pages`, each `(arena, bytes)`: each takes one place of its size out of the
-    /// evictions on their way back, the oldest first, since the allocator counts it in its room
-    /// from now on. A page a request's release freed takes one too, as freed pages do not say
-    /// what retained them: that place then counts neither as room nor as returning until the
-    /// evicted page arrives, which may evict one block more, never one place fewer than the steps
-    /// need.
+    /// The pool kept `key` (not in `Completion::Evicted::keys`), refused its `Request::Evict`, or
+    /// the key was re-learned before eviction reached the pool: drops its returning places
+    /// immediately so subsequent evictions are never held off.
+    pub(in crate::scheduler) fn kept(&mut self, key: &Key) {
+        self.awaiting_evict.remove(key);
+    }
+
+    /// The pool freed `pages`, each `(arena, bytes)`: subtracts one returning place of that size
+    /// from `awaiting_free` first (or from `awaiting_evict` if `Completion::Freed` arrived on the
+    /// hot lane ahead of `Completion::Evicted` on the cold lane).
     pub(in crate::scheduler) fn arrived(&mut self, pages: impl IntoIterator<Item = (u32, u64)>) {
         for (arena, bytes) in pages {
-            let Some(pending) = self
-                .pending
+            if let Some(count) = self
+                .awaiting_free
                 .iter_mut()
-                .find(|((_, (of, page, _)), pending)| {
-                    (*of, *page) == (arena, bytes) && !pending.is_empty()
-                })
-                .map(|(_, pending)| pending)
-            else {
+                .find(|((_, (of, page, _)), count)| (*of, *page) == (arena, bytes) && **count > 0)
+                .map(|(_, count)| count)
+            {
+                *count -= 1;
                 continue;
-            };
-            pending[0].1 = pending[0].1.saturating_sub(1);
-            if pending[0].1 == 0 {
-                pending.remove(0);
+            }
+            let matching_key = self.awaiting_evict.iter().find_map(|(&key, (_, places))| {
+                places
+                    .iter()
+                    .find(|&(&(of, page, _), &n)| (of, page) == (arena, bytes) && n > 0)
+                    .map(|(&size, _)| (key, size))
+            });
+            if let Some((key, size)) = matching_key {
+                let empty = if let Some((_, places)) = self.awaiting_evict.get_mut(&key) {
+                    if let Some(count) = places.0.get_mut(&size) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            places.0.remove(&size);
+                        }
+                    }
+                    places.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.awaiting_evict.remove(&key);
+                }
             }
         }
-        self.pending.retain(|_, pending| !pending.is_empty());
+        self.awaiting_free.retain(|_, count| *count > 0);
     }
 }
 
@@ -323,16 +353,76 @@ impl Scheduler {
         }
     }
 
+    /// Whether `arena` may currently hold live pages past `bound_bytes` that must be relocated
+    /// below the bound rather than dropped directly by `BufferPool::evict_past`.
+    ///
+    /// When zero requests are running (`running.is_empty()`), every block past `bound_bytes` is
+    /// unheld cache that `Request::SetTarget` evicts directly without touching cached blocks
+    /// below the bound. On dual-arena immutable arenas (`kv_ro`), published shared blocks are not
+    /// indexed in `Allocator::owners`, so active requests still require bounded tail evacuation.
+    /// On single-arena and mutable arenas, tail evacuation is needed only when a running request
+    /// holds private pages past `bound_bytes` or maps shared blocks on `arena`.
+    fn bound_has_relocatable_tail(
+        &self,
+        bound_arena: u32,
+        bound_bytes: u64,
+        running: &HashMap<storage::runtime::OwnerId, proto::request::RequestId>,
+    ) -> bool {
+        if running.is_empty() {
+            return false;
+        }
+        if self
+            .dual_pair(bound_arena)
+            .is_some_and(|(_, ro)| ro == bound_arena)
+        {
+            return true;
+        }
+        if self
+            .allocator
+            .any_owner_past(bound_arena, bound_bytes, running.keys())
+        {
+            return true;
+        }
+        self.requests.homes.iter().any(|(&id, &group_idx)| {
+            let Some(group) = self.groups.get(group_idx) else {
+                return false;
+            };
+            let maps_arena = self.arenas.contexts.iter().any(|&class| {
+                group
+                    .regions(class)
+                    .iter()
+                    .any(|&region| self.arena(region) == bound_arena)
+            });
+            maps_arena
+                && self
+                    .requests
+                    .get(&id)
+                    .is_some_and(|entry| !entry.binding.shared.is_empty())
+        })
+    }
+
     /// Adds a bounded sliding window of active `Message::Bound` tail pages past each bound to
     /// `need` for every matching page size present in `classes`, keeping `Slabs::evacuate_tail`
     /// continuously fed without dumping thousands of blocks into a single-step burst.
     ///
-    /// Queries only bound arenas that actually appear in `classes` and passes each page size's
+    /// Queries only bound arenas that actually appear in `classes` and have relocatable running
+    /// holdings past the bound ([`Self::bound_has_relocatable_tail`]), passing each page size's
     /// sliding window cap to [`Allocator::tail_pages_past_bound_capped`] so scanning stops after
     /// at most `window` unfixed pages per size (`O(window)` instead of scanning tens of thousands
     /// of tail pages on every decode step).
     fn add_bound_tail_need(&self, need: &mut Places, classes: &[ClassRoom]) {
-        for (bound_arena, bound_bytes) in self.active_bounds() {
+        let active = self.active_bounds();
+        if active.is_empty() {
+            return;
+        }
+        let running = self.running_owners();
+        if running.is_empty() {
+            return;
+        }
+        for (bound_arena, bound_bytes) in active {
+            if !self.bound_has_relocatable_tail(bound_arena, bound_bytes, &running) {
+                continue;
+            }
             let mut targets: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
             for class in classes {
                 for &(arena, page_bytes, align) in class.places.iter().map(|(size, _)| size) {
@@ -372,10 +462,9 @@ impl Scheduler {
     }
 
     fn refill_group(&mut self, index: usize) {
-        let Some(group) = self.groups.get(index) else {
+        if self.groups.get(index).is_none() {
             return;
-        };
-        let completed = group.submitted.saturating_sub(u64::from(group.in_flight));
+        }
         let classes = self.class_rooms(index);
         if classes.is_empty() {
             return;
@@ -401,7 +490,7 @@ impl Scheduler {
 
             // What each size lacks of the room now, beyond the places of the evictions still on
             // their way back, which are evicted once and never counted as room.
-            let returning = self.blocks.reserve.returning(index, completed);
+            let returning = self.blocks.reserve.returning(index);
             let wanted = need.beyond(&room).beyond(&returning);
             if !wanted.is_empty() {
                 let mut evict_wanted = Places::default();
@@ -431,7 +520,7 @@ impl Scheduler {
                     }
                 }
                 if !evict_wanted.is_empty() {
-                    let _ = self.evict_in(index, &evict_wanted, &classes, completed);
+                    let _ = self.evict_in(index, &evict_wanted, &classes);
                 }
             }
 
@@ -493,7 +582,7 @@ impl Scheduler {
         // capacity in `ro` for currently scheduled batches (and active shrinking `Message::Bound`
         // tail evacuation) via the three-step ladder (free pool -> same-side LRU eviction in `ro`
         // -> cross-frontier migration from spare `rw`).
-        self.refill_immutable(index, &need, completed);
+        self.refill_immutable(index, &need);
     }
 
     /// Maintains publish headroom in any dual-arena immutable partner (`ro`) of group `index` for
@@ -501,7 +590,7 @@ impl Scheduler {
     /// the exact LRU shortfall below the bound required for periodic `migrate(&[])`
     /// (`Slabs::evacuate_tail`) to compact live pages out of `ro`'s tail without stalling active
     /// decode in `rw`.
-    fn refill_immutable(&mut self, index: usize, rw_need: &Places, completed: u64) {
+    fn refill_immutable(&mut self, index: usize, rw_need: &Places) {
         let ro_classes = self.immutable_class_rooms(index);
         if ro_classes.is_empty() {
             return;
@@ -518,7 +607,7 @@ impl Scheduler {
         let Some((ro_room, _)) = self.ask_room(&ro_need) else {
             return;
         };
-        let returning = self.blocks.reserve.returning(index, completed);
+        let returning = self.blocks.reserve.returning(index);
         let ro_wanted = ro_need.beyond(&ro_room).beyond(&returning);
         let ro_wanted_bytes = ro_wanted.bytes();
 
@@ -574,9 +663,9 @@ impl Scheduler {
             }
             // Step 2 (steady state `free_pool == 0`, or active shrinking bound on `ro`): recycle
             // cold unheld cached blocks in `ro` via pure in-place LRU eviction (zero VMM calls).
-            let evicted = self.evict_in(index, &ro_wanted, &ro_classes, completed);
+            let evicted = self.evict_in(index, &ro_wanted, &ro_classes);
             if ro_bounded {
-                let returning_after = self.blocks.reserve.returning(index, completed);
+                let returning_after = self.blocks.reserve.returning(index);
                 let cross_wanted = self.bounded_cross_class_cell_need(
                     index,
                     ro,
@@ -585,7 +674,7 @@ impl Scheduler {
                     &returning_after,
                 );
                 if !cross_wanted.is_empty() {
-                    let _ = self.evict_in(index, &cross_wanted, &ro_classes, completed);
+                    let _ = self.evict_in(index, &cross_wanted, &ro_classes);
                 }
             }
             // Step 3: only if `ro` is not actively shrinking and has neither unheld cached blocks
@@ -660,10 +749,13 @@ impl Scheduler {
     }
 
     /// Per-size page window below a shrinking `Message::Bound` kept ready for periodic
-    /// `migrate(&[])` (`Slabs::evacuate_tail`): sized directly to `max(copy_budget, part(arena))`
-    /// bytes (at least 1 page) so switch reclaims stay bounded by the live `copy_budget` and slab
-    /// cell size rather than hardcoded constants or `queue_depth`.
+    /// `migrate(&[])` (`Slabs::evacuate_tail`): unbounded (`u64::MAX`) when `copy_budget == 0`
+    /// (matching [`allocators::Slabs`] and [`Scheduler::flush_stores`]), and otherwise sized
+    /// directly to `max(copy_budget, part(arena))` bytes (at least 1 page).
     fn bound_tail_evac_window(&self, arena: u32, page_bytes: u64) -> u64 {
+        if self.policy.budget.copy_budget == 0 {
+            return u64::MAX;
+        }
         let page = page_bytes.max(1);
         let cell = self.part(arena);
         let target_bytes = self.policy.budget.copy_budget.max(cell).max(page);
@@ -803,27 +895,19 @@ impl Scheduler {
         let mut total_evicted: u64 = 0;
         let mut any_ro_reclaimable = false;
         for index in 0..self.groups.len() {
-            let completed = match self.groups.get(index) {
-                Some(group) => group.submitted.saturating_sub(u64::from(group.in_flight)),
-                None => continue,
-            };
             let ro_classes = self.immutable_class_rooms(index);
             if ro_classes.is_empty() {
                 continue;
             }
             let wanted = publish_wanted(ro, unplaced, &ro_classes);
-            let returning = self.blocks.reserve.returning(index, completed);
+            let returning = self.blocks.reserve.returning(index);
             if self.immutable_has_reclaimable(index, ro, &returning) {
                 any_ro_reclaimable = true;
             }
             let wanted = wanted.beyond(&returning);
             if !wanted.is_empty() {
-                total_evicted = total_evicted.saturating_add(self.evict_in(
-                    index,
-                    &wanted,
-                    &ro_classes,
-                    completed,
-                ));
+                total_evicted =
+                    total_evicted.saturating_add(self.evict_in(index, &wanted, &ro_classes));
             }
         }
         if total_evicted == 0 && !ro_bounded {
@@ -910,24 +994,15 @@ impl Scheduler {
         }
     }
 
-    /// The room of each size of `asked`, now and once the allocator's moves ended, from its
-    /// answers `counted`; from the free bytes of each size's arena when the allocator does not
-    /// count room, each size counted alone against them (the most such an allocator's arena
-    /// could place of it), as the allocator interface leaves such a base to do.
+    /// The room of each size of `asked`, now and once the allocator's moves ended, strictly from
+    /// the allocator's slot-level `Fit` answers (no byte-sum fallback).
     fn counted_room(&self, asked: &[Room], counted: Option<&[Fit]>) -> (Places, Places) {
         let (mut now, mut after_moves) = (Places::default(), Places::default());
+        let Some(fits) = counted else {
+            return (now, after_moves);
+        };
         for (at, size) in asked.iter().enumerate() {
-            let fit = match counted {
-                Some(fits) => fits.get(at).copied().unwrap_or_default(),
-                None => {
-                    let (held, bytes) = self.allocator.usage(size.arena);
-                    let pages = bytes.saturating_sub(held) / size.bytes.max(1);
-                    Fit {
-                        now: pages,
-                        after_moves: pages,
-                    }
-                }
-            };
+            let fit = fits.get(at).copied().unwrap_or_default();
             let key = (size.arena, size.bytes, size.align);
             now.add(key, fit.now);
             after_moves.add(key, fit.after_moves);
@@ -1058,13 +1133,7 @@ impl Scheduler {
     /// `wanted` ([`choose`]). When a block's class has an active host tier (`hosted ∪
     /// switch_hosted`), non-superseded full blocks demote to host via `Input::Demote` instead of
     /// being destroyed via `Input::Reclaim`.
-    pub(super) fn evict_in(
-        &mut self,
-        index: usize,
-        wanted: &Places,
-        classes: &[ClassRoom],
-        completed: u64,
-    ) -> u64 {
+    pub(super) fn evict_in(&mut self, index: usize, wanted: &Places, classes: &[ClassRoom]) -> u64 {
         let class_map: HashMap<u8, Places> = classes
             .iter()
             .map(|class| (class.class, class.places.clone()))
@@ -1160,7 +1229,7 @@ impl Scheduler {
 
         let mut demoted: u64 = 0;
         let mut demote_offered: Vec<(usize, Key, Places)> = Vec::new();
-        let mut reclaim_offered: Vec<(usize, Places)> = Vec::new();
+        let mut reclaim_offered: Vec<(usize, Option<Key>, Places)> = Vec::new();
         for (block, places) in offered {
             if let Some(key) = self.can_demote_on_evict(block) {
                 if self.tier.storing.contains_key(&key) {
@@ -1172,16 +1241,18 @@ impl Scheduler {
                     demote_offered.push((block, key, places));
                 }
             } else {
+                let key = self.blocks.catalogue.key_of(block);
                 self.take(Input::Reclaim { block });
-                reclaim_offered.push((block, places));
+                reclaim_offered.push((block, key, places));
             }
         }
         let (evicted, _) = self.perform();
 
-        let mut returned = Places::default();
-        for (block, places) in reclaim_offered {
-            if self.blocks.catalogue.key_of(block).is_none() {
-                returned.add_all(&places, 1);
+        for (block, key, places) in reclaim_offered {
+            if self.blocks.catalogue.key_of(block).is_none()
+                && let Some(key) = key
+            {
+                self.blocks.reserve.evicted(index, key, &places);
             }
         }
         for (block, key, places) in demote_offered {
@@ -1189,7 +1260,7 @@ impl Scheduler {
                 self.tier.eviction_demotes.insert(key);
                 demoted += 1;
             } else if self.blocks.catalogue.key_of(block).is_none() {
-                returned.add_all(&places, 1);
+                self.blocks.reserve.evicted(index, key, &places);
             }
         }
         self.flush_stores();
@@ -1202,9 +1273,6 @@ impl Scheduler {
             "the page reserve evicted or demoted released blocks"
         );
 
-        if !returned.is_empty() {
-            self.blocks.reserve.evicted(index, completed, &returned);
-        }
         evicted.saturating_add(demoted)
     }
 
@@ -1358,35 +1426,44 @@ mod tests {
         assert_eq!(freed.get(&SMALL[4]), 2);
     }
 
-    /// The reserve evicted two recurrent-state blocks with no state place free. On their way
-    /// back their places hold off a second eviction of the same lack but are no room; once the
-    /// pool frees their pages, the allocator's room counts them and they leave the evictions on
-    /// their way back, so they count once. When the watermark then needs three places, with the
-    /// two arrived ones as the room, one more block is evicted. A freed page of another size
-    /// leaves them as they are, and an eviction whose pages never come back (a block the pool
-    /// kept) stops counting two completed batches after it.
+    /// The reserve tracks evictions strictly by pool receipts (`Completion::Evicted` and
+    /// `Completion::Freed`): confirmed evictions remain returning until their pages arrive (even
+    /// across arbitrary batch counts), while blocks the pool kept are dropped immediately on
+    /// `kept(key)` instead of waiting on a magic batch count.
     #[test]
-    fn evicted_places_count_once_on_their_way_back_or_arrived() {
+    fn evicted_places_track_exact_pool_receipts_without_batch_expiry() {
+        let key_a = Key([1; 32]);
+        let key_b = Key([2; 32]);
+        let key_kept = Key([3; 32]);
         let mut reserve = Reserve::default();
-        reserve.evicted(0, 10, &places(&[(STATE, 2)]));
+        reserve.evicted(0, key_a, &places(&[(STATE, 1)]));
+        reserve.evicted(0, key_b, &places(&[(STATE, 1)]));
 
         let need = places(&[(STATE, 2)]);
-        let returning = reserve.returning(0, 10);
+        let returning = reserve.returning(0);
         assert!(
             need.beyond(&Places::default())
                 .beyond(&returning)
                 .is_empty()
         );
 
+        // Confirm both evictions via `Completion::Evicted`: they stay pending until `Freed`.
+        reserve.confirm_evicted(&key_a);
+        reserve.confirm_evicted(&key_b);
+        assert_eq!(reserve.returning(0), places(&[(STATE, 2)]));
+
+        // Unrelated page sizes leave them untouched; matching `Freed` pages clear them exactly.
         reserve.arrived([(0, SMALL[0].1), (0, STATE.1), (0, STATE.1)]);
         let need = places(&[(STATE, 3)]);
         let room = places(&[(STATE, 2)]);
-        let returning = reserve.returning(0, 11);
+        let returning = reserve.returning(0);
         assert_eq!(need.beyond(&room).beyond(&returning), places(&[(STATE, 1)]));
 
-        reserve.evicted(0, 11, &places(&[(STATE, 1)]));
-        assert_eq!(reserve.returning(0, 12), places(&[(STATE, 1)]));
-        assert!(reserve.returning(0, 13).is_empty());
+        // A block the pool kept clears immediately on `kept(&key)` with zero delay.
+        reserve.evicted(0, key_kept, &places(&[(STATE, 1)]));
+        assert_eq!(reserve.returning(0), places(&[(STATE, 1)]));
+        reserve.kept(&key_kept);
+        assert!(reserve.returning(0).is_empty());
     }
 
     /// Reactive immutable-arena publish relief (`publish_wanted`) must map unplaced demands only
