@@ -77,11 +77,11 @@ fn two_requests(tokens: u32) -> Scheduler {
     };
     let mut sched = Scheduler::new(2, budget, 2);
     sched.take(SchedInput::Demand {
-        request: 1,
+        request: RequestId(1),
         pending: 3,
     });
     sched.take(SchedInput::Demand {
-        request: 2,
+        request: RequestId(2),
         pending: 2,
     });
     sched
@@ -93,7 +93,10 @@ fn faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
     // a request with a stated step and room in its window. A missing group or request, zero
     // tokens and a request twice are not answers a schedule can give.
     let mut sched = two_requests(8);
-    assert_eq!(sched.runnable(), (vec![1, 2], vec![0, 1]));
+    assert_eq!(
+        sched.runnable(),
+        (vec![RequestId(1), RequestId(2)], vec![0, 1])
+    );
 
     // What no type states is refused whole: more tokens than the model stated, more than the
     // budget.
@@ -102,16 +105,16 @@ fn faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
     let refused: [(&mut Scheduler, BatchPlan<'_>, Fault); 2] = [
         (
             &mut sched,
-            &[(0, &[(1, 4)])],
+            &[(0, &[(RequestId(1), 4)])],
             Fault::BeyondPending {
-                request: 1,
+                request: RequestId(1),
                 tokens: 4,
                 pending: 3,
             },
         ),
         (
             &mut tight,
-            &[(0, &[(1, 3)]), (1, &[(2, 2)])],
+            &[(0, &[(RequestId(1), 3)]), (1, &[(RequestId(2), 2)])],
             Fault::BeyondBudget,
         ),
     ];
@@ -120,8 +123,11 @@ fn faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
         assert_eq!(sched.next(), Some(SchedOutput::Fault(expected_fault)));
         assert_eq!(sched.next(), None);
         // State is completely untouched after every refused answer.
-        assert_eq!((sched.pending(1), sched.pending(2)), (Some(3), Some(2)));
-        assert!(sched.is_ready(1) && sched.is_ready(2));
+        assert_eq!(
+            (sched.pending(RequestId(1)), sched.pending(RequestId(2))),
+            (Some(3), Some(2))
+        );
+        assert!(sched.is_ready(RequestId(1)) && sched.is_ready(RequestId(2)));
         assert_eq!((sched.group_in_flight(0), sched.group_in_flight(1)), (0, 0));
         assert_eq!(sched.refusals(), 0);
         assert!(sched.check_invariants().is_ok());
@@ -151,7 +157,7 @@ fn faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
     assert_eq!(
         sched.next(),
         Some(SchedOutput::Fault(Fault::Stalled {
-            request: 1,
+            request: RequestId(1),
             steps: 3,
         }))
     );
@@ -165,7 +171,13 @@ fn faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
     );
 
     // Built-in `arrival` now picks the waiting requests cleanly with zero failed requests.
-    sched.dispatch(|requests, groups| named(requests, groups, &[(0, &[(1, 3), (2, 2)])]));
+    sched.dispatch(|requests, groups| {
+        named(
+            requests,
+            groups,
+            &[(0, &[(RequestId(1), 3), (RequestId(2), 2)])],
+        )
+    });
     assert!(matches!(sched.next(), Some(SchedOutput::Launch(_))));
 }
 
@@ -338,7 +350,7 @@ fn fault_injection_preserves_contexts_requests_connections_and_executor() {
     // 2. Requests survive the loss of a step with the group computing it, invariants intact.
     let mut reqs = Requests::new([0, 1], 2);
     reqs.take(ReqInput::Admit {
-        request: 1,
+        request: RequestId(1),
         prompt: vec![10, 20],
         seed: 7,
         stop: Stop {
@@ -348,20 +360,24 @@ fn fault_injection_preserves_contexts_requests_connections_and_executor() {
             ignore_eos: false,
         },
     });
-    reqs.take(ReqInput::Mount { request: 1 });
+    reqs.take(ReqInput::Mount {
+        request: RequestId(1),
+    });
     reqs.take(ReqInput::Launch {
-        request: 1,
+        request: RequestId(1),
         bound: 1,
     });
     reqs.take(ReqInput::RankFinish {
-        request: 1,
+        request: RequestId(1),
         rank: 0,
     });
     // Lose the step before rank 1 finishes it: the partial step never enters the record.
-    reqs.take(ReqInput::Lose { request: 1 });
+    reqs.take(ReqInput::Lose {
+        request: RequestId(1),
+    });
     reqs.check().unwrap();
     assert!(
-        reqs.records()[&1].generated.is_empty(),
+        reqs.records()[&RequestId(1)].generated.is_empty(),
         "Q1: token from a step lost before every rank finished it must never enter the record"
     );
 
@@ -605,7 +621,7 @@ fn placed(s: &mut Serving, outputs: Vec<ServOutput>) -> Vec<ServLaunch> {
 #[test]
 fn serving_refuses_what_it_did_not_ask_for() {
     let mut s = serving(1000);
-    let out = serve(&mut s, arrival(1, &[1, 2, 3]));
+    let out = serve(&mut s, arrival(RequestId(1), &[1, 2, 3]));
     let stale = out.into_iter().find_map(|o| match o {
         ServOutput::Next(next) => Some(next),
         _ => None,
@@ -613,17 +629,27 @@ fn serving_refuses_what_it_did_not_ask_for() {
 
     // The question is answered once; the request is cancelled; an answer to a question about a
     // request that ended is refused and changes nothing.
-    s.take(arrival(2, &[4, 5, 6]));
+    s.take(arrival(RequestId(2), &[4, 5, 6]));
     let out = hlse_core::machine::drain(&mut s);
     let _ = answered(&mut s, out, 3);
-    serve(&mut s, ServInput::Cancelled { request: 1 });
+    serve(
+        &mut s,
+        ServInput::Cancelled {
+            request: RequestId(1),
+        },
+    );
     let before = s.refusals();
     assert!(serve(&mut s, stale.unwrap().answer(Some((0, 3)))).is_empty());
     assert_eq!(s.refusals(), before + 1);
 
     // A reservation answered after its request ended is refused.
-    let grows = decided(&mut s, &[(2, 3)]);
-    serve(&mut s, ServInput::Cancelled { request: 2 });
+    let grows = decided(&mut s, &[(RequestId(2), 3)]);
+    serve(
+        &mut s,
+        ServInput::Cancelled {
+            request: RequestId(2),
+        },
+    );
     for output in grows {
         if let ServOutput::Grow(grow) = output {
             let before = s.refusals();
@@ -641,20 +667,20 @@ fn serving_refuses_what_it_did_not_ask_for() {
 #[test]
 fn serving_keeps_a_batch_reported_out_of_order_in_flight() {
     let mut s = serving(1000);
-    let out = serve(&mut s, arrival(1, &[1, 2, 3]));
+    let out = serve(&mut s, arrival(RequestId(1), &[1, 2, 3]));
     let _ = answered(&mut s, out, 3);
-    let out = decided(&mut s, &[(1, 3)]);
+    let out = decided(&mut s, &[(RequestId(1), 3)]);
     let mut launches = placed(&mut s, out);
     let first = launches.remove(0);
 
-    let out = serve(&mut s, arrival(2, &[4, 5]));
+    let out = serve(&mut s, arrival(RequestId(2), &[4, 5]));
     let _ = answered(&mut s, out, 2);
-    let out = decided(&mut s, &[(2, 2)]);
+    let out = decided(&mut s, &[(RequestId(2), 2)]);
     let second = placed(&mut s, out).remove(0);
 
     // The group's second batch reported before its first: the core keeps it in flight and
     // nothing of either request changes.
-    let before = (s.view(1), s.view(2), s.refusals());
+    let before = (s.view(RequestId(1)), s.view(RequestId(2)), s.refusals());
     let out = serve(
         &mut s,
         second.finished(vec![RowOutcome::Done {
@@ -663,7 +689,10 @@ fn serving_keeps_a_batch_reported_out_of_order_in_flight() {
         }]),
     );
     assert!(out.is_empty());
-    assert_eq!((s.view(1), s.view(2)), (before.0, before.1));
+    assert_eq!(
+        (s.view(RequestId(1)), s.view(RequestId(2))),
+        (before.0, before.1)
+    );
     assert_eq!(s.refusals(), before.2 + 1);
 
     // In order, the first batch's row commits.
@@ -674,17 +703,17 @@ fn serving_keeps_a_batch_reported_out_of_order_in_flight() {
             named: BTreeMap::new(),
         }]),
     );
-    assert!(out.iter().any(|o| matches!(o, ServOutput::Emit(e) if e.request() == 1 && e.event() == &Event::Tokens(vec![7]))));
+    assert!(out.iter().any(|o| matches!(o, ServOutput::Emit(e) if e.request() == RequestId(1) && e.event() == &Event::Tokens(vec![7]))));
 }
 
 #[test]
 fn serving_ends_a_request_whose_row_failed_or_reported_an_impossible_result() {
     let mut s = serving(1000);
     for (request, outcome) in [
-        (1, RowOutcome::Failed),
+        (RequestId(1), RowOutcome::Failed),
         // A prompt step of 3 positions commits at most one token past the prompt.
         (
-            2,
+            RequestId(2),
             RowOutcome::Done {
                 tokens: vec![1, 2, 3, 4, 5],
                 named: BTreeMap::new(),
@@ -713,7 +742,7 @@ fn serving_ends_a_request_whose_row_failed_or_reported_an_impossible_result() {
 #[test]
 fn serving_faults_a_schedule_that_stalls_a_ready_request() {
     let mut s = serving(2);
-    let out = serve(&mut s, arrival(1, &[1, 2, 3]));
+    let out = serve(&mut s, arrival(RequestId(1), &[1, 2, 3]));
     let _ = answered(&mut s, out, 3);
     let mut faults = Vec::new();
     for _ in 0..4 {
@@ -724,6 +753,9 @@ fn serving_faults_a_schedule_that_stalls_a_ready_request() {
     }
     assert!(matches!(
         faults.first(),
-        Some(Fault::Stalled { request: 1, .. })
+        Some(Fault::Stalled {
+            request: RequestId(1),
+            ..
+        })
     ));
 }

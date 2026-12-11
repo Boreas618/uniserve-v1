@@ -647,7 +647,7 @@ impl Serving {
             proof {
                 assert forall|r: RequestId| !crate::scheduler::spec_batches_mention(batches@, r) by {};
                 assert forall|x: RequestId| spec_counted(#[trigger] self.spec_scheduled(x), before.spec_scheduled(x)) by {};
-                lemma_sched_frame(before, *self, 0, 0);
+                lemma_sched_frame(before, *self, 0, RequestId(0));
                 assert forall|s: int| 0 <= s < self.entries@.len()
                     implies #[trigger] self.spec_link(s, spec_lag(Set::empty(), s)) by {
                     assert(before.spec_link(s, spec_lag(Set::empty(), s)));

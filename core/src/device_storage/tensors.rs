@@ -142,7 +142,7 @@ impl DeviceStorage {
                 upd.apply(tensors_view(old(self).tensors)[x]),
             ),
             storages_view(final(self).storages) =~= storages_view(old(self).storages),
-            members_view(final(self).storages) =~= members_view(old(self).storages),
+            members_view(final(self).indexes.members) =~= members_view(old(self).indexes.members),
             final(self).indexes.pending == old(self).indexes.pending,
             final(self).next_storage == old(self).next_storage,
             final(self).same_small(old(self)),
@@ -224,7 +224,7 @@ impl DeviceStorage {
             assert(tens1 =~= tens0.insert(x, t1.spec_view()));
             assert forall|y: TensorId| #[trigger] self.tensors.dom_spec().contains(y) implies self.tensors.map_view()[y].wf() by {};
             let stos = storages_view(self.storages);
-            let mem = members_view(self.storages);
+            let mem = members_view(self.indexes.members);
             assert forall|y: TensorId| #[trigger] tens1.contains_key(y) implies {
                 &&& stos.contains_key(tens1[y].storage)
                 &&& mem[tens1[y].storage].contains(y)
@@ -679,9 +679,9 @@ pub(crate) proof fn lemma_pending_empty(m: DeviceStorage, s: StorageId)
         m.spec_view().storages.contains_key(s),
         m.spec_view().storages[s].pending(),
     ensures
-        members_view(m.storages)[s].is_empty(),
+        members_view(m.indexes.members)[s].is_empty(),
 {
-    let mem = members_view(m.storages);
+    let mem = members_view(m.indexes.members);
     let sv = m.spec_view();
     assert forall|x: TensorId| !mem[s].contains(x) by {
         if mem[s].contains(x) {

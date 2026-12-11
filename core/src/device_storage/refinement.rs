@@ -2219,18 +2219,15 @@ proof fn lemma_slots_update_one(
         valid_slot_step(slots[s], target_shape),
         next + slot_update_gens(slots[s], target_shape) <= u64::MAX,
     ensures
-        ({
-            let (post_slots, post_next) = res;
-            &&& post_next == next + slot_update_gens(slots[s], target_shape)
-            &&& slots_inv(post_slots, post_next)
-            &&& post_slots.dom() == slots.dom()
-            &&& forall|x: ObjectId| #[trigger] slots.contains_key(x) && x != s ==>
-                post_slots[x] == slots[x]
-            &&& matches_shape(post_slots[s], target_shape)
-            &&& forall|g: Generation| #[trigger] slot_has_loan(post_slots[s], g) ==>
-                slot_has_loan(slots[s], g) || next <= g
-            &&& model::reachable(abstraction_of(slots, next), abstraction_of(post_slots, post_next))
-        }),
+        res.1 == next + slot_update_gens(slots[s], target_shape),
+        slots_inv(res.0, res.1),
+        res.0.dom() =~= slots.dom(),
+        forall|x: ObjectId| #[trigger] slots.contains_key(x) && x != s ==>
+            res.0[x] == slots[x],
+        matches_shape(res.0[s], target_shape),
+        forall|g: Generation| #[trigger] slot_has_loan(res.0[s], g) ==>
+            slot_has_loan(slots[s], g) || next <= g,
+        model::reachable(abstraction_of(slots, next), abstraction_of(res.0, res.1)),
 {
     let loc = slots[s].location;
     match (slots[s].state, target_shape.shape) {
@@ -2253,6 +2250,12 @@ proof fn lemma_slots_update_one(
             assert(epochs.disjoint(s1[s].state->epochs.dom()));
             let (s2, n2) = lemma_slots_add_epochs(s1, n1, s, epochs);
             assert(s2[s].state->epochs.dom() =~= epochs);
+            assert forall|x: ObjectId| #[trigger] slots.contains_key(x) && x != s implies
+                s2[x] == slots[x]
+            by {
+                assert(s1.contains_key(x));
+                assert(s1[x] == slots[x]);
+            };
             lemma_reachable_trans(
                 abstraction_of(slots, next),
                 abstraction_of(s1, n1),
@@ -2308,6 +2311,14 @@ proof fn lemma_slots_update_one(
             assert(epochs.disjoint(s2[s].state->epochs.dom()));
             let (s3, n3) = lemma_slots_add_epochs(s2, n2, s, epochs);
             assert(s3[s].state->epochs.dom() =~= epochs);
+            assert forall|x: ObjectId| #[trigger] slots.contains_key(x) && x != s implies
+                s3[x] == slots[x]
+            by {
+                assert(s1.contains_key(x));
+                assert(s1[x] == slots[x]);
+                assert(s2.contains_key(x));
+                assert(s2[x] == s1[x]);
+            };
             lemma_reachable_next(abstraction_of(slots, next), abstraction_of(s1, next));
             lemma_reachable_trans(
                 abstraction_of(slots, next),
@@ -2338,6 +2349,12 @@ proof fn lemma_slots_update_one(
             assert(kept.dom().len() + add.len() == e2.len());
             let (s2, n2) = lemma_slots_add_epochs(s1, next, s, add);
             assert(s2[s].state->epochs.dom() =~= e2);
+            assert forall|x: ObjectId| #[trigger] slots.contains_key(x) && x != s implies
+                s2[x] == slots[x]
+            by {
+                assert(s1.contains_key(x));
+                assert(s1[x] == slots[x]);
+            };
             assert forall|g: Generation| #[trigger] slot_has_loan(s2[s], g) implies
                 slot_has_loan(slots[s], g) || next <= g
             by {

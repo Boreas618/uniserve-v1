@@ -22,7 +22,6 @@
 //! request of this scheduler maps KV its kernels did not compute.
 
 use hlse_core::serving::Import;
-use proto::request::RequestId;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::super::Scheduler;
@@ -90,7 +89,7 @@ impl Scheduler {
         let request = import.request();
         if self.skips_in_place_take(owner, lend) {
             tracing::info!(
-                request,
+                %request,
                 session = lend.session,
                 lent = lend.owner,
                 named = 0u64,
@@ -111,14 +110,14 @@ impl Scheduler {
         // Only whole blocks below `top` are committed: the block `top` ends in, when it ends
         // inside one, is the lent owner's private tail, which the import copies.
         let end = u32::try_from(top / block).unwrap_or(u32::MAX);
-        let checkpoint = self.checkpoint(RequestId(request), base, top);
+        let checkpoint = self.checkpoint(request, base, top);
 
         let already_held = self.handoff.adopted.get(&owner);
         let mut runs: Vec<(u8, u32, u32)> = Vec::new();
         for (context, &class) in self.arenas.contexts.iter().enumerate() {
             if self.class_exceeds_mapped(class) {
                 tracing::info!(
-                    request,
+                    %request,
                     class,
                     session = lend.session,
                     lent = lend.owner,
@@ -150,7 +149,7 @@ impl Scheduler {
         let named: u64 = runs.iter().map(|(_, _, count)| u64::from(*count)).sum();
         if takes == 0 {
             tracing::info!(
-                request,
+                %request,
                 session = lend.session,
                 lent = lend.owner,
                 named = 0u64,
@@ -176,7 +175,7 @@ impl Scheduler {
         }
         // The request's batches wait for the takes' answers, as they wait for a map's pins: the
         // executor's tables hold the taken pages once an answer is read.
-        if let Some(entry) = self.requests.get_mut(&RequestId(request)) {
+        if let Some(entry) = self.requests.get_mut(&request) {
             entry.binding.admission.unanswered += u32::try_from(takes).unwrap_or(u32::MAX);
         }
         let home = import.group() as usize;
@@ -247,7 +246,7 @@ impl Scheduler {
             .map_or((0, 0), |(session, lent)| (session, lent.0));
         let taken = entry.held;
         tracing::info!(
-            request = token.request(),
+            request = %token.request(),
             session,
             lent,
             named,
@@ -261,8 +260,8 @@ impl Scheduler {
         // proceed to `Request::Import` or leak `adoptions_done`; fail the import token so
         // `Serving` can immediately emit `Output::Forget` and detach `owner` (releasing any
         // blocks taken in place).
-        let id = RequestId(token.request());
-        let active = self.serving.view(id.0).is_some()
+        let id = token.request();
+        let active = self.serving.view(id).is_some()
             && self
                 .requests
                 .get(&id)

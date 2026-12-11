@@ -314,8 +314,8 @@ pub(super) struct Reach {
 /// a pick left with no tokens is dropped, and the request waits for a step that holds its block.
 pub(super) fn hold_whole(
     answered: Vec<(usize, Vec<(usize, NonZeroU32)>)>,
-    ids: &[u64],
-    reach: &HashMap<u64, Reach>,
+    ids: &[RequestId],
+    reach: &HashMap<RequestId, Reach>,
     tokens: u32,
 ) -> Vec<(usize, Vec<(usize, NonZeroU32)>)> {
     if reach.is_empty() {
@@ -519,11 +519,11 @@ impl Scheduler {
 
     /// What a decision over the ready `requests` lends [`hold_whole`]: for each with images, where
     /// its next step starts, the positions the model stated for it, and its blocks.
-    pub(super) fn reaches(&self, requests: &[u64]) -> HashMap<u64, Reach> {
+    pub(super) fn reaches(&self, requests: &[RequestId]) -> HashMap<RequestId, Reach> {
         requests
             .iter()
             .filter_map(|&id| {
-                let entry = self.requests.get(&RequestId(id))?;
+                let entry = self.requests.get(&id)?;
                 if entry.images.is_empty() {
                     return None;
                 }

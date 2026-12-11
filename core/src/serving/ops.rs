@@ -11,8 +11,6 @@
 //! request, P/D disaggregation, preemption, the declaration, drain, migration, the step's
 //! decision, the end of a batch, a lost batch and arrival.
 
-use core::num::NonZeroU32;
-
 use vstd::prelude::*;
 
 use super::Map;
@@ -34,7 +32,7 @@ use crate::contexts::{
     spec_tier_evict, spec_tier_learned, spec_trim, spec_upper, spec_withdraw,
     spec_withdraw_enabled,
 };
-use crate::decision::{Candidates, Pick};
+use crate::decision::Candidates;
 #[cfg(verus_keep_ghost)]
 use crate::requests::RequestRecord;
 #[cfg(verus_keep_ghost)]
@@ -778,9 +776,7 @@ impl Machine for Serving {
 
 } // verus!
 
-/// An answer of the step's decision: each batch's group, and the requests it computes with their
-/// tokens, every one a pick of the decision.
-pub type Answer<'s> = Vec<(Pick<'s, GroupId>, Vec<(Pick<'s, RequestId>, NonZeroU32)>)>;
+pub use crate::scheduler::Answer;
 
 impl Serving {
     /// Lends the step's decision to `decide`, the schedule mounted at the scheduler's decision

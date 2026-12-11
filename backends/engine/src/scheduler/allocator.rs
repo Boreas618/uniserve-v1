@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use allocators::slab::Slabs;
 use hlse::allocator::{Arena, Demand, Fit, Location, Medium, Move, Page, Room, Vacancy};
 use hlse::objects::Scheduler;
-use hlse::request::{Request as View, RequestId as ViewId};
+use hlse::request::Request as View;
 use proto::request::RequestId;
 use registry::{Access, Module, Registry};
 use service::lock;
@@ -1201,7 +1201,7 @@ impl LedgerAllocator {
                 Backend::Native(slabs) => {
                     let mut by_arena: BTreeMap<u32, Vec<Page>> = BTreeMap::new();
                     for page in &held {
-                        by_arena.entry(page.arena).or_default().push(page_of(page));
+                        by_arena.entry(page.arena).or_default().push(*page);
                     }
                     for arena in &self.arenas {
                         let pages = by_arena.remove(&arena.index).unwrap_or_default();
@@ -1426,8 +1426,7 @@ impl LedgerAllocator {
         }
         match &mut self.backend {
             Backend::Native(slabs) => {
-                let converted: Vec<Page> = pages.iter().map(page_of).collect();
-                slabs.deallocate_native(&converted);
+                slabs.deallocate_native(pages);
                 Ok(Vec::new())
             }
             Backend::Custom(wasm) => {
@@ -1440,8 +1439,7 @@ impl LedgerAllocator {
                 if !wasm.called {
                     return Ok(Vec::new());
                 }
-                let converted: Vec<Page> = pages.iter().map(page_of).collect();
-                self.deallocate_custom(converted)
+                self.deallocate_custom(pages.to_vec())
             }
         }
     }
@@ -1464,16 +1462,14 @@ impl LedgerAllocator {
         }
         match &mut self.backend {
             Backend::Native(slabs) => {
-                let converted: Vec<Page> = pages.iter().map(page_of).collect();
-                slabs.fix_native(&converted, fixed);
+                slabs.fix_native(pages, fixed);
                 Ok(Vec::new())
             }
             Backend::Custom(wasm) => {
                 if !wasm.called {
                     return Ok(Vec::new());
                 }
-                let converted: Vec<Page> = pages.iter().map(page_of).collect();
-                self.fix_custom(converted, fixed)
+                self.fix_custom(pages.to_vec(), fixed)
             }
         }
     }
@@ -1650,7 +1646,7 @@ impl LedgerAllocator {
         demand: &runtime::Demand,
         requests: &impl Fn(OwnerId) -> Option<RequestId>,
     ) -> Demand {
-        let request = requests(demand.owner).map_or(0, |id| id.0);
+        let request = requests(demand.owner).unwrap_or_default();
         let context = self
             .contexts
             .get(demand.context as usize)
@@ -1658,7 +1654,7 @@ impl LedgerAllocator {
             .flatten()
             .unwrap_or(demand.context as usize);
         Demand {
-            request: View::new(ViewId(request), None),
+            request: View::new(request, None),
             context,
             arena: demand.arena,
             bytes: demand.bytes,
@@ -1666,7 +1662,7 @@ impl LedgerAllocator {
             position: demand.position,
             optional: demand.optional,
             copy_of: demand.copy_of.map(|location| match location {
-                runtime::Location::Page(page) => Location::Page(page_of(&page)),
+                runtime::Location::Page(page) => Location::Page(page),
                 runtime::Location::Tier(tier) => Location::Tier(tier.to_string()),
             }),
         }
@@ -1709,14 +1705,14 @@ impl LedgerAllocator {
 
     fn move_of(&self, moved: Move) -> Result<(runtime::Page, runtime::Location), Fault> {
         let to = match moved.to {
-            Location::Page(page) => runtime::Location::Page(wire_page(&page)),
+            Location::Page(page) => runtime::Location::Page(page),
             Location::Tier(name) => {
                 return Err(Fault::Illegal(format!(
                     "the allocator moves a page to tier `{name}`, which the deployment does not register"
                 )));
             }
         };
-        Ok((wire_page(&moved.page), to))
+        Ok((moved.page, to))
     }
 
     /// Replaces a faulted custom deployment WebAssembly allocator with native Rust `Slabs`,
@@ -1804,14 +1800,12 @@ pub(super) fn arenas(layout: &runtime::Open, opened: &runtime::Opened) -> Vec<Ar
         .zip(&layout.regions)
         .enumerate()
         .filter_map(|(position, (&(number, units), region))| {
-            let medium = match region.tier {
-                runtime::Medium::Device => Medium::Device,
-                runtime::Medium::Host => Medium::Host,
-                runtime::Medium::Remote => return None,
-            };
+            if matches!(region.tier, Medium::Remote) {
+                return None;
+            }
             Some(Arena {
                 index: u32::from(number),
-                medium,
+                medium: region.tier,
                 bytes: u64::from(units).saturating_mul(region.part_bytes),
                 pages: arena_pages(layout, position),
                 granularity: region.part_bytes,
@@ -1853,22 +1847,6 @@ fn arena_pages(layout: &runtime::Open, position: usize) -> Vec<(u64, u64)> {
         .map(|(bytes, align)| (bytes, align.max(1)))
         .collect();
     pages.into_iter().collect()
-}
-
-fn page_of(page: &runtime::Page) -> Page {
-    Page {
-        arena: page.arena,
-        offset: page.offset,
-        bytes: page.bytes,
-    }
-}
-
-fn wire_page(page: &Page) -> runtime::Page {
-    runtime::Page {
-        arena: page.arena,
-        offset: page.offset,
-        bytes: page.bytes,
-    }
 }
 
 #[cfg(test)]

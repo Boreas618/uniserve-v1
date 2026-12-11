@@ -20,7 +20,7 @@ postcard.workspace = true
 serde.workspace = true
 # A checkpoint's `config.json`, which a model reads as its own configuration type.
 serde_json.workspace = true
-hlse-core.workspace = true
+hlse-core = { workspace = true, features = ["serde"] }
 hlse-macros.workspace = true
 
 # A module's entropy (`src/entropy.rs`): the `custom` backend of `getrandom`, which libraries a

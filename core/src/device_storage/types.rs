@@ -209,8 +209,9 @@ pub struct TensorRecord {
 
 /// State of one backing storage allocation. `size` is the allocation's size as its allocator
 /// observed it (the Transfer Server's VMM allocation, the server's memfd), or the size asked for
-/// while it is being created. `members` indexes the tensors that lie in it.
-#[derive(Debug)]
+/// while it is being created.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct StorageRecord {
     pub location: LocationId,
     pub size: u64,
@@ -219,19 +220,6 @@ pub struct StorageRecord {
     /// The GPU a weight move's host copy came from, which a restore returns it to.
     pub origin: Option<LocationId>,
     /// The derivation a storage held for one ([`StorageHolder::Derive`]) completes.
-    pub derivation: Option<Derivation>,
-    pub(crate) members: DenseMap<(TensorKey, LocationId), ()>,
-}
-
-/// A storage as an image states it: [`StorageRecord`] without its index of tensors.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
-pub struct StorageImage {
-    pub location: LocationId,
-    pub size: u64,
-    pub owner: DeploymentId,
-    pub state: StorageState,
-    pub origin: Option<LocationId>,
     pub derivation: Option<Derivation>,
 }
 
@@ -245,7 +233,7 @@ pub struct Image {
     pub deployments: Vec<(DeploymentId, DeploymentState)>,
     pub procs: Vec<(ProcId, ProcState)>,
     pub tensors: Vec<((TensorKey, LocationId), TensorRecord)>,
-    pub storages: Vec<(StorageId, StorageImage)>,
+    pub storages: Vec<(StorageId, StorageRecord)>,
     pub limits: Vec<((DeploymentId, LocationId, EpochId), u64)>,
     pub lost: Vec<(Retainer, SlotMap)>,
     pub weights_only: Vec<(DeploymentId, EpochId)>,
@@ -984,6 +972,8 @@ pub(crate) struct LedgerIndexes {
     pub(crate) retained: RetainedIndex,
     /// The tensors each process is the writer, a standby or a past writer of.
     pub(crate) refs: DenseMap<ProcId, DenseMap<TensorId, ()>>,
+    /// The tensors that lie in each storage (exact domain match with `storages`).
+    pub(crate) members: DenseMap<StorageId, DenseMap<TensorId, ()>>,
     /// The bytes of the storages each deployment owns at each location.
     pub(crate) bytes: DenseMap<(DeploymentId, LocationId), u64>,
     /// The allocations no tensor lies in yet (allocating or allocated).

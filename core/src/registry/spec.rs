@@ -3,16 +3,9 @@
 
 // The registry's imports, types and specification views.
 use super::*;
+use crate::graph_lease::Phase;
 
 verus! {
-
-/// Update lifecycle phase (`Registry.tla` `UpdatePhases`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UpdatePhase {
-    Idle,
-    Preparing,
-    Trial,
-}
 
 /// Unique registration entry `(regId, path, stackIdx)` (`Registry.tla` `RegEntry`).
 pub ghost struct SpecRegEntry {
@@ -30,7 +23,7 @@ pub ghost struct SpecRegistryState<Inst, I> {
     pub serving_reg: SpecRegId,
     pub prev_reg: Option<SpecRegId>,
     pub trial_reg: Option<SpecRegId>,
-    pub update_phase: UpdatePhase,
+    pub update_phase: Phase,
     pub step_active: bool,
     pub step_reg: Option<SpecRegId>,
     pub step_call_regs: Set<SpecRegId>,
@@ -79,7 +72,7 @@ pub open spec fn spec_registry_init<Inst, I>(
     &&& s.serving_reg == init_reg
     &&& s.prev_reg.is_none()
     &&& s.trial_reg.is_none()
-    &&& s.update_phase == UpdatePhase::Idle
+    &&& s.update_phase == Phase::Steady
     &&& !s.step_active
     &&& s.step_reg.is_none()
     &&& s.step_call_regs =~= Set::empty()
@@ -93,7 +86,7 @@ pub open spec fn spec_prepare<Inst, I>(
     post: SpecRegistryState<Inst, I>,
     r: SpecRegId,
 ) -> bool {
-    &&& pre.update_phase == UpdatePhase::Idle
+    &&& pre.update_phase == Phase::Steady
     &&& !pre.used_regs.contains(r)
     &&& post.reg_table == pre.reg_table.insert(r, pre.base_table)
     &&& post.used_regs == pre.used_regs.insert(r)
@@ -102,7 +95,7 @@ pub open spec fn spec_prepare<Inst, I>(
     &&& post.serving_reg == pre.serving_reg
     &&& post.prev_reg == pre.prev_reg
     &&& post.trial_reg == Some(r)
-    &&& post.update_phase == UpdatePhase::Preparing
+    &&& post.update_phase == Phase::Preparing
     &&& post.step_active == pre.step_active
     &&& post.step_reg == pre.step_reg
     &&& post.step_call_regs == pre.step_call_regs
@@ -119,7 +112,7 @@ pub open spec fn spec_register<Inst, I>(
     p: SpecPath,
     m: I,
 ) -> bool {
-    &&& pre.update_phase == UpdatePhase::Preparing
+    &&& pre.update_phase == Phase::Preparing
     &&& pre.trial_reg.is_some()
     &&& {
         let tr = pre.trial_reg.unwrap();
@@ -148,7 +141,7 @@ pub open spec fn spec_abort_prepare<Inst, I>(
     pre: SpecRegistryState<Inst, I>,
     post: SpecRegistryState<Inst, I>,
 ) -> bool {
-    &&& pre.update_phase == UpdatePhase::Preparing
+    &&& pre.update_phase == Phase::Preparing
     &&& pre.trial_reg.is_some()
     &&& {
         let tr = pre.trial_reg.unwrap();
@@ -160,7 +153,7 @@ pub open spec fn spec_abort_prepare<Inst, I>(
     &&& post.serving_reg == pre.serving_reg
     &&& post.prev_reg == pre.prev_reg
     &&& post.trial_reg.is_none()
-    &&& post.update_phase == UpdatePhase::Idle
+    &&& post.update_phase == Phase::Steady
     &&& post.step_active == pre.step_active
     &&& post.step_reg == pre.step_reg
     &&& post.step_call_regs == pre.step_call_regs
@@ -175,7 +168,7 @@ pub open spec fn spec_switch<Inst, I>(
     pre: SpecRegistryState<Inst, I>,
     post: SpecRegistryState<Inst, I>,
 ) -> bool {
-    &&& pre.update_phase == UpdatePhase::Preparing
+    &&& pre.update_phase == Phase::Preparing
     &&& pre.trial_reg.is_some()
     &&& !pre.step_active
     &&& post.reg_table == pre.reg_table
@@ -185,7 +178,7 @@ pub open spec fn spec_switch<Inst, I>(
     &&& post.prev_reg == Some(pre.serving_reg)
     &&& post.serving_reg == pre.trial_reg.unwrap()
     &&& post.trial_reg.is_none()
-    &&& post.update_phase == UpdatePhase::Trial
+    &&& post.update_phase == Phase::Trial
     &&& post.step_active == pre.step_active
     &&& post.step_reg == pre.step_reg
     &&& post.step_call_regs == pre.step_call_regs
@@ -200,7 +193,7 @@ pub open spec fn spec_commit<Inst, I>(
     pre: SpecRegistryState<Inst, I>,
     post: SpecRegistryState<Inst, I>,
 ) -> bool {
-    &&& pre.update_phase == UpdatePhase::Trial
+    &&& pre.update_phase == Phase::Trial
     &&& pre.prev_reg.is_some()
     &&& !pre.step_active
     &&& {
@@ -213,7 +206,7 @@ pub open spec fn spec_commit<Inst, I>(
     &&& post.serving_reg == pre.serving_reg
     &&& post.prev_reg.is_none()
     &&& post.trial_reg == pre.trial_reg
-    &&& post.update_phase == UpdatePhase::Idle
+    &&& post.update_phase == Phase::Steady
     &&& post.step_active == pre.step_active
     &&& post.step_reg == pre.step_reg
     &&& post.step_call_regs == pre.step_call_regs
@@ -228,7 +221,7 @@ pub open spec fn spec_rollback<Inst, I>(
     pre: SpecRegistryState<Inst, I>,
     post: SpecRegistryState<Inst, I>,
 ) -> bool {
-    &&& pre.update_phase == UpdatePhase::Trial
+    &&& pre.update_phase == Phase::Trial
     &&& pre.prev_reg.is_some()
     &&& !pre.step_active
     &&& post.reg_table == pre.reg_table.insert(pre.serving_reg, Map::empty())
@@ -238,7 +231,7 @@ pub open spec fn spec_rollback<Inst, I>(
     &&& post.serving_reg == pre.prev_reg.unwrap()
     &&& post.prev_reg.is_none()
     &&& post.trial_reg == pre.trial_reg
-    &&& post.update_phase == UpdatePhase::Idle
+    &&& post.update_phase == Phase::Steady
     &&& post.step_active == pre.step_active
     &&& post.step_reg == pre.step_reg
     &&& post.step_call_regs == pre.step_call_regs
@@ -254,7 +247,7 @@ pub open spec fn spec_unregister<Inst, I>(
     post: SpecRegistryState<Inst, I>,
     k: SpecPath,
 ) -> bool {
-    &&& pre.update_phase == UpdatePhase::Idle
+    &&& pre.update_phase == Phase::Steady
     &&& !pre.step_active
     &&& pre.reg_table.dom().contains(pre.serving_reg)
     &&& {
@@ -468,8 +461,8 @@ pub open spec fn spec_registry_inv<Inst, I>(s: SpecRegistryState<Inst, I>) -> bo
     &&& !s.retired_regs.contains(s.serving_reg)
     &&& s.reg_table.dom().contains(s.serving_reg)
     &&& s.retired_regs.subset_of(s.used_regs)
-    &&& (s.update_phase == UpdatePhase::Idle ==> s.prev_reg.is_none() && s.trial_reg.is_none())
-    &&& (s.update_phase == UpdatePhase::Preparing ==> {
+    &&& (s.update_phase == Phase::Steady ==> s.prev_reg.is_none() && s.trial_reg.is_none())
+    &&& (s.update_phase == Phase::Preparing ==> {
         &&& s.prev_reg.is_none()
         &&& s.trial_reg.is_some()
         &&& s.used_regs.contains(s.trial_reg.unwrap())
@@ -477,7 +470,7 @@ pub open spec fn spec_registry_inv<Inst, I>(s: SpecRegistryState<Inst, I>) -> bo
         &&& !s.retired_regs.contains(s.trial_reg.unwrap())
         &&& s.reg_table.dom().contains(s.trial_reg.unwrap())
     })
-    &&& (s.update_phase == UpdatePhase::Trial ==> {
+    &&& (s.update_phase == Phase::Trial ==> {
         &&& s.trial_reg.is_none()
         &&& s.prev_reg.is_some()
         &&& s.used_regs.contains(s.prev_reg.unwrap())
@@ -489,7 +482,7 @@ pub open spec fn spec_registry_inv<Inst, I>(s: SpecRegistryState<Inst, I>) -> bo
         &&& s.used_regs.contains(c.reg)
         &&& ((c.reg == s.serving_reg || Some(c.reg) == s.prev_reg) ==>
                 c.idx > spec_stack_len(s, c.reg, c.path))
-        &&& (s.update_phase == UpdatePhase::Preparing ==> Some(c.reg) != s.trial_reg)
+        &&& (s.update_phase == Phase::Preparing ==> Some(c.reg) != s.trial_reg)
     }
     // StepInv
     &&& (s.step_active ==> (
@@ -580,7 +573,7 @@ pub proof fn lemma_registry_next_preserves_inv<Inst, I>(
             &&& post.used_regs.contains(c.reg)
             &&& ((c.reg == post.serving_reg || Some(c.reg) == post.prev_reg) ==>
                     c.idx > spec_stack_len(post, c.reg, c.path))
-            &&& (post.update_phase == UpdatePhase::Preparing ==> Some(c.reg) != post.trial_reg)
+            &&& (post.update_phase == Phase::Preparing ==> Some(c.reg) != post.trial_reg)
         } by {
             assert(pre.used_regs.contains(c.reg));
             assert(c.reg != r);
@@ -600,7 +593,7 @@ pub proof fn lemma_registry_next_preserves_inv<Inst, I>(
             &&& post.used_regs.contains(c.reg)
             &&& ((c.reg == post.serving_reg || Some(c.reg) == post.prev_reg) ==>
                     c.idx > spec_stack_len(post, c.reg, c.path))
-            &&& (post.update_phase == UpdatePhase::Preparing ==> Some(c.reg) != post.trial_reg)
+            &&& (post.update_phase == Phase::Preparing ==> Some(c.reg) != post.trial_reg)
         } by {
             assert(c.reg != tr);
             if c.reg == post.serving_reg || Some(c.reg) == post.prev_reg {
@@ -623,7 +616,7 @@ pub proof fn lemma_registry_next_preserves_inv<Inst, I>(
             &&& post.used_regs.contains(c.reg)
             &&& ((c.reg == post.serving_reg || Some(c.reg) == post.prev_reg) ==>
                     c.idx > spec_stack_len(post, c.reg, c.path))
-            &&& (post.update_phase == UpdatePhase::Preparing ==> Some(c.reg) != post.trial_reg)
+            &&& (post.update_phase == Phase::Preparing ==> Some(c.reg) != post.trial_reg)
         } by {
             assert(c.reg != tr);
             if c.reg == post.serving_reg {
@@ -640,7 +633,7 @@ pub proof fn lemma_registry_next_preserves_inv<Inst, I>(
             &&& post.used_regs.contains(c.reg)
             &&& ((c.reg == post.serving_reg || Some(c.reg) == post.prev_reg) ==>
                     c.idx > spec_stack_len(post, c.reg, c.path))
-            &&& (post.update_phase == UpdatePhase::Preparing ==> Some(c.reg) != post.trial_reg)
+            &&& (post.update_phase == Phase::Preparing ==> Some(c.reg) != post.trial_reg)
         } by {
             assert(Some(c.reg) != pre.trial_reg);
             assert(c.reg != post.serving_reg);
@@ -660,7 +653,7 @@ pub proof fn lemma_registry_next_preserves_inv<Inst, I>(
             &&& post.used_regs.contains(c.reg)
             &&& ((c.reg == post.serving_reg || Some(c.reg) == post.prev_reg) ==>
                     c.idx > spec_stack_len(post, c.reg, c.path))
-            &&& (post.update_phase == UpdatePhase::Preparing ==> Some(c.reg) != post.trial_reg)
+            &&& (post.update_phase == Phase::Preparing ==> Some(c.reg) != post.trial_reg)
         } by {
             if c.reg == post.serving_reg {
                 assert(c.reg != pr);
@@ -679,7 +672,7 @@ pub proof fn lemma_registry_next_preserves_inv<Inst, I>(
             &&& post.used_regs.contains(c.reg)
             &&& ((c.reg == post.serving_reg || Some(c.reg) == post.prev_reg) ==>
                     c.idx > spec_stack_len(post, c.reg, c.path))
-            &&& (post.update_phase == UpdatePhase::Preparing ==> Some(c.reg) != post.trial_reg)
+            &&& (post.update_phase == Phase::Preparing ==> Some(c.reg) != post.trial_reg)
         } by {
             if c.reg == post.serving_reg {
                 assert(Some(c.reg) == pre.prev_reg);
@@ -703,7 +696,7 @@ pub proof fn lemma_registry_next_preserves_inv<Inst, I>(
             &&& post.used_regs.contains(c.reg)
             &&& ((c.reg == post.serving_reg || Some(c.reg) == post.prev_reg) ==>
                     c.idx > spec_stack_len(post, c.reg, c.path))
-            &&& (post.update_phase == UpdatePhase::Preparing ==> Some(c.reg) != post.trial_reg)
+            &&& (post.update_phase == Phase::Preparing ==> Some(c.reg) != post.trial_reg)
         } by {
             if c == (SpecRegEntry { reg: pre.serving_reg, path: best, idx }) {
                 assert(spec_stack_len(post, pre.serving_reg, best) == idx - 1);
@@ -724,7 +717,7 @@ pub proof fn lemma_registry_next_preserves_inv<Inst, I>(
             &&& post.used_regs.contains(c.reg)
             &&& ((c.reg == post.serving_reg || Some(c.reg) == post.prev_reg) ==>
                     c.idx > spec_stack_len(post, c.reg, c.path))
-            &&& (post.update_phase == UpdatePhase::Preparing ==> Some(c.reg) != post.trial_reg)
+            &&& (post.update_phase == Phase::Preparing ==> Some(c.reg) != post.trial_reg)
         } by {
             assert(spec_stack_len(post, c.reg, c.path) == spec_stack_len(pre, c.reg, c.path));
         };
@@ -737,7 +730,7 @@ pub proof fn lemma_registry_next_preserves_inv<Inst, I>(
             &&& post.used_regs.contains(c.reg)
             &&& ((c.reg == post.serving_reg || Some(c.reg) == post.prev_reg) ==>
                     c.idx > spec_stack_len(post, c.reg, c.path))
-            &&& (post.update_phase == UpdatePhase::Preparing ==> Some(c.reg) != post.trial_reg)
+            &&& (post.update_phase == Phase::Preparing ==> Some(c.reg) != post.trial_reg)
         } by {
             assert(spec_stack_len(post, c.reg, c.path) == spec_stack_len(pre, c.reg, c.path));
         };
@@ -762,7 +755,7 @@ pub proof fn lemma_registry_next_preserves_inv<Inst, I>(
             &&& post.used_regs.contains(c.reg)
             &&& ((c.reg == post.serving_reg || Some(c.reg) == post.prev_reg) ==>
                     c.idx > spec_stack_len(post, c.reg, c.path))
-            &&& (post.update_phase == UpdatePhase::Preparing ==> Some(c.reg) != post.trial_reg)
+            &&& (post.update_phase == Phase::Preparing ==> Some(c.reg) != post.trial_reg)
         } by {
             assert(spec_stack_len(post, c.reg, c.path) == spec_stack_len(pre, c.reg, c.path));
         };
@@ -788,7 +781,7 @@ pub proof fn lemma_registry_next_preserves_inv<Inst, I>(
             &&& post.used_regs.contains(c.reg)
             &&& ((c.reg == post.serving_reg || Some(c.reg) == post.prev_reg) ==>
                     c.idx > spec_stack_len(post, c.reg, c.path))
-            &&& (post.update_phase == UpdatePhase::Preparing ==> Some(c.reg) != post.trial_reg)
+            &&& (post.update_phase == Phase::Preparing ==> Some(c.reg) != post.trial_reg)
         } by {
             assert(spec_stack_len(post, c.reg, c.path) == spec_stack_len(pre, c.reg, c.path));
         };
@@ -820,14 +813,14 @@ pub open spec fn binding_refines_spec<Inst, I>(
     &&& s.reg_table.dom().contains(s.serving_reg)
     &&& binding.serving_spec().view_interface(iface) =~= s.reg_table[s.serving_reg]
     &&& match binding.kept_spec() {
-        Some(kept) => s.update_phase == UpdatePhase::Trial
+        Some(kept) => s.update_phase == Phase::Trial
             && s.prev_reg.is_some()
             && s.reg_table.dom().contains(s.prev_reg.unwrap())
             && kept.view_interface(iface) =~= s.reg_table[s.prev_reg.unwrap()],
         None => s.prev_reg.is_none(),
     }
     &&& match binding.prepared_spec() {
-        Some(prep) => s.update_phase == UpdatePhase::Preparing
+        Some(prep) => s.update_phase == Phase::Preparing
             && s.trial_reg.is_some()
             && s.reg_table.dom().contains(s.trial_reg.unwrap())
             && prep.view_interface(iface) =~= s.reg_table[s.trial_reg.unwrap()],
@@ -847,7 +840,7 @@ pub proof fn lemma_binding_refines_prepare<Inst, I>(
     requires
         spec_registry_inv(pre_s),
         binding_refines_spec(pre_b, pre_s, iface),
-        pre_s.update_phase == UpdatePhase::Idle,
+        pre_s.update_phase == Phase::Steady,
         !pre_s.used_regs.contains(new_reg_id),
         candidate.view_interface(iface) =~= pre_s.base_table,
         post_b.serving_spec() == pre_b.serving_spec(),
@@ -866,7 +859,7 @@ pub proof fn lemma_binding_refines_prepare<Inst, I>(
         serving_reg: pre_s.serving_reg,
         prev_reg: pre_s.prev_reg,
         trial_reg: Some(new_reg_id),
-        update_phase: UpdatePhase::Preparing,
+        update_phase: Phase::Preparing,
         step_active: pre_s.step_active,
         step_reg: pre_s.step_reg,
         step_call_regs: pre_s.step_call_regs,
@@ -892,7 +885,7 @@ pub proof fn lemma_registry_refines_register<Inst, I>(
     requires
         spec_registry_inv(pre_s),
         binding_refines_spec(pre_b, pre_s, iface),
-        pre_s.update_phase == UpdatePhase::Preparing,
+        pre_s.update_phase == Phase::Preparing,
         pre_b.prepared_spec().is_some(),
         post_b.serving_spec() == pre_b.serving_spec(),
         post_b.kept_spec() == pre_b.kept_spec(),
@@ -942,7 +935,7 @@ pub proof fn lemma_binding_refines_switch<Inst, I>(
     requires
         spec_registry_inv(pre_s),
         binding_refines_spec(pre_b, pre_s, iface),
-        pre_s.update_phase == UpdatePhase::Preparing,
+        pre_s.update_phase == Phase::Preparing,
         !pre_s.step_active,
         pre_b.kept_spec().is_none(),
         pre_b.prepared_spec().is_some(),
@@ -962,7 +955,7 @@ pub proof fn lemma_binding_refines_switch<Inst, I>(
         serving_reg: pre_s.trial_reg.unwrap(),
         prev_reg: Some(pre_s.serving_reg),
         trial_reg: None,
-        update_phase: UpdatePhase::Trial,
+        update_phase: Phase::Trial,
         step_active: pre_s.step_active,
         step_reg: pre_s.step_reg,
         step_call_regs: pre_s.step_call_regs,
@@ -985,7 +978,7 @@ pub proof fn lemma_binding_refines_commit<Inst, I>(
     requires
         spec_registry_inv(pre_s),
         binding_refines_spec(pre_b, pre_s, iface),
-        pre_s.update_phase == UpdatePhase::Trial,
+        pre_s.update_phase == Phase::Trial,
         !pre_s.step_active,
         pre_b.kept_spec().is_some(),
         post_b.serving_spec() == pre_b.serving_spec(),
@@ -1005,7 +998,7 @@ pub proof fn lemma_binding_refines_commit<Inst, I>(
         serving_reg: pre_s.serving_reg,
         prev_reg: None,
         trial_reg: pre_s.trial_reg,
-        update_phase: UpdatePhase::Idle,
+        update_phase: Phase::Steady,
         step_active: pre_s.step_active,
         step_reg: pre_s.step_reg,
         step_call_regs: pre_s.step_call_regs,
@@ -1029,15 +1022,15 @@ pub proof fn lemma_binding_refines_rollback<Inst, I>(
     requires
         spec_registry_inv(pre_s),
         binding_refines_spec(pre_b, pre_s, iface),
-        pre_s.update_phase == UpdatePhase::Trial || pre_s.update_phase == UpdatePhase::Preparing,
-        pre_s.update_phase == UpdatePhase::Trial ==> (
+        pre_s.update_phase == Phase::Trial || pre_s.update_phase == Phase::Preparing,
+        pre_s.update_phase == Phase::Trial ==> (
             !pre_s.step_active
             && pre_b.kept_spec().is_some()
             && post_b.serving_spec() == pre_b.kept_spec().unwrap()
             && post_b.kept_spec().is_none()
             && post_b.prepared_spec() == pre_b.prepared_spec()
         ),
-        pre_s.update_phase == UpdatePhase::Preparing ==> (
+        pre_s.update_phase == Phase::Preparing ==> (
             pre_b.kept_spec().is_none()
             && pre_b.prepared_spec().is_some()
             && post_b.serving_spec() == pre_b.serving_spec()
@@ -1045,12 +1038,12 @@ pub proof fn lemma_binding_refines_rollback<Inst, I>(
             && post_b.prepared_spec().is_none()
         ),
     ensures
-        pre_s.update_phase == UpdatePhase::Trial ==> spec_rollback(pre_s, post_s),
-        pre_s.update_phase == UpdatePhase::Preparing ==> spec_abort_prepare(pre_s, post_s),
+        pre_s.update_phase == Phase::Trial ==> spec_rollback(pre_s, post_s),
+        pre_s.update_phase == Phase::Preparing ==> spec_abort_prepare(pre_s, post_s),
         spec_registry_next(pre_s, post_s),
         binding_refines_spec(post_b, post_s, iface),
 {
-    if pre_s.update_phase == UpdatePhase::Trial {
+    if pre_s.update_phase == Phase::Trial {
         let post_s = SpecRegistryState {
             reg_table: pre_s.reg_table.insert(pre_s.serving_reg, Map::empty()),
             used_regs: pre_s.used_regs,
@@ -1059,7 +1052,7 @@ pub proof fn lemma_binding_refines_rollback<Inst, I>(
             serving_reg: pre_s.prev_reg.unwrap(),
             prev_reg: None,
             trial_reg: pre_s.trial_reg,
-            update_phase: UpdatePhase::Idle,
+            update_phase: Phase::Steady,
             step_active: pre_s.step_active,
             step_reg: pre_s.step_reg,
             step_call_regs: pre_s.step_call_regs,
@@ -1080,7 +1073,7 @@ pub proof fn lemma_binding_refines_rollback<Inst, I>(
             serving_reg: pre_s.serving_reg,
             prev_reg: pre_s.prev_reg,
             trial_reg: None,
-            update_phase: UpdatePhase::Idle,
+            update_phase: Phase::Steady,
             step_active: pre_s.step_active,
             step_reg: pre_s.step_reg,
             step_call_regs: pre_s.step_call_regs,
@@ -1105,7 +1098,7 @@ pub proof fn lemma_registry_refines_unregister<Inst, I>(
     requires
         spec_registry_inv(pre_s),
         binding_refines_spec(pre_b, pre_s, iface),
-        pre_s.update_phase == UpdatePhase::Idle,
+        pre_s.update_phase == Phase::Steady,
         !pre_s.step_active,
         post_b.prepared_spec() == pre_b.prepared_spec(),
         post_b.kept_spec() == pre_b.kept_spec(),

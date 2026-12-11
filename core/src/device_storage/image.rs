@@ -26,27 +26,13 @@ broadcast use {
     vstd::seq_lib::group_seq_properties,
 };
 
-impl StorageImage {
-    /// The storage an image states, as the spec states it.
-    pub open spec fn spec_view(&self) -> SpecStorage {
-        SpecStorage {
-            location: self.location,
-            size: self.size as nat,
-            owner: self.owner,
-            state: self.state,
-            origin: self.origin,
-            derive: derivation_view(self.derivation),
-        }
-    }
-}
-
 /// The tensors an image's list states.
 pub(crate) open spec fn tensor_list_view(s: Seq<(TensorId, TensorRecord)>) -> Map<TensorId, SpecTensor> {
     Map::new(kv_dom(s), |x: TensorId| kv_map(s)[x].spec_view())
 }
 
 /// The storages an image's list states.
-pub(crate) open spec fn storage_list_view(s: Seq<(StorageId, StorageImage)>) -> Map<StorageId, SpecStorage> {
+pub(crate) open spec fn storage_list_view(s: Seq<(StorageId, StorageRecord)>) -> Map<StorageId, SpecStorage> {
     Map::new(kv_dom(s), |x: StorageId| kv_map(s)[x].spec_view())
 }
 
@@ -516,7 +502,14 @@ impl DeviceStorage {
             || t.offset > rec.size || t.len > rec.size - t.offset {
             return false;
         }
-        if matches!(t.access, TensorAccess::Private) && rec.members.len() != 1 {
+        proof {
+            assert(self.indexes.members.map_view().dom() =~= self.indexes.members.dom_spec());
+        }
+        let members = match self.indexes.members.get(&t.storage) {
+            Some(m) => m,
+            None => return false,
+        };
+        if matches!(t.access, TensorAccess::Private) && members.len() != 1 {
             return false;
         }
         if matches!(t.access, TensorAccess::Shared) && (t.writer.is_some() || t.standby.len() != 0) {
@@ -568,17 +561,17 @@ impl DeviceStorage {
                 assert(tv.retainers.contains(t.retainers@[0]));
             };
             if t.access == TensorAccess::Private {
-                let mem = members_view(self.storages);
-                assert(mem[s] == rec.members.dom_spec());
+                let mem = members_view(self.indexes.members);
+                assert(mem[s] == members.dom_spec());
                 assert(mem[sv.tensors[x].storage].contains(x));
-                rec.members.lemma_wf_facts();
-                assert(rec.members.keys_spec().contains(x));
-                assert(rec.members.keys_spec()[0] == x);
+                members.lemma_wf_facts();
+                assert(members.keys_spec().contains(x));
+                assert(members.keys_spec()[0] == x);
                 assert forall|id2: TensorId| #[trigger] sv.tensors.contains_key(id2) && id2 != x
                     implies sv.tensors[id2].storage != s by {
                     if sv.tensors[id2].storage == s {
                         assert(mem[sv.tensors[id2].storage].contains(id2));
-                        assert(rec.members.keys_spec().contains(id2));
+                        assert(members.keys_spec().contains(id2));
                     }
                 };
             }
@@ -647,19 +640,24 @@ impl DeviceStorage {
         {
             proof {
                 self.storages.lemma_map_view_at(k as int);
+                assert(self.indexes.members.map_view().dom() =~= self.indexes.members.dom_spec());
             }
+            let s = *self.storages.key_at(k);
             let rec = self.storages.val_at(k);
-            if matches!(rec.state, StorageState::Retained) && rec.members.is_empty() {
+            let members = match self.indexes.members.get(&s) {
+                Some(m) => m,
+                None => return false,
+            };
+            if matches!(rec.state, StorageState::Retained) && members.is_empty() {
                 return false;
             }
             proof {
-                let s = self.storages.keys_spec()[k as int];
                 if rec.state == StorageState::Retained {
-                    let mem = members_view(self.storages);
-                    assert(mem[s] == rec.members.dom_spec());
-                    rec.members.lemma_wf_facts();
-                    let x = rec.members.keys_spec()[0];
-                    assert(rec.members.dom_spec().contains(x));
+                    let mem = members_view(self.indexes.members);
+                    assert(mem[s] == members.dom_spec());
+                    members.lemma_wf_facts();
+                    let x = members.keys_spec()[0];
+                    assert(members.dom_spec().contains(x));
                     assert(mem.contains_key(s) && mem[s].contains(x));
                     assert(sv.tensors.contains_key(x) && sv.tensors[x].storage == s);
                 }
@@ -1174,7 +1172,7 @@ impl DeviceStorage {
             tensors.push((x, rec));
             t += 1;
         }
-        let mut storages: Vec<(StorageId, StorageImage)> = Vec::new();
+        let mut storages: Vec<(StorageId, StorageRecord)> = Vec::new();
         let mut s: usize = 0;
         proof {
             self.storages.lemma_wf_facts();
@@ -1190,7 +1188,7 @@ impl DeviceStorage {
         {
             let id = *self.storages.key_at(s);
             let rec = self.storages.val_at(s);
-            storages.push((id, StorageImage {
+            storages.push((id, StorageRecord {
                 location: rec.location,
                 size: rec.size,
                 owner: rec.owner,
@@ -1246,8 +1244,7 @@ impl DeviceStorage {
             lemma_dense_list(self.tensors, res.tensors@, ft, ft);
             assert(is.tensors =~= sv.tensors);
             let fs = |v: StorageRecord| v.spec_view();
-            let fi = |v: StorageImage| v.spec_view();
-            lemma_dense_list(self.storages, res.storages@, fs, fi);
+            lemma_dense_list(self.storages, res.storages@, fs, fs);
             assert(is.storages =~= sv.storages);
             assert(is.outside_limits =~= sv.outside_limits);
             assert(is.ts_res =~= sv.ts_res);
@@ -1409,6 +1406,7 @@ impl DeviceStorage {
             indexes: LedgerIndexes {
                 retained: DenseMap::new(),
                 refs: DenseMap::new(),
+                members: DenseMap::new(),
                 bytes: DenseMap::new(),
                 pending: DenseMap::new(),
             },
@@ -1437,7 +1435,7 @@ impl DeviceStorage {
                 };
             };
             assert(index_view(m.indexes.refs) =~= Map::empty());
-            assert(members_view(m.storages) =~= Map::empty());
+            assert(members_view(m.indexes.members) =~= Map::empty());
             assert(tensors_view(m.tensors) =~= Map::empty());
             assert(storages_view(m.storages) =~= Map::empty());
             assert forall|d: DeploymentId, l: LocationId|
@@ -1453,7 +1451,7 @@ impl DeviceStorage {
         let ghost s0 = storages@;
         let mut s: usize = 0;
         proof {
-            assert(s0.subrange(0, 0) =~= Seq::<(StorageId, StorageImage)>::empty());
+            assert(s0.subrange(0, 0) =~= Seq::<(StorageId, StorageRecord)>::empty());
             assert(kv_map(s0.subrange(0, 0)) =~= Map::empty());
             assert(storage_list_view(s0.subrange(0, 0)) =~= Map::empty());
         }

@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hlse::request::{Request as View, RequestId as ViewId};
+use hlse::request::Request as View;
 use hlse::schedule::Group;
 use hlse_core::contexts::ContextDecl;
 use hlse_core::decision::Pick;
@@ -376,7 +376,7 @@ impl Scheduler {
             // Derive snapshot digests directly from the request's already-maintained `Contexts`
             // block hash chain (`req.chain[k]`) in O(1) per boundary without re-hashing prompt
             // tokens on the scheduler thread.
-            let Some(slot) = self.serving.slot(id.0) else {
+            let Some(slot) = self.serving.slot(id) else {
                 unslotted_reps.push((home, id, lo));
                 continue;
             };
@@ -862,7 +862,7 @@ impl Scheduler {
             || lent_here
             || self.bound_skips_prefix_read(home);
         let arrival = Arrival {
-            request: id.0,
+            request: id,
             prompt,
             seed,
             stop: Stop {
@@ -953,7 +953,7 @@ impl Scheduler {
     /// The schedule's `reject`, lent the waiting requests: those it names end as rejected.
     fn reject_waiting(&mut self) {
         let ids: Vec<RequestId> = self.requests.waiting.iter().copied().collect();
-        let views = ids.iter().map(|id| View::new(ViewId(id.0), None)).collect();
+        let views = ids.iter().map(|&id| View::new(id, None)).collect();
         let inputs = self.inputs();
         self.schedule.serve(inputs);
         match self.schedule.reject(views) {
@@ -1042,7 +1042,7 @@ impl Scheduler {
         let mut left_out = 0;
         for (request, placed) in rows {
             if !placed {
-                tracing::debug!(request, "a withheld row is set aside from the open answer");
+                tracing::debug!(%request, "a withheld row is set aside from the open answer");
                 self.take(Input::Defer { request });
                 left_out += 1;
             }
@@ -1101,15 +1101,15 @@ impl Scheduler {
         // `Serving`) and a group has room.
         self.requests
             .passed_over
-            .retain(|request, _| !groups.is_empty() && active_requests.contains(&request.0));
+            .retain(|request, _| !groups.is_empty() && active_requests.contains(request));
         // The requests the scheduler preempted that wait still: one that ended meanwhile (a
         // cancellation, a drain) is forgotten. While handoff imports are pending, defer
         // re-admitting brand-new non-continuations so they do not re-fill `kv_rw` ahead of imports.
-        let waiting: HashSet<u64> = self.serving.preempted().into_iter().collect();
+        let waiting: HashSet<RequestId> = self.serving.preempted().into_iter().collect();
         self.requests
             .preempted
-            .retain(|request| waiting.contains(&request.0));
-        let mut preempted: Vec<u64> = self
+            .retain(|request| waiting.contains(request));
+        let mut preempted: Vec<RequestId> = self
             .requests
             .preempted
             .iter()
@@ -1134,14 +1134,14 @@ impl Scheduler {
                 }
                 true
             })
-            .map(|request| request.0)
+            .copied()
             .collect();
         preempted.sort_unstable();
         // The arrivals that contend for the slots, in arrival order ([`Scheduler::contended`]):
         // the answer chooses which enter, as it chooses a preempted request's readmission. A
         // drain admits nothing.
-        let arrivals: Vec<u64> = if self.lifecycle.draining.is_none() && self.contended() {
-            self.requests.waiting.iter().map(|id| id.0).collect()
+        let arrivals: Vec<RequestId> = if self.lifecycle.draining.is_none() && self.contended() {
+            self.requests.waiting.iter().copied().collect()
         } else {
             Vec::new()
         };
@@ -1150,12 +1150,12 @@ impl Scheduler {
         {
             return false;
         }
-        let reached = |serving: &hlse_core::serving::Serving, id: u64| {
+        let reached = |serving: &hlse_core::serving::Serving, id: RequestId| {
             serving
                 .view(id)
                 .map(|view| view.computed.saturating_add(view.in_flight))
         };
-        let before: Vec<(u64, Option<usize>)> = active_requests
+        let before: Vec<(RequestId, Option<usize>)> = active_requests
             .iter()
             .map(|&id| (id, reached(&self.serving, id)))
             .collect();
@@ -1166,15 +1166,10 @@ impl Scheduler {
         // A pick of a request with images holds its blocks whole (`images::hold_whole`).
         let reaches = self.reaches(&active_requests);
         let tokens = budget.tokens;
-        let homes: HashMap<u64, u32> = active_requests
+        let homes: HashMap<RequestId, u32> = active_requests
             .iter()
             .map(|&id| {
-                let home = self
-                    .requests
-                    .homes
-                    .get(&RequestId(id))
-                    .copied()
-                    .unwrap_or(0);
+                let home = self.requests.homes.get(&id).copied().unwrap_or(0);
                 (id, u32::try_from(home).unwrap_or(u32::MAX))
             })
             .collect();
@@ -1184,20 +1179,20 @@ impl Scheduler {
             .collect();
         // A request whose positions are being copied to another group is lent to no decision
         // until the copy ends.
-        let moving: std::collections::HashSet<u64> = self
+        let moving: std::collections::HashSet<RequestId> = self
             .requests
             .iter()
             .filter(|(_, entry)| entry.handoff.moving)
-            .map(|(id, _)| id.0)
+            .map(|(&id, _)| id)
             .collect();
-        let preempted: Vec<u64> = preempted
+        let preempted: Vec<RequestId> = preempted
             .into_iter()
             .filter(|id| !moving.contains(id))
             .collect();
 
         let schedule = &mut self.schedule;
         let mut fault = None;
-        let mut moves: Vec<(u64, u32)> = Vec::new();
+        let mut moves: Vec<(RequestId, u32)> = Vec::new();
         // The preempted requests the answer names, in the order it names them.
         let mut admitted: Vec<RequestId> = Vec::new();
         // The arrivals the answer names, in the order it names them, each with the index of the
@@ -1221,9 +1216,9 @@ impl Scheduler {
             let ready = requests.len();
             let views: Vec<View> = requests
                 .iter()
-                .map(|(_, id)| View::new(ViewId(*id), homes.get(id).and_then(|home| number(*home))))
-                .chain(preempted.iter().map(|&id| View::new(ViewId(id), None)))
-                .chain(arrivals.iter().map(|&id| View::new(ViewId(id), None)))
+                .map(|(_, id)| View::new(*id, homes.get(id).and_then(|home| number(*home))))
+                .chain(preempted.iter().map(|&id| View::new(id, None)))
+                .chain(arrivals.iter().map(|&id| View::new(id, None)))
                 .collect();
             let lent: Vec<Group> = groups
                 .iter()
@@ -1232,7 +1227,7 @@ impl Scheduler {
                     let running = requests
                         .iter()
                         .filter(|(_, request)| homes.get(request) == Some(id))
-                        .map(|(_, request)| View::new(ViewId(*request), Some(position)))
+                        .map(|(_, request)| View::new(*request, Some(position)))
                         .collect();
                     Group::new(position, frees.get(id).copied().unwrap_or(0), running)
                 })
@@ -1253,11 +1248,11 @@ impl Scheduler {
                             for (request, _) in waiting {
                                 let position = request - ready;
                                 if let Some(&id) = preempted.get(position) {
-                                    admitted.push(RequestId(id));
+                                    admitted.push(id);
                                 } else if let Some(&id) = arrivals.get(position - preempted.len())
                                     && let Some(&(_, home)) = groups.get(group)
                                 {
-                                    entering.push((RequestId(id), home as usize));
+                                    entering.push((id, home as usize));
                                 }
                             }
                             (group, work)
@@ -1286,7 +1281,7 @@ impl Scheduler {
                             (group, stays)
                         })
                         .collect();
-                    let ids: Vec<u64> = requests.iter().map(|(_, id)| *id).collect();
+                    let ids: Vec<RequestId> = requests.iter().map(|(_, id)| *id).collect();
                     let answered =
                         super::super::images::hold_whole(answered, &ids, &reaches, tokens);
                     answer(requests, groups, answered)
@@ -1321,19 +1316,16 @@ impl Scheduler {
         let now = self.clock.now();
         for (id, reached_before) in before {
             if reached(&self.serving, id) != reached_before {
-                self.requests.passed_over.remove(&RequestId(id));
+                self.requests.passed_over.remove(&id);
             } else {
-                self.requests
-                    .passed_over
-                    .entry(RequestId(id))
-                    .or_insert(now);
+                self.requests.passed_over.entry(id).or_insert(now);
             }
         }
         self.judge_starvation(now);
         for (request, group) in moves {
             if self
                 .requests
-                .get(&RequestId(request))
+                .get(&request)
                 .is_some_and(|entry| !entry.handoff.moving && entry.handoff.lent.is_none())
             {
                 self.take(Input::MoveGroup { request, group });
@@ -1424,11 +1416,11 @@ fn split<T>(candidates: hlse_core::decision::Candidates<'_, T>) -> Vec<(Pick<'_,
 /// The schedule's answer by positions, as the machine's answer of picks: a position answered twice
 /// or of no candidate is left out (the stub refuses both before they get here).
 fn answer<'s>(
-    requests: Vec<(Pick<'s, u64>, u64)>,
+    requests: Vec<(Pick<'s, RequestId>, RequestId)>,
     groups: Vec<(Pick<'s, u32>, u32)>,
     answered: Vec<(usize, Vec<(usize, NonZeroU32)>)>,
 ) -> Answer<'s> {
-    let mut requests: Vec<Option<Pick<'s, u64>>> =
+    let mut requests: Vec<Option<Pick<'s, RequestId>>> =
         requests.into_iter().map(|(pick, _)| Some(pick)).collect();
     let mut groups: Vec<Option<Pick<'s, u32>>> =
         groups.into_iter().map(|(pick, _)| Some(pick)).collect();

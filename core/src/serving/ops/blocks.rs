@@ -37,7 +37,7 @@ impl Serving {
                     self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
                     if self.contexts.outputs.len() > 0 {
                         let mut none: Vec<(usize, usize)> = Vec::new();
-                        let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                        let _ = self.drain_contexts(RequestId(0), 0, group, 0, &mut none);
                     }
                     proof {
                         reveal(spec_learned);
@@ -73,7 +73,7 @@ impl Serving {
                     self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
                     if self.contexts.outputs.len() > 0 {
                         let mut none: Vec<(usize, usize)> = Vec::new();
-                        let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                        let _ = self.drain_contexts(RequestId(0), 0, group, 0, &mut none);
                     }
                     proof {
                         reveal(spec_learned);
@@ -96,7 +96,7 @@ impl Serving {
                     self.contexts.take(CtxInput::TierLearned { key });
                     if self.contexts.outputs.len() > 0 {
                         let mut none: Vec<(usize, usize)> = Vec::new();
-                        let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                        let _ = self.drain_contexts(RequestId(0), 0, group, 0, &mut none);
                     }
                     proof {
                         reveal(spec_tier_learned);
@@ -137,7 +137,7 @@ impl Serving {
                     self.contexts.take(CtxInput::TierEvict { digest });
                     if self.contexts.outputs.len() > 0 {
                         let mut none: Vec<(usize, usize)> = Vec::new();
-                        let _ = self.drain_contexts(0, 0, 0, 0, &mut none);
+                        let _ = self.drain_contexts(RequestId(0), 0, 0, 0, &mut none);
                     }
                     proof {
                         reveal(spec_tier_evict);
@@ -188,7 +188,7 @@ impl Serving {
                         self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
                         if self.contexts.outputs.len() > 0 {
                             let mut none: Vec<(usize, usize)> = Vec::new();
-                            let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                            let _ = self.drain_contexts(RequestId(0), 0, group, 0, &mut none);
                         }
                         proof {
                             reveal(spec_learned);
@@ -219,7 +219,7 @@ impl Serving {
                     self.contexts.take(CtxInput::Load { group: group as usize, block, digest });
                     if self.contexts.outputs.len() > 0 {
                         let mut none: Vec<(usize, usize)> = Vec::new();
-                        let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                        let _ = self.drain_contexts(RequestId(0), 0, group, 0, &mut none);
                     }
                     proof {
                         reveal(spec_load);
@@ -446,7 +446,7 @@ impl Serving {
         let mut none: Vec<(usize, usize)> = Vec::new();
         if demote {
             self.contexts.take(CtxInput::Demote { block });
-            let drained = self.drain_contexts(0, 0, 0, 0, &mut none);
+            let drained = self.drain_contexts(RequestId(0), 0, 0, 0, &mut none);
             if !drained.reclaimed {
                 self.emit(Output::Reclaim(Reclaim { block, granted: false }));
             }
@@ -466,7 +466,7 @@ impl Serving {
                 },
             };
             self.contexts.take(CtxInput::Store { group, block });
-            let _ = self.drain_contexts(0, 0, 0, 0, &mut none);
+            let _ = self.drain_contexts(RequestId(0), 0, 0, 0, &mut none);
             proof {
                 reveal(spec_store);
                 lemma_same_links(pre, *self, Set::empty());
@@ -610,7 +610,7 @@ impl Serving {
         let ghost pre = *self;
         self.contexts.take(CtxInput::Reclaim { block });
         let mut none: Vec<(usize, usize)> = Vec::new();
-        let drained = self.drain_contexts(0, 0, 0, 0, &mut none);
+        let drained = self.drain_contexts(RequestId(0), 0, 0, 0, &mut none);
         if !drained.reclaimed {
             self.emit(Output::Reclaim(Reclaim { block, granted: false }));
         }
@@ -789,7 +789,7 @@ impl Serving {
                     {
                         let prev = order[idx - 1];
                         let cur = order[idx];
-                        let swap = cur.2 > prev.2 || (cur.2 == prev.2 && cur.0 < prev.0);
+                        let swap = cur.2 > prev.2 || (cur.2 == prev.2 && cur.0.0 < prev.0.0);
                         if !swap {
                             placed = true;
                         } else {

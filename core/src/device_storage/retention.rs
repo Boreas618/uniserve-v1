@@ -824,9 +824,10 @@ impl DeviceStorage {
         if t.retainers.is_empty() {
             proof {
                 assert(t.retainers@.to_set().is_empty());
+                assert(self.indexes.members.map_view().dom() =~= self.indexes.members.dom_spec());
             }
-            let empty = match self.storages.get(&s) {
-                Some(rec) => rec.members.is_empty(),
+            let empty = match self.indexes.members.get(&s) {
+                Some(members) => members.is_empty(),
                 None => {
                     proof { assert(false); }
                     false
@@ -834,8 +835,8 @@ impl DeviceStorage {
             };
             if empty {
                 proof {
-                    let mem = members_view(self.storages);
-                    assert(mem[s] == self.storages.map_view()[s].members.dom_spec());
+                    let mem = members_view(self.indexes.members);
+                    assert(mem[s] == self.indexes.members.map_view()[s].dom_spec());
                     assert(mem[s] =~= Set::empty());
                 }
                 self.remove_storage(s);
@@ -844,7 +845,7 @@ impl DeviceStorage {
                     assert forall|y: TensorId| #[trigger] post.tensors.contains_key(y) implies post.tensors[y].storage != s by {
                         if post.tensors[y].storage == s {
                             assert(mid.tensors.contains_key(y));
-                            assert(members_view(old(self).storages)[s].contains(y));
+                            assert(members_view(old(self).indexes.members)[s].contains(y));
                         }
                     };
                     assert forall|s2: StorageId| #[trigger] post.storages.contains_key(s2) && post.storages[s2].state == StorageState::Retained implies
@@ -859,10 +860,10 @@ impl DeviceStorage {
             } else {
                 proof {
                     let post = self.spec_view();
-                    let mem = members_view(self.storages);
-                    assert(mem[s] =~= self.storages.map_view()[s].members.dom_spec());
-                    assert(self.storages.map_view()[s].members.dom_spec() =~= self.storages.map_view()[s].members.map_view().dom());
-                    let members = self.storages.map_view()[s].members;
+                    let mem = members_view(self.indexes.members);
+                    assert(mem[s] =~= self.indexes.members.map_view()[s].dom_spec());
+                    assert(self.indexes.members.map_view()[s].dom_spec() =~= self.indexes.members.map_view()[s].map_view().dom());
+                    let members = self.indexes.members.map_view()[s];
                     members.lemma_wf_facts();
                     let y = members.keys_spec()[0];
                     assert(members.keys_spec().contains(y));

@@ -19,7 +19,7 @@ impl Scheduler {
     /// `Publish`: a `Commit` of each block under its key, the block's identity learned once every
     /// commit is answered.
     pub(super) fn publish(&mut self, publish: Publish) {
-        let id = RequestId(publish.request());
+        let id = publish.request();
         let owner = self
             .requests
             .get(&id)
@@ -315,7 +315,7 @@ impl Scheduler {
                 .collect();
             // The blocks published, with their identities, which the host tier's write policy
             // offers once the machine knows them; a tail is never stored.
-            let request = RequestId(waiting.publish.request());
+            let request = waiting.publish.request();
             let offered: Vec<(usize, usize, Key, usize)> = match waiting.publish.tokens() {
                 Some(_) => Vec::new(),
                 None => waiting
@@ -345,7 +345,7 @@ impl Scheduler {
     /// own, so no commit gives up pages the request reads for a block the pool may no longer
     /// hold.
     pub(super) fn map(&mut self, map: &Map) {
-        let id = RequestId(map.request());
+        let id = map.request();
         let Some(entry) = self.requests.get_mut(&id) else {
             return;
         };
@@ -677,7 +677,7 @@ impl Scheduler {
         // A request that cannot be preempted yet (its lent positions still import, or a step of
         // it is in flight) keeps the miss and forms no step ([`Scheduler::holds`]) until it can:
         // the miss is settled then ([`Scheduler::settle_deferred_misses`]).
-        if !self.serving.preemptible().contains(&id.0) {
+        if !self.serving.preemptible().contains(&id) {
             if let Some(entry) = self.requests.get_mut(&id) {
                 entry.binding.admission.missing = missing;
             }
@@ -751,7 +751,7 @@ impl Scheduler {
         if self.blocks.deferred_misses.is_empty() {
             return;
         }
-        let preemptible: std::collections::HashSet<u64> =
+        let preemptible: std::collections::HashSet<RequestId> =
             self.serving.preemptible().into_iter().collect();
         let owners: Vec<OwnerId> = self.blocks.deferred_misses.iter().copied().collect();
         for owner in owners {
@@ -759,7 +759,7 @@ impl Scheduler {
                 self.blocks.deferred_misses.remove(&owner);
                 continue;
             };
-            if preemptible.contains(&id.0) {
+            if preemptible.contains(&id) {
                 self.blocks.deferred_misses.remove(&owner);
                 self.map_settled(owner);
             }
@@ -849,7 +849,7 @@ impl Scheduler {
             let generated = self
                 .serving
                 .requests()
-                .get(id.0)
+                .get(id)
                 .map_or(&[][..], |record| record.generated.as_slice());
             let start = index.saturating_mul(block);
             let tokens: Vec<u32> = entry
@@ -910,7 +910,7 @@ impl Scheduler {
 
     /// `Release`: a `Release` of each run of consecutive blocks of a context.
     pub(super) fn release(&mut self, release: &Release) {
-        let id = RequestId(release.request());
+        let id = release.request();
         // A lent owner's cells are the lend's: the pool releases them when the lend ends.
         let Some((owner, _)) = self
             .requests
@@ -1020,7 +1020,7 @@ impl Scheduler {
         } else {
             Vec::new()
         };
-        let preempted = self.serving.preempted().contains(&id.0);
+        let preempted = self.serving.preempted().contains(&id);
         if preempted {
             // The runs of shared blocks its maps named that wait for their commits are the
             // preempted request's no more: the machine took back every cell they would enter,
@@ -1217,7 +1217,7 @@ impl Scheduler {
     }
 
     fn submit_lend(&mut self, lend: hlse_core::serving::Lend) {
-        let id = RequestId(lend.request());
+        let id = lend.request();
         // A drain does not lend a media request (its continuation never imports a lend:
         // `scheduler/media.rs` clears `lend`, and the daemon drops `lend` for `Request::Media`,
         // so lending would only pin a doomed 30s lease and stall drain), a request whose
@@ -1272,8 +1272,8 @@ impl Scheduler {
     /// (position 0, the state after the lent positions) and the checkpoint the imported step's
     /// commit publishes ([`Scheduler::checkpoint`]).
     pub(super) fn import(&mut self, import: hlse_core::serving::Import) {
-        let id = RequestId(import.request());
-        if self.serving.view(id.0).is_none() {
+        let id = import.request();
+        if self.serving.view(id).is_none() {
             if let Some(owner) = self
                 .requests
                 .get(&id)
@@ -1417,7 +1417,7 @@ impl Scheduler {
         tables: &[(u8, u32, u32)],
         timing: Option<(std::time::Instant, Option<std::time::Instant>)>,
     ) {
-        let id = RequestId(import.request());
+        let id = import.request();
         let (_, top) = import.positions();
         let record = self.requests.get(&id).map_or(0, |entry| entry.prompt.len());
         let blocks: u64 = tables.iter().map(|(_, _, count)| u64::from(*count)).sum();
@@ -1538,7 +1538,7 @@ impl Scheduler {
         // Reclaim any unsubmitted cross-replica handoff whose request was cancelled while waiting
         // for room or parked in `shortage_wait` (`Serving` defers `Output::Forget` until the
         // `Import` token returns).
-        let mut cancelled_handoffs: Vec<(u64, OwnerId)> = self
+        let mut cancelled_handoffs: Vec<(RequestId, OwnerId)> = self
             .handoff
             .imports
             .iter()
@@ -1565,26 +1565,27 @@ impl Scheduler {
                 }
             }
         }
-        let mut expired: Vec<(u64, OwnerId, bool)> = if let Some(lease) = self.policy.config.lease {
-            self.handoff
-                .imports
-                .iter()
-                .filter_map(|(&owner, pending)| {
-                    let transfer = pending.transfer()?;
-                    let req_id = pending.transfer_request_id()?;
-                    let is_move = matches!(pending.phase, ImportPhase::Moving { .. });
-                    let unsubmitted = if is_move {
-                        transfer.submitted_at.is_none()
-                    } else {
-                        !self.serving.is_import_submitted(req_id)
-                    };
-                    (unsubmitted && now.saturating_duration_since(transfer.began) >= lease)
-                        .then_some((req_id, owner, is_move))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut expired: Vec<(RequestId, OwnerId, bool)> =
+            if let Some(lease) = self.policy.config.lease {
+                self.handoff
+                    .imports
+                    .iter()
+                    .filter_map(|(&owner, pending)| {
+                        let transfer = pending.transfer()?;
+                        let req_id = pending.transfer_request_id()?;
+                        let is_move = matches!(pending.phase, ImportPhase::Moving { .. });
+                        let unsubmitted = if is_move {
+                            transfer.submitted_at.is_none()
+                        } else {
+                            !self.serving.is_import_submitted(req_id)
+                        };
+                        (unsubmitted && now.saturating_duration_since(transfer.began) >= lease)
+                            .then_some((req_id, owner, is_move))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         expired.sort_unstable_by_key(|&(req_id, _, _)| req_id);
         for (req_id, owner, is_move) in expired {
             if is_move {
@@ -1598,7 +1599,7 @@ impl Scheduler {
                     })
                 {
                     tracing::warn!(
-                        request = req_id,
+                        request = %req_id,
                         waited_ms,
                         "a group move waited past the lend lease for room: the request ends"
                     );
@@ -1615,7 +1616,7 @@ impl Scheduler {
                     let waited_ms =
                         now.saturating_duration_since(transfer.began).as_millis() as u64;
                     tracing::warn!(
-                        request = req_id,
+                        request = %req_id,
                         waited_ms,
                         "an import waited past the lend lease for room: the request computes its \
                          prompt here"
@@ -1640,11 +1641,11 @@ impl Scheduler {
 
         // Collect both cross-replica handoffs (in Serving's priority order) and unsubmitted
         // intra-engine moves (most-progressed first) into one candidate pass.
-        let mut candidates: Vec<(OwnerId, u64, usize, usize, bool)> = Vec::new();
+        let mut candidates: Vec<(OwnerId, RequestId, usize, usize, bool)> = Vec::new();
         for (req_id, group, top) in self.serving.pending_import_order() {
             let Some(owner) = self
                 .requests
-                .get(&RequestId(req_id))
+                .get(&req_id)
                 .and_then(|entry| entry.owner)
                 .map(|(owner, _)| owner)
             else {
@@ -1657,7 +1658,7 @@ impl Scheduler {
                 candidates.push((owner, req_id, group as usize, top, false));
             }
         }
-        let mut move_candidates: Vec<(OwnerId, u64, usize, usize)> = self
+        let mut move_candidates: Vec<(OwnerId, RequestId, usize, usize)> = self
             .handoff
             .imports
             .values()
@@ -1686,7 +1687,7 @@ impl Scheduler {
         for (owner, req_id, index, top, is_move) in candidates {
             let writes = if is_move {
                 self.requests
-                    .get(&RequestId(req_id))
+                    .get(&req_id)
                     .is_none_or(|entry| entry.binding.writes)
             } else {
                 true
@@ -1696,7 +1697,7 @@ impl Scheduler {
             if never {
                 if is_move {
                     tracing::warn!(
-                        request = req_id,
+                        request = %req_id,
                         "no room will hold the pages of a group move: the request ends"
                     );
                     self.fail_group_move(
@@ -1707,7 +1708,7 @@ impl Scheduler {
                     if let Some(pending) = self.handoff.imports.remove(&owner) {
                         if let ImportPhase::Handoff { token, .. } = pending.phase {
                             tracing::warn!(
-                                request = token.request(),
+                                request = %token.request(),
                                 "no room will hold the pages of an import: the request computes \
                                  its prompt here"
                             );
@@ -1760,7 +1761,7 @@ impl Scheduler {
                 let expanded = self.expand_for_import_shortage(&needs, &in_flight);
                 let any_expanding = needs.keys().any(|&arena| self.arenas.is_expanding(arena));
                 let cross_repr = !is_move
-                    && self.requests.get(&RequestId(req_id)).is_some_and(|entry| {
+                    && self.requests.get(&req_id).is_some_and(|entry| {
                         entry
                             .input
                             .lend
@@ -1994,9 +1995,9 @@ impl Scheduler {
     /// via explicit `Detach` if cancelled/failed), and copied shared blocks are registered in
     /// `blocks.publishes` only when `Request::Commit` is actually submitted.
     pub(super) fn migrate(&mut self, migrate: hlse_core::serving::Migrate) {
-        let id = RequestId(migrate.request());
+        let id = migrate.request();
         let to = migrate.to() as usize;
-        let computed = self.serving.view(id.0).map_or(0, |view| view.computed);
+        let computed = self.serving.view(id).map_or(0, |view| view.computed);
         let (Some(group), Some(from_home), Some(entry)) = (
             self.groups.get(to).map(|group| group.id()),
             self.requests.homes.get(&id).copied(),
@@ -2135,7 +2136,7 @@ impl Scheduler {
             self.handoff.imports.insert(owner, pending);
             return;
         };
-        let id = RequestId(migrate.request());
+        let id = migrate.request();
         let ids: Vec<usize> = commits
             .iter()
             .map_while(|(.., identity)| identity.flatten())
@@ -2188,7 +2189,7 @@ impl Scheduler {
         let Some(&transport) = self.handoff.transports.first() else {
             self.pair.lent(from);
             tracing::warn!(
-                request,
+                %request,
                 "the Storage Server states no transport: cross-group move failed"
             );
             self.fail_group_move(
@@ -2217,7 +2218,7 @@ impl Scheduler {
             owner: new,
             group: to_group,
         });
-        let id = RequestId(request);
+        let id = request;
         self.set_entry_owner(id, new, to_group);
         self.requests.homes.insert(id, to);
         if let Some(entry) = self.requests.get_mut(&id) {
@@ -2269,7 +2270,7 @@ impl Scheduler {
         else {
             return;
         };
-        let moving_req = RequestId(migrate.request());
+        let moving_req = migrate.request();
         // The import placed the live page of each overwritten context it named for the new
         // owner, of which the machine has no cell.
         let live: Vec<(u8, u32)> = tables
@@ -2347,7 +2348,7 @@ impl Scheduler {
                 })
             })
             .or_else(|| owner.and_then(|o| self.handoff.move_owner_matching(o)))
-            .or_else(|| self.handoff.move_owner_for_request(id.0));
+            .or_else(|| self.handoff.move_owner_for_request(id));
         let Some(key_owner) = key_owner else {
             return (false, false);
         };
@@ -2424,7 +2425,7 @@ impl Scheduler {
         else {
             return false;
         };
-        let id = RequestId(request);
+        let id = request;
         if let Some(entry) = self.requests.get_mut(&id) {
             entry.handoff.moving = false;
         }

@@ -3,12 +3,33 @@
 use core::fmt;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use crate::collections::spec_mix64;
+use crate::collections::{TableKey, mix64};
 use crate::handles::Handle;
 
 verus! {
 
 /// A request's number in the base's request records.
-pub type RequestId = u64;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, StructuralEq, Hash, PartialOrd, Ord, Default)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(transparent))]
+pub struct RequestId(pub u64);
+
+impl TableKey for RequestId {
+    open spec fn spec_hash(self) -> u64 {
+        spec_mix64(self.0)
+    }
+
+    fn key_hash(&self) -> (res: u64) {
+        mix64(self.0)
+    }
+
+    fn key_eq(&self, other: &Self) -> (res: bool) {
+        self.0 == other.0
+    }
+}
 
 /// One data-parallel copy of the model's ranks.
 pub type GroupId = u32;
@@ -90,6 +111,12 @@ pub enum Fault {
 }
 
 } // verus!
+
+impl fmt::Display for RequestId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
 
 impl fmt::Display for Fault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

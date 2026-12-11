@@ -153,7 +153,7 @@ impl Scheduler {
         while let Some(output) = self.serving.next() {
             match output {
                 Output::Admit(admit) => {
-                    let id = RequestId(admit.request());
+                    let id = admit.request();
                     self.admitted(id);
                 }
                 Output::Next(next) => self.ask(next),
@@ -168,7 +168,7 @@ impl Scheduler {
                     }
                 }
                 Output::Emit(emit) => {
-                    let id = RequestId(emit.request());
+                    let id = emit.request();
                     match emit.into_event() {
                         Emitted::Tokens(tokens) => {
                             self.count_committed(id, tokens.len());
@@ -244,7 +244,7 @@ impl Scheduler {
     /// table; held while the consumer's window lacks room for the events of the steps in flight
     /// and the next one ([`Entry::has_room`]).
     fn ask(&mut self, next: hlse_core::serving::Next) {
-        let id = RequestId(next.request());
+        let id = next.request();
         let view = next.view();
         let forward = self.forward(id, view);
 
@@ -284,7 +284,7 @@ impl Scheduler {
             if let Some(entry) = self.requests.get_mut(&id) {
                 entry.delivery.cancelled = Some(FinishReason::Stop);
             }
-            self.take(Input::Cancelled { request: id.0 });
+            self.take(Input::Cancelled { request: id });
         }
     }
 
@@ -365,7 +365,7 @@ impl Scheduler {
             .launched
             .values()
             .filter_map(|launched| {
-                let bound = launched.pending_bound(id.0, None);
+                let bound = launched.pending_bound(id, None);
                 (bound > 0).then_some((launched.step(), bound))
             })
             .collect();
@@ -725,7 +725,7 @@ impl Scheduler {
             else {
                 continue;
             };
-            let view = self.serving.view(id.0).unwrap_or(next.view());
+            let view = self.serving.view(id).unwrap_or(next.view());
             let forward = self.forward(id, view);
             if let Some(entry) = self.requests.get_mut(&id) {
                 entry.cursor.function = forward.map(|(function, _)| function);
@@ -749,7 +749,7 @@ impl Scheduler {
         let Some((next, forward)) = entry.delivery.held.take() else {
             return;
         };
-        let view = self.serving.view(id.0).unwrap_or(next.view());
+        let view = self.serving.view(id).unwrap_or(next.view());
         if self.hands_off(id, view) {
             self.perform();
             return;
@@ -786,7 +786,7 @@ impl Scheduler {
         if let Some(entry) = self.requests.get_mut(&id) {
             entry.delivery.held = None;
         }
-        self.take(Input::Lend { request: id.0 });
+        self.take(Input::Lend { request: id });
         true
     }
 
@@ -832,9 +832,9 @@ impl Scheduler {
                     None => continue,
                 };
                 if !blocked
-                    && idle.contains(&id.0)
-                    && !self.serving.unanswered(id.0)
-                    && let Some(view) = self.serving.view(id.0)
+                    && idle.contains(&id)
+                    && !self.serving.unanswered(id)
+                    && let Some(view) = self.serving.view(id)
                     && self.hands_off(id, view)
                 {
                     lent_any = true;
@@ -859,7 +859,7 @@ impl Scheduler {
     fn grow(&mut self, grows: Vec<Grow>) {
         let mut functions: HashMap<usize, Vec<u32>> = HashMap::new();
         for grow in &grows {
-            let id = RequestId(grow.request());
+            let id = grow.request();
             let function = self
                 .requests
                 .get(&id)
@@ -875,7 +875,7 @@ impl Scheduler {
         // The items per group, in the machine's order, with the stamp of the group's step.
         let mut steps: Vec<(GroupId, u64, Vec<GrowItem>)> = Vec::new();
         for grow in grows {
-            let id = RequestId(grow.request());
+            let id = grow.request();
             let index = grow.group() as usize;
             let Some((owner, group)) = self.requests.get(&id).and_then(|entry| entry.owner) else {
                 self.take(grow.short());
@@ -924,7 +924,7 @@ impl Scheduler {
             .exec
             .growing
             .get(&owner)
-            .and_then(|grow| self.requests.get(&RequestId(grow.request())))
+            .and_then(|grow| self.requests.get(&grow.request()))
             .map_or(0, |entry| entry.input.trace);
         super::spans::grown(trace, asked);
     }
@@ -990,7 +990,7 @@ impl Scheduler {
                     Err(bad) => {
                         let position = positions.remove(bad.min(positions.len() - 1));
                         tracing::error!(
-                            request = rows[position].request,
+                            request = %rows[position].request,
                             function = %name,
                             "a launched row states no batch row: it fails"
                         );
@@ -1146,11 +1146,7 @@ impl Scheduler {
         batch: Option<u64>,
     ) {
         let (launch, outcomes) = launched.into_finish();
-        let requests: Vec<RequestId> = launch
-            .rows()
-            .iter()
-            .map(|row| RequestId(row.request))
-            .collect();
+        let requests: Vec<RequestId> = launch.rows().iter().map(|row| row.request).collect();
         // The prompt chunks that computed and sampled nothing: each through the end of the
         // positions it staged.
         let chunks: Vec<(RequestId, usize)> = launch
@@ -1159,7 +1155,7 @@ impl Scheduler {
             .zip(&outcomes)
             .filter_map(|(row, outcome)| match (row.staged, outcome) {
                 (Some((_, to)), RowOutcome::Done { tokens, .. }) if tokens.is_empty() => {
-                    Some((RequestId(row.request), to))
+                    Some((row.request, to))
                 }
                 _ => None,
             })
@@ -1178,7 +1174,7 @@ impl Scheduler {
         for (id, to) in chunks {
             let reached = self
                 .serving
-                .view(id.0)
+                .view(id)
                 .is_some_and(|view| view.computed >= to);
             if reached && let Ok(num_computed_tokens) = u32::try_from(to) {
                 self.send_event(
@@ -1256,7 +1252,7 @@ impl Scheduler {
             return;
         }
         let loading = self.tier.loading.remove(position);
-        let id = RequestId(loading.load.request());
+        let id = loading.load.request();
         let mut ids = Vec::new();
         let mut filled = Vec::new();
         let mut stray = Vec::new();
@@ -1375,7 +1371,7 @@ impl Scheduler {
     /// owner's slot row until the pool answers the `Detach` ([`Scheduler::detached`]); a lent
     /// owner's row is the lend's, which the pool gives back when the lend ends.
     fn forget(&mut self, forget: &Forget) {
-        let id = RequestId(forget.request());
+        let id = forget.request();
         self.obs.shortage_warned.remove(&id);
         let home = self.requests.homes.remove(&id);
         let Some(entry) = self.remove_entry(id) else {
@@ -1428,10 +1424,8 @@ impl Scheduler {
         // forgot the request.
         self.tier
             .loading
-            .retain(|loading| RequestId(loading.load.request()) != id);
-        self.tier
-            .loads_waiting
-            .retain(|load| RequestId(load.request()) != id);
+            .retain(|loading| loading.load.request() != id);
+        self.tier.loads_waiting.retain(|load| load.request() != id);
         // Single reclamation entry point for all active request-owned imports (in-place adoption,
         // cross-replica handoffs, and intra-engine group migrations across Lending, Importing, and
         // Committing stages).
@@ -1650,7 +1644,7 @@ impl Scheduler {
                     let credited = self.exec.credited.remove(&owner).unwrap_or_default();
                     let (_, top) = grow.positions();
                     let index = grow.group() as usize;
-                    let id = RequestId(grow.request());
+                    let id = grow.request();
                     self.take(grow.short());
                     self.perform();
                     self.relieve(id, index, top, credited, "shortage");
@@ -1672,7 +1666,7 @@ impl Scheduler {
                     self.grown(*owner);
                     if let Some(grow) = self.exec.growing.remove(owner) {
                         let credited = self.exec.credited.remove(owner).unwrap_or_default();
-                        let id = RequestId(grow.request());
+                        let id = grow.request();
                         let (_, top) = grow.positions();
                         let index = grow.group() as usize;
                         self.take(grow.short());
@@ -1795,7 +1789,7 @@ impl Scheduler {
             }
             (runtime::Request::Lend { owner, .. }, Completion::Done) => {
                 if let Some(lend) = self.handoff.lending.remove(owner) {
-                    let id = RequestId(lend.request());
+                    let id = lend.request();
                     // The lend holds the committed positions `[0, through)`, which the
                     // continuation's prompt (the record whose tokens were all sent) extends.
                     let tokens = u32::try_from(lend.through()).unwrap_or(u32::MAX);
@@ -1839,7 +1833,7 @@ impl Scheduler {
                     if lend.drains()
                         && let Some(drain) = self.lifecycle.draining.as_mut()
                     {
-                        drain.lent.insert(*owner, id.0);
+                        drain.lent.insert(*owner, id);
                     }
                     self.pair.lent(*owner);
                     self.take(lend.taken());
@@ -1853,7 +1847,7 @@ impl Scheduler {
                 if self.handoff.lending.contains_key(owner) =>
             {
                 if let Some(lend) = self.handoff.lending.remove(owner) {
-                    let id = RequestId(lend.request());
+                    let id = lend.request();
                     tracing::warn!(
                         request = id.0,
                         ?cause,
@@ -1903,7 +1897,7 @@ impl Scheduler {
                                 && let ImportPhase::Handoff { token, .. } = pending.phase
                             {
                                 tracing::warn!(
-                                    request = token.request(),
+                                    request = %token.request(),
                                     "the import of a lend failed: the request computes its \
                                      prompt here"
                                 );
@@ -2066,12 +2060,12 @@ impl Scheduler {
                             |owner| requests.request_of(owner),
                             |req_id| {
                                 let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
-                                if serving.view(req_id.0).is_some() {
-                                    return serving.stated(req_id.0).unwrap_or(0);
+                                if serving.view(req_id).is_some() {
+                                    return serving.stated(req_id).unwrap_or(0);
                                 }
                                 if let Some(record) = serving
                                     .requests()
-                                    .get(req_id.0)
+                                    .get(req_id)
                                     .filter(|_| requests.preempted.contains(&req_id))
                                 {
                                     return count(record.prompt.len() + record.generated.len());
@@ -2264,7 +2258,7 @@ impl Scheduler {
                 .terminal
                 .get_or_insert(Event::Error { message });
         }
-        self.take(Input::Cancelled { request: id.0 });
+        self.take(Input::Cancelled { request: id });
     }
 
     #[cfg(test)]

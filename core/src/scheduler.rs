@@ -72,11 +72,12 @@
 //! ```compile_fail
 //! use hlse_core::Machine;
 //! use hlse_core::decision::Brand;
+//! use hlse_core::fault::RequestId;
 //! use hlse_core::scheduler::{Budget, Input, Scheduler};
 //!
 //! let budget = Budget { tokens: 1, requests: 1, queue_depth: 1, call_window: 1 };
 //! let mut scheduler = Scheduler::new(1, budget, 2);
-//! scheduler.take(Input::Demand { request: 1, pending: 1 });
+//! scheduler.take(Input::Demand { request: RequestId(1), pending: 1 });
 //! Brand::new(|own| {
 //!     let (group, _) = own.lease(vec![0_u32]).split().remove(0);
 //!     scheduler.dispatch(|_requests, _groups| vec![(group, Vec::new())]);
@@ -88,13 +89,14 @@
 //! ```compile_fail,E0382
 //! use std::num::NonZeroU32;
 //! use hlse_core::Machine;
+//! use hlse_core::fault::RequestId;
 //! use hlse_core::scheduler::{Budget, Input, Output, Scheduler};
 //!
 //! fn submit(_: hlse_core::scheduler::Launch) {}
 //!
 //! let budget = Budget { tokens: 1, requests: 1, queue_depth: 1, call_window: 1 };
 //! let mut scheduler = Scheduler::new(1, budget, 2);
-//! scheduler.take(Input::Demand { request: 1, pending: 1 });
+//! scheduler.take(Input::Demand { request: RequestId(1), pending: 1 });
 //! scheduler.dispatch(|requests, groups| {
 //!     let (group, _) = groups.split().remove(0);
 //!     let (request, _) = requests.split().remove(0);
@@ -114,15 +116,16 @@
 //! use std::collections::VecDeque;
 //! use std::num::NonZeroU32;
 //! use hlse_core::decision::{Candidates, Pick};
+//! use hlse_core::fault::RequestId;
 //! use hlse_core::Machine;
 //! use hlse_core::machine::{Backend, run};
 //! use hlse_core::scheduler::{Batch, Budget, Input, Output, Scheduler};
 //!
 //! /// A schedule: every lent request, all its stated tokens, on the first lent group.
 //! fn all<'s>(
-//!     requests: Candidates<'s, u64>,
+//!     requests: Candidates<'s, RequestId>,
 //!     groups: Candidates<'s, u32>,
-//! ) -> Vec<(Pick<'s, u32>, Vec<(Pick<'s, u64>, NonZeroU32)>)> {
+//! ) -> Vec<(Pick<'s, u32>, Vec<(Pick<'s, RequestId>, NonZeroU32)>)> {
 //!     let Some((group, _)) = groups.split().into_iter().next() else {
 //!         return Vec::new();
 //!     };
@@ -156,7 +159,7 @@
 //!
 //! let budget = Budget { tokens: 2, requests: 1, queue_depth: 1, call_window: 1 };
 //! let mut scheduler = Scheduler::new(1, budget, 2);
-//! scheduler.take(Input::Demand { request: 1, pending: 1 });
+//! scheduler.take(Input::Demand { request: RequestId(1), pending: 1 });
 //! scheduler.dispatch(all);
 //!
 //! let mut ranks = Ranks { events: VecDeque::new(), launched: Vec::new() };
@@ -164,7 +167,7 @@
 //!
 //! // The launch consumed the stated step; nothing is lent until the model states the next one.
 //! assert_eq!(ranks.launched.len(), 1);
-//! assert_eq!(scheduler.request_in_flight(1), 0);
+//! assert_eq!(scheduler.request_in_flight(RequestId(1)), 0);
 //! assert_eq!(scheduler.runnable(), (vec![], vec![0]));
 //! assert_eq!(scheduler.refusals(), 0);
 //! ```
@@ -1775,7 +1778,7 @@ impl Scheduler {
 
 /// An answer of the step's decision: each batch's group, and the requests it computes with their
 /// tokens, every one a pick of the decision.
-type Answer<'s> = Vec<(Pick<'s, GroupId>, Vec<(Pick<'s, RequestId>, NonZeroU32)>)>;
+pub type Answer<'s> = Vec<(Pick<'s, GroupId>, Vec<(Pick<'s, RequestId>, NonZeroU32)>)>;
 
 // The step's decision. It is outside `verus!` because what makes the precondition of `apply` and
 // `check` hold is the decision's brand, and Verus erases lifetimes: `answered` turns an answer

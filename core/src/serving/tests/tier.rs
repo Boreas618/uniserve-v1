@@ -28,7 +28,7 @@ fn published_then_ended(s: &mut Serving, request: RequestId, prompt: &[Token], b
 fn a_demoted_block_maps_for_a_request_only_after_its_load() {
     let mut s = serving(2);
     let prompt = [1, 2, 3, 4, 5, 6];
-    published_then_ended(&mut s, 1, &prompt, 100);
+    published_then_ended(&mut s, RequestId(1), &prompt, 100);
 
     // The pool evicts the block to the tier: the copy is asked first, the eviction granted once
     // it is stored.
@@ -43,7 +43,7 @@ fn a_demoted_block_maps_for_a_request_only_after_its_load() {
     assert!(matches!(&out[..], [Output::Reclaim(r)] if r.block() == 100 && r.granted()));
 
     // A request of the same prefix waits for the block's load: no map, no question to the model.
-    let out = arrive(&mut s, 2, &prompt, 2);
+    let out = arrive(&mut s, RequestId(2), &prompt, 2);
     let load = out
         .into_iter()
         .find_map(|o| match o {
@@ -52,8 +52,8 @@ fn a_demoted_block_maps_for_a_request_only_after_its_load() {
             _ => None,
         })
         .expect("a load");
-    assert_eq!((load.request(), load.digests().len()), (2, 1));
-    assert_eq!(s.view(2), None);
+    assert_eq!((load.request(), load.digests().len()), (RequestId(2), 1));
+    assert_eq!(s.view(RequestId(2)), None);
 
     // Once loaded, it is admitted at the block's end, mapping the loaded block.
     s.take(load.loaded(vec![101]));
@@ -71,14 +71,14 @@ fn a_demoted_block_maps_for_a_request_only_after_its_load() {
 fn a_load_that_did_not_complete_maps_nothing() {
     let mut s = serving(2);
     let prompt = [1, 2, 3, 4, 5, 6];
-    published_then_ended(&mut s, 1, &prompt, 100);
+    published_then_ended(&mut s, RequestId(1), &prompt, 100);
     s.take(Input::Demote { block: 100 });
     if let Some(Output::Store(store)) = settled(&mut s).pop() {
         s.take(store.stored());
         let _ = settled(&mut s);
     }
 
-    let out = arrive(&mut s, 2, &prompt, 2);
+    let out = arrive(&mut s, RequestId(2), &prompt, 2);
     let load = out
         .into_iter()
         .find_map(|o| match o {
@@ -155,7 +155,7 @@ fn serving_listed_budgeted_resumes_only_at_completion_and_handles_cancel() {
     let prompt = [1, 2, 3, 4, 5, 6];
     // Trigger an initial List via Arrival::continues = true (asks pool for catalogue before admit).
     s.take(Input::Arrived(Arrival {
-        request: 1,
+        request: RequestId(1),
         prompt: prompt.to_vec(),
         seed: 0,
         stop: stop(2),
@@ -184,23 +184,23 @@ fn serving_listed_budgeted_resumes_only_at_completion_and_handles_cancel() {
     ];
     s.take_budgeted(list.listed(blocks, Vec::new()), 1);
     assert!(s.has_pending());
-    assert_eq!(s.view(1), None);
+    assert_eq!(s.view(RequestId(1)), None);
     let _ = settled(&mut s);
 
     // Step 1 more item: still 1 remaining, still not resumed.
     assert!(s.step_pending(1));
-    assert_eq!(s.view(1), None);
+    assert_eq!(s.view(RequestId(1)), None);
     let _ = settled(&mut s);
 
     // Final slice completes and resumes request 1 cleanly.
     assert!(!s.step_pending(1));
     let out = settled(&mut s);
     assert!(contains(&out, |o| matches!(o, Output::Next(_))));
-    assert!(s.view(1).is_some());
+    assert!(s.view(RequestId(1)).is_some());
 
     // Now test interleaved cancel while a second Listed is pending: no panic, no re-admit.
     s.take(Input::Arrived(Arrival {
-        request: 2,
+        request: RequestId(2),
         prompt: prompt.to_vec(),
         seed: 0,
         stop: stop(2),
@@ -231,13 +231,15 @@ fn serving_listed_budgeted_resumes_only_at_completion_and_handles_cancel() {
         1,
     );
     assert!(s.has_pending());
-    s.take(Input::Cancelled { request: 2 });
+    s.take(Input::Cancelled {
+        request: RequestId(2),
+    });
     let _ = settled(&mut s);
     while s.step_pending(1) {
         let _ = settled(&mut s);
     }
     let _ = settled(&mut s);
-    assert_eq!(s.view(2), None);
+    assert_eq!(s.view(RequestId(2)), None);
 }
 
 #[test]
@@ -245,9 +247,9 @@ fn serving_loaded_budgeted_admits_only_at_completion() {
     let mut s = serving(2);
     // Publish two blocks on group 0, store and demote both to the host tier.
     let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9];
-    let out = arrive(&mut s, 1, &prompt, 4);
+    let out = arrive(&mut s, RequestId(1), &prompt, 4);
     let _ = answer_next(&mut s, out, 9);
-    let out = decide(&mut s, &[(1, 9)]);
+    let out = decide(&mut s, &[(RequestId(1), 9)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("prompt launches");
     for output in finish(&mut s, launch, &[&[10]]) {
@@ -257,7 +259,9 @@ fn serving_loaded_budgeted_admits_only_at_completion() {
             let _ = settled(&mut s);
         }
     }
-    s.take(Input::Cancelled { request: 1 });
+    s.take(Input::Cancelled {
+        request: RequestId(1),
+    });
     let _ = settled(&mut s);
 
     for b in [201, 202] {
@@ -273,7 +277,7 @@ fn serving_loaded_budgeted_admits_only_at_completion() {
     assert_eq!(s.contexts().tier_blocks().len(), 2);
 
     // Arrival hits both tier blocks and waits for Load.
-    let out = arrive(&mut s, 2, &prompt, 4);
+    let out = arrive(&mut s, RequestId(2), &prompt, 4);
     let load = out
         .into_iter()
         .find_map(|o| match o {
@@ -282,13 +286,13 @@ fn serving_loaded_budgeted_admits_only_at_completion() {
         })
         .expect("expected Load for two tier blocks");
     assert_eq!(load.digests().len(), 2);
-    assert_eq!(s.view(2), None);
+    assert_eq!(s.view(RequestId(2)), None);
 
     // Step Input::Loaded with budget=1: first slice loads one block without admitting request 2.
     s.take_budgeted(load.loaded(vec![301, 302]), 1);
     assert!(s.has_pending());
     assert_eq!(s.contexts().shared_blocks(0).len(), 1);
-    assert_eq!(s.view(2), None);
+    assert_eq!(s.view(RequestId(2)), None);
     let _ = settled(&mut s);
 
     // Final slice loads the second block and admits request 2 with prefix 8.
@@ -296,7 +300,7 @@ fn serving_loaded_budgeted_admits_only_at_completion() {
     let out = settled(&mut s);
     assert_eq!(s.contexts().shared_blocks(0).len(), 2);
     assert!(contains(&out, |o| matches!(o, Output::Next(_))));
-    assert_eq!(s.view(2).map(|v| v.computed), Some(8));
+    assert_eq!(s.view(RequestId(2)).map(|v| v.computed), Some(8));
 }
 
 #[test]
