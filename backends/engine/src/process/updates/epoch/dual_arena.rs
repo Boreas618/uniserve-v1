@@ -754,14 +754,19 @@ pub(crate) fn expand_arena(
     let freed_segs = cur_donor_segs.saturating_sub(keep_donor_segs);
     if freed_segs > 0 && ro_convert_via_release {
         // Full-pool `RwToRo` conversion: shrink `kv_rw`, release idle `Mutable` (`column = 3`)
-        // tail segments back to GPU quota, then grow/grant/map real `Immutable` (`column = 0`)
-        // segments for `kv_ro` so `BufferPool::mapped[(client, kv_ro)]` stays exact.
+        // tail segments back to GPU quota, then create/grant/map real `Immutable` (`column = 0`)
+        // segments for `kv_ro` directly via `create_segments` (not `grow_segments`, whose
+        // `DualShell::table_targets` caps `ro_target` at `total - rw_warm_segments` whenever
+        // `rw_warm_segments` covers most of a tight pool) so `BufferPool::mapped[(client, kv_ro)]`
+        // grows cleanly and stays exact.
+        let ro_before_owned = ro_reclaim_info.map_or(ro_units / seg_units, |info| info.owned);
         let _ = send_resize(
             donor,
             keep_donor_segs
                 .saturating_mul(seg_units)
                 .saturating_sub(donor_reserved),
         )?;
+        let mut released_rw_segs = 0u32;
         if let Some(rw_info) = binding.dual_layout(&groups, rw_num)? {
             let keep_rw_owned = rw_info.safe_keep_owned(keep_donor_segs, keep_donor_segs);
             if keep_rw_owned < rw_info.owned {
@@ -771,10 +776,29 @@ pub(crate) fn expand_arena(
                     keep_rw_owned,
                     keep_donor_segs,
                 )?;
+                released_rw_segs = rw_info.owned.saturating_sub(keep_rw_owned);
+                let _ = binding.set_dual_rw_demand(&groups, rw_num, keep_rw_owned);
                 binding.place_peers(head, Some(&groups))?;
             }
         }
-        if let Some(tables) = binding.grow_segments(&groups, ro_num, Some(freed_segs))? {
+        let target_ro_owned = ro_before_owned.saturating_add(released_rw_segs.max(freed_segs));
+        let created_tables = match binding.create_segments(&groups, ro_num, Some(target_ro_owned)) {
+            Ok(tables) => Some(tables),
+            Err(error)
+                if is_quota_refusal(&error)
+                    && target_ro_owned > ro_before_owned.saturating_add(1) =>
+            {
+                let one = ro_before_owned.saturating_add(1);
+                match binding.create_segments(&groups, ro_num, Some(one)) {
+                    Ok(tables) => Some(tables),
+                    Err(single_err) if is_quota_refusal(&single_err) => None,
+                    Err(single_err) => return Err(single_err.into()),
+                }
+            }
+            Err(error) if is_quota_refusal(&error) => None,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(tables) = created_tables {
             binding.place_peers(head, Some(&groups))?;
             if let Some(ro_index) = ro_idx {
                 let mut blocked = BTreeSet::new();
@@ -810,7 +834,8 @@ pub(crate) fn expand_arena(
         tracing::info!(
             target,
             donor,
-            converted_segs = freed_segs,
+            freed_segs,
+            converted_segs = (new_ro / seg_units).saturating_sub(ro_units / seg_units),
             reached,
             new_ro,
             new_rw,
@@ -2460,5 +2485,350 @@ mod tests {
         ));
         drop(tx);
         assert_eq!(sched.join().unwrap(), vec![31, 63]);
+    }
+
+    /// Full-pool `RwToRo` conversion (`ro_convert_via_release`) must shrink idle `kv_rw`, release
+    /// its tail `Mutable` segments, sync `rw_demand`, and call `create_segments` directly for
+    /// `kv_ro` (bypassing `grow_segments` / `FittingSegments`, whose `DualShell::table_targets`
+    /// caps `ro_target` at `total - rw_warm_segments` on tight pools), falling back once to
+    /// `ro_before + 1` on a multi-segment `Quota` refusal.
+    #[test]
+    fn rw_to_ro_conversion_creates_immutable_segments_past_warm_floor_and_falls_back_on_quota() {
+        use crate::scheduler::TailState;
+        use crate::storage::exclusive::CacheSegment;
+        use crate::storage::pool::info::CacheTable;
+
+        const SEG_UNITS: u32 = 16;
+        const UNIT_BYTES: u64 = 4096;
+        const MAX_SEGS: u32 = 12;
+        const G0: GroupId = GroupId(0);
+
+        let server = StorageServer::start();
+        let open = Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv-rw-conv".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv-rw-conv".to_owned(),
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 1,
+                    units: MAX_SEGS * SEG_UNITS - 1,
+                    limit: MAX_SEGS * SEG_UNITS,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv-ro-conv".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv-ro-conv".to_owned(),
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 1,
+                    units: MAX_SEGS * SEG_UNITS - 1,
+                    limit: MAX_SEGS * SEG_UNITS,
+                    segments: vec![(
+                        storage::Segment {
+                            epoch: 1,
+                            ordinal: 0,
+                        },
+                        0,
+                        SEG_UNITS,
+                    )],
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 4,
+                    limit: 5,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![runtime::Group {
+                id: G0,
+                memory: "m0".to_owned(),
+                slots: 2,
+                regions: vec![vec![0, 1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![G0]],
+        };
+
+        let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
+            .expect("head");
+        let _pairs = head.open(open).expect("open conv");
+        let (_, opened) = head.session().expect("session");
+        let rw_num = opened.regions[0].0;
+        let ro_num = opened.regions[1].0;
+
+        // Steady-state full tight pool (`12/12` segments): `kv_ro` starts at 1 segment and
+        // `kv_rw` starts at 11 segments (matching `rw_warm_segments = 11`).
+        let rw_mapped = Arc::new(AtomicU32::new(11));
+        let rw_owned = Arc::new(AtomicU32::new(11));
+        let ro_mapped = Arc::new(AtomicU32::new(1));
+        let ro_owned = Arc::new(AtomicU32::new(1));
+        let fail_ro_target = Arc::new(AtomicU32::new(0));
+        let released_targets = Arc::new(Mutex::new(Vec::<(u8, u32)>::new()));
+        let rw_demands = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let created_ro_targets = Arc::new(Mutex::new(Vec::<Option<u32>>::new()));
+
+        let rw_mapped_bg = Arc::clone(&rw_mapped);
+        let rw_owned_bg = Arc::clone(&rw_owned);
+        let ro_mapped_bg = Arc::clone(&ro_mapped);
+        let ro_owned_bg = Arc::clone(&ro_owned);
+        let fail_ro_target_bg = Arc::clone(&fail_ro_target);
+        let released_targets_bg = Arc::clone(&released_targets);
+        let rw_demands_bg = Arc::clone(&rw_demands);
+        let created_ro_targets_bg = Arc::clone(&created_ro_targets);
+
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let response = match &operation {
+                            DataOperation::DualPoolUnits { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::DualPool(Some((
+                                    ro_mapped_bg.load(Ordering::Acquire) * SEG_UNITS,
+                                    rw_mapped_bg.load(Ordering::Acquire) * SEG_UNITS,
+                                    0,
+                                    SEG_UNITS,
+                                ))),
+                            },
+                            DataOperation::DualLayout { region, .. } => {
+                                let (mapped, peer_mapped, owned, peer_region) = if *region == rw_num
+                                {
+                                    (
+                                        rw_mapped_bg.load(Ordering::Acquire),
+                                        ro_mapped_bg.load(Ordering::Acquire),
+                                        rw_owned_bg.load(Ordering::Acquire),
+                                        ro_num,
+                                    )
+                                } else {
+                                    (
+                                        ro_mapped_bg.load(Ordering::Acquire),
+                                        rw_mapped_bg.load(Ordering::Acquire),
+                                        ro_owned_bg.load(Ordering::Acquire),
+                                        rw_num,
+                                    )
+                                };
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::DualLayout(Some(DualLayout {
+                                        peer_region,
+                                        mapped,
+                                        peer_mapped,
+                                        peer_borrowed: 0,
+                                        peer_borrowed_floor: 0,
+                                        parked_owned: 0,
+                                        peer_parked_owned: 0,
+                                        borrowed_tail: 0,
+                                        owned,
+                                        seg_units: SEG_UNITS,
+                                    })),
+                                }
+                            }
+                            DataOperation::ReleaseSegments { region, from, .. } => {
+                                released_targets_bg.lock().unwrap().push((*region, *from));
+                                if *region == rw_num {
+                                    rw_owned_bg.store(*from, Ordering::Release);
+                                    rw_mapped_bg.store(*from, Ordering::Release);
+                                }
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Devices(vec![0]),
+                                }
+                            }
+                            DataOperation::SetDualRwDemand {
+                                demand_segments, ..
+                            } => {
+                                rw_demands_bg.lock().unwrap().push(*demand_segments);
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Unit,
+                                }
+                            }
+                            DataOperation::FittingSegments { region, .. } => {
+                                panic!(
+                                    "ro_convert_via_release must not depend on FittingSegments \
+                                     (region={region}), which caps ro_target at total - rw_warm"
+                                );
+                            }
+                            DataOperation::CreateSegments { region, to, .. } => {
+                                assert_eq!(*region, ro_num);
+                                created_ro_targets_bg.lock().unwrap().push(*to);
+                                let refuse = fail_ro_target_bg.load(Ordering::Acquire);
+                                if refuse > 0 && *to == Some(refuse) {
+                                    MainProcessResponse::Error {
+                                        error: MainProcessResponseError {
+                                            message: "Quota exhausted for multi-segment batch"
+                                                .to_owned(),
+                                            code: None,
+                                            fatal: false,
+                                            phase: None,
+                                            route: None,
+                                        },
+                                        requests: Vec::new(),
+                                        ended: 0,
+                                    }
+                                } else {
+                                    let next = if let Some(target) = *to {
+                                        let room = MAX_SEGS.saturating_sub(
+                                            ro_owned_bg.load(Ordering::Acquire)
+                                                + rw_owned_bg.load(Ordering::Acquire),
+                                        );
+                                        let cur = ro_owned_bg.load(Ordering::Acquire);
+                                        let next = target.min(cur + room);
+                                        ro_owned_bg.store(next, Ordering::Release);
+                                        ro_mapped_bg.store(next, Ordering::Release);
+                                        next
+                                    } else {
+                                        ro_owned_bg.load(Ordering::Acquire)
+                                    };
+                                    let table = CacheTable {
+                                        segments: (0..next)
+                                            .map(|ordinal| CacheSegment {
+                                                epoch: 1,
+                                                ordinal,
+                                                units: SEG_UNITS,
+                                            })
+                                            .collect(),
+                                        held: next,
+                                    };
+                                    MainProcessResponse::Operated {
+                                        reply: OperatedReply::Tables(vec![Some(table)]),
+                                    }
+                                }
+                            }
+                            DataOperation::Places { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::Places(Vec::new()),
+                            },
+                            other => panic!("unexpected peer op: {other:?}"),
+                        };
+                        channel
+                            .deliver(&FromPeer { id, response })
+                            .expect("deliver reply");
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer req: {other:?}"),
+                }
+            }
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let config = testkit::serving::launch().engine_config;
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![G0], Arc::clone(&remote))],
+        );
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let resized = Arc::new(Mutex::new(Vec::<(u8, u32)>::new()));
+        let resized_bg = Arc::clone(&resized);
+        let scheduler_thread = std::thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    Message::InspectTail(_, _, reply) => {
+                        // Donor `kv_rw` is idle (`running_reach == 0`), so any non-preemptive
+                        // tail shrink succeeds immediately.
+                        let _ = reply.send(TailState {
+                            reach: 0,
+                            running_reach: 0,
+                            past_unowned: 0,
+                            past_running: 0,
+                            tail_by_class: Vec::new(),
+                            hosted_by_class: Vec::new(),
+                            resident_by_class: Vec::new(),
+                            pending_demand: 0,
+                        });
+                    }
+                    Message::Resize(region, units, reply) => {
+                        resized_bg.lock().unwrap().push((region, units));
+                        let _ = reply.send(units);
+                    }
+                    Message::CancelExpand {
+                        target,
+                        donor_pinned,
+                        ..
+                    } => panic!(
+                        "unexpected CancelExpand(target={target}, donor_pinned={donor_pinned})"
+                    ),
+                    _ => {}
+                }
+            }
+        });
+
+        // Case 1: convert 2 idle `kv_rw` segments into real `kv_ro` segments (`1 -> 3`, `11 -> 9`).
+        expand_arena(&tx, &head, &binding, false, ro_num, rw_num, 2 * SEG_UNITS).unwrap();
+        assert_eq!(ro_owned.load(Ordering::Acquire), 3);
+        assert_eq!(rw_owned.load(Ordering::Acquire), 9);
+        assert_eq!(*released_targets.lock().unwrap(), vec![(rw_num, 9)]);
+        assert_eq!(*rw_demands.lock().unwrap(), vec![9]);
+        assert_eq!(*created_ro_targets.lock().unwrap(), vec![Some(3)]);
+        assert!(
+            resized
+                .lock()
+                .unwrap()
+                .contains(&(ro_num, 3 * SEG_UNITS - 1)),
+            "kv_ro must resize to 3 real segments: {:?}",
+            *resized.lock().unwrap()
+        );
+
+        // Case 2: multi-segment `CreateSegments(Some(5))` hits `Quota` refusal -> falls back once
+        // to `ro_before + 1 = Some(4)` and grows `kv_ro` cleanly to 4 segments.
+        fail_ro_target.store(5, Ordering::Release);
+        expand_arena(&tx, &head, &binding, false, ro_num, rw_num, 2 * SEG_UNITS).unwrap();
+        assert_eq!(ro_owned.load(Ordering::Acquire), 4);
+        assert_eq!(rw_owned.load(Ordering::Acquire), 7);
+        assert_eq!(
+            *created_ro_targets.lock().unwrap(),
+            vec![Some(3), Some(5), Some(4)]
+        );
+        assert!(
+            resized
+                .lock()
+                .unwrap()
+                .contains(&(ro_num, 4 * SEG_UNITS - 1)),
+            "single-segment quota fallback must resize kv_ro to 4 segments: {:?}",
+            *resized.lock().unwrap()
+        );
+
+        drop(tx);
+        scheduler_thread.join().unwrap();
+        remote.close();
+        peer_thread.join().unwrap();
     }
 }

@@ -1444,6 +1444,19 @@ impl Scheduler {
         self.groups.iter().map(|group| group.submitted).sum()
     }
 
+    /// Earliest instant when any ready request in [`Requests::passed_over`] crosses
+    /// `starvation_timeout` (`None` when `starvation_timeout` is unset or zero, or when no ready
+    /// request is currently passed over).
+    fn starvation_due(&self) -> Option<Instant> {
+        let timeout = self
+            .policy
+            .config
+            .starvation_timeout
+            .filter(|duration| !duration.is_zero())?;
+        let earliest = self.requests.passed_over.values().copied().min()?;
+        Some(earliest + timeout + std::time::Duration::from_nanos(1))
+    }
+
     /// Until when the loop may block after a step that formed no batch (`None` sleeps strictly
     /// event-driven until inbox, doorbell, or prompt-hashing activity arrives).
     fn next_deadline(&self) -> Option<Instant> {
@@ -1451,6 +1464,7 @@ impl Scheduler {
         let clock_now = self.clock.now();
         [
             Some(self.stats_due()),
+            self.starvation_due(),
             self.drain_due(),
             self.bounds_due(),
             self.withheld_due(),
