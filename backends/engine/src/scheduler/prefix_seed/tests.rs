@@ -787,6 +787,97 @@ fn failed_seed_import_detaches_seed_owner_and_reports_zero_committed() {
     assert_eq!(target.groups[0].held, held_before);
 }
 
+/// Regression for P1 (`Scheduler::attach_failed` on `ImportPhase::Seed`): when `BufferPool`
+/// refuses or reports `Shortage` on a seed helper owner's `Request::Attach`, `attach_failed` must
+/// remove the `Seed` entry from `handoff.imports`, unwind `groups[home].held` without submitting a
+/// doomed `Detach`, ignore the pipelined `Request::Import` `Cause::Owner` refusal, and complete
+/// `Message::SeedSharedPrefixes` cleanly instead of hanging.
+#[test]
+fn failed_seed_attach_unwinds_held_and_completes_seed_without_detach() {
+    let (mut target, mut target_pool, target_stamped) =
+        hybrid_scheduler(2, 20, 0x22, 0xAA, 2, false, true);
+    finish_initial_list(&mut target, &mut target_pool, Vec::new());
+    let held_before = target.groups[0].held;
+
+    let pinned = PinnedSharedPrefix {
+        pred_session: 10,
+        pred_owner: OwnerId(99),
+        pred_lend_root: [0xFF; 32],
+        pred_numerics: Numerics(Key([0xAA; 32])),
+        block_size: 4,
+        contexts: vec![0, 1, 2],
+        overwritten: vec![1],
+        decls: target.serving.contexts().decls().to_vec(),
+        prompt_prefix: (0..13).collect(),
+        isolation_key: None,
+        adapter: 0,
+        blocks: 3,
+        tables: vec![(0, 0, 3), (1, 3, 1), (2, 0, 3)],
+        covered_owners: Vec::new(),
+    };
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    target.apply(Message::SeedSharedPrefixes(vec![pinned], tx));
+    target.step();
+    let reqs = drain_requests(&mut target_pool);
+    let mut seed_owner = None;
+    for (id, req) in reqs {
+        match req {
+            PoolRequest::Attach { owner, .. } => {
+                seed_owner = Some(owner);
+                push_completion(
+                    &mut target_pool,
+                    id,
+                    Completion::Shortage {
+                        owner: Some(owner),
+                        rollback_pages: Vec::new(),
+                    },
+                );
+            }
+            PoolRequest::Import { .. } => {
+                push_completion(
+                    &mut target_pool,
+                    id,
+                    Completion::Refused {
+                        cause: storage::runtime::Cause::Owner,
+                    },
+                );
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+    let seed_owner = seed_owner.expect("seed_owner Attach submitted");
+    target.step();
+
+    let summary = rx
+        .try_recv()
+        .expect("SeedSharedPrefixes must complete immediately after Seed Attach failure");
+    assert_eq!(summary.prefixes, 0);
+    assert_eq!(summary.committed_blocks, 0);
+    assert!(
+        target.handoff.imports.is_empty(),
+        "failed Seed Attach must remove Seed entry from handoff.imports"
+    );
+    assert_eq!(
+        target.groups[0].held, held_before,
+        "failed Seed Attach must unwind groups[0].held immediately"
+    );
+    let follow_up_stamped = take_stamped(&target_stamped);
+    assert!(
+        !follow_up_stamped
+            .iter()
+            .any(|req| matches!(req, PoolRequest::Detach { owner, .. } if *owner == seed_owner)),
+        "failed Seed Attach must never submit a doomed Detach: {follow_up_stamped:?}"
+    );
+    let follow_up_pool = drain_requests(&mut target_pool);
+    assert!(
+        !follow_up_pool.iter().any(
+            |(_, req)| matches!(req, PoolRequest::Detach { owner, .. } if *owner == seed_owner)
+        ),
+        "failed Seed Attach must never submit a doomed Detach: {follow_up_pool:?}"
+    );
+}
+
 /// Same-layout (`pred_lend_root == target_lend_root`), mismatched `Numerics`, and
 /// `prefix_caching == false` must all be cleanly skipped with zero pool requests submitted.
 #[test]

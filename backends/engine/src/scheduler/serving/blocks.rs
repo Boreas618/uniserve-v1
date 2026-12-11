@@ -1785,7 +1785,10 @@ impl Scheduler {
     ///   session-scoped `imported_sources` deduplication can land the import without waiting on
     ///   nominal full size.
     pub(in crate::scheduler) fn submit_roomed_imports(&mut self) {
-        if !self.serving.has_pending_imports() && !self.handoff.has_pending_transfers() {
+        if !self.serving.has_pending_imports()
+            && !self.handoff.has_pending_transfers()
+            && !self.handoff.has_waiting_move_slots()
+        {
             return;
         }
         let now = self.clock.now();
@@ -1823,12 +1826,25 @@ impl Scheduler {
                 }
             }
         }
-        let mut expired: Vec<(RequestId, OwnerId, bool)> =
+        let mut expired: Vec<(RequestId, OwnerId, bool, bool)> =
             if let Some(lease) = self.policy.config.lease {
                 self.handoff
                     .imports
                     .iter()
                     .filter_map(|(&owner, pending)| {
+                        if let ImportPhase::Moving {
+                            migrate,
+                            stage: MoveStage::WaitingSlot { began },
+                            ..
+                        } = &pending.phase
+                        {
+                            return (now.saturating_duration_since(*began) >= lease).then_some((
+                                migrate.request(),
+                                owner,
+                                true,
+                                true,
+                            ));
+                        }
                         let transfer = pending.transfer()?;
                         let req_id = pending.transfer_request_id()?;
                         let is_move = matches!(pending.phase, ImportPhase::Moving { .. });
@@ -1838,15 +1854,41 @@ impl Scheduler {
                             !self.serving.is_import_submitted(req_id)
                         };
                         (unsubmitted && now.saturating_duration_since(transfer.began) >= lease)
-                            .then_some((req_id, owner, is_move))
+                            .then_some((req_id, owner, is_move, false))
                     })
                     .collect()
             } else {
                 Vec::new()
             };
-        expired.sort_unstable_by_key(|&(req_id, _, _)| req_id);
-        for (req_id, owner, is_move) in expired {
-            if is_move {
+        expired.sort_unstable_by_key(|&(req_id, _, _, _)| req_id);
+        for (req_id, owner, is_move, waiting_slot) in expired {
+            if is_move && waiting_slot {
+                if let Some(waited_ms) =
+                    self.handoff
+                        .imports
+                        .get(&owner)
+                        .and_then(|entry| match &entry.phase {
+                            ImportPhase::Moving {
+                                stage: MoveStage::WaitingSlot { began },
+                                ..
+                            } => Some(now.saturating_duration_since(*began).as_millis() as u64),
+                            _ => None,
+                        })
+                {
+                    tracing::warn!(
+                        request = %req_id,
+                        waited_ms,
+                        "a group move waited past the lend lease for a free target slot: \
+                         the request ends"
+                    );
+                    self.fail_group_move(
+                        owner,
+                        "the buffer pool had no free slot to copy the request's positions to \
+                         another group within the lend lease"
+                            .to_owned(),
+                    );
+                }
+            } else if is_move {
                 if let Some(waited_ms) = self
                     .handoff
                     .imports
@@ -1893,9 +1935,9 @@ impl Scheduler {
         }
         if dropped_handoff && !self.serving.has_pending_imports() {
             self.admit();
-            if !self.handoff.has_pending_transfers() {
-                return;
-            }
+        }
+        if !self.serving.has_pending_imports() && !self.handoff.has_pending_transfers() {
+            return;
         }
 
         let mut in_flight = self.in_flight_import_needs();
@@ -2601,9 +2643,10 @@ impl Scheduler {
         )));
     }
 
-    /// A move's old owner `from` was lent: switches ownership to the new owner on the target
-    /// group, holds `from` in `exec.detaching` until the import reaches a final outcome, and
-    /// enters the shared room-gated [`ImportTransfer`] path.
+    /// A move's old owner `from` was lent: holds `from` in `exec.detaching` until the import
+    /// reaches a final outcome, adopts any completed intra-group follower on the target group, or
+    /// parks in `MoveStage::WaitingSlot` if the target group currently has no free mapped slot,
+    /// and enters the shared room-gated [`ImportTransfer`] path once attached.
     pub(super) fn move_lent(&mut self, from: OwnerId) {
         let found = self
             .handoff
@@ -2611,39 +2654,15 @@ impl Scheduler {
             .get(&from)
             .and_then(|entry| match &entry.phase {
                 ImportPhase::Moving {
-                    migrate,
                     from_home,
-                    tables,
                     stage: MoveStage::Lending,
                     ..
                 } if entry.lender == Some((self.handoff.session, from)) => {
-                    Some((entry.home, *from_home, tables.clone(), migrate.request()))
+                    Some((entry.home, *from_home))
                 }
                 _ => None,
             });
-        let Some((to, from_home, tables, request)) = found else {
-            return;
-        };
-        let Some(&transport) = self.handoff.transports.first() else {
-            self.pair.lent(from);
-            tracing::warn!(
-                %request,
-                "the Storage Server states no transport: cross-group move failed"
-            );
-            self.fail_group_move(
-                from,
-                "the buffer pool states no transport to copy the request's positions to another \
-                 group"
-                    .to_owned(),
-            );
-            return;
-        };
-        let Some(to_group) = self.groups.get(to).map(|group| group.id()) else {
-            self.pair.lent(from);
-            self.fail_group_move(
-                from,
-                "the target worker group is no longer available for cross-group move".to_owned(),
-            );
+        let Some((to, from_home)) = found else {
             return;
         };
 
@@ -2668,9 +2687,68 @@ impl Scheduler {
                 }
             });
 
-        let Some(mut moving_entry) = self.handoff.imports.remove(&from) else {
+        let Some(moving_entry) = self.handoff.imports.remove(&from) else {
             return;
         };
+        let began = self.clock.now();
+        self.start_move_import(from, moving_entry, adopted_follower, began);
+    }
+
+    /// Attaches a target-group owner (or adopts `adopted_follower`) for a lent intra-engine move
+    /// and transitions it into `MoveStage::Importing`, or parks it in `MoveStage::WaitingSlot`
+    /// without overbooking `groups[to].mapped_slots` when no target slot is free yet.
+    fn start_move_import(
+        &mut self,
+        from: OwnerId,
+        mut moving_entry: PendingImport,
+        adopted_follower: Option<PendingImport>,
+        began: Instant,
+    ) {
+        let to = moving_entry.home;
+        let ImportPhase::Moving {
+            migrate, tables, ..
+        } = &moving_entry.phase
+        else {
+            self.handoff.imports.insert(from, moving_entry);
+            return;
+        };
+        let request = migrate.request();
+        let tables = tables.clone();
+
+        let Some(&transport) = self.handoff.transports.first() else {
+            self.handoff.imports.insert(from, moving_entry);
+            tracing::warn!(
+                %request,
+                "the Storage Server states no transport: cross-group move failed"
+            );
+            self.fail_group_move(
+                from,
+                "the buffer pool states no transport to copy the request's positions to another \
+                 group"
+                    .to_owned(),
+            );
+            return;
+        };
+        let Some(to_group) = self.groups.get(to).map(|group| group.id()) else {
+            self.handoff.imports.insert(from, moving_entry);
+            self.fail_group_move(
+                from,
+                "the target worker group is no longer available for cross-group move".to_owned(),
+            );
+            return;
+        };
+
+        if adopted_follower.is_none() && self.groups[to].held >= self.groups[to].mapped_slots {
+            if let ImportPhase::Moving { stage, .. } = &mut moving_entry.phase {
+                *stage = MoveStage::WaitingSlot { began };
+            }
+            self.handoff.imports.insert(from, moving_entry);
+            // Abandon speculative streaming followers on `to` so they detach and wake this move
+            // promptly via `unhold` -> `flush_waiting_move_slots`.
+            self.abandon_followers_on_group(to);
+            return;
+        }
+
         let (owner, mut move_tables) = if let Some(follower) = adopted_follower {
             let mut trimmed = Vec::new();
             for &(class, at, count) in &tables {
@@ -2694,7 +2772,7 @@ impl Scheduler {
         } else {
             // Allocate `new_owner` strictly right before submitting `Request::Attach` so the
             // buffer pool sees strictly monotonic owner IDs even when another request attached
-            // while `Request::Lend` was in flight.
+            // while `Request::Lend` was in flight or waiting for a slot.
             let new_owner = self.alloc_owner();
             self.groups[to].held += 1;
             self.pair.submit(runtime::Request::Attach {
@@ -2735,7 +2813,7 @@ impl Scheduler {
         {
             *stage = MoveStage::Importing(ImportTransfer {
                 request: import_req,
-                began: self.clock.now(),
+                began,
                 submitted_at: None,
                 shortage_wait: false,
                 needs,
@@ -2743,6 +2821,40 @@ impl Scheduler {
             });
         }
         self.submit_roomed_imports();
+    }
+
+    /// Advances intra-engine group migrations parked in `MoveStage::WaitingSlot` (oldest first)
+    /// once their target group frees or maps a slot row (`held < mapped_slots`).
+    pub(in crate::scheduler) fn flush_waiting_move_slots(&mut self) {
+        let mut waiting: Vec<(Instant, OwnerId, usize)> = self
+            .handoff
+            .imports
+            .iter()
+            .filter_map(|(&owner, entry)| match &entry.phase {
+                ImportPhase::Moving {
+                    stage: MoveStage::WaitingSlot { began },
+                    ..
+                } => Some((*began, owner, entry.home)),
+                _ => None,
+            })
+            .collect();
+        if waiting.is_empty() {
+            return;
+        }
+        waiting.sort_unstable_by_key(|&(began, owner, _)| (began, owner.0));
+        for (began, from, to) in waiting {
+            if self
+                .groups
+                .get(to)
+                .is_none_or(|group| group.held >= group.mapped_slots)
+            {
+                continue;
+            }
+            let Some(moving_entry) = self.handoff.imports.remove(&from) else {
+                continue;
+            };
+            self.start_move_import(from, moving_entry, None, began);
+        }
     }
 
     /// A move's import on `owner` landed: releases the old owner's source-group slot, registers
@@ -2819,8 +2931,8 @@ impl Scheduler {
     }
 
     /// Single reclamation entry point for all active request-owned imports in `HandoffState::imports`
-    /// (`Adopting`, `Handoff`, and `Moving` across `Lending`, `Importing`, and `Committing`),
-    /// called from [`Scheduler::forget`].
+    /// (`Adopting`, `Handoff`, `Returning { token: Some(_) }`, and `Moving` across `Lending`,
+    /// `WaitingSlot`, `Importing`, and `Committing`), called from [`Scheduler::forget`].
     ///
     /// Returns `(dropped_handoff, dropped_active_transfer)` so `forget` can wake shortage-waiting
     /// transfers or admit waiting requests once pending handoff imports clear.
@@ -2836,12 +2948,13 @@ impl Scheduler {
                         entry.phase,
                         ImportPhase::Adopting { .. }
                             | ImportPhase::Handoff { .. }
+                            | ImportPhase::Returning { token: Some(_) }
                             | ImportPhase::Moving { .. }
                     )
                 })
             })
             .or_else(|| owner.and_then(|o| self.handoff.move_owner_matching(o)))
-            .or_else(|| self.handoff.move_owner_for_request(id));
+            .or_else(|| self.handoff.request_import_owner(id));
         let Some(key_owner) = key_owner else {
             return (false, false);
         };
@@ -2849,7 +2962,7 @@ impl Scheduler {
             return (false, false);
         };
         match pending.phase {
-            ImportPhase::Adopting { .. } => {
+            ImportPhase::Adopting { .. } | ImportPhase::Returning { token: Some(_) } => {
                 self.handoff.adopted.remove(&key_owner);
                 self.handoff.adoptions_done.remove(&key_owner);
                 self.handoff.in_place.remove(&key_owner);
@@ -2865,6 +2978,21 @@ impl Scheduler {
                 MoveStage::Lending => {
                     // `from` is still `entry.owner`, so `forget` detaches it cleanly and no
                     // target-group slot or committing prefix key was ever claimed.
+                    (false, false)
+                }
+                MoveStage::WaitingSlot { .. } => {
+                    // `from` is already lent and tracked in `exec.detaching` on `from_home`, and
+                    // remains `entry.owner` while `forget` runs: `forget` submits the single
+                    // `Request::Detach { owner: from }` when `entry` exists (`owner == Some(from)`).
+                    // Detach here only if no live entry was passed to `cleanup_request_import`.
+                    if let Some((_, from)) = pending.lender
+                        && owner != Some(from)
+                    {
+                        self.pair.submit(runtime::Request::Detach {
+                            owner: from,
+                            after: Vec::new(),
+                        });
+                    }
                     (false, false)
                 }
                 MoveStage::Importing(transfer) => {

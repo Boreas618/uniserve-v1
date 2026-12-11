@@ -164,6 +164,20 @@ impl RequestRegistry {
         }
     }
 
+    /// Clears `owner` from request `id` if it is currently bound to `owner` (for example after an
+    /// `Attach` refusal/shortage where the buffer pool never created the owner), keeping
+    /// `owner_to_request` synced so `forget` never emits a doomed `Detach`.
+    pub(super) fn clear_owner(&mut self, id: RequestId, owner: OwnerId) {
+        if let Some(entry) = self.cache.get_mut(&id)
+            && entry.owner.is_some_and(|(current, _)| current == owner)
+        {
+            entry.owner = None;
+        }
+        if self.owner_to_request.get(&owner) == Some(&id) {
+            self.owner_to_request.remove(&owner);
+        }
+    }
+
     /// Removes request `id` from the execution cache, keeping `owner_to_request` in sync.
     pub(super) fn remove(&mut self, id: RequestId) -> Option<Entry> {
         let entry = self.cache.remove(&id)?;

@@ -1535,6 +1535,9 @@ impl Scheduler {
                     );
                 }
             }
+            if self.handoff.has_waiting_move_slots() {
+                self.flush_waiting_move_slots();
+            }
             if !self.handoff.pending_returns.is_empty() {
                 self.flush_pending_returns();
             }
@@ -1662,6 +1665,12 @@ impl Scheduler {
                         owner: *owner,
                     });
                 }
+            }
+            (
+                runtime::Request::Attach { owner, group },
+                completion @ (Completion::Shortage { .. } | Completion::Refused { .. }),
+            ) => {
+                self.attach_failed(*owner, *group, &completion);
             }
             (runtime::Request::Owners, completion) => self.owners_answered(completion),
             // A take of a continuation's in-place adoption of its lent blocks.
@@ -1990,6 +1999,8 @@ impl Scheduler {
                             {
                                 tracing::warn!(
                                     request = %token.request(),
+                                    owner = owner.0,
+                                    ?completion,
                                     "the import of a lend failed: the request computes its \
                                      prompt here"
                                 );
@@ -2035,6 +2046,11 @@ impl Scheduler {
                             self.import_short(*owner, !rollback_pages.is_empty());
                         }
                         Completion::Failed | Completion::Refused { .. } => {
+                            tracing::warn!(
+                                owner = owner.0,
+                                ?completion,
+                                "cross-group move import did not succeed"
+                            );
                             self.move_failed(*owner);
                         }
                         _ => {}
@@ -2052,12 +2068,17 @@ impl Scheduler {
             }
             (
                 runtime::Request::Lend { owner, .. },
-                Completion::Failed | Completion::Refused { .. },
+                completion @ (Completion::Failed | Completion::Refused { .. }),
             ) if !self.handoff.lending.contains_key(owner) => {
+                tracing::warn!(
+                    owner = owner.0,
+                    ?completion,
+                    "cross-group move lend did not succeed"
+                );
                 // A move whose lend failed leaves the request on its old owner; refuse and detach
                 // it cleanly without touching the target group.
                 if !self.move_failed(*owner) {
-                    tracing::warn!(?request, "the buffer pool refused a request");
+                    tracing::warn!(?request, ?completion, "the buffer pool refused a request");
                 }
             }
             (runtime::Request::Evict { keys: asked }, Completion::Evicted { keys }) => {
@@ -2347,6 +2368,110 @@ impl Scheduler {
         group: GroupId,
     ) {
         self.requests.set_owner(id, owner, group);
+    }
+
+    /// Clears `owner` from request `id` if still attached to it (after a failed `Attach`), so
+    /// `forget` decrements `held` directly without submitting a doomed `Detach`.
+    pub(in crate::scheduler) fn clear_entry_owner(&mut self, id: RequestId, owner: OwnerId) {
+        self.requests.clear_owner(id, owner);
+    }
+
+    /// Handles a `Completion::Shortage` or `Completion::Refused` answer to `Request::Attach`:
+    /// `BufferPool` did not register `owner` or claim a slot row on `group`, so the scheduler must
+    /// unwind its optimistic `held` increment and fail any dependent move or request cleanly
+    /// without submitting a doomed `Request::Detach { owner }`.
+    fn attach_failed(&mut self, owner: OwnerId, group: GroupId, completion: &Completion) {
+        tracing::warn!(
+            owner = owner.0,
+            group = group.0,
+            ?completion,
+            "the buffer pool did not attach an owner"
+        );
+        let home = self.group_index(group);
+        if let Some(pending) = self.handoff.imports.remove(&owner) {
+            match pending.phase {
+                ImportPhase::Moving { ref migrate, .. } => {
+                    let id = migrate.request();
+                    self.handoff.imports.insert(owner, pending);
+                    self.clear_entry_owner(id, owner);
+                    self.fail_group_move(
+                        owner,
+                        format!(
+                            "the buffer pool could not attach the request to group {}: {completion:?}",
+                            group.0
+                        ),
+                    );
+                }
+                ImportPhase::Following { .. } => {
+                    self.unhold(home);
+                    self.finish_precopy_if_ready();
+                }
+                ImportPhase::Seed { .. } => {
+                    self.unhold(home);
+                    self.advance_prefix_seed_after_attach_failure();
+                }
+                ImportPhase::Returning { token: None } => {
+                    self.unhold(home);
+                }
+                ImportPhase::Adopting { token, .. }
+                | ImportPhase::Returning { token: Some(token) } => {
+                    self.handoff.adopted.remove(&owner);
+                    self.handoff.adoptions_done.remove(&owner);
+                    self.handoff.in_place.remove(&owner);
+                    let id = token.request();
+                    self.clear_entry_owner(id, owner);
+                    self.refuse(
+                        id,
+                        format!(
+                            "the buffer pool could not attach the request to group {}: {completion:?}",
+                            group.0
+                        ),
+                    );
+                    self.take(token.failed());
+                    self.perform();
+                    if !self.serving.has_pending_imports() {
+                        self.admit();
+                    }
+                }
+                ImportPhase::Handoff { token, transfer } => {
+                    let dropped_transfer = transfer.submitted_at.is_some();
+                    self.handoff.adopted.remove(&owner);
+                    self.handoff.adoptions_done.remove(&owner);
+                    self.handoff.in_place.remove(&owner);
+                    let id = token.request();
+                    self.clear_entry_owner(id, owner);
+                    self.refuse(
+                        id,
+                        format!(
+                            "the buffer pool could not attach the request to group {}: {completion:?}",
+                            group.0
+                        ),
+                    );
+                    self.take(token.failed());
+                    self.perform();
+                    if dropped_transfer {
+                        self.wake_short_imports();
+                    }
+                    if !self.serving.has_pending_imports() {
+                        self.admit();
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(id) = self.request_of(owner) {
+            self.clear_entry_owner(id, owner);
+            self.refuse(
+                id,
+                format!(
+                    "the buffer pool could not attach the request to group {}: {completion:?}",
+                    group.0
+                ),
+            );
+            self.perform();
+        } else {
+            self.unhold(home);
+        }
     }
 
     /// Removes request `id` from the execution cache, keeping `owner_to_request` in sync.

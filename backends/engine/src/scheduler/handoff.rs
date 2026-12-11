@@ -210,6 +210,11 @@ pub(in crate::scheduler) enum MoveStage {
     /// Waiting for `Request::Lend` of the old owner on the source group to take effect. The
     /// request keeps its old owner, home group, and live strays until the lend succeeds.
     Lending,
+    /// The old owner is lent and tracked in `exec.detaching`, but the target group has no free
+    /// mapped slot yet (`held >= mapped_slots`), e.g. because its slot region shrank or an active
+    /// follower had to be detached while `Request::Lend` was in flight. Keyed under `from` until a
+    /// target slot frees (`flush_waiting_move_slots`), the lend lease expires, or the request ends.
+    WaitingSlot { began: Instant },
     /// The old owner is lent and held in `exec.detaching` until the import reaches a final
     /// outcome; the new owner is attached on the target group and its `Request::Import` runs
     /// through the shared [`ImportTransfer`] room/shortage/retry machine.
@@ -678,6 +683,19 @@ impl HandoffState {
             .any(|entry| entry.transfer().is_some())
     }
 
+    /// Whether any intra-engine group migration is parked in `MoveStage::WaitingSlot`.
+    pub(super) fn has_waiting_move_slots(&self) -> bool {
+        self.imports.values().any(|entry| {
+            matches!(
+                entry.phase,
+                ImportPhase::Moving {
+                    stage: MoveStage::WaitingSlot { .. },
+                    ..
+                }
+            )
+        })
+    }
+
     /// Finds the target-group owner of an active intra-engine move matching either its new owner
     /// or its source lender `owner`.
     pub(super) fn move_owner_matching(&self, owner: OwnerId) -> Option<OwnerId> {
@@ -695,9 +713,18 @@ impl HandoffState {
         })
     }
 
-    /// Finds the target-group owner of an active intra-engine move for `request`.
-    pub(super) fn move_owner_for_request(&self, request: RequestId) -> Option<OwnerId> {
+    /// Finds the active import entry in `imports` belonging to `request` across all
+    /// request-owned phases (`Adopting`, `Handoff`, `Returning { token: Some(_) }`, and `Moving`).
+    pub(super) fn request_import_owner(&self, request: RequestId) -> Option<OwnerId> {
         self.imports.values().find_map(|entry| match &entry.phase {
+            ImportPhase::Adopting { token, .. } | ImportPhase::Handoff { token, .. }
+                if token.request() == request =>
+            {
+                Some(entry.owner)
+            }
+            ImportPhase::Returning { token: Some(token) } if token.request() == request => {
+                Some(entry.owner)
+            }
             ImportPhase::Moving { migrate, .. } if migrate.request() == request => {
                 Some(entry.owner)
             }
@@ -708,32 +735,38 @@ impl HandoffState {
 
 impl Scheduler {
     /// Total slot rows currently held (`groups[index].held`) plus any in-flight intra-engine
-    /// migrations (`MoveStage::Lending`) committed to attach onto `index` once their
-    /// `Request::Lend` completes (excluding migrations that already have an attached intra-group
-    /// follower holder on `index` counted in `groups[index].held`).
+    /// migrations (`MoveStage::Lending` or `MoveStage::WaitingSlot`) committed to attach onto
+    /// `index` once their `Request::Lend` completes and a slot opens (excluding `Lending`
+    /// migrations that already have an attached intra-group follower holder on `index` counted in
+    /// `groups[index].held`).
     pub(in crate::scheduler) fn group_slot_demand(&self, index: usize) -> u32 {
         let held = self.groups[index].held;
-        let lending_unfollowed = self
+        let pending_unfollowed = self
             .handoff
             .imports
             .values()
             .filter(|entry| {
                 entry.home == index
-                    && matches!(
-                        entry.phase,
+                    && match entry.phase {
+                        ImportPhase::Moving {
+                            stage: MoveStage::WaitingSlot { .. },
+                            ..
+                        } => true,
                         ImportPhase::Moving {
                             stage: MoveStage::Lending,
                             ..
-                        }
-                    )
-                    && entry.lender.is_none_or(|(session, from)| {
-                        !self.handoff.imports.values().any(|f| {
-                            f.home == index && f.is_following() && f.lender == Some((session, from))
-                        })
-                    })
+                        } => entry.lender.is_none_or(|(session, from)| {
+                            !self.handoff.imports.values().any(|f| {
+                                f.home == index
+                                    && f.is_following()
+                                    && f.lender == Some((session, from))
+                            })
+                        }),
+                        _ => false,
+                    }
             })
             .count();
-        held.saturating_add(u32::try_from(lending_unfollowed).unwrap_or(u32::MAX))
+        held.saturating_add(u32::try_from(pending_unfollowed).unwrap_or(u32::MAX))
     }
 
     /// Combined holder count of `key` on `group`, summing `core::contexts` (`Cell::Shared`) and

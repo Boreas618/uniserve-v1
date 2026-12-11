@@ -199,10 +199,23 @@ impl Hierarchical {
         }
     }
 
-    /// The class of `request` in a decision of `groups` groups whose time division, if any, goes
-    /// to `turn`.
-    fn class(&self, request: &Request, groups: usize, turn: Option<usize>) -> Class {
+    /// The class of `request` in a decision over `lent_groups` (within a `total_groups`-wide
+    /// group-ID space) whose time division, if any, goes to `turn`.
+    fn class(
+        &self,
+        request: &Request,
+        lent_groups: &[usize],
+        total_groups: usize,
+        turn: Option<usize>,
+    ) -> Class {
         let kind = self.kind(request);
+        if let Some(held) = request.group()
+            && !lent_groups.contains(&held)
+        {
+            // A running request whose home group is currently busy (absent from the lent groups)
+            // cannot run on another group in this step.
+            return Class::Waits;
+        }
         if let Some(turn) = turn {
             return match kind == turn {
                 true => Class::Part(turn),
@@ -212,16 +225,16 @@ impl Hierarchical {
         match request.group() {
             // A running request is the child's of the group that holds it; one that generated its
             // first token on a prefill group migrates to decode.
-            Some(held) if held < groups => match self.division {
+            Some(held) if held < total_groups => match self.division {
                 Division::Role { prefill_share, .. } => {
-                    let roles = RoleSplit::from_share(groups, prefill_share);
+                    let roles = RoleSplit::from_share(total_groups, prefill_share);
                     if roles.migrates(held, Role::of(request)) {
                         Class::Migrate
                     } else {
                         Class::Part(roles.owner(held).part())
                     }
                 }
-                Division::Tenant { .. } => Class::Part(self.owner(held, groups)),
+                Division::Tenant { .. } => Class::Part(self.owner(held, total_groups)),
             },
             Some(_) => Class::Waits,
             None => Class::Part(kind),
@@ -278,12 +291,18 @@ fn shares(budget: Budget, weights: &[usize]) -> Vec<Budget> {
     divided
 }
 
-impl Schedule for Hierarchical {
-    fn pick<'s>(
+impl Hierarchical {
+    fn pick_with<'s>(
         &mut self,
         requests: Candidates<'s, Request>,
         groups: Candidates<'s, Group>,
         budget: Budget,
+        mut dispatch: impl FnMut(
+            &str,
+            Candidates<'s, Request>,
+            Candidates<'s, Group>,
+            Budget,
+        ) -> Vec<Batch<'s>>,
     ) -> Vec<Batch<'s>> {
         let paths: Vec<String> = self
             .division
@@ -293,12 +312,30 @@ impl Schedule for Hierarchical {
             .collect();
         let children = paths.len();
         let count = groups.len();
-        self.groups = count;
+        let lent_groups: Vec<usize> = groups.iter().map(Group::id).collect();
+        // Keep the deployment's total group count monotonic across partial lent subsets (when one
+        // or more groups, including the highest-numbered group, are currently busy) so spatial
+        // role ownership never shifts or degenerates into time division.
+        let max_id = lent_groups
+            .iter()
+            .copied()
+            .chain(requests.iter().filter_map(Request::group))
+            .max();
+        let total_groups = self.groups.max(max_id.map_or(0, |id| id + 1)).max(count);
+        self.groups = total_groups;
 
         // Each request's class, read once: a view's fields cross the module boundary.
         let mut turn = None;
-        if self.in_time(count) {
-            let kinds: Vec<usize> = requests.iter().map(|request| self.kind(request)).collect();
+        if self.in_time(total_groups) {
+            let kinds: Vec<usize> = requests
+                .iter()
+                .filter(|request| {
+                    request
+                        .group()
+                        .is_none_or(|held| lent_groups.contains(&held))
+                })
+                .map(|request| self.kind(request))
+                .collect();
             turn = self.next_turn(&kinds);
             if turn.is_none() {
                 return Vec::new();
@@ -306,7 +343,12 @@ impl Schedule for Hierarchical {
         }
         let classes: HashMap<u64, Class> = requests
             .iter()
-            .map(|request| (request.id().0, self.class(request, count, turn)))
+            .map(|request| {
+                (
+                    request.id().0,
+                    self.class(request, &lent_groups, total_groups, turn),
+                )
+            })
             .collect();
         let class_of = |request: &Request| classes.get(&request.id().0).copied();
 
@@ -327,7 +369,7 @@ impl Schedule for Hierarchical {
         // Every group goes to the child whose turn it is, or to its owner.
         let groups = divide(groups, children, |group| match turn {
             Some(turn) => Some(turn),
-            None => Some(self.owner(group.id(), count)),
+            None => Some(self.owner(group.id(), total_groups)),
         });
         let weights: Vec<usize> = groups.iter().map(Candidates::len).collect();
         let budgets = shares(budget, &weights);
@@ -340,10 +382,7 @@ impl Schedule for Hierarchical {
                 answer.push(Vec::new());
                 continue;
             }
-            let batches = interface::mounted::<dyn Schedule, _>(path, |child| {
-                child.pick(requests, groups, budget)
-            });
-            answer.push(batches.unwrap_or_default());
+            answer.push(dispatch(path, requests, groups, budget));
         }
 
         // A migrating request joins the decode child's batch of the fewest requests, within the
@@ -363,6 +402,27 @@ impl Schedule for Hierarchical {
         }
 
         answer.into_iter().flatten().collect()
+    }
+}
+
+impl Schedule for Hierarchical {
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        budget: Budget,
+    ) -> Vec<Batch<'s>> {
+        self.pick_with(
+            requests,
+            groups,
+            budget,
+            |path, requests, groups, budget| {
+                interface::mounted::<dyn Schedule, _>(path, |child| {
+                    child.pick(requests, groups, budget)
+                })
+                .unwrap_or_default()
+            },
+        )
     }
 
     fn preempt<'s>(
@@ -544,6 +604,234 @@ mod tests {
         let full = Hierarchical::new(Division::role(1.0));
         let owners: Vec<usize> = (0..4).map(|group| full.owner(group, 4)).collect();
         assert_eq!(owners, [0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn partial_lent_groups_keep_real_group_ids_and_park_busy_group_requests() {
+        let mut base = hlse_testing::Base::default();
+        base.record(
+            10,
+            hlse_testing::Record {
+                pending: 1,
+                generated: 1,
+                group: Some(0),
+                ..hlse_testing::Record::default()
+            },
+        );
+        base.record(
+            11,
+            hlse_testing::Record {
+                pending: 1,
+                generated: 1,
+                group: Some(3),
+                ..hlse_testing::Record::default()
+            },
+        );
+        base.run(|| {
+            let role = Hierarchical::new(Division::role(0.5));
+            // 4-group deployment where Group 0 is busy: lent groups carry real IDs [1, 2, 3].
+            let lent = [1, 2, 3];
+            let total = 4;
+            // Request homed on busy Group 0 must wait rather than route to a child or migrate.
+            let busy_req = Request::new(RequestId(10), Some(0));
+            assert_eq!(role.class(&busy_req, &lent, total, None), Class::Waits);
+            // Request homed on lent Group 3 (`id == 3 >= lent.len()`) must route to Decode
+            // (part 1), not stall in `Class::Waits`.
+            let decode_req = Request::new(RequestId(11), Some(3));
+            assert_eq!(role.class(&decode_req, &lent, total, None), Class::Part(1));
+            // Even in time-division mode (`turn = Some(0)`), a running request on an absent group
+            // must stay in `Class::Waits`.
+            assert_eq!(role.class(&busy_req, &[1], 2, Some(0)), Class::Waits);
+        });
+    }
+
+    #[test]
+    fn partial_lent_groups_preserve_spatial_roles_and_never_flip_to_time_division() {
+        let mut base = hlse_testing::Base::default();
+        // Waiting prefill arrival (`generated == 0, group == None`).
+        base.record(
+            1,
+            hlse_testing::Record {
+                pending: 8,
+                generated: 0,
+                group: None,
+                ..hlse_testing::Record::default()
+            },
+        );
+        // Prefill-finished request still sitting on Group 0 (`generated == 1`, wants Decode).
+        base.record(
+            2,
+            hlse_testing::Record {
+                pending: 1,
+                generated: 1,
+                group: Some(0),
+                ..hlse_testing::Record::default()
+            },
+        );
+        // Running decode request on Group 1.
+        base.record(
+            3,
+            hlse_testing::Record {
+                pending: 1,
+                generated: 1,
+                group: Some(1),
+                ..hlse_testing::Record::default()
+            },
+        );
+        // Running decode request on Group 2 (for 3-group test).
+        base.record(
+            4,
+            hlse_testing::Record {
+                pending: 1,
+                generated: 1,
+                group: Some(2),
+                ..hlse_testing::Record::default()
+            },
+        );
+        // Running decode request on Group 3 (for 4-group test).
+        base.record(
+            5,
+            hlse_testing::Record {
+                pending: 1,
+                generated: 1,
+                group: Some(3),
+                ..hlse_testing::Record::default()
+            },
+        );
+
+        let run_step = |role: &mut Hierarchical,
+                        req_views: Vec<Request>,
+                        group_ids: &[usize]|
+         -> Vec<(String, Vec<usize>, Vec<u64>)> {
+            Brand::new(|brand| {
+                let reqs = brand.lease(req_views);
+                let groups = brand.lease(
+                    group_ids
+                        .iter()
+                        .map(|&id| Group::new(id, 64, Vec::new()))
+                        .collect(),
+                );
+                let mut dispatched: Vec<(String, Vec<usize>, Vec<u64>)> = Vec::new();
+                let _ = role.pick_with(reqs, groups, budget(64, 8), |path, c_reqs, c_groups, _| {
+                    dispatched.push((
+                        path.to_owned(),
+                        c_groups.iter().map(Group::id).collect(),
+                        c_reqs.iter().map(|r| r.id().0).collect(),
+                    ));
+                    Vec::new()
+                });
+                dispatched
+            })
+        };
+
+        base.run(|| {
+            // 1. 2-group spatial PD (`0 = Prefill`, `1 = Decode`):
+            let mut pd2 = Hierarchical::new(Division::role(0.5));
+            let initial = run_step(
+                &mut pd2,
+                vec![
+                    Request::new(RequestId(1), None),
+                    Request::new(RequestId(3), Some(1)),
+                ],
+                &[0, 1],
+            );
+            assert_eq!(pd2.groups, 2);
+            assert_eq!(
+                initial,
+                vec![
+                    (PREFILL.to_owned(), vec![0], vec![1]),
+                    (DECODE.to_owned(), vec![1], vec![3]),
+                ]
+            );
+
+            // Group 0 busy, only Decode Group 1 lent (`count = 1 < children = 2`): must stay
+            // spatial so Decode Group 1 is NEVER handed to Prefill for waiting request 1.
+            let only_decode = run_step(
+                &mut pd2,
+                vec![
+                    Request::new(RequestId(1), None),
+                    Request::new(RequestId(2), Some(0)),
+                    Request::new(RequestId(3), Some(1)),
+                ],
+                &[1],
+            );
+            assert_eq!(pd2.groups, 2);
+            assert_eq!(only_decode, vec![(DECODE.to_owned(), vec![1], vec![3])]);
+
+            // Group 1 busy, only Prefill Group 0 lent (`count = 1`): must NOT shrink `self.groups`
+            // to 1 or hand Prefill Group 0 to Decode; request 2 (`generated = 1` on Group 0) is
+            // `Class::Migrate` (waits for Decode) rather than decoded on Group 0.
+            let only_prefill = run_step(
+                &mut pd2,
+                vec![
+                    Request::new(RequestId(1), None),
+                    Request::new(RequestId(2), Some(0)),
+                    Request::new(RequestId(3), Some(1)),
+                ],
+                &[0],
+            );
+            assert_eq!(pd2.groups, 2);
+            assert_eq!(only_prefill, vec![(PREFILL.to_owned(), vec![0], vec![1])]);
+
+            // Cold-start 2-group PD where Group 1 is already busy with request 3 on the very first
+            // `pick` (`self.groups == 0`, `lent = [0]`): `request.group() == Some(1)` keeps
+            // `total_groups == 2` spatial immediately.
+            let mut pd2_cold = Hierarchical::new(Division::role(0.5));
+            let cold = run_step(
+                &mut pd2_cold,
+                vec![
+                    Request::new(RequestId(1), None),
+                    Request::new(RequestId(3), Some(1)),
+                ],
+                &[0],
+            );
+            assert_eq!(pd2_cold.groups, 2);
+            assert_eq!(cold, vec![(PREFILL.to_owned(), vec![0], vec![1])]);
+
+            // 2. 3-group PD (`0.5`: `[0, 1] = Prefill`, `[2] = Decode`) when highest Group 2 is
+            // busy: `self.groups` stays 3 so Group 1 does NOT flip from Prefill to Decode.
+            let mut pd3 = Hierarchical::new(Division::role(0.5));
+            let _ = run_step(&mut pd3, vec![Request::new(RequestId(1), None)], &[0, 1, 2]);
+            assert_eq!(pd3.groups, 3);
+            let pd3_busy_top = run_step(
+                &mut pd3,
+                vec![
+                    Request::new(RequestId(1), None),
+                    Request::new(RequestId(4), Some(2)),
+                ],
+                &[0, 1],
+            );
+            assert_eq!(pd3.groups, 3);
+            assert_eq!(
+                pd3_busy_top,
+                vec![(PREFILL.to_owned(), vec![0, 1], vec![1])]
+            );
+            assert_eq!(pd3.owner(1, pd3.groups), Role::Prefill.part());
+
+            // 3. 4-group PD (`0.75`: `[0, 1, 2] = Prefill`, `[3] = Decode`) when highest Group 3
+            // is busy: `self.groups` stays 4 so Group 2 does NOT flip to Decode.
+            let mut pd4 = Hierarchical::new(Division::role(0.75));
+            let _ = run_step(
+                &mut pd4,
+                vec![Request::new(RequestId(1), None)],
+                &[0, 1, 2, 3],
+            );
+            assert_eq!(pd4.groups, 4);
+            let pd4_busy_top = run_step(
+                &mut pd4,
+                vec![
+                    Request::new(RequestId(1), None),
+                    Request::new(RequestId(5), Some(3)),
+                ],
+                &[0, 1, 2],
+            );
+            assert_eq!(pd4.groups, 4);
+            assert_eq!(
+                pd4_busy_top,
+                vec![(PREFILL.to_owned(), vec![0, 1, 2], vec![1])]
+            );
+            assert_eq!(pd4.owner(2, pd4.groups), Role::Prefill.part());
+        });
     }
 
     #[test]

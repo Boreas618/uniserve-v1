@@ -1065,7 +1065,7 @@ impl Scheduler {
     /// Completes `Message::Precopy` as soon as every `FollowOrigin::Precopy` holder has finished
     /// its zero-copy pins, drained any short-pin fallback, and covered its initial
     /// `precopy_target` (or its follow terminated).
-    fn finish_precopy_if_ready(&mut self) {
+    pub(super) fn finish_precopy_if_ready(&mut self) {
         let ready = matches!(
             self.handoff.precopy.as_ref().map(|p| &p.phase),
             Some(Phase::Following)
