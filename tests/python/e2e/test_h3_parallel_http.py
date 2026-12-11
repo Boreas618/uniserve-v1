@@ -590,6 +590,13 @@ def test_video_jobs_retain_content_and_cancel_active_work(
         caps = api.get("/v1/capabilities").json()
         assert caps["model"] == "FastH3"
         video = caps["video"]
+        assert video["max_prompt_tokens"] == 1024
+        assert video["media"] == {
+            "data": True,
+            "http": True,
+            "file": False,
+            "max_request_bytes": 256 << 20,
+        }
         assert video["model"]["tasks"] == ["t2va", "fl2va"]
         # The schedule counts denoiser evaluations: one per trained rung of
         # the eight-step student.
