@@ -484,7 +484,7 @@ impl Serving {
                         self.put_entry(slot, Some(e));
                         (id, saved, steps)
                     },
-                    None => (0, 0, false),
+                    None => (RequestId(0), 0, false),
                 };
                 proof {
                     lemma_same_marks(before, *self, Set::empty());

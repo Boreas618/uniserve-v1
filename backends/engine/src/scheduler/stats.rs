@@ -313,7 +313,7 @@ impl Scheduler {
         };
         let already_computed = self
             .serving
-            .view(id.0)
+            .view(id)
             .and_then(|view| u32::try_from(view.computed).ok())
             .unwrap_or(0);
         let preserved = entry.binding.cached.max(already_computed);
@@ -577,7 +577,7 @@ impl Scheduler {
         self.requests
             .iter()
             .map(|(id, entry)| {
-                let computed = self.serving.view(id.0).map_or(0, |view| view.computed);
+                let computed = self.serving.view(*id).map_or(0, |view| view.computed);
                 entry.prompt.len().saturating_sub(computed) as u64
             })
             .sum()

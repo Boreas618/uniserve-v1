@@ -9,17 +9,19 @@ fn a_drained_scheduler_evicts_its_requests_at_the_deadline() {
     let mut s = serving(2);
 
     // Request 7 runs a step; request 8 computed its prompt and is preempted.
-    let out = arrive(&mut s, 8, &[5, 6, 7], 8);
+    let out = arrive(&mut s, RequestId(8), &[5, 6, 7], 8);
     let _ = answer_next(&mut s, out, 3);
-    let out = decide(&mut s, &[(8, 3)]);
+    let out = decide(&mut s, &[(RequestId(8), 3)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("8's prompt launches");
     let _ = finish(&mut s, launch, &[&[9]]);
-    s.take(Input::Preempt { request: 8 });
+    s.take(Input::Preempt {
+        request: RequestId(8),
+    });
     let _ = settled(&mut s);
-    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(7), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(7, 5)]);
+    let out = decide(&mut s, &[(RequestId(7), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("7's prompt launches");
 
@@ -30,35 +32,35 @@ fn a_drained_scheduler_evicts_its_requests_at_the_deadline() {
         wave_limit: None,
     });
     let out = settled(&mut s);
-    assert_eq!(told(&out), vec![(8, &Event::End(End::Evicted))]);
+    assert_eq!(told(&out), vec![(RequestId(8), &Event::End(End::Evicted))]);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Forget(f) if f.request() == 8)
+        |o| matches!(o, Output::Forget(f) if f.request() == RequestId(8))
     ));
-    let out = arrive(&mut s, 9, &[1, 2], 8);
-    assert_eq!(told(&out), vec![(9, &Event::End(End::Refused))]);
+    let out = arrive(&mut s, RequestId(9), &[1, 2], 8);
+    assert_eq!(told(&out), vec![(RequestId(9), &Event::End(End::Refused))]);
 
     // Before the deadline the running request runs on.
     s.take(Input::Tick { now: 50 });
     assert!(told(&settled(&mut s)).is_empty());
     let out = finish(&mut s, launch, &[&[10]]);
-    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![10]))]);
+    assert_eq!(told(&out), vec![(RequestId(7), &Event::Tokens(vec![10]))]);
     assert!(!s.drained());
 
     s.take(Input::Tick { now: 100 });
     let out = settled(&mut s);
-    assert_eq!(told(&out), vec![(7, &Event::End(End::Evicted))]);
+    assert_eq!(told(&out), vec![(RequestId(7), &Event::End(End::Evicted))]);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Forget(f) if f.request() == 7)
+        |o| matches!(o, Output::Forget(f) if f.request() == RequestId(7))
     ));
     assert!(s.drained());
 
     s.take(Input::Uncordon);
-    let out = arrive(&mut s, 9, &[1, 2], 8);
+    let out = arrive(&mut s, RequestId(9), &[1, 2], 8);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Admit(a) if a.request() == 9)
+        |o| matches!(o, Output::Admit(a) if a.request() == RequestId(9))
     ));
 }
 
@@ -70,9 +72,9 @@ fn a_drained_scheduler_evicts_its_requests_at_the_deadline() {
 #[test]
 fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
     let mut first = serving(2);
-    let out = arrive(&mut first, 7, &[1, 2, 3, 4, 5, 6, 7, 8, 9], 8);
+    let out = arrive(&mut first, RequestId(7), &[1, 2, 3, 4, 5, 6, 7, 8, 9], 8);
     let _ = answer_next(&mut first, out, 9);
-    let out = decide(&mut first, &[(7, 9)]);
+    let out = decide(&mut first, &[(RequestId(7), 9)]);
     let mut out = place(&mut first, out);
     let launch = launches(&mut out).pop_front().expect("the prompt launches");
     let out = finish(&mut first, launch, &[&[10]]);
@@ -116,7 +118,7 @@ fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
     // The continuation holds the prompt and the token the first life generated.
     let mut next = serving(2);
     next.take(Input::Arrived(Arrival {
-        request: 7,
+        request: RequestId(7),
         prompt: (1..=10).collect(),
         seed: 0,
         stop: stop(7),
@@ -170,9 +172,9 @@ fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
 /// order: its machine computes the prompt in one step and commits it.
 fn published_blocks(prompt: &[Token]) -> Vec<(Key, KeyForm)> {
     let mut first = serving(2);
-    let out = arrive(&mut first, 7, prompt, 8);
+    let out = arrive(&mut first, RequestId(7), prompt, 8);
     let _ = answer_next(&mut first, out, prompt.len() as u32);
-    let out = decide(&mut first, &[(7, prompt.len() as u32)]);
+    let out = decide(&mut first, &[(RequestId(7), prompt.len() as u32)]);
     let mut out = place(&mut first, out);
     let launch = launches(&mut out).pop_front().expect("the prompt launches");
     let out = finish(&mut first, launch, &[&[10]]);
@@ -197,7 +199,7 @@ fn a_fresh_request_maps_the_blocks_its_catalogue_learned_from_another_engine() {
     assert_eq!(keys.len(), 2, "two full blocks of the nine positions");
 
     let mut unaware = serving(2);
-    let out = arrive(&mut unaware, 8, &prompt, 8);
+    let out = arrive(&mut unaware, RequestId(8), &prompt, 8);
     let computed = out.iter().find_map(|o| match o {
         Output::Next(next) => Some(next.view().computed),
         _ => None,
@@ -216,7 +218,7 @@ fn a_fresh_request_maps_the_blocks_its_catalogue_learned_from_another_engine() {
         "learning asks and tells nothing"
     );
 
-    let out = arrive(&mut next, 8, &prompt, 8);
+    let out = arrive(&mut next, RequestId(8), &prompt, 8);
     assert!(!contains(&out, |o| matches!(o, Output::List(_))));
     let map = out
         .iter()
@@ -236,9 +238,9 @@ fn a_fresh_request_maps_the_blocks_its_catalogue_learned_from_another_engine() {
 fn a_continuation_loads_the_blocks_the_pools_tier_holds_then_is_admitted() {
     let mut first = serving(2);
     let prompt = [1, 2, 3, 4, 5, 6];
-    let out = arrive(&mut first, 7, &prompt, 8);
+    let out = arrive(&mut first, RequestId(7), &prompt, 8);
     let _ = answer_next(&mut first, out, 6);
-    let out = decide(&mut first, &[(7, 6)]);
+    let out = decide(&mut first, &[(RequestId(7), 6)]);
     let mut out = place(&mut first, out);
     let launch = launches(&mut out).pop_front().expect("the prompt launches");
     let published: Vec<(Key, KeyForm)> = finish(&mut first, launch, &[&[10]])
@@ -259,7 +261,7 @@ fn a_continuation_loads_the_blocks_the_pools_tier_holds_then_is_admitted() {
 
     let mut next = serving(2);
     next.take(Input::Arrived(Arrival {
-        request: 7,
+        request: RequestId(7),
         prompt: prompt.to_vec(),
         seed: 0,
         stop: stop(8),
@@ -294,7 +296,7 @@ fn a_continuation_loads_the_blocks_the_pools_tier_holds_then_is_admitted() {
             _ => None,
         })
         .expect("the continuation waits for the tier's block");
-    assert_eq!(load.request(), 7);
+    assert_eq!(load.request(), RequestId(7));
     assert_eq!(load.digests(), &vec![digest]);
     assert_eq!(load.blocks(), &vec![(0, 0, digest)]);
 
@@ -342,17 +344,20 @@ fn a_lending_drain_lends_its_running_requests_at_the_deadline() {
 
     // Requests 7, 8 and 9 compute their five-position prompts: each holds one full block and
     // one position of the next.
-    for request in [7, 8, 9] {
+    for request in [RequestId(7), RequestId(8), RequestId(9)] {
         let out = arrive(&mut s, request, &[1, 2, 3, 4, 5], 8);
         let _ = answer_next(&mut s, out, 5);
     }
-    let out = decide(&mut s, &[(7, 5), (8, 5), (9, 5)]);
+    let out = decide(
+        &mut s,
+        &[(RequestId(7), 5), (RequestId(8), 5), (RequestId(9), 5)],
+    );
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("the prompts launch");
     // The model states each request's next step while its prompt runs.
     let _ = answer_next(&mut s, out, 1);
     let _ = finish(&mut s, launch, &[&[10], &[10], &[10]]);
-    assert_eq!(s.stated(7), Some(1));
+    assert_eq!(s.stated(RequestId(7)), Some(1));
 
     s.take(Input::Drain {
         deadline: Some(100),
@@ -361,7 +366,9 @@ fn a_lending_drain_lends_its_running_requests_at_the_deadline() {
         wave_limit: None,
     });
     assert!(told(&settled(&mut s)).is_empty());
-    s.take(Input::Preempt { request: 8 });
+    s.take(Input::Preempt {
+        request: RequestId(8),
+    });
     let _ = settled(&mut s);
     s.take(Input::Tick { now: 50 });
     let out = settled(&mut s);
@@ -370,17 +377,17 @@ fn a_lending_drain_lends_its_running_requests_at_the_deadline() {
 
     s.take(Input::Tick { now: 100 });
     let out = settled(&mut s);
-    assert_eq!(told(&out), vec![(8, &Event::End(End::Evicted))]);
+    assert_eq!(told(&out), vec![(RequestId(8), &Event::End(End::Evicted))]);
     assert!(!keeps_tail(&out));
     let mut lent = lends(out);
     assert_eq!(
         lent.iter()
             .map(|l| (l.request(), l.through(), l.drains()))
             .collect::<Vec<_>>(),
-        [(7, 5, true), (9, 5, true)]
+        [(RequestId(7), 5, true), (RequestId(9), 5, true)]
     );
     assert_eq!(
-        s.stated(7),
+        s.stated(RequestId(7)),
         None,
         "the scheduler holds a lent request no more"
     );
@@ -389,16 +396,16 @@ fn a_lending_drain_lends_its_running_requests_at_the_deadline() {
     let refused = lent.pop().expect("9's lend");
     s.take(lent.pop().expect("7's lend").taken());
     let out = settled(&mut s);
-    assert_eq!(told(&out), vec![(7, &Event::End(End::Handed))]);
+    assert_eq!(told(&out), vec![(RequestId(7), &Event::End(End::Handed))]);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Forget(f) if f.request() == 7)
+        |o| matches!(o, Output::Forget(f) if f.request() == RequestId(7))
     ));
     assert!(!s.drained());
 
     s.take(refused.refused());
     let out = settled(&mut s);
-    assert_eq!(told(&out), vec![(9, &Event::End(End::Evicted))]);
+    assert_eq!(told(&out), vec![(RequestId(9), &Event::End(End::Evicted))]);
     assert!(!keeps_tail(&out));
     assert!(s.drained());
 }
@@ -409,18 +416,18 @@ fn a_lending_drain_lends_its_running_requests_at_the_deadline() {
 #[test]
 fn a_lending_drain_lends_a_request_once_its_step_in_flight_lands() {
     let mut s = serving(2);
-    for request in [7, 8] {
+    for request in [RequestId(7), RequestId(8)] {
         let out = arrive(&mut s, request, &[1, 2, 3, 4, 5], 8);
         let _ = answer_next(&mut s, out, 5);
     }
-    let out = decide(&mut s, &[(7, 5), (8, 5)]);
+    let out = decide(&mut s, &[(RequestId(7), 5), (RequestId(8), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("the prompts launch");
     // Request 7's next step is stated while its prompt runs; request 8's question stays open.
     let mut questions = Vec::new();
     for output in out {
         match output {
-            Output::Next(next) if next.request() == 7 => {
+            Output::Next(next) if next.request() == RequestId(7) => {
                 s.take(next.answer(Some((0, 1))));
                 let _ = settled(&mut s);
             }
@@ -428,7 +435,7 @@ fn a_lending_drain_lends_a_request_once_its_step_in_flight_lands() {
             _ => {}
         }
     }
-    assert_eq!(s.stated(7), Some(1));
+    assert_eq!(s.stated(RequestId(7)), Some(1));
 
     s.take(Input::Drain {
         deadline: Some(0),
@@ -441,12 +448,12 @@ fn a_lending_drain_lends_a_request_once_its_step_in_flight_lands() {
         lends(out).is_empty(),
         "a request with a step in flight does not lend"
     );
-    assert_eq!(s.stated(7), Some(0));
+    assert_eq!(s.stated(RequestId(7)), Some(0));
     for next in questions {
         s.take(next.answer(Some((0, 1))));
         let _ = settled(&mut s);
     }
-    assert_eq!(s.stated(8), Some(0));
+    assert_eq!(s.stated(RequestId(8)), Some(0));
     assert!(
         s.candidates().0.is_empty(),
         "no decision picks a held request"
@@ -455,7 +462,10 @@ fn a_lending_drain_lends_a_request_once_its_step_in_flight_lands() {
     let out = finish(&mut s, launch, &[&[10], &[11]]);
     assert_eq!(
         told(&out),
-        vec![(7, &Event::Tokens(vec![10])), (8, &Event::Tokens(vec![11]))]
+        vec![
+            (RequestId(7), &Event::Tokens(vec![10])),
+            (RequestId(8), &Event::Tokens(vec![11])),
+        ]
     );
     assert!(!contains(&out, |o| matches!(o, Output::Next(_))));
     assert!(!keeps_tail(&out));
@@ -464,7 +474,7 @@ fn a_lending_drain_lends_a_request_once_its_step_in_flight_lands() {
         lent.iter()
             .map(|l| (l.request(), l.through(), l.drains()))
             .collect::<Vec<_>>(),
-        [(7, 5, true), (8, 5, true)]
+        [(RequestId(7), 5, true), (RequestId(8), 5, true)]
     );
     for lend in lent {
         s.take(lend.taken());
@@ -479,16 +489,18 @@ fn a_lending_drain_lends_a_request_once_its_step_in_flight_lands() {
 #[test]
 fn a_shortage_wake_gives_a_request_held_for_a_drain_s_lend_no_demand() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(7), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(7, 5)]);
+    let out = decide(&mut s, &[(RequestId(7), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("the prompt launches");
     let _ = answer_next(&mut s, out, 1);
-    assert_eq!(s.stated(7), Some(1));
-    s.take(Input::DeferShortage { request: 7 });
+    assert_eq!(s.stated(RequestId(7)), Some(1));
+    s.take(Input::DeferShortage {
+        request: RequestId(7),
+    });
     let _ = settled(&mut s);
-    assert!(s.is_shortage_waiting(7));
+    assert!(s.is_shortage_waiting(RequestId(7)));
 
     s.take(Input::Drain {
         deadline: Some(0),
@@ -501,18 +513,20 @@ fn a_shortage_wake_gives_a_request_held_for_a_drain_s_lend_no_demand() {
         lends(out).is_empty(),
         "a request with a step in flight does not lend"
     );
-    assert!(!s.is_shortage_waiting(7));
+    assert!(!s.is_shortage_waiting(RequestId(7)));
 
     for _ in 0..2 {
         s.take(Input::WakeShortage { group: None });
         let _ = settled(&mut s);
-        assert_eq!(s.stated(7), Some(0));
+        assert_eq!(s.stated(RequestId(7)), Some(0));
         assert!(
             s.candidates().0.is_empty(),
             "no decision picks a held request"
         );
         // Parked again while held, the next wake gives it no demand either.
-        s.take(Input::DeferShortage { request: 7 });
+        s.take(Input::DeferShortage {
+            request: RequestId(7),
+        });
         let _ = settled(&mut s);
     }
 
@@ -520,7 +534,7 @@ fn a_shortage_wake_gives_a_request_held_for_a_drain_s_lend_no_demand() {
     let lent = lends(out);
     assert_eq!(
         lent.iter().map(|l| l.request()).collect::<Vec<_>>(),
-        [7],
+        [RequestId(7)],
         "the held request lends once its step landed"
     );
 }
@@ -531,13 +545,13 @@ fn a_shortage_wake_gives_a_request_held_for_a_drain_s_lend_no_demand() {
 #[test]
 fn an_invalidation_asks_a_request_held_for_a_drain_s_lend_nothing() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(7), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(7, 5)]);
+    let out = decide(&mut s, &[(RequestId(7), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("the prompt launches");
     let _ = answer_next(&mut s, out, 1);
-    assert_eq!(s.stated(7), Some(1));
+    assert_eq!(s.stated(RequestId(7)), Some(1));
 
     s.take(Input::Drain {
         deadline: Some(0),
@@ -565,7 +579,7 @@ fn an_invalidation_asks_a_request_held_for_a_drain_s_lend_nothing() {
         lent.iter()
             .map(|l| (l.request(), l.through(), l.drains()))
             .collect::<Vec<_>>(),
-        [(7, 5, true)]
+        [(RequestId(7), 5, true)]
     );
 }
 
@@ -574,17 +588,19 @@ fn an_invalidation_asks_a_request_held_for_a_drain_s_lend_nothing() {
 #[test]
 fn a_lending_drain_evicts_its_preempted_requests_and_lends_nothing_once_uncordoned() {
     let mut s = serving(2);
-    for request in [7, 8] {
+    for request in [RequestId(7), RequestId(8)] {
         let out = arrive(&mut s, request, &[1, 2, 3, 4, 5], 8);
         let _ = answer_next(&mut s, out, 5);
     }
-    let out = decide(&mut s, &[(7, 5), (8, 5)]);
+    let out = decide(&mut s, &[(RequestId(7), 5), (RequestId(8), 5)]);
     let mut questions = place(&mut s, out);
     let launch = launches(&mut questions)
         .pop_front()
         .expect("the prompts launch");
     let _ = finish(&mut s, launch, &[&[10], &[10]]);
-    s.take(Input::Preempt { request: 8 });
+    s.take(Input::Preempt {
+        request: RequestId(8),
+    });
     let _ = settled(&mut s);
 
     s.take(Input::Drain {
@@ -594,7 +610,7 @@ fn a_lending_drain_evicts_its_preempted_requests_and_lends_nothing_once_uncordon
         wave_limit: None,
     });
     let out = settled(&mut s);
-    assert_eq!(told(&out), vec![(8, &Event::End(End::Evicted))]);
+    assert_eq!(told(&out), vec![(RequestId(8), &Event::End(End::Evicted))]);
     assert!(!keeps_tail(&out));
     assert!(lends(out).is_empty());
 
@@ -604,7 +620,7 @@ fn a_lending_drain_evicts_its_preempted_requests_and_lends_nothing_once_uncordon
     assert!(lends(settled(&mut s)).is_empty());
     let out = answer_next(&mut s, questions, 1);
     assert!(lends(out).is_empty());
-    assert_eq!(s.stated(7), Some(1));
+    assert_eq!(s.stated(RequestId(7)), Some(1));
 }
 
 /// A rolling-wave lending drain (`fallback: Some(fb)`) lends at most `1` running request in
@@ -613,11 +629,19 @@ fn a_lending_drain_evicts_its_preempted_requests_and_lends_nothing_once_uncordon
 #[test]
 fn a_rolling_wave_lending_drain_bounds_waves_and_keeps_peers_decoding() {
     let mut s = serving(2);
-    for request in [1, 2, 3, 4] {
+    for request in [RequestId(1), RequestId(2), RequestId(3), RequestId(4)] {
         let out = arrive(&mut s, request, &[1, 2, 3, 4, 5], 16);
         let _ = answer_next(&mut s, out, 5);
     }
-    let out = decide(&mut s, &[(1, 5), (2, 5), (3, 5), (4, 5)]);
+    let out = decide(
+        &mut s,
+        &[
+            (RequestId(1), 5),
+            (RequestId(2), 5),
+            (RequestId(3), 5),
+            (RequestId(4), 5),
+        ],
+    );
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("prompts launch");
     let _ = answer_next(&mut s, out, 1);
@@ -640,14 +664,17 @@ fn a_rolling_wave_lending_drain_bounds_waves_and_keeps_peers_decoding() {
     let first = wave1.pop().expect("wave 1 lend");
     assert_eq!(
         first.request(),
-        4,
+        RequestId(4),
         "highest-slot running request seeds Wave 1"
     );
     assert!(first.drains());
-    assert_eq!(s.wave_active(), &[4]);
+    assert_eq!(s.wave_active(), &[RequestId(4)]);
 
     // Requests 1, 2, 3 remain runnable and decode uninterrupted while Wave 1 is open.
-    let out = decide(&mut s, &[(1, 1), (2, 1), (3, 1)]);
+    let out = decide(
+        &mut s,
+        &[(RequestId(1), 1), (RequestId(2), 1), (RequestId(3), 1)],
+    );
     let mut out = place(&mut s, out);
     let decode = launches(&mut out).pop_front().expect("peers keep decoding");
     let _ = answer_next(&mut s, out, 1);
@@ -662,35 +689,41 @@ fn a_rolling_wave_lending_drain_bounds_waves_and_keeps_peers_decoding() {
     // `Input::LendReturned` proves the successor finished importing Wave 1.
     s.take(first.taken());
     let out = settled(&mut s);
-    assert_eq!(told(&out), vec![(4, &Event::End(End::Handed))]);
+    assert_eq!(told(&out), vec![(RequestId(4), &Event::End(End::Handed))]);
     assert!(lends(out).is_empty(), "Wave 2 waits for LendReturned");
-    assert_eq!(s.wave_active(), &[4]);
+    assert_eq!(s.wave_active(), &[RequestId(4)]);
     assert_eq!(s.wave_done(), 0);
 
     // Duplicate or unrelated LendReturned before Wave 1 returns does nothing.
-    s.take(Input::LendReturned { request: 99 });
+    s.take(Input::LendReturned {
+        request: RequestId(99),
+    });
     assert!(lends(settled(&mut s)).is_empty());
 
     // Wave 1 returns: wave limit widens to 2 and Wave 2 lends 3 and 2 concurrently while 1 runs.
-    s.take(Input::LendReturned { request: 4 });
+    s.take(Input::LendReturned {
+        request: RequestId(4),
+    });
     let out = settled(&mut s);
     assert_eq!(s.wave_done(), 1);
     assert_eq!(s.wave_limit(), 2);
     let wave2 = lends(out);
     assert_eq!(
         wave2.iter().map(|l| l.request()).collect::<Vec<_>>(),
-        vec![3, 2],
+        vec![RequestId(3), RequestId(2)],
         "Wave 2 lends at most two requests"
     );
-    assert_eq!(s.wave_active(), &[3, 2]);
+    assert_eq!(s.wave_active(), &[RequestId(3), RequestId(2)]);
     assert_eq!(
-        s.stated(1),
+        s.stated(RequestId(1)),
         Some(1),
         "request 1 still decodes during Wave 2"
     );
 
     // Duplicate LendReturned for request 4 is idempotent.
-    s.take(Input::LendReturned { request: 4 });
+    s.take(Input::LendReturned {
+        request: RequestId(4),
+    });
     assert!(lends(settled(&mut s)).is_empty());
     assert_eq!(s.wave_done(), 1);
 
@@ -700,16 +733,22 @@ fn a_rolling_wave_lending_drain_bounds_waves_and_keeps_peers_decoding() {
         let _ = settled(&mut s);
     }
     assert!(lends(settled(&mut s)).is_empty());
-    s.take(Input::LendReturned { request: 3 });
+    s.take(Input::LendReturned {
+        request: RequestId(3),
+    });
     let mut wave3 = lends(settled(&mut s));
     assert_eq!(wave3.len(), 1);
     let last = wave3.pop().expect("wave 3 lend");
-    assert_eq!(last.request(), 1);
+    assert_eq!(last.request(), RequestId(1));
     s.take(last.taken());
     let _ = settled(&mut s);
     assert!(s.drained());
-    s.take(Input::LendReturned { request: 2 });
-    s.take(Input::LendReturned { request: 1 });
+    s.take(Input::LendReturned {
+        request: RequestId(2),
+    });
+    s.take(Input::LendReturned {
+        request: RequestId(1),
+    });
     let _ = settled(&mut s);
     assert!(s.wave_active().is_empty());
 }
@@ -719,11 +758,14 @@ fn a_rolling_wave_lending_drain_bounds_waves_and_keeps_peers_decoding() {
 #[test]
 fn a_rolling_wave_drain_falls_back_to_all_requests_at_the_hard_deadline() {
     let mut s = serving(2);
-    for request in [1, 2, 3] {
+    for request in [RequestId(1), RequestId(2), RequestId(3)] {
         let out = arrive(&mut s, request, &[1, 2, 3, 4, 5], 16);
         let _ = answer_next(&mut s, out, 5);
     }
-    let out = decide(&mut s, &[(1, 5), (2, 5), (3, 5)]);
+    let out = decide(
+        &mut s,
+        &[(RequestId(1), 5), (RequestId(2), 5), (RequestId(3), 5)],
+    );
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("prompts launch");
     let _ = answer_next(&mut s, out, 1);
@@ -738,7 +780,7 @@ fn a_rolling_wave_drain_falls_back_to_all_requests_at_the_hard_deadline() {
     let mut wave1 = lends(settled(&mut s));
     assert_eq!(wave1.len(), 1);
     let first = wave1.pop().expect("wave 1");
-    assert_eq!(first.request(), 3);
+    assert_eq!(first.request(), RequestId(3));
     s.take(first.taken());
     let _ = settled(&mut s);
 
@@ -751,7 +793,7 @@ fn a_rolling_wave_drain_falls_back_to_all_requests_at_the_hard_deadline() {
     let rest = lends(settled(&mut s));
     assert_eq!(
         rest.iter().map(|l| l.request()).collect::<Vec<_>>(),
-        vec![1, 2]
+        vec![RequestId(1), RequestId(2)]
     );
     for l in rest {
         s.take(l.taken());
@@ -766,11 +808,14 @@ fn a_rolling_wave_drain_falls_back_to_all_requests_at_the_hard_deadline() {
 #[test]
 fn a_rolling_wave_drain_recovers_from_cancellation_and_uncordon() {
     let mut s = serving(2);
-    for request in [1, 2, 3] {
+    for request in [RequestId(1), RequestId(2), RequestId(3)] {
         let out = arrive(&mut s, request, &[1, 2, 3, 4, 5], 16);
         let _ = answer_next(&mut s, out, 5);
     }
-    let out = decide(&mut s, &[(1, 5), (2, 5), (3, 5)]);
+    let out = decide(
+        &mut s,
+        &[(RequestId(1), 5), (RequestId(2), 5), (RequestId(3), 5)],
+    );
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("prompts launch");
     let _ = answer_next(&mut s, out, 1);
@@ -783,19 +828,21 @@ fn a_rolling_wave_drain_recovers_from_cancellation_and_uncordon() {
         wave_limit: None,
     });
     assert!(lends(settled(&mut s)).is_empty());
-    assert_eq!(s.wave_active(), &[3]);
-    assert_eq!(s.stated(3), Some(0));
-    assert_eq!(s.stated(2), Some(1));
-    assert_eq!(s.stated(1), Some(1));
+    assert_eq!(s.wave_active(), &[RequestId(3)]);
+    assert_eq!(s.stated(RequestId(3)), Some(0));
+    assert_eq!(s.stated(RequestId(2)), Some(1));
+    assert_eq!(s.stated(RequestId(1)), Some(1));
 
     // Cancelling request 3 frees its wave slot immediately without advancing `wave_done`, so
     // request 2 is held as the new Wave 1 seed.
-    s.take(Input::Cancelled { request: 3 });
+    s.take(Input::Cancelled {
+        request: RequestId(3),
+    });
     let _ = settled(&mut s);
     assert_eq!(s.wave_done(), 0);
-    assert_eq!(s.wave_active(), &[2]);
-    assert_eq!(s.stated(2), Some(0));
-    assert_eq!(s.stated(1), Some(1));
+    assert_eq!(s.wave_active(), &[RequestId(2)]);
+    assert_eq!(s.stated(RequestId(2)), Some(0));
+    assert_eq!(s.stated(RequestId(1)), Some(1));
 
     // Uncordoning cancels the rolling-wave drain, clears wave state, and restores expansion.
     s.take(Input::Uncordon);
@@ -807,7 +854,7 @@ fn a_rolling_wave_drain_recovers_from_cancellation_and_uncordon() {
     // When the prompt step lands after uncordon, nothing lends and both 1 and 2 continue.
     let out = finish(&mut s, launch, &[&[10], &[11], &[12]]);
     assert!(lends(out).is_empty());
-    assert_eq!(s.stated(1), Some(1));
+    assert_eq!(s.stated(RequestId(1)), Some(1));
 }
 
 /// Passing an explicit full-concurrency `wave_limit: Some(usize::MAX)` lends all running requests
@@ -834,10 +881,10 @@ fn explicit_full_wave_limit_lends_all_running_requests_in_one_wave() {
     })
     .expect("valid parameters");
     for request in 1..=16 {
-        let out = arrive(&mut s, request, &[1, 2, 3, 4, 5], 16);
+        let out = arrive(&mut s, RequestId(request), &[1, 2, 3, 4, 5], 16);
         let _ = answer_next(&mut s, out, 5);
     }
-    let batch: Vec<(u64, u32)> = (1..=16).map(|r| (r, 5)).collect();
+    let batch: Vec<(RequestId, u32)> = (1..=16).map(|r| (RequestId(r), 5)).collect();
     let out = decide(&mut s, &batch);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("prompts launch");

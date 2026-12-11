@@ -849,7 +849,7 @@ impl DeviceStorage {
                 Some((empty, size)) => {
                     &&& self.spec_view().storages.contains_key(s)
                     &&& size as nat == self.spec_view().storages[s].size
-                    &&& (empty <==> members_view(self.storages)[s].is_empty())
+                    &&& (empty <==> members_view(self.indexes.members)[s].is_empty())
                     &&& (empty <==> !holds_tensor(self.spec_view().tensors, s))
                 }
                 None => !self.spec_view().storages.contains_key(s),
@@ -857,25 +857,33 @@ impl DeviceStorage {
     {
         proof {
             assert(self.storages.map_view().dom() =~= self.storages.dom_spec());
+            assert(self.indexes.members.map_view().dom() =~= self.indexes.members.dom_spec());
         }
         match self.storages.get(&s) {
             Some(rec) => {
-                let empty = rec.members.is_empty();
+                let members = match self.indexes.members.get(&s) {
+                    Some(m) => m,
+                    None => {
+                        proof { assert(false); }
+                        return None;
+                    }
+                };
+                let empty = members.is_empty();
                 proof {
-                    let mem = members_view(self.storages);
+                    let mem = members_view(self.indexes.members);
                     let sv = self.spec_view();
-                    assert(mem[s] == rec.members.dom_spec());
-                    rec.members.lemma_wf_facts();
+                    assert(mem[s] == members.dom_spec());
+                    members.lemma_wf_facts();
                     if empty {
-                        assert(rec.members.dom_spec() =~= Set::<TensorId>::empty());
+                        assert(members.dom_spec() =~= Set::<TensorId>::empty());
                         assert forall|x: TensorId| !(#[trigger] sv.tensors.contains_key(x) && sv.tensors[x].storage == s) by {
                             if sv.tensors.contains_key(x) && sv.tensors[x].storage == s {
                                 assert(mem[sv.tensors[x].storage].contains(x));
                             }
                         };
                     } else {
-                        let x = rec.members.keys_spec()[0];
-                        assert(rec.members.dom_spec().contains(x));
+                        let x = members.keys_spec()[0];
+                        assert(members.dom_spec().contains(x));
                         assert(mem.contains_key(s) && mem[s].contains(x));
                         assert(sv.tensors.contains_key(x) && sv.tensors[x].storage == s);
                     }

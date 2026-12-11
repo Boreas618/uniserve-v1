@@ -29,7 +29,7 @@ use hlse_core::contexts::{
     BlockKey, Cell, ContextDecl, Contexts, Input as CtxInput, KeyForm, Kind as CtxKind,
     Output as CtxOutput, RequestState,
 };
-use hlse_core::fault::Fault;
+use hlse_core::fault::{Fault, RequestId};
 use hlse_core::handles::{Access, Extent, Handle, Handles};
 use hlse_core::harness::{self, Mutation};
 use hlse_core::key::Key;
@@ -2449,7 +2449,7 @@ impl RequestsDriver {
 
         for &q in &self.reqs {
             let k = q.to_string();
-            match self.machine.get(q) {
+            match self.machine.get(RequestId(q)) {
                 None => {
                     rstate.push((k.clone(), Json::str("new")));
                     prompt.push((k.clone(), Json::Arr(vec![])));
@@ -2497,7 +2497,7 @@ impl RequestsDriver {
                         .map(|o| {
                             Json::obj(vec![
                                 ("from_launch", Json::Bool(true)),
-                                ("req", Json::Uint(o.request)),
+                                ("req", Json::Uint(o.request.0)),
                                 (
                                     "ranks",
                                     Json::Arr(
@@ -2561,7 +2561,7 @@ impl RequestsDriver {
             } => (
                 "Admit",
                 Json::obj(vec![
-                    ("q", Json::Uint(*request)),
+                    ("q", Json::Uint(request.0)),
                     (
                         "prompt",
                         Json::Arr(prompt.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
@@ -2570,25 +2570,25 @@ impl RequestsDriver {
                     ("stop", stop_json(stop)),
                 ]),
             ),
-            ReqInput::Mount { request } => ("Mount", Json::obj(vec![("q", Json::Uint(*request))])),
+            ReqInput::Mount { request } => ("Mount", Json::obj(vec![("q", Json::Uint(request.0))])),
             ReqInput::Launch { request, bound } => (
                 "Launch",
                 Json::obj(vec![
-                    ("q", Json::Uint(*request)),
+                    ("q", Json::Uint(request.0)),
                     ("bound", Json::usize(*bound)),
                 ]),
             ),
             ReqInput::RankFinish { request, rank } => (
                 "RankFinish",
                 Json::obj(vec![
-                    ("q", Json::Uint(*request)),
+                    ("q", Json::Uint(request.0)),
                     ("r", Json::Uint(u64::from(*rank))),
                 ]),
             ),
             ReqInput::ContextCommit { request, committed } => (
                 "ContextCommit",
                 Json::obj(vec![
-                    ("q", Json::Uint(*request)),
+                    ("q", Json::Uint(request.0)),
                     ("committed", Json::usize(*committed)),
                 ]),
             ),
@@ -2597,32 +2597,33 @@ impl RequestsDriver {
             } => (
                 "RecordCommitTokens",
                 Json::obj(vec![
-                    ("q", Json::Uint(*request)),
+                    ("q", Json::Uint(request.0)),
                     (
                         "tokens",
                         Json::Arr(tokens.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
                     ),
                 ]),
             ),
-            ReqInput::RecordFinish { request, .. } => {
-                ("RecordFinish", Json::obj(vec![("q", Json::Uint(*request))]))
-            }
+            ReqInput::RecordFinish { request, .. } => (
+                "RecordFinish",
+                Json::obj(vec![("q", Json::Uint(request.0))]),
+            ),
             ReqInput::Discard { request } => {
-                ("Discard", Json::obj(vec![("q", Json::Uint(*request))]))
+                ("Discard", Json::obj(vec![("q", Json::Uint(request.0))]))
             }
             ReqInput::Preempt { request } => {
-                ("Preempt", Json::obj(vec![("q", Json::Uint(*request))]))
+                ("Preempt", Json::obj(vec![("q", Json::Uint(request.0))]))
             }
-            ReqInput::Lose { request } => ("Lose", Json::obj(vec![("q", Json::Uint(*request))])),
+            ReqInput::Lose { request } => ("Lose", Json::obj(vec![("q", Json::Uint(request.0))])),
             ReqInput::Mapped { request, prefix } => (
                 "Mapped",
                 Json::obj(vec![
-                    ("q", Json::Uint(*request)),
+                    ("q", Json::Uint(request.0)),
                     ("prefix", Json::usize(*prefix)),
                 ]),
             ),
             ReqInput::Forget { request } => {
-                ("Forget", Json::obj(vec![("q", Json::Uint(*request))]))
+                ("Forget", Json::obj(vec![("q", Json::Uint(request.0))]))
             }
         };
 
@@ -2658,7 +2659,7 @@ fn export_requests_traces() {
             BTreeMap::from([(1, 4)]),
         );
         drv.apply(ReqInput::Admit {
-            request: 1,
+            request: RequestId(1),
             prompt: vec![10, 20, 30, 40],
             seed: 42,
             stop: trace_open_stop(),
@@ -2666,7 +2667,7 @@ fn export_requests_traces() {
         // Refusal: duplicate admit.
         assert!(matches!(
             drv.apply(ReqInput::Admit {
-                request: 1,
+                request: RequestId(1),
                 prompt: vec![10, 20, 30, 40],
                 seed: 42,
                 stop: trace_open_stop(),
@@ -2674,11 +2675,13 @@ fn export_requests_traces() {
             .as_slice(),
             [ReqOutput::Rejected { .. }]
         ));
-        drv.apply(ReqInput::Mount { request: 1 });
+        drv.apply(ReqInput::Mount {
+            request: RequestId(1),
+        });
         // Refusal: launch 0 tokens.
         assert!(matches!(
             drv.apply(ReqInput::Launch {
-                request: 1,
+                request: RequestId(1),
                 bound: 0
             })
             .as_slice(),
@@ -2687,17 +2690,17 @@ fn export_requests_traces() {
 
         // Chunk 1 of prefill: 2 of 4 prompt tokens.
         drv.apply(ReqInput::Launch {
-            request: 1,
+            request: RequestId(1),
             bound: 2,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 0,
         });
         // Refusals: duplicate rank, unknown rank, ContextCommit before all ranks finish.
         assert!(matches!(
             drv.apply(ReqInput::RankFinish {
-                request: 1,
+                request: RequestId(1),
                 rank: 0
             })
             .as_slice(),
@@ -2705,7 +2708,7 @@ fn export_requests_traces() {
         ));
         assert!(matches!(
             drv.apply(ReqInput::RankFinish {
-                request: 1,
+                request: RequestId(1),
                 rank: 9
             })
             .as_slice(),
@@ -2713,24 +2716,24 @@ fn export_requests_traces() {
         ));
         assert!(matches!(
             drv.apply(ReqInput::ContextCommit {
-                request: 1,
+                request: RequestId(1),
                 committed: 2,
             })
             .as_slice(),
             [ReqOutput::Rejected { .. }]
         ));
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 1,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 2,
         });
         // Refusal: RecordCommitTokens before ContextCommit.
         assert!(matches!(
             drv.apply(ReqInput::RecordCommitTokens {
-                request: 1,
+                request: RequestId(1),
                 tokens: vec![],
                 named_outputs: BTreeMap::new(),
             })
@@ -2738,13 +2741,13 @@ fn export_requests_traces() {
             [ReqOutput::Rejected { .. }]
         ));
         drv.apply(ReqInput::ContextCommit {
-            request: 1,
+            request: RequestId(1),
             committed: 2,
         });
         // Refusal: RecordCommitTokens with a generated token when pos (2) < total_len (4).
         assert!(matches!(
             drv.apply(ReqInput::RecordCommitTokens {
-                request: 1,
+                request: RequestId(1),
                 tokens: vec![50],
                 named_outputs: BTreeMap::new(),
             })
@@ -2752,30 +2755,30 @@ fn export_requests_traces() {
             [ReqOutput::Rejected { .. }]
         ));
         drv.apply(ReqInput::RecordCommitTokens {
-            request: 1,
+            request: RequestId(1),
             tokens: vec![],
             named_outputs: BTreeMap::new(),
         });
 
         // Chunk 2 of prefill: remaining 2 tokens -> reaches total_len=4, emits first token.
         drv.apply(ReqInput::Launch {
-            request: 1,
+            request: RequestId(1),
             bound: 2,
         });
         for r in [0, 1, 2] {
             drv.apply(ReqInput::RankFinish {
-                request: 1,
+                request: RequestId(1),
                 rank: r,
             });
         }
         drv.apply(ReqInput::ContextCommit {
-            request: 1,
+            request: RequestId(1),
             committed: 2,
         });
         // Refusal: RecordFinish requires >= 1 generated token; empty RecordCommitTokens rejected at tail.
         assert!(matches!(
             drv.apply(ReqInput::RecordFinish {
-                request: 1,
+                request: RequestId(1),
                 named_outputs: BTreeMap::new(),
             })
             .as_slice(),
@@ -2783,7 +2786,7 @@ fn export_requests_traces() {
         ));
         assert!(matches!(
             drv.apply(ReqInput::RecordCommitTokens {
-                request: 1,
+                request: RequestId(1),
                 tokens: vec![],
                 named_outputs: BTreeMap::new(),
             })
@@ -2791,55 +2794,55 @@ fn export_requests_traces() {
             [ReqOutput::Rejected { .. }]
         ));
         drv.apply(ReqInput::RecordCommitTokens {
-            request: 1,
+            request: RequestId(1),
             tokens: vec![50],
             named_outputs: BTreeMap::from([("logprob".to_owned(), vec![1, 2])]),
         });
 
         // Decode step 1: compute pos 5 (token 50), emit token 60.
         drv.apply(ReqInput::Launch {
-            request: 1,
+            request: RequestId(1),
             bound: 1,
         });
         for r in [2, 0, 1] {
             drv.apply(ReqInput::RankFinish {
-                request: 1,
+                request: RequestId(1),
                 rank: r,
             });
         }
         drv.apply(ReqInput::ContextCommit {
-            request: 1,
+            request: RequestId(1),
             committed: 1,
         });
         drv.apply(ReqInput::RecordCommitTokens {
-            request: 1,
+            request: RequestId(1),
             tokens: vec![60],
             named_outputs: BTreeMap::new(),
         });
 
         // Final step: compute pos 6 (token 60) and RecordFinish.
         drv.apply(ReqInput::Launch {
-            request: 1,
+            request: RequestId(1),
             bound: 1,
         });
         for r in [1, 2, 0] {
             drv.apply(ReqInput::RankFinish {
-                request: 1,
+                request: RequestId(1),
                 rank: r,
             });
         }
         drv.apply(ReqInput::ContextCommit {
-            request: 1,
+            request: RequestId(1),
             committed: 1,
         });
         drv.apply(ReqInput::RecordFinish {
-            request: 1,
+            request: RequestId(1),
             named_outputs: BTreeMap::new(),
         });
         // Refusal: Launch after done.
         assert!(matches!(
             drv.apply(ReqInput::Launch {
-                request: 1,
+                request: RequestId(1),
                 bound: 1
             })
             .as_slice(),
@@ -2862,39 +2865,43 @@ fn export_requests_traces() {
             BTreeMap::from([(1, 2), (2, 2)]),
         );
         drv.apply(ReqInput::Admit {
-            request: 1,
+            request: RequestId(1),
             prompt: vec![1, 2],
             seed: 7,
             stop: trace_open_stop(),
         });
         drv.apply(ReqInput::Admit {
-            request: 2,
+            request: RequestId(2),
             prompt: vec![3, 4],
             seed: 9,
             stop: trace_open_stop(),
         });
-        drv.apply(ReqInput::Mount { request: 1 });
-        drv.apply(ReqInput::Mount { request: 2 });
+        drv.apply(ReqInput::Mount {
+            request: RequestId(1),
+        });
+        drv.apply(ReqInput::Mount {
+            request: RequestId(2),
+        });
 
         // Req 2 finishes prefill and commits token 10.
         drv.apply(ReqInput::Launch {
-            request: 2,
+            request: RequestId(2),
             bound: 2,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 2,
+            request: RequestId(2),
             rank: 0,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 2,
+            request: RequestId(2),
             rank: 1,
         });
         drv.apply(ReqInput::ContextCommit {
-            request: 2,
+            request: RequestId(2),
             committed: 2,
         });
         drv.apply(ReqInput::RecordCommitTokens {
-            request: 2,
+            request: RequestId(2),
             tokens: vec![10],
             named_outputs: BTreeMap::new(),
         });
@@ -2902,23 +2909,30 @@ fn export_requests_traces() {
         // Req 1 launches and completes only rank 0 -> its partial step is lost, as is req 2's
         // mount with no step in flight.
         drv.apply(ReqInput::Launch {
-            request: 1,
+            request: RequestId(1),
             bound: 2,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 0,
         });
-        drv.apply(ReqInput::Lose { request: 1 });
-        drv.apply(ReqInput::Lose { request: 2 });
+        drv.apply(ReqInput::Lose {
+            request: RequestId(1),
+        });
+        drv.apply(ReqInput::Lose {
+            request: RequestId(2),
+        });
         // Refusals while unmounted: a second loss, and a launch.
         assert!(matches!(
-            drv.apply(ReqInput::Lose { request: 1 }).as_slice(),
+            drv.apply(ReqInput::Lose {
+                request: RequestId(1)
+            })
+            .as_slice(),
             [ReqOutput::Rejected { .. }]
         ));
         assert!(matches!(
             drv.apply(ReqInput::Launch {
-                request: 1,
+                request: RequestId(1),
                 bound: 1
             })
             .as_slice(),
@@ -2926,95 +2940,103 @@ fn export_requests_traces() {
         ));
 
         // Remount both requests from durable records.
-        drv.apply(ReqInput::Mount { request: 1 });
-        drv.apply(ReqInput::Mount { request: 2 });
+        drv.apply(ReqInput::Mount {
+            request: RequestId(1),
+        });
+        drv.apply(ReqInput::Mount {
+            request: RequestId(2),
+        });
 
         // Req 1 reaches ContextCommit (durablePos=2, recPos=0) -> its step is lost BEFORE
         // RecordCommit!
         drv.apply(ReqInput::Launch {
-            request: 1,
+            request: RequestId(1),
             bound: 2,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 0,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 1,
         });
         drv.apply(ReqInput::ContextCommit {
-            request: 1,
+            request: RequestId(1),
             committed: 2,
         });
-        drv.apply(ReqInput::Lose { request: 1 });
+        drv.apply(ReqInput::Lose {
+            request: RequestId(1),
+        });
 
         // Remount req 1 after the loss (durablePos=2, recPos=0); req 2 (pos=2, gen=[10]) stays
         // mounted.
-        drv.apply(ReqInput::Mount { request: 1 });
+        drv.apply(ReqInput::Mount {
+            request: RequestId(1),
+        });
 
         // Finish req 2 (pos 3).
         drv.apply(ReqInput::Launch {
-            request: 2,
+            request: RequestId(2),
             bound: 1,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 2,
+            request: RequestId(2),
             rank: 0,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 2,
+            request: RequestId(2),
             rank: 1,
         });
         drv.apply(ReqInput::ContextCommit {
-            request: 2,
+            request: RequestId(2),
             committed: 1,
         });
         drv.apply(ReqInput::RecordFinish {
-            request: 2,
+            request: RequestId(2),
             named_outputs: BTreeMap::new(),
         });
 
         // Complete req 1: prefill -> token 11 -> decode -> RecordFinish.
         drv.apply(ReqInput::Launch {
-            request: 1,
+            request: RequestId(1),
             bound: 2,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 0,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 1,
         });
         drv.apply(ReqInput::ContextCommit {
-            request: 1,
+            request: RequestId(1),
             committed: 2,
         });
         drv.apply(ReqInput::RecordCommitTokens {
-            request: 1,
+            request: RequestId(1),
             tokens: vec![11],
             named_outputs: BTreeMap::new(),
         });
         drv.apply(ReqInput::Launch {
-            request: 1,
+            request: RequestId(1),
             bound: 1,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 0,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 1,
         });
         drv.apply(ReqInput::ContextCommit {
-            request: 1,
+            request: RequestId(1),
             committed: 1,
         });
         drv.apply(ReqInput::RecordFinish {
-            request: 1,
+            request: RequestId(1),
             named_outputs: BTreeMap::new(),
         });
         drv.lines
@@ -3029,104 +3051,110 @@ fn export_requests_traces() {
             BTreeMap::from([(1, 1), (2, 2), (3, 3)]),
         );
         drv.apply(ReqInput::Admit {
-            request: 1,
+            request: RequestId(1),
             prompt: vec![5],
             seed: 1,
             stop: trace_open_stop(),
         });
         drv.apply(ReqInput::Admit {
-            request: 2,
+            request: RequestId(2),
             prompt: vec![6, 7],
             seed: 2,
             stop: trace_open_stop(),
         });
         drv.apply(ReqInput::Admit {
-            request: 3,
+            request: RequestId(3),
             prompt: vec![8, 9, 10],
             seed: 3,
             stop: trace_open_stop(),
         });
         for q in [1, 2, 3] {
-            drv.apply(ReqInput::Mount { request: q });
+            drv.apply(ReqInput::Mount {
+                request: RequestId(q),
+            });
         }
         drv.apply(ReqInput::Launch {
-            request: 1,
+            request: RequestId(1),
             bound: 1,
         });
         drv.apply(ReqInput::Launch {
-            request: 3,
+            request: RequestId(3),
             bound: 2,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 0,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 3,
+            request: RequestId(3),
             rank: 1,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 1,
         });
         drv.apply(ReqInput::ContextCommit {
-            request: 1,
+            request: RequestId(1),
             committed: 1,
         });
         drv.apply(ReqInput::RecordCommitTokens {
-            request: 1,
+            request: RequestId(1),
             tokens: vec![15],
             named_outputs: BTreeMap::new(),
         });
         drv.apply(ReqInput::RankFinish {
-            request: 3,
+            request: RequestId(3),
             rank: 0,
         });
         drv.apply(ReqInput::ContextCommit {
-            request: 3,
+            request: RequestId(3),
             committed: 2,
         });
         drv.apply(ReqInput::RecordCommitTokens {
-            request: 3,
+            request: RequestId(3),
             tokens: vec![],
             named_outputs: BTreeMap::new(),
         });
 
         for q in [1, 2, 3] {
-            drv.apply(ReqInput::Lose { request: q });
+            drv.apply(ReqInput::Lose {
+                request: RequestId(q),
+            });
         }
         for q in [1, 2, 3] {
-            drv.apply(ReqInput::Mount { request: q });
+            drv.apply(ReqInput::Mount {
+                request: RequestId(q),
+            });
         }
         for (q, cnt) in [(1, 1), (2, 2), (3, 1)] {
             drv.apply(ReqInput::Launch {
-                request: q,
+                request: RequestId(q),
                 bound: cnt,
             });
             drv.apply(ReqInput::RankFinish {
-                request: q,
+                request: RequestId(q),
                 rank: 0,
             });
             drv.apply(ReqInput::RankFinish {
-                request: q,
+                request: RequestId(q),
                 rank: 1,
             });
             drv.apply(ReqInput::ContextCommit {
-                request: q,
+                request: RequestId(q),
                 committed: cnt,
             });
         }
         drv.apply(ReqInput::RecordFinish {
-            request: 1,
+            request: RequestId(1),
             named_outputs: BTreeMap::new(),
         });
         drv.apply(ReqInput::RecordCommitTokens {
-            request: 2,
+            request: RequestId(2),
             tokens: vec![25],
             named_outputs: BTreeMap::new(),
         });
         drv.apply(ReqInput::RecordCommitTokens {
-            request: 3,
+            request: RequestId(3),
             tokens: vec![35],
             named_outputs: BTreeMap::new(),
         });
@@ -3150,29 +3178,33 @@ fn export_requests_traces() {
             ignore_eos: false,
         };
         drv.apply(ReqInput::Admit {
-            request: 1,
+            request: RequestId(1),
             prompt: vec![1, 2, 3],
             seed: 5,
             stop: eos_stop.clone(),
         });
         drv.apply(ReqInput::Admit {
-            request: 2,
+            request: RequestId(2),
             prompt: vec![4, 5],
             seed: 6,
             stop: trace_open_stop(),
         });
-        drv.apply(ReqInput::Mount { request: 1 });
-        drv.apply(ReqInput::Mount { request: 2 });
+        drv.apply(ReqInput::Mount {
+            request: RequestId(1),
+        });
+        drv.apply(ReqInput::Mount {
+            request: RequestId(2),
+        });
 
         // The contexts found request 1's first two positions cached.
         drv.apply(ReqInput::Mapped {
-            request: 1,
+            request: RequestId(1),
             prefix: 2,
         });
         // Refusal: a prefix that reaches the record's end leaves no position to compute.
         assert!(matches!(
             drv.apply(ReqInput::Mapped {
-                request: 2,
+                request: RequestId(2),
                 prefix: 2,
             })
             .as_slice(),
@@ -3181,16 +3213,16 @@ fn export_requests_traces() {
 
         // Two steps in flight; a third is refused past max_in_flight.
         drv.apply(ReqInput::Launch {
-            request: 1,
+            request: RequestId(1),
             bound: 1,
         });
         drv.apply(ReqInput::Launch {
-            request: 1,
+            request: RequestId(1),
             bound: 3,
         });
         assert!(matches!(
             drv.apply(ReqInput::Launch {
-                request: 1,
+                request: RequestId(1),
                 bound: 1,
             })
             .as_slice(),
@@ -3198,53 +3230,56 @@ fn export_requests_traces() {
         ));
         // Refusal: a request with steps in flight is not preempted.
         assert!(matches!(
-            drv.apply(ReqInput::Preempt { request: 1 }).as_slice(),
+            drv.apply(ReqInput::Preempt {
+                request: RequestId(1)
+            })
+            .as_slice(),
             [ReqOutput::Rejected { .. }]
         ));
         // Rank 0 finishes the oldest step, then the next; rank 1 the oldest.
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 0,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 0,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 1,
         });
         drv.apply(ReqInput::ContextCommit {
-            request: 1,
+            request: RequestId(1),
             committed: 1,
         });
         drv.apply(ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 1,
         });
         // Refusal: the second step reserved 3 positions.
         assert!(matches!(
             drv.apply(ReqInput::ContextCommit {
-                request: 1,
+                request: RequestId(1),
                 committed: 4,
             })
             .as_slice(),
             [ReqOutput::Rejected { .. }]
         ));
         drv.apply(ReqInput::ContextCommit {
-            request: 1,
+            request: RequestId(1),
             committed: 2,
         });
         // The oldest step reaches the record's end: one token.
         drv.apply(ReqInput::RecordCommitTokens {
-            request: 1,
+            request: RequestId(1),
             tokens: vec![7],
             named_outputs: BTreeMap::new(),
         });
         // Refusal: the second step's two positions past the end sampled two tokens.
         assert!(matches!(
             drv.apply(ReqInput::RecordCommitTokens {
-                request: 1,
+                request: RequestId(1),
                 tokens: vec![8],
                 named_outputs: BTreeMap::new(),
             })
@@ -3252,100 +3287,117 @@ fn export_requests_traces() {
             [ReqOutput::Rejected { .. }]
         ));
         drv.apply(ReqInput::RecordCommitTokens {
-            request: 1,
+            request: RequestId(1),
             tokens: vec![8, 9],
             named_outputs: BTreeMap::new(),
         });
         // Two more sampled tokens, the first an end-of-sequence token: the record keeps it and
         // ends there.
         drv.apply(ReqInput::Launch {
-            request: 1,
+            request: RequestId(1),
             bound: 2,
         });
         for r in [0, 1] {
             drv.apply(ReqInput::RankFinish {
-                request: 1,
+                request: RequestId(1),
                 rank: r,
             });
         }
         drv.apply(ReqInput::ContextCommit {
-            request: 1,
+            request: RequestId(1),
             committed: 2,
         });
         drv.apply(ReqInput::RecordCommitTokens {
-            request: 1,
+            request: RequestId(1),
             tokens: vec![99, 10],
             named_outputs: BTreeMap::new(),
         });
         // An ended record leaves; its id is admitted again and discarded.
-        drv.apply(ReqInput::Forget { request: 1 });
+        drv.apply(ReqInput::Forget {
+            request: RequestId(1),
+        });
         drv.apply(ReqInput::Admit {
-            request: 1,
+            request: RequestId(1),
             prompt: vec![1, 2, 3],
             seed: 5,
             stop: eos_stop,
         });
         assert!(matches!(
-            drv.apply(ReqInput::Forget { request: 1 }).as_slice(),
+            drv.apply(ReqInput::Forget {
+                request: RequestId(1)
+            })
+            .as_slice(),
             [ReqOutput::Rejected { .. }]
         ));
-        drv.apply(ReqInput::Discard { request: 1 });
-        drv.apply(ReqInput::Forget { request: 1 });
+        drv.apply(ReqInput::Discard {
+            request: RequestId(1),
+        });
+        drv.apply(ReqInput::Forget {
+            request: RequestId(1),
+        });
 
         // Request 2's committed step is lost with its group before the record takes it.
         drv.apply(ReqInput::Launch {
-            request: 2,
+            request: RequestId(2),
             bound: 2,
         });
         for r in [1, 0] {
             drv.apply(ReqInput::RankFinish {
-                request: 2,
+                request: RequestId(2),
                 rank: r,
             });
         }
         drv.apply(ReqInput::ContextCommit {
-            request: 2,
+            request: RequestId(2),
             committed: 2,
         });
-        drv.apply(ReqInput::Lose { request: 2 });
-        drv.apply(ReqInput::Mount { request: 2 });
-        drv.apply(ReqInput::Preempt { request: 2 });
-        drv.apply(ReqInput::Mount { request: 2 });
+        drv.apply(ReqInput::Lose {
+            request: RequestId(2),
+        });
+        drv.apply(ReqInput::Mount {
+            request: RequestId(2),
+        });
+        drv.apply(ReqInput::Preempt {
+            request: RequestId(2),
+        });
+        drv.apply(ReqInput::Mount {
+            request: RequestId(2),
+        });
         drv.apply(ReqInput::Launch {
-            request: 2,
+            request: RequestId(2),
             bound: 2,
         });
         for r in [0, 1] {
             drv.apply(ReqInput::RankFinish {
-                request: 2,
+                request: RequestId(2),
                 rank: r,
             });
         }
         drv.apply(ReqInput::ContextCommit {
-            request: 2,
+            request: RequestId(2),
             committed: 2,
         });
         drv.apply(ReqInput::RecordCommitTokens {
-            request: 2,
+            request: RequestId(2),
             tokens: vec![11],
             named_outputs: BTreeMap::new(),
         });
         drv.apply(ReqInput::Launch {
-            request: 2,
+            request: RequestId(2),
             bound: 1,
         });
         for r in [1, 0] {
             drv.apply(ReqInput::RankFinish {
-                request: 2,
+                request: RequestId(2),
                 rank: r,
             });
         }
         drv.apply(ReqInput::ContextCommit {
-            request: 2,
+            request: RequestId(2),
             committed: 1,
         });
         drv.apply(ReqInput::RecordFinish {
-            request: 2,
+            request: RequestId(2),
             named_outputs: BTreeMap::new(),
         });
         drv.lines
@@ -4863,7 +4915,7 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
     // Requests: replay_checked + mutation detection (wrong TP rank set).
     let req_inputs = vec![
         ReqInput::Admit {
-            request: 1,
+            request: RequestId(1),
             prompt: vec![1, 2],
             seed: 5,
             stop: Stop {
@@ -4873,25 +4925,27 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
                 ignore_eos: false,
             },
         },
-        ReqInput::Mount { request: 1 },
+        ReqInput::Mount {
+            request: RequestId(1),
+        },
         ReqInput::Launch {
-            request: 1,
+            request: RequestId(1),
             bound: 2,
         },
         ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 0,
         },
         ReqInput::RankFinish {
-            request: 1,
+            request: RequestId(1),
             rank: 1,
         },
         ReqInput::ContextCommit {
-            request: 1,
+            request: RequestId(1),
             committed: 2,
         },
         ReqInput::RecordCommitTokens {
-            request: 1,
+            request: RequestId(1),
             tokens: vec![3],
             named_outputs: BTreeMap::new(),
         },
@@ -5025,7 +5079,7 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
                 prompt.push(100 + choices.below(50) as u32);
             }
             inputs.push_back(ServInput::Arrived(Arrival {
-                request: next_id,
+                request: RequestId(next_id),
                 prompt,
                 seed: next_id,
                 stop: Stop {
@@ -5047,7 +5101,7 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
         }
         if choices.below(25) == 0 {
             inputs.push_back(ServInput::Cancelled {
-                request: 1 + choices.below(next_id),
+                request: RequestId(1 + choices.below(next_id)),
             });
         }
         if choices.below(20) == 0 {
@@ -5092,7 +5146,7 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
 
         // A step: the schedule takes every ready request within the budget.
         if !s.deciding() {
-            let stated: BTreeMap<u64, u32> = s
+            let stated: BTreeMap<RequestId, u32> = s
                 .candidates()
                 .0
                 .iter()

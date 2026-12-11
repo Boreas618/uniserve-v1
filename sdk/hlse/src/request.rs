@@ -324,8 +324,7 @@ pub enum TruncationSide {
 }
 
 /// The identifier of a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct RequestId(pub u64);
+pub use hlse_core::fault::RequestId;
 
 /// Lazy guest-side cache for request metadata that is immutable for the life of a request.
 ///

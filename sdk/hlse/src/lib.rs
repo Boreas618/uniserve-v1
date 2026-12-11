@@ -278,14 +278,7 @@ mod boundary {
         }
     }
 
-    /// The kind of memory an arena is.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    pub enum Medium {
-        /// A GPU's memory.
-        Device,
-        /// A host's memory.
-        Host,
-    }
+    pub use hlse_core::storage::{Medium, Page};
 
     /// One arena of the host, as the allocator sees it.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,23 +300,6 @@ mod boundary {
         /// runtime (`0` when unspecified by the host).
         #[serde(default)]
         pub granularity: u64,
-    }
-
-    /// A page's place: its arena and its bytes there.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-    pub struct Page {
-        pub arena: u32,
-        /// The byte the page starts at.
-        pub offset: u64,
-        /// The page's bytes.
-        pub bytes: u64,
-    }
-
-    impl Page {
-        /// The byte after the page's last.
-        pub fn end(&self) -> u64 {
-            self.offset + self.bytes
-        }
     }
 
     /// How a symmetric buffer's memory is filled once, when it is reserved: the state the protocol of

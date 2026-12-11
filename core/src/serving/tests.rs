@@ -187,10 +187,10 @@ fn contains<F: Fn(&Output) -> bool>(outputs: &[Output], f: F) -> bool {
 fn a_request_is_served_from_arrival_to_forgetting() {
     let mut s = serving(2);
 
-    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 3);
+    let out = arrive(&mut s, RequestId(7), &[1, 2, 3, 4, 5], 3);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Admit(a) if a.request() == 7)
+        |o| matches!(o, Output::Admit(a) if a.request() == RequestId(7))
     ));
     let next = out.iter().find_map(|o| match o {
         Output::Next(next) => Some(next.view()),
@@ -212,7 +212,7 @@ fn a_request_is_served_from_arrival_to_forgetting() {
         out.iter()
             .all(|o| matches!(o, Output::Admit(_) | Output::Map(_)))
     );
-    let out = decide(&mut s, &[(7, 5)]);
+    let out = decide(&mut s, &[(RequestId(7), 5)]);
     assert!(contains(
         &out,
         |o| matches!(o, Output::Grow(g) if g.positions() == (0, 5))
@@ -231,7 +231,7 @@ fn a_request_is_served_from_arrival_to_forgetting() {
 
     // The step ends with the token it sampled.
     let out = finish(&mut s, launch, &[&[10]]);
-    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![10]))]);
+    assert_eq!(told(&out), vec![(RequestId(7), &Event::Tokens(vec![10]))]);
     assert!(contains(
         &out,
         |o| matches!(o, Output::Publish(p) if p.blocks().len() == 1)
@@ -241,7 +241,7 @@ fn a_request_is_served_from_arrival_to_forgetting() {
     // Two more decode steps; the second meets the token limit.
     let mut all = Vec::new();
     for token in [11, 12] {
-        let out = decide(&mut s, &[(7, 1)]);
+        let out = decide(&mut s, &[(RequestId(7), 1)]);
         let mut out = place(&mut s, out);
         let launch = launches(&mut out)
             .pop_front()
@@ -255,16 +255,16 @@ fn a_request_is_served_from_arrival_to_forgetting() {
     assert_eq!(
         told(&all),
         vec![
-            (7, &Event::Tokens(vec![11])),
-            (7, &Event::Tokens(vec![12])),
-            (7, &Event::End(End::Stopped))
+            (RequestId(7), &Event::Tokens(vec![11])),
+            (RequestId(7), &Event::Tokens(vec![12])),
+            (RequestId(7), &Event::End(End::Stopped))
         ]
     );
     assert!(contains(
         &all,
-        |o| matches!(o, Output::Forget(f) if f.request() == 7)
+        |o| matches!(o, Output::Forget(f) if f.request() == RequestId(7))
     ));
-    assert!(!s.ids.contains_key(&7));
+    assert!(!s.ids.contains_key(&RequestId(7)));
     assert_eq!(s.refused, 0);
     let _ = out;
 }
@@ -275,17 +275,17 @@ fn a_request_is_served_from_arrival_to_forgetting() {
 #[test]
 fn a_refused_answer_leaves_no_effect() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 1, &[1, 2, 3], 8);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3], 8);
     let _ = answer_next(&mut s, out, 3);
     let before = s.candidates();
     let steps = s.contexts.requests()[0].steps.len();
 
-    let out = decide(&mut s, &[(1, 4)]);
+    let out = decide(&mut s, &[(RequestId(1), 4)]);
     assert_eq!(out.len(), 1);
     assert!(matches!(
         &out[0],
         Output::Fault(Fault::BeyondPending {
-            request: 1,
+            request: RequestId(1),
             tokens: 4,
             ..
         })
@@ -295,7 +295,7 @@ fn a_refused_answer_leaves_no_effect() {
     assert_eq!(s.candidates(), before);
 
     // The same request with what the model stated is accepted.
-    let out = decide(&mut s, &[(1, 3)]);
+    let out = decide(&mut s, &[(RequestId(1), 3)]);
     assert!(contains(&out, |o| matches!(o, Output::Grow(_))));
 }
 
@@ -306,9 +306,9 @@ fn a_refused_answer_leaves_no_effect() {
 #[test]
 fn a_short_reservation_launches_nothing_and_releases_nothing_the_pool_gave_up() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5, 6], 8);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3, 4, 5, 6], 8);
     let _ = answer_next(&mut s, out, 6);
-    let out = decide(&mut s, &[(1, 6)]);
+    let out = decide(&mut s, &[(RequestId(1), 6)]);
     let mut released = Vec::new();
     for output in out {
         if let Output::Grow(grow) = output {
@@ -325,7 +325,7 @@ fn a_short_reservation_launches_nothing_and_releases_nothing_the_pool_gave_up() 
     );
     assert!(!s.deciding());
     assert_eq!(s.contexts.requests()[0].steps.len(), 0);
-    assert_eq!(s.candidates().0, vec![1]);
+    assert_eq!(s.candidates().0, vec![RequestId(1)]);
 }
 
 /// A request cancelled while a step of it runs is told it ended at once, but the positions it
@@ -334,15 +334,20 @@ fn a_short_reservation_launches_nothing_and_releases_nothing_the_pool_gave_up() 
 #[test]
 fn a_cancelled_request_releases_its_positions_once_its_batch_ended() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(1, 5)]);
+    let out = decide(&mut s, &[(RequestId(1), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("launched");
 
-    s.take(Input::Cancelled { request: 1 });
+    s.take(Input::Cancelled {
+        request: RequestId(1),
+    });
     let out = settled(&mut s);
-    assert_eq!(told(&out), vec![(1, &Event::End(End::Cancelled))]);
+    assert_eq!(
+        told(&out),
+        vec![(RequestId(1), &Event::End(End::Cancelled))]
+    );
     assert!(!contains(&out, |o| matches!(
         o,
         Output::Release(_) | Output::Forget(_)
@@ -356,7 +361,7 @@ fn a_cancelled_request_releases_its_positions_once_its_batch_ended() {
     assert!(contains(&out, |o| matches!(o, Output::Release(_))));
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Forget(f) if f.request() == 1)
+        |o| matches!(o, Output::Forget(f) if f.request() == RequestId(1))
     ));
 }
 
@@ -365,11 +370,11 @@ fn a_cancelled_request_releases_its_positions_once_its_batch_ended() {
 #[test]
 fn an_answer_launches_once_a_request_ending_under_it_leaves_its_other_reservations_placed() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = arrive(&mut s, 2, &[11, 12, 13, 14, 15, 16], 8);
+    let out = arrive(&mut s, RequestId(2), &[11, 12, 13, 14, 15, 16], 8);
     let _ = answer_next(&mut s, out, 6);
-    let out = decide(&mut s, &[(1, 5), (2, 6)]);
+    let out = decide(&mut s, &[(RequestId(1), 5), (RequestId(2), 6)]);
 
     // Request 1's reservation is placed; request 2 is cancelled while its own waits.
     let mut grows: Vec<Grow> = out
@@ -381,13 +386,18 @@ fn an_answer_launches_once_a_request_ending_under_it_leaves_its_other_reservatio
         .collect();
     let second = grows.pop().expect("request 2's reservation");
     let first = grows.pop().expect("request 1's reservation");
-    assert_eq!((first.request(), second.request()), (1, 2));
+    assert_eq!(
+        (first.request(), second.request()),
+        (RequestId(1), RequestId(2))
+    );
     s.take(first.placed());
     let out = settled(&mut s);
     assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
     assert!(s.deciding());
 
-    s.take(Input::Cancelled { request: 2 });
+    s.take(Input::Cancelled {
+        request: RequestId(2),
+    });
     let mut out = settled(&mut s);
     let launched = launches(&mut out)
         .pop_front()
@@ -398,7 +408,7 @@ fn an_answer_launches_once_a_request_ending_under_it_leaves_its_other_reservatio
             .iter()
             .map(|row| row.request)
             .collect::<Vec<_>>(),
-        vec![1]
+        vec![RequestId(1)]
     );
     assert!(!s.deciding());
 }
@@ -430,11 +440,11 @@ fn released_of(outputs: &[Output], request: RequestId) -> Vec<(usize, usize)> {
 fn a_withdrawn_answer_releases_an_unplaced_reservation_only_once_the_pool_answers_it_placed() {
     for answered_placed in [true, false] {
         let mut s = serving(2);
-        let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+        let out = arrive(&mut s, RequestId(1), &[1, 2, 3, 4, 5], 8);
         let _ = answer_next(&mut s, out, 5);
-        let out = arrive(&mut s, 2, &[11, 12, 13, 14, 15, 16], 8);
+        let out = arrive(&mut s, RequestId(2), &[11, 12, 13, 14, 15, 16], 8);
         let _ = answer_next(&mut s, out, 6);
-        let out = decide(&mut s, &[(1, 5), (2, 6)]);
+        let out = decide(&mut s, &[(RequestId(1), 5), (RequestId(2), 6)]);
         let mut grows: Vec<Grow> = out
             .into_iter()
             .filter_map(|output| match output {
@@ -452,12 +462,15 @@ fn a_withdrawn_answer_releases_an_unplaced_reservation_only_once_the_pool_answer
         assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
         assert!(!s.deciding());
         // Request 1's placed reservation: positions 0 .. 5, in blocks of `B` (4) positions.
-        assert_eq!(released_of(&out, 1), vec![(0, 0), (0, 1)]);
+        assert_eq!(released_of(&out, RequestId(1)), vec![(0, 0), (0, 1)]);
         // Request 2's unplaced one: nothing yet, and no decision takes it until the pool answers.
-        assert_eq!(released_of(&out, 2), Vec::<(usize, usize)>::new());
-        assert_eq!(s.candidates().0, vec![1]);
-        assert!(s.unanswered(2));
-        assert!(!s.unanswered(1));
+        assert_eq!(
+            released_of(&out, RequestId(2)),
+            Vec::<(usize, usize)>::new()
+        );
+        assert_eq!(s.candidates().0, vec![RequestId(1)]);
+        assert!(s.unanswered(RequestId(2)));
+        assert!(!s.unanswered(RequestId(1)));
         assert_eq!(s.contexts.requests()[0].steps.len(), 0);
         assert_eq!(s.contexts.requests()[1].steps.len(), 0);
 
@@ -476,17 +489,21 @@ fn a_withdrawn_answer_releases_an_unplaced_reservation_only_once_the_pool_answer
         } else {
             Vec::new()
         };
-        assert_eq!(released_of(&out, 2), expected, "placed: {answered_placed}");
-        assert!(!s.unanswered(2));
+        assert_eq!(
+            released_of(&out, RequestId(2)),
+            expected,
+            "placed: {answered_placed}"
+        );
+        assert!(!s.unanswered(RequestId(2)));
         // The request is asked its next step again, and is a candidate once the model answers.
         assert!(contains(
             &out,
-            |o| matches!(o, Output::Next(n) if n.request() == 2)
+            |o| matches!(o, Output::Next(n) if n.request() == RequestId(2))
         ));
         let _ = answer_next(&mut s, out, 6);
         let mut candidates = s.candidates().0;
         candidates.sort();
-        assert_eq!(candidates, vec![1, 2]);
+        assert_eq!(candidates, vec![RequestId(1), RequestId(2)]);
 
         s.take(Input::Withdraw);
         assert_eq!(s.refused, refused + 1, "no answer is open");
@@ -503,9 +520,9 @@ fn a_withdrawn_answer_releases_an_unplaced_reservation_only_once_the_pool_answer
 fn a_commit_before_the_pools_answer_releases_what_only_that_reservation_reserved_once_placed() {
     for answered_placed in [true, false] {
         let mut s = serving(2);
-        let out = arrive(&mut s, 1, &[1, 2, 3], 16);
+        let out = arrive(&mut s, RequestId(1), &[1, 2, 3], 16);
         let _ = answer_next(&mut s, out, 3);
-        let out = decide(&mut s, &[(1, 3)]);
+        let out = decide(&mut s, &[(RequestId(1), 3)]);
         let mut out = place(&mut s, out);
         let prompt = launches(&mut out).pop_front().expect("the prompt's step");
         // The model is asked again with the prompt's step in flight, and states four positions:
@@ -515,7 +532,7 @@ fn a_commit_before_the_pools_answer_releases_what_only_that_reservation_reserved
         let asked = finish(&mut s, prompt, &[&[10]]);
 
         // The drafted step reserves positions 3 .. 7 (blocks 0 and 1) and launches.
-        let out = decide(&mut s, &[(1, 4)]);
+        let out = decide(&mut s, &[(RequestId(1), 4)]);
         let mut out = place(&mut s, out);
         let drafted = launches(&mut out).pop_front().expect("the drafted step");
         assert!(out.is_empty());
@@ -523,7 +540,7 @@ fn a_commit_before_the_pools_answer_releases_what_only_that_reservation_reserved
         // The next step reserves positions 7 .. 11: block 2 only this reservation made private.
         // The pool has not answered its `Grow`.
         let _ = answer_next(&mut s, asked, 4);
-        let out = decide(&mut s, &[(1, 4)]);
+        let out = decide(&mut s, &[(RequestId(1), 4)]);
         let grow = out
             .into_iter()
             .find_map(|output| match output {
@@ -535,7 +552,10 @@ fn a_commit_before_the_pools_answer_releases_what_only_that_reservation_reserved
         // The drafted step lands keeping one position, before the pool's answer is read: the
         // reservation now ends at position 8, and block 2 is not released.
         let out = finish(&mut s, drafted, &[&[11]]);
-        assert_eq!(released_of(&out, 1), Vec::<(usize, usize)>::new());
+        assert_eq!(
+            released_of(&out, RequestId(1)),
+            Vec::<(usize, usize)>::new()
+        );
         assert_eq!(
             s.contexts.requests()[0].tab[0][2],
             crate::contexts::Cell::Empty
@@ -556,7 +576,11 @@ fn a_commit_before_the_pools_answer_releases_what_only_that_reservation_reserved
         } else {
             vec![(0, 1)]
         };
-        assert_eq!(released_of(&out, 1), expected, "placed: {answered_placed}");
+        assert_eq!(
+            released_of(&out, RequestId(1)),
+            expected,
+            "placed: {answered_placed}"
+        );
         assert_eq!(
             contains(&out, |o| matches!(o, Output::Launch(_))),
             answered_placed
@@ -573,23 +597,23 @@ fn a_commit_before_the_pools_answer_releases_what_only_that_reservation_reserved
 fn an_end_before_the_pools_answer_never_releases_what_only_that_reservation_reserved() {
     for answered_placed in [true, false] {
         let mut s = serving(2);
-        let out = arrive(&mut s, 1, &[1, 2, 3], 16);
+        let out = arrive(&mut s, RequestId(1), &[1, 2, 3], 16);
         let _ = answer_next(&mut s, out, 3);
-        let out = decide(&mut s, &[(1, 3)]);
+        let out = decide(&mut s, &[(RequestId(1), 3)]);
         let mut out = place(&mut s, out);
         let prompt = launches(&mut out).pop_front().expect("the prompt's step");
         let _ = answer_next(&mut s, out, 4);
         let asked = finish(&mut s, prompt, &[&[10]]);
 
         // The drafted step reserves positions 3 .. 7 (blocks 0 and 1) and launches.
-        let out = decide(&mut s, &[(1, 4)]);
+        let out = decide(&mut s, &[(RequestId(1), 4)]);
         let mut out = place(&mut s, out);
         let drafted = launches(&mut out).pop_front().expect("the drafted step");
 
         // The next step reserves positions 7 .. 11: block 2 only this reservation made private.
         // The pool has not answered its `Grow` when the request is cancelled.
         let _ = answer_next(&mut s, asked, 4);
-        let out = decide(&mut s, &[(1, 4)]);
+        let out = decide(&mut s, &[(RequestId(1), 4)]);
         let grow = out
             .into_iter()
             .find_map(|output| match output {
@@ -598,16 +622,21 @@ fn an_end_before_the_pools_answer_never_releases_what_only_that_reservation_rese
             })
             .expect("the next step's reservation");
 
-        s.take(Input::Cancelled { request: 1 });
-        let mut released = released_of(&settled(&mut s), 1);
+        s.take(Input::Cancelled {
+            request: RequestId(1),
+        });
+        let mut released = released_of(&settled(&mut s), RequestId(1));
         s.take(if answered_placed {
             grow.placed()
         } else {
             grow.short()
         });
-        released.extend(released_of(&settled(&mut s), 1));
+        released.extend(released_of(&settled(&mut s), RequestId(1)));
         // The drafted step's batch ends: the request is forgotten and what it held is released.
-        released.extend(released_of(&finish(&mut s, drafted, &[&[11]]), 1));
+        released.extend(released_of(
+            &finish(&mut s, drafted, &[&[11]]),
+            RequestId(1),
+        ));
         released.sort();
 
         assert_eq!(released, vec![(0, 0), (0, 1)], "placed: {answered_placed}");
@@ -620,9 +649,9 @@ fn an_end_before_the_pools_answer_never_releases_what_only_that_reservation_rese
 #[test]
 fn a_request_resumes_only_once_the_pool_answered_its_withdrawn_reservation() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(1, 5)]);
+    let out = decide(&mut s, &[(RequestId(1), 5)]);
     let grow = out
         .into_iter()
         .find_map(|output| match output {
@@ -632,12 +661,16 @@ fn a_request_resumes_only_once_the_pool_answered_its_withdrawn_reservation() {
         .expect("request 1's reservation");
     s.take(Input::Withdraw);
     let _ = settled(&mut s);
-    s.take(Input::Preempt { request: 1 });
+    s.take(Input::Preempt {
+        request: RequestId(1),
+    });
     let _ = settled(&mut s);
-    assert_eq!(s.preempted(), vec![1]);
+    assert_eq!(s.preempted(), vec![RequestId(1)]);
 
     let refused = s.refused;
-    s.take(Input::Resume { request: 1 });
+    s.take(Input::Resume {
+        request: RequestId(1),
+    });
     let out = settled(&mut s);
     assert_eq!(
         s.refused,
@@ -648,7 +681,9 @@ fn a_request_resumes_only_once_the_pool_answered_its_withdrawn_reservation() {
 
     s.take(grow.short());
     let _ = settled(&mut s);
-    s.take(Input::Resume { request: 1 });
+    s.take(Input::Resume {
+        request: RequestId(1),
+    });
     let out = settled(&mut s);
     assert_eq!(s.refused, refused + 1);
     assert!(contains(&out, |o| matches!(o, Output::Map(_))));
@@ -662,11 +697,11 @@ fn a_request_resumes_only_once_the_pool_answered_its_withdrawn_reservation() {
 #[test]
 fn an_invalidated_answer_launches_only_with_the_models_new_answer() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = arrive(&mut s, 2, &[11, 12, 13, 14, 15, 16], 8);
+    let out = arrive(&mut s, RequestId(2), &[11, 12, 13, 14, 15, 16], 8);
     let _ = answer_next(&mut s, out, 6);
-    let out = decide_on(&mut s, 0, &[(1, 5)]);
+    let out = decide_on(&mut s, 0, &[(RequestId(1), 5)]);
     let grow = out
         .into_iter()
         .find_map(|output| match output {
@@ -689,7 +724,7 @@ fn an_invalidated_answer_launches_only_with_the_models_new_answer() {
     let answered = settled(&mut s);
     assert!(contains(
         &answered,
-        |o| matches!(o, Output::Release(r) if r.request() == 1)
+        |o| matches!(o, Output::Release(r) if r.request() == RequestId(1))
     ));
     out.extend(answered);
     let mut asked: Vec<RequestId> = out
@@ -700,17 +735,17 @@ fn an_invalidated_answer_launches_only_with_the_models_new_answer() {
         })
         .collect();
     asked.sort_unstable();
-    assert_eq!(asked, vec![1, 2]);
+    assert_eq!(asked, vec![RequestId(1), RequestId(2)]);
     assert!(s.candidates().0.is_empty(), "no answer stands");
 
     for output in out {
         if let Output::Next(next) = output {
-            let positions = if next.request() == 1 { 5 } else { 6 };
+            let positions = if next.request() == RequestId(1) { 5 } else { 6 };
             s.take(next.answer(Some((1, positions))));
             let _ = settled(&mut s);
         }
     }
-    let out = decide(&mut s, &[(1, 5), (2, 6)]);
+    let out = decide(&mut s, &[(RequestId(1), 5), (RequestId(2), 6)]);
     let mut out = place(&mut s, out);
     let launched = launches(&mut out)
         .pop_front()
@@ -720,7 +755,7 @@ fn an_invalidated_answer_launches_only_with_the_models_new_answer() {
         .iter()
         .map(|row| (row.request, row.function))
         .collect();
-    assert_eq!(functions, vec![(1, 1), (2, 1)]);
+    assert_eq!(functions, vec![(RequestId(1), 1), (RequestId(2), 1)]);
 }
 
 /// A shared block a request holds is never reclaimed; once nothing holds it the pool may free it,
@@ -729,9 +764,9 @@ fn an_invalidated_answer_launches_only_with_the_models_new_answer() {
 fn a_reclaimed_block_cannot_be_mapped() {
     let mut s = serving(2);
     let prompt = [1, 2, 3, 4, 5, 6];
-    let out = arrive(&mut s, 1, &prompt, 2);
+    let out = arrive(&mut s, RequestId(1), &prompt, 2);
     let _ = answer_next(&mut s, out, 6);
-    let out = decide(&mut s, &[(1, 6)]);
+    let out = decide(&mut s, &[(RequestId(1), 6)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("launched");
     let out = finish(&mut s, launch, &[&[10]]);
@@ -753,23 +788,27 @@ fn a_reclaimed_block_cannot_be_mapped() {
     assert!(matches!(&out[..], [Output::Reclaim(r)] if r.block() == 100 && !r.granted()));
 
     // A second request with the same prompt maps it.
-    let out = arrive(&mut s, 2, &prompt, 2);
+    let out = arrive(&mut s, RequestId(2), &prompt, 2);
     assert!(contains(
         &out,
         |o| matches!(o, Output::Map(m) if m.prefix() == B && m.blocks().len() == 1)
     ));
-    s.take(Input::Cancelled { request: 2 });
+    s.take(Input::Cancelled {
+        request: RequestId(2),
+    });
     let _ = settled(&mut s);
 
     // The first request ends; nothing holds the block, and the pool may free it.
-    s.take(Input::Cancelled { request: 1 });
+    s.take(Input::Cancelled {
+        request: RequestId(1),
+    });
     let _ = settled(&mut s);
     s.take(Input::Reclaim { block: 100 });
     let out = settled(&mut s);
     assert!(matches!(&out[..], [Output::Reclaim(r)] if r.block() == 100 && r.granted()));
 
     // A third request with the same prompt maps nothing.
-    let out = arrive(&mut s, 3, &prompt, 2);
+    let out = arrive(&mut s, RequestId(3), &prompt, 2);
     assert!(contains(
         &out,
         |o| matches!(o, Output::Map(m) if m.prefix() == 0 && m.blocks().is_empty())
@@ -781,7 +820,7 @@ fn a_reclaimed_block_cannot_be_mapped() {
 #[test]
 fn an_arrival_the_core_cannot_serve_is_refused() {
     let mut s = serving(2);
-    let _ = arrive(&mut s, 1, &[1, 2], 8);
+    let _ = arrive(&mut s, RequestId(1), &[1, 2], 8);
     for (request, prompt, home) in [
         (1, vec![1, 2], 0),
         (2, vec![], 0),
@@ -789,7 +828,7 @@ fn an_arrival_the_core_cannot_serve_is_refused() {
         (4, vec![1], 5),
     ] {
         s.take(Input::Arrived(Arrival {
-            request,
+            request: RequestId(request),
             prompt,
             seed: 0,
             stop: stop(8),
@@ -803,7 +842,10 @@ fn an_arrival_the_core_cannot_serve_is_refused() {
             chain: None,
         }));
         let out = settled(&mut s);
-        assert_eq!(told(&out), vec![(request, &Event::End(End::Refused))]);
+        assert_eq!(
+            told(&out),
+            vec![(RequestId(request), &Event::End(End::Refused))]
+        );
     }
     assert_eq!(
         s.contexts
@@ -820,15 +862,15 @@ fn an_arrival_the_core_cannot_serve_is_refused() {
 #[test]
 fn two_steps_of_a_request_in_flight_land_in_order() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 1, &[1, 2, 3], 8);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3], 8);
     let _ = answer_next(&mut s, out, 3);
-    let out = decide(&mut s, &[(1, 3)]);
+    let out = decide(&mut s, &[(RequestId(1), 3)]);
     let mut out = place(&mut s, out);
     let first = launches(&mut out).pop_front().expect("first step");
     // The model is asked again with the step in flight, and states one more position.
     let out = answer_next(&mut s, out, 1);
     assert!(out.is_empty());
-    let out = decide(&mut s, &[(1, 1)]);
+    let out = decide(&mut s, &[(RequestId(1), 1)]);
     let mut out = place(&mut s, out);
     let second = launches(&mut out).pop_front().expect("second step");
     assert_eq!(second.rows()[0].base, 3);
@@ -842,8 +884,8 @@ fn two_steps_of_a_request_in_flight_land_in_order() {
     assert_eq!(
         told_all,
         vec![
-            (1, "Tokens([10])".to_owned()),
-            (1, "Tokens([11])".to_owned())
+            (RequestId(1), "Tokens([10])".to_owned()),
+            (RequestId(1), "Tokens([11])".to_owned())
         ]
     );
 }
@@ -853,22 +895,22 @@ fn two_steps_of_a_request_in_flight_land_in_order() {
 #[test]
 fn a_failed_row_ends_its_request_and_releases_its_positions() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(1, 5)]);
+    let out = decide(&mut s, &[(RequestId(1), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("launched");
 
     s.take(launch.finished(vec![RowOutcome::Failed]));
     let out = settled(&mut s);
-    assert_eq!(told(&out), vec![(1, &Event::End(End::Failed))]);
+    assert_eq!(told(&out), vec![(RequestId(1), &Event::End(End::Failed))]);
     assert!(!contains(&out, |o| matches!(o, Output::Publish(_))));
     assert!(contains(&out, |o| matches!(o, Output::Release(_))));
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Forget(f) if f.request() == 1)
+        |o| matches!(o, Output::Forget(f) if f.request() == RequestId(1))
     ));
-    assert!(!s.ids.contains_key(&1));
+    assert!(!s.ids.contains_key(&RequestId(1)));
 }
 
 /// A request whose record reaches the length limit is told the tokens of its last step, then
@@ -877,13 +919,13 @@ fn a_failed_row_ends_its_request_and_releases_its_positions() {
 fn a_request_at_the_length_limit_ends_after_its_last_tokens() {
     let mut s = serving(2);
     let prompt: Vec<Token> = (1..=62).collect();
-    let out = arrive(&mut s, 1, &prompt, 1000);
+    let out = arrive(&mut s, RequestId(1), &prompt, 1000);
     // The prompt in chunks of the step bound (16), the last one sampling a token.
     let mut out = answer_next(&mut s, out, 16);
     let mut computed = 0;
     while computed < 62 {
         let chunk = (62 - computed).min(16);
-        let decided = decide(&mut s, &[(1, chunk)]);
+        let decided = decide(&mut s, &[(RequestId(1), chunk)]);
         let mut placed = place(&mut s, decided);
         let launch = launches(&mut placed)
             .pop_front()
@@ -893,14 +935,14 @@ fn a_request_at_the_length_limit_ends_after_its_last_tokens() {
         let tokens: &[Token] = if computed == 62 { &[70] } else { &[] };
         out = finish(&mut s, launch, &[tokens]);
         if computed == 62 {
-            assert_eq!(told(&out), vec![(1, &Event::Tokens(vec![70]))]);
+            assert_eq!(told(&out), vec![(RequestId(1), &Event::Tokens(vec![70]))]);
         }
         out = answer_next(&mut s, out, 16);
     }
     let _ = out;
 
     // One decode step reaches the limit.
-    let out = decide(&mut s, &[(1, 1)]);
+    let out = decide(&mut s, &[(RequestId(1), 1)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out)
         .pop_front()
@@ -909,11 +951,14 @@ fn a_request_at_the_length_limit_ends_after_its_last_tokens() {
     let out = finish(&mut s, launch, &[&[71]]);
     assert_eq!(
         told(&out),
-        vec![(1, &Event::Tokens(vec![71])), (1, &Event::End(End::Length))]
+        vec![
+            (RequestId(1), &Event::Tokens(vec![71])),
+            (RequestId(1), &Event::End(End::Length))
+        ]
     );
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Forget(f) if f.request() == 1)
+        |o| matches!(o, Output::Forget(f) if f.request() == RequestId(1))
     ));
 }
 
@@ -924,9 +969,9 @@ fn a_request_at_the_length_limit_ends_after_its_last_tokens() {
 fn a_preempted_request_resumes_from_its_cached_prefix() {
     let mut s = serving(2);
 
-    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(7), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(7, 5)]);
+    let out = decide(&mut s, &[(RequestId(7), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out)
         .pop_front()
@@ -937,23 +982,27 @@ fn a_preempted_request_resumes_from_its_cached_prefix() {
 
     // A request with a step on the device cannot be preempted.
     assert_eq!(s.preemptible(), Vec::<RequestId>::new());
-    s.take(Input::Preempt { request: 7 });
+    s.take(Input::Preempt {
+        request: RequestId(7),
+    });
     assert!(settled(&mut s).is_empty());
     assert_eq!(s.refused, 1);
 
     let out = finish(&mut s, launch, &[&[10]]);
-    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![10]))]);
+    assert_eq!(told(&out), vec![(RequestId(7), &Event::Tokens(vec![10]))]);
 
     // Idle: it is preempted, releasing its private cells; its client is told nothing.
-    assert_eq!(s.preemptible(), vec![7]);
-    s.take(Input::Preempt { request: 7 });
+    assert_eq!(s.preemptible(), vec![RequestId(7)]);
+    s.take(Input::Preempt {
+        request: RequestId(7),
+    });
     let out = settled(&mut s);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Release(r) if r.request() == 7)
+        |o| matches!(o, Output::Release(r) if r.request() == RequestId(7))
     ));
     assert!(told(&out).is_empty());
-    assert_eq!(s.preempted(), vec![7]);
+    assert_eq!(s.preempted(), vec![RequestId(7)]);
     // The question asked before the preemption is answered by nothing.
     let refused = s.refused;
     let _ = answer_next(&mut s, stale, 1);
@@ -961,11 +1010,13 @@ fn a_preempted_request_resumes_from_its_cached_prefix() {
 
     // Resumed: the published block maps positions [0, 4); the model is asked with the record
     // staged through its last token.
-    s.take(Input::Resume { request: 7 });
+    s.take(Input::Resume {
+        request: RequestId(7),
+    });
     let out = settled(&mut s);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Map(m) if m.request() == 7 && m.prefix() == 4)
+        |o| matches!(o, Output::Map(m) if m.request() == RequestId(7) && m.prefix() == 4)
     ));
     let view = out.iter().find_map(|o| match o {
         Output::Next(next) => Some(next.view()),
@@ -981,7 +1032,7 @@ fn a_preempted_request_resumes_from_its_cached_prefix() {
         })
     );
     let _ = answer_next(&mut s, out, 8);
-    let out = decide(&mut s, &[(7, 2)]);
+    let out = decide(&mut s, &[(RequestId(7), 2)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out)
         .pop_front()
@@ -990,11 +1041,13 @@ fn a_preempted_request_resumes_from_its_cached_prefix() {
     assert!(launch.rows()[0].samples);
     let _ = answer_next(&mut s, out, 1);
     let out = finish(&mut s, launch, &[&[11]]);
-    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![11]))]);
-    assert_eq!(s.view(7).map(|v| v.computed), Some(6));
+    assert_eq!(told(&out), vec![(RequestId(7), &Event::Tokens(vec![11]))]);
+    assert_eq!(s.view(RequestId(7)).map(|v| v.computed), Some(6));
 
     // A request that runs is not resumed.
-    s.take(Input::Resume { request: 7 });
+    s.take(Input::Resume {
+        request: RequestId(7),
+    });
     assert!(settled(&mut s).is_empty());
 }
 
@@ -1007,16 +1060,16 @@ fn a_continuation_preempted_once_its_import_landed_resumes_and_completes() {
     let mut s = serving(2);
 
     // Request 7 computes the prompt and publishes the block of positions [0, 4).
-    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(7), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(7, 5)]);
+    let out = decide(&mut s, &[(RequestId(7), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("the prompt step");
     let _ = finish(&mut s, launch, &[&[10]]);
 
     // Request 8, the same prompt lent by another engine, maps [0, 4) and imports the rest.
     s.take(Input::Arrived(Arrival {
-        request: 8,
+        request: RequestId(8),
         prompt: vec![1, 2, 3, 4, 5],
         seed: 0,
         stop: stop(2),
@@ -1038,26 +1091,30 @@ fn a_continuation_preempted_once_its_import_landed_resumes_and_completes() {
         })
         .expect("the lent positions import");
     assert_eq!(import.positions(), (4, 5));
-    assert!(!s.preemptible().contains(&8));
+    assert!(!s.preemptible().contains(&RequestId(8)));
 
     // The import lands with the token the lender sampled: the request can be preempted now.
     s.take(import.imported(vec![20]));
     let stale = settled(&mut s);
-    assert!(s.preemptible().contains(&8));
-    s.take(Input::Preempt { request: 8 });
+    assert!(s.preemptible().contains(&RequestId(8)));
+    s.take(Input::Preempt {
+        request: RequestId(8),
+    });
     let _ = settled(&mut s);
-    assert_eq!(s.preempted(), vec![8]);
+    assert_eq!(s.preempted(), vec![RequestId(8)]);
     let _ = answer_next(&mut s, stale, 1);
 
     // Resumed, it maps [0, 4) and computes positions 4 and 5, sampling its last token.
-    s.take(Input::Resume { request: 8 });
+    s.take(Input::Resume {
+        request: RequestId(8),
+    });
     let out = settled(&mut s);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Map(m) if m.request() == 8 && m.prefix() == 4)
+        |o| matches!(o, Output::Map(m) if m.request() == RequestId(8) && m.prefix() == 4)
     ));
     let _ = answer_next(&mut s, out, 2);
-    let out = decide(&mut s, &[(8, 2)]);
+    let out = decide(&mut s, &[(RequestId(8), 2)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out)
         .pop_front()
@@ -1065,13 +1122,13 @@ fn a_continuation_preempted_once_its_import_landed_resumes_and_completes() {
     let out = finish(&mut s, launch, &[&[21]]);
     let events: Vec<(RequestId, &Event)> = told(&out)
         .into_iter()
-        .filter(|(request, _)| *request == 8)
+        .filter(|(request, _)| *request == RequestId(8))
         .collect();
     assert_eq!(
         events,
         vec![
-            (8, &Event::Tokens(vec![21])),
-            (8, &Event::End(End::Stopped))
+            (RequestId(8), &Event::Tokens(vec![21])),
+            (RequestId(8), &Event::End(End::Stopped))
         ]
     );
 }
@@ -1090,10 +1147,10 @@ fn an_arrival_maps_only_blocks_published_under_its_own_salt() {
     };
 
     // The first request's prompt step publishes the blocks of positions [0, 4).
-    let out = arrive_salted(&mut s, 7, &prompt, 8, b"tenant-a");
-    assert_eq!(mapped(&out, 7).unwrap_or(0), 0);
+    let out = arrive_salted(&mut s, RequestId(7), &prompt, 8, b"tenant-a");
+    assert_eq!(mapped(&out, RequestId(7)).unwrap_or(0), 0);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(7, 5)]);
+    let out = decide(&mut s, &[(RequestId(7), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out)
         .pop_front()
@@ -1101,10 +1158,10 @@ fn an_arrival_maps_only_blocks_published_under_its_own_salt() {
     let _ = finish(&mut s, launch, &[&[10]]);
 
     // Another salt maps nothing; the same salt maps the four positions.
-    let out = arrive_salted(&mut s, 8, &prompt, 8, b"tenant-b");
-    assert_eq!(mapped(&out, 8).unwrap_or(0), 0);
-    let out = arrive_salted(&mut s, 9, &prompt, 8, b"tenant-a");
-    assert_eq!(mapped(&out, 9), Some(4));
+    let out = arrive_salted(&mut s, RequestId(8), &prompt, 8, b"tenant-b");
+    assert_eq!(mapped(&out, RequestId(8)).unwrap_or(0), 0);
+    let out = arrive_salted(&mut s, RequestId(9), &prompt, 8, b"tenant-a");
+    assert_eq!(mapped(&out, RequestId(9)), Some(4));
 }
 
 /// A change of declaration is refused while a step is on the device. At the step boundary it
@@ -1114,9 +1171,9 @@ fn an_arrival_maps_only_blocks_published_under_its_own_salt() {
 #[test]
 fn a_replaced_declaration_preempts_running_requests_and_maps_nothing_published_before() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(7), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(7, 5)]);
+    let out = decide(&mut s, &[(RequestId(7), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out)
         .pop_front()
@@ -1150,10 +1207,10 @@ fn a_replaced_declaration_preempts_running_requests_and_maps_nothing_published_b
     let out = settled(&mut s);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Release(r) if r.request() == 7)
+        |o| matches!(o, Output::Release(r) if r.request() == RequestId(7))
     ));
     assert!(told(&out).is_empty());
-    assert_eq!(s.preempted(), vec![7]);
+    assert_eq!(s.preempted(), vec![RequestId(7)]);
     let refused = s.refused;
     let _ = answer_next(&mut s, question, 1);
     assert_eq!(
@@ -1163,11 +1220,13 @@ fn a_replaced_declaration_preempts_running_requests_and_maps_nothing_published_b
     );
 
     // Resumed: the block published under the old declaration is not mapped.
-    s.take(Input::Resume { request: 7 });
+    s.take(Input::Resume {
+        request: RequestId(7),
+    });
     let out = settled(&mut s);
     assert!(contains(&out, |o| matches!(
         o,
-        Output::Map(m) if m.request() == 7 && m.prefix() == 0 && m.blocks().is_empty()
+        Output::Map(m) if m.request() == RequestId(7) && m.prefix() == 0 && m.blocks().is_empty()
     )));
     let view = out.iter().find_map(|o| match o {
         Output::Next(next) => Some(next.view()),
@@ -1183,7 +1242,7 @@ fn a_replaced_declaration_preempts_running_requests_and_maps_nothing_published_b
         })
     );
     let _ = answer_next(&mut s, out, 6);
-    let out = decide(&mut s, &[(7, 6)]);
+    let out = decide(&mut s, &[(RequestId(7), 6)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out)
         .pop_front()
@@ -1191,7 +1250,7 @@ fn a_replaced_declaration_preempts_running_requests_and_maps_nothing_published_b
     assert_eq!(launch.rows()[0].staged, Some((0, 6)));
     let _ = answer_next(&mut s, out, 1);
     let out = finish(&mut s, launch, &[&[11]]);
-    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![11]))]);
+    assert_eq!(told(&out), vec![(RequestId(7), &Event::Tokens(vec![11]))]);
     assert!(contains(&out, |o| matches!(
         o,
         Output::Publish(p) if p.blocks().iter().any(|(context, _, _)| *context == 1)
@@ -1262,29 +1321,32 @@ fn computed_on(
 #[test]
 fn a_lost_batch_drops_its_groups_steps_and_its_requests_continue_from_their_committed_positions() {
     let mut s = serving_on(2, 2);
-    let question = computed_on(&mut s, 7, 0, &[1, 2, 3, 4], 10);
-    let other = computed_on(&mut s, 8, 1, &[6, 7, 8], 20);
+    let question = computed_on(&mut s, RequestId(7), 0, &[1, 2, 3, 4], 10);
+    let other = computed_on(&mut s, RequestId(8), 1, &[6, 7, 8], 20);
 
     // Two decode steps of request 7 in flight on group 0, one of request 8 on group 1.
     let _ = answer_next(&mut s, question, 1);
-    let out = decide_on(&mut s, 0, &[(7, 1)]);
+    let out = decide_on(&mut s, 0, &[(RequestId(7), 1)]);
     let mut out = place(&mut s, out);
     let first = launches(&mut out)
         .pop_front()
         .expect("7's first decode step");
     let out = answer_next(&mut s, out, 1);
     assert!(out.is_empty());
-    let out = decide_on(&mut s, 0, &[(7, 1)]);
+    let out = decide_on(&mut s, 0, &[(RequestId(7), 1)]);
     let mut out = place(&mut s, out);
     let second = launches(&mut out)
         .pop_front()
         .expect("7's second decode step");
     let question = out;
     let _ = answer_next(&mut s, other, 1);
-    let out = decide_on(&mut s, 1, &[(8, 1)]);
+    let out = decide_on(&mut s, 1, &[(RequestId(8), 1)]);
     let mut out = place(&mut s, out);
     let spared = launches(&mut out).pop_front().expect("8's decode step");
-    assert_eq!(s.view(7).map(|v| (v.computed, v.in_flight)), Some((4, 2)));
+    assert_eq!(
+        s.view(RequestId(7)).map(|v| (v.computed, v.in_flight)),
+        Some((4, 2))
+    );
 
     // The first batch of group 0 is lost: request 7 keeps its four committed positions (its
     // published block), releases the block its steps were given, and is asked again; its client
@@ -1293,13 +1355,16 @@ fn a_lost_batch_drops_its_groups_steps_and_its_requests_continue_from_their_comm
     let out = settled(&mut s);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Release(r) if r.request() == 7)
+        |o| matches!(o, Output::Release(r) if r.request() == RequestId(7))
     ));
     assert!(told(&out).is_empty());
-    assert_eq!(s.view(7).map(|v| (v.computed, v.in_flight)), Some((4, 0)));
+    assert_eq!(
+        s.view(RequestId(7)).map(|v| (v.computed, v.in_flight)),
+        Some((4, 0))
+    );
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Next(n) if n.request() == 7)
+        |o| matches!(o, Output::Next(n) if n.request() == RequestId(7))
     ));
     let asked = out;
     let refused = s.refusals();
@@ -1320,12 +1385,12 @@ fn a_lost_batch_drops_its_groups_steps_and_its_requests_continue_from_their_comm
 
     // Request 8, on group 1, lands its step.
     let out = finish(&mut s, spared, &[&[21]]);
-    assert_eq!(told(&out), vec![(8, &Event::Tokens(vec![21]))]);
+    assert_eq!(told(&out), vec![(RequestId(8), &Event::Tokens(vec![21]))]);
 
     // Request 7 continues from its committed positions on group 0.
     let _ = answer_next(&mut s, out, 1);
     let _ = answer_next(&mut s, asked, 1);
-    let out = decide_on(&mut s, 0, &[(7, 1)]);
+    let out = decide_on(&mut s, 0, &[(RequestId(7), 1)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out)
         .pop_front()
@@ -1333,7 +1398,7 @@ fn a_lost_batch_drops_its_groups_steps_and_its_requests_continue_from_their_comm
     assert_eq!(launch.rows()[0].base, 4);
     let _ = answer_next(&mut s, out, 1);
     let out = finish(&mut s, launch, &[&[11]]);
-    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![11]))]);
+    assert_eq!(told(&out), vec![(RequestId(7), &Event::Tokens(vec![11]))]);
 }
 
 /// A request a shortage parked when a lost batch takes its step continues from its committed
@@ -1341,24 +1406,26 @@ fn a_lost_batch_drops_its_groups_steps_and_its_requests_continue_from_their_comm
 #[test]
 fn a_lost_batch_asks_again_a_request_a_shortage_parked() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(7), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(7, 5)]);
+    let out = decide(&mut s, &[(RequestId(7), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out)
         .pop_front()
         .expect("the prompt step launches");
     let _ = answer_next(&mut s, out, 1);
-    s.take(Input::DeferShortage { request: 7 });
+    s.take(Input::DeferShortage {
+        request: RequestId(7),
+    });
     let _ = settled(&mut s);
-    assert!(s.is_shortage_waiting(7));
+    assert!(s.is_shortage_waiting(RequestId(7)));
 
     s.take(launch.lost());
     let out = settled(&mut s);
-    assert!(!s.is_shortage_waiting(7));
+    assert!(!s.is_shortage_waiting(RequestId(7)));
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Next(n) if n.request() == 7)
+        |o| matches!(o, Output::Next(n) if n.request() == RequestId(7))
     ));
 }
 
@@ -1368,16 +1435,16 @@ fn a_lost_batch_asks_again_a_request_a_shortage_parked() {
 #[test]
 fn an_ended_request_releases_nothing_with_the_late_answer_to_its_withdrawn_reservation() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 1, &[1, 2, 3, 4], 8);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3, 4], 8);
     let _ = answer_next(&mut s, out, 4);
-    let out = decide(&mut s, &[(1, 4)]);
+    let out = decide(&mut s, &[(RequestId(1), 4)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out)
         .pop_front()
         .expect("the prompt step launches");
     // The next step, at position 4, reserves a block of its own while the prompt runs.
     let _ = answer_next(&mut s, out, 1);
-    let grow = decide(&mut s, &[(1, 1)])
+    let grow = decide(&mut s, &[(RequestId(1), 1)])
         .into_iter()
         .find_map(|output| match output {
             Output::Grow(grow) => Some(grow),
@@ -1386,21 +1453,26 @@ fn an_ended_request_releases_nothing_with_the_late_answer_to_its_withdrawn_reser
         .expect("request 1's next reservation");
     s.take(Input::Withdraw);
     let _ = settled(&mut s);
-    assert!(s.unanswered(1));
+    assert!(s.unanswered(RequestId(1)));
 
-    s.take(Input::Cancelled { request: 1 });
+    s.take(Input::Cancelled {
+        request: RequestId(1),
+    });
     let out = settled(&mut s);
-    assert_eq!(told(&out), vec![(1, &Event::End(End::Cancelled))]);
+    assert_eq!(
+        told(&out),
+        vec![(RequestId(1), &Event::End(End::Cancelled))]
+    );
     let refused = s.refused;
     s.take(grow.placed());
     let out = settled(&mut s);
     assert_eq!(s.refused, refused + 1, "an ended request awaits no answer");
-    assert!(released_of(&out, 1).is_empty());
+    assert!(released_of(&out, RequestId(1)).is_empty());
 
     let out = finish(&mut s, launch, &[&[10]]);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Forget(f) if f.request() == 1)
+        |o| matches!(o, Output::Forget(f) if f.request() == RequestId(1))
     ));
 }
 
@@ -1411,15 +1483,17 @@ fn an_ended_request_releases_nothing_with_the_late_answer_to_its_withdrawn_reser
 #[test]
 fn a_replacement_is_refused_while_a_copy_or_a_withdrawn_reservation_is_open() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(1, 5)]);
+    let out = decide(&mut s, &[(RequestId(1), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out)
         .pop_front()
         .expect("the prompt step launches");
     let _ = finish(&mut s, launch, &[&[10]]);
-    s.take(Input::Lend { request: 1 });
+    s.take(Input::Lend {
+        request: RequestId(1),
+    });
     let lend = settled(&mut s)
         .into_iter()
         .find_map(|output| match output {
@@ -1450,14 +1524,14 @@ fn a_replacement_is_refused_while_a_copy_or_a_withdrawn_reservation_is_open() {
     assert_eq!(s.refused, refused + 1);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Release(r) if r.request() == 1)
+        |o| matches!(o, Output::Release(r) if r.request() == RequestId(1))
     ));
-    assert_eq!(s.preempted(), vec![1]);
+    assert_eq!(s.preempted(), vec![RequestId(1)]);
 
     let mut s = serving(2);
-    let out = arrive(&mut s, 2, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(2), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let grow = decide(&mut s, &[(2, 5)])
+    let grow = decide(&mut s, &[(RequestId(2), 5)])
         .into_iter()
         .find_map(|output| match output {
             Output::Grow(grow) => Some(grow),
@@ -1466,7 +1540,7 @@ fn a_replacement_is_refused_while_a_copy_or_a_withdrawn_reservation_is_open() {
         .expect("request 2's reservation");
     s.take(Input::Withdraw);
     let _ = settled(&mut s);
-    assert!(s.unanswered(2));
+    assert!(s.unanswered(RequestId(2)));
 
     let refused = s.refused;
     s.take(Input::Replace {
@@ -1488,7 +1562,7 @@ fn a_replacement_is_refused_while_a_copy_or_a_withdrawn_reservation_is_open() {
     });
     let _ = settled(&mut s);
     assert_eq!(s.refused, refused + 1);
-    assert_eq!(s.preempted(), vec![2]);
+    assert_eq!(s.preempted(), vec![RequestId(2)]);
 }
 
 /// A lost row may have overwritten a context's value in place: with an overwritten context
@@ -1517,9 +1591,9 @@ fn a_lost_row_preempts_its_request_when_a_context_is_overwritten_in_place() {
         computation: Key([1; 32]),
     })
     .expect("valid parameters");
-    let question = computed_on(&mut s, 7, 0, &[1, 2, 3, 4, 5], 10);
+    let question = computed_on(&mut s, RequestId(7), 0, &[1, 2, 3, 4, 5], 10);
     let _ = answer_next(&mut s, question, 1);
-    let out = decide_on(&mut s, 0, &[(7, 1)]);
+    let out = decide_on(&mut s, 0, &[(RequestId(7), 1)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("7's decode step");
 
@@ -1527,17 +1601,19 @@ fn a_lost_row_preempts_its_request_when_a_context_is_overwritten_in_place() {
     let out = settled(&mut s);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Release(r) if r.request() == 7)
+        |o| matches!(o, Output::Release(r) if r.request() == RequestId(7))
     ));
     assert!(told(&out).is_empty());
-    assert_eq!(s.preempted(), vec![7]);
+    assert_eq!(s.preempted(), vec![RequestId(7)]);
 
     // Resumed: it maps the snapshot published at the block boundary and recomputes the rest.
-    s.take(Input::Resume { request: 7 });
+    s.take(Input::Resume {
+        request: RequestId(7),
+    });
     let out = settled(&mut s);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Map(m) if m.request() == 7 && m.prefix() == 4)
+        |o| matches!(o, Output::Map(m) if m.request() == RequestId(7) && m.prefix() == 4)
     ));
 }
 
@@ -1547,9 +1623,9 @@ fn a_lost_row_preempts_its_request_when_a_context_is_overwritten_in_place() {
 fn a_request_moves_to_another_group_between_steps() {
     let mut s = serving_on(2, 2);
 
-    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let out = arrive(&mut s, RequestId(7), &[1, 2, 3, 4, 5], 8);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(7, 5)]);
+    let out = decide(&mut s, &[(RequestId(7), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out)
         .pop_front()
@@ -1559,14 +1635,17 @@ fn a_request_moves_to_another_group_between_steps() {
 
     // With a step on the device, to its own group, or to no group: refused.
     for group in [1, 0, 2] {
-        s.take(Input::MoveGroup { request: 7, group });
+        s.take(Input::MoveGroup {
+            request: RequestId(7),
+            group,
+        });
         assert!(settled(&mut s).is_empty());
     }
     assert_eq!(s.refused, 3);
 
     let _ = finish(&mut s, launch, &[&[10]]);
     s.take(Input::MoveGroup {
-        request: 7,
+        request: RequestId(7),
         group: 1,
     });
     let mut out = settled(&mut s);
@@ -1575,7 +1654,10 @@ fn a_request_moves_to_another_group_between_steps() {
         other => panic!("expected the migration, got {other:?}"),
     };
     assert!(out.is_empty());
-    assert_eq!((migrate.request(), migrate.from(), migrate.to()), (7, 0, 1));
+    assert_eq!(
+        (migrate.request(), migrate.from(), migrate.to()),
+        (RequestId(7), 0, 1)
+    );
     assert_eq!(
         migrate.copied().len(),
         1,
@@ -1627,10 +1709,12 @@ fn a_request_moves_to_another_group_between_steps() {
         .expect("the decode step launches");
     assert_eq!(launch.group(), 1);
     let out = finish(&mut s, launch, &[&[11]]);
-    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![11]))]);
+    assert_eq!(told(&out), vec![(RequestId(7), &Event::Tokens(vec![11]))]);
 
     // The copy's identity binds it in group 1: the pool may reclaim it once no request holds it.
-    s.take(Input::Cancelled { request: 7 });
+    s.take(Input::Cancelled {
+        request: RequestId(7),
+    });
     let _ = settled(&mut s);
     s.take(Input::Reclaim { block: 40 });
     assert!(contains(
@@ -1668,7 +1752,7 @@ fn a_request_that_writes_nothing_publishes_nothing() {
         })
         .expect("valid parameters");
         s.take(Input::Arrived(Arrival {
-            request: 7,
+            request: RequestId(7),
             prompt: vec![1, 2, 3, 4, 5],
             seed: 0,
             stop: stop(4),
@@ -1683,14 +1767,14 @@ fn a_request_that_writes_nothing_publishes_nothing() {
         }));
         let out = settled(&mut s);
         let _ = answer_next(&mut s, out, 5);
-        let out = decide(&mut s, &[(7, 5)]);
+        let out = decide(&mut s, &[(RequestId(7), 5)]);
         let mut out = place(&mut s, out);
         let launch = launches(&mut out)
             .pop_front()
             .expect("the prompt step launches");
         let _ = answer_next(&mut s, out, 1);
         let out = finish(&mut s, launch, &[&[10]]);
-        assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![10]))]);
+        assert_eq!(told(&out), vec![(RequestId(7), &Event::Tokens(vec![10]))]);
         out.iter()
             .map(|o| match o {
                 Output::Publish(p) => p.blocks().len(),
@@ -1729,9 +1813,9 @@ fn a_recurrent_request_decodes_to_its_length_with_snapshots() {
         computation: Key([1; 32]),
     })
     .expect("valid parameters");
-    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 4);
+    let out = arrive(&mut s, RequestId(7), &[1, 2, 3, 4, 5], 4);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(7, 5)]);
+    let out = decide(&mut s, &[(RequestId(7), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out)
         .pop_front()
@@ -1742,7 +1826,7 @@ fn a_recurrent_request_decodes_to_its_length_with_snapshots() {
     all.extend(out);
 
     for token in [11, 12, 13] {
-        let out = decide(&mut s, &[(7, 1)]);
+        let out = decide(&mut s, &[(RequestId(7), 1)]);
         let mut out = place(&mut s, out);
         let launch = launches(&mut out)
             .pop_front()
@@ -1760,16 +1844,16 @@ fn a_recurrent_request_decodes_to_its_length_with_snapshots() {
         .flatten()
         .collect();
     assert_eq!(tokens, [10, 11, 12, 13]);
-    assert!(told(&all).contains(&(7, &Event::End(End::Stopped))));
+    assert!(told(&all).contains(&(RequestId(7), &Event::End(End::Stopped))));
 }
 
 /// Requests 1 and 2 decided together, and the pool's reservations of each, request 1's first.
 fn decided_pair(s: &mut Serving) -> (Grow, Grow) {
-    let out = arrive(s, 1, &[1, 2, 3, 4, 5], 2);
+    let out = arrive(s, RequestId(1), &[1, 2, 3, 4, 5], 2);
     let _ = answer_next(s, out, 5);
-    let out = arrive(s, 2, &[11, 12, 13, 14, 15, 16], 2);
+    let out = arrive(s, RequestId(2), &[11, 12, 13, 14, 15, 16], 2);
     let _ = answer_next(s, out, 6);
-    let out = decide(s, &[(1, 5), (2, 6)]);
+    let out = decide(s, &[(RequestId(1), 5), (RequestId(2), 6)]);
     let mut grows: Vec<Grow> = out
         .into_iter()
         .filter_map(|output| match output {
@@ -1779,7 +1863,10 @@ fn decided_pair(s: &mut Serving) -> (Grow, Grow) {
         .collect();
     let second = grows.pop().expect("request 2's reservation");
     let first = grows.pop().expect("request 1's reservation");
-    assert_eq!((first.request(), second.request()), (1, 2));
+    assert_eq!(
+        (first.request(), second.request()),
+        (RequestId(1), RequestId(2))
+    );
     (first, second)
 }
 
@@ -1800,12 +1887,14 @@ fn a_deferred_row_launches_the_rest_and_rejoins_the_next_decision_once_placed() 
     let out = settled(&mut s);
     assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
 
-    s.take(Input::Defer { request: 2 });
+    s.take(Input::Defer {
+        request: RequestId(2),
+    });
     let mut out = settled(&mut s);
     let launched = launches(&mut out)
         .pop_front()
         .expect("request 1's step launches");
-    assert_eq!(rows_of(&launched), vec![1]);
+    assert_eq!(rows_of(&launched), vec![RequestId(1)]);
     assert!(!s.deciding());
     assert_eq!(
         s.contexts.requests()[1].steps.len(),
@@ -1826,11 +1915,11 @@ fn a_deferred_row_launches_the_rest_and_rejoins_the_next_decision_once_placed() 
         Vec::new()
     });
     let mut out = settled(&mut s);
-    assert!(!lent.contains(&2), "{lent:?}");
+    assert!(!lent.contains(&RequestId(2)), "{lent:?}");
     let rejoined = launches(&mut out)
         .pop_front()
         .expect("request 2's step launches");
-    assert_eq!(rows_of(&rejoined), vec![2]);
+    assert_eq!(rows_of(&rejoined), vec![RequestId(2)]);
 
     let _ = finish(&mut s, launched, &[&[6]]);
     let _ = finish(&mut s, rejoined, &[&[17]]);
@@ -1855,7 +1944,9 @@ fn an_aside_row_ended_or_withdrawn_before_its_late_placement_leaves_nothing_held
         let (first, second) = decided_pair(&mut s);
         s.take(first.placed());
         let _ = settled(&mut s);
-        s.take(Input::Defer { request: 2 });
+        s.take(Input::Defer {
+            request: RequestId(2),
+        });
         let mut out = settled(&mut s);
         let launched = launches(&mut out)
             .pop_front()
@@ -1864,7 +1955,9 @@ fn an_aside_row_ended_or_withdrawn_before_its_late_placement_leaves_nothing_held
         if withdraw {
             s.take(Input::Withdraw);
         } else {
-            s.take(Input::Cancelled { request: 2 });
+            s.take(Input::Cancelled {
+                request: RequestId(2),
+            });
         }
         let mut out = settled(&mut s);
         assert!(s.aside.is_empty());
@@ -1875,17 +1968,20 @@ fn an_aside_row_ended_or_withdrawn_before_its_late_placement_leaves_nothing_held
         assert_eq!(
             contains(
                 &out,
-                |o| matches!(o, Output::Release(r) if r.request() == 2)
+                |o| matches!(o, Output::Release(r) if r.request() == RequestId(2))
             ),
             withdraw,
             "request 2's reserved positions are released only when withdrawn ({withdraw})"
         );
         assert_eq!(
-            contains(&out, |o| matches!(o, Output::Forget(f) if f.request() == 2)),
+            contains(
+                &out,
+                |o| matches!(o, Output::Forget(f) if f.request() == RequestId(2))
+            ),
             !withdraw,
             "an ended request 2 is forgotten ({withdraw})"
         );
-        let slot = s.slot(2);
+        let slot = s.slot(RequestId(2));
         assert!(
             slot.is_none_or(|slot| s.contexts.requests()[slot].steps.is_empty()),
             "request 2 holds no step"
@@ -1899,11 +1995,13 @@ fn an_aside_row_ended_or_withdrawn_before_its_late_placement_leaves_nothing_held
 #[test]
 fn a_row_is_set_aside_once_only_while_its_placement_is_outstanding_beside_another_row() {
     let mut s = serving(2);
-    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 2);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3, 4, 5], 2);
     let _ = answer_next(&mut s, out, 5);
-    let _ = decide(&mut s, &[(1, 5)]);
+    let _ = decide(&mut s, &[(RequestId(1), 5)]);
     let refused = s.refused;
-    s.take(Input::Defer { request: 1 });
+    s.take(Input::Defer {
+        request: RequestId(1),
+    });
     let _ = settled(&mut s);
     assert_eq!(
         s.refused,
@@ -1916,12 +2014,18 @@ fn a_row_is_set_aside_once_only_while_its_placement_is_outstanding_beside_anothe
     s.take(first.placed());
     let _ = settled(&mut s);
     let refused = s.refused;
-    s.take(Input::Defer { request: 1 });
+    s.take(Input::Defer {
+        request: RequestId(1),
+    });
     let _ = settled(&mut s);
     assert_eq!(s.refused, refused + 1, "a placed row is not set aside");
-    s.take(Input::Defer { request: 2 });
+    s.take(Input::Defer {
+        request: RequestId(2),
+    });
     let _ = settled(&mut s);
-    s.take(Input::Defer { request: 2 });
+    s.take(Input::Defer {
+        request: RequestId(2),
+    });
     let _ = settled(&mut s);
     assert_eq!(s.refused, refused + 2, "a row aside is not set aside again");
 }
@@ -1949,7 +2053,7 @@ fn dual_arena_relief_isolation_and_no_zero_page_preemption() {
 
     let candidates = vec![
         ReliefCandidate {
-            request: 1,
+            request: RequestId(1),
             held_rw: 0,
             held_ro: 16,
             is_continuation: false,
@@ -1957,7 +2061,7 @@ fn dual_arena_relief_isolation_and_no_zero_page_preemption() {
             oversized: true,
         },
         ReliefCandidate {
-            request: 2,
+            request: RequestId(2),
             held_rw: 4,
             held_ro: 0,
             is_continuation: false,
@@ -1965,7 +2069,7 @@ fn dual_arena_relief_isolation_and_no_zero_page_preemption() {
             oversized: true,
         },
         ReliefCandidate {
-            request: 3,
+            request: RequestId(3),
             held_rw: 2,
             held_ro: 0,
             is_continuation: true,
@@ -1974,7 +2078,7 @@ fn dual_arena_relief_isolation_and_no_zero_page_preemption() {
         },
     ];
     let plan = plan_shortage_relief(&ShortageContext {
-        short_req: 1,
+        short_req: RequestId(1),
         short_is_continuation: false,
         shortage_role: ArenaRole::Mutable,
         cache_role: ArenaRole::Immutable,
@@ -1986,12 +2090,12 @@ fn dual_arena_relief_isolation_and_no_zero_page_preemption() {
     });
     assert!(!plan.evict_cache);
     assert!(!plan.reclaim_unheld_after_preempt);
-    assert_eq!(plan.victims, vec![2]);
+    assert_eq!(plan.victims, vec![RequestId(2)]);
 
     // Under `growing && import_deadlock`, non-continuation holders yield while zero-page
     // candidates and continuations are excluded.
     let plan_import = plan_shortage_relief(&ShortageContext {
-        short_req: 3,
+        short_req: RequestId(3),
         short_is_continuation: true,
         shortage_role: ArenaRole::Mutable,
         cache_role: ArenaRole::Immutable,
@@ -2001,7 +2105,7 @@ fn dual_arena_relief_isolation_and_no_zero_page_preemption() {
         alone: false,
         returning: false,
     });
-    assert_eq!(plan_import.victims, vec![2]);
+    assert_eq!(plan_import.victims, vec![RequestId(2)]);
 }
 
 /// `ShortWaitExclusionAndWake`: `Input::DeferShortage` removes a ready request from decision
@@ -2009,26 +2113,28 @@ fn dual_arena_relief_isolation_and_no_zero_page_preemption() {
 #[test]
 fn shortage_defer_excludes_from_candidates_and_wake_restores_demand() {
     let mut s = serving(2);
-    let out1 = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 2);
+    let out1 = arrive(&mut s, RequestId(1), &[1, 2, 3, 4, 5], 2);
     let _ = answer_next(&mut s, out1, 5);
-    let out2 = arrive(&mut s, 2, &[6, 7, 8, 9, 10], 2);
+    let out2 = arrive(&mut s, RequestId(2), &[6, 7, 8, 9, 10], 2);
     let _ = answer_next(&mut s, out2, 5);
 
     let (ready, _) = s.candidates();
-    assert_eq!(ready, vec![1, 2]);
+    assert_eq!(ready, vec![RequestId(1), RequestId(2)]);
 
-    s.take(Input::DeferShortage { request: 1 });
+    s.take(Input::DeferShortage {
+        request: RequestId(1),
+    });
     let _ = settled(&mut s);
-    assert!(s.is_shortage_waiting(1));
-    assert!(!s.is_shortage_waiting(2));
+    assert!(s.is_shortage_waiting(RequestId(1)));
+    assert!(!s.is_shortage_waiting(RequestId(2)));
     let (ready, _) = s.candidates();
-    assert_eq!(ready, vec![2]);
+    assert_eq!(ready, vec![RequestId(2)]);
 
     s.take(Input::WakeShortage { group: None });
     let _ = settled(&mut s);
-    assert!(!s.is_shortage_waiting(1));
+    assert!(!s.is_shortage_waiting(RequestId(1)));
     let (ready, _) = s.candidates();
-    assert_eq!(ready, vec![1, 2]);
+    assert_eq!(ready, vec![RequestId(1), RequestId(2)]);
 }
 
 /// `NoZeroPlacedBusySpin`: `withheld_due_at` returns `None` while zero rows of the open answer
@@ -2064,7 +2170,7 @@ fn pending_import_order_and_admission_gate() {
     assert!(s.allow_admission(false));
 
     let a = Arrival {
-        request: 10,
+        request: RequestId(10),
         prompt: vec![1, 2, 3, 4, 5],
         seed: 0,
         stop: Stop {
@@ -2083,7 +2189,7 @@ fn pending_import_order_and_admission_gate() {
         chain: None,
     };
     let b = Arrival {
-        request: 11,
+        request: RequestId(11),
         prompt: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
         seed: 0,
         stop: Stop {
@@ -2109,22 +2215,32 @@ fn pending_import_order_and_admission_gate() {
     assert!(s.has_pending_imports());
     assert!(!s.allow_admission(false));
     assert!(s.allow_admission(true));
-    assert_eq!(s.pending_import_order(), vec![(11, 0, 12), (10, 0, 4)]);
+    assert_eq!(
+        s.pending_import_order(),
+        vec![(RequestId(11), 0, 12), (RequestId(10), 0, 4)]
+    );
 
-    s.take(Input::ImportSubmitted { request: 11 });
+    s.take(Input::ImportSubmitted {
+        request: RequestId(11),
+    });
     let _ = settled(&mut s);
-    assert!(s.is_import_submitted(11));
-    assert_eq!(s.pending_import_order(), vec![(10, 0, 4)]);
+    assert!(s.is_import_submitted(RequestId(11)));
+    assert_eq!(s.pending_import_order(), vec![(RequestId(10), 0, 4)]);
 
-    s.take(Input::DeferShortage { request: 11 });
+    s.take(Input::DeferShortage {
+        request: RequestId(11),
+    });
     let _ = settled(&mut s);
-    assert!(!s.is_import_submitted(11));
-    assert!(s.is_shortage_waiting(11));
-    assert_eq!(s.pending_import_order(), vec![(10, 0, 4)]);
+    assert!(!s.is_import_submitted(RequestId(11)));
+    assert!(s.is_shortage_waiting(RequestId(11)));
+    assert_eq!(s.pending_import_order(), vec![(RequestId(10), 0, 4)]);
 
     s.take(Input::WakeShortage { group: None });
     let _ = settled(&mut s);
-    assert_eq!(s.pending_import_order(), vec![(11, 0, 12), (10, 0, 4)]);
+    assert_eq!(
+        s.pending_import_order(),
+        vec![(RequestId(11), 0, 12), (RequestId(10), 0, 4)]
+    );
 }
 
 #[test]
@@ -2133,9 +2249,9 @@ fn replace_non_monotonic_computation_rehits_original_blocks() {
     let prompt = [1, 2, 3, 4, 5];
 
     // Publish one full block under computation A = Key([1; 32]).
-    let out = arrive(&mut s, 1, &prompt, 4);
+    let out = arrive(&mut s, RequestId(1), &prompt, 4);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(1, 5)]);
+    let out = decide(&mut s, &[(RequestId(1), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("prompt launches");
     let out = finish(&mut s, launch, &[&[10]]);
@@ -2143,7 +2259,9 @@ fn replace_non_monotonic_computation_rehits_original_blocks() {
         &out,
         |o| matches!(o, Output::Publish(p) if p.blocks().len() == 1)
     ));
-    s.take(Input::Cancelled { request: 1 });
+    s.take(Input::Cancelled {
+        request: RequestId(1),
+    });
     let _ = settled(&mut s);
 
     // Replace to B = Key([2; 32]): request 2 starts at prefix 0 (no hit on A's block).
@@ -2153,12 +2271,14 @@ fn replace_non_monotonic_computation_rehits_original_blocks() {
         snapshots: None,
     });
     let _ = settled(&mut s);
-    let out = arrive(&mut s, 2, &prompt, 4);
+    let out = arrive(&mut s, RequestId(2), &prompt, 4);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Map(m) if m.request() == 2 && m.prefix() == 0 && m.blocks().is_empty())
+        |o| matches!(o, Output::Map(m) if m.request() == RequestId(2) && m.prefix() == 0 && m.blocks().is_empty())
     ));
-    s.take(Input::Cancelled { request: 2 });
+    s.take(Input::Cancelled {
+        request: RequestId(2),
+    });
     let _ = settled(&mut s);
 
     // Replace back to A = Key([1; 32]): request 3 re-hits A's cached block (prefix == B == 4).
@@ -2168,10 +2288,10 @@ fn replace_non_monotonic_computation_rehits_original_blocks() {
         snapshots: None,
     });
     let _ = settled(&mut s);
-    let out = arrive(&mut s, 3, &prompt, 4);
+    let out = arrive(&mut s, RequestId(3), &prompt, 4);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Map(m) if m.request() == 3 && m.prefix() == B && m.blocks().len() == 1)
+        |o| matches!(o, Output::Map(m) if m.request() == RequestId(3) && m.prefix() == B && m.blocks().len() == 1)
     ));
 }
 
@@ -2200,9 +2320,9 @@ fn set_publishing_false_suppresses_publish_and_snapshots_during_trial() {
     .expect("valid parameters");
 
     // Pre-trial commit publishes KV block + recurrent snapshot under Key([1; 32]).
-    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 4);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3, 4, 5], 4);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(1, 5)]);
+    let out = decide(&mut s, &[(RequestId(1), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("pre-trial launch");
     let out = finish(&mut s, launch, &[&[10]]);
@@ -2214,7 +2334,9 @@ fn set_publishing_false_suppresses_publish_and_snapshots_during_trial() {
         })
         .sum();
     assert_eq!(pre_trial_pubs, 2);
-    s.take(Input::Cancelled { request: 1 });
+    s.take(Input::Cancelled {
+        request: RequestId(1),
+    });
     let _ = settled(&mut s);
 
     // Pause publication for a trial with unchanged computation Key([1; 32]).
@@ -2222,9 +2344,9 @@ fn set_publishing_false_suppresses_publish_and_snapshots_during_trial() {
     let _ = settled(&mut s);
     assert!(!s.contexts().publishing());
 
-    let out = arrive(&mut s, 2, &[9, 8, 7, 6, 5], 4);
+    let out = arrive(&mut s, RequestId(2), &[9, 8, 7, 6, 5], 4);
     let _ = answer_next(&mut s, out, 5);
-    let out = decide(&mut s, &[(2, 5)]);
+    let out = decide(&mut s, &[(RequestId(2), 5)]);
     let mut out = place(&mut s, out);
     let launch = launches(&mut out).pop_front().expect("trial launch");
     let out = finish(&mut s, launch, &[&[20]]);
@@ -2243,21 +2365,23 @@ fn set_publishing_false_suppresses_publish_and_snapshots_during_trial() {
         snapshots: None,
     });
     let _ = settled(&mut s);
-    assert_eq!(s.preempted(), vec![2]);
+    assert_eq!(s.preempted(), vec![RequestId(2)]);
 
     // Resuming request 2 maps zero blocks (its trial computation never entered shared).
-    s.take(Input::Resume { request: 2 });
+    s.take(Input::Resume {
+        request: RequestId(2),
+    });
     let out = settled(&mut s);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Map(m) if m.request() == 2 && m.prefix() == 0 && m.blocks().is_empty())
+        |o| matches!(o, Output::Map(m) if m.request() == RequestId(2) && m.prefix() == 0 && m.blocks().is_empty())
     ));
 
     // A fresh request sharing the pre-trial prompt still re-hits the pre-trial trusted blocks!
-    let out = arrive(&mut s, 3, &[1, 2, 3, 4, 9], 4);
+    let out = arrive(&mut s, RequestId(3), &[1, 2, 3, 4, 9], 4);
     assert!(contains(
         &out,
-        |o| matches!(o, Output::Map(m) if m.request() == 3 && m.prefix() == B && m.blocks().len() == 2)
+        |o| matches!(o, Output::Map(m) if m.request() == RequestId(3) && m.prefix() == B && m.blocks().len() == 2)
     ));
 }
 

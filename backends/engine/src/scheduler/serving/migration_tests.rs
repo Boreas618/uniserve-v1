@@ -519,11 +519,11 @@ impl TwoGroupFixture {
         self.sched.step();
 
         assert!(
-            self.sched.serving.preemptible().contains(&id),
+            self.sched.serving.preemptible().contains(&RequestId(id)),
             "request {id} must be idle before MoveGroup"
         );
         self.sched.take(Input::MoveGroup {
-            request: id,
+            request: RequestId(id),
             group: to,
         });
         self.sched.perform();

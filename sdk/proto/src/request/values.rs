@@ -4,10 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// Request identity: the daemon names each request it submits, and the
 /// engine schedules it under that name.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
-)]
-pub struct RequestId(pub u64);
+pub use hlse::request::RequestId;
 
 /// One ranked vocabulary candidate at a generated or prompt token position.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

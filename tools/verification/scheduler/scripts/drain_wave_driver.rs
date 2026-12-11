@@ -62,9 +62,10 @@ impl WaveRig {
             lent_count: BTreeMap::new(),
         };
         for (idx, &req) in reqs.iter().enumerate() {
+            let rid = RequestId(req);
             let group = idx as u32;
             rig.serving.take(Input::Arrived(Arrival {
-                request: req,
+                request: rid,
                 prompt: vec![req as u32, req as u32 + 10, req as u32 + 20, req as u32 + 30],
                 seed: 0,
                 stop: stop_spec(),
@@ -79,13 +80,13 @@ impl WaveRig {
             }));
             let out = drain(&mut rig.serving);
             rig.answer_next(out, 4);
-            let launch = rig.dispatch_one(req, group, 4);
+            let launch = rig.dispatch_one(rid, group, 4);
             let out = rig.finish_launch(launch, 10 + req as u32);
             rig.answer_next(out, 1);
             // Keep one decode step in flight so `hold` sets `lend_due` while keeping
             // `handoff = None` (allowing both `Uncordon` restoration and `LendReturned`).
-            let decode = rig.dispatch_one(req, group, 1);
-            rig.in_flight.insert(req, decode);
+            let decode = rig.dispatch_one(rid, group, 1);
+            rig.in_flight.insert(rid, decode);
         }
         rig.serving.check().expect("initial serving invariant");
         rig
@@ -121,7 +122,7 @@ impl WaveRig {
         });
         assert!(
             picked,
-            "failed to dispatch request {req} on group {group} (tokens={tokens}, seen_g={seen_g:?}, seen_r={seen_r:?})"
+            "failed to dispatch request {req:?} on group {group} (tokens={tokens}, seen_g={seen_g:?}, seen_r={seen_r:?})"
         );
         let mut launch = None;
         let mut extra = Vec::new();
@@ -161,7 +162,7 @@ impl WaveRig {
                     let r = lend.request();
                     let count = self.lent_count.entry(r).or_insert(0);
                     *count += 1;
-                    assert!(*count <= 1, "DoubleLend on request {r}");
+                    assert!(*count <= 1, "DoubleLend on request {r:?}");
                     self.serving.take(lend.taken());
                     let _ = drain(&mut self.serving);
                 }
@@ -172,7 +173,7 @@ impl WaveRig {
     }
 
     fn group_of(req: RequestId) -> u32 {
-        (req - 1) as u32
+        (req.0 - 1) as u32
     }
 }
 
@@ -270,11 +271,13 @@ impl TraceReplay for Driver {
             "SimStepDecode" | "StepDecode" => {
                 let pre_st = parse_reqs(pre);
                 // Any currently running request may decode uninterrupted.
-                let r = *pre_st
-                    .iter()
-                    .find(|(_, s)| s.as_str() == "run")
-                    .expect("StepDecode needs a running request")
-                    .0;
+                let r = RequestId(
+                    *pre_st
+                        .iter()
+                        .find(|(_, s)| s.as_str() == "run")
+                        .expect("StepDecode needs a running request")
+                        .0,
+                );
                 let launch = rig.in_flight.remove(&r).expect("running req has launch");
                 let out = rig.finish_launch(launch, 77);
                 rig.answer_next(out, 1);
@@ -287,11 +290,13 @@ impl TraceReplay for Driver {
             "SimLendReturned" | "LendReturned" => {
                 let pre_st = parse_reqs(pre);
                 let post_st = parse_reqs(post);
-                let r = *pre_st
-                    .iter()
-                    .find(|(r, s)| s.as_str() == "held" && post_st[r] == "lent")
-                    .expect("LendReturned transition")
-                    .0;
+                let r = RequestId(
+                    *pre_st
+                        .iter()
+                        .find(|(r, s)| s.as_str() == "held" && post_st[r] == "lent")
+                        .expect("LendReturned transition")
+                        .0,
+                );
                 if let Some(launch) = rig.in_flight.remove(&r) {
                     let out = rig.finish_launch(launch, 88);
                     let _ = rig.handle_lends(out);
@@ -303,11 +308,13 @@ impl TraceReplay for Driver {
             "SimEndRequest" | "EndRequest" => {
                 let pre_st = parse_reqs(pre);
                 let post_st = parse_reqs(post);
-                let r = *pre_st
-                    .iter()
-                    .find(|(r, s)| s.as_str() == "run" && post_st[r] == "ended")
-                    .expect("EndRequest transition")
-                    .0;
+                let r = RequestId(
+                    *pre_st
+                        .iter()
+                        .find(|(r, s)| s.as_str() == "run" && post_st[r] == "ended")
+                        .expect("EndRequest transition")
+                        .0,
+                );
                 rig.serving.take(Input::Cancelled { request: r });
                 let out = drain(&mut rig.serving);
                 let _ = rig.handle_lends(out);
@@ -340,6 +347,7 @@ impl TraceReplay for Driver {
                 rig.answer_next(out, 1);
                 // Re-verify every restored request can decode again once its held step finishes.
                 for (&r, st) in &pre_st {
+                    let r = RequestId(r);
                     if st == "held" {
                         if let Some(launch) = rig.in_flight.remove(&r) {
                             let out = rig.finish_launch(launch, 55);
@@ -381,7 +389,7 @@ impl TraceReplay for Driver {
             );
             if !fb_triggered {
                 let actual_wave: BTreeSet<u64> =
-                    rig.serving.wave_active().iter().copied().collect();
+                    rig.serving.wave_active().iter().map(|r| r.0).collect();
                 assert_eq!(
                     actual_wave, wave_active,
                     "{ctx}: wave_active mismatch"

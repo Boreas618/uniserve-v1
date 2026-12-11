@@ -1415,7 +1415,7 @@ mod tests {
                 stamped.lock().unwrap(),
                 submitted.lock().unwrap().len(),
                 sched.lifecycle.stopped,
-                sched.serving.view(req_id),
+                sched.serving.view(proto::request::RequestId(req_id)),
                 sched.arenas.bounds.len(),
             );
         }

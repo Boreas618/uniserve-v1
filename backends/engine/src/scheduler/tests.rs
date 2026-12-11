@@ -896,10 +896,8 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
         }
     }
     sched.step();
-    sched.take(hlse_core::serving::Input::DeferShortage {
-        request: parked_id.0,
-    });
-    assert!(sched.serving.is_shortage_waiting(parked_id.0));
+    sched.take(hlse_core::serving::Input::DeferShortage { request: parked_id });
+    assert!(sched.serving.is_shortage_waiting(parked_id));
     while out_rx.try_recv().is_ok() {}
 
     // 2. Epoch-private `kv_rw` emits ONE quota-backed `ExpandArena` while `ro_sessions == 2`.
@@ -946,7 +944,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     assert!(!sched.arenas.is_expanding(0));
     assert!(!sched.below_reach(0));
     assert!(
-        !sched.serving.is_shortage_waiting(parked_id.0),
+        !sched.serving.is_shortage_waiting(parked_id),
         "CancelExpand settling an in-flight private kv_rw grow must call wake_short_imports()"
     );
     sched.step();
@@ -2400,7 +2398,9 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
 
     // Once the continuation ends (`Forget`), `adopted_holders` drains to empty while req 8
     // still holds `Cell::Shared` (`effective_holder_count == 1`).
-    sched.take(Input::Cancelled { request: 7 });
+    sched.take(Input::Cancelled {
+        request: proto::request::RequestId(7),
+    });
     sched.perform();
     assert!(sched.handoff.adopted_holders.is_empty());
     for key in &prefix_keys {
@@ -2409,7 +2409,9 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
     assert_eq!(sched.effective_unheld_named_count(0, 0), 0);
 
     // Once req 8 also ends, all 3 shared prefix blocks become cleanly unheld and evictable.
-    sched.take(Input::Cancelled { request: 8 });
+    sched.take(Input::Cancelled {
+        request: proto::request::RequestId(8),
+    });
     sched.perform();
     sched.pair.flush(sched.executor.as_ref());
     let detaches: Vec<Request> = std::mem::take(&mut *stamped.lock().unwrap());
@@ -2426,7 +2428,9 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
 
     // Cancel helper writer req 100, resolve its in-flight `Grow`, and flush its stamped `Detach`
     // so `sched.pair.behind_stamps` does not hold the subsequent `Request::Evict` behind it.
-    sched.take(Input::Cancelled { request: 100 });
+    sched.take(Input::Cancelled {
+        request: proto::request::RequestId(100),
+    });
     sched.perform();
     push_completion(
         &mut pool,
@@ -2560,10 +2564,15 @@ fn preempting_in_place_adopted_continuation_releases_adopted_holders() {
 
     // Preempt the continuation: `Output::Release` must clear `adopted_shared` and return all
     // 3 blocks to zero effective holders.
-    sched.take(Input::Preempt { request: 7 });
+    sched.take(Input::Preempt {
+        request: proto::request::RequestId(7),
+    });
     sched.perform();
     assert!(
-        sched.serving.preempted().contains(&7),
+        sched
+            .serving
+            .preempted()
+            .contains(&proto::request::RequestId(7)),
         "idle continuation must be preempted cleanly"
     );
     assert!(
@@ -3055,8 +3064,8 @@ fn lending_drain_declaratively_gives_back_tail_and_finishes_on_return() {
     let lent_a = OwnerId(42);
     let lent_b = OwnerId(43);
     let mut drain = Drain::new(MigrationCause::Drain, None, None, true, true, reply_tx);
-    drain.lent.insert(lent_a, 777);
-    drain.lent.insert(lent_b, 778);
+    drain.lent.insert(lent_a, proto::request::RequestId(777));
+    drain.lent.insert(lent_b, proto::request::RequestId(778));
     sched.lifecycle.draining = Some(drain);
 
     // Declarative `give_back` immediately emits `SetTarget { arena: 0, bytes: 0 }` on the cold
@@ -4207,7 +4216,7 @@ fn await_drain_idle_fires_before_lent_return_and_cancels_on_resume() {
         .as_mut()
         .expect("drain active")
         .lent
-        .insert(OwnerId(99), 42);
+        .insert(OwnerId(99), proto::request::RequestId(42));
     sched.step();
     assert!(
         idle_rx.try_recv().is_err(),
@@ -4529,7 +4538,7 @@ fn set_transfer_handoff_lends_idle_and_in_flight_decodes_with_zero_refusals() {
     assert!(lent_before.is_empty(), "must not lend while transfer=false");
     let view = sched
         .serving
-        .view(idle_id.0)
+        .view(idle_id)
         .expect("idle request running in Serving");
     assert_eq!(view.generated, 1);
     assert_eq!(view.in_flight, 0);
@@ -4601,7 +4610,7 @@ fn set_transfer_handoff_lends_idle_and_in_flight_decodes_with_zero_refusals() {
         .expect("decode batch in flight");
     let busy_view = sched
         .serving
-        .view(busy_id.0)
+        .view(busy_id)
         .expect("busy request running in Serving");
     assert_eq!(busy_view.generated, 1);
     assert!(busy_view.in_flight > 0, "decode step must be in flight");
@@ -4665,7 +4674,7 @@ fn set_transfer_marks_in_flight_prefill_for_first_token_lend_and_keep_cancels_tr
         .unwrap()
         .pop()
         .expect("in-flight prefill batch");
-    let view = sched.serving.view(prefill_handoff_id.0).unwrap();
+    let view = sched.serving.view(prefill_handoff_id).unwrap();
     assert_eq!(view.generated, 0);
     assert!(view.in_flight > 0);
 

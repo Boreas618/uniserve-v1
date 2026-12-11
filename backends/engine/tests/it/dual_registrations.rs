@@ -18,21 +18,18 @@ use std::num::NonZeroU32;
 use hlse_core::Machine as _;
 use hlse_core::connections::{Connections, Input as ConnInput, recorded};
 use hlse_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
-use hlse_core::decision::{Candidates, Pick};
+use hlse_core::decision::Candidates;
 use hlse_core::device_storage::{
     DeviceStorage, Done as DsDone, Input as DsInput, Output as DsOutput,
 };
 use hlse_core::executor::Sequencer;
+use hlse_core::fault::RequestId;
 use hlse_core::key::Key;
 use hlse_core::registry::Registry as CoreRegistry;
 use hlse_core::requests::{Input as ReqInput, Requests, Stop};
-use hlse_core::scheduler::{Budget, Input as SchedInput, Output as SchedOutput, Scheduler};
+use hlse_core::scheduler::{Answer, Budget, Input as SchedInput, Output as SchedOutput, Scheduler};
 use registry::{Budget as WasmBudget, Objects, Registry as WasmRegistry};
 use tensor::{DType, Tensor};
-
-/// A scheduler's step decision answered: each batch's group pick with its work, a request pick
-/// and its tokens.
-type Answer<'s> = Vec<(Pick<'s, u32>, Vec<(Pick<'s, u64>, NonZeroU32)>)>;
 
 /// The answer of a scheduler's step decision that computes `tokens` tokens of its first lent
 /// request on its first lent group: what a schedule answers when one request runs.
@@ -41,7 +38,7 @@ type Answer<'s> = Vec<(Pick<'s, u32>, Vec<(Pick<'s, u64>, NonZeroU32)>)>;
     reason = "the test answers the decision in the place of a schedule"
 )]
 fn first<'s>(
-    requests: Candidates<'s, u64>,
+    requests: Candidates<'s, RequestId>,
     groups: Candidates<'s, u32>,
     tokens: u32,
 ) -> Answer<'s> {
@@ -198,7 +195,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
     while ctxs.next().is_some() {}
 
     reqs.take(ReqInput::Admit {
-        request: 1,
+        request: RequestId(1),
         prompt: prompt.clone(),
         seed: 42,
         stop: Stop {
@@ -208,10 +205,12 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
             ignore_eos: false,
         },
     });
-    reqs.take(ReqInput::Mount { request: 1 });
+    reqs.take(ReqInput::Mount {
+        request: RequestId(1),
+    });
     while reqs.next().is_some() {}
     sched.take(SchedInput::Demand {
-        request: 1,
+        request: RequestId(1),
         pending: 5,
     });
 
@@ -229,7 +228,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         through: 5,
     });
     reqs.take(ReqInput::Launch {
-        request: 1,
+        request: RequestId(1),
         bound: 5,
     });
     ctxs.take(CtxInput::Forward {
@@ -241,19 +240,19 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         snapshots: Vec::new(),
     });
     reqs.take(ReqInput::RankFinish {
-        request: 1,
+        request: RequestId(1),
         rank: 0,
     });
     reqs.take(ReqInput::RankFinish {
-        request: 1,
+        request: RequestId(1),
         rank: 1,
     });
     reqs.take(ReqInput::ContextCommit {
-        request: 1,
+        request: RequestId(1),
         committed: 5,
     });
     reqs.take(ReqInput::RecordCommitTokens {
-        request: 1,
+        request: RequestId(1),
         tokens: vec![1000],
         named_outputs: std::collections::BTreeMap::new(),
     });
@@ -264,7 +263,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
 
     // Step 2: multi-token speculative verification (bound 4, 3 drafts accepted + 1 bonus = 4 tokens).
     sched.take(SchedInput::Demand {
-        request: 1,
+        request: RequestId(1),
         pending: 4,
     });
     sched.dispatch(|requests, groups| first(requests, groups, 4));
@@ -280,7 +279,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         through: 9,
     });
     reqs.take(ReqInput::Launch {
-        request: 1,
+        request: RequestId(1),
         bound: 4,
     });
     ctxs.take(CtxInput::Forward {
@@ -292,19 +291,19 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         snapshots: Vec::new(),
     });
     reqs.take(ReqInput::RankFinish {
-        request: 1,
+        request: RequestId(1),
         rank: 0,
     });
     reqs.take(ReqInput::RankFinish {
-        request: 1,
+        request: RequestId(1),
         rank: 1,
     });
     reqs.take(ReqInput::ContextCommit {
-        request: 1,
+        request: RequestId(1),
         committed: 4,
     });
     reqs.take(ReqInput::RecordCommitTokens {
-        request: 1,
+        request: RequestId(1),
         tokens: vec![1001, 1002, 1003, 1004],
         named_outputs: std::collections::BTreeMap::new(),
     });
@@ -314,7 +313,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
     while sched.next().is_some() {}
 
     assert_eq!(ctxs.requests()[ctx_req].n, 9);
-    let record = reqs.records().get(&1).expect("request record");
+    let record = reqs.records().get(&RequestId(1)).expect("request record");
     assert_eq!(record.generated, vec![1000, 1001, 1002, 1003, 1004]);
     assert!(ctxs.check().is_ok());
     assert!(reqs.check().is_ok());
@@ -336,7 +335,7 @@ fn os_independent_core_machines_compose_without_platform_handles() {
 
     let mut reqs = Requests::new([0, 1], 2);
     reqs.take(ReqInput::Admit {
-        request: 1,
+        request: RequestId(1),
         prompt: vec![1, 2, 3, 4],
         seed: 7,
         stop: Stop {

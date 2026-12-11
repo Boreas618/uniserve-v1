@@ -61,7 +61,7 @@ impl Launched {
 
     /// The summed position bounds of `request` in this launch when it preceded `before_step`
     /// (or unconditionally when `before_step` is `None`).
-    pub(super) fn pending_bound(&self, request: u64, before_step: Option<u64>) -> usize {
+    pub(super) fn pending_bound(&self, request: RequestId, before_step: Option<u64>) -> usize {
         if before_step.is_some_and(|step| self.launch.step() >= step) {
             return 0;
         }
