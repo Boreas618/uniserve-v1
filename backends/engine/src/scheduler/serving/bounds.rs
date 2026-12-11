@@ -1004,7 +1004,6 @@ mod tests {
     };
     use storage::{Key, QueuePair};
 
-    use crate::batch::cache::ContextPolicy;
     use crate::batch::capacity::CapturedShapes;
     use crate::batch::{
         BatchOutput, CallOutput, CallStatus, Generations, ScheduleOutput, Shape, StepMode,
@@ -1012,6 +1011,7 @@ mod tests {
     };
     use crate::scheduler::types::tests::{built_in, capacity, tuned};
     use crate::scheduler::{Bounded, Executor, Message, Scheduler};
+    use hlse_core::contexts::ContextDecl;
 
     const PAGE: u64 = 4096;
 
@@ -1125,7 +1125,7 @@ mod tests {
             host_tier: false,
             ..KvCacheConfig::default()
         });
-        cap.cache_groups = vec![(ContextPolicy::append(), 16)];
+        cap.cache_groups = vec![(ContextDecl::append(), 16)];
         cap.functions.insert("prefill".to_owned(), 16);
         cap.functions.insert("decode".to_owned(), 16);
         cap.buckets = CapturedShapes::from(vec![
@@ -1733,7 +1733,7 @@ mod tests {
             host_tier: false,
             ..KvCacheConfig::default()
         });
-        cap.cache_groups = vec![(ContextPolicy::append(), 16)];
+        cap.cache_groups = vec![(ContextDecl::append(), 16)];
         cap.functions.insert("prefill".to_owned(), 16);
         cap.functions.insert("decode".to_owned(), 16);
         cap.buckets = CapturedShapes::from(vec![
@@ -1958,7 +1958,7 @@ mod tests {
             host_tier: false,
             ..KvCacheConfig::default()
         });
-        cap.cache_groups = vec![(ContextPolicy::append(), 16)];
+        cap.cache_groups = vec![(ContextDecl::append(), 16)];
         cap.functions.insert("prefill".to_owned(), 16);
         cap.functions.insert("decode".to_owned(), 16);
         cap.buckets = CapturedShapes::from(vec![

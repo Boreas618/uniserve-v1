@@ -4,7 +4,7 @@ An HLSE deployment is a package: a Rust crate whose `Cargo.toml` states the pack
 
 ## Package
 
-The smallest deployment is `cargo new` and one line, `model`:
+The smallest deployment is `cargo new` and two lines, `model` and `mem_fraction_static`:
 
 ```bash
 cargo new qwen3 && cd qwen3
@@ -12,6 +12,7 @@ cat >> Cargo.toml <<'TOML'
 
 [package.metadata.hlse]
 model = "Qwen/Qwen3-8B"
+mem_fraction_static = 0.85
 TOML
 hlse serve .
 ```
@@ -21,6 +22,7 @@ A table of the tree is written under the same prefix (`[package.metadata.hlse.mo
 ```toml
 [package.metadata.hlse]
 model = "Qwen/Qwen3-30B-A3B"
+mem_fraction_static = 0.85
 
 [package.metadata.hlse.moe_config]
 expert_parallel = true
@@ -295,7 +297,7 @@ Each table states an option's name, its default, and its meaning. Effects follow
 | `max_running_requests` | `128` | `epoch` | Concurrently running requests, clamped to what the workers' memory holds |
 | `max_num_batched_tokens` | What the captured prefill buckets bound a step to | `step` if no wider, else `epoch` | Token work admitted in one scheduling step, the budget each scheduler hands the schedule; it also bounds the prefill buckets captured. Chat models only |
 | `max_logprobs` | `20` | `generation` | The most likely tokens a request may ask for at a position (`top_logprobs`, `prompt_logprobs`); a request asking for more is refused |
-| `mem_fraction_static` | `0.7` | `step` if lowered, else `epoch` | Each device's share, in (0, 1], for weights, static allocations, graph pools and the KV cache; a worker group's own `mem_fraction_static` overrides it for its ranks. Lowered, the KV cache gives back segments in place |
+| `mem_fraction_static` | Required | `step` if lowered, else `epoch` | Each device's share, in (0, 1], for weights, static allocations, graph pools and the KV cache; a worker group's own `mem_fraction_static` overrides it for its ranks. Lowered, the KV cache gives back segments in place |
 | `tensor_parallel_size` | `1` | `epoch` | Tensor-parallel ranks of each scheduler's group without `worker_groups`; refused beside `worker_groups` |
 | `data_parallel_size` | `1` | `epoch` | Replicas, each a scheduler with its own KV cache and worker groups ([Replicas](#replicas)); with `worker_groups`, the groups that serve requests form the schedulers as equal consecutive blocks |
 | `worker_groups` | Unset | `step` for queue depths and lowered shares alone, else `epoch` | The [deployment layout](#deployment-layout) |
@@ -519,6 +521,7 @@ To ship precompiled kernels for hosts of the same GPU model, start the deploymen
 ```toml
 [package.metadata.hlse]
 model = "Qwen/Qwen3-8B"
+mem_fraction_static = 0.85
 builder_config = { read_only_roots = ["/opt/hlse/modules"] }
 ```
 
@@ -538,6 +541,7 @@ A deployment that is measured against another system without in-process instrume
 ```toml
 [package.metadata.hlse]
 model = "Qwen/Qwen3-8B"
+mem_fraction_static = 0.85
 profiling_config = { counters = false }
 ```
 

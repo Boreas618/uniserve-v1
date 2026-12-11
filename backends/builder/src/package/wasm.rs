@@ -61,11 +61,7 @@ pub fn read_sealed_slice(wasm: &Path) -> Option<String> {
 /// # Errors
 ///
 /// Returns any sealing or filesystem I/O error from writing the `.slice` or `.wasm` record.
-pub fn write_sealed(
-    wasm: &Path,
-    wasm_bytes: &[u8],
-    slice: Option<&str>,
-) -> Result<(), seal::Refused> {
+pub fn write_sealed(wasm: &Path, wasm_bytes: &[u8], slice: Option<&str>) -> crate::Result<()> {
     if let Some(slice) = slice {
         seal::write_file(&slice_path(wasm), slice.as_bytes(), &slice_context(wasm))?;
     }

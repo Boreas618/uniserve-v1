@@ -457,7 +457,12 @@ mod tests {
     }
 
     fn parse_config(toml_body: &str) -> Config {
-        let (config, stated) = parse(toml_body).expect("test config parses");
+        let with_share = if toml_body.contains("mem_fraction_static") {
+            toml_body.to_owned()
+        } else {
+            format!("mem_fraction_static = 0.7\n{toml_body}")
+        };
+        let (config, stated) = parse(&with_share).expect("test config parses");
         validate(&config, &stated).expect("test config validates");
         config
     }

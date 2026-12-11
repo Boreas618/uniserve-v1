@@ -122,7 +122,7 @@ impl Store {
             let mut next = (**current).clone();
 
             for metric in &series.metrics {
-                let instrument = Instrument::from(metric.instrument());
+                let instrument = metric.instrument().into_instrument();
                 let held = next.entry(metric.name.clone()).or_insert_with(|| Metric {
                     instrument,
                     buckets: BTreeMap::new(),

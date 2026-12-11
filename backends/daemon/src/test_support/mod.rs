@@ -937,9 +937,17 @@ fn scripted_units(
     )
 }
 
+/// A [`Config`] with an explicit test `mem_fraction_static` (`0.7`), for unit tests that build
+/// `Config` programmatically without going through a deployment manifest.
+pub(crate) fn default_config() -> Config {
+    let mut config = Config::default();
+    config.engine.mem_fraction_static = Some(0.7);
+    config
+}
+
 /// Builds a [`Leader`] over `clients` serving `model_name`.
 pub(crate) fn leader_over(model_name: String, clients: Vec<Arc<EngineClient>>) -> Leader {
-    let mut config = Config::default();
+    let mut config = default_config();
     config.checkpoint.model = Some(model_name);
     leader_serving(config, crate::config::ModelKind::Chat, clients)
 }
@@ -952,6 +960,7 @@ pub(crate) fn leader_serving(
     clients: Vec<Arc<EngineClient>>,
 ) -> Leader {
     options.checkpoint.served_model_name = Some(SERVED_MODEL.to_owned());
+    options.engine.mem_fraction_static.get_or_insert(0.7);
     options.service.logging = LoggingConfig {
         log_requests: false,
         log_stats: false,

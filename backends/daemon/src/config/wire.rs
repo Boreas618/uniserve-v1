@@ -221,7 +221,7 @@ config_wire! {
     MaxRunningRequests => "max_running_requests": engine.max_running_requests,
     MaxNumBatchedTokens => "max_num_batched_tokens": engine.max_num_batched_tokens,
     MaxLogprobs => "max_logprobs": engine.max_logprobs,
-    MemFractionStatic => "mem_fraction_static": engine.mem_fraction_static,
+    MemFractionStatic => "mem_fraction_static": engine.mem_fraction_static [skip_if = Option::is_none],
     TensorParallelSize => "tensor_parallel_size": placement.tensor_parallel_size,
     DataParallelSize => "data_parallel_size": placement.data_parallel_size,
     WorkerGroups => "worker_groups": placement.worker_groups [skip_if = Option::is_none],

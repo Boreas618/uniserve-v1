@@ -52,14 +52,14 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::config::Config;
 
     /// The launch of a standby (engine 7) of epoch 12 beside the process of epoch 11 it succeeds,
     /// with the expert order its configuration states.
     fn launch() -> EngineArgs {
         use proto::request::wire::Predecessor;
         let mut engine_config =
-            crate::config::engine_config(&Config::default()).expect("the configuration resolves");
+            crate::config::engine_config(&crate::test_support::default_config())
+                .expect("the configuration resolves");
         engine_config
             .moe
             .expert_order

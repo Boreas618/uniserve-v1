@@ -194,6 +194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "CacheSegments",
         "CacheSegment",
         "ExpertOrder",
+        "DomainSchedulerStats",
     ] {
         config.type_attribute(
             format!(".hlse.request.{message}"),

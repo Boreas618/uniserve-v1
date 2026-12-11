@@ -139,11 +139,7 @@ pub struct GraphOptions {
     /// (`speculative_config.rejection_sample_method`, `draft_sample_method` and
     /// `synthetic_acceptance_length`), which
     /// the model reads when the process opens it; the runner reads none of it.
-    pub rejection_sampling: (
-        hlse::progress::Rule,
-        proto::config::DraftSampleMethod,
-        Option<f32>,
-    ),
+    pub rejection_sampling: (hlse::progress::Rule, hlse::progress::Drafting, Option<f32>),
     /// The directory of the drafter released as a checkpoint of its own
     /// (`speculative_config.model_dir`), which the process opens the model's checkpoint with as
     /// its `drafter` component; the runner reads none of it.

@@ -105,7 +105,7 @@ mod tests {
     /// replacement alongside another replica's epoch change.
     #[test]
     fn sides_uses_authoritative_reload_classification_for_kv_cache() {
-        let base = crate::config::engine_config(&Config::default()).unwrap();
+        let base = crate::config::engine_config(&crate::test_support::default_config()).unwrap();
 
         let mut replica0_target = base.clone();
         replica0_target.max_running_requests =

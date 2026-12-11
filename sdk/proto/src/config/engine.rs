@@ -20,81 +20,6 @@ use super::worker_group::{WorkerGroupConfig, WorkerGroupRole};
 use crate::request::wire::Predecessor;
 use crate::request::{PrefixCacheDtype, StandbyStorage};
 
-/// Declarative scheduling options (`scheduler_config`) stated in a package's configuration.
-///
-/// Contains only the options an operator can state in configuration; runtime values resolved from
-/// other configuration sections and the workers' captured buckets live on [`SchedulerConfig`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
-#[serde(default, deny_unknown_fields)]
-pub struct SchedulerOptions {
-    /// Waiting requests, and finished ones with undelivered events, before
-    /// a submission is refused as overloaded; unbounded when unset.
-    #[reload(step)]
-    pub max_queued_requests: Option<NonZeroUsize>,
-    /// Prompt tokens one request prefills in one step, the scheduling policy's
-    /// `chunked_prefill_size` argument; unset, the policy package's manifest declares it
-    /// (`[parameters]`), which is its one source. Token models only.
-    #[reload(step)]
-    pub chunked_prefill_size: Option<NonZeroUsize>,
-    /// Calls assembled into one forward batch; once resolved, the largest bucket of the ranks'
-    /// buckets, which is what the workers accept.
-    #[reload(step)]
-    pub max_batch: NonZeroUsize,
-    /// The fuel (wasmtime's count of executed instructions) of each call into the deployment's
-    /// schedule; a call that runs past it is the package's fault. Takes effect at the next step
-    /// ([`Tuning`]).
-    #[reload(step)]
-    pub schedule_fuel: NonZeroU64,
-    /// Optional bound on how long a running request that waits for no transfer may go without
-    /// progressing before the scheduler ends it as starved.
-    #[serde(with = "values::optional_duration")]
-    #[reload(step)]
-    pub starvation_timeout: Option<Duration>,
-    /// Optional smallest prefix-hit deepening worth fetching from another tier, in tokens.
-    #[reload(step)]
-    pub prefetch_min_tokens: Option<u32>,
-}
-
-impl Default for SchedulerOptions {
-    fn default() -> Self {
-        Self {
-            max_queued_requests: None,
-            chunked_prefill_size: None,
-            max_batch: positive(DEFAULT_MAX_BATCH),
-            schedule_fuel: DEFAULT_SCHEDULE_FUEL,
-            starvation_timeout: None,
-            prefetch_min_tokens: None,
-        }
-    }
-}
-
-impl From<SchedulerOptions> for SchedulerConfig {
-    fn from(options: SchedulerOptions) -> Self {
-        Self {
-            max_queued_requests: options.max_queued_requests,
-            chunked_prefill_size: options.chunked_prefill_size,
-            max_batch: options.max_batch,
-            schedule_fuel: options.schedule_fuel,
-            starvation_timeout: options.starvation_timeout,
-            prefetch_min_tokens: options.prefetch_min_tokens,
-            ..Self::default()
-        }
-    }
-}
-
-impl From<&SchedulerConfig> for SchedulerOptions {
-    fn from(config: &SchedulerConfig) -> Self {
-        Self {
-            max_queued_requests: config.max_queued_requests,
-            chunked_prefill_size: config.chunked_prefill_size,
-            max_batch: config.max_batch,
-            schedule_fuel: config.schedule_fuel,
-            starvation_timeout: config.starvation_timeout,
-            prefetch_min_tokens: config.prefetch_min_tokens,
-        }
-    }
-}
-
 /// How a change of `mem_fraction_static` from `previous` to `next` takes effect: a lower share
 /// in the serving engines, which give back what it leaves no room for (`step`); a higher one, and
 /// a start, as a new epoch, whose ranks divide the larger share.
@@ -1325,13 +1250,17 @@ impl Tuning {
             report_period: command.report_period_ms.map(Duration::from_millis),
             watchdog_timeout: command.watchdog_timeout_ms.map(Duration::from_millis),
             sanitizer: match command.sanitizer.as_ref() {
-                Some(sanitizer) => SanitizerConfig {
-                    enabled: sanitizer.enabled,
-                    timeout: Duration::from_millis(sanitizer.timeout_ms),
-                    memory_limit: sanitizer.memory_limit,
-                    replay_tokens: count(sanitizer.replay_tokens)?,
-                    tolerance: sanitizer.tolerance,
-                },
+                Some(sanitizer) => {
+                    let config = SanitizerConfig {
+                        enabled: sanitizer.enabled,
+                        timeout: Duration::from_millis(sanitizer.timeout_ms),
+                        memory_limit: sanitizer.memory_limit,
+                        replay_tokens: count(sanitizer.replay_tokens)?,
+                        tolerance: sanitizer.tolerance,
+                    };
+                    config.validate().ok()?;
+                    config
+                }
                 None => SanitizerConfig::default(),
             },
             nvtx_ranges: command.nvtx_ranges,

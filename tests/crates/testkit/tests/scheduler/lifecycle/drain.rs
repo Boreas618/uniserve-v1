@@ -13,9 +13,9 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use engine::batch::cache::ContextPolicy;
 use engine::batch::{ErrorCode, ScheduleOutput};
 use engine::scheduler::Message;
+use hlse_core::contexts::ContextDecl;
 use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
 use storage::Key;
 use storage::runtime::{Completion, OwnerId, Request};
@@ -490,8 +490,8 @@ fn a_recurrent_state_s_continuation_imports_the_checkpoint_its_commit_publishes(
     const PROMPT: u32 = 2 * BLOCK + 3;
     let mut harness = Deployment::tokens()
         .cache(&[
-            (ContextPolicy::append(), BLOCK),
-            (ContextPolicy::overwrite(), BLOCK),
+            (ContextDecl::append(), BLOCK),
+            (ContextDecl::overwrite(), BLOCK),
         ])
         .build();
     let mut request = token(1, PROMPT, BUDGET);
@@ -535,8 +535,8 @@ fn a_recurrent_state_s_continuation_over_a_cached_prefix_decodes_from_the_import
     const CACHED: u32 = 2 * BLOCK;
     let mut harness = Deployment::tokens()
         .cache(&[
-            (ContextPolicy::append(), BLOCK),
-            (ContextPolicy::overwrite(), BLOCK),
+            (ContextDecl::append(), BLOCK),
+            (ContextDecl::overwrite(), BLOCK),
         ])
         .build();
     let mut request = token(1, PROMPT, BUDGET);
@@ -657,8 +657,8 @@ fn a_lent_owner_s_prefix_blocks_complete_under_target_eviction_pressure() {
         .slots(2)
         .kv_units(20)
         .cache(&[
-            (ContextPolicy::append(), BLOCK),
-            (ContextPolicy::overwrite(), BLOCK),
+            (ContextDecl::append(), BLOCK),
+            (ContextDecl::overwrite(), BLOCK),
         ])
         .build();
 

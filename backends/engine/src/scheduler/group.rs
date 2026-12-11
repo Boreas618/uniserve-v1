@@ -207,10 +207,10 @@ pub(super) fn declarations(
         };
         let number = u8::try_from(number)
             .map_err(|_| Error::InvalidRequest("more than 256 context classes".into()))?;
-        let policy = capacity
+        let mut decl = capacity
             .cache_groups
             .get(usize::from(number))
-            .map(|(policy, _)| *policy)
+            .map(|(decl, _)| decl.clone())
             .unwrap_or_default();
         let bytes: u64 = class.pages.iter().map(|(bytes, _)| *bytes).sum();
         let (kind, per_position) = match context {
@@ -230,19 +230,16 @@ pub(super) fn declarations(
                 (Kind::Overwrite, bytes)
             }
         };
-        decls.push(ContextDecl {
-            name: format!("class{number}"),
-            kind,
-            window: policy.window as usize,
-            by_content: policy.by_content,
-            bytes_per_position: per_position,
-            ahead: 0,
-            after: if kind == Kind::Append {
-                policy.after as usize
-            } else {
-                0
-            },
-        });
+        if decl.name.is_empty() {
+            decl.name = format!("class{number}");
+        }
+        decl.kind = kind;
+        decl.bytes_per_position = per_position;
+        decl.ahead = 0;
+        if kind != Kind::Append {
+            decl.after = 0;
+        }
+        decls.push(decl);
         contexts.push(number);
     }
     Ok((

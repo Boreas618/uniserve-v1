@@ -81,7 +81,7 @@ impl Store {
         let path = self.tree_path(digest);
         let bytes = match seal::read_file(&path, &seal::source_copy(digest)) {
             Ok(bytes) => bytes,
-            Err(seal::Refused::Io { source, .. }) if source.kind() != ErrorKind::NotFound => {
+            Err(crate::Error::Io { source, .. }) if source.kind() != ErrorKind::NotFound => {
                 return Err(source).with_context(|| format!("reading {}", path.display()));
             }
             Err(_) => return Ok(None),

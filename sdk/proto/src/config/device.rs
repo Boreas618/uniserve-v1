@@ -7,10 +7,9 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use hlse::progress::Rule;
+use hlse::progress::{Drafting, Rule};
 use serde::{Deserialize, Serialize};
 
-use super::DraftSampleMethod;
 use super::values::{self, nonzero, positive};
 use crate::request::StandbyStorage;
 
@@ -276,7 +275,7 @@ impl CudaGraphConfig {
 /// job starts only when the host's available memory holds its toolchain's peak beside the
 /// reserve.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields, try_from = "BuilderConfigStated")]
+#[serde(default, deny_unknown_fields)]
 pub struct BuilderConfig {
     /// Roots searched in this order before the writable root and never written: roots other
     /// hosts share, or one a release ships prebuilt.
@@ -316,49 +315,13 @@ impl Default for BuilderConfig {
     }
 }
 
-/// [`BuilderConfig`] as a deployment states it, before validation.
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct BuilderConfigStated {
-    read_only_roots: Vec<PathBuf>,
-    writable_root: Option<PathBuf>,
-    max_jobs: NonZeroUsize,
-    #[serde(with = "values::bytes")]
-    host_reserve: u64,
-    peak_memory: PeakMemory,
-    #[serde(with = "values::duration")]
-    timeout: Duration,
-}
-
-impl Default for BuilderConfigStated {
-    fn default() -> Self {
-        let defaults = BuilderConfig::default();
-        Self {
-            read_only_roots: defaults.read_only_roots,
-            writable_root: defaults.writable_root,
-            max_jobs: defaults.max_jobs,
-            host_reserve: defaults.host_reserve,
-            peak_memory: defaults.peak_memory,
-            timeout: defaults.timeout,
-        }
-    }
-}
-
-impl TryFrom<BuilderConfigStated> for BuilderConfig {
-    type Error = String;
-
-    fn try_from(stated: BuilderConfigStated) -> Result<Self, String> {
-        if stated.timeout.is_zero() {
+impl BuilderConfig {
+    /// Checks invariants serde cannot express directly on the typed fields.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.timeout.is_zero() {
             return Err("`builder_config.timeout` must be positive".into());
         }
-        Ok(Self {
-            read_only_roots: stated.read_only_roots,
-            writable_root: stated.writable_root,
-            max_jobs: stated.max_jobs,
-            host_reserve: stated.host_reserve,
-            peak_memory: stated.peak_memory,
-            timeout: stated.timeout,
-        })
+        Ok(())
     }
 }
 
@@ -401,8 +364,8 @@ pub struct GraphOptions {
     pub rejection_sample_method: Rule,
     /// How the drafter chooses its drafts (`speculative_config.draft_sample_method`), which the
     /// model reads when it opens.
-    #[serde(default, skip_serializing_if = "DraftSampleMethod::is_default")]
-    pub draft_sample_method: DraftSampleMethod,
+    #[serde(default, skip_serializing_if = "Drafting::is_default")]
+    pub draft_sample_method: Drafting,
     /// The mean tokens a verification commits under the synthetic method
     /// (`speculative_config.synthetic_acceptance_length`), read with the method.
     #[serde(default)]
@@ -483,8 +446,8 @@ impl From<&GraphOptions> for crate::common::GraphOptions {
             num_draft_tokens: options.num_draft_tokens,
             rejection_sample_method: options.rejection_sample_method.code() as u32,
             draft_sample_method: match options.draft_sample_method {
-                DraftSampleMethod::Greedy => 0,
-                DraftSampleMethod::Probabilistic => 1,
+                Drafting::Argmax => 0,
+                Drafting::Sampled => 1,
             },
             synthetic_acceptance_length: options.synthetic_acceptance_length,
             drafter: options.drafter.clone(),
@@ -533,8 +496,8 @@ impl TryFrom<crate::common::GraphOptions> for GraphOptions {
             rejection_sample_method: Rule::of(wire.rejection_sample_method as usize)
                 .map_err(|error| error.to_string())?,
             draft_sample_method: match wire.draft_sample_method {
-                0 => DraftSampleMethod::Greedy,
-                1 => DraftSampleMethod::Probabilistic,
+                0 => Drafting::Argmax,
+                1 => Drafting::Sampled,
                 other => return Err(format!("a draft sample method numbered {other}")),
             },
             synthetic_acceptance_length: wire.synthetic_acceptance_length,
@@ -657,7 +620,7 @@ impl Default for WorkerConfig {
 /// sanitizer invariants (`D = 4` teacher-forced decode steps, `0x7FC0_0000` poison fill,
 /// `eps_min = 1e-4`, and the `0.25` catastrophic ceiling) remain engine-internal.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
-#[serde(default, deny_unknown_fields, try_from = "SanitizerConfigStated")]
+#[serde(default, deny_unknown_fields)]
 pub struct SanitizerConfig {
     /// Whether pre-switch sanitizer verification is enabled (`sanitizer_config.enabled`).
     #[reload(step)]
@@ -704,55 +667,22 @@ impl Default for SanitizerConfig {
     }
 }
 
-/// [`SanitizerConfig`] as a deployment states it, before validation.
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct SanitizerConfigStated {
-    enabled: bool,
-    #[serde(with = "values::duration")]
-    timeout: Duration,
-    #[serde(with = "values::bytes")]
-    memory_limit: u64,
-    replay_tokens: NonZeroUsize,
-    tolerance: f64,
-}
-
-impl Default for SanitizerConfigStated {
-    fn default() -> Self {
-        let defaults = SanitizerConfig::default();
-        Self {
-            enabled: defaults.enabled,
-            timeout: defaults.timeout,
-            memory_limit: defaults.memory_limit,
-            replay_tokens: defaults.replay_tokens,
-            tolerance: defaults.tolerance,
-        }
-    }
-}
-
-impl TryFrom<SanitizerConfigStated> for SanitizerConfig {
-    type Error = String;
-
-    fn try_from(stated: SanitizerConfigStated) -> Result<Self, String> {
-        if stated.timeout.is_zero() {
+impl SanitizerConfig {
+    /// Checks invariants serde cannot express directly on the typed fields.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.timeout.is_zero() {
             return Err("`sanitizer_config.timeout` must be positive".into());
         }
-        if stated.memory_limit == 0 {
+        if self.memory_limit == 0 {
             return Err("`sanitizer_config.memory_limit` must be positive".into());
         }
-        if !stated.tolerance.is_finite() || stated.tolerance <= 0.0 {
+        if !self.tolerance.is_finite() || self.tolerance <= 0.0 {
             return Err(format!(
                 "`sanitizer_config.tolerance` of {}: must be a finite positive number",
-                stated.tolerance
+                self.tolerance
             ));
         }
-        Ok(Self {
-            enabled: stated.enabled,
-            timeout: stated.timeout,
-            memory_limit: stated.memory_limit,
-            replay_tokens: stated.replay_tokens,
-            tolerance: stated.tolerance,
-        })
+        Ok(())
     }
 }
 

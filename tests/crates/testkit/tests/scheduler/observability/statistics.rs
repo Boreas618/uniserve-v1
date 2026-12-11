@@ -9,8 +9,8 @@
 //! other request, and its events are dropped.
 
 use engine::batch::ScheduleOutput;
-use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
+use hlse_core::contexts::ContextDecl;
 use proto::report::SchedulerStats;
 use proto::request::{
     CachePolicy, CacheResume, Event, FinishReason, GenerationRequest, MigrationCause, RequestId,
@@ -68,7 +68,7 @@ fn each_report_counts_its_second_and_states_the_gauges_as_they_are() {
     assert!(busy.max_queue_wait_us >= busy.avg_queue_wait_us);
     assert!(busy.max_queue_wait_us <= busy.queue_wait_us_total);
     let prefix = &busy.prefix_cache_stats;
-    assert_eq!((prefix.base.queries, prefix.base.hits), (12 + 12, 12));
+    assert_eq!((prefix.queries, prefix.hits), (12 + 12, 12));
     assert_eq!(prefix.host_hits, 0);
     assert_eq!((busy.num_running_reqs, busy.num_waiting_reqs), (1, 1));
     assert_eq!(domain(&busy, "prefill"), (2, 2), "the two prefills");
@@ -80,10 +80,7 @@ fn each_report_counts_its_second_and_states_the_gauges_as_they_are() {
     let quiet = harness.next_report();
     assert_eq!(quiet.num_admitted_reqs, 0);
     assert_eq!(
-        (
-            quiet.prefix_cache_stats.base.queries,
-            quiet.queue_wait_us_total
-        ),
+        (quiet.prefix_cache_stats.queries, quiet.queue_wait_us_total),
         (0, 0)
     );
     assert_eq!(quiet.max_queue_wait_us, busy.max_queue_wait_us);
@@ -100,7 +97,7 @@ fn each_report_counts_its_second_and_states_the_gauges_as_they_are() {
     assert_eq!(harness.tokens(waiting).len(), 2);
     let last = harness.next_report();
     assert_eq!(last.num_admitted_reqs, 1);
-    assert_eq!(last.prefix_cache_stats.base.queries, 8);
+    assert_eq!(last.prefix_cache_stats.queries, 8);
     assert_eq!((last.num_running_reqs, last.num_waiting_reqs), (0, 0));
 
     // Every batch was responded to before the last report: each is counted in one second.
@@ -270,8 +267,8 @@ fn an_idle_scheduler_reports_every_position_its_arena_holds_as_free() {
 fn the_free_positions_are_those_every_context_of_a_request_fits() {
     let harness = &mut Deployment::tokens()
         .cache(&[
-            (ContextPolicy::append(), BLOCK),
-            (ContextPolicy::append(), BLOCK),
+            (ContextDecl::append(), BLOCK),
+            (ContextDecl::append(), BLOCK),
         ])
         .build();
     let idle = harness.next_report().device_pages;
@@ -292,8 +289,8 @@ fn the_free_positions_are_those_every_context_of_a_request_fits() {
 fn a_windowed_context_bounds_the_free_positions_by_its_window_alone() {
     let harness = &mut Deployment::tokens()
         .cache(&[
-            (ContextPolicy::append(), BLOCK),
-            (ContextPolicy::windowed(8), BLOCK),
+            (ContextDecl::append(), BLOCK),
+            (ContextDecl::windowed(8), BLOCK),
         ])
         .build();
     let idle = harness.next_report().device_pages;
