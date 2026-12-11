@@ -37,7 +37,7 @@ use storage::runtime::{Completion, Request};
 
 use super::outstanding::Outstanding;
 use super::trace::{Input, TICK, frame, frames};
-use super::{BufferPool, QueueId, Revoke};
+use super::{BufferPool, Input as PoolInput, QueueId, Revoke};
 use hlse_core::Machine;
 
 /// What the buffer pool's thread holds for a pool between its inputs, as a replay holds it:
@@ -105,22 +105,39 @@ fn act(
         Input::Open(client, open, _) => {
             return Ok(Some(pool.admit(*client, open).map(|_| ())));
         }
-        Input::Close(client) => {
-            pool.end(*client);
+        Input::Close(client, budget) => {
+            Machine::take(
+                pool,
+                PoolInput::Close {
+                    client: *client,
+                    budget: *budget,
+                },
+            );
             held.take_asked(pool);
             for ended in held.outstanding.close(*client) {
                 Machine::take(pool, ended);
             }
         }
-        Input::Request(queue, record) => match Request::decode(record) {
+        Input::Request(queue, budget, record) => match Request::decode(record) {
             Ok((_, request)) if Outstanding::replies(&request) => {
                 if let Some(reply) = held.outstanding.reply(*queue, request) {
                     Machine::take(pool, reply);
                 }
             }
-            Ok((id, request)) => pool.take(*queue, id, request),
+            Ok((id, request)) => Machine::take(
+                pool,
+                PoolInput::Request {
+                    queue: *queue,
+                    id,
+                    request,
+                    budget: *budget,
+                },
+            ),
             Err(_) => {}
         },
+        Input::StepMaintenance(budget) => {
+            Machine::take(pool, PoolInput::StepMaintenance { budget: *budget });
+        }
         Input::Completed(client, group, value) => pool.advance(*client, *group, *value),
         Input::Tick(now) => {
             pool.tick(*now);
@@ -130,7 +147,13 @@ fn act(
         Input::Ended(task, ok) => pool.ended(*task, *ok),
         Input::Lost(task) => pool.lost(*task),
         Input::Publish(epoch) => pool.commit_update(*epoch),
-        Input::RollBack(epoch) => pool.roll_back(*epoch),
+        Input::RollBack(epoch, budget) => Machine::take(
+            pool,
+            PoolInput::RollBack {
+                epoch: *epoch,
+                budget: *budget,
+            },
+        ),
         Input::Hold(holder, keys) => {
             pool.hold(*holder, keys);
         }
@@ -185,17 +208,17 @@ fn act(
             pool.revoked(revoking.remove(asked).revoked());
         }
         // The server retires only a region the pool names.
-        Input::RetireRegion(region) => {
+        Input::RetireRegion(region, budget) => {
             if let Some(number) = pool.region_number(region) {
-                pool.retire_region(number);
+                pool.retire_region_budgeted(number, *budget);
             }
         }
         Input::AttachHost(client, attach) => {
             pool.attach_host(*client, attach)?;
         }
-        Input::DetachHost(client, region) => {
+        Input::DetachHost(client, region, budget) => {
             if let Some(number) = pool.region_number(region) {
-                pool.detach_host(*client, number);
+                pool.detach_host_budgeted(*client, number, *budget);
             }
         }
     }

@@ -99,7 +99,7 @@ fn plane_layout(pool: &BufferPool) -> Value {
 /// allocations, pins, commits, releases, detach and lend, and an import with its lender, its
 /// tables, whether it pushes and its request's trace id. `None` for any other input.
 fn fields(input: &Input) -> Option<Value> {
-    let Input::Request(queue, record) = input else {
+    let Input::Request(queue, _, record) = input else {
         return None;
     };
     let (id, request) = Request::decode(record).ok()?;
@@ -252,7 +252,7 @@ pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
         if let Some(found) = fields(&input) {
             line["fields"] = found;
         }
-        if matches!(input, Input::Image(_) | Input::Open(..) | Input::Close(_)) {
+        if matches!(input, Input::Image(_) | Input::Open(..) | Input::Close(..)) {
             line["layout"] = plane_layout(&pool);
         }
         for (part, entries) in &now {
