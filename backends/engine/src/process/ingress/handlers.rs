@@ -395,6 +395,13 @@ struct CollectedDeclarations {
     deployments: Vec<(String, Declaration)>,
 }
 
+/// Returns whether a deployment handler is mounted at the exact key `key` (not merely covered via
+/// prefix fallback by an ancestor deployment mount).
+fn has_exact_deployment_handler(registry: &Registry, key: &str) -> bool {
+    registry.covering(INTERFACE, key).as_deref() == Some(key)
+        && registry.resolves_in_deployment(INTERFACE, key)
+}
+
 impl CompiledDeclarations {
     /// Queries every built-in and active deployment `Handler::declare()` in `registry` once at
     /// instantiation time, returning [`CollectedDeclarations`] so subsequent [`Self::compile`]
@@ -468,7 +475,7 @@ impl CompiledDeclarations {
             compiled.apply(key, decl.clone(), true, &mut has_base_responses);
         }
         for (key, decl) in &collected.deployments {
-            if registry.resolves_in_deployment(INTERFACE, key) {
+            if has_exact_deployment_handler(registry, key) {
                 compiled.apply(key, decl.clone(), false, &mut has_base_responses);
             }
         }
@@ -1235,6 +1242,8 @@ pub struct HandlerHost {
     registry: Registry,
     context: Arc<ArcSwap<HandlerContext>>,
     key: String,
+    /// The serving generation's built-in packages module this instance runs.
+    builtins: Module,
     /// The deployment's module this instance runs, `None` for the built-in packages alone: what
     /// a fault of one of its handlers is a fault of ([`Self::deployment`]).
     deployment: Option<Module>,
@@ -1301,6 +1310,7 @@ impl HandlerHost {
             registry,
             context: shared,
             key: key.into(),
+            builtins: builtins.clone(),
             deployment: module.cloned(),
             disabled,
             collected_declarations,
@@ -1354,6 +1364,11 @@ impl HandlerHost {
         self.context.store(Arc::new(context));
     }
 
+    /// The built-in packages module this instance runs.
+    pub(crate) fn builtins(&self) -> &Module {
+        &self.builtins
+    }
+
     /// The deployment's module this instance runs: a handler that faulted in one instance is
     /// disabled in the others of the same module only, never in an instance of another program.
     pub fn deployment(&self) -> Option<&Module> {
@@ -1370,7 +1385,7 @@ impl HandlerHost {
     /// instance of the same program unregistered it there, so the handler it covered serves this
     /// instance's calls too. Nothing changes when no deployment handler is registered at `key`.
     pub fn disable(&mut self, key: &str) {
-        if self.registry.resolves_in_deployment(INTERFACE, key) {
+        if has_exact_deployment_handler(&self.registry, key) {
             let _ = self.unregister_deployment_handler(key);
         }
     }

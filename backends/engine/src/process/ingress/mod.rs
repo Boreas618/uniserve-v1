@@ -107,6 +107,44 @@ impl HandlerMetadata {
     }
 }
 
+#[derive(Clone)]
+struct InstalledModules {
+    builtins: registry::Module,
+    deployment: Option<registry::Module>,
+}
+
+impl InstalledModules {
+    fn from_host(host: &handlers::HandlerHost) -> Self {
+        Self {
+            builtins: host.builtins().clone(),
+            deployment: host.deployment().cloned(),
+        }
+    }
+
+    fn matches(&self, builtins: &registry::Module, deployment: Option<&registry::Module>) -> bool {
+        self.builtins.same_bytes(builtins)
+            && match (&self.deployment, deployment) {
+                (Some(a), Some(b)) => a.same_bytes(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    fn matches_host(&self, host: &handlers::HandlerHost) -> bool {
+        self.matches(host.builtins(), host.deployment())
+    }
+}
+
+#[derive(Default)]
+struct EpochState {
+    /// Active epoch's installed `(builtins, deployment)` modules recorded by
+    /// [`HandlerPool::install`] (`None` before the first install or after [`HandlerPool::reset`]).
+    installed: Option<InstalledModules>,
+    /// Each key whose deployment handler faulted in an instance of the current epoch, with the
+    /// deployment module of that instance.
+    disabled: Vec<(registry::Module, String)>,
+}
+
 pub(in crate::process) struct HandlerPool {
     work_threads: usize,
     query_threads: usize,
@@ -123,9 +161,8 @@ pub(in crate::process) struct HandlerPool {
     /// Fast-path guard avoiding any lock acquisition in `disable_faulted` when no handler has
     /// faulted in the current program epoch.
     has_disabled: AtomicBool,
-    /// Each key whose deployment handler faulted in an instance of the current epoch, with the
-    /// deployment module of that instance.
-    disabled: std::sync::Mutex<Vec<(registry::Module, String)>>,
+    /// Active epoch's installed module identity and fault-disabled deployment handler keys.
+    state: std::sync::Mutex<EpochState>,
     store: Arc<crate::stats::Store>,
     egress: Arc<dyn registry::Egress>,
     probing: std::sync::RwLock<Option<Arc<crate::probes::Probing>>>,
@@ -160,7 +197,7 @@ impl HandlerPool {
             metadata: arc_swap::ArcSwapOption::empty(),
             metadata_version: AtomicU64::new(0),
             has_disabled: AtomicBool::new(false),
-            disabled: std::sync::Mutex::new(Vec::new()),
+            state: std::sync::Mutex::new(EpochState::default()),
             store,
             egress,
             probing: std::sync::RwLock::new(None),
@@ -192,11 +229,7 @@ impl HandlerPool {
         self.replace_all(hosts);
     }
 
-    fn publish_metadata_locked(
-        &self,
-        _disabled: &[(registry::Module, String)],
-        next: Option<HandlerMetadata>,
-    ) {
+    fn publish_metadata_locked(&self, _state: &EpochState, next: Option<HandlerMetadata>) {
         let current = self.metadata.load();
         if current.as_deref() != next.as_ref() {
             self.metadata.store(next.map(Arc::new));
@@ -206,12 +239,13 @@ impl HandlerPool {
 
     fn replace_all(&self, hosts: Vec<handlers::HandlerHost>) {
         let next_epoch = {
-            let mut disabled = service::lock(&self.disabled);
-            disabled.clear();
+            let mut state = service::lock(&self.state);
+            state.disabled.clear();
+            state.installed = hosts.first().map(InstalledModules::from_host);
             self.has_disabled.store(false, Ordering::Release);
             let next_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
             let next_meta = hosts.first().map(HandlerMetadata::from_host);
-            self.publish_metadata_locked(&disabled, next_meta);
+            self.publish_metadata_locked(&state, next_meta);
             next_epoch
         };
         let next_pool = PoolSlot::new(next_epoch, self.work_threads, hosts);
@@ -219,7 +253,17 @@ impl HandlerPool {
 
         let old_pool = std::mem::replace(&mut *write_lock(&self.pool), next_pool);
         let old_queries = std::mem::replace(&mut *write_lock(&self.queries), next_queries);
-        let replaced_admin = service::lock(&self.admin).take();
+        let replaced_admin = {
+            let mut admin = service::lock(&self.admin);
+            if admin
+                .as_ref()
+                .is_some_and(|(cached_epoch, _)| *cached_epoch < next_epoch)
+            {
+                admin.take()
+            } else {
+                None
+            }
+        };
 
         let replaced_pool = old_pool.drain();
         let replaced_queries = old_queries.drain();
@@ -241,7 +285,8 @@ impl HandlerPool {
         let Some(module) = host.deployment().cloned() else {
             return;
         };
-        let keys: Vec<String> = service::lock(&self.disabled)
+        let keys: Vec<String> = service::lock(&self.state)
+            .disabled
             .iter()
             .filter(|(faulted, _)| faulted.same_bytes(&module))
             .map(|(_, key)| key.clone())
@@ -252,7 +297,8 @@ impl HandlerPool {
     }
 
     /// Learns the deployment handlers `host`, checked out in `epoch`, disabled: an instance
-    /// checked out before the current program's instances replaced the pool teaches nothing.
+    /// checked out before the current program's instances replaced the pool (or built for a
+    /// superseded pre-swap module) teaches nothing.
     fn learn_disabled(&self, epoch: u64, host: &mut handlers::HandlerHost) {
         if host.disabled().next().is_none() {
             return;
@@ -260,18 +306,24 @@ impl HandlerPool {
         let Some(module) = host.deployment().cloned() else {
             return;
         };
-        let mut disabled = service::lock(&self.disabled);
-        if self.epoch.load(Ordering::Acquire) != epoch {
+        let mut state = service::lock(&self.state);
+        if self.epoch.load(Ordering::Acquire) != epoch
+            || state
+                .installed
+                .as_ref()
+                .is_some_and(|installed| !installed.matches_host(host))
+        {
             return;
         }
         let mut learned_new = false;
         let faulted_keys: Vec<String> = host.disabled().map(str::to_owned).collect();
         for key in faulted_keys {
-            let known = disabled
+            let known = state
+                .disabled
                 .iter()
                 .any(|(faulted, known)| known == &key && faulted.same_bytes(&module));
             if !known {
-                disabled.push((module.clone(), key));
+                state.disabled.push((module.clone(), key));
                 self.has_disabled.store(true, Ordering::Release);
                 learned_new = true;
             }
@@ -279,12 +331,12 @@ impl HandlerPool {
         if learned_new {
             // Apply all already-known disabled keys of this module onto `host` before taking its
             // metadata snapshot so concurrent faults on distinct keys never resurrect each other.
-            for (faulted, key) in disabled.iter() {
+            for (faulted, key) in &state.disabled {
                 if faulted.same_bytes(&module) {
                     host.disable(key);
                 }
             }
-            self.publish_metadata_locked(&disabled, Some(HandlerMetadata::from_host(host)));
+            self.publish_metadata_locked(&state, Some(HandlerMetadata::from_host(host)));
         }
     }
 
@@ -299,28 +351,19 @@ impl HandlerPool {
         read_lock(&self.pool).rx.len()
     }
 
-    fn build(
-        &self,
-        epoch: u64,
-        builtins: &proto::config::Package,
-        package: Option<&proto::config::Package>,
-        context: handlers::HandlerContext,
-    ) -> Result<handlers::HandlerHost> {
-        let built = crate::package::module(builtins).map_err(|err| anyhow::anyhow!("{err}"))?;
-        let module = package
-            .map(crate::package::module)
-            .transpose()
-            .map_err(|err| anyhow::anyhow!("{err}"))?;
-        self.build_from_modules(epoch, &built, module.as_ref(), context)
-    }
-
+    /// Builds a fresh `HandlerHost` from `(built, module)` and returns `(host, cacheable)`.
+    ///
+    /// `cacheable` is `true` only when `self.epoch` still equals `epoch` AND `(built, module)`
+    /// matches the active epoch's installed program identity (if any). An in-flight pre-swap
+    /// request that targets superseded modules receives `cacheable == false` so it never touches
+    /// `self.metadata`, never enters `self.admin` / `PoolSlot`, and never teaches `self.state`.
     fn build_from_modules(
         &self,
         epoch: u64,
         built: &registry::Module,
         module: Option<&registry::Module>,
         context: handlers::HandlerContext,
-    ) -> Result<handlers::HandlerHost> {
+    ) -> Result<(handlers::HandlerHost, bool)> {
         let mut host = handlers::HandlerHost::with_observability(
             built,
             module,
@@ -331,20 +374,25 @@ impl HandlerPool {
             self.probing(),
         )
         .map_err(|err| anyhow::anyhow!("{err}"))?;
-        let disabled = service::lock(&self.disabled);
-        if self.has_disabled.load(Ordering::Acquire)
-            && let Some(dep) = host.deployment().cloned()
-        {
-            for (faulted, key) in disabled.iter() {
-                if faulted.same_bytes(&dep) {
-                    host.disable(key);
+        let state = service::lock(&self.state);
+        let cacheable = self.epoch.load(Ordering::Acquire) == epoch
+            && state
+                .installed
+                .as_ref()
+                .is_none_or(|installed| installed.matches(built, module));
+        if cacheable {
+            if self.has_disabled.load(Ordering::Acquire)
+                && let Some(dep) = host.deployment().cloned()
+            {
+                for (faulted, key) in &state.disabled {
+                    if faulted.same_bytes(&dep) {
+                        host.disable(key);
+                    }
                 }
             }
+            self.publish_metadata_locked(&state, Some(HandlerMetadata::from_host(&host)));
         }
-        if self.epoch.load(Ordering::Acquire) == epoch {
-            self.publish_metadata_locked(&disabled, Some(HandlerMetadata::from_host(&host)));
-        }
-        Ok(host)
+        Ok((host, cacheable))
     }
 
     /// Returns cached protocol declarations for the active program epoch, warming one pooled
@@ -415,17 +463,45 @@ impl HandlerPool {
         context: handlers::HandlerContext,
     ) -> Result<PooledHandler<'a>> {
         let slot = Arc::clone(&*read_lock(slot_lock));
-        let mut host = match slot.rx.try_recv() {
+        if let Ok(mut host) = slot.rx.try_recv() {
+            host.set_context(context);
+            self.disable_faulted(&mut host);
+            return Ok(PooledHandler {
+                pool: self,
+                slot,
+                cacheable: true,
+                host: Some(host),
+            });
+        }
+        let built = crate::package::module(builtins).map_err(|err| anyhow::anyhow!("{err}"))?;
+        let module = package
+            .map(crate::package::module)
+            .transpose()
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        self.checkout_from_slot_modules(slot, &built, module.as_ref(), context)
+    }
+
+    fn checkout_from_slot_modules<'a>(
+        &'a self,
+        slot: Arc<PoolSlot>,
+        built: &registry::Module,
+        module: Option<&registry::Module>,
+        context: handlers::HandlerContext,
+    ) -> Result<PooledHandler<'a>> {
+        let (mut host, cacheable) = match slot.rx.try_recv() {
             Ok(host) => {
                 host.set_context(context);
-                host
+                (host, true)
             }
-            Err(_) => self.build(slot.epoch, builtins, package, context)?,
+            Err(_) => self.build_from_modules(slot.epoch, built, module, context)?,
         };
-        self.disable_faulted(&mut host);
+        if cacheable {
+            self.disable_faulted(&mut host);
+        }
         Ok(PooledHandler {
             pool: self,
             slot,
+            cacheable,
             host: Some(host),
         })
     }
@@ -436,6 +512,21 @@ impl HandlerPool {
         &self,
         builtins: &proto::config::Package,
         package: Option<&proto::config::Package>,
+        context: handlers::HandlerContext,
+        f: impl FnOnce(&mut handlers::HandlerHost) -> std::result::Result<T, registry::Error>,
+    ) -> Result<T> {
+        let built = crate::package::module(builtins).map_err(|err| anyhow::anyhow!("{err}"))?;
+        let module = package
+            .map(crate::package::module)
+            .transpose()
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        self.with_admin_modules(&built, module.as_ref(), context, f)
+    }
+
+    fn with_admin_modules<T>(
+        &self,
+        built: &registry::Module,
+        module: Option<&registry::Module>,
         context: handlers::HandlerContext,
         f: impl FnOnce(&mut handlers::HandlerHost) -> std::result::Result<T, registry::Error>,
     ) -> Result<T> {
@@ -457,8 +548,18 @@ impl HandlerPool {
                 (*cached_epoch, host)
             }
             None => {
-                let built = self.build(current_epoch, builtins, package, context)?;
-                let (cached_epoch, host) = guard.insert((current_epoch, built));
+                let (mut fresh, cacheable) =
+                    self.build_from_modules(current_epoch, built, module, context)?;
+                if !cacheable || self.epoch.load(Ordering::Acquire) != current_epoch {
+                    // In-flight pre-swap request targeting superseded modules (or epoch advanced
+                    // during instantiation): serve ephemerally without storing into `self.admin`,
+                    // mutating `self.metadata`, or learning faults into the new epoch.
+                    drop(guard);
+                    let result = f(&mut fresh);
+                    crate::reaper::reap(fresh);
+                    return result.map_err(|err| anyhow::anyhow!("{err}"));
+                }
+                let (cached_epoch, host) = guard.insert((current_epoch, fresh));
                 (*cached_epoch, host)
             }
         };
@@ -491,6 +592,10 @@ pub(in crate::process) struct PooledHandler<'a> {
     pool: &'a HandlerPool,
     /// The lock-free slot this host was checked out from.
     slot: Arc<PoolSlot>,
+    /// Whether this host belongs to `slot`'s installed program epoch and may be returned to `slot`
+    /// and teach `pool.state.disabled` on drop (`false` for an in-flight pre-swap request built on
+    /// demand with superseded modules).
+    cacheable: bool,
     host: Option<handlers::HandlerHost>,
 }
 
@@ -510,7 +615,9 @@ impl PooledHandler<'_> {
     /// it disabled stay disabled in the others.
     fn discard(&mut self) {
         if let Some(mut host) = self.host.take() {
-            self.pool.learn_disabled(self.slot.epoch, &mut host);
+            if self.cacheable {
+                self.pool.learn_disabled(self.slot.epoch, &mut host);
+            }
             crate::reaper::reap(host);
         }
     }
@@ -521,6 +628,10 @@ impl Drop for PooledHandler<'_> {
         let Some(mut host) = self.host.take() else {
             return;
         };
+        if !self.cacheable {
+            crate::reaper::reap(host);
+            return;
+        }
         self.pool.learn_disabled(self.slot.epoch, &mut host);
         if host.deployment_ended() || self.pool.epoch.load(Ordering::Acquire) != self.slot.epoch {
             crate::reaper::reap(host);
@@ -1775,8 +1886,9 @@ mod tests {
             Arc::new(registry::Unreachable),
         );
         let builtins = testkit::serving::launch().engine_config.builtins;
-        let query_host = pool
-            .build(0, &builtins, None, handlers::HandlerContext::default())
+        let built = crate::package::module(&builtins).expect("builtins module builds");
+        let (query_host, _) = pool
+            .build_from_modules(0, &built, None, handlers::HandlerContext::default())
             .expect("building builtins handler host");
         read_lock(&pool.queries)
             .tx
@@ -1801,8 +1913,9 @@ mod tests {
             Arc::new(registry::Unreachable),
         );
         let builtins = testkit::serving::launch().engine_config.builtins;
-        let seeded = pool
-            .build(0, &builtins, None, handlers::HandlerContext::default())
+        let built = crate::package::module(&builtins).expect("builtins module builds");
+        let (seeded, _) = pool
+            .build_from_modules(0, &built, None, handlers::HandlerContext::default())
             .expect("building seeded handler host");
         pool.install(vec![seeded]);
         assert_eq!(pool.idle(), 1);
@@ -1965,7 +2078,7 @@ mod tests {
         assert_eq!(pool.metadata_version(), 0);
 
         // 1. Initial build publishes deployment metadata once (`0 -> 1`).
-        let mut host1 = pool
+        let (mut host1, cacheable1) = pool
             .build_from_modules(
                 0,
                 &built,
@@ -1973,13 +2086,14 @@ mod tests {
                 handlers::HandlerContext::default(),
             )
             .expect("initial host builds");
+        assert!(cacheable1);
         assert_eq!(pool.metadata_version(), 1);
         let meta1 = pool.metadata.load_full().expect("metadata populated");
         assert_eq!(meta1.host_responses.retry_after_secs, Some(42));
         assert!(meta1.query_paths.contains(query_key));
 
         // 2. Subsequent lazy pool expansions must NOT bump `metadata_version`.
-        let mut host2 = pool
+        let (mut host2, cacheable2) = pool
             .build_from_modules(
                 0,
                 &built,
@@ -1987,7 +2101,8 @@ mod tests {
                 handlers::HandlerContext::default(),
             )
             .expect("second host builds");
-        let _host3 = pool
+        assert!(cacheable2);
+        let (_host3, cacheable3) = pool
             .build_from_modules(
                 0,
                 &built,
@@ -1995,6 +2110,7 @@ mod tests {
                 handlers::HandlerContext::default(),
             )
             .expect("third host builds");
+        assert!(cacheable3);
         assert_eq!(
             pool.metadata_version(),
             1,
@@ -2015,7 +2131,7 @@ mod tests {
 
         // 4. Expanding the pool after the fault must disable "/" BEFORE publishing metadata,
         //    preserving fallback `HostResponses` without bumping `metadata_version`.
-        let expanded = pool
+        let (expanded, expanded_cacheable) = pool
             .build_from_modules(
                 0,
                 &built,
@@ -2023,6 +2139,7 @@ mod tests {
                 handlers::HandlerContext::default(),
             )
             .expect("post-fault host builds");
+        assert!(expanded_cacheable);
         assert!(expanded.disabled().any(|k| k == root_key));
         assert_eq!(
             pool.metadata_version(),
@@ -2059,7 +2176,7 @@ mod tests {
             !meta3.query_paths.contains(query_key),
             "faulted custom query mount must be removed from cached query_paths even on subpath fault"
         );
-        let expanded_after_subpath = pool
+        let (expanded_after_subpath, expanded_subpath_cacheable) = pool
             .build_from_modules(
                 0,
                 &built,
@@ -2067,17 +2184,18 @@ mod tests {
                 handlers::HandlerContext::default(),
             )
             .expect("post-subpath-fault host builds");
+        assert!(expanded_subpath_cacheable);
         assert!(expanded_after_subpath.disabled().any(|k| k == query_key));
         assert!(!expanded_after_subpath.query_paths().contains(query_key));
         assert_eq!(pool.metadata_version(), 3);
 
         // 6. Stale-epoch `build_from_modules` after `install` must never clobber new-epoch metadata.
-        let fresh_builtin = pool
+        let (fresh_builtin, _) = pool
             .build_from_modules(1, &built, None, handlers::HandlerContext::default())
             .expect("fresh builtin host builds");
         pool.install(vec![fresh_builtin]);
         let installed_ver = pool.metadata_version();
-        let _stale_built = pool
+        let (_stale_built, stale_cacheable) = pool
             .build_from_modules(
                 0,
                 &built,
@@ -2085,6 +2203,7 @@ mod tests {
                 handlers::HandlerContext::default(),
             )
             .expect("stale epoch host builds");
+        assert!(!stale_cacheable);
         assert_eq!(pool.metadata_version(), installed_ver);
         let meta_installed = pool.metadata.load_full().expect("installed metadata");
         assert_eq!(meta_installed.host_responses, builtin_responses);
@@ -2134,6 +2253,398 @@ mod tests {
         assert_eq!(
             service::lock(&pool.admin).as_ref().map(|(ep, _)| *ep),
             Some(pool.epoch.load(Ordering::Acquire))
+        );
+    }
+
+    /// Builds a minimal deployment Wasm module registering two handlers `(key1, decl1)` and
+    /// `(key2, decl2)` whose `declare` returns those declarations and whose `accept` traps.
+    fn build_two_route_deployment_wasm(
+        key1: &str,
+        decl1: &hlse::handler::Declaration,
+        key2: &str,
+        decl2: &hlse::handler::Declaration,
+    ) -> registry::Module {
+        use hlse::handler::Handler;
+        use hlse::interface::Interface;
+
+        let out1 = hlse::interface::output(decl1).expect("encode declaration 1");
+        let out2 = hlse::interface::output(decl2).expect("encode declaration 2");
+        let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("\\{b:02x}")).collect() };
+        let iface_name = <dyn Handler as Interface>::NAME;
+        let wat = format!(
+            r#"(module
+                (@custom "hlse_abi" "{identity}")
+                (import "hlse" "register"
+                    (func $register (param i32 i32 i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "{iface_name}")
+                (data (i32.const 64) "{key1}")
+                (data (i32.const 128) "{key2}")
+                (data (i32.const 256) "{out1_hex}")
+                (data (i32.const 1024) "{out2_hex}")
+                (func (export "hlse_alloc") (param i32) (result i32) i32.const 2048)
+                (func (export "hlse_free") (param i32 i32))
+                (func (export "hlse_invoke")
+                    (param i32) (param $entry i32) (param $method i32)
+                    (param i32) (param i32) (result i64)
+                    (if (i32.eq (local.get $method) (i32.const {declare_method}))
+                        (then
+                            (if (i32.eq (local.get $entry) (i32.const 1))
+                                (then
+                                    (return (i64.or
+                                        (i64.shl (i64.extend_i32_u (i32.const 256)) (i64.const 32))
+                                        (i64.extend_i32_u (i32.const {out1_len}))))))
+                            (if (i32.eq (local.get $entry) (i32.const 2))
+                                (then
+                                    (return (i64.or
+                                        (i64.shl (i64.extend_i32_u (i32.const 1024)) (i64.const 32))
+                                        (i64.extend_i32_u (i32.const {out2_len}))))))))
+                    (unreachable))
+                (func (export "main") (param i32 i32) (result i32)
+                    (drop (call $register
+                        (i32.const 0) (i32.const {iface_len})
+                        (i32.const 64) (i32.const {key1_len})
+                        (i32.const 1) (i32.const 0)))
+                    (drop (call $register
+                        (i32.const 0) (i32.const {iface_len})
+                        (i32.const 128) (i32.const {key2_len})
+                        (i32.const 2) (i32.const 0)))
+                    i32.const 0))"#,
+            identity = hlse::abi::IDENTITY,
+            iface_len = iface_name.len(),
+            key1_len = key1.len(),
+            key2_len = key2.len(),
+            out1_hex = hex(&out1),
+            out1_len = out1.len(),
+            out2_hex = hex(&out2),
+            out2_len = out2.len(),
+            declare_method = <dyn Handler>::DECLARE,
+        );
+        registry::Module::new(&wat::parse_str(&wat).expect("wat parses"))
+            .expect("deployment wasm compiles")
+    }
+
+    /// Regression for `#2345` P1-1:
+    /// When a deployment registers nested prefix mounts (healthy parent `"/custom"` and faulting
+    /// child `"/custom/query"` with no built-in under `"/custom/query"`):
+    /// 1. Faulting `"/custom/query/sub"` unregisters ONLY `"/custom/query"` and immediately removes
+    ///    `"/custom/query"` from `CompiledDeclarations` / `query_paths` even though prefix lookup
+    ///    for `"/custom/query"` still resolves to the healthy deployment parent `"/custom"`.
+    /// 2. Subsequent `learn_disabled` and repeated `disable_faulted` checkouts on the same or
+    ///    sibling instances must NEVER cascade-unregister healthy parent `"/custom"`.
+    #[test]
+    fn nested_deployment_mount_fault_preserves_healthy_parent_across_disable_and_recheckout() {
+        use hlse::handler::{Declaration, ExecutionLane, HostResponses};
+
+        let builtins_pkg = testkit::serving::launch().engine_config.builtins;
+        let built = crate::package::module(&builtins_pkg).expect("builtins module builds");
+        let parent_key = "/custom";
+        let child_key = "/custom/query";
+        let parent_decl = Declaration {
+            lane: ExecutionLane::QueryPool,
+            host_responses: Some(HostResponses {
+                retry_after_secs: Some(77),
+                ..HostResponses::http_json_default()
+            }),
+            ..Declaration::default()
+        };
+        let child_decl = Declaration {
+            lane: ExecutionLane::QueryPool,
+            ..Declaration::default()
+        };
+        let deployment =
+            build_two_route_deployment_wasm(parent_key, &parent_decl, child_key, &child_decl);
+
+        let pool = HandlerPool::new(
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        );
+        let (mut host1, _) = pool
+            .build_from_modules(
+                0,
+                &built,
+                Some(&deployment),
+                handlers::HandlerContext::default(),
+            )
+            .expect("host1 builds");
+        let (mut host2, _) = pool
+            .build_from_modules(
+                0,
+                &built,
+                Some(&deployment),
+                handlers::HandlerContext::default(),
+            )
+            .expect("host2 builds");
+
+        let meta_before = pool.metadata.load_full().expect("initial metadata");
+        assert!(meta_before.query_paths.contains(parent_key));
+        assert!(meta_before.query_paths.contains(child_key));
+        assert_eq!(meta_before.host_responses.retry_after_secs, Some(77));
+
+        // Fault child via subpath: only `"/custom/query"` is unregistered and dropped from
+        // `query_paths`; healthy ancestor `"/custom"` must remain active.
+        let _ = host1.accept(b"GET /custom/query/sub HTTP/1.1\r\nHost: local\r\n\r\n");
+        let disabled1: Vec<&str> = host1.disabled().collect();
+        assert_eq!(disabled1, vec![child_key]);
+        assert!(
+            !host1.query_paths().contains(child_key),
+            "faulted nested child mount must drop from query_paths despite healthy deployment parent"
+        );
+        assert!(
+            host1.query_paths().contains(parent_key),
+            "healthy deployment parent mount must remain in query_paths"
+        );
+        assert_eq!(host1.host_responses().retry_after_secs, Some(77));
+
+        // `learn_disabled` re-runs `host1.disable("/custom/query")` on an instance where
+        // `"/custom/query"` is already gone and falls back to parent `"/custom"`; it must NOT
+        // cascade-disable `"/custom"`.
+        pool.learn_disabled(0, &mut host1);
+        let disabled1_after: Vec<&str> = host1.disabled().collect();
+        assert_eq!(disabled1_after, vec![child_key]);
+        assert!(host1.query_paths().contains(parent_key));
+        assert!(!host1.query_paths().contains(child_key));
+        let meta_after = pool.metadata.load_full().expect("post-fault metadata");
+        assert!(meta_after.query_paths.contains(parent_key));
+        assert!(!meta_after.query_paths.contains(child_key));
+        assert_eq!(meta_after.host_responses.retry_after_secs, Some(77));
+        let ver_after = pool.metadata_version();
+
+        // Repeated `disable_faulted` calls on a sibling instance (simulating multiple checkouts of
+        // the same pooled host) disable `"/custom/query"` once and leave `"/custom"` intact.
+        pool.disable_faulted(&mut host2);
+        pool.disable_faulted(&mut host2);
+        let disabled2: Vec<&str> = host2.disabled().collect();
+        assert_eq!(disabled2, vec![child_key]);
+        assert!(host2.query_paths().contains(parent_key));
+        assert!(!host2.query_paths().contains(child_key));
+        assert_eq!(host2.host_responses().retry_after_secs, Some(77));
+
+        // Fresh post-fault `build_from_modules` also preserves healthy `"/custom"` and keeps
+        // `metadata_version` stable.
+        let (host3, _) = pool
+            .build_from_modules(
+                0,
+                &built,
+                Some(&deployment),
+                handlers::HandlerContext::default(),
+            )
+            .expect("host3 builds");
+        let disabled3: Vec<&str> = host3.disabled().collect();
+        assert_eq!(disabled3, vec![child_key]);
+        assert!(host3.query_paths().contains(parent_key));
+        assert!(!host3.query_paths().contains(child_key));
+        assert_eq!(pool.metadata_version(), ver_after);
+    }
+
+    /// Regression for `#2345` P1-2:
+    /// After `HandlerPool::install(P1)` advances the pool epoch and installs `P1`, in-flight
+    /// pre-swap requests still holding superseded `P0` modules calling `with_admin`,
+    /// `checkout_query`, or `checkout` on an empty slot must execute ephemerally without
+    /// clobbering `P1`'s `HandlerPool::metadata`, polluting `self.admin` / `queries` / `pool`, or
+    /// injecting `P0` faults into `P1`'s disabled set.
+    #[test]
+    fn in_flight_pre_swap_modules_never_clobber_installed_metadata_or_pollute_pools() {
+        use hlse::handler::{Declaration, ExecutionLane, HostResponses};
+
+        let builtins_pkg = testkit::serving::launch().engine_config.builtins;
+        let built = crate::package::module(&builtins_pkg).expect("builtins module builds");
+
+        let p0 = build_two_route_deployment_wasm(
+            "/",
+            &Declaration {
+                host_responses: Some(HostResponses {
+                    retry_after_secs: Some(42),
+                    ..HostResponses::http_json_default()
+                }),
+                ..Declaration::default()
+            },
+            "/p0/query",
+            &Declaration {
+                lane: ExecutionLane::QueryPool,
+                ..Declaration::default()
+            },
+        );
+        let p1 = build_two_route_deployment_wasm(
+            "/",
+            &Declaration {
+                host_responses: Some(HostResponses {
+                    retry_after_secs: Some(99),
+                    ..HostResponses::http_json_default()
+                }),
+                ..Declaration::default()
+            },
+            "/p1/query",
+            &Declaration {
+                lane: ExecutionLane::QueryPool,
+                ..Declaration::default()
+            },
+        );
+
+        let pool = HandlerPool::new(
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        );
+        let host_p1 = handlers::HandlerHost::with_observability(
+            &built,
+            Some(&p1),
+            "/",
+            handlers::HandlerContext::default(),
+            Arc::clone(&pool.store),
+            Arc::clone(&pool.egress),
+            None,
+        )
+        .expect("P1 host builds");
+        pool.install(vec![host_p1]);
+        let installed_epoch = pool.epoch.load(Ordering::Acquire);
+        let installed_ver = pool.metadata_version();
+        let meta_p1 = pool.metadata.load_full().expect("P1 metadata");
+        assert_eq!(meta_p1.host_responses.retry_after_secs, Some(99));
+        assert!(meta_p1.query_paths.contains("/p1/query"));
+        assert!(!meta_p1.query_paths.contains("/p0/query"));
+
+        // 1. In-flight pre-swap `P0` hitting empty `self.admin` (and faulting "/" inside `P0`)
+        //    must serve ephemerally without populating `self.admin`, mutating `metadata`, or
+        //    recording disabled keys in epoch 1.
+        pool.with_admin_modules(
+            &built,
+            Some(&p0),
+            handlers::HandlerContext::default(),
+            |host| {
+                assert_eq!(host.host_responses().retry_after_secs, Some(42));
+                let _ = host.accept(b"GET / HTTP/1.1\r\nHost: local\r\n\r\n");
+                Ok(())
+            },
+        )
+        .expect("in-flight P0 admin request completes ephemerally");
+        assert!(
+            service::lock(&pool.admin).is_none(),
+            "in-flight P0 must never be cached into epoch 1 self.admin"
+        );
+        assert_eq!(pool.metadata_version(), installed_ver);
+        assert!(!pool.has_disabled.load(Ordering::Acquire));
+        let meta_after_admin = pool.metadata.load_full().expect("metadata after P0 admin");
+        assert_eq!(meta_after_admin.host_responses.retry_after_secs, Some(99));
+        assert!(meta_after_admin.query_paths.contains("/p1/query"));
+        assert!(!meta_after_admin.query_paths.contains("/p0/query"));
+
+        // 2. In-flight pre-swap `P0` hitting empty epoch-1 `queries` slot (and faulting `/p0/query`)
+        //    must not clobber `metadata`, must not teach `disabled`, and must be reaped on drop
+        //    rather than entering epoch-1 `queries`.
+        {
+            let query_slot = Arc::clone(&*read_lock(&pool.queries));
+            let mut guarded = pool
+                .checkout_from_slot_modules(
+                    query_slot,
+                    &built,
+                    Some(&p0),
+                    handlers::HandlerContext::default(),
+                )
+                .expect("in-flight P0 query checkout");
+            assert!(!guarded.cacheable);
+            let host = guarded.get_mut().expect("query host present");
+            assert_eq!(host.host_responses().retry_after_secs, Some(42));
+            let _ = host.accept(b"GET /p0/query HTTP/1.1\r\nHost: local\r\n\r\n");
+        }
+        assert_eq!(
+            read_lock(&pool.queries).rx.len(),
+            0,
+            "in-flight P0 host must never enter epoch 1 queries pool"
+        );
+        assert_eq!(pool.metadata_version(), installed_ver);
+        assert!(!pool.has_disabled.load(Ordering::Acquire));
+        assert_eq!(
+            pool.metadata
+                .load_full()
+                .expect("metadata after P0 query")
+                .host_responses
+                .retry_after_secs,
+            Some(99)
+        );
+
+        // 3. In-flight pre-swap `P0` hitting an empty epoch-1 inference `pool` slot while the
+        //    installed `P1` host is checked out must likewise stay ephemeral and uncached.
+        {
+            let pool_slot = Arc::clone(&*read_lock(&pool.pool));
+            let _holding_p1 = pool
+                .checkout_from_slot_modules(
+                    Arc::clone(&pool_slot),
+                    &built,
+                    Some(&p1),
+                    handlers::HandlerContext::default(),
+                )
+                .expect("P1 inference checkout");
+            assert_eq!(pool_slot.rx.len(), 0);
+            {
+                let stale_p0 = pool
+                    .checkout_from_slot_modules(
+                        Arc::clone(&pool_slot),
+                        &built,
+                        Some(&p0),
+                        handlers::HandlerContext::default(),
+                    )
+                    .expect("in-flight P0 inference checkout");
+                assert!(!stale_p0.cacheable);
+            }
+            assert_eq!(
+                pool_slot.rx.len(),
+                0,
+                "dropping ephemeral P0 inference host must not insert into epoch 1 pool"
+            );
+        }
+        assert_eq!(pool.idle(), 1, "only the healthy P1 host returned to pool");
+        assert_eq!(pool.metadata_version(), installed_ver);
+
+        // 4. Current-epoch `P1` request populates `self.admin` cleanly at `installed_epoch`.
+        pool.with_admin_modules(
+            &built,
+            Some(&p1),
+            handlers::HandlerContext::default(),
+            |host| {
+                assert_eq!(host.host_responses().retry_after_secs, Some(99));
+                Ok(())
+            },
+        )
+        .expect("current P1 admin request caches cleanly");
+        assert_eq!(
+            service::lock(&pool.admin).as_ref().map(|(ep, _)| *ep),
+            Some(installed_epoch)
+        );
+        assert_eq!(pool.metadata_version(), installed_ver);
+
+        // 5. Swapping to builtins-only (`deployment = None`) also rejects in-flight `Some(&p0)`
+        //    from clobbering builtins metadata or entering `self.admin`.
+        let host_builtin = handlers::HandlerHost::with_observability(
+            &built,
+            None,
+            "/",
+            handlers::HandlerContext::default(),
+            Arc::clone(&pool.store),
+            Arc::clone(&pool.egress),
+            None,
+        )
+        .expect("builtin host builds");
+        let builtin_responses = host_builtin.host_responses().clone();
+        pool.install(vec![host_builtin]);
+        let builtin_ver = pool.metadata_version();
+        pool.with_admin_modules(
+            &built,
+            Some(&p0),
+            handlers::HandlerContext::default(),
+            |host| {
+                assert_eq!(host.host_responses().retry_after_secs, Some(42));
+                Ok(())
+            },
+        )
+        .expect("in-flight P0 after builtins-only swap runs ephemerally");
+        assert!(service::lock(&pool.admin).is_none());
+        assert_eq!(pool.metadata_version(), builtin_ver);
+        assert_eq!(
+            pool.metadata
+                .load_full()
+                .expect("builtins metadata")
+                .host_responses,
+            builtin_responses
         );
     }
 }
