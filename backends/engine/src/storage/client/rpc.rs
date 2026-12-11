@@ -709,7 +709,21 @@ impl StorageClient {
     }
 
     /// Reserves `bytes` for the colocated sanitizer outside the deployment's quota on `device`.
+    ///
+    /// When this client registered a [`super::accounting::SanitizerAccounting`] backend on
+    /// `device`, routes directly through that backend's single Storage Server connection
+    /// (`WindowOwner`) so private VMM deltas, `MeasuredWindow` settlements, and explicit
+    /// `reserve_sanitizer` updates share one `ClientId` and one serialized ledger.
     pub(crate) fn reserve_sanitizer(&self, device: DeviceId, bytes: u64, limit: u64) -> Result<()> {
+        if let Some(accounting) = self.sanitizer_accounting(device) {
+            return accounting.reserve_explicit(device, bytes, limit);
+        }
+        if bytes > limit {
+            return Err(Error::Unsupported(format!(
+                "sanitizer reservation of {bytes} bytes on {device} exceeds \
+                 sanitizer_config.memory_limit ({limit} bytes)"
+            )));
+        }
         let total = device.total_memory()?;
         let gpu = self.gpu(device)?;
         self.inner

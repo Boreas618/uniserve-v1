@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, anyhow};
 use platform::{DeviceId, PinnedBuffer, Stream};
 
 use crate::package::PackageModel;
+use crate::process::control::host::CancelSignal;
 use crate::process::topology::ranks::{Loaded, LoadedRank, ModelRunner, fewest_units};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
@@ -22,28 +23,25 @@ use crate::storage::weights::WeightStore;
 use super::super::poison::{PoisonLayout, PoisonTampering, build_poison_layout, poison_tables};
 use super::super::progress::Watch;
 use super::super::replay::SuiteOutputs;
-use super::ipc::Failure;
+use super::Failure;
 use super::memory::{
-    SANITIZER_UNIT, measure_nvml, reserve_outside, sanitizer_cache_config, vmm_granularity,
+    SANITIZER_UNIT, measure_sanitizer_bytes, reserve_outside, sanitizer_cache_config,
+    vmm_granularity,
 };
 
 /// Spawns a scoped child thread named `name` that captures and enters the parent thread's active
-/// [`ops::SourceScope`].
-///
-/// Every sanitizer worker thread that can reach `ops` or `crate::modules::kernels` (such as
-/// candidate remodeling, kernel replacement, rank opening, offline operator diagnostics, and replay
-/// execution) spawns through this helper or [`spawn_rank`] so it observes the epoch's real `Build`
-/// and kernel `Sources` instead of `ops::current_scope() == None`.
+/// [`crate::process::control::host::EpochContext`] (propagating isolated `ops::SourceScope`,
+/// `platform::StreamScope`, `platform::private::PrivateScope`, and `CancelSignal`).
 pub(super) fn spawn_scoped_with_scope<'scope, T: Send + 'scope>(
     scope: &'scope Scope<'scope, '_>,
     name: String,
     work: impl FnOnce() -> T + Send + 'scope,
 ) -> std::io::Result<ScopedJoinHandle<'scope, T>> {
-    let source_scope = ops::current_scope();
+    let host_ctx = crate::process::control::host::EpochContext::current();
     std::thread::Builder::new()
         .name(name)
         .spawn_scoped(scope, move || {
-            let _scope_guard = source_scope.as_ref().map(ops::SourceScope::enter);
+            let _ctx_guard = host_ctx.enter();
             work()
         })
 }
@@ -111,6 +109,9 @@ pub(super) struct GoldenRank {
     pub(super) kernels: Arc<ops::Generation>,
     pub(super) keys: BTreeSet<ops::LaunchRecord>,
     pub(super) golden_weights: Vec<(weights::WeightKey, bool)>,
+    /// RAII guard keeping this rank's isolated `PrivateScope` `SanitizerAccounting` hook
+    /// registered for the entire `Session` lifetime; dropped LAST after teardown flushes.
+    pub(super) private: Option<Arc<crate::storage::client::AccountingGuard>>,
     /// Whether the offline diagnostic difference kernels have been compiled for this rank.
     pub(super) differences: bool,
     pub(super) watch: Arc<Watch>,
@@ -176,8 +177,12 @@ pub(super) fn open_sanitizer_ranks(
     arena_placed_bytes: u64,
     selected_buckets: &[Bucket],
     baselines: &[u64],
-    memory_limit: u64,
+    (memory_limit, offloaded): (u64, bool),
+    cancel: &CancelSignal,
 ) -> Result<Vec<SanitizerRankMemory>> {
+    if cancel.is_cancelled() {
+        anyhow::bail!("sanitizer cancelled before opening ranks");
+    }
     let outcomes: Vec<Result<SanitizerRankMemory>> = std::thread::scope(|scope| {
         let spawned: Vec<_> = ranks
             .iter_mut()
@@ -191,7 +196,8 @@ pub(super) fn open_sanitizer_ranks(
                         arena_placed_bytes,
                         selected_buckets,
                         baseline,
-                        memory_limit,
+                        (memory_limit, offloaded),
+                        cancel,
                     )
                 })
             })
@@ -248,8 +254,12 @@ fn open_sanitizer_rank(
     arena_placed_bytes: u64,
     selected_buckets: &[Bucket],
     baseline: u64,
-    memory_limit: u64,
+    (memory_limit, offloaded): (u64, bool),
+    cancel: &CancelSignal,
 ) -> Result<SanitizerRankMemory> {
+    if cancel.is_cancelled() {
+        anyhow::bail!("sanitizer cancelled while opening rank");
+    }
     let device = rank.device()?;
     rank.model_runner = rank.model_runner.with_slots(selected_slots);
     let LoadedRank {
@@ -262,9 +272,9 @@ fn open_sanitizer_rank(
     let client = client.as_deref();
     let Loaded::Text(text) = loaded;
     let layout = Arc::clone(service::lock(&text.cache).layout());
-    let stream = Stream::with_least_priority(device).with_context(|| {
+    let stream = Stream::with_sanitizer_priority(device).with_context(|| {
         format!(
-            "creating the sanitizer rank's least-priority stream on device {}",
+            "creating the sanitizer rank's least-priority primary-context stream on device {}",
             device.0
         )
     })?;
@@ -314,8 +324,8 @@ fn open_sanitizer_rank(
         host: vec![None; layout.classes.len()],
     })?;
     let cache = Arc::new(Mutex::new(cache));
-    if let Some(nvml) = measure_nvml(device, "open_poison_pool_arena")? {
-        booked = booked.max(nvml);
+    if let Some(measured) = measure_sanitizer_bytes(device, offloaded, "open_poison_pool_arena")? {
+        booked = booked.max(measured);
         reserve_outside(client, device, booked, memory_limit)?;
     }
     text.units = units;
@@ -372,9 +382,9 @@ fn open_sanitizer_rank(
     runner.set_partitionings(model_runner.partitionings(&text.block_axes));
     Forward::graphs(runner).adopt_profiles(&text.profiles);
 
-    // Refresh exact measured process GPU memory after runner/stream/allocator setup.
-    if let Some(nvml) = measure_nvml(device, "open_sanitizer_rank")? {
-        booked = booked.max(nvml);
+    // Refresh exact measured sanitizer GPU memory after runner/stream/allocator setup.
+    if let Some(measured) = measure_sanitizer_bytes(device, offloaded, "open_sanitizer_rank")? {
+        booked = booked.max(measured);
         reserve_outside(client, device, booked, memory_limit)?;
     }
     tracing::info!(
@@ -451,6 +461,7 @@ pub(super) fn init_golden_ranks(
                         kernels: Arc::clone(&rank.kernels),
                         keys: rank.keys.clone(),
                         golden_weights: rank.weights.clone(),
+                        private: rank.private.clone(),
                         differences: false,
                         watch,
                         readback: PinnedReadback::new(device),
@@ -537,6 +548,7 @@ pub(super) fn reclaim_oversized_ranks(
         let (mut rank, loaded_rank) = pair;
         let (meta_cache, base_mr) = bases;
         let _ = rank.stream.synchronize();
+        Forward::graphs(&rank.runner).clear_shadow_graphs();
         let member = rank.runner.leave_union();
         drop(rank.runner);
         drop(rank.cache);
@@ -554,12 +566,21 @@ pub(super) fn reclaim_oversized_ranks(
 
 /// Tears down every rank's GPU resources in parallel because `UnionMember::release` and
 /// `ops::Group::destroy` (`ncclCommDestroy`) are collective across ranks.
-pub(super) fn teardown_ranks(ranks: Vec<GoldenRank>, memory_limit: u64, poisoned: bool) {
+///
+/// Returns each rank's isolated [`crate::storage::client::AccountingGuard`] so the caller drops
+/// them LAST, after image/module release, scoped stream quiesce, and deferred VMM unmap flush.
+pub(super) fn teardown_ranks(
+    ranks: Vec<GoldenRank>,
+    memory_limit: u64,
+    poisoned: bool,
+) -> Vec<Arc<crate::storage::client::AccountingGuard>> {
+    let guards = Mutex::new(Vec::with_capacity(ranks.len()));
     run_rank_tasks(ranks, "teardown", |mut rank| {
         let device = rank.device;
         if !poisoned {
             let _ = rank.stream.synchronize();
         }
+        Forward::graphs(&rank.runner).clear_shadow_graphs();
         let member = rank.runner.leave_union();
         let groups = rank.runner.groups();
 
@@ -594,13 +615,34 @@ pub(super) fn teardown_ranks(ranks: Vec<GoldenRank>, memory_limit: u64, poisoned
                 }
             }
         } else {
+            // In-process poisoned teardown cannot rely on child process exit to reclaim CUDA/NCCL
+            // handles: abort every owned communicator locally (non-collective `ncclCommAbort`) so
+            // NCCL buffers, proxy threads, and `/dev/shm/nccl-*` files never leak into the
+            // resident engine process.
             drop(member);
-            drop(groups);
+            for group in groups {
+                if let Some(group) = Arc::into_inner(group)
+                    && let Err(error) = group.abort()
+                {
+                    tracing::warn!(
+                        device = device.0,
+                        %error,
+                        "sanitizer communicator abort failed during poisoned teardown"
+                    );
+                }
+            }
         }
         drop(rank.stream);
+        if let Some(scope) = platform::private::current_scope() {
+            scope.reset_driver_bytes(device);
+        }
         let _ = reserve_outside(rank.client.as_deref(), device, 0, memory_limit);
         drop(rank.client);
+        if let Some(private) = rank.private.take() {
+            service::lock(&guards).push(private);
+        }
     });
+    guards.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Executes `work` over every item in `items` on one scoped rank thread per item, always dropping

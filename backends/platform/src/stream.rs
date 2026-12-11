@@ -808,26 +808,40 @@ mod idle_pool_tests {
     }
 
     #[test]
-    fn serving_priority_for_range_preserves_three_tier_hierarchy() {
-        use super::serving_priority_for_range;
+    fn stream_priority_hierarchy_preserves_four_tiers() {
+        use super::{serving_priority_for_range, transfer_priority_for_range};
 
-        // GB200 / Hopper 6-level range `[-5, 0]`: side=-5 < serving=-4 < least=0.
-        let gb200 = serving_priority_for_range(0, -5);
-        assert_eq!(gb200, -4);
-        assert!(-5 < gb200 && gb200 < 0);
+        // GB200 / Hopper 6-level range `[-5, 0]`: side=-5 < serving=-4 < transfer=-1 < sanitizer=0.
+        let gb200_serving = serving_priority_for_range(0, -5);
+        let gb200_transfer = transfer_priority_for_range(0, -5);
+        assert_eq!(gb200_serving, -4);
+        assert_eq!(gb200_transfer, -1);
+        assert!(-5 < gb200_serving && gb200_serving < gb200_transfer && gb200_transfer < 0);
 
-        // 3-level range `[-2, 0]`: side=-2 < serving=-1 < least=0.
-        let three = serving_priority_for_range(0, -2);
-        assert_eq!(three, -1);
-        assert!(-2 < three && three < 0);
+        // 4-level range `[-3, 0]`: side=-3 < serving=-2 < transfer=-1 < sanitizer=0.
+        let four_serving = serving_priority_for_range(0, -3);
+        let four_transfer = transfer_priority_for_range(0, -3);
+        assert_eq!(four_serving, -2);
+        assert_eq!(four_transfer, -1);
+        assert!(-3 < four_serving && four_serving < four_transfer && four_transfer < 0);
 
-        // 2-level range `[-1, 0]`: serving collapses to greatest (-1), still strictly above least (0).
-        let two = serving_priority_for_range(0, -1);
-        assert_eq!(two, -1);
-        assert!(two < 0);
+        // 3-level range `[-2, 0]`: side=-2 < serving=-1 < transfer=0 == sanitizer=0.
+        let three_serving = serving_priority_for_range(0, -2);
+        let three_transfer = transfer_priority_for_range(0, -2);
+        assert_eq!(three_serving, -1);
+        assert_eq!(three_transfer, 0);
+        assert!(-2 < three_serving && three_serving < three_transfer);
 
-        // 1-level range `[0, 0]`: degrades cleanly to 0.
+        // 2-level range `[-1, 0]`: side=-1 == serving=-1 < transfer=0 == sanitizer=0.
+        let two_serving = serving_priority_for_range(0, -1);
+        let two_transfer = transfer_priority_for_range(0, -1);
+        assert_eq!(two_serving, -1);
+        assert_eq!(two_transfer, 0);
+        assert!(two_serving < two_transfer);
+
+        // 1-level range `[0, 0]`: degrades cleanly to 0 across all tiers.
         assert_eq!(serving_priority_for_range(0, 0), 0);
+        assert_eq!(transfer_priority_for_range(0, 0), 0);
     }
 
     #[test]
@@ -922,6 +936,24 @@ const fn serving_priority_for_range(least: i32, greatest: i32) -> i32 {
     }
 }
 
+/// Chooses the background transfer, weight-load, and KV-offload CUDA stream priority from
+/// `cuCtxGetStreamPriorityRange(least, greatest)` bounds (numerically lower means higher
+/// scheduling priority).
+///
+/// Sits strictly below live serving ([`serving_priority_for_range`]) and strictly above colocated
+/// sanitizer work (`least`) whenever the GPU exposes at least four priority levels (e.g. `-1` on
+/// Blackwell/Hopper's `[-5, 0]` range, yielding `side (-5) < serving (-4) < transfer (-1) <
+/// sanitizer (0)`). Collapses cleanly to `least` on narrower ranges.
+const fn transfer_priority_for_range(least: i32, greatest: i32) -> i32 {
+    let serving = serving_priority_for_range(least, greatest);
+    let one_above_least = least.saturating_sub(1);
+    if one_above_least > serving && one_above_least < least {
+        one_above_least
+    } else {
+        least
+    }
+}
+
 impl Stream {
     /// Creates a non-blocking stream with a CUDA priority (lower is higher
     /// priority; the driver clamps values outside the device's range), or takes
@@ -929,7 +961,8 @@ impl Stream {
     /// its last handle's drop keeps it for the next.
     ///
     /// Prefer the explicit role constructors ([`Self::with_serving_priority`],
-    /// [`Self::with_least_priority`], [`Self::with_side_priority`],
+    /// [`Self::with_side_priority`], [`Self::with_transfer_priority`],
+    /// [`Self::with_sanitizer_priority`], [`Self::with_least_priority`],
     /// [`Self::with_background_green_context`]) over raw numeric priorities.
     pub fn with_priority(device: DeviceId, priority: i32) -> Result<Self> {
         let scope = active_scope();
@@ -1095,6 +1128,59 @@ impl Stream {
     /// markers require.
     pub fn with_side_priority(device: DeviceId) -> Result<Self> {
         let priority = Self::side_priority(device)?;
+        Self::with_priority(device, priority)
+    }
+
+    /// Returns the background transfer / weight-load / KV-offload stream priority for `device`:
+    /// strictly below [`Self::serving_priority`] and strictly above [`Self::sanitizer_priority`]
+    /// when the device supports at least four priority levels (e.g. `-1` on GB200's `[-5, 0]`
+    /// range).
+    ///
+    /// # Errors
+    ///
+    /// When [`Self::priority_range`] fails.
+    pub fn transfer_priority(device: DeviceId) -> Result<i32> {
+        let (least, greatest) = Self::priority_range(device)?;
+        Ok(transfer_priority_for_range(least, greatest))
+    }
+
+    /// Creates a non-blocking stream at [`Self::transfer_priority`] in `device`'s primary context
+    /// for KV transfers, host offloading, and weight loading: yields scheduling slots to live
+    /// serving while staying ahead of colocated `least`-priority sanitizer work.
+    ///
+    /// # Errors
+    ///
+    /// When the priority range cannot be queried or the stream cannot be created.
+    pub fn with_transfer_priority(device: DeviceId) -> Result<Self> {
+        let priority = Self::transfer_priority(device)?;
+        Self::with_priority(device, priority)
+    }
+
+    /// Returns the colocated sanitizer stream priority for `device` (strictly the `least` priority
+    /// reported by `cuCtxGetStreamPriorityRange`, e.g. `0` on GB200).
+    ///
+    /// # Errors
+    ///
+    /// When [`Self::priority_range`] fails.
+    pub fn sanitizer_priority(device: DeviceId) -> Result<i32> {
+        let (least, _) = Self::priority_range(device)?;
+        Ok(least)
+    }
+
+    /// Creates a non-blocking stream at [`Self::sanitizer_priority`] (`least` priority,
+    /// `CU_STREAM_NON_BLOCKING`) in `device`'s full-SM [`PrimaryContext`] for colocated in-process
+    /// sanitizer verification.
+    ///
+    /// Using the primary context preserves the full physical SM count and cluster capabilities
+    /// required by persistent and cooperative kernels while hardware stream priority ensures live
+    /// serving CTAs (`serving_priority` / `side_priority`) are strictly scheduled ahead of
+    /// sanitizer CTAs.
+    ///
+    /// # Errors
+    ///
+    /// When the priority range cannot be queried or the stream cannot be created.
+    pub fn with_sanitizer_priority(device: DeviceId) -> Result<Self> {
+        let priority = Self::sanitizer_priority(device)?;
         Self::with_priority(device, priority)
     }
 

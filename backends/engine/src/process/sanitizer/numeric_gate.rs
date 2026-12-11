@@ -141,6 +141,10 @@ pub(crate) struct GateMetrics {
     pub(crate) l1_mean: f64,
     /// Total scored logits rows compared.
     pub(crate) rows: usize,
+    /// Total scored logits rows expected across every logit-computing rank in the replay plan
+    /// (`0` when constructed directly without a plan tally).
+    #[serde(default)]
+    pub(crate) expected_rows: usize,
     /// Scored rows whose greedy argmax differed from `GoldenRef`.
     pub(crate) flips: usize,
     /// Draft token mismatches on speculative deployments.
@@ -319,6 +323,7 @@ pub(crate) struct GateTally {
     pub(crate) flips: usize,
     pub(crate) draft_mismatches: usize,
     pub(crate) diverged_rows: usize,
+    pub(crate) expected_rows: usize,
     pub(crate) non_finite_rows: usize,
     pub(crate) suite_mismatch: bool,
     pub(crate) poison_tampered_bytes: usize,
@@ -365,9 +370,25 @@ impl GateTally {
             .filter(|(_, step)| step.scored)
             .collect();
 
+        if references.len() != candidates.len() {
+            step_works.push(StepWork {
+                index: 0,
+                label: "rank count mismatch".into(),
+                kind: StepKind::Malformed,
+            });
+        }
         for (reference, candidate) in references.iter().zip(candidates) {
-            let (Some(reference), Some(candidate)) = (reference, candidate) else {
-                continue;
+            let (reference, candidate) = match (reference, candidate) {
+                (Some(reference), Some(candidate)) => (reference, candidate),
+                (None, None) => continue,
+                (Some(_), None) | (None, Some(_)) => {
+                    step_works.push(StepWork {
+                        index: 0,
+                        label: "missing rank outputs".into(),
+                        kind: StepKind::Malformed,
+                    });
+                    continue;
+                }
             };
             // `candidate` was executed against `plan`, so its steps must match `plan` 1-to-1;
             // `reference` may originate from a predecessor epoch with a different
@@ -390,8 +411,16 @@ impl GateTally {
             }
             let mut diverged = BTreeSet::new();
             for (&(index, step), &kept) in plan_scored.iter().zip(&ref_scored) {
+                let expected_rows = plan.buckets[step.bucket].logits() as usize;
+                tally.expected_rows += expected_rows;
                 let next = &candidate.steps[index];
-                if next.logits.len() != kept.logits.len() || next.rows != kept.rows {
+                let valid_shape = expected_rows > 0
+                    && kept.rows == expected_rows
+                    && next.rows == expected_rows
+                    && next.logits.len() == kept.logits.len()
+                    && !kept.logits.is_empty()
+                    && kept.logits.len().is_multiple_of(expected_rows);
+                if !valid_shape {
                     step_works.push(StepWork {
                         index,
                         label: step.label.clone(),
@@ -399,10 +428,7 @@ impl GateTally {
                     });
                     continue;
                 }
-                let width = kept.logits.len() / kept.rows.max(1);
-                if width == 0 {
-                    continue;
-                }
+                let width = kept.logits.len() / expected_rows;
 
                 let slots = step.logits_slots(&plan.buckets[step.bucket]);
                 let compared =
@@ -576,6 +602,7 @@ impl GateTally {
         self.flips += later.flips;
         self.draft_mismatches += later.draft_mismatches;
         self.diverged_rows += later.diverged_rows;
+        self.expected_rows += later.expected_rows;
         self.non_finite_rows += later.non_finite_rows;
         self.suite_mismatch |= later.suite_mismatch;
         self.poison_tampered_bytes += later.poison_tampered_bytes;
@@ -592,6 +619,8 @@ impl GateTally {
     /// so `LazySkipOnNonZeroDiff` is enforced by `hlse-core`.
     pub(crate) fn is_exact_zero_match(&self, reordered: bool) -> bool {
         let all_zero = self.js.iter().all(|&js| js == 0.0);
+        let incomplete_coverage =
+            self.expected_rows > 0 && self.js.len() + self.diverged_rows < self.expected_rows;
         let summary = hlse_core::sanitizer::ReplayTallySummary {
             rows: self.js.len() as u64,
             d_max_zero: all_zero,
@@ -599,26 +628,29 @@ impl GateTally {
             flips: self.flips as u64,
             poison_tampered_bytes: self.poison_tampered_bytes as u64,
             non_finite_rows: self.non_finite_rows as u64,
-            suite_mismatch: self.suite_mismatch,
+            suite_mismatch: self.suite_mismatch || incomplete_coverage,
             reordered,
         };
         hlse_core::sanitizer::may_skip_calibration(&summary)
     }
 
     /// Reduces a `GoldenRef` full-vs-half tally into a [`CalibrationBaseline`].
+    ///
+    /// Never records a 0-row or incomplete calibration as `0.0` noise: missing ranks, truncated
+    /// rows, or zero compared rows produce `NaN` so both `Session::ensure_calibrated` and
+    /// [`evaluate_gate`] fail cleanly.
     pub(crate) fn into_calibration(self) -> CalibrationBaseline {
         let rows = self.js.len();
-        let eps_nat_max = if self.non_finite_rows > 0 || self.suite_mismatch {
-            f64::NAN
+        let incomplete =
+            rows == 0 || (self.expected_rows > 0 && rows + self.diverged_rows < self.expected_rows);
+        let invalid = self.non_finite_rows > 0 || self.suite_mismatch || incomplete;
+        let (eps_nat_max, eps_nat_mean) = if invalid {
+            (f64::NAN, f64::NAN)
         } else {
-            self.js.iter().copied().fold(0.0, f64::max)
-        };
-        let eps_nat_mean = if self.non_finite_rows > 0 || self.suite_mismatch {
-            f64::NAN
-        } else if rows == 0 {
-            0.0
-        } else {
-            self.js.iter().sum::<f64>() / rows as f64
+            (
+                self.js.iter().copied().fold(0.0, f64::max),
+                self.js.iter().sum::<f64>() / rows as f64,
+            )
         };
         CalibrationBaseline {
             eps_nat_max,
@@ -636,18 +668,19 @@ impl GateTally {
         tolerance: f64,
     ) -> GateMetrics {
         let rows = self.js.len();
-        let (d_max, d_mean, l1_mean) = if self.non_finite_rows > 0 || self.suite_mismatch {
-            (f64::NAN, f64::NAN, f64::NAN)
-        } else if rows == 0 {
-            (0.0, 0.0, 0.0)
-        } else {
-            let count = rows as f64;
-            (
-                self.js.iter().copied().fold(0.0, f64::max),
-                self.js.iter().sum::<f64>() / count,
-                self.l1.iter().sum::<f64>() / count,
-            )
-        };
+        let incomplete =
+            rows == 0 || (self.expected_rows > 0 && rows + self.diverged_rows < self.expected_rows);
+        let (d_max, d_mean, l1_mean) =
+            if self.non_finite_rows > 0 || self.suite_mismatch || incomplete {
+                (f64::NAN, f64::NAN, f64::NAN)
+            } else {
+                let count = rows as f64;
+                (
+                    self.js.iter().copied().fold(0.0, f64::max),
+                    self.js.iter().sum::<f64>() / count,
+                    self.l1.iter().sum::<f64>() / count,
+                )
+            };
         let max_bound =
             (tolerance * calibration.eps_nat_max.max(EPS_MIN_NATS)).min(CATASTROPHIC_JS_CAP);
         let mean_bound =
@@ -663,6 +696,7 @@ impl GateTally {
             l_inf: self.l_inf,
             l1_mean,
             rows,
+            expected_rows: self.expected_rows,
             flips: self.flips,
             draft_mismatches: self.draft_mismatches,
             diverged_rows: self.diverged_rows,
@@ -734,6 +768,13 @@ pub(crate) fn evaluate_gate(metrics: &GateMetrics, tolerance: f64) -> Verdict {
     }
     if metrics.rows == 0 {
         failed.push("no scored logits rows were produced".to_owned());
+    } else if metrics.expected_rows > 0
+        && metrics.rows + metrics.diverged_rows < metrics.expected_rows
+    {
+        failed.push(format!(
+            "incomplete replay coverage: compared {} (+ {} diverged) of {} expected scored rows",
+            metrics.rows, metrics.diverged_rows, metrics.expected_rows
+        ));
     }
     if !failed.is_empty() {
         return Verdict::Refused(failed.join("; "));

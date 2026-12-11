@@ -4,12 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
+use platform::driver_gate::GroupMode;
 use proto::config::GraphOptions;
 
 use crate::package::PackageModel;
+use crate::process::control::host::CancelSignal;
 use crate::process::topology::binding::Target;
 use crate::process::topology::ranks::{ModelRunner, load_model_weights};
 use crate::runner::Forward;
@@ -21,11 +23,11 @@ use super::super::group::Peers;
 use super::super::numeric_gate::OperatorCheck;
 use super::super::poison::POISON_WORD;
 use super::super::replay::{ReplayPlan, SuiteOutputs};
-use super::super::turnstile::{RankGang, TurnstileClient};
-use super::ipc::Failure;
+use super::Failure;
 use super::memory::{reserve_outside, sanitizer_comparison, settle_nvml_outside, vmm_granularity};
 use super::modules::compile_and_load;
 use super::rank::{GoldenRank, collect_rank_results, reset_region, spawn_rank};
+use super::replay::{StepSync, StepSyncGuard};
 
 struct Opened {
     model: Arc<PackageModel>,
@@ -44,8 +46,50 @@ pub(super) type Replacement = (
 pub(super) struct Candidate {
     pub(super) kernels: Arc<ops::Generation>,
     pub(super) changed: Vec<String>,
+    pub(super) kernel_entries: BTreeSet<String>,
     pub(super) replacement: Option<Replacement>,
     pub(super) opens: u64,
+}
+
+/// Collects canonical sorted kernel descriptor entries (`operator|entry` plus `module:<key>`)
+/// from a rank's profiled launch records and loaded [`ops::Generation`] for cryptographic
+/// isomorphic fingerprinting ([`super::super::published::kernel_digest_of`]).
+pub(super) fn kernel_entries_of(
+    keys: &BTreeSet<ops::LaunchRecord>,
+    kernels: &ops::Generation,
+    replaced: Option<&BTreeMap<builder::Key, builder::Key>>,
+) -> BTreeSet<String> {
+    let mut entries = BTreeSet::new();
+    for record in keys {
+        let (op, entry) = (record.operator.as_ref(), record.key.as_str());
+        let resolved = match replaced {
+            Some(map) if !map.is_empty() => entry
+                .split(' ')
+                .map(|word| {
+                    builder::Key::parse(word)
+                        .ok()
+                        .and_then(|key| map.get(&key))
+                        .map_or_else(|| word.to_owned(), ToString::to_string)
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => entry.to_owned(),
+        };
+        entries.insert(format!("launch:{op}:{resolved}"));
+    }
+    for key in kernels.module_keys() {
+        entries.insert(format!("module:{key}"));
+    }
+    entries
+}
+
+/// Collects canonical sorted kernel descriptor entries across all local [`GoldenRank`]s.
+pub(super) fn golden_kernel_entries(ranks: &[GoldenRank]) -> BTreeSet<String> {
+    let mut entries = BTreeSet::new();
+    for rank in ranks {
+        entries.extend(kernel_entries_of(&rank.keys, &rank.kernels, None));
+    }
+    entries
 }
 
 pub(super) struct StagedCandidate {
@@ -70,8 +114,14 @@ pub(super) fn build_replaced_candidates(
     compiler: &Arc<crate::modules::kernels::Compiler>,
     generation: u64,
     sources: &Arc<ops::compute::Sources>,
-    memory_limit: u64,
+    (memory_limit, offloaded): (u64, bool),
+    cancel: &CancelSignal,
 ) -> std::result::Result<Vec<Candidate>, Failure> {
+    if cancel.is_cancelled() {
+        return Err(Failure::cancelled(
+            "sanitizer cancelled before building candidate",
+        ));
+    }
     let outcomes = std::thread::scope(|scope| {
         let handles: Vec<_> = ranks
             .iter_mut()
@@ -83,6 +133,11 @@ pub(super) fn build_replaced_candidates(
                     scope,
                     index,
                     move || -> std::result::Result<Candidate, Failure> {
+                        if cancel.is_cancelled() {
+                            return Err(Failure::cancelled(
+                                "sanitizer cancelled before compiling candidate modules",
+                            ));
+                        }
                         rank.watch.phase("compiling and loading replaced modules");
                         let golden_keys = crate::modules::kernels::module_keys(&rank.keys)
                             .map_err(|error| {
@@ -98,9 +153,15 @@ pub(super) fn build_replaced_candidates(
                             .cloned()
                             .collect();
                         let loaded = compile_and_load(&compiler, rank.device, &missing)?;
+                        if cancel.is_cancelled() {
+                            return Err(Failure::cancelled(
+                                "sanitizer cancelled after compiling candidate modules",
+                            ));
+                        }
                         let _ = settle_nvml_outside(
                             rank.client.as_deref(),
                             rank.device,
+                            offloaded,
                             "load_replaced_modules",
                             memory_limit,
                         )
@@ -111,12 +172,16 @@ pub(super) fn build_replaced_candidates(
                         );
                         let superseded: Vec<&builder::Key> =
                             golden_keys.difference(&launched).collect();
+                        let kernels = Arc::new(
+                            next.without_modules(superseded.iter().copied())
+                                .with_modules(loaded),
+                        );
+                        let kernel_entries =
+                            kernel_entries_of(&rank.keys, &kernels, Some(&replaced));
                         Ok(Candidate {
-                            kernels: Arc::new(
-                                next.without_modules(superseded.iter().copied())
-                                    .with_modules(loaded),
-                            ),
+                            kernels,
                             changed: replaced_paths(&rank.keys, &replaced),
+                            kernel_entries,
                             replacement: None,
                             opens: 0,
                         })
@@ -150,8 +215,14 @@ pub(super) fn build_remodeled_candidates(
     buckets: &[Bucket],
     generation: u64,
     (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
-    memory_limit: u64,
+    (memory_limit, offloaded): (u64, bool),
+    cancel: &CancelSignal,
 ) -> std::result::Result<Vec<Candidate>, Failure> {
+    if cancel.is_cancelled() {
+        return Err(Failure::cancelled(
+            "sanitizer cancelled before remodeling candidate",
+        ));
+    }
     let given_back = |ranks: &[GoldenRank]| {
         for rank in ranks {
             rank.store.abandon();
@@ -172,7 +243,8 @@ pub(super) fn build_remodeled_candidates(
                         (&*rank, index),
                         generation,
                         (sources, stated),
-                        memory_limit,
+                        (memory_limit, offloaded),
+                        cancel,
                     )
                 })
             })
@@ -221,6 +293,7 @@ pub(super) fn build_remodeled_candidates(
             let _ = settle_nvml_outside(
                 client,
                 device,
+                offloaded,
                 "abort_remodel_activation_region",
                 memory_limit,
             );
@@ -240,8 +313,14 @@ fn remodel_rank(
     (rank, index): (&GoldenRank, usize),
     generation: u64,
     (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
-    memory_limit: u64,
+    (memory_limit, offloaded): (u64, bool),
+    cancel: &CancelSignal,
 ) -> std::result::Result<Candidate, Failure> {
+    if cancel.is_cancelled() {
+        return Err(Failure::cancelled(
+            "sanitizer cancelled before opening candidate model",
+        ));
+    }
     let began = Instant::now();
     let target = target(&rank.model_runner, stated);
     let aimed = rank
@@ -343,8 +422,14 @@ fn remodel_rank(
             }
             Failure::poisoned(format!("opening candidate runner: {error}"))
         })?;
-    let _ = settle_nvml_outside(client, rank.device, "remodel_candidate", memory_limit)
-        .map_err(|error| Failure::clean(format!("{error:#}")))?;
+    let _ = settle_nvml_outside(
+        client,
+        rank.device,
+        offloaded,
+        "remodel_candidate",
+        memory_limit,
+    )
+    .map_err(|error| Failure::clean(format!("{error:#}")))?;
 
     tracing::info!(
         generation,
@@ -359,9 +444,11 @@ fn remodel_rank(
     );
 
     let changed = changed_paths(&rank.keys, &keys);
+    let kernel_entries = kernel_entries_of(&keys, &kernels, None);
     Ok(Candidate {
         kernels,
         changed,
+        kernel_entries,
         replacement: Some((opened.model, *runner, region, order)),
         opens: opened.opens,
     })
@@ -445,10 +532,14 @@ pub(super) fn release_candidates(
     candidates: Vec<Candidate>,
     abandon: bool,
     phase: &str,
-    memory_limit: u64,
+    (memory_limit, offloaded): (u64, bool),
 ) -> std::result::Result<(), Failure> {
     let mut released_devices = Vec::new();
     for (rank, candidate) in ranks.iter().zip(candidates) {
+        let gen_number = candidate.kernels.number();
+        if candidate.replacement.is_none() {
+            Forward::graphs(&rank.runner).evict_shadow_generation(gen_number);
+        }
         let had_region = release_candidate_replacement(candidate.replacement, |order| {
             forget_weights(rank, weights_beside(&order, &rank.golden_weights))
         })?;
@@ -462,7 +553,7 @@ pub(super) fn release_candidates(
     }
     release_unused_modules(compiler);
     for (client, device) in released_devices {
-        let _ = settle_nvml_outside(client, device, phase, memory_limit);
+        let _ = settle_nvml_outside(client, device, offloaded, phase, memory_limit);
     }
     Ok(())
 }
@@ -540,8 +631,8 @@ pub(super) fn compare_operators_offline(
     staged: &mut StagedCandidate,
     memory_limit: u64,
     peers: &Peers,
-    turnstile: Option<(&TurnstileClient, Duration)>,
 ) -> std::result::Result<Option<OperatorCheck>, Failure> {
+    peers.check_cancelled()?;
     let Some((step, _)) = staged.worst else {
         return Ok(None);
     };
@@ -628,21 +719,35 @@ pub(super) fn compare_operators_offline(
         return Ok(Some(check));
     }
 
+    let target_bucket = &plan.buckets[plan.steps[step].bucket];
+    let local_has_comparison =
+        ranks
+            .iter()
+            .zip(staged.candidates.iter())
+            .any(|(rank, candidate)| {
+                let target_graphs = match candidate.replacement.as_ref() {
+                    Some((_, runner, _, _)) => Forward::graphs(runner),
+                    None => Forward::graphs(&rank.runner),
+                };
+                target_graphs.shadow_peak(std::slice::from_ref(target_bucket)) > 0
+            });
+    let any_has_comparison =
+        peers.agree(local_has_comparison, |parts| parts.into_iter().any(|v| v))?;
+    if !any_has_comparison {
+        return Ok(Some(check));
+    }
+
     let slots = &plan.active_slots;
-    let gang = (turnstile.is_some() || peers.spans_hosts()).then(|| {
-        let (client, timeout) = match turnstile {
-            Some((client, timeout)) => (Some(client), timeout),
-            None => (None, Duration::ZERO),
-        };
-        RankGang::new(ranks.len(), client, Some(peers), timeout)
-    });
+    let cancel = peers.cancel_signal();
+    let sync = StepSync::new(ranks.len(), Arc::clone(cancel));
     let results: Vec<Result<ops::Compared>> = std::thread::scope(|scope| {
         let handles: Vec<_> = ranks
             .iter_mut()
             .zip(staged.candidates.iter_mut())
             .enumerate()
             .map(|(index, (rank, candidate))| {
-                let gang_ref = gang.as_ref();
+                let sync = Arc::clone(&sync);
+                let cancel = Arc::clone(cancel);
                 spawn_rank(scope, index, move || {
                     compare_rank_offline(
                         rank,
@@ -650,7 +755,7 @@ pub(super) fn compare_operators_offline(
                         plan,
                         (step, slots),
                         memory_limit,
-                        (index, gang_ref),
+                        (&sync, &cancel),
                     )
                 })
             })
@@ -702,40 +807,85 @@ pub(super) fn compare_operators_offline(
     Ok(Some(check))
 }
 
+/// Runs one rank's offline diagnostic step sequence (`0..prefix_steps` followed by the target
+/// step) under [`StepSyncGuard`] so every rank—including asymmetric ranks whose `comparison` is
+/// `None` (`shadow_peak == 0`)—participates in every [`StepSync`] barrier and collective step
+/// without deadlocking sibling ranks, and any early failure aborts [`StepSync`] immediately.
+pub(super) fn run_offline_step_sequence<S, C, T>(
+    state: &mut S,
+    prefix_steps: usize,
+    comparison: Option<C>,
+    (sync, cancel): (&StepSync, &CancelSignal),
+    mut run_prefix: impl FnMut(&mut S, usize) -> Result<()>,
+    run_target_diagnostic: impl FnOnce(&mut S, C) -> Result<T>,
+    run_target_participate: impl FnOnce(&mut S) -> Result<T>,
+) -> Result<T> {
+    if cancel.is_cancelled() {
+        bail!("sanitizer offline diagnostic cancelled");
+    }
+    let sync_guard = StepSyncGuard::new(sync, "sanitizer rank exited offline diagnostic early");
+    for index in 0..prefix_steps {
+        if cancel.is_cancelled() {
+            bail!("sanitizer offline diagnostic cancelled");
+        }
+        run_prefix(state, index)?;
+    }
+    if cancel.is_cancelled() {
+        bail!("sanitizer offline diagnostic cancelled");
+    }
+    let result = match comparison {
+        Some(ctx) => run_target_diagnostic(state, ctx)?,
+        None => run_target_participate(state)?,
+    };
+    sync_guard.finish();
+    Ok(result)
+}
+
 /// Offline post-rejection per-operator diagnostic on one rank. Allocates an exact-sized comparison
 /// region through Storage Server `DeviceStorage` only for the duration of this diagnostic and
 /// restores the outside-quota reservation immediately afterward.
+///
+/// Ranks with `shadow_peak == 0` (`sanitizer_comparison == Ok(None)`, e.g. asymmetric PP/EP
+/// stages) still participate in every prefix step and the target step's [`StepSync`] + NCCL
+/// collectives via `run_shadow_eager`, returning zero operator comparisons instead of dropping out
+/// of `StepSync` and deadlocking sibling ranks.
 fn compare_rank_offline(
     rank: &mut GoldenRank,
     candidate: &mut Candidate,
     plan: &ReplayPlan,
     (step, slots): (usize, &[u32]),
     memory_limit: u64,
-    (rank_index, gang): (usize, Option<&RankGang<'_>>),
+    (sync, cancel): (&StepSync, &CancelSignal),
 ) -> Result<ops::Compared> {
-    let gang_guard = gang.map(|g| g.guard("sanitizer rank exited offline diagnostic early"));
+    if cancel.is_cancelled() {
+        bail!("sanitizer offline diagnostic cancelled");
+    }
+    // Install `StepSyncGuard` before `sanitizer_comparison` so any allocation error on this rank
+    // immediately aborts `StepSync` for sibling ranks instead of leaving them waiting.
+    let alloc_guard =
+        StepSyncGuard::new(sync, "sanitizer rank failed preparing offline diagnostic");
     let target_graphs = match candidate.replacement.as_ref() {
         Some((_, runner, _, _)) => Forward::graphs(runner),
         None => Forward::graphs(&rank.runner),
     };
     let target_bucket = &plan.buckets[plan.steps[step].bucket];
-    let Some((comparison_storage, _, prior_outside)) = sanitizer_comparison(
+    let comparison_region = sanitizer_comparison(
         rank.device,
         rank.client.as_deref(),
         target_graphs,
         std::slice::from_ref(target_bucket),
         memory_limit,
-    )?
-    else {
-        return Ok(ops::Compared {
-            calls: 0,
-            largest: 0.0,
-            worst: None,
-        });
+    )?;
+
+    let (comparison_storage, prior_outside) = match comparison_region {
+        Some((storage, _, prior)) => (Some(storage), Some(prior)),
+        None => (None, None),
     };
+    let comparison = comparison_storage
+        .as_ref()
+        .map(|storage| Arc::new(Mutex::new(ops::Comparison::new(storage.lease()))));
 
     let outcome = (|| -> Result<ops::Compared> {
-        let comparison = Arc::new(Mutex::new(ops::Comparison::new(comparison_storage.lease())));
         rank.watch.phase("offline per-operator diagnostic");
         let active_runs: Vec<(u64, u64)> = rank
             .poison_layout
@@ -743,24 +893,26 @@ fn compare_rank_offline(
             .iter()
             .map(|r| (r.offset, r.bytes))
             .collect();
-        let mut init_diag = || -> Result<()> {
-            service::lock(&rank.cache).poison_arena(&rank.stream, POISON_WORD, &active_runs)?;
-            reset_region(&rank.region, &rank.stream)?;
-            rank.runner
-                .start_probe_slots(&plan.steps[0].columns, slots)?;
-            Ok(())
-        };
-        match gang {
-            Some(gang) => gang.run_step(rank_index, init_diag)?,
-            None => init_diag()?,
-        }
-        for (index, earlier) in plan.steps[..step].iter().enumerate() {
-            rank.watch.step(format!(
-                "diagnostic prefix step {index} ({})",
-                earlier.label
-            ));
-            let bucket = &plan.buckets[earlier.bucket];
-            let mut run_prefix = || -> Result<()> {
+        service::lock(&rank.cache).poison_arena(&rank.stream, POISON_WORD, &active_runs)?;
+        reset_region(&rank.region, &rank.stream)?;
+        rank.runner
+            .start_probe_slots(&plan.steps[0].columns, slots)?;
+
+        // Transfer guard responsibility to `run_offline_step_sequence` right after setup succeeds.
+        alloc_guard.finish();
+        let mut pair = (&mut *rank, &mut *candidate);
+        run_offline_step_sequence(
+            &mut pair,
+            step,
+            comparison,
+            (sync, cancel),
+            |(rank, _), index| {
+                let earlier = &plan.steps[index];
+                rank.watch.step(format!(
+                    "diagnostic prefix step {index} ({})",
+                    earlier.label
+                ));
+                let bucket = &plan.buckets[earlier.bucket];
                 if !earlier.force_before.is_empty() {
                     let updates: Vec<(u32, &[u32])> = earlier
                         .force_before
@@ -779,75 +931,113 @@ fn compare_rank_offline(
                         rank.runner
                             .probe_inputs(bucket, &earlier.columns, &rank.tables, block)
                     },
-                    |_| rank.runner.shadow_forward(bucket).map(drop),
+                    |_| {
+                        let _permit = sync.enter(GroupMode::Eager).map_err(|error| {
+                            crate::error::Error::Invariant(format!("{error:#}"))
+                        })?;
+                        rank.runner.shadow_forward(bucket).map(drop)
+                    },
                 )?;
                 Ok(())
-            };
-            match gang {
-                Some(gang) => gang.run_step(rank_index, run_prefix)?,
-                None => run_prefix()?,
-            }
-        }
-
-        let target = &plan.steps[step];
-        let bucket = &plan.buckets[target.bucket];
-        // Complete pure-CPU preparation (`model.replaces`, `watch.step`) outside the idle-GPU step
-        // while keeping all GPU operations (`reset_region`, `set_probe_futures_batch`, forward,
-        // diagnostic comparison) strictly gated behind `RankGang::run_step` / `wait_idle`.
-        if let Some((model, _, _, _)) = candidate.replacement.as_mut() {
-            model.replaces(&rank.model);
-        }
-        rank.watch
-            .step(format!("diagnostic step {step} ({})", target.label));
-        let mut run_diag = || -> Result<ops::Compared> {
-            rank.runner.prepare_shadow_exchange(bucket)?;
-            let runner = match candidate.replacement.as_mut() {
-                Some((_, runner, region, _)) => {
-                    if let Some((region, _)) = region {
-                        reset_region(region, &rank.stream)?;
-                    }
-                    runner
+            },
+            |(rank, candidate), comparison| {
+                let target = &plan.steps[step];
+                let bucket = &plan.buckets[target.bucket];
+                if let Some((model, _, _, _)) = candidate.replacement.as_mut() {
+                    model.replaces(&rank.model);
                 }
-                None => &mut rank.runner,
-            };
-            if !target.force_before.is_empty() {
-                let updates: Vec<(u32, &[u32])> = target
-                    .force_before
-                    .iter()
-                    .map(|(slot, futures)| (*slot, futures.as_slice()))
-                    .collect();
-                runner.set_probe_futures_batch(&updates)?;
-            }
-            let graphs = Forward::graphs(runner);
-            Ok(graphs.run_shadow_diagnostic(
-                runner,
-                bucket,
-                (Arc::clone(&rank.kernels), Arc::clone(&candidate.kernels)),
-                rank.model.packages(),
-                &candidate.changed,
-                &comparison,
-                |block| runner.probe_inputs(bucket, &target.columns, &rank.tables, block),
-            )?)
-        };
-        let compared = match gang {
-            Some(gang) => gang.run_step(rank_index, run_diag)?,
-            None => run_diag()?,
-        };
-        if let Some(guard) = gang_guard {
-            guard.finish();
-        }
-        Ok(compared)
+                rank.watch
+                    .step(format!("diagnostic step {step} ({})", target.label));
+                rank.runner.prepare_shadow_exchange(bucket)?;
+                let runner = match candidate.replacement.as_mut() {
+                    Some((_, runner, region, _)) => {
+                        if let Some((region, _)) = region {
+                            reset_region(region, &rank.stream)?;
+                        }
+                        runner
+                    }
+                    None => &mut rank.runner,
+                };
+                if !target.force_before.is_empty() {
+                    let updates: Vec<(u32, &[u32])> = target
+                        .force_before
+                        .iter()
+                        .map(|(slot, futures)| (*slot, futures.as_slice()))
+                        .collect();
+                    runner.set_probe_futures_batch(&updates)?;
+                }
+                let graphs = Forward::graphs(runner);
+                let compared = graphs.run_shadow_diagnostic(
+                    runner,
+                    bucket,
+                    (Arc::clone(&rank.kernels), Arc::clone(&candidate.kernels)),
+                    rank.model.packages(),
+                    &candidate.changed,
+                    &comparison,
+                    |block| runner.probe_inputs(bucket, &target.columns, &rank.tables, block),
+                    || {
+                        sync.enter(GroupMode::Eager)
+                            .map_err(|error| crate::error::Error::Invariant(format!("{error:#}")))
+                    },
+                )?;
+                Ok(compared)
+            },
+            |(rank, candidate)| {
+                let target = &plan.steps[step];
+                let bucket = &plan.buckets[target.bucket];
+                if let Some((model, _, _, _)) = candidate.replacement.as_mut() {
+                    model.replaces(&rank.model);
+                }
+                rank.watch
+                    .step(format!("diagnostic step {step} ({})", target.label));
+                rank.runner.prepare_shadow_exchange(bucket)?;
+                let runner = match candidate.replacement.as_mut() {
+                    Some((_, runner, region, _)) => {
+                        if let Some((region, _)) = region {
+                            reset_region(region, &rank.stream)?;
+                        }
+                        runner
+                    }
+                    None => &mut rank.runner,
+                };
+                if !target.force_before.is_empty() {
+                    let updates: Vec<(u32, &[u32])> = target
+                        .force_before
+                        .iter()
+                        .map(|(slot, futures)| (*slot, futures.as_slice()))
+                        .collect();
+                    runner.set_probe_futures_batch(&updates)?;
+                }
+                let graphs = Forward::graphs(runner);
+                graphs.run_shadow_eager(
+                    runner,
+                    bucket,
+                    (Arc::clone(&candidate.kernels), Arc::clone(&rank.watch) as _),
+                    |block| runner.probe_inputs(bucket, &target.columns, &rank.tables, block),
+                    |_| {
+                        let _permit = sync.enter(GroupMode::Eager).map_err(|error| {
+                            crate::error::Error::Invariant(format!("{error:#}"))
+                        })?;
+                        runner.shadow_forward(bucket).map(drop)
+                    },
+                )?;
+                Ok(ops::Compared {
+                    calls: 0,
+                    largest: 0.0,
+                    worst: None,
+                })
+            },
+        )
     })();
 
     // Release temporary diagnostic comparison storage immediately and restore outside-quota bytes.
-    drop(comparison_storage);
-    let _ = platform::reclaim::flush();
-    let _ = reserve_outside(
-        rank.client.as_deref(),
-        rank.device,
-        prior_outside,
-        memory_limit,
-    );
+    if let Some(storage) = comparison_storage {
+        drop(storage);
+        let _ = platform::reclaim::flush();
+    }
+    if let Some(prior) = prior_outside {
+        let _ = reserve_outside(rank.client.as_deref(), rank.device, prior, memory_limit);
+    }
     outcome
 }
 
@@ -883,7 +1073,7 @@ pub(super) fn changed_paths(
         .collect()
 }
 
-pub(super) fn judged(options: &GraphOptions) -> GraphOptions {
+pub(in crate::process::sanitizer) fn judged(options: &GraphOptions) -> GraphOptions {
     let mut judged = options.clone();
     if judged.rejection_sample_method == hlse::progress::Rule::Synthetic {
         judged.rejection_sample_method = hlse::progress::Rule::Standard;

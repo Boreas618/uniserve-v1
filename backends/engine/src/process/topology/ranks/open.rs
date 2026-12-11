@@ -983,7 +983,7 @@ pub(crate) fn bind(
                         .iter()
                         .map(|named| named.as_ref().map(|(name, part)| (name.as_str(), *part)))
                         .collect();
-                    let stream = Stream::with_least_priority(device)
+                    let stream = Stream::with_transfer_priority(device)
                         .with_context(|| format!("creating device {}'s copy stream", device.0))?;
                     service::lock(&cache)
                         .map_host_parts((mapped, &client), (&name_refs, part), stream)

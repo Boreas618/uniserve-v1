@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail};
 use crossbeam_channel::Sender;
@@ -103,7 +103,6 @@ pub(super) struct PrepareInputs {
     pub(super) peer_modules: Option<Arc<generation::PeerModules>>,
     pub(super) control: ControlHandle,
     pub(super) alone: bool,
-    pub(super) bound: Duration,
     pub(super) replay_batches: Vec<proto::replay::ReplayBatch>,
     pub(super) store: Arc<crate::stats::Store>,
     pub(super) egress: Arc<dyn registry::Egress>,
@@ -131,7 +130,6 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
         peer_modules,
         control,
         alone,
-        bound,
         replay_batches,
         store,
         egress,
@@ -198,7 +196,6 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
             &sandbox,
             (generation, options.as_ref()),
             replay_batches.clone(),
-            bound,
             (&serving_options, &engine_config),
             (probing.as_deref(), &store, &egress),
         )

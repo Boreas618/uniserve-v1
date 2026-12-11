@@ -255,7 +255,7 @@ struct State {
     /// awaiting [`WeightStore::finish`], or ephemeral packs for read-only stores.
     packs: Vec<Pack>,
     /// Unpublished Storage Server allocations backing whole-granularity candidate-only weights
-    /// loaded into a read-only store (`WeightStore::new_readonly`).
+    /// loaded into a read-only store (`WeightStore::new_readonly_from`).
     ephemeral_storages: BTreeMap<Key, u64>,
     /// Writable model-table staging across initial load, serving, and replacement commit/rollback.
     tables: TableStaging,
@@ -287,8 +287,12 @@ pub struct WeightStore {
     client: Arc<StorageClient>,
     /// The device this store's weights are mapped on.
     device: DeviceId,
-    /// The UUID of the device's GPU, which the key of every copy on it names.
+    /// The UUID of the device's GPU, where writable/ephemeral allocations live.
     gpu: [u8; 16],
+    /// The UUID of the GPU whose retained Storage Server keys this store looks up. Equal to
+    /// `gpu` for serving and colocated sanitizer ranks, and set to the serving rank's GPU UUID
+    /// when an offloaded sanitizer rank zero-copy maps weights read-only over NVLink P2P.
+    key_gpu: [u8; 16],
     /// The granularity the Storage Server imports a retained allocation in, on the device.
     granularity: usize,
     /// The stream the store's copies run on, beside the streams the rank serves on.
@@ -296,7 +300,7 @@ pub struct WeightStore {
     /// The rank's offloaded layer stack, whose weights the store holds in host storage; unset
     /// for a rank that keeps every weight in device storage.
     offload: OnceLock<Arc<HostLayers>>,
-    /// For a read-only store ([`Self::new_readonly`]), the keys the Storage Server retained on
+    /// For a read-only store ([`Self::new_readonly_from`]), the keys the Storage Server retained on
     /// the device when the store was made: the only weights it maps from the server. `None` for a
     /// store that publishes its weights there.
     readonly: Option<BTreeSet<Key>>,
@@ -326,8 +330,9 @@ impl WeightStore {
             client,
             device,
             gpu,
+            key_gpu: gpu,
             granularity,
-            stream: Stream::with_least_priority(device)?,
+            stream: Stream::with_transfer_priority(device)?,
             offload: OnceLock::new(),
             readonly: None,
             converter: None,
@@ -335,20 +340,27 @@ impl WeightStore {
         })
     }
 
-    /// A store over `client` that maps on `device` the weights the Storage Server retains there
-    /// now, read-only, and never changes what the server retains or what its quota holds: the
-    /// store of the resident shadow sandbox (`process::shadow`), which computes with the serving
-    /// epoch's weights in place. A weight the server does not retain, such as one a model writes
-    /// after its load, is written into this process's own device memory instead.
+    /// A store over `client` that maps on `device` the weights the Storage Server retains on
+    /// `weight_source` read-only (zero-copy over local HBM when `device == weight_source`, or
+    /// zero-copy read-only over P2P VMM when `device` is an offloaded idle GPU with peer access),
+    /// and never changes what the server retains or what its quota holds. Any weight the server
+    /// does not retain is allocated ephemerally on `device`.
     ///
     /// # Errors
     ///
-    /// As [`Self::new`], or a listing the server refuses.
-    pub(crate) fn new_readonly(client: Arc<StorageClient>, device: DeviceId) -> Result<Self> {
+    /// As [`Self::new`], or a listing or GPU UUID lookup the server refuses.
+    pub(crate) fn new_readonly_from(
+        client: Arc<StorageClient>,
+        device: DeviceId,
+        weight_source: DeviceId,
+    ) -> Result<Self> {
         let mut store = Self::new(client, device)?;
+        if weight_source != device {
+            store.key_gpu = store.client.gpu(weight_source)?;
+        }
         let listing = store
             .client
-            .list("listing the weights the shadow sandbox maps")?;
+            .list("listing the weights the sanitizer maps")?;
         store.readonly = Some(listing.tensors.iter().map(|tensor| tensor.key).collect());
         Ok(store)
     }
@@ -764,7 +776,7 @@ impl WeightStore {
         &self.client
     }
 
-    /// Whether the store publishes nothing ([`Self::new_readonly`]).
+    /// Whether the store publishes nothing ([`Self::new_readonly_from`]).
     pub(crate) fn is_readonly(&self) -> bool {
         self.readonly.is_some()
     }

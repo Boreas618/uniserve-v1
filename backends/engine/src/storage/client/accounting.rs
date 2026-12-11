@@ -1,8 +1,8 @@
 //! Per-GPU private-storage accounting bridge between `platform::private` and Storage Server.
 //!
 //! Provides the serving-rank accounting multiplexer ([`DeviceAccounting`]), dedicated
-//! measurement-window connection ([`ServingAccounting`]), sanitizer shadow accounting
-//! ([`ShadowAccounting`]), and per-slot RAII unregister guard ([`AccountingGuard`]).
+//! measurement-window connection ([`ServingAccounting`]), isolated sanitizer accounting
+//! ([`SanitizerAccounting`]), and per-slot RAII unregister guard ([`AccountingGuard`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -67,7 +67,7 @@ impl DeltaLedger {
             .map_err(|_| platform::Error::InvalidArgument("private delta budget overflow".into()))
     }
 
-    fn committed_bytes(&self) -> u64 {
+    pub(super) fn committed_bytes(&self) -> u64 {
         if self.net_bytes <= 0 {
             0
         } else {
@@ -412,23 +412,26 @@ impl StorageAccounting for DeviceAccounting {
 
 pub(super) static NEXT_ACCOUNTING_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-/// RAII accounting registration for one rank of one epoch (or a standalone sanitizer child).
+/// RAII accounting registration for one rank of one epoch or an isolated sanitizer scope.
 pub(crate) struct AccountingGuard {
-    _standalone: Option<platform::private::AccountingGuard>,
+    sanitizer: Option<(platform::private::AccountingGuard, Arc<SanitizerAccounting>)>,
     slot: Option<(Arc<DeviceAccounting>, u64)>,
 }
 
 impl AccountingGuard {
-    pub(super) fn standalone(guard: platform::private::AccountingGuard) -> Self {
+    pub(super) fn sanitizer(
+        guard: platform::private::AccountingGuard,
+        backend: Arc<SanitizerAccounting>,
+    ) -> Self {
         Self {
-            _standalone: Some(guard),
+            sanitizer: Some((guard, backend)),
             slot: None,
         }
     }
 
     pub(super) fn serving(hub: Arc<DeviceAccounting>, token: u64) -> Self {
         Self {
-            _standalone: None,
+            sanitizer: None,
             slot: Some((hub, token)),
         }
     }
@@ -436,6 +439,18 @@ impl AccountingGuard {
 
 impl Drop for AccountingGuard {
     fn drop(&mut self) {
+        if let Some((guard, backend)) = self.sanitizer.take() {
+            // Flush deferred sanitizer VMM unmaps and queued private-accounting releases, detach
+            // the isolated scope's accounting hook, drain any final release queued before detach,
+            // and zero `StorageTag::Sanitizer` on the dedicated connection before disconnecting so
+            // `StorageServer::DisconnectProc` records zero lost bytes.
+            let _ = platform::reclaim::flush();
+            platform::private::flush_releases();
+            drop(guard);
+            platform::private::flush_releases();
+            backend.clear_reservations();
+            return;
+        }
         let Some((hub, token)) = self.slot.take() else {
             return;
         };
@@ -500,41 +515,179 @@ impl Drop for AccountingGuard {
     }
 }
 
-/// Dedicated Storage Server connection for a shadow sandbox worker's GPU, combining both private
-/// VMM allocations (`charge`) and driver-measured context/module bytes (`end_window`) into the
-/// single [`StorageTag::Sanitizer`] reservation (outside deployment quota, bounded by whole-GPU
-/// room).
-pub(super) struct ShadowAccounting {
+#[derive(Default)]
+pub(super) struct SanitizerLedger {
+    pub(super) delta: DeltaLedger,
+    pub(super) driver_bytes: u64,
+    pub(super) explicit_bytes: u64,
+}
+
+/// Dedicated Storage Server connection for an isolated in-process sanitizer scope on one GPU,
+/// combining sequenced private VMM allocations (`apply_delta`), delta-measured driver bytes
+/// (`end_window`), and explicit `reserve_sanitizer` reservations into one single-owner
+/// [`StorageTag::Sanitizer`] reservation on one Storage Server `ClientId` (outside deployment
+/// quota, bounded by `memory_limit` and whole-GPU room).
+///
+/// Enforces `memory_limit` locally before issuing any raising `reserve` RPC so an oversized
+/// sanitizer budget fails fast instead of queueing indefinitely behind Storage Server reclaim,
+/// and serializes private deltas, driver-window settlements, and explicit reservations under one
+/// `ledger` lock so refused RPCs never drift committed state.
+pub(super) struct SanitizerAccounting {
     pub(super) gpu: [u8; 16],
     pub(super) total: u64,
-    pub(super) ledger: Mutex<DeltaLedger>,
-    pub(super) driver_bytes: AtomicU64,
+    pub(super) memory_limit: u64,
+    pub(super) ledger: Mutex<SanitizerLedger>,
     pub(super) client: FullDuplex,
 }
 
-impl StorageAccounting for ShadowAccounting {
-    fn apply_delta(&self, device: DeviceId, seq: u64, delta_bytes: i64) -> platform::Result<()> {
-        apply_sequenced_delta(&self.ledger, seq, delta_bytes, |private_total| {
-            let total_shadow =
-                private_total.saturating_add(self.driver_bytes.load(Ordering::Acquire));
-            match self.client.reserve(
+impl SanitizerAccounting {
+    pub(super) fn new(gpu: [u8; 16], total: u64, memory_limit: u64, client: FullDuplex) -> Self {
+        Self {
+            gpu,
+            total,
+            memory_limit,
+            ledger: Mutex::new(SanitizerLedger::default()),
+            client,
+        }
+    }
+
+    /// Zeroes `StorageTag::Sanitizer` on this dedicated connection so closing the session leaves
+    /// zero lost bytes in the Storage Server ledger.
+    pub(super) fn clear_reservations(&self) {
+        let mut ledger = lock(&self.ledger);
+        let _ = self.client.reserve(
+            self.gpu,
+            self.total,
+            None,
+            Some(self.memory_limit),
+            vec![(StorageTag::Sanitizer, 0)],
+        );
+        ledger.delta = DeltaLedger::default();
+        ledger.driver_bytes = 0;
+        ledger.explicit_bytes = 0;
+    }
+
+    fn reserve_rpc(&self, device: DeviceId, bytes: u64, limit: u64) -> platform::Result<()> {
+        match self.client.reserve(
+            self.gpu,
+            self.total,
+            None,
+            Some(limit),
+            vec![(StorageTag::Sanitizer, bytes)],
+        ) {
+            Ok(_) => Ok(()),
+            Err(storage::Error::Server {
+                kind: ErrorKind::Quota,
+                message,
+            }) => Err(platform::Error::Quota(format!(
+                "the {} storage on {device} does not fit its quota: {message}",
+                StorageTag::Sanitizer.name()
+            ))),
+            Err(error) => Err(platform::Error::InvalidArgument(error.to_string())),
+        }
+    }
+
+    /// Applies an explicit sanitizer reservation (`StorageClient::reserve_sanitizer`) on the exact
+    /// same Storage Server connection (`WindowOwner`) that owns this device's private VMM deltas
+    /// and measurement windows.
+    pub(super) fn reserve_explicit(
+        &self,
+        device: DeviceId,
+        bytes: u64,
+        limit: u64,
+    ) -> crate::error::Result<()> {
+        let effective_limit = self.memory_limit.min(limit);
+        if bytes > effective_limit {
+            return Err(crate::error::Error::Unsupported(format!(
+                "sanitizer reservation of {bytes} bytes on {device} exceeds \
+                 sanitizer_config.memory_limit ({effective_limit} bytes)"
+            )));
+        }
+        let mut ledger = lock(&self.ledger);
+        let tracked = ledger
+            .delta
+            .committed_bytes()
+            .saturating_add(ledger.driver_bytes);
+        let combined = if bytes == 0 {
+            tracked.min(effective_limit)
+        } else {
+            let next = bytes.max(tracked);
+            if next > effective_limit {
+                return Err(crate::error::Error::Unsupported(format!(
+                    "sanitizer reservation of {next} bytes on {device} (explicit {bytes}, \
+                     tracked {tracked}) exceeds sanitizer_config.memory_limit \
+                     ({effective_limit} bytes)"
+                )));
+            }
+            next
+        };
+        self.client
+            .reserve(
                 self.gpu,
                 self.total,
                 None,
-                None,
-                vec![(StorageTag::Sanitizer, total_shadow)],
-            ) {
-                Ok(_) => Ok(()),
-                Err(storage::Error::Server {
+                Some(effective_limit),
+                vec![(StorageTag::Sanitizer, combined)],
+            )
+            .map_err(|error| match error {
+                storage::Error::Server {
                     kind: ErrorKind::Quota,
                     message,
-                }) => Err(platform::Error::Quota(format!(
-                    "the {} storage on {device} does not fit its quota: {message}",
-                    StorageTag::Sanitizer.name()
-                ))),
-                Err(error) => Err(platform::Error::InvalidArgument(error.to_string())),
-            }
-        })
+                } => crate::error::Error::Unsupported(format!(
+                    "sanitizer reservation of {combined} bytes on {device} exceeds \
+                     sanitizer_config.memory_limit ({effective_limit} bytes) or available GPU \
+                     room: {message}"
+                )),
+                other => super::storage_error("reserving sanitizer storage", other),
+            })?;
+        ledger.explicit_bytes = bytes;
+        Ok(())
+    }
+}
+
+impl StorageAccounting for SanitizerAccounting {
+    fn apply_delta(&self, device: DeviceId, seq: u64, delta_bytes: i64) -> platform::Result<()> {
+        if delta_bytes == 0 {
+            return Ok(());
+        }
+        let mut ledger = lock(&self.ledger);
+        if ledger.delta.is_applied(seq) {
+            return Ok(());
+        }
+        let next_net = ledger
+            .delta
+            .net_bytes
+            .checked_add(i128::from(delta_bytes))
+            .ok_or_else(|| {
+                platform::Error::InvalidArgument("sanitizer private delta budget overflow".into())
+            })?;
+        let next_private = DeltaLedger::clamped_total(next_net)?;
+        let total_sanitizer = next_private
+            .saturating_add(ledger.driver_bytes)
+            .max(ledger.explicit_bytes);
+        // Never send an impossible raising reservation (`total_sanitizer > memory_limit`) to the
+        // Storage Server admission queue: fail fast immediately while leaving `ledger.delta`
+        // untouched so refused raises never drift committed bytes.
+        if delta_bytes > 0 && total_sanitizer > self.memory_limit {
+            return Err(platform::Error::Quota(format!(
+                "the {} storage on {device} ({total_sanitizer} bytes: {next_private} private + \
+                 {} driver, {} explicit) exceeds sanitizer.memory_limit ({} bytes)",
+                StorageTag::Sanitizer.name(),
+                ledger.driver_bytes,
+                ledger.explicit_bytes,
+                self.memory_limit
+            )));
+        }
+        let clamped_rpc = total_sanitizer.min(self.memory_limit);
+        if delta_bytes < 0 {
+            ledger.delta.mark_applied(seq);
+            ledger.delta.net_bytes = next_net;
+            return self.reserve_rpc(device, clamped_rpc, self.memory_limit);
+        }
+        self.reserve_rpc(device, clamped_rpc, self.memory_limit)?;
+        ledger.delta.mark_applied(seq);
+        ledger.delta.net_bytes = next_net;
+        Ok(())
     }
 
     fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
@@ -543,14 +696,41 @@ impl StorageAccounting for ShadowAccounting {
             .map_err(|error| platform::Error::InvalidArgument(error.to_string()))
     }
 
-    fn end_window(&self, _device: DeviceId, _tag: StorageTag, bytes: u64) -> platform::Result<()> {
-        self.driver_bytes.store(bytes, Ordering::Release);
-        let private_total = lock(&self.ledger).committed_bytes();
-        let total_shadow = bytes.saturating_add(private_total);
+    fn end_window(&self, device: DeviceId, _tag: StorageTag, bytes: u64) -> platform::Result<()> {
+        let mut ledger = lock(&self.ledger);
+        let private = ledger.delta.committed_bytes();
+        let total_sanitizer = bytes.saturating_add(private).max(ledger.explicit_bytes);
+        // Clamp the `window_end` reservation payload to `memory_limit` (the strict `OutsideBound`
+        // ceiling accepted by `DeviceStorage`) so `StorageServer::window_end` always exits the
+        // exclusive GPU measurement window cleanly instead of rejecting `OutsideExceeded`, while
+        // still returning `Err(Error::Quota)` below whenever the true measured total exceeded
+        // `memory_limit`.
+        let clamped_rpc = total_sanitizer.min(self.memory_limit);
         self.client
-            .window_end(self.gpu, self.total, StorageTag::Sanitizer, total_shadow)
+            .window_end(self.gpu, self.total, StorageTag::Sanitizer, clamped_rpc)
             .map(|_| ())
-            .map_err(|error| platform::Error::InvalidArgument(error.to_string()))
+            .map_err(|error| match error {
+                storage::Error::Server {
+                    kind: ErrorKind::Quota,
+                    message,
+                } => platform::Error::Quota(format!(
+                    "the {} storage on {device} does not fit its quota: {message}",
+                    StorageTag::Sanitizer.name()
+                )),
+                other => platform::Error::InvalidArgument(other.to_string()),
+            })?;
+        // Commit `driver_bytes` ONLY after `window_end` succeeds at the Storage Server.
+        ledger.driver_bytes = bytes;
+        if total_sanitizer > self.memory_limit {
+            return Err(platform::Error::Quota(format!(
+                "the {} storage on {device} ({total_sanitizer} bytes: {private} private + \
+                 {bytes} driver, {} explicit) exceeds sanitizer.memory_limit ({} bytes)",
+                StorageTag::Sanitizer.name(),
+                ledger.explicit_bytes,
+                self.memory_limit
+            )));
+        }
+        Ok(())
     }
 
     fn reclaim(&self, _device: DeviceId, bytes: u64) -> platform::Result<bool> {
