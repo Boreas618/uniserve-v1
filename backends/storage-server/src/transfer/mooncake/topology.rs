@@ -66,8 +66,13 @@ impl Topology {
                 places.push((format!("cpu:{number}"), Some(number)));
             }
         }
-        // A host whose driver shows no GPU states host storage alone.
-        let gpus = DeviceId::count().unwrap_or(0);
+        // A host given no visible GPU states host storage alone without loading the driver;
+        // driver query failures propagate instead of being masked as zero GPUs.
+        let gpus = if DeviceId::none_visible() {
+            0
+        } else {
+            DeviceId::count()?
+        };
         for ordinal in 0..gpus {
             let node = DeviceId(ordinal).attribute(DeviceAttribute::HostNumaId)?;
             places.push((format!("cuda:{ordinal}"), u32::try_from(node).ok()));

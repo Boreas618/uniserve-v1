@@ -179,14 +179,11 @@ pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    let shown = if arguments.host_only {
-        None
-    } else {
-        Gpus::shown().ok().filter(|gpus| !gpus.is_empty())
-    };
-    // A recording judges the paths by the GPUs it times through NVML: shown none (or no driver),
-    // it records nothing and starts no NVML session, which would open the host's device files.
-    // Any other measurement asked for GPUs fails without them ([`calibrate`]).
+    let shown = discover_shown_gpus(arguments.host_only, Gpus::shown)?;
+    // A recording judges the paths by the GPUs it times through NVML: shown zero GPUs it records
+    // nothing and starts no NVML session, which would open the host's device files. Genuine CUDA
+    // driver load/query failures propagate above instead of being masked as `Verdict::NoGpu`. Any
+    // other measurement asked for GPUs fails without them ([`calibrate`]).
     if shown.is_none()
         && let (true, Some(verdict)) = (arguments.when_quiet, &arguments.verdict)
     {
@@ -290,6 +287,19 @@ pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Resolves visible GPUs for calibration, distinguishing "zero GPUs visible" (`Ok(None)`) from a
+/// CUDA driver load or query failure (`Err`).
+fn discover_shown_gpus(
+    host_only: bool,
+    query: impl FnOnce() -> Result<Gpus, platform::Error>,
+) -> Result<Option<Gpus>, platform::Error> {
+    if host_only {
+        return Ok(None);
+    }
+    let gpus = query()?;
+    Ok((!gpus.is_empty()).then_some(gpus))
 }
 
 /// Writes `verdict` as JSON to `path` for the server that started the step.
@@ -1620,6 +1630,7 @@ mod tests {
             numa_node: Some(0),
             readers: Vec::new(),
             read_only_registration: false,
+            fabric_supported: false,
         };
         let mut timing = Timing::of(Method {
             chunk_us: 1000,
@@ -1654,5 +1665,37 @@ mod tests {
         assert_eq!(device_bytes, 16 << 20);
         assert_eq!(host_source_bytes, 4 << 20);
         assert_eq!(host_destination_bytes, 8 << 20);
+    }
+
+    #[test]
+    fn discover_shown_gpus_distinguishes_zero_gpus_from_driver_errors() {
+        // `--host-only` never queries the driver.
+        let skipped = discover_shown_gpus(true, || {
+            panic!("host_only must not query CUDA devices");
+        })
+        .unwrap();
+        assert!(skipped.is_none());
+
+        // Driver reporting 0 visible GPUs yields `Ok(None)` (maps to `Verdict::NoGpu`).
+        let zero = discover_shown_gpus(false, || Ok(Gpus::of(&[]).unwrap())).unwrap();
+        assert!(zero.is_none());
+
+        // A genuine CUDA driver query failure MUST propagate as `Err`, never as `Ok(None)`.
+        let failed = discover_shown_gpus(false, || {
+            Err(platform::Error::Driver {
+                call: "cuDeviceGetCount",
+                code: 803,
+                name: "CUDA_ERROR_SYSTEM_DRIVER_MISMATCH",
+                message: "system has unsupported display driver / cuda driver combination",
+            })
+        });
+        assert!(matches!(
+            failed,
+            Err(platform::Error::Driver {
+                call: "cuDeviceGetCount",
+                code: 803,
+                ..
+            })
+        ));
     }
 }

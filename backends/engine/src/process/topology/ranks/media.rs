@@ -201,7 +201,8 @@ impl ModelRunner {
             Arc::new(Processors::new(
                 self.checkpoint(),
                 self.base(),
-                video_serves(config),
+                crate::package::resolved_root(&config.model)
+                    == Some(proto::checkpoint::RootFile::ModularIndex),
                 &config.chat,
             )),
             Modules::of(&config.builtins, config.package.as_ref()),
@@ -236,11 +237,6 @@ impl ModelRunner {
 
         capacity_records(&largest, &served.text_capacities)
     }
-}
-
-/// Whether the deployment serves a diffusers modular video pipeline (`RootFile::ModularIndex`).
-fn video_serves(config: &proto::config::EngineConfig) -> bool {
-    config.model.root == Some(proto::checkpoint::RootFile::ModularIndex)
 }
 
 /// Derives the video capabilities (`hlse::processor::Served`) directly from `config` without

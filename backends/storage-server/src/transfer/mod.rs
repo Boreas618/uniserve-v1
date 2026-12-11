@@ -107,7 +107,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use ::storage::client::Client;
@@ -126,6 +126,49 @@ use network::{Exposure, Inbound, Leases, Network};
 use staging::Staging;
 use storage::{Fabric, Held, Mapping};
 use threads::{CopyThreads, End, Piece, Policy, Runner, Sources, ThreadKey};
+pub use transport::RemoteHardware;
+
+/// Lazily initialized cell that caches only a successful [`Ok`] value and allows subsequent
+/// callers to retry after a transient [`Err`] (such as temporary CUDA OOM or RDMA registration
+/// pressure).
+///
+/// Reads after initialization are lock-free ([`OnceLock::get`]). Concurrent uninitialized callers
+/// serialize on `init` so at most one initializer runs at a time without ever caching a failure.
+pub(super) struct TryOnce<T> {
+    value: OnceLock<T>,
+    init: Mutex<()>,
+}
+
+impl<T> Default for TryOnce<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> TryOnce<T> {
+    pub(super) const fn new() -> Self {
+        Self {
+            value: OnceLock::new(),
+            init: Mutex::new(()),
+        }
+    }
+
+    pub(super) fn get(&self) -> Option<&T> {
+        self.value.get()
+    }
+
+    pub(super) fn get_or_try_init<E>(&self, init: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
+        if let Some(value) = self.value.get() {
+            return Ok(value);
+        }
+        let _guard = ::service::lock(&self.init);
+        if let Some(value) = self.value.get() {
+            return Ok(value);
+        }
+        let value = init()?;
+        Ok(self.value.get_or_init(|| value))
+    }
+}
 
 /// How the Transfer Server copies: what its server tells it when it starts it.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1614,16 +1657,18 @@ impl TransferServer {
         self.exposing.insert(task, Arc::clone(&cancelled));
         let network = Arc::clone(&self.network);
         let calibration = Arc::clone(&self.calibration);
+        let hardware = self.gpus.remote_hardware();
         self.helpers.spawn(move || {
-            let pieces = threads::pieces(&network, &calibration, task, inbound, &cancelled).map(
-                |mut sources| {
-                    pieces.append(&mut sources.pieces);
-                    Sources {
-                        pieces,
-                        leases: sources.leases,
-                    }
-                },
-            );
+            let pieces =
+                threads::pieces(&network, &calibration, hardware, task, inbound, &cancelled).map(
+                    |mut sources| {
+                        pieces.append(&mut sources.pieces);
+                        Sources {
+                            pieces,
+                            leases: sources.leases,
+                        }
+                    },
+                );
             Some(Done::Sources {
                 task,
                 priority,
@@ -2484,5 +2529,78 @@ mod tests {
         quotas.clear();
         assert!(rx_e.recv().is_err());
         assert!(rx_f.recv().is_err());
+    }
+
+    #[test]
+    fn try_once_retries_after_transient_error_and_caches_first_success() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cell: TryOnce<u64> = TryOnce::new();
+        let attempts = AtomicUsize::new(0);
+
+        // Two transient failures (e.g. OOM) must NOT poison the cell.
+        let first = cell.get_or_try_init(|| -> Result<u64, String> {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err("transient CUDA_ERROR_OUT_OF_MEMORY".into())
+        });
+        assert!(first.is_err());
+        assert_eq!(cell.get(), None);
+
+        let second = cell.get_or_try_init(|| -> Result<u64, String> {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err("transient driver busy".into())
+        });
+        assert!(second.is_err());
+        assert_eq!(cell.get(), None);
+
+        // Once an attempt succeeds, its value is cached and later callers skip the initializer.
+        let ok = cell.get_or_try_init(|| -> Result<u64, String> {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Ok(42)
+        });
+        assert_eq!(ok, Ok(&42));
+        assert_eq!(cell.get(), Some(&42));
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+
+        let cached = cell.get_or_try_init(|| -> Result<u64, String> {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err("must not run after success".into())
+        });
+        assert_eq!(cached, Ok(&42));
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn try_once_serializes_concurrent_initializers_and_recovers_after_first_error() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cell = Arc::new(TryOnce::<usize>::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(4));
+
+        // Four threads race: the very first call fails transiently, the second succeeds, and the
+        // remaining callers observe the cached success without re-running the initializer.
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cell = Arc::clone(&cell);
+            let calls = Arc::clone(&calls);
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                cell.get_or_try_init(|| -> Result<usize, &'static str> {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 { Err("transient") } else { Ok(99) }
+                })
+                .copied()
+            }));
+        }
+
+        let results: Vec<Result<usize, &'static str>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+        assert_eq!(results.iter().filter(|r| **r == Ok(99)).count(), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cell.get(), Some(&99));
     }
 }

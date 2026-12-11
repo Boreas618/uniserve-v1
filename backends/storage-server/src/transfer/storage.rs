@@ -18,8 +18,9 @@
 //! What lives in a GPU's context belongs to that GPU's session, so that the
 //! context is released once no work needs it; a session drops what it made
 //! for an allocation once the allocation is taken back and no copy holds it
-//! ([`Mapping`]'s drop). A mapping that fails stays failed for the
-//! allocation, or for the session: the tasks that copy it fail.
+//! ([`Mapping`]'s drop). Only successful mappings and registrations are cached;
+//! transient failures (such as temporary OOM or registration pressure) are
+//! retried by subsequent tasks rather than permanently poisoning the entry.
 //! Read-only content (a storage of read-only tensors) is mapped read-only,
 //! a guard beside the server's check that no copy writes it. Another host
 //! reaches only its own staging, never an allocation the server gave: the
@@ -31,17 +32,15 @@ use std::ffi::c_void;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use ::storage::protocol::LinkEnd;
 use hlse::kv::Transport;
 use platform::{DeviceId, PeerMapping, Protection, ShareableHandle};
 
+use super::TryOnce;
 use super::devices::Gpus;
 use super::transport::{RegionHandle, RegisteredRange};
-
-/// A mapping made once, or why it could not be made.
-type Once<T> = OnceLock<Result<T, String>>;
 
 /// The id of the next allocation given, by which sessions keep what they
 /// made for it.
@@ -62,11 +61,11 @@ pub(super) struct Mapping {
     /// A host allocation's per-transport RDMA registrations (NIXL and Mooncake), made at first
     /// transfer or exposure. Declared before `host` so registrations deregister before the host
     /// mapping is unmapped.
-    remote: Mutex<HashMap<Transport, Arc<Once<RegisteredRange>>>>,
-    host: Once<HostMap>,
+    remote: Mutex<HashMap<Transport, Arc<TryOnce<RegisteredRange>>>>,
+    host: TryOnce<HostMap>,
     /// The host NUMA node a host allocation's first page lies on, found at
     /// its first use.
-    node: Once<u32>,
+    node: TryOnce<u32>,
     /// The allocation's POSIX handle or memfd. Every mapping holds its own
     /// reference, so the descriptor only needs to outlive their creation.
     descriptor: OwnedFd,
@@ -156,8 +155,8 @@ impl Mapping {
             device,
             on_drop,
             remote: Mutex::new(HashMap::new()),
-            host: OnceLock::new(),
-            node: OnceLock::new(),
+            host: TryOnce::new(),
+            node: TryOnce::new(),
             descriptor,
             _hold: hold,
         }
@@ -181,8 +180,8 @@ impl Mapping {
             device,
             on_drop,
             remote: Mutex::new(HashMap::new()),
-            host: OnceLock::new(),
-            node: OnceLock::new(),
+            host: TryOnce::new(),
+            node: TryOnce::new(),
             descriptor,
             _hold: None,
         }
@@ -264,11 +263,10 @@ impl Mapping {
     }
 
     fn host_map(&self) -> Result<&HostMap, String> {
-        let host = self.host.get_or_init(|| {
+        self.host.get_or_try_init(|| {
             HostMap::new(&self.descriptor, self.length()?, self.writable)
                 .map_err(|error| format!("mapping host storage: {error}"))
-        });
-        host.as_ref().map_err(Clone::clone)
+        })
     }
 
     /// The address of byte 0 of a host allocation in this process, for the CPU's copies and NIXL.
@@ -303,7 +301,7 @@ impl Mapping {
     /// page is touched first, so a page no copy wrote yet is placed now.
     pub(super) fn numa_node(&self) -> Result<u32, String> {
         let address = self.host_address()?;
-        let node = self.node.get_or_init(|| {
+        let node = self.node.get_or_try_init(|| {
             let page = address as *mut std::ffi::c_void;
             // SAFETY: the mapping holds at least one readable byte at its
             // first address; reading it faults the page in.
@@ -336,8 +334,8 @@ impl Mapping {
                     io::Error::from_raw_os_error(-status)
                 )
             })
-        });
-        node.clone()
+        })?;
+        Ok(*node)
     }
 
     /// Registers this host allocation for `transport` on first use via `register` and returns its
@@ -362,14 +360,11 @@ impl Mapping {
             let mut remote = ::service::lock(&self.remote);
             Arc::clone(remote.entry(transport).or_default())
         };
-        let registration = slot.get_or_init(|| {
+        let registration = slot.get_or_try_init(|| {
             let (address, len) = (self.host_address()?, self.length()?);
             register(address, len, self.writable)
-        });
-        registration
-            .as_ref()
-            .map(RegisteredRange::region)
-            .map_err(Clone::clone)
+        })?;
+        Ok(registration.region())
     }
 
     pub(super) fn length(&self) -> Result<usize, String> {
@@ -392,7 +387,7 @@ pub(super) struct Fabric {
     handle: [u8; 64],
     bytes: u64,
     device: DeviceId,
-    mapping: Once<PeerMapping>,
+    mapping: TryOnce<PeerMapping>,
 }
 
 impl Fabric {
@@ -401,22 +396,19 @@ impl Fabric {
             handle,
             bytes,
             device,
-            mapping: OnceLock::new(),
+            mapping: TryOnce::new(),
         }
     }
 
     /// The allocation's range on the importing GPU, as its import states it.
     pub(super) fn range(&self) -> Result<platform::DeviceRange, String> {
-        let mapping = self.mapping.get_or_init(|| {
+        let mapping = self.mapping.get_or_try_init(|| {
             let bytes = usize::try_from(self.bytes)
                 .map_err(|_| "the allocation exceeds the address space".to_owned())?;
             PeerMapping::import(self.device, &ShareableHandle::Fabric(self.handle), bytes)
                 .map_err(|error| format!("importing a fabric handle: {error}"))
-        });
-        mapping
-            .as_ref()
-            .map(platform::DeviceRange::from)
-            .map_err(Clone::clone)
+        })?;
+        Ok(platform::DeviceRange::from(mapping))
     }
 }
 
@@ -568,5 +560,29 @@ mod tests {
         );
         assert!(writable.host_ptr(1024, 3072, true).is_ok());
         assert!(writable.host_ptr(1024, 3073, true).is_err());
+    }
+
+    #[test]
+    fn host_region_does_not_cache_transient_registration_errors() {
+        let (fd, _) =
+            crate::memory::shared_memory("test-host-region-retry", 4096, None, false).unwrap();
+        let gpus = Gpus::of(&[]).unwrap();
+        let mapping = Mapping::new(LinkEnd::Host, 4096, true, fd, &gpus, Arc::new(|_| {}), None);
+
+        let mut calls = 0usize;
+        let first = mapping.host_region(Transport::Nixl, |_addr, _len, _writable| {
+            calls += 1;
+            Err("transient RDMA OOM".to_owned())
+        });
+        assert!(first.is_err());
+        assert_eq!(calls, 1);
+
+        // Second call must invoke the registrar again instead of replaying the cached error.
+        let second = mapping.host_region(Transport::Nixl, |_addr, _len, _writable| {
+            calls += 1;
+            Err("second transient failure".to_owned())
+        });
+        assert_eq!(second.unwrap_err(), "second transient failure");
+        assert_eq!(calls, 2);
     }
 }

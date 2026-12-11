@@ -453,6 +453,19 @@ fn checkpoint_registry() -> &'static CheckpointRegistry {
     REGISTRY.get_or_init(CheckpointRegistry::new)
 }
 
+/// Classifies a checkpoint's root file: returns the leader-classified `model.root` when set,
+/// otherwise classifies `model.model` directly on disk via [`RootFile::of`].
+///
+/// Direct engine launches (bypassing leader preparation) leave `model.root` unset while
+/// [`open_checkpoint_uncached`] still classifies the directory via [`RootFile::of`]; resolving
+/// through this single helper keeps media-rank processors and ingress classification consistent
+/// with checkpoint loading.
+pub(crate) fn resolved_root(model: &proto::config::ModelConfig) -> Option<RootFile> {
+    model
+        .root
+        .or_else(|| RootFile::of(Path::new(&model.model)).ok())
+}
+
 fn open_checkpoint_uncached(
     root: &Path,
     base: Option<&Path>,
