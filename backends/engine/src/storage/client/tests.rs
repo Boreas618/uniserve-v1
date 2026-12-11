@@ -111,7 +111,6 @@ fn a_relaunched_storage_that_creates_parts_leaves_the_next_storage_s_parts() {
         parts: &key_parts,
         access: &[],
         spares: &[],
-        dual: false,
     };
     let (got, _descriptors) = relaunch
         .take_parts(&config, &[Some(found), Some(created)])
@@ -233,7 +232,6 @@ fn a_relaunch_releases_ungranted_orphan_segments_from_an_interrupted_grow() {
         parts: &key_parts,
         access: &[],
         spares: &[],
-        dual: false,
     };
     let (got, _descriptors) = relaunch
         .take_parts(&config, &[Some(key0), Some(key1_orphan)])

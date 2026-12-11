@@ -1,7 +1,7 @@
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use super::dual::{DetachSnapshot, DualShell};
+use super::dual::DualShell;
 use super::{Arena, ArenaProtection, Extent};
 
 /// A give-back waits for the launches whose lease reaches its units, and only for those: a
@@ -135,13 +135,9 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
             mut_va_start: 1024,
             meta: HashMap::new(),
             next_handle_id: 1,
-            ro_runs: Vec::new(),
-            rw_runs: Vec::new(),
-            ro_table_segments: Vec::new(),
-            rw_table_segments: Vec::new(),
             rw_warm_segments: super::split::balanced_dual_rw(capacity as u32),
             rw_demand_segments: 0,
-            last_detach: None,
+            pre_detach: None,
             vmm_in_flight: false,
         };
         let rw_start = shell.pool.rw_start_index();
@@ -306,9 +302,9 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
     // Case 5 (`#794` wrap-around + `Rehome` + live `rw_demand_segments`):
     // After `RoToRw` migrates high `part_index`es `[4, 5]` into `rw_slots` and `Rehome`
     // transfers their ownership to `Mutable`, `plan_restore_parts(Immutable, add)` wraps
-    // around `[0..mapped)` when needed, `ro_table_segments` matches actual `ro_slots`
-    // `meta.segment` entries, and `rw_demand_segments` expands `rw_table_segments` while
-    // conserving `ro_table_segments.len() + rw_table_segments.len() == capacity`.
+    // around `[0..mapped)` when needed, `table_segments_for(Immutable)` matches actual `ro_slots`
+    // `meta.segment` entries, and `rw_demand_segments` expands `table_segments_for(Mutable)` while
+    // conserving `ro_segments.len() + rw_segments.len() == capacity`.
     let all_ro: Vec<CacheSegment> = (0..8u32)
         .map(|ordinal| CacheSegment {
             epoch: 2,
@@ -361,20 +357,18 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
     assert!(park.is_some());
     assert!(!planned.contains(&4) && !planned.contains(&5));
 
-    // Raising `rw_demand_segments` past the 1-segment writable floor funds `rw_table_segments`
+    // Raising `rw_demand_segments` past the 1-segment writable floor funds `rw` table segments
     // directly up to `capacity - ro_owned == 6` while conserving `ro + rw == 8`.
     shell.rw_demand_segments = 5;
-    shell.sync_views(&all_ro, 2);
-    assert_eq!(shell.rw_table_segments.len(), 5);
-    assert_eq!(shell.ro_table_segments.len(), 3);
-    assert_eq!(
-        shell.ro_table_segments.len() + shell.rw_table_segments.len(),
-        8
-    );
-    assert_eq!(shell.ro_table_segments[0].ordinal, 0);
-    assert_eq!(shell.ro_table_segments[1].ordinal, 1);
+    let rw_table = shell.table_segments_for(Subregion::Mutable, &all_ro, 2);
+    let ro_table = shell.table_segments_for(Subregion::Immutable, &all_ro, 2);
+    assert_eq!(rw_table.len(), 5);
+    assert_eq!(ro_table.len(), 3);
+    assert_eq!(ro_table.len() + rw_table.len(), 8);
+    assert_eq!(ro_table[0].ordinal, 0);
+    assert_eq!(ro_table[1].ordinal, 1);
 
-    // Case 6 (Defect B regression): `sync_views` MUST retain borrowed `Immutable` handles
+    // Case 6 (Defect B regression): `table_segments_for` MUST retain borrowed `Immutable` handles
     // residing in `rw_slots` AND preserve strict append-only creation order across multiple
     // `AllocateParked { front: true }` grow rounds so `grant_held` never shifts or duplicates
     // previously granted Storage Server segment ordinals.
@@ -386,17 +380,16 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
         })
         .collect();
     let mut shell = make_shell(10, 4, 1);
-    shell.sync_views(&all_ro10, 3);
     let initial_ordinals: Vec<u32> = shell
-        .ro_table_segments
-        .iter()
+        .table_segments_for(Subregion::Immutable, &all_ro10, 3)
+        .into_iter()
         .take(4)
         .map(|s| s.ordinal)
         .collect();
     assert_eq!(initial_ordinals, vec![0, 1, 2, 3]);
 
     // Migrate 2 Immutable segments (`[3, 2]`) into `rw_slots` without rehoming: `ro_owned` is
-    // still 4, and `ro_table_segments[0..4]` MUST remain `[0, 1, 2, 3]` (not omit `2, 3`).
+    // still 4, and `Immutable` table `[0..4]` MUST remain `[0, 1, 2, 3]` (not omit `2, 3`).
     shell.pool.take(DualPoolInput::BeginRetire {
         kind: RetireKind::Migrate(MigrateDir::RoToRw),
         count: 2,
@@ -408,10 +401,9 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
     let _ = shell.pool.next();
     shell.pool.take(DualPoolInput::CompleteRetire);
     let _ = shell.pool.next();
-    shell.sync_views(&all_ro10, 3);
     let after_borrow: Vec<u32> = shell
-        .ro_table_segments
-        .iter()
+        .table_segments_for(Subregion::Immutable, &all_ro10, 3)
+        .into_iter()
         .take(shell.pool.owned_count(Subregion::Immutable))
         .map(|s| s.ordinal)
         .collect();
@@ -432,11 +424,10 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
             });
             let _ = shell.pool.next();
         }
-        shell.sync_views(&all_ro10, 3);
     }
     let after_grows: Vec<u32> = shell
-        .ro_table_segments
-        .iter()
+        .table_segments_for(Subregion::Immutable, &all_ro10, 3)
+        .into_iter()
         .take(shell.pool.owned_count(Subregion::Immutable))
         .map(|s| s.ordinal)
         .collect();
@@ -485,13 +476,9 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
             mut_va_start: 1 << 30,
             meta: HashMap::new(),
             next_handle_id: 1,
-            ro_runs: Vec::new(),
-            rw_runs: Vec::new(),
-            ro_table_segments: Vec::new(),
-            rw_table_segments: Vec::new(),
             rw_warm_segments: super::split::balanced_dual_rw(6),
             rw_demand_segments: 0,
-            last_detach: None,
+            pre_detach: None,
             vmm_in_flight: false,
         };
         let rw_start = shell.pool.rw_start_index();
@@ -544,13 +531,13 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
         let _ = shell.pool.next();
         shell.pool.take(DualPoolInput::CompleteRetire);
         let _ = shell.pool.next();
-        shell.sync_views(&all_ro, 2);
 
         // Detach Mutable down to 0 owned: Step 1 releases parked Mutable, Step 2 parks
         // borrowed Immutable tail from `rw_slots`, Step 3 unmaps Mutable slot 0.
-        let pre_ro = shell.pool.ro_slots().to_vec();
-        let pre_rw = shell.pool.rw_slots().to_vec();
-        let pre_free = shell.pool.free_slots().to_vec();
+        let pre_pool = shell.pool.clone();
+        let pre_ro = pre_pool.ro_slots().to_vec();
+        let pre_rw = pre_pool.rw_slots().to_vec();
+        let pre_free = pre_pool.free_slots().to_vec();
         let pre_meta = shell.meta.clone();
         shell.pool.take(DualPoolInput::Detach {
             subregion: Subregion::Mutable,
@@ -569,30 +556,25 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
         };
         assert_eq!(release_parked_indices.len(), 1);
         assert_eq!(park_tail_count, 1);
-        shell.last_detach = Some(DetachSnapshot {
-            subregion: Subregion::Mutable,
-            pre_ro: pre_ro.clone(),
-            pre_rw: pre_rw.clone(),
-            pre_free: pre_free.clone(),
-            post_step2_free: shell.pool.free_slots().to_vec(),
-            pre_meta: pre_meta.clone(),
-            release_parked_indices,
-            park_tail_count,
-        });
+        shell.pre_detach = Some((pre_pool, pre_meta));
         (shell, pre_ro, pre_rw, pre_free)
     };
 
     // Case 1: failure BEFORE Step 1 (e.g. `wait_returned` timeout): all 3 ro, 2 rw, 1 free intact.
     let (mut shell, pre_ro, pre_rw, pre_free) = build_pre_detach();
-    shell.reconcile_from_observed(3, 2, 1, &all_ro, 2);
+    shell.reconcile_from_observed(3, 2, 1);
     assert_eq!(shell.pool.ro_slots(), pre_ro.as_slice());
     assert_eq!(shell.pool.rw_slots(), pre_rw.as_slice());
     assert_eq!(shell.pool.free_slots(), pre_free.as_slice());
-    assert_eq!(shell.rw_runs.len(), 2, "runs_rw must be preserved intact");
+    assert_eq!(
+        shell.runs_for(Subregion::Mutable).len(),
+        2,
+        "runs_rw must be preserved intact"
+    );
 
     // Case 2: failure AFTER Step 1 (parked Mutable released, Step 2 park_tail not yet run).
     let (mut shell, pre_ro, pre_rw, _) = build_pre_detach();
-    shell.reconcile_from_observed(3, 2, 0, &all_ro, 2);
+    shell.reconcile_from_observed(3, 2, 0);
     assert_eq!(shell.pool.ro_slots(), pre_ro.as_slice());
     assert_eq!(shell.pool.rw_slots(), pre_rw.as_slice());
     assert!(shell.pool.free_slots().is_empty());
@@ -600,7 +582,7 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
     // Case 3: failure AFTER Step 2 (borrowed Immutable tail parked in `free_slots`, Step 3
     // failed before unmapping Mutable slot 0).
     let (mut shell, pre_ro, pre_rw, _) = build_pre_detach();
-    shell.reconcile_from_observed(3, 1, 1, &all_ro, 2);
+    shell.reconcile_from_observed(3, 1, 1);
     assert_eq!(shell.pool.ro_slots(), pre_ro.as_slice());
     assert_eq!(shell.pool.rw_slots(), &pre_rw[..1]);
     assert_eq!(shell.pool.free_slots().len(), 1);
@@ -754,12 +736,12 @@ fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
     assert_eq!(super::split::contiguous_mapped_prefix(4, |i| i < 2), 2);
 }
 
-/// `DualShell::sync_views` budgets `rw_table_segments` to its layout-derived `rw_warm_segments`
-/// (and live `rw_demand_segments`) instead of statically hoarding 50% of large GPUs in
-/// non-shareable `kv_rw`, directing all remaining capacity into zero-copy shareable `kv_ro` while
-/// conserving `rw + ro == capacity`.
+/// `DualShell::table_segments_for` budgets `Mutable` table segments to its layout-derived
+/// `rw_warm_segments` (and live `rw_demand_segments`) instead of statically hoarding 50% of large
+/// GPUs in non-shareable `kv_rw`, directing all remaining capacity into zero-copy shareable
+/// `kv_ro` while conserving `rw + ro == capacity`.
 #[test]
-fn dual_shell_sync_views_budgets_working_set_rw_and_expands_on_live_demand() {
+fn dual_shell_table_segments_budgets_working_set_rw_and_expands_on_live_demand() {
     use std::collections::HashMap;
 
     use crate::storage::exclusive::CacheSegment;
@@ -772,13 +754,9 @@ fn dual_shell_sync_views_budgets_working_set_rw_and_expands_on_live_demand() {
         mut_va_start: 1024,
         meta: HashMap::new(),
         next_handle_id: 1,
-        ro_runs: Vec::new(),
-        rw_runs: Vec::new(),
-        ro_table_segments: Vec::new(),
-        rw_table_segments: Vec::new(),
         rw_warm_segments: 17,
         rw_demand_segments: 0,
-        last_detach: None,
+        pre_detach: None,
         vmm_in_flight: false,
     };
     let all_ro: Vec<CacheSegment> = (0..capacity as u32)
@@ -809,20 +787,19 @@ fn dual_shell_sync_views_budgets_working_set_rw_and_expands_on_live_demand() {
         let _ = shell.pool.next();
     }
 
-    shell.sync_views(&all_ro, 1);
-    assert_eq!(shell.rw_table_segments.len(), 17);
-    assert_eq!(shell.ro_table_segments.len(), capacity - 17);
-    assert_eq!(
-        shell.rw_table_segments.len() + shell.ro_table_segments.len(),
-        capacity
-    );
+    let rw_table = shell.table_segments_for(Subregion::Mutable, &all_ro, 1);
+    let ro_table = shell.table_segments_for(Subregion::Immutable, &all_ro, 1);
+    assert_eq!(rw_table.len(), 17);
+    assert_eq!(ro_table.len(), capacity - 17);
+    assert_eq!(rw_table.len() + ro_table.len(), capacity);
 
-    // Raising live `rw_demand_segments` expands `rw_table_segments` immediately while conserving
-    // total physical segments.
+    // Raising live `rw_demand_segments` expands `Mutable` table segments immediately while
+    // conserving total physical segments.
     shell.rw_demand_segments = 40;
-    shell.sync_views(&all_ro, 1);
-    assert_eq!(shell.rw_table_segments.len(), 40);
-    assert_eq!(shell.ro_table_segments.len(), capacity - 40);
+    let rw_table = shell.table_segments_for(Subregion::Mutable, &all_ro, 1);
+    let ro_table = shell.table_segments_for(Subregion::Immutable, &all_ro, 1);
+    assert_eq!(rw_table.len(), 40);
+    assert_eq!(ro_table.len(), capacity - 40);
 }
 
 /// `pre_reclaim_created_bytes` counts newly created `column == 0` segments plus ONLY `create: true`
@@ -924,13 +901,9 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
         mut_va_start: 1 << 30,
         meta: HashMap::new(),
         next_handle_id: 1,
-        ro_runs: Vec::new(),
-        rw_runs: Vec::new(),
-        ro_table_segments: Vec::new(),
-        rw_table_segments: Vec::new(),
         rw_warm_segments: super::split::balanced_dual_rw(6),
         rw_demand_segments: 0,
-        last_detach: None,
+        pre_detach: None,
         vmm_in_flight: false,
     };
     let rw_start = shell.pool.rw_start_index();
@@ -975,7 +948,6 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
         front: false,
     });
     let _ = shell.pool.next();
-    shell.sync_views(&all_ro, 2);
 
     // 1. `plan_map_free` leaves live `ro_held`/`rw_held`/`free_held` untouched while in flight.
     let (requested, plan) = shell
@@ -1007,7 +979,7 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
 
     // Commit advances `rw_held` 1 -> 2 and clears `vmm_in_flight`.
     let committed = shell
-        .commit_map_free(Subregion::Mutable, requested, &plan, &all_ro, 2)
+        .commit_map_free(Subregion::Mutable, requested, &plan)
         .unwrap();
     assert_eq!(committed, 1);
     assert!(!shell.vmm_in_flight);
@@ -1041,7 +1013,7 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
     );
     assert_eq!((shell.pool.ro_held(), shell.pool.rw_held()), (2, 2));
 
-    let (ro, rw) = shell.commit_complete_retire(&all_ro, 2).unwrap();
+    let (ro, rw) = shell.commit_complete_retire().unwrap();
     assert_eq!((ro, rw), (1, 3));
     assert!(!shell.vmm_in_flight);
     assert!(shell.pool.pending().is_none());

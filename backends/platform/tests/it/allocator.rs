@@ -264,9 +264,13 @@ fn each_pool_has_its_own_range_and_a_block_exports_a_working_descriptor() {
     // into another mapping of this process reads the bytes written through the
     // buffer.
     let descriptor = resident.export().unwrap();
-    let mut imported =
-        platform::SegmentedMapping::reserve(DEVICE, &[resident.len()], &[DEVICE]).unwrap();
-    imported.import(0, &descriptor).unwrap();
+    let mut imported = platform::DualMapping::reserve(
+        DEVICE,
+        &[(resident.len(), platform::SegmentKind::ReadWrite)],
+        &[DEVICE],
+    )
+    .unwrap();
+    imported.import_segments(&[(0, &descriptor)]).unwrap();
     assert!(imported.is_mapped(0));
 
     let stream = platform::Stream::with_least_priority(device.id()).unwrap();

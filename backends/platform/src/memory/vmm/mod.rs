@@ -6,7 +6,6 @@ mod handle;
 mod physical;
 mod range;
 mod release;
-mod segmented;
 
 pub use dual::{
     DualMapAbort, DualMapParkedOutcome, DualMapParkedPlan, DualMapReservation, DualMappedBatch,
@@ -20,7 +19,3 @@ pub(crate) use physical::count_created;
 pub use physical::{PhysicalAllocation, created_bytes};
 pub(crate) use range::VirtualRange;
 pub use release::ReleasedSegments;
-pub use segmented::{
-    SegmentedAbort, SegmentedCreatePlan, SegmentedCreated, SegmentedImportPlan, SegmentedImported,
-    SegmentedMapping, SegmentedUnmapOutcome, SegmentedUnmapPlan,
-};

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use platform::{
     Device, DeviceAllocation, DualMapping, HandleType, LaunchConfig, Library, PhysicalAllocation,
-    PinnedBuffer, Protection, SegmentKind, SegmentedMapping, Stream,
+    PinnedBuffer, SegmentKind, Stream,
 };
 
 use crate::{at, locked};
@@ -87,12 +87,11 @@ fn fault_writer_child() {
     let write = library.kernel("write").unwrap();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
 
-    let mut mapping = SegmentedMapping::reserve(DEVICE, &[bytes], &[]).unwrap();
-    let quiet = platform::quiesce(DEVICE).unwrap();
-    mapping.protect(&quiet, Protection::ReadOnly).unwrap();
-    mapping.import(0, &descriptor).unwrap();
+    let mut mapping =
+        DualMapping::reserve(DEVICE, &[(bytes, SegmentKind::DualReadOnly)], &[]).unwrap();
+    mapping.import_segments(&[(0, &descriptor)]).unwrap();
 
-    let mut out = mapping.address();
+    let mut out = mapping.kernel_address();
     let mut poison = 0xDEAD_BEEFu32;
     let mut parameters: [*mut c_void; 2] = [(&raw mut out).cast(), (&raw mut poison).cast()];
     // Launch may succeed asynchronously; synchronizing the stream must surface the illegal address.
@@ -132,19 +131,18 @@ fn fault_writer_child() {
 fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
     let _driver = exclusive_driver();
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
-    let mut mapping = SegmentedMapping::reserve(DEVICE, &[granularity], &[]).unwrap();
-    let descriptor = mapping.create(0).unwrap();
+    let mut mapping =
+        DualMapping::reserve(DEVICE, &[(granularity, SegmentKind::DualReadOnly)], &[]).unwrap();
+    let descriptor = mapping.create_segment(0).unwrap();
+    let mapping = Arc::new(mapping);
     let stream = Stream::with_least_priority(DEVICE).unwrap();
     let host = PinnedBuffer::new(DEVICE, granularity).unwrap();
 
-    // Initialize the block while writable (private).
-    // SAFETY: segment 0 is mapped writable for `granularity` bytes and synchronized below.
-    unsafe { platform::fill_u8(&at(&mapping, 0, granularity), 0xA5, &stream).map(drop) }.unwrap();
-    stream.synchronize().unwrap();
-
-    // Publish the block: switch its mapping to read-only in place.
-    let quiet = platform::quiesce(DEVICE).unwrap();
-    mapping.protect(&quiet, Protection::ReadOnly).unwrap();
+    // Initialize the block through its base-private writable alias while kernel VA stays ReadOnly.
+    platform::fill_u8(&mapping.segment_write_lease(0).unwrap(), 0xA5, &stream)
+        .unwrap()
+        .wait()
+        .unwrap();
 
     let bytes_str = granularity.to_string();
     let status = spawn_child_with_fd(
@@ -164,7 +162,7 @@ fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
     unsafe {
         platform::copy(
             &locked(&host, 0, granularity),
-            &at(&mapping, 0, granularity),
+            &mapping.segment_ro_lease(0).unwrap(),
             &stream,
         )
         .map(drop)
@@ -207,21 +205,19 @@ fn same_process_dual_mapping_child() {
     let host = PinnedBuffer::new(DEVICE, bytes).unwrap();
 
     let (mut rw, mut ro) = (
-        SegmentedMapping::reserve(DEVICE, &[bytes], &[]).unwrap(),
-        SegmentedMapping::reserve(DEVICE, &[bytes], &[]).unwrap(),
+        DualMapping::reserve(DEVICE, &[(bytes, SegmentKind::ReadWrite)], &[]).unwrap(),
+        DualMapping::reserve(DEVICE, &[(bytes, SegmentKind::DualReadOnly)], &[]).unwrap(),
     );
-    let quiet = platform::quiesce(DEVICE).unwrap();
-    ro.protect(&quiet, Protection::ReadOnly).unwrap();
     if ro_first {
-        ro.import(0, &descriptor).unwrap();
-        rw.import(0, &descriptor).unwrap();
+        ro.import_segments(&[(0, &descriptor)]).unwrap();
+        rw.import_segments(&[(0, &descriptor)]).unwrap();
     } else {
-        rw.import(0, &descriptor).unwrap();
-        ro.import(0, &descriptor).unwrap();
+        rw.import_segments(&[(0, &descriptor)]).unwrap();
+        ro.import_segments(&[(0, &descriptor)]).unwrap();
     }
     assert_ne!(
-        rw.address(),
-        ro.address(),
+        rw.kernel_address(),
+        ro.kernel_address(),
         "rw and ro must have distinct VAs"
     );
 
@@ -229,7 +225,7 @@ fn same_process_dual_mapping_child() {
     //    via rw AFTER both mappings exist, then read back via ro.
     // SAFETY: both mappings cover `bytes` of the same physical allocation and synchronize below.
     unsafe { platform::fill_u8(&at(&rw, 0, bytes), 0x5A, &stream).map(drop) }.unwrap();
-    let mut rw_addr = rw.address();
+    let mut rw_addr = rw.kernel_address();
     let mut sentinel = 0x1357_2468_u32;
     let mut rw_params: [*mut c_void; 2] = [(&raw mut rw_addr).cast(), (&raw mut sentinel).cast()];
     // SAFETY: `rw_params` matches `write(u64, u32)` and `rw` is ReadWrite.
@@ -264,7 +260,7 @@ fn same_process_dual_mapping_child() {
     );
 
     // 2. Launch kernel attempting to write 0xDEAD_BEEF via the ReadOnly alias `ro`.
-    let mut ro_addr = ro.address();
+    let mut ro_addr = ro.kernel_address();
     let mut poison = 0xDEAD_BEEF_u32;
     let mut ro_params: [*mut c_void; 2] = [(&raw mut ro_addr).cast(), (&raw mut poison).cast()];
     // SAFETY: `ro_params` matches `write(u64, u32)`; intentionally faults against ReadOnly VA.
@@ -323,10 +319,9 @@ fn same_process_dual_mapping_read_only_faults_and_keeps_bytes() {
 
     for order in ["rw_first", "ro_first"] {
         let (_phys, descriptor) = PhysicalAllocation::create(DEVICE, granularity).unwrap();
-        let mut parent_ro = SegmentedMapping::reserve(DEVICE, &[granularity], &[]).unwrap();
-        let quiet = platform::quiesce(DEVICE).unwrap();
-        parent_ro.protect(&quiet, Protection::ReadOnly).unwrap();
-        parent_ro.import(0, &descriptor).unwrap();
+        let mut parent_ro =
+            DualMapping::reserve(DEVICE, &[(granularity, SegmentKind::DualReadOnly)], &[]).unwrap();
+        parent_ro.import_segments(&[(0, &descriptor)]).unwrap();
 
         let bytes_str = granularity.to_string();
         let status = spawn_child_with_fd(
@@ -512,9 +507,8 @@ fn dual_mapping_guard_fault_child() {
 /// 2. Inline guard pages (`ro - 4`, `ro + bytes`) and standalone `GuardPage` (both read and write)
 ///    all independently trigger `CUDA_ERROR_ILLEGAL_ADDRESS` (700).
 /// 3. Contiguous multi-segment `DualMapping` (`[DualReadOnly, DualReadOnly, Guard, ReadWrite,
-///    ReadWrite]`): verifies cross-segment `write_lease_at`, `move_segment` (`ReadWrite <->
-///    DualReadOnly` preserving physical bytes and exact `mapped_bytes`), and coalesced
-///    `protect_segments` freeze/thaw on contiguous `ReadWrite` segments.
+///    ReadWrite]`): verifies cross-segment `write_lease_at` and `move_segment` (`ReadWrite <->
+///    DualReadOnly` preserving physical bytes and exact `mapped_bytes`).
 #[test]
 #[ignore = "requires a CUDA device"]
 fn dual_mapping_and_guard_page_enforce_hardware_isolation() {
@@ -574,7 +568,7 @@ fn dual_mapping_and_guard_page_enforce_hardware_isolation() {
     }
 
     // 3. Multi-segment `[DualReadOnly, DualReadOnly, Guard, ReadWrite, ReadWrite]`:
-    //    cross-segment `write_lease_at`, `move_segment`, and coalesced `protect_segments`.
+    //    cross-segment `write_lease_at` and `move_segment`.
     let mut arena = DualMapping::reserve(
         DEVICE,
         &[
@@ -587,28 +581,13 @@ fn dual_mapping_and_guard_page_enforce_hardware_isolation() {
         &[],
     )
     .unwrap();
-    // Guard segment cannot be mapped or protected.
+    // Guard segment cannot be mapped.
     assert!(arena.create_segment_local(2).is_err());
     arena.create_segment_local(0).unwrap();
     arena.create_segment_local(1).unwrap();
     arena.create_segment_local(3).unwrap();
     arena.create_segment_local(4).unwrap();
     assert_eq!(arena.mapped_bytes(), 4 * g);
-
-    // DualReadOnly cannot be weakened via protect_segments; ReadWrite segments freeze & thaw cleanly.
-    let quiet = platform::quiesce(DEVICE).unwrap();
-    assert!(
-        arena
-            .protect_segments(&[0], Protection::ReadWrite, &quiet)
-            .is_err()
-    );
-    arena
-        .protect_segments(&[3, 4], Protection::ReadOnly, &quiet)
-        .unwrap();
-    let quiet = platform::quiesce(DEVICE).unwrap();
-    arena
-        .protect_segments(&[3, 4], Protection::ReadWrite, &quiet)
-        .unwrap();
 
     // Release seg 1, then migrate seg 4 -> seg 1 (`ReadWrite -> DualReadOnly`), preserving bytes.
     let arena = Arc::new(arena);

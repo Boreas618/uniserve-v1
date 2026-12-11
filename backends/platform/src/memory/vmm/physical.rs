@@ -18,7 +18,7 @@ static CREATED: LazyLock<Mutex<BTreeMap<i32, u64>>> = LazyLock::new(|| {
 });
 
 /// The bytes of segments this process created on `device` and keeps the
-/// creating handles of ([`crate::SegmentedMapping::create`]), which NVML counts
+/// creating handles of ([`crate::DualMapping::create_segment`]), which NVML counts
 /// among the process's device storage although a Storage Server retains
 /// them: what this process holds of its own is NVML's figure less these.
 pub fn created_bytes(device: DeviceId) -> u64 {
@@ -139,7 +139,7 @@ impl PhysicalAllocation {
 
     /// Creates `bytes` of device storage on `device` while the caller already holds
     /// `device`'s process-local window lock (`lock_device_window`), avoiding re-entrant locking
-    /// on paths like [`crate::SegmentedMapping::create`].
+    /// on paths like [`crate::DualMapping::create_segment`].
     pub(crate) fn create_with_lock(
         device: DeviceId,
         bytes: usize,
@@ -325,7 +325,7 @@ mod tests {
         let device = DeviceId(9_099);
         let guard = crate::memory::private::lock_device_window(device);
 
-        // Mirrors `SegmentedMapping::create`: calling `create_with_lock` while already holding
+        // Mirrors `DualMapping::create_segment`: calling `create_with_lock` while already holding
         // `lock_device_window` must reach validation/driver check without re-acquiring the
         // non-reentrant window mutex.
         let err = PhysicalAllocation::create_with_lock(device, 0, &guard);

@@ -5,7 +5,7 @@
 
    1. Owned-at-Birth VMM Handles & Transactional Multi-Step Transitions
       (`OwnedAllocationHandle`, `ReservedAddress`, `MappedChunk`,
-      `SegmentedMapping`, `VirtualPool`, `DualMapping`): driver
+      `VirtualPool`, `DualMapping`): driver
       allocation/mapping/parked state stays synchronized with host tracking
       and quota across arbitrary mid-transition driver failures, rollbacks,
       batched `park_range`, `map_parked_range`, `move_segments_range`,

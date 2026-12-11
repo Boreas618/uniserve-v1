@@ -13,11 +13,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use platform::DeviceId;
-use platform::runtime::CopyOp;
+use platform::{Access, DeviceId, Lease, Pitched, ReadWrite};
 use service::lock;
 use storage::protocol::{Region, Span};
 use storage::{Key, Location};
+
+use crate::error::{Error, Result};
+use crate::storage::allocation::Storage;
 
 /// Maximum time a VMM unmap, park, move, or rebind waits for in-flight in-process copies
 /// referencing a retiring buffer registration to finish (`CopyTicket::wait()` + lease drop).
@@ -26,25 +28,282 @@ use storage::{Key, Location};
 /// bound, the caller refuses `cuMemUnmap` rather than unmapping live DMA memory.
 pub(crate) const COPY_DRAIN_BOUND: Duration = Duration::from_secs(60);
 
-/// Backing keepalive stored inside [`LiveDeviceBuffer`].
+/// Validated byte layout of one linear (`rows == 0`) or 2D pitched (`rows > 0`) [`Span`] checked
+/// against source and destination buffer byte lengths, shared by in-process KV `LocalCopy` and
+/// local weight derivation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ValidatedSpan {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) src_pitch: usize,
+    pub(crate) dst_pitch: usize,
+    /// Total bytes from `source_offset` to the end of the last read row (for slicing the source
+    /// [`Lease`]).
+    pub(crate) src_extent: u64,
+    /// Total bytes from `destination_offset` to the end of the last written row (for slicing the
+    /// destination [`Lease`]).
+    pub(crate) dst_extent: u64,
+    /// Payload bytes actually transferred (`width * height`).
+    pub(crate) payload_bytes: u64,
+}
+
+impl ValidatedSpan {
+    /// Builds a validated [`Pitched`] copy over sliced source and destination leases.
+    pub(crate) fn into_pitched<A: Access>(
+        self,
+        source: Lease,
+        destination: Lease<A>,
+    ) -> Result<Pitched<A>> {
+        let copy = Pitched {
+            destination,
+            destination_pitch: self.dst_pitch,
+            destination_layer: self.height,
+            source,
+            source_pitch: self.src_pitch,
+            source_layer: self.height,
+            width: self.width,
+            height: self.height,
+            depth: 1,
+        };
+        copy.validate()?;
+        Ok(copy)
+    }
+}
+
+/// Validates one linear (`rows == 0`) or 2D pitched (`rows > 0`) [`Span`] against
+/// `(src_len, dst_len)`, collapsing tightly packed 2D spans into canonical 1D (`height == 1`) and
+/// rejecting overlapping pitches, overflows, and out-of-bounds offsets.
 ///
-/// Owners that hold a [`BufferRegistration`] inside or alongside `Storage` (such as segmented KV
-/// arenas and `WeightStore` mappings) register a [`Keepalive::Weak`] handle so the registry never
-/// forms an `Arc` cycle or retains an unreferenced `Storage`, while every active copy upgrades it
-/// to a strong `Arc` before any copy pointer leaves the registry.
+/// Returns `Ok(None)` when the span copies zero bytes.
+pub(crate) fn validate_span_bounds(
+    span: &Span,
+    src_len: u64,
+    dst_len: u64,
+) -> Result<Option<ValidatedSpan>> {
+    let row_bytes = usize::try_from(span.bytes)
+        .map_err(|_| Error::Invalid("copy span width exceeds address space".into()))?;
+    if row_bytes == 0 {
+        return Ok(None);
+    }
+    if span.rows == 0 {
+        let src_end = span
+            .source_offset
+            .checked_add(span.bytes)
+            .ok_or_else(|| Error::Invalid("copy source offset overflow".into()))?;
+        let dst_end = span
+            .destination_offset
+            .checked_add(span.bytes)
+            .ok_or_else(|| Error::Invalid("copy destination offset overflow".into()))?;
+        if src_end > src_len || dst_end > dst_len {
+            return Err(Error::Invalid(format!(
+                "copy span out of bounds (src {src_end}/{src_len}, dst {dst_end}/{dst_len})"
+            )));
+        }
+        return Ok(Some(ValidatedSpan {
+            width: row_bytes,
+            height: 1,
+            src_pitch: row_bytes,
+            dst_pitch: row_bytes,
+            src_extent: span.bytes,
+            dst_extent: span.bytes,
+            payload_bytes: span.bytes,
+        }));
+    }
+
+    let rows = usize::try_from(span.rows)
+        .map_err(|_| Error::Invalid("pitched copy rows exceed address space".into()))?;
+    let src_pitch = usize::try_from(span.source_pitch)
+        .map_err(|_| Error::Invalid("pitched copy source_pitch exceeds address space".into()))?;
+    let dst_pitch = usize::try_from(span.destination_pitch).map_err(|_| {
+        Error::Invalid("pitched copy destination_pitch exceeds address space".into())
+    })?;
+    if rows > 1 && (src_pitch < row_bytes || dst_pitch < row_bytes) {
+        return Err(Error::Invalid(format!(
+            "pitched copy row_bytes {row_bytes} exceeds pitches (src {src_pitch}, dst {dst_pitch})"
+        )));
+    }
+    let last_row = span.rows - 1;
+    let src_extent = last_row
+        .checked_mul(span.source_pitch)
+        .and_then(|v| v.checked_add(span.bytes))
+        .ok_or_else(|| Error::Invalid("pitched copy source extent overflow".into()))?;
+    let dst_extent = last_row
+        .checked_mul(span.destination_pitch)
+        .and_then(|v| v.checked_add(span.bytes))
+        .ok_or_else(|| Error::Invalid("pitched copy destination extent overflow".into()))?;
+    let src_end = span
+        .source_offset
+        .checked_add(src_extent)
+        .ok_or_else(|| Error::Invalid("pitched copy source offset overflow".into()))?;
+    let dst_end = span
+        .destination_offset
+        .checked_add(dst_extent)
+        .ok_or_else(|| Error::Invalid("pitched copy destination offset overflow".into()))?;
+    if src_end > src_len || dst_end > dst_len {
+        return Err(Error::Invalid(format!(
+            "pitched copy span out of bounds (src {src_end}/{src_len}, dst {dst_end}/{dst_len})"
+        )));
+    }
+    let payload_bytes = span
+        .bytes
+        .checked_mul(span.rows)
+        .ok_or_else(|| Error::Invalid("pitched copy total bytes overflow".into()))?;
+    if (rows == 1 || (src_pitch == row_bytes && dst_pitch == row_bytes))
+        && let Ok(total) = usize::try_from(payload_bytes)
+    {
+        return Ok(Some(ValidatedSpan {
+            width: total,
+            height: 1,
+            src_pitch: total,
+            dst_pitch: total,
+            src_extent: payload_bytes,
+            dst_extent: payload_bytes,
+            payload_bytes,
+        }));
+    }
+    Ok(Some(ValidatedSpan {
+        width: row_bytes,
+        height: rows,
+        src_pitch,
+        dst_pitch,
+        src_extent,
+        dst_extent,
+        payload_bytes,
+    }))
+}
+
+#[cfg(test)]
 #[derive(Clone)]
 enum Keepalive {
-    #[cfg(test)]
     Strong(Arc<dyn Any + Send + Sync>),
     Weak(Weak<dyn Any + Send + Sync>),
 }
 
+#[cfg(test)]
 impl Keepalive {
     fn pin(&self) -> Option<Arc<dyn Any + Send + Sync>> {
         match self {
-            #[cfg(test)]
             Self::Strong(arc) => Some(Arc::clone(arc)),
             Self::Weak(weak) => weak.upgrade(),
+        }
+    }
+}
+
+/// Weak backing stored inside [`LiveDeviceBuffer`]: retains NO strong `Arc` and NO live
+/// `platform::Lease` while idle (preventing both `Arc` cycles with `Storage` and permanent
+/// `Rule::Leased` blocks on VMM unmap), minting fresh leases strictly while a copy is active.
+#[derive(Clone)]
+enum BufferBacking {
+    Storage {
+        storage: Weak<Storage>,
+        offset: u64,
+        dual_ro: bool,
+        writable: bool,
+    },
+    #[cfg(test)]
+    Synthetic {
+        read_ptr: u64,
+        write_ptr: Option<u64>,
+        keepalive: Keepalive,
+    },
+}
+
+enum PinnedBacking {
+    Storage {
+        storage: Arc<Storage>,
+        offset: u64,
+        dual_ro: bool,
+        writable: bool,
+    },
+    #[cfg(test)]
+    Synthetic {
+        read_ptr: u64,
+        write_ptr: Option<u64>,
+        keepalive: Arc<dyn Any + Send + Sync>,
+    },
+}
+
+enum DstLease {
+    Kernel(Lease),
+    WriteAlias(Lease<ReadWrite>),
+}
+
+impl PinnedBacking {
+    fn keepalive_arc(&self) -> Arc<dyn Any + Send + Sync> {
+        match self {
+            Self::Storage { storage, .. } => Arc::clone(storage) as Arc<dyn Any + Send + Sync>,
+            #[cfg(test)]
+            Self::Synthetic { keepalive, .. } => Arc::clone(keepalive),
+        }
+    }
+
+    fn read_lease(&self, offset: u64, bytes: u64) -> Result<Lease> {
+        match self {
+            Self::Storage {
+                storage,
+                offset: base,
+                ..
+            } => {
+                let start = base
+                    .checked_add(offset)
+                    .ok_or_else(|| Error::Invalid("buffer read lease offset overflow".into()))?;
+                Ok(storage.lease().slice(start, bytes)?)
+            }
+            #[cfg(test)]
+            Self::Synthetic { read_ptr, .. } => {
+                let addr = read_ptr
+                    .checked_add(offset)
+                    .ok_or_else(|| Error::Invalid("synthetic read address overflow".into()))?;
+                let len = usize::try_from(bytes)
+                    .map_err(|_| Error::Invalid("synthetic read length exceeds usize".into()))?;
+                // SAFETY: synthetic pure-CPU test lease never dereferenced on a device;
+                // `keepalive` stays pinned in the caller's `BufferLeaseGuard`.
+                Ok(unsafe {
+                    platform::Lender::new().lease_foreign(addr as *mut std::ffi::c_void, len)
+                })
+            }
+        }
+    }
+
+    fn write_lease(&self, offset: u64, bytes: u64) -> Option<DstLease> {
+        match self {
+            Self::Storage {
+                storage,
+                offset: base,
+                dual_ro,
+                writable,
+            } => {
+                if !*writable {
+                    return None;
+                }
+                let start = base.checked_add(offset)?;
+                if *dual_ro {
+                    storage
+                        .write_lease_at(start, bytes)
+                        .ok()
+                        .map(DstLease::WriteAlias)
+                } else {
+                    storage
+                        .lease()
+                        .slice(start, bytes)
+                        .ok()
+                        .map(DstLease::Kernel)
+                }
+            }
+            #[cfg(test)]
+            Self::Synthetic {
+                read_ptr,
+                write_ptr,
+                ..
+            } => {
+                let addr = write_ptr.unwrap_or(*read_ptr).checked_add(offset)?;
+                let len = usize::try_from(bytes).ok()?;
+                // SAFETY: synthetic pure-CPU test lease never dereferenced on a device;
+                // `keepalive` stays pinned in the caller's `BufferLeaseGuard`.
+                Some(DstLease::Kernel(unsafe {
+                    platform::Lender::new().lease_foreign(addr as *mut std::ffi::c_void, len)
+                }))
+            }
         }
     }
 }
@@ -54,17 +313,35 @@ impl Keepalive {
 pub(crate) struct LiveDeviceBuffer {
     pub(crate) device: DeviceId,
     pub(crate) gpu: [u8; 16],
-    /// Base device virtual address of the tensor or segment's readable bytes (or writable alias
-    /// when `write_ptr` is `None`).
-    pub(crate) ptr: u64,
-    /// Optional base-private writable alias for hardware read-only (`DualReadOnly`) segments so
-    /// destinations writing into `ImmutableArena` never fault on the RO VA.
-    pub(crate) write_ptr: Option<u64>,
     pub(crate) bytes: u64,
-    keepalive: Keepalive,
+    backing: BufferBacking,
 }
 
 impl LiveDeviceBuffer {
+    /// Registers a live [`Storage`] segment or tensor slice without taking a strong reference or
+    /// granting an idle trace lease.
+    pub(crate) fn from_storage(
+        device: DeviceId,
+        gpu: [u8; 16],
+        storage: Weak<Storage>,
+        offset: u64,
+        bytes: u64,
+        dual_ro: bool,
+        writable: bool,
+    ) -> Self {
+        Self {
+            device,
+            gpu,
+            bytes,
+            backing: BufferBacking::Storage {
+                storage,
+                offset,
+                dual_ro,
+                writable,
+            },
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn new(
         device: DeviceId,
@@ -77,13 +354,16 @@ impl LiveDeviceBuffer {
         Self {
             device,
             gpu,
-            ptr,
-            write_ptr,
             bytes,
-            keepalive: Keepalive::Strong(keepalive),
+            backing: BufferBacking::Synthetic {
+                read_ptr: ptr,
+                write_ptr,
+                keepalive: Keepalive::Strong(keepalive),
+            },
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn new_weak(
         device: DeviceId,
         gpu: [u8; 16],
@@ -95,19 +375,55 @@ impl LiveDeviceBuffer {
         Self {
             device,
             gpu,
-            ptr,
-            write_ptr,
             bytes,
-            keepalive: Keepalive::Weak(keepalive),
+            backing: BufferBacking::Synthetic {
+                read_ptr: ptr,
+                write_ptr,
+                keepalive: Keepalive::Weak(keepalive),
+            },
         }
     }
 
-    pub(crate) fn read_ptr(&self) -> u64 {
-        self.ptr
+    fn prefers_write_alias(&self) -> bool {
+        match &self.backing {
+            BufferBacking::Storage { dual_ro, .. } => *dual_ro,
+            #[cfg(test)]
+            BufferBacking::Synthetic { write_ptr, .. } => write_ptr.is_some(),
+        }
     }
 
-    pub(crate) fn write_ptr(&self) -> u64 {
-        self.write_ptr.unwrap_or(self.ptr)
+    fn is_writable(&self) -> bool {
+        match &self.backing {
+            BufferBacking::Storage { writable, .. } => *writable,
+            #[cfg(test)]
+            BufferBacking::Synthetic { .. } => true,
+        }
+    }
+
+    fn pin(&self) -> Option<PinnedBacking> {
+        match &self.backing {
+            BufferBacking::Storage {
+                storage,
+                offset,
+                dual_ro,
+                writable,
+            } => storage.upgrade().map(|storage| PinnedBacking::Storage {
+                storage,
+                offset: *offset,
+                dual_ro: *dual_ro,
+                writable: *writable,
+            }),
+            #[cfg(test)]
+            BufferBacking::Synthetic {
+                read_ptr,
+                write_ptr,
+                keepalive,
+            } => keepalive.pin().map(|keepalive| PinnedBacking::Synthetic {
+                read_ptr: *read_ptr,
+                write_ptr: *write_ptr,
+                keepalive,
+            }),
+        }
     }
 }
 
@@ -181,33 +497,69 @@ impl Drop for BufferLeaseGuard {
 
 /// Active pinned lease of one [`LiveDeviceBuffer`] returned by [`DeviceBufferRegistry::get`].
 ///
-/// Field drop order is load-bearing: `_lease` drops BEFORE `_keepalive` so VMM drain waiters wake
+/// Field drop order is load-bearing: `_lease` drops BEFORE `backing` so VMM drain waiters wake
 /// only after the copy finished while the backing `Storage` is still alive.
 pub(crate) struct PinnedDeviceBuffer {
     pub(crate) device: DeviceId,
-    ptr: u64,
     pub(crate) bytes: u64,
     _lease: BufferLeaseGuard,
-    _keepalive: Arc<dyn Any + Send + Sync>,
+    backing: PinnedBacking,
 }
 
 impl PinnedDeviceBuffer {
+    /// Mints a read [`Lease`] covering `[offset, offset + bytes)` of this pinned buffer.
+    pub(crate) fn slice_lease(&self, offset: u64, bytes: u64) -> Result<Lease> {
+        self.backing.read_lease(offset, bytes)
+    }
+
+    #[cfg(test)]
     pub(crate) fn read_ptr(&self) -> u64 {
-        self.ptr
+        match &self.backing {
+            PinnedBacking::Storage {
+                storage, offset, ..
+            } => storage.address().saturating_add(*offset),
+            PinnedBacking::Synthetic { read_ptr, .. } => *read_ptr,
+        }
+    }
+
+    #[cfg(test)]
+    fn keepalive_ref(&self) -> &Arc<dyn Any + Send + Sync> {
+        match &self.backing {
+            PinnedBacking::Synthetic { keepalive, .. } => keepalive,
+            PinnedBacking::Storage { .. } => unreachable!("test helper expects synthetic backing"),
+        }
     }
 }
 
-/// Resolved linear or native 2D strided [`CopyOp`]s alongside active lease guards and keepalive
-/// handles that pin every source and destination segment mapping until `CopyTicket::wait()`
-/// finishes.
+/// Resolved linear or native 2D strided [`Pitched`] copies alongside active lease guards and
+/// keepalive handles that pin every source and destination segment mapping until
+/// `CopyTicket::wait()` finishes.
 ///
-/// Field drop order is load-bearing: `_leases` drops BEFORE `_keepalives` so any VMM unmap waiting
-/// on these registrations observes the completed copy while every backing `Storage` is still alive.
+/// Field drop order is load-bearing: `ops` and `write_alias_ops` drop FIRST (returning any
+/// unsubmitted trace leases), `_leases` drops NEXT (unblocking VMM drain waiters only after all
+/// trace leases returned), and `_keepalives` drops LAST so every backing `Storage` stays alive.
 pub(crate) struct ResolvedCopyPlan {
-    pub(crate) ops: Vec<CopyOp>,
+    pub(crate) ops: Vec<(DeviceId, DeviceId, Pitched)>,
+    pub(crate) write_alias_ops: Vec<(DeviceId, DeviceId, Pitched<ReadWrite>)>,
     pub(crate) total_bytes: u64,
     _leases: Vec<BufferLeaseGuard>,
     _keepalives: Vec<Arc<dyn Any + Send + Sync>>,
+}
+
+impl ResolvedCopyPlan {
+    /// Total number of resolved [`Pitched`] copy operations across both kernel-writable and
+    /// dual-alias destinations.
+    pub(crate) fn op_count(&self) -> usize {
+        self.ops.len() + self.write_alias_ops.len()
+    }
+
+    /// Drops the planned [`Pitched`] vectors once `CopyEngine::submit` has transferred every
+    /// operand [`Lease`] into its [`CopyTicket`], leaving `CopyTicket` as the sole holder of
+    /// live trace leases while `_leases` and `_keepalives` still guard VMM unmap drain.
+    pub(crate) fn release_submitted_ops(&mut self) {
+        self.ops.clear();
+        self.write_alias_ops.clear();
+    }
 }
 
 /// Detached registrations removed from [`DeviceBufferRegistry`] whose in-flight copy leases must
@@ -352,14 +704,13 @@ impl DeviceBufferRegistry {
         let entries = lock(&self.entries);
         let map = entries.get(&(key, gpu))?;
         for entry in map.values().rev() {
-            if let Some(keepalive) = entry.buffer.keepalive.pin() {
+            if let Some(backing) = entry.buffer.pin() {
                 let lease = entry.lease.acquire();
                 return Some(PinnedDeviceBuffer {
                     device: entry.buffer.device,
-                    ptr: entry.buffer.read_ptr(),
                     bytes: entry.buffer.bytes,
                     _lease: lease,
-                    _keepalive: keepalive,
+                    backing,
                 });
             }
         }
@@ -380,7 +731,8 @@ impl DeviceBufferRegistry {
     /// `(Key, gpu)` (such as a cross-binary process or unmapping segment), or overflows bounds,
     /// signalling the caller to fall back to the Transfer Server cleanly.
     pub(crate) fn resolve_spans(&self, spans: &[Span]) -> Option<ResolvedCopyPlan> {
-        let mut ops = Vec::with_capacity(spans.len());
+        let mut ops = Vec::new();
+        let mut write_alias_ops = Vec::new();
         let mut keepalives: Vec<Arc<dyn Any + Send + Sync>> = Vec::new();
         let mut leases: Vec<BufferLeaseGuard> = Vec::new();
         let mut seen_tokens: HashSet<u64> = HashSet::new();
@@ -402,50 +754,43 @@ impl DeviceBufferRegistry {
                 return None;
             };
 
-            let (src_token, src, src_keepalive) =
+            let (src_token, src, src_backing) =
                 entries.get(&(*src_key, *src_gpu)).and_then(|map| {
                     map.iter().rev().find_map(|(&token, entry)| {
-                        entry
-                            .buffer
-                            .keepalive
-                            .pin()
-                            .map(|keepalive| (token, entry, keepalive))
+                        entry.buffer.pin().map(|backing| (token, entry, backing))
                     })
                 })?;
 
-            // Prefer the newest live registration that exposes an explicit writable alias
-            // (`write_ptr.is_some()`) over a newer read-only registration (`write_ptr: None`) for
-            // the same `(key, gpu)` so a co-resident RO mapping cannot shadow a `DualReadOnly`
-            // segment's writable alias and trigger an RO-VA DMA page fault. Plain RW buffers
-            // (`write_ptr: None` on every entry) fall back to the newest live registration.
-            let (dst_token, dst, dst_keepalive) =
+            // Prefer the newest live writable registration exposing an explicit writable alias
+            // (`DualReadOnly`) over a newer non-alias registration for the same `(key, gpu)` so a
+            // co-resident RO mapping cannot shadow a `DualReadOnly` segment's writable alias and
+            // trigger an RO-VA DMA page fault. Plain writable buffers fall back to the newest live
+            // writable registration.
+            let (dst_token, dst, dst_backing) =
                 entries.get(&(*dst_key, *dst_gpu)).and_then(|map| {
                     map.iter()
                         .rev()
-                        .filter(|(_, entry)| entry.buffer.write_ptr.is_some())
+                        .filter(|(_, entry)| {
+                            entry.buffer.is_writable() && entry.buffer.prefers_write_alias()
+                        })
                         .find_map(|(&token, entry)| {
-                            entry
-                                .buffer
-                                .keepalive
-                                .pin()
-                                .map(|keepalive| (token, entry, keepalive))
+                            entry.buffer.pin().map(|backing| (token, entry, backing))
                         })
                         .or_else(|| {
-                            map.iter().rev().find_map(|(&token, entry)| {
-                                entry
-                                    .buffer
-                                    .keepalive
-                                    .pin()
-                                    .map(|keepalive| (token, entry, keepalive))
-                            })
+                            map.iter()
+                                .rev()
+                                .filter(|(_, entry)| entry.buffer.is_writable())
+                                .find_map(|(&token, entry)| {
+                                    entry.buffer.pin().map(|backing| (token, entry, backing))
+                                })
                         })
                 })?;
 
             // Deduplicate keepalives and active lease guards by each registration's unique
             // monotonic `token` rather than casting fat `Arc<dyn Any>` pointers to `usize`.
             for (token, entry, keepalive) in [
-                (src_token, src, src_keepalive),
-                (dst_token, dst, dst_keepalive),
+                (src_token, src, src_backing.keepalive_arc()),
+                (dst_token, dst, dst_backing.keepalive_arc()),
             ] {
                 if seen_tokens.insert(token) {
                     leases.push(entry.lease.acquire());
@@ -453,67 +798,30 @@ impl DeviceBufferRegistry {
                 }
             }
 
-            let src_buf = &src.buffer;
-            let dst_buf = &dst.buffer;
-            let row_bytes = usize::try_from(span.bytes).ok()?;
-            if span.rows == 0 {
-                let src_end = span.source_offset.checked_add(span.bytes)?;
-                let dst_end = span.destination_offset.checked_add(span.bytes)?;
-                if src_end > src_buf.bytes || dst_end > dst_buf.bytes {
-                    return None;
+            let Some(validated) =
+                validate_span_bounds(span, src.buffer.bytes, dst.buffer.bytes).ok()?
+            else {
+                continue;
+            };
+            let src_lease = src_backing
+                .read_lease(span.source_offset, validated.src_extent)
+                .ok()?;
+            match dst_backing.write_lease(span.destination_offset, validated.dst_extent)? {
+                DstLease::Kernel(dst_lease) => {
+                    let pitched = validated.into_pitched(src_lease, dst_lease).ok()?;
+                    ops.push((src.buffer.device, dst.buffer.device, pitched));
                 }
-                if row_bytes > 0 {
-                    ops.push(CopyOp::linear(
-                        src_buf.device,
-                        src_buf.read_ptr().checked_add(span.source_offset)?,
-                        dst_buf.device,
-                        dst_buf.write_ptr().checked_add(span.destination_offset)?,
-                        row_bytes,
-                    ));
-                    total_bytes = total_bytes.checked_add(span.bytes)?;
-                }
-            } else {
-                let rows = usize::try_from(span.rows).ok()?;
-                let src_pitch = usize::try_from(span.source_pitch).ok()?;
-                let dst_pitch = usize::try_from(span.destination_pitch).ok()?;
-                if rows > 1 && (src_pitch < row_bytes || dst_pitch < row_bytes) {
-                    return None;
-                }
-                let last_row = span.rows.checked_sub(1)?;
-                let src_span_bytes = last_row
-                    .checked_mul(span.source_pitch)?
-                    .checked_add(span.bytes)?;
-                let dst_span_bytes = last_row
-                    .checked_mul(span.destination_pitch)?
-                    .checked_add(span.bytes)?;
-                if span.source_offset.checked_add(src_span_bytes)? > src_buf.bytes
-                    || span.destination_offset.checked_add(dst_span_bytes)? > dst_buf.bytes
-                {
-                    return None;
-                }
-                if row_bytes > 0 {
-                    let span_bytes = span.bytes.checked_mul(span.rows)?;
-                    let src_ptr = src_buf.read_ptr().checked_add(span.source_offset)?;
-                    let dst_ptr = dst_buf.write_ptr().checked_add(span.destination_offset)?;
-                    let copy_op = CopyOp {
-                        src_device: src_buf.device,
-                        src_ptr,
-                        dst_device: dst_buf.device,
-                        dst_ptr,
-                        row_bytes,
-                        rows,
-                        src_pitch,
-                        dst_pitch,
-                    }
-                    .normalized();
-                    ops.push(copy_op);
-                    total_bytes = total_bytes.checked_add(span_bytes)?;
+                DstLease::WriteAlias(dst_lease) => {
+                    let pitched = validated.into_pitched(src_lease, dst_lease).ok()?;
+                    write_alias_ops.push((src.buffer.device, dst.buffer.device, pitched));
                 }
             }
+            total_bytes = total_bytes.checked_add(validated.payload_bytes)?;
         }
 
         Some(ResolvedCopyPlan {
             ops,
+            write_alias_ops,
             total_bytes,
             _leases: leases,
             _keepalives: keepalives,
@@ -652,43 +960,44 @@ mod tests {
         let plan = reg
             .resolve_spans(&[linear, pitched, packed_pitched])
             .expect("plan resolves");
-        // Native 2D pitched span emits 1 strided CopyOp (never unrolled per row), while a
-        // tightly-packed pitched span collapses automatically into 1 contiguous linear CopyOp.
+        // Native 2D pitched span emits 1 strided `Pitched` copy (never unrolled per row), while a
+        // tightly-packed pitched span collapses automatically into 1 contiguous linear `Pitched`.
         assert_eq!(plan.ops.len(), 3);
         assert_eq!(plan.total_bytes, 256 + 3 * 128 + 4 * 128);
+        assert_eq!((plan.ops[0].0, plan.ops[0].1), (DeviceId(0), DeviceId(1)));
+        assert_eq!(plan.ops[0].2.source.address(), 0x1000_0000 + 64);
+        // Must write through `write_ptr` alias, never hardware-RO `ptr`.
+        assert_eq!(plan.ops[0].2.destination.address(), 0x3000_0000 + 128);
         assert_eq!(
-            plan.ops[0],
-            CopyOp::linear(
-                DeviceId(0),
-                0x1000_0000 + 64,
-                DeviceId(1),
-                // Must write through `write_ptr` alias, never hardware-RO `ptr`.
-                0x3000_0000 + 128,
-                256,
-            )
+            (
+                plan.ops[0].2.width,
+                plan.ops[0].2.height,
+                plan.ops[0].2.depth
+            ),
+            (256, 1, 1)
         );
+        assert_eq!((plan.ops[1].0, plan.ops[1].1), (DeviceId(0), DeviceId(1)));
+        assert_eq!(plan.ops[1].2.source.address(), 0x1000_0000 + 512);
+        assert_eq!(plan.ops[1].2.destination.address(), 0x3000_0000 + 1024);
         assert_eq!(
-            plan.ops[1],
-            CopyOp {
-                src_device: DeviceId(0),
-                src_ptr: 0x1000_0000 + 512,
-                dst_device: DeviceId(1),
-                dst_ptr: 0x3000_0000 + 1024,
-                row_bytes: 128,
-                rows: 3,
-                src_pitch: 256,
-                dst_pitch: 512,
-            }
+            (
+                plan.ops[1].2.width,
+                plan.ops[1].2.height,
+                plan.ops[1].2.source_pitch,
+                plan.ops[1].2.destination_pitch,
+            ),
+            (128, 3, 256, 512)
         );
+        assert_eq!((plan.ops[2].0, plan.ops[2].1), (DeviceId(0), DeviceId(1)));
+        assert_eq!(plan.ops[2].2.source.address(), 0x1000_0000 + 2048);
+        assert_eq!(plan.ops[2].2.destination.address(), 0x3000_0000 + 4096);
         assert_eq!(
-            plan.ops[2],
-            CopyOp::linear(
-                DeviceId(0),
-                0x1000_0000 + 2048,
-                DeviceId(1),
-                0x3000_0000 + 4096,
-                512,
-            )
+            (
+                plan.ops[2].2.width,
+                plan.ops[2].2.height,
+                plan.ops[2].2.depth
+            ),
+            (512, 1, 1)
         );
 
         // Overlapping pitch (`src_pitch < bytes`) forces clean `None` fallback.
@@ -809,16 +1118,11 @@ mod tests {
         let plan = reg
             .resolve_spans(&[span])
             .expect("writable destination alias must remain selected");
-        assert_eq!(
-            plan.ops,
-            vec![CopyOp::linear(
-                DeviceId(0),
-                0x1000_0000 + 64,
-                DeviceId(1),
-                0x3000_0000 + 128,
-                256,
-            )]
-        );
+        assert_eq!(plan.ops.len(), 1);
+        assert_eq!((plan.ops[0].0, plan.ops[0].1), (DeviceId(0), DeviceId(1)));
+        assert_eq!(plan.ops[0].2.source.address(), 0x1000_0000 + 64);
+        assert_eq!(plan.ops[0].2.destination.address(), 0x3000_0000 + 128);
+        assert_eq!((plan.ops[0].2.width, plan.ops[0].2.height), (256, 1));
 
         // Unregister all entries; the plan must keep both source and writable-destination
         // keepalives pinned until `plan` drops, while the unselected RO registration drops at once.
@@ -1020,13 +1324,13 @@ mod tests {
                                 std::thread::yield_now();
                             }
                         } else if let Some(pinned) = reg.get(k_src, gpu0) {
-                            if let Some(seg) = pinned._keepalive.downcast_ref::<MockSegment>()
+                            if let Some(seg) = pinned.keepalive_ref().downcast_ref::<MockSegment>()
                                 && seg.unmapped.load(Ordering::Acquire)
                             {
                                 race_violations.fetch_add(1, Ordering::Relaxed);
                             }
                             std::thread::yield_now();
-                            if let Some(seg) = pinned._keepalive.downcast_ref::<MockSegment>()
+                            if let Some(seg) = pinned.keepalive_ref().downcast_ref::<MockSegment>()
                                 && seg.unmapped.load(Ordering::Acquire)
                             {
                                 race_violations.fetch_add(1, Ordering::Relaxed);

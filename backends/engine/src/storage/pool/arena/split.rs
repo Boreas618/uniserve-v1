@@ -31,7 +31,6 @@ pub(super) struct SegmentTarget {
     pub(super) peers: Vec<DeviceId>,
     pub(super) parts: Vec<SegmentPart>,
     pub(super) storage: Arc<Storage>,
-    pub(super) dual: bool,
 }
 
 impl SegmentTarget {
@@ -44,7 +43,6 @@ impl SegmentTarget {
             parts: &self.parts,
             access: &self.peers,
             spares: &[],
-            dual: self.dual,
         }
     }
 }
@@ -459,7 +457,6 @@ pub(crate) struct StepGrowHandle {
     state: Arc<StepChunkState>,
     extent: Extent,
     own_epoch: u64,
-    dual_storage: bool,
 }
 
 impl StepGrowHandle {
@@ -467,7 +464,7 @@ impl StepGrowHandle {
         storage: Option<Arc<Storage>>,
         (part_start, step_va_start, chunk_lengths): (usize, u64, Arc<[u64]>),
         (state, extent): (Arc<StepChunkState>, Extent),
-        (own_epoch, dual_storage): (u64, bool),
+        own_epoch: u64,
     ) -> Self {
         Self {
             storage,
@@ -477,7 +474,6 @@ impl StepGrowHandle {
             state,
             extent,
             own_epoch,
-            dual_storage,
         }
     }
 
@@ -548,15 +544,7 @@ impl StepGrowHandle {
                 if !storage.segment_mapped(part_idx)? {
                     let length_usize = usize::try_from(length)
                         .map_err(|_| Error::Invalid("step-page chunk exceeds usize".into()))?;
-                    if self.dual_storage {
-                        storage.create_segment_local_pooled(
-                            part_idx,
-                            self.own_epoch,
-                            length_usize,
-                        )?;
-                    } else {
-                        storage.create_segment(part_idx)?;
-                    }
+                    storage.create_segment_local_pooled(part_idx, self.own_epoch, length_usize)?;
                 }
                 if let Some(stream) = stream {
                     let range = storage.lease().slice(offset, length)?;
@@ -839,7 +827,6 @@ pub(super) fn split(
     owner: &dyn ExclusiveStorage,
 ) -> Result<Split> {
     let count = parts.len();
-    let dual_storage = protection.mode == WriteProtection::Always;
     let region_bytes: u64 = parts
         .iter()
         .map(|part| u64::from(part.segment.units) * unit_bytes)
@@ -956,7 +943,6 @@ pub(super) fn split(
         parts: &segment_parts,
         access: peers,
         spares: &spares,
-        dual: dual_storage,
     };
     // Request exact reclaim for all physical allocations `Arena::open` is about to make across
     // EVERY write-protection mode (`Off`, `Trial`, `Always`): own-epoch retained parts (such as
@@ -1111,13 +1097,9 @@ pub(super) fn split(
             mut_va_start: region_bytes + guard_bytes,
             meta: HashMap::new(),
             next_handle_id: 1,
-            ro_runs: Vec::new(),
-            rw_runs: Vec::new(),
-            ro_table_segments: Vec::new(),
-            rw_table_segments: Vec::new(),
             rw_warm_segments,
             rw_demand_segments: 0,
-            last_detach: None,
+            pre_detach: None,
             vmm_in_flight: false,
         };
         for (i, &seg) in all_ro_segments.iter().enumerate().take(ro_held as usize) {
@@ -1150,7 +1132,6 @@ pub(super) fn split(
             });
             let _ = shell.pool.next();
         }
-        shell.sync_views(&all_ro_segments, epoch);
         Some(shell)
     } else {
         None
@@ -1198,7 +1179,6 @@ pub(super) fn split(
         released_from,
         parts: segment_parts,
         spares,
-        dual_storage,
         dual,
     };
     Ok((

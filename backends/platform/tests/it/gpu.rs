@@ -9,10 +9,10 @@ use std::thread;
 use platform::nccl::{Communicator, Fill, ReduceOp, Reservation, SymmetricHeap, UniqueId};
 use platform::{
     Capture, CaptureMode, CaptureStatus, Cluster, CopyBatch, CudaEvent, Device, DeviceAllocation,
-    DeviceAttribute, DeviceId, DeviceRange, Error, Event, EventFlags, FunctionAttribute,
-    HandleType, LaunchConfig, Lease, Lender, Library, Nvml, PeerMapping, PhysicalAllocation,
-    PinnedBuffer, Pitched, PitchedBatch, Point, PrimaryContext, Protection, SegmentedMapping,
-    ShareableHandle, Stream, WaitValue, fence, reclaim, resume,
+    DeviceAttribute, DeviceId, DeviceRange, DualMapping, Error, Event, EventFlags,
+    FunctionAttribute, HandleType, LaunchConfig, Lease, Lender, Library, Nvml, PeerMapping,
+    PhysicalAllocation, PinnedBuffer, Pitched, PitchedBatch, Point, PrimaryContext, Protection,
+    SegmentKind, ShareableHandle, Stream, WaitValue, fence, reclaim, resume,
 };
 
 use crate::{Kept, at, locked};
@@ -845,19 +845,26 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
     let granularity = PhysicalAllocation::granularity(DEVICE).unwrap();
-    let mut segmented =
-        SegmentedMapping::reserve(DEVICE, &[granularity, 4 * granularity], &[]).unwrap();
-    let _first = segmented.create(0).unwrap();
+    let mut segmented = DualMapping::reserve(
+        DEVICE,
+        &[
+            (granularity, SegmentKind::ReadWrite),
+            (4 * granularity, SegmentKind::ReadWrite),
+        ],
+        &[],
+    )
+    .unwrap();
+    let _first = segmented.create_segment(0).unwrap();
 
-    assert!(segmented.create_within(1, 5 * granularity).is_err());
-    assert!(segmented.create_within(1, granularity + 1).is_err());
-    assert!(segmented.create_within(1, 0).is_err());
+    assert!(segmented.create_segment_within(1, 5 * granularity).is_err());
+    assert!(segmented.create_segment_within(1, granularity + 1).is_err());
+    assert!(segmented.create_segment_within(1, 0).is_err());
     assert!(!segmented.is_mapped(1));
 
     // One granularity mapped: written there and read back, the segment before untouched.
-    segmented.create_within(1, granularity).unwrap();
+    segmented.create_segment_within(1, granularity).unwrap();
     assert!(segmented.is_mapped(1));
-    assert!(segmented.create_within(1, granularity).is_err());
+    assert!(segmented.create_segment_within(1, granularity).is_err());
     let host = PinnedBuffer::new(DEVICE, 8).unwrap();
     // SAFETY: both fills lie in mapped segments, and the copies read 8 mapped bytes into the
     // pinned buffer, which outlives the stream's synchronization.
@@ -892,9 +899,9 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
     assert_eq!(read(&host), [3; 8]);
 
     // Released and created again at three granularities, whose last bytes the device reaches.
-    segmented.release(1).unwrap();
+    segmented.release_segment(1).unwrap();
     assert!(!segmented.is_mapped(1));
-    segmented.create_within(1, 3 * granularity).unwrap();
+    segmented.create_segment_within(1, 3 * granularity).unwrap();
     // SAFETY: the fill and the copy lie in the three granularities just mapped.
     let last = unsafe { at(&segmented, 4 * granularity - 8, 8) };
     // SAFETY: as above, and the pinned buffer holds the 8 bytes the copy writes.
@@ -906,7 +913,7 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
     }
     stream.synchronize().unwrap();
     assert_eq!(read(&host), [5; 8]);
-    segmented.release(1).unwrap();
+    segmented.release_segment(1).unwrap();
 }
 
 /// Rows of a pitched fill may each lie in a mapped segment while the range
@@ -920,12 +927,13 @@ fn a_pitched_fill_across_a_released_segment_is_refused() {
     let stream = Stream::with_least_priority(DEVICE).unwrap();
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
     // Two columns of two segments each, column-major.
-    let mut segmented = SegmentedMapping::reserve(DEVICE, &[granularity; 4], &[]).unwrap();
+    let mut segmented =
+        DualMapping::reserve(DEVICE, &[(granularity, SegmentKind::ReadWrite); 4], &[]).unwrap();
     let _descriptors: Vec<_> = (0..4)
-        .map(|index| segmented.create(index).unwrap())
+        .map(|index| segmented.create_segment(index).unwrap())
         .collect();
-    segmented.release(1).unwrap();
-    segmented.release(3).unwrap();
+    segmented.release_segment(1).unwrap();
+    segmented.release_segment(3).unwrap();
     let pitch = 2 * granularity;
     // SAFETY: each row lies inside a mapped segment.
     let spanning = unsafe {
@@ -1063,12 +1071,13 @@ fn a_pitched_copy_across_a_released_segment_is_refused() {
     let stream = Stream::with_least_priority(DEVICE).unwrap();
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
     // Two columns of two segments each, column-major.
-    let mut segmented = SegmentedMapping::reserve(DEVICE, &[granularity; 4], &[]).unwrap();
+    let mut segmented =
+        DualMapping::reserve(DEVICE, &[(granularity, SegmentKind::ReadWrite); 4], &[]).unwrap();
     let _descriptors: Vec<_> = (0..4)
-        .map(|index| segmented.create(index).unwrap())
+        .map(|index| segmented.create_segment(index).unwrap())
         .collect();
-    segmented.release(1).unwrap();
-    segmented.release(3).unwrap();
+    segmented.release_segment(1).unwrap();
+    segmented.release_segment(3).unwrap();
     let pitch = 2 * granularity;
     let width = granularity / 2;
     let target = DeviceAllocation::linear(DEVICE, 2 * width).unwrap();
@@ -1158,7 +1167,8 @@ fn a_created_segment_is_counted_as_created_until_it_is_released() {
     let nvml = Nvml::init().unwrap();
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
     let bytes = (1_usize << 30).div_ceil(granularity) * granularity;
-    let mut segmented = SegmentedMapping::reserve(DEVICE, &[bytes], &[]).unwrap();
+    let mut segmented =
+        DualMapping::reserve(DEVICE, &[(bytes, SegmentKind::ReadWrite)], &[]).unwrap();
     // Both NVML readings are taken with every queued release made, so what
     // separates them is this test's own segment and not an earlier test's
     // storage still waiting for the reclaimer.
@@ -1171,7 +1181,7 @@ fn a_created_segment_is_counted_as_created_until_it_is_released() {
         Err(error) => panic!("{error}"),
     };
     let created_before = platform::created_bytes(DEVICE);
-    let _descriptor = segmented.create(0).unwrap();
+    let _descriptor = segmented.create_segment(0).unwrap();
     assert_eq!(
         platform::created_bytes(DEVICE),
         created_before + bytes as u64
@@ -1184,7 +1194,7 @@ fn a_created_segment_is_counted_as_created_until_it_is_released() {
     // What the process holds of its own leaves the created segment out.
     assert!(held - platform::created_bytes(DEVICE) < before + bytes as u64 / 2);
 
-    segmented.release(0).unwrap();
+    segmented.release_segment(0).unwrap();
     assert_eq!(platform::created_bytes(DEVICE), created_before);
     // `release` unmaps the segment at once but hands the creating handle to
     // the reclaimer, so the storage is freed when the queue has been made.
@@ -1268,10 +1278,11 @@ fn a_released_segment_is_mapped_again_at_its_address() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
-    let mut segmented = SegmentedMapping::reserve(DEVICE, &[granularity; 3], &[]).unwrap();
-    let address = segmented.address();
+    let mut segmented =
+        DualMapping::reserve(DEVICE, &[(granularity, SegmentKind::ReadWrite); 3], &[]).unwrap();
+    let address = segmented.kernel_address();
     let descriptors: Vec<_> = (0..3)
-        .map(|index| segmented.create(index).unwrap())
+        .map(|index| segmented.create_segment(index).unwrap())
         .collect();
     let host = PinnedBuffer::new(DEVICE, 3 * granularity).unwrap();
     // SAFETY: every range lies inside a mapped segment, which outlives the
@@ -1290,9 +1301,10 @@ fn a_released_segment_is_mapped_again_at_its_address() {
     stream.synchronize().unwrap();
 
     // Another mapping maps the same storage from the segments' descriptors.
-    let mut other = SegmentedMapping::reserve(DEVICE, &[granularity; 3], &[]).unwrap();
+    let mut other =
+        DualMapping::reserve(DEVICE, &[(granularity, SegmentKind::ReadWrite); 3], &[]).unwrap();
     for (index, descriptor) in descriptors.iter().enumerate() {
-        other.import(index, descriptor).unwrap();
+        other.import_segments(&[(index, descriptor)]).unwrap();
     }
     // SAFETY: as above.
     unsafe {
@@ -1316,12 +1328,12 @@ fn a_released_segment_is_mapped_again_at_its_address() {
 
     // The last segment leaves both mappings; a new one takes its place at
     // the same addresses, and the others keep their bytes.
-    segmented.release(2).unwrap();
-    other.release(2).unwrap();
+    segmented.release_segment(2).unwrap();
+    other.release_segment(2).unwrap();
     assert!(!segmented.is_mapped(2) && segmented.is_mapped(1));
     drop(descriptors);
-    let _fresh = segmented.create(2).unwrap();
-    assert_eq!(segmented.address(), address);
+    let _fresh = segmented.create_segment(2).unwrap();
+    assert_eq!(segmented.kernel_address(), address);
     // SAFETY: as above.
     unsafe {
         platform::fill_u8(&at(&segmented, 2 * granularity, granularity), 9, &stream)
@@ -1352,18 +1364,26 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
     let _driver = exclusive_driver();
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
     let bytes = 2 * granularity;
-    let mut active = SegmentedMapping::reserve(DEVICE, &[bytes], &[]).unwrap();
-    let original = active.create(0).unwrap();
+    let mut active =
+        DualMapping::reserve(DEVICE, &[(granularity, SegmentKind::ReadWrite); 2], &[]).unwrap();
+    let original0 = active.create_segment(0).unwrap();
+    let original1 = active.create_segment(1).unwrap();
     let creator = active.allocation(0).unwrap();
     let fabric = active.fabric_handle(0);
-    let mut shared = SegmentedMapping::reserve(DEVICE, &[bytes], &[]).unwrap();
-    shared.import(0, &original).unwrap();
-    let mut source = SegmentedMapping::reserve(DEVICE, &[granularity; 2], &[]).unwrap();
-    let descriptors: Vec<_> = (0..2).map(|index| source.create(index).unwrap()).collect();
+    let mut shared =
+        DualMapping::reserve(DEVICE, &[(granularity, SegmentKind::ReadWrite); 2], &[]).unwrap();
+    shared
+        .import_segments(&[(0, &original0), (1, &original1)])
+        .unwrap();
+    let mut source =
+        DualMapping::reserve(DEVICE, &[(granularity, SegmentKind::ReadWrite); 2], &[]).unwrap();
+    let descriptors: Vec<_> = (0..2)
+        .map(|index| source.create_segment(index).unwrap())
+        .collect();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
     let host = PinnedBuffer::new(DEVICE, bytes).unwrap();
     // SAFETY: every fill lies in a live allocation; synchronization precedes
-    // capture and the change of access rights.
+    // capture and the remapping.
     unsafe {
         platform::fill_u8(&at(&active, 0, bytes), 7, &stream)
             .map(drop)
@@ -1376,8 +1396,6 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
             .unwrap();
     }
     stream.synchronize().unwrap();
-    let quiet = platform::quiesce(DEVICE).unwrap();
-    source.protect(&quiet, Protection::ReadOnly).unwrap();
     let capture = Capture::begin(&stream, CaptureMode::Relaxed).unwrap();
     let mut kept = Kept::default();
     // SAFETY: the copy borrows allocations that outlive the executable.
@@ -1391,16 +1409,9 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![7; bytes]);
 
-    let quiet = platform::quiesce(DEVICE).unwrap();
+    active.release_segments(&[0, 1]).unwrap();
     active
-        .remap(
-            &quiet,
-            &descriptors
-                .iter()
-                .map(|descriptor| (granularity, descriptor))
-                .collect::<Vec<_>>(),
-            Protection::ReadOnly,
-        )
+        .import_segments(&[(0, &descriptors[0]), (1, &descriptors[1])])
         .unwrap();
     read_back.launch(&stream).unwrap();
     stream.synchronize().unwrap();
@@ -1422,15 +1433,19 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
     // after its original virtual reservation points at different weights.
     if let Some(handle) = fabric {
         let imported =
-            PeerMapping::import(DEVICE, &ShareableHandle::Fabric(handle), bytes).unwrap();
+            PeerMapping::import(DEVICE, &ShareableHandle::Fabric(handle), granularity).unwrap();
         // SAFETY: both allocations stay alive until the copy completes.
         unsafe {
-            platform::copy(&locked(&host, 0, bytes), &at(&imported, 0, bytes), &stream)
-                .map(drop)
-                .unwrap()
+            platform::copy(
+                &locked(&host, 0, granularity),
+                &at(&imported, 0, granularity),
+                &stream,
+            )
+            .map(drop)
+            .unwrap()
         };
         stream.synchronize().unwrap();
-        assert_eq!(read(&host), vec![7; bytes]);
+        assert_eq!(&read(&host)[..granularity], vec![7; granularity]);
     }
     drop(creator);
 }

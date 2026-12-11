@@ -786,7 +786,10 @@ impl KvStorage {
 
     /// Where the Storage Server retains every currently held unit of `subregion`, for copies
     /// between processes (`Immutable` -> `kv_ro`, `Mutable` -> `kv_rw`, `Main` -> single arena).
-    pub(crate) fn plane_runs_of(&self, subregion: ArenaSubregion) -> &[CachePlaneRun] {
+    pub(crate) fn plane_runs_of(
+        &self,
+        subregion: ArenaSubregion,
+    ) -> std::borrow::Cow<'_, [CachePlaneRun]> {
         self.arena.runs_of(subregion)
     }
 

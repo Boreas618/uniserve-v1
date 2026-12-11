@@ -66,7 +66,7 @@ fn allocate_gpu_batch(
 }
 
 /// Attempts to derive all `tensors` from `spans` directly inside this resident `hlse engine` host via
-/// `DeviceRuntime::copy_engine().submit_ops(..., CopyPriority::Background)`, skipping the Transfer
+/// `DeviceRuntime::copy_engine().submit(..., CopyPriority::Background)`, skipping the Transfer
 /// Server entirely.
 ///
 /// Returns:
@@ -135,20 +135,25 @@ pub(super) fn try_derive_local_copy(
 
     // Resolve every needed source either from the host's `DeviceBufferRegistry` (zero import) or
     // by importing its retained `OwnedFd` read-only on `src_device` for the duration of the copy.
+    enum DeriveSource {
+        Pinned(crate::storage::pool::local_copy::PinnedDeviceBuffer),
+        Imported {
+            device: platform::DeviceId,
+            storage_idx: usize,
+            offset: u64,
+            bytes: u64,
+        },
+    }
+
     let registry = store.client().device_buffers();
-    let mut live_sources: HashMap<(Key, Gpu), (platform::DeviceId, u64, u64)> =
+    let mut live_sources: HashMap<(Key, Gpu), DeriveSource> =
         HashMap::with_capacity(needed_sources.len());
-    let mut live_keepalives: Vec<crate::storage::pool::local_copy::PinnedDeviceBuffer> = Vec::new();
     let mut imported_source_storages: HashMap<usize, Arc<crate::storage::allocation::Storage>> =
         HashMap::new();
 
     for (src_key, src_gpu) in needed_sources {
         if let Some(live) = registry.get(src_key, src_gpu) {
-            live_sources.insert(
-                (src_key, src_gpu),
-                (live.device, live.read_ptr(), live.bytes),
-            );
-            live_keepalives.push(live);
+            live_sources.insert((src_key, src_gpu), DeriveSource::Pinned(live));
             continue;
         }
         let Some(&(storage_idx, offset, bytes)) = sources.tensors.get(&(src_key, src_gpu)) else {
@@ -157,24 +162,27 @@ pub(super) fn try_derive_local_copy(
         let &src_device = gpu_to_device
             .get(&src_gpu)
             .ok_or_else(|| Error::Invariant("verified source GPU missing from map".into()))?;
-        let storage = match imported_source_storages.get(&storage_idx) {
-            Some(existing) => Arc::clone(existing),
-            None => {
-                let (_, record, descriptor) = &sources.storages[storage_idx];
-                let mapped = crate::storage::allocation::Storage::map_device(
-                    descriptor,
-                    record.bytes as usize,
-                    src_device,
-                    &[],
-                    platform::Protection::ReadOnly,
-                )?;
-                imported_source_storages.insert(storage_idx, Arc::clone(&mapped));
-                mapped
-            }
-        };
+        if let std::collections::hash_map::Entry::Vacant(slot) =
+            imported_source_storages.entry(storage_idx)
+        {
+            let (_, record, descriptor) = &sources.storages[storage_idx];
+            let mapped = crate::storage::allocation::Storage::map_device(
+                descriptor,
+                record.bytes as usize,
+                src_device,
+                &[],
+                platform::Protection::ReadOnly,
+            )?;
+            slot.insert(mapped);
+        }
         live_sources.insert(
             (src_key, src_gpu),
-            (src_device, storage.address().saturating_add(offset), bytes),
+            DeriveSource::Imported {
+                device: src_device,
+                storage_idx,
+                offset,
+                bytes,
+            },
         );
     }
 
@@ -251,10 +259,13 @@ pub(super) fn try_derive_local_copy(
     }
 
     let mut unpublished = UnpublishedStorages::new(store, allocated_ids_so_far, None);
-    let mut dst_mappings: Vec<Option<Arc<crate::storage::allocation::Storage>>> =
-        vec![None; tensors.len()];
-    let mut dst_addrs: Vec<(platform::DeviceId, u64, u64)> =
-        vec![(platform::DeviceId(0), 0, 0); tensors.len()];
+    let mut dst_mappings: Vec<
+        Option<(
+            platform::DeviceId,
+            Arc<crate::storage::allocation::Storage>,
+            u64,
+        )>,
+    > = vec![None; tensors.len()];
 
     let copy_outcome: Result<usize> = (|| {
         for (tensor_idx, device, _, record, descriptor) in &all_allocated {
@@ -265,11 +276,11 @@ pub(super) fn try_derive_local_copy(
                 &[],
                 platform::Protection::ReadWrite,
             )?;
-            dst_addrs[*tensor_idx] = (*device, mapped.address(), tensors[*tensor_idx].1.bytes);
-            dst_mappings[*tensor_idx] = Some(mapped);
+            dst_mappings[*tensor_idx] = Some((*device, mapped, tensors[*tensor_idx].1.bytes));
         }
 
-        let mut ops: Vec<platform::runtime::CopyOp> = Vec::with_capacity(spans.len());
+        let mut ops: Vec<(platform::DeviceId, platform::DeviceId, platform::Pitched)> =
+            Vec::with_capacity(spans.len());
         for span in spans {
             let (
                 Region::Tensor {
@@ -284,107 +295,70 @@ pub(super) fn try_derive_local_copy(
             else {
                 return Err(Error::Invariant("verified device span changed kind".into()));
             };
-            let &(src_device, src_base, src_len) = live_sources
+            let src = live_sources
                 .get(&(*src_key, *src_gpu))
                 .ok_or_else(|| Error::Invariant("verified source tensor missing".into()))?;
             let &(dst_idx, _, _) = dst_index
                 .get(&(*dst_key, *dst_gpu))
                 .ok_or_else(|| Error::Invariant("verified target tensor missing".into()))?;
-            let (dst_device, dst_base, dst_len) = dst_addrs[dst_idx];
-            let row_bytes = usize::try_from(span.bytes)
-                .map_err(|_| Error::Invalid("derive copy span exceeds address space".into()))?;
-            if row_bytes == 0 {
+            let (dst_device, dst_storage, dst_len) = dst_mappings[dst_idx]
+                .as_ref()
+                .ok_or_else(|| Error::Invariant("verified target mapping missing".into()))?;
+            let (src_device, src_len) = match src {
+                DeriveSource::Pinned(pinned) => (pinned.device, pinned.bytes),
+                DeriveSource::Imported { device, bytes, .. } => (*device, *bytes),
+            };
+            let Some(validated) =
+                crate::storage::pool::local_copy::validate_span_bounds(span, src_len, *dst_len)?
+            else {
                 continue;
-            }
-            if span.rows == 0 {
-                let src_end = span
-                    .source_offset
-                    .checked_add(span.bytes)
-                    .ok_or_else(|| Error::Invalid("derive source offset overflow".into()))?;
-                let dst_end = span
-                    .destination_offset
-                    .checked_add(span.bytes)
-                    .ok_or_else(|| Error::Invalid("derive destination offset overflow".into()))?;
-                if src_end > src_len || dst_end > dst_len {
-                    return Err(Error::Invalid(format!(
-                        "derive span out of bounds (src {src_end}/{src_len}, dst {dst_end}/{dst_len})"
-                    )));
+            };
+            let src_lease = match src {
+                DeriveSource::Pinned(pinned) => {
+                    pinned.slice_lease(span.source_offset, validated.src_extent)?
                 }
-                ops.push(platform::runtime::CopyOp::linear(
-                    src_device,
-                    src_base + span.source_offset,
-                    dst_device,
-                    dst_base + span.destination_offset,
-                    row_bytes,
-                ));
-            } else {
-                let rows = usize::try_from(span.rows).map_err(|_| {
-                    Error::Invalid("derive pitched rows exceed address space".into())
-                })?;
-                let src_pitch = usize::try_from(span.source_pitch).map_err(|_| {
-                    Error::Invalid("derive pitched source_pitch exceeds address space".into())
-                })?;
-                let dst_pitch = usize::try_from(span.destination_pitch).map_err(|_| {
-                    Error::Invalid("derive pitched destination_pitch exceeds address space".into())
-                })?;
-                if rows > 1 && (src_pitch < row_bytes || dst_pitch < row_bytes) {
-                    return Err(Error::Invalid(format!(
-                        "derive pitched row_bytes {row_bytes} exceeds pitches (src {src_pitch}, dst {dst_pitch})"
-                    )));
+                DeriveSource::Imported {
+                    storage_idx,
+                    offset,
+                    ..
+                } => {
+                    let storage = imported_source_storages.get(storage_idx).ok_or_else(|| {
+                        Error::Invariant("verified imported storage missing".into())
+                    })?;
+                    let start = offset
+                        .checked_add(span.source_offset)
+                        .ok_or_else(|| Error::Invalid("derive source offset overflow".into()))?;
+                    storage.lease().slice(start, validated.src_extent)?
                 }
-                let last_row = span.rows - 1;
-                let src_span = last_row
-                    .checked_mul(span.source_pitch)
-                    .and_then(|v| v.checked_add(span.bytes))
-                    .and_then(|v| span.source_offset.checked_add(v))
-                    .ok_or_else(|| Error::Invalid("derive pitched source overflow".into()))?;
-                let dst_span = last_row
-                    .checked_mul(span.destination_pitch)
-                    .and_then(|v| v.checked_add(span.bytes))
-                    .and_then(|v| span.destination_offset.checked_add(v))
-                    .ok_or_else(|| Error::Invalid("derive pitched destination overflow".into()))?;
-                if src_span > src_len || dst_span > dst_len {
-                    return Err(Error::Invalid(format!(
-                        "derive pitched span out of bounds (src {src_span}/{src_len}, dst {dst_span}/{dst_len})"
-                    )));
-                }
-                // Submit one native 2D strided CopyOp (executed via `cuMemcpy3DBatchAsync_v2` or
-                // `cuMemcpy3DPeerAsync`) instead of unrolling thousands of per-row 1D copies,
-                // collapsing tightly packed spans to a single 1D linear copy.
-                let src_ptr = src_base + span.source_offset;
-                let dst_ptr = dst_base + span.destination_offset;
-                let copy_op = platform::runtime::CopyOp {
-                    src_device,
-                    src_ptr,
-                    dst_device,
-                    dst_ptr,
-                    row_bytes,
-                    rows,
-                    src_pitch,
-                    dst_pitch,
-                }
-                .normalized();
-                ops.push(copy_op);
-            }
+            };
+            let dst_lease = dst_storage
+                .lease()
+                .slice(span.destination_offset, validated.dst_extent)?;
+            ops.push((
+                src_device,
+                *dst_device,
+                validated.into_pitched(src_lease, dst_lease)?,
+            ));
         }
 
         let op_count = ops.len();
-        // SAFETY: `live_keepalives`, `imported_source_storages`, and `dst_mappings` keep every
-        // source and destination mapping alive across `submit_ops` and `ticket.wait()`, and every
-        // span offset/length was bounds-checked above.
-        let ticket = unsafe {
-            runtime
-                .copy_engine()
-                .submit_ops(&ops, platform::runtime::CopyPriority::Background)
-        }?;
+        let ticket = runtime
+            .copy_engine()
+            .submit(&ops, platform::runtime::CopyPriority::Background)?;
+        // Drop local `Pitched` lease clones before waiting so `CopyTicket::wait()` releases the
+        // sole remaining `Arc<Storage>` references prior to synchronous `release_mapping()`.
+        drop(ops);
         ticket.wait()?;
         Ok(op_count)
     })();
 
+    // Drop `live_sources` before releasing `imported_source_storages` and `dst_mappings` so every
+    // temporary `Storage` has unique ownership for synchronous `release_mapping()`.
+    drop(live_sources);
     // Synchronously release every writable target mapping and temporary source mapping BEFORE
     // publishing read-only tensors via `Request::Put`.
     let mut unmap_result: Result<()> = Ok(());
-    for mapping in dst_mappings.into_iter().flatten() {
+    for (_, mapping, _) in dst_mappings.into_iter().flatten() {
         if let Err(error) = mapping.release_mapping()
             && unmap_result.is_ok()
         {
@@ -398,7 +372,6 @@ pub(super) fn try_derive_local_copy(
             unmap_result = Err(error);
         }
     }
-    drop(live_keepalives);
     let submitted_ops = copy_outcome?;
     unmap_result?;
 
