@@ -635,6 +635,58 @@ impl Wal {
         }) && matches!(guard.request, Some(Request::Generation(_)))
     }
 
+    /// Pre-stages the single chosen `decode` destination on `wal_id` BEFORE `EngineOp::SetTransfer`
+    /// is sent so an `Event::End(Migratable(Handoff))` racing ahead of `EngineReply::Operated`
+    /// reads `guard.decode == Some(dest)` instead of re-routing. Leaves `generation.transfer` and
+    /// `evaluated_epoch` untouched until [`Self::confirm_transfer_if_placed`] runs.
+    pub(crate) fn stage_decode_if_placed(
+        &self,
+        wal_id: RequestId,
+        hold: &Arc<RequestHold>,
+        engine_request: RequestId,
+        dest: (u32, u32),
+    ) -> bool {
+        let Some(entry) = ({
+            let state = self.lock();
+            state.entries.get(&wal_id).cloned()
+        }) else {
+            return false;
+        };
+        let mut guard = lock_entry(&entry);
+        let matches_placement = guard.placement.as_ref().is_some_and(|placement| {
+            Arc::ptr_eq(&placement.hold, hold) && placement.engine_request == engine_request
+        });
+        if !matches_placement || !matches!(guard.request, Some(Request::Generation(_))) {
+            return false;
+        }
+        guard.decode = Some(dest);
+        true
+    }
+
+    /// Reverts a pre-staged `decode` destination when `EngineOp::SetTransfer` fails on the source
+    /// engine, only if `wal_id` still sits at `(hold, engine_request)` with `guard.decode == Some(dest)`.
+    pub(crate) fn revert_staged_decode_if_placed(
+        &self,
+        wal_id: RequestId,
+        hold: &Arc<RequestHold>,
+        engine_request: RequestId,
+        dest: (u32, u32),
+    ) {
+        let Some(entry) = ({
+            let state = self.lock();
+            state.entries.get(&wal_id).cloned()
+        }) else {
+            return;
+        };
+        let mut guard = lock_entry(&entry);
+        let matches_placement = guard.placement.as_ref().is_some_and(|placement| {
+            Arc::ptr_eq(&placement.hold, hold) && placement.engine_request == engine_request
+        });
+        if matches_placement && guard.decode == Some(dest) {
+            guard.decode = None;
+        }
+    }
+
     /// Commits `WalEntry.request.transfer`, the single chosen `decode` destination (when
     /// transferring), and `evaluated_epoch` AFTER the source engine has confirmed `SetTransfer`,
     /// ignoring entries that already migrated or ended while the RPC was in flight.
@@ -1139,23 +1191,40 @@ impl Migrator {
         let record = request.clone();
         let pre_wal_id = self.wal.as_deref().map(Wal::allocate_id);
         let expected_slot = scheduler.map(|sched| (self.replica, sched));
+        // Cancel-safe RAII guard: if `self.hold.submit(...).await` fails or the caller drops this
+        // future mid-await (disconnect/timeout), clear the provisional `CACHE_TIER_EXPECTED` keys
+        // immediately instead of leaking them into `CacheView` and engine `CacheMirror`s.
+        struct ExpectedGuard {
+            routes: Option<Arc<dyn Router>>,
+            wal_id: Option<RequestId>,
+        }
+        impl ExpectedGuard {
+            fn disarm(&mut self) {
+                self.routes = None;
+                self.wal_id = None;
+            }
+        }
+        impl Drop for ExpectedGuard {
+            fn drop(&mut self) {
+                if let (Some(routes), Some(wal_id)) = (self.routes.take(), self.wal_id.take()) {
+                    routes.clear_request(wal_id);
+                }
+            }
+        }
+        let mut expected_guard = ExpectedGuard {
+            routes: routes.clone(),
+            wal_id: pre_wal_id,
+        };
         if let (Some(routes), Some(wal_id), Some(slot)) = (&routes, pre_wal_id, expected_slot) {
             routes.expect_request(wal_id, slot, &record);
         }
-        let (stream, scheduler) = match self.hold.submit(request, scheduler).await {
-            Ok(pair) => pair,
-            Err(error) => {
-                if let (Some(routes), Some(wal_id)) = (&routes, pre_wal_id) {
-                    routes.clear_request(wal_id);
-                }
-                return Err(error);
-            }
-        };
+        let (stream, scheduler) = self.hold.submit(request, scheduler).await?;
         let wal_id = pre_wal_id.unwrap_or_else(|| stream.id());
         if let (Some(routes), Some(accepted)) = (&routes, scheduler) {
             let actual_slot = (self.replica, accepted);
             if expected_slot != Some(actual_slot) {
                 routes.expect_request(wal_id, actual_slot, &record);
+                expected_guard.wal_id = Some(wal_id);
             }
         }
         let placement = stream.engine_id().map(|engine_request| ActivePlacement {
@@ -1217,6 +1286,7 @@ impl Migrator {
             replay_buffer: self.replay_buffer.clone(),
             prefill_recorded: false,
         };
+        expected_guard.disarm();
         Ok((events, scheduler))
     }
 
@@ -2011,6 +2081,16 @@ impl RequestEvents {
                 return Err(failed(format!("the request could not migrate: {error}")));
             }
         };
+        if let (Some(routes), Some(target), Some(accepted)) = (
+            self.routes.as_ref().and_then(Weak::upgrade),
+            routed.as_ref(),
+            accepted_scheduler,
+        ) {
+            let actual_slot = (target.first.replica, accepted);
+            if expected_target != Some(actual_slot) {
+                routes.expect_request(self.wal_id, actual_slot, &record);
+            }
+        }
         // The continuation is submitted: the record, placement, decode target, stream and count
         // follow synchronously with zero post-submit `.await` points so `carry_out` / `migrate`
         // remains strictly cancel-safe against caller `recv()` timeouts or `select!` drops.
