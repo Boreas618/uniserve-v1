@@ -593,7 +593,7 @@ mod communicator_consensus_unit {
                             Ok::<usize, platform::Error>(host.rank())
                         };
                         let abort_comm = |_: usize| {};
-                        let req_reclaim = |_: usize, _: u64| Ok(true);
+                        let req_reclaim = |_: usize| Ok(true);
                         let flush = || {};
                         communicator_over_with(
                             &host,
@@ -642,7 +642,7 @@ mod communicator_consensus_unit {
                             Ok::<usize, platform::Error>(host.rank())
                         };
                         let abort_comm = |_: usize| {};
-                        let req_reclaim = |_: usize, _: u64| Ok(true);
+                        let req_reclaim = |_: usize| Ok(true);
                         let flush = || {};
                         communicator_over_with(
                             &host,
@@ -701,8 +701,7 @@ mod communicator_consensus_unit {
                         let abort_comm = |_: usize| {
                             aborted.fetch_add(1, Ordering::Relaxed);
                         };
-                        let req_reclaim =
-                            |_: usize, _: u64| anyhow::bail!("rank 2 reclaim channel broken");
+                        let req_reclaim = |_: usize| anyhow::bail!("rank 2 reclaim channel broken");
                         let flush = || {};
                         communicator_over_with(
                             &host,
@@ -735,6 +734,235 @@ mod communicator_consensus_unit {
                 assert!(err.contains("rank 2 reclaim channel broken"), "{err}");
             } else {
                 assert!(err.contains("peer GPU reclaim failed"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn communicator_over_with_retries_beyond_six_oom_steps_until_reclaim_satisfies_demand() {
+        const NEEDED_RECLAIMS: usize = 9;
+        let aborted = Arc::new(AtomicUsize::new(0));
+        let reclaim_attempts = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let non_oom_reclaims = Arc::new(AtomicUsize::new(0));
+        let members = HostGroup::local(4).unwrap();
+        let outcomes: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = members
+                .into_iter()
+                .map(|host| {
+                    let aborted = Arc::clone(&aborted);
+                    let reclaim_attempts = Arc::clone(&reclaim_attempts);
+                    let non_oom_reclaims = Arc::clone(&non_oom_reclaims);
+                    scope.spawn(move || {
+                        let collective = make_collective(4, host.rank());
+                        let reclaimed = AtomicUsize::new(0);
+                        let check_alive = || Ok(());
+                        let new_uid = || Ok(platform::UniqueId([5u8; 128]));
+                        let init_comm = |_: &[usize], _: usize, _: bool, _: &platform::UniqueId| {
+                            if host.rank() == 2
+                                && reclaimed.load(Ordering::Relaxed) < NEEDED_RECLAIMS
+                            {
+                                Err(platform::Error::Driver {
+                                    call: "ncclCommInitRank",
+                                    code: 2,
+                                    name: "CUDA_ERROR_OUT_OF_MEMORY",
+                                    message: "simulated nccl oom",
+                                })
+                            } else {
+                                Ok::<usize, platform::Error>(host.rank())
+                            }
+                        };
+                        let abort_comm = |_: usize| {
+                            aborted.fetch_add(1, Ordering::Relaxed);
+                        };
+                        let req_reclaim = |attempt: usize| {
+                            if host.rank() == 2 {
+                                reclaim_attempts.lock().unwrap().push(attempt);
+                                reclaimed.fetch_add(1, Ordering::Relaxed);
+                                Ok(true)
+                            } else {
+                                non_oom_reclaims.fetch_add(1, Ordering::Relaxed);
+                                Ok(false)
+                            }
+                        };
+                        let flush = || {};
+                        communicator_over_with(
+                            &host,
+                            &collective,
+                            true,
+                            [4u8; 16],
+                            CommunicatorOps {
+                                check_alive: &check_alive,
+                                new_unique_id: &new_uid,
+                                init_comm: &init_comm,
+                                abort_comm: &abort_comm,
+                                request_reclaim: &req_reclaim,
+                                flush_reclaim: &flush,
+                            },
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (rank, outcome) in outcomes.into_iter().enumerate() {
+            let (comm, all_local, size, member) = outcome
+                .expect("progress-driven reclaim must converge past 6 attempts")
+                .expect("member rank receives communicator");
+            assert_eq!((comm, all_local, size, member), (rank, true, 4, rank));
+        }
+        assert_eq!(
+            *reclaim_attempts.lock().unwrap(),
+            (1..=NEEDED_RECLAIMS).collect::<Vec<_>>(),
+            "only the OOMing rank reclaims, once per attempt until satisfied"
+        );
+        assert_eq!(non_oom_reclaims.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            aborted.load(Ordering::Relaxed),
+            3 * NEEDED_RECLAIMS,
+            "all 3 non-OOM peers must abort partial communicators before each retry"
+        );
+    }
+
+    #[test]
+    fn communicator_over_with_stops_immediately_across_all_ranks_when_reclaim_exhausted() {
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let members = HostGroup::local(4).unwrap();
+        let outcomes: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = members
+                .into_iter()
+                .map(|host| {
+                    let init_calls = Arc::clone(&init_calls);
+                    scope.spawn(move || {
+                        let collective = make_collective(4, host.rank());
+                        let check_alive = || Ok(());
+                        let new_uid = || Ok(platform::UniqueId([6u8; 128]));
+                        let init_comm = |_: &[usize], _: usize, _: bool, _: &platform::UniqueId| {
+                            if host.rank() == 1 {
+                                init_calls.fetch_add(1, Ordering::Relaxed);
+                                Err(platform::Error::Driver {
+                                    call: "ncclCommInitRank",
+                                    code: 2,
+                                    name: "CUDA_ERROR_OUT_OF_MEMORY",
+                                    message: "simulated persistent nccl oom",
+                                })
+                            } else {
+                                Ok::<usize, platform::Error>(host.rank())
+                            }
+                        };
+                        let abort_comm = |_: usize| {};
+                        // Attempt 1 frees one quantum (`Ok(true)`); attempt 2 finds no remaining
+                        // reclaimable memory (`Ok(false)`), terminating immediately across all ranks.
+                        let req_reclaim = |attempt: usize| Ok(attempt == 1);
+                        let flush = || {};
+                        communicator_over_with(
+                            &host,
+                            &collective,
+                            true,
+                            [5u8; 16],
+                            CommunicatorOps {
+                                check_alive: &check_alive,
+                                new_unique_id: &new_uid,
+                                init_comm: &init_comm,
+                                abort_comm: &abort_comm,
+                                request_reclaim: &req_reclaim,
+                                flush_reclaim: &flush,
+                            },
+                        )
+                        .map_err(|err| format!("{err:#}"))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(
+            init_calls.load(Ordering::Relaxed),
+            2,
+            "loop must stop immediately after attempt 2 reports zero remaining reclaimable memory"
+        );
+        for (rank, outcome) in outcomes.into_iter().enumerate() {
+            let err = outcome.expect_err("all ranks must abort cleanly on exhausted reclaim");
+            if rank == 1 {
+                assert!(
+                    err.contains("joining a communicator after reclaim exhausted"),
+                    "{err}"
+                );
+                assert!(err.contains("CUDA_ERROR_OUT_OF_MEMORY"), "{err}");
+            } else {
+                assert!(
+                    err.contains("peer GPU reclaim failed or exhausted after OOM"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn communicator_over_with_aborts_all_ranks_when_liveness_fails_before_retry() {
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let members = HostGroup::local(4).unwrap();
+        let outcomes: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = members
+                .into_iter()
+                .map(|host| {
+                    let init_calls = Arc::clone(&init_calls);
+                    scope.spawn(move || {
+                        let collective = make_collective(4, host.rank());
+                        let checks = AtomicUsize::new(0);
+                        let check_alive = || {
+                            let n = checks.fetch_add(1, Ordering::Relaxed);
+                            if host.rank() == 3 && n >= 1 {
+                                anyhow::bail!("rank 3 cancelled during OOM retry");
+                            }
+                            Ok(())
+                        };
+                        let new_uid = || Ok(platform::UniqueId([8u8; 128]));
+                        let init_comm = |_: &[usize], _: usize, _: bool, _: &platform::UniqueId| {
+                            init_calls.fetch_add(1, Ordering::Relaxed);
+                            if host.rank() == 0 {
+                                Err(platform::Error::Driver {
+                                    call: "ncclCommInitRank",
+                                    code: 2,
+                                    name: "CUDA_ERROR_OUT_OF_MEMORY",
+                                    message: "simulated oom before cancel",
+                                })
+                            } else {
+                                Ok::<usize, platform::Error>(host.rank())
+                            }
+                        };
+                        let abort_comm = |_: usize| {};
+                        let req_reclaim = |_: usize| Ok(true);
+                        let flush = || {};
+                        communicator_over_with(
+                            &host,
+                            &collective,
+                            true,
+                            [6u8; 16],
+                            CommunicatorOps {
+                                check_alive: &check_alive,
+                                new_unique_id: &new_uid,
+                                init_comm: &init_comm,
+                                abort_comm: &abort_comm,
+                                request_reclaim: &req_reclaim,
+                                flush_reclaim: &flush,
+                            },
+                        )
+                        .map_err(|err| format!("{err:#}"))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(
+            init_calls.load(Ordering::Relaxed),
+            4,
+            "second init attempt must never start once rank 3 cancels between retries"
+        );
+        for (rank, outcome) in outcomes.into_iter().enumerate() {
+            let err = outcome.expect_err("all ranks must abort cleanly on retry cancellation");
+            if rank == 3 {
+                assert!(err.contains("rank 3 cancelled during OOM retry"), "{err}");
+            } else {
+                assert!(err.contains("peer rank(s) [3]"), "{err}");
             }
         }
     }

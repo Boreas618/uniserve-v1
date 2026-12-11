@@ -1878,6 +1878,26 @@ fn load_rank(
                 .finish()
                 .context("recording the sanitizer rank's own weights")?;
 
+            // Walk the sanitizer's replay buckets under a zero-GPU-allocation workspace-sizing
+            // context so `profiles` records exact native `hlse_plan` temporary workspaces
+            // (such as trtllm multi-CTA attention scratch) before `open_sanitizer_ranks` sizes the
+            // replay activation region.
+            let mut profiles = profiles;
+            let mut peaks = peaks;
+            if super::model::computes_tokens(model.as_ref()) && compiler.is_some() {
+                let inputs = step::ModelRunner::input_bytes(&meta_config, model.as_ref())?;
+                let partitionings = model_runner.partitionings(&groups_guard.block_axes);
+                let reached = size_sanitizer_workspaces(
+                    &model_runner,
+                    (&model, &meta_config, &meta_cache),
+                    (device, &kernels),
+                    (groups_guard.group.as_ref(), &union),
+                    (has_content, &partitionings, inputs),
+                )?;
+                profiles.plan_peaks(&reached);
+                peaks.graph = profiles.region_bytes(inputs);
+            }
+
             // The arena is sized when the rank opens, from the replay plan it computes
             // (`open_sanitizer_ranks`): until then it states the fewest units of the meta device.
             let units = least;
@@ -2543,6 +2563,71 @@ fn plan_load(
     })
 }
 
+/// Walks every bucket of a sanitizer rank under a zero-GPU-allocation workspace-sizing context
+/// (`Graphs::sizing`) so `profiles.plan_peaks` records exact per-bucket peaks including native
+/// `hlse_plan` temporary workspaces (`Tensor::temporary`) without allocating GPU scratch or
+/// launching kernels.
+fn size_sanitizer_workspaces(
+    model_runner: &ModelRunner,
+    (model, config, cache): (
+        &Arc<crate::package::PackageModel>,
+        &StepConfig,
+        &Arc<Mutex<KvStorage>>,
+    ),
+    (device, kernels): (DeviceId, &Arc<Generation>),
+    (group, union): (Option<&Arc<ops::Group>>, &Option<UnionMember>),
+    (content, partitionings, inputs): (
+        bool,
+        &BTreeMap<String, crate::process::topology::ranks::Partitioning>,
+        u64,
+    ),
+) -> Result<std::collections::HashMap<crate::runner::buckets::Bucket, u64>> {
+    let stream = Stream::with_sanitizer_priority(device)
+        .with_context(|| format!("creating device {}'s sanitizer sizing stream", device.0))?;
+    let graphs = Graphs::sizing(stream, Arc::clone(kernels), inputs);
+    let member = match union {
+        Some((group, _, _, multiprocessors)) => model_runner.union_member(
+            (device, *multiprocessors),
+            model.as_ref(),
+            Arc::clone(group),
+            Arc::new(|_| Ok(())),
+        )?,
+        None => None,
+    };
+    let mut runner = model_runner.runner(
+        Arc::clone(model),
+        config.clone(),
+        graphs,
+        None,
+        cache,
+        group.cloned(),
+        member,
+        kernels,
+    )?;
+    if content {
+        runner.set_content()?;
+    }
+    runner.set_partitionings(partitionings.clone());
+
+    let graphs = crate::runner::Forward::graphs(&runner);
+    let buckets: Vec<_> = crate::runner::Forward::buckets(&runner)
+        .into_iter()
+        .chain(crate::runner::Forward::eager_buckets(&runner))
+        .collect();
+    graphs.set_defer_profile_symmetric(true);
+    let result = buckets.iter().try_for_each(|bucket| {
+        graphs
+            .profile_with(bucket, crate::runner::Forward::packages(&runner), || {
+                runner.shadow_forward(bucket).map(drop)
+            })
+            .map(|_| ())
+    });
+    graphs.set_defer_profile_symmetric(false);
+    let _ = graphs.take_deferred_profile_symmetric();
+    result.context("sizing sanitizer replay workspaces")?;
+    Ok(graphs.profiles().bucket_peaks())
+}
+
 /// Loads `model_runner`'s model over `weights`, in `experts`' order, under a launching context
 /// of `kernels` on `device`, on a stream of its own that the load waits for. A model's opening
 /// may launch kernels that write the tables it allocates (packing a quantized weight's scales,
@@ -3005,6 +3090,23 @@ fn meeting_groups(model_runner: &ModelRunner) -> Result<Vec<Option<usize>>> {
 /// Every single-rank local check (`collective` validation, liveness, root `UniqueId` creation,
 /// init, and OOM reclaim) is folded into host consensus before the next collective so a local
 /// failure on one rank never strands peer ranks in a collective wait.
+/// Physical reclaim quantum on `device` when a driver op (such as `ncclCommInitRank`) hits OOM
+/// without reporting the failed allocation size: the resident runtime's physical slab size when
+/// installed, else the device's hardware VMM allocation granularity (never a hardcoded byte guess).
+fn nccl_reclaim_quantum(device: DeviceId) -> u64 {
+    if let Some(runtime) = crate::process::control::host::current_runtime()
+        && let Ok(bytes) = runtime.slab_pool().slab_bytes(device)
+        && bytes > 0
+    {
+        return bytes as u64;
+    }
+    platform::DeviceAllocation::granularity(device)
+        .ok()
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .filter(|&bytes| bytes > 0)
+        .unwrap_or(1)
+}
+
 fn communicator_over(
     host: &HostGroup,
     device: DeviceId,
@@ -3046,15 +3148,16 @@ fn communicator_over(
             abort_comm: &|comm: platform::Communicator| {
                 let _ = comm.abort();
             },
-            request_reclaim: &|attempt, reclaim_bytes| {
+            request_reclaim: &|attempt| {
+                let quantum = nccl_reclaim_quantum(device);
                 tracing::warn!(
                     device = device.0,
                     attempt,
-                    reclaim_bytes,
-                    "NCCL communicator initialization hit GPU OOM; requesting reclaim before \
-                     collective retry"
+                    quantum,
+                    "NCCL communicator initialization hit GPU OOM; requesting one physical \
+                     reclaim quantum before collective retry"
                 );
-                let freed = platform::private::request_reclaim(device, reclaim_bytes)
+                let freed = platform::private::request_reclaim(device, quantum)
                     .context("requesting GPU reclaim after NCCL communicator OOM")?;
                 let _ = platform::reclaim::flush();
                 Ok(freed)
@@ -3093,7 +3196,9 @@ pub(super) struct CommunicatorOps<'a, C> {
     pub(super) new_unique_id: &'a dyn Fn() -> platform::Result<platform::UniqueId>,
     pub(super) init_comm: CommInitFn<'a, C>,
     pub(super) abort_comm: &'a dyn Fn(C),
-    pub(super) request_reclaim: &'a dyn Fn(usize, u64) -> Result<bool>,
+    /// Requests reclaiming GPU memory after an OOM on 1-based `attempt`. Returns `Ok(true)` iff
+    /// strictly positive physical memory was freed, `Ok(false)` when no reclaimable memory remains.
+    pub(super) request_reclaim: &'a dyn Fn(usize) -> Result<bool>,
     pub(super) flush_reclaim: &'a dyn Fn(),
 }
 
@@ -3158,9 +3263,12 @@ pub(super) fn communicator_over_with<C>(
             .is_some_and(|group| group.len() > 1)
     });
 
-    const MAX_NCCL_OOM_ATTEMPTS: usize = 6;
-    let mut reclaim_bytes: u64 = 256 << 20;
-    for attempt in 0..MAX_NCCL_OOM_ATTEMPTS {
+    // Progress-driven OOM retry loop: retries strictly as long as every OOMing rank frees
+    // positive physical memory (`request_reclaim` returns `Ok(true)`), and terminates immediately
+    // across all ranks as soon as any OOMing rank has no remaining reclaimable memory (`Ok(false)`),
+    // fails reclaim (`Err`), fails liveness, or hits a non-OOM error.
+    let mut attempt: usize = 0;
+    loop {
         if attempt > 0 {
             agree_host_step(
                 host,
@@ -3242,7 +3350,7 @@ pub(super) fn communicator_over_with<C>(
         };
         (ops.flush_reclaim)();
 
-        if any_non_oom || attempt + 1 >= MAX_NCCL_OOM_ATTEMPTS {
+        if any_non_oom {
             match init_error {
                 Some(err) => return Err(err).context("joining a communicator"),
                 None => bail!(
@@ -3258,10 +3366,9 @@ pub(super) fn communicator_over_with<C>(
         let mut reclaimed_local: u8 = 1;
         let mut reclaim_error: Option<anyhow::Error> = None;
         if status_byte[0] == 1 {
-            match (ops.request_reclaim)(attempt + 1, reclaim_bytes) {
+            match (ops.request_reclaim)(attempt + 1) {
                 Ok(freed) => {
                     reclaimed_local = u8::from(freed);
-                    reclaim_bytes = reclaim_bytes.saturating_mul(2);
                 }
                 Err(err) => {
                     reclaimed_local = 2;
@@ -3277,7 +3384,7 @@ pub(super) fn communicator_over_with<C>(
             }
             match init_error {
                 Some(err) => {
-                    return Err(err).context("joining a communicator after reclaim failed");
+                    return Err(err).context("joining a communicator after reclaim exhausted");
                 }
                 None => {
                     bail!(
@@ -3286,8 +3393,8 @@ pub(super) fn communicator_over_with<C>(
                 }
             }
         }
+        attempt += 1;
     }
-    bail!("joining a communicator exhausted OOM retry attempts")
 }
 
 /// Process-unique 16-byte identity used to detect whether every member of a

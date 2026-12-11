@@ -281,9 +281,9 @@ fn open_sanitizer_rank(
         )
     })?;
 
-    // Exact `PoisonPool` arena + fixed KV structures (`StepPages` + `TableRing` + `per_page` +
-    // sanitizer attention workspace), booked directly in Storage Server `DeviceStorage`
-    // (`Item::Sanitizer`, enforced against `OutsideBound` + `DeviceBound`; zero headroom).
+    // Exact `PoisonPool` arena + fixed KV structures (`StepPages` + `TableRing` + `per_page`),
+    // booked directly in Storage Server `DeviceStorage` (`Item::Sanitizer`, enforced against
+    // `OutsideBound` + `DeviceBound`; zero headroom).
     let config = model_runner.step_config(text.model.as_ref())?;
     let units = u32::try_from(arena_placed_bytes.div_ceil(SANITIZER_UNIT))
         .context("a sanitizer rank's PoisonPool blocks exceed an arena's units")?
@@ -293,11 +293,10 @@ fn open_sanitizer_rank(
     let step = step::ModelRunner::step_counts(&config, !layout.fields.is_empty());
     let cache_config = sanitizer_cache_config(
         model_runner,
-        device,
         Arc::clone(&layout),
         (units, SANITIZER_UNIT),
         step,
-    )?;
+    );
     let kv_fixed_bytes = cache_config.fixed_bytes();
     let kv_total_bytes = arena_bytes.saturating_add(kv_fixed_bytes);
     tracing::info!(
@@ -306,7 +305,6 @@ fn open_sanitizer_rank(
         units,
         arena_bytes,
         kv_fixed_bytes,
-        workspace_bytes = cache_config.workspace_bytes,
         step_pages = step.pages,
         queue_depth = cache_config.queue_depth,
         "booking sanitizer PoisonPool arena and exact KV structures"

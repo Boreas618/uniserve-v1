@@ -338,118 +338,33 @@ pub(super) fn settle_sanitizer_devices(devices: &[DeviceId]) -> Result<()> {
     })
 }
 
-/// Hardware-derived constants matching `packages/kernels/builtin-kernels/kernels/attention/trtllm/entry.cu`
-/// and FlashInfer's 1-wave `GmemReduction` partial-stats + partial-O scratch layout:
-///   offset        = 64 KiB (`kPrefillSplitKvScratchOffsetMin`)
-///   statsBytes    = sm_count * 128 (`kTrtllmMaxStepQ`) * 8 (`sizeof(float2)`)
-///   partialOBytes = sm_count * 128 (`kTrtllmMaxStepQ`) * head_dim * 2 (BF16/FP16 partial elt)
-const TRTLLM_PREFILL_SCRATCH_OFFSET_MIN: u64 = 64 << 10;
-const TRTLLM_MAX_STEP_Q: u64 = 128;
-const TRTLLM_PARTIAL_STATS_BYTES: u64 = 8;
-const TRTLLM_PARTIAL_OUTPUT_ELT_BYTES: u64 = 2;
-
-/// Largest attention head dimension declared in `layout`'s appended KV fields (`[heads, head_dim]`).
-/// Ignores 1-D non-attention appended fields (such as multimodal image feature rows or indexer keys).
-pub(super) fn max_attention_head_dim(layout: &CacheLayout) -> usize {
-    layout
-        .appended()
-        .flat_map(|(_, appended)| appended.parts.iter())
-        .filter(|part| part.dims.len() == 2)
-        .map(|part| part.dims[1])
-        .max()
-        .unwrap_or(0)
-}
-
-/// Exact sanitizer attention workspace bytes for a rank with `replay_slots` slots on a GPU with
-/// `sm_count` multiprocessors and VMM allocation `granularity`.
-///
-/// Scales `serving_workspace_bytes` proportionally by `replay_slots / serving_slots`, while
-/// enforcing the exact hardware-derived 1-wave `trtllm-gen` split-KV `GmemReduction` floor so
-/// small-slot replays (`rows = 1, slots = 2`) never under-allocate `multiCtasKvScratchPtr` and
-/// trigger `CUDA_ERROR_ILLEGAL_ADDRESS` during split-KV prefill or decode.
-pub(super) fn sanitizer_attention_workspace_bytes(
-    serving_workspace_bytes: u64,
-    serving_slots: u64,
-    replay_slots: u64,
-    granularity: u64,
-    sm_count: u32,
-    max_head_dim: usize,
-) -> u64 {
-    if serving_workspace_bytes == 0 {
-        return 0;
-    }
-    let granularity = granularity.max(1);
-    let proportional = serving_workspace_bytes
-        .saturating_mul(replay_slots.max(1))
-        .div_ceil(serving_slots.max(1));
-    let one_wave_floor = if max_head_dim > 0 {
-        let per_cta_row = TRTLLM_PARTIAL_STATS_BYTES
-            .saturating_add((max_head_dim as u64).saturating_mul(TRTLLM_PARTIAL_OUTPUT_ELT_BYTES));
-        let scratch = u64::from(sm_count.max(1))
-            .saturating_mul(TRTLLM_MAX_STEP_Q)
-            .saturating_mul(per_cta_row);
-        TRTLLM_PREFILL_SCRATCH_OFFSET_MIN.saturating_add(scratch)
-    } else {
-        0
-    };
-    proportional
-        .max(one_wave_floor)
-        .max(granularity)
-        .next_multiple_of(granularity)
-        .min(serving_workspace_bytes)
-}
-
 /// Exact [`crate::storage::pool::KvCacheConfig`] for a sanitizer rank with `units` arena units and
-/// `slots` request slots: scales serving's attention workspace proportionally to replay slot count
-/// relative to `max_running_requests` with the exact 1-wave `trtllm-gen` split-KV scratch floor
-/// (aligned to hardware VMM granularity) and sets `queue_depth = 1` (sanitizer steps execute
-/// synchronously one at a time).
+/// `slots` request slots: sets `queue_depth = 1` (sanitizer steps execute synchronously one at a
+/// time) and single-arena `WriteProtection::Off`. Transient attention workspace is sized per call
+/// by the kernel plan entry inside the replay activation region.
 pub(super) fn sanitizer_cache_config(
     model_runner: &ModelRunner,
-    device: DeviceId,
     layout: Arc<CacheLayout>,
     (units, unit_bytes): (u32, u64),
     step: crate::storage::pool::StepCounts,
-) -> Result<crate::storage::pool::KvCacheConfig> {
-    let max_head_dim = max_attention_head_dim(&layout);
+) -> crate::storage::pool::KvCacheConfig {
     let mut config = model_runner.cache_config(layout, (units, unit_bytes), None, step);
-    if config.workspace_bytes > 0 {
-        let granularity = (vmm_granularity(device)? as u64).max(1);
-        let sm_count = device
-            .multiprocessors()
-            .with_context(|| format!("reading device {}'s multiprocessor count", device.0))?;
-        let serving_slots = (model_runner.engine_config().max_running_requests.get() as u64).max(1);
-        let replay_slots = u64::from(config.slots.max(1));
-        config.workspace_bytes = sanitizer_attention_workspace_bytes(
-            config.workspace_bytes,
-            serving_slots,
-            replay_slots,
-            granularity,
-            sm_count,
-            max_head_dim,
-        );
-    }
     config.queue_depth = 1;
     // The sanitizer runs isolated replays in a local single-arena PoisonPool.
     config.write_protection = proto::config::WriteProtection::Off;
-    Ok(config)
+    config
 }
 
-/// Exact fixed GPU bytes (`StepPages` + `TableRing` + `per_page` + sanitizer attention workspace +
-/// `Slots` buffers) required by [`super::rank::open_sanitizer_ranks`] on `rank` for
-/// `selected_slots` request slots, beyond the `PoisonPool` arena units and activation region. Zero
-/// estimation.
+/// Exact fixed GPU bytes (`StepPages` + `TableRing` + `per_page` + `Slots` buffers) required by
+/// [`super::rank::open_sanitizer_ranks`] on `rank` for `selected_slots` request slots, beyond the
+/// `PoisonPool` arena units and activation region. Zero estimation.
 pub(super) fn sanitizer_fixed_bytes(rank: &LoadedRank, selected_slots: u32) -> Result<u64> {
-    let device = rank
-        .model_runner
-        .device()
-        .context("a sanitizer rank serves no device")?;
     let Loaded::Text(text) = &rank.loaded;
     let runner = rank.model_runner.with_slots(selected_slots);
     let layout = Arc::clone(service::lock(&text.cache).layout());
     let config = runner.step_config(text.model.as_ref())?;
     let step = step::ModelRunner::step_counts(&config, !layout.fields.is_empty());
-    let cache_config = sanitizer_cache_config(&runner, device, layout, (1, SANITIZER_UNIT), step)?;
+    let cache_config = sanitizer_cache_config(&runner, layout, (1, SANITIZER_UNIT), step);
     let slots = step::ModelRunner::slot_bytes(&config, text.model.as_ref())?;
     Ok(cache_config.fixed_bytes().saturating_add(slots))
 }
@@ -495,9 +410,9 @@ pub(super) fn sanitizer_diagnostic_bytes(
 }
 
 /// Exact non-arena device bytes required by `loaded` for `selected_slots` and `selected_buckets`:
-/// fixed KV structures (`StepPages`, tables, workspace, `Slots`), exact VMM-rounded activation
-/// region, and exact VMM-rounded offline per-operator diagnostic scratch (`shadow_peak`).
-/// Zero estimation or headroom.
+/// fixed KV structures (`StepPages`, tables, `per_page`, `Slots`), exact VMM-rounded activation
+/// region (including plan-sized temporary workspaces), and exact VMM-rounded offline per-operator
+/// diagnostic scratch (`shadow_peak`). Zero estimation or headroom.
 pub(super) fn sanitizer_non_arena_bytes(
     loaded: &[LoadedRank],
     selected_slots: u32,

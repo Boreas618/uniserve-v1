@@ -129,11 +129,12 @@ pub trait Scratch: Send + Sync {
     fn lease(&self, needed: u64) -> Result<Lease>;
 }
 
-/// The device side of a planning context: the stream a plan entry's runs are ordered on, the
-/// scratch memory they write, and what the walk did so far.
+/// The device side of a planning or workspace-sizing context: the stream a plan entry's queries
+/// and runs are ordered on, the optional scratch memory that full planning runs write, and what
+/// the walk did so far.
 pub struct Planner {
     stream: Stream,
-    scratch: Arc<dyn Scratch>,
+    scratch: Option<Arc<dyn Scratch>>,
     planned: Mutex<Planned>,
 }
 
@@ -142,9 +143,26 @@ impl Planner {
     pub(crate) fn new(stream: Stream, scratch: Arc<dyn Scratch>) -> Arc<Self> {
         Arc::new(Self {
             stream,
-            scratch,
+            scratch: Some(scratch),
             planned: Mutex::new(Planned::default()),
         })
+    }
+
+    /// A workspace-sizing planner on `stream` with no scratch memory: answers
+    /// [`crate::compute::workspace`] queries without enqueuing any planning runs or allocating GPU
+    /// scratch.
+    pub(crate) fn sizing(stream: Stream) -> Arc<Self> {
+        Arc::new(Self {
+            stream,
+            scratch: None,
+            planned: Mutex::new(Planned::default()),
+        })
+    }
+
+    /// Whether this planner holds scratch memory for full planning runs (false for workspace-only
+    /// sizing walks created by [`Self::sizing`]).
+    pub(crate) fn has_scratch(&self) -> bool {
+        self.scratch.is_some()
     }
 
     /// The stream the planner's runs are ordered on.
@@ -174,12 +192,15 @@ impl Planner {
         call: *mut c_void,
         message: &dyn Fn() -> Option<String>,
     ) -> Result<()> {
+        let Some(scratch) = &self.scratch else {
+            return Ok(());
+        };
         let Some(entry) = image.plan_entry() else {
             return Ok(());
         };
         let (plan, elapsed) = run_with_bounded_scratch(
             image.name(),
-            |needed| self.scratch.lease(needed),
+            |needed| scratch.lease(needed),
             Lease::bytes,
             |scratch| {
                 // SAFETY: forwarded from the caller; `entry` comes from `image`.

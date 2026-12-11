@@ -18,7 +18,6 @@
 //!   takes from its storage owner as it takes the arena (retained at the Storage Server with the
 //!   region's memory, so a handoff's copies reach it and every epoch that maps the region reads
 //!   its pages' scales);
-//! - the **attention workspace**, which the paged-attention kernel uses during a forward;
 //! - the **host tier** ([`host`]): the rank's parts of the host regions pages are copied through.
 //!
 //! How every page is laid out is derived from the model's declarations ([`layout`]). A model reads
@@ -103,12 +102,7 @@ use self::tables::DeviceTables;
 pub use self::tables::{BlockCopy, PageMove, PageTable, PendingEntry};
 use self::trace::TraceState;
 use crate::error::{Error, Result};
-use crate::storage::allocation::Storage;
 use crate::storage::exclusive::{CachePlaneRun, ExclusiveStorage};
-
-/// The bytes the trtllm-gen paged-attention kernel takes as its workspace: what
-/// [`KvCacheConfig::workspace_bytes`] is for a model that attends through it.
-pub(crate) const ATTENTION_WORKSPACE_BYTES: u64 = 512 << 20;
 
 /// A rank's arena as it is opened: the model's layout and the capacity the rank resolved for it.
 #[derive(Clone, Debug, PartialEq)]
@@ -126,8 +120,6 @@ pub struct KvCacheConfig {
     /// The segments the region's memory is made of on a device ([`segments`]), which hold `units`
     /// units; `None` for an arena that does not split.
     pub segments: Option<Vec<PlaneSegment>>,
-    /// The bytes of the attention workspace a forward is lent.
-    pub workspace_bytes: u64,
     /// The step pages the rank keeps after the region's memory.
     pub step: StepCounts,
     /// Scheduler pipeline depth retained for deployment configuration compatibility.
@@ -151,8 +143,10 @@ impl KvCacheConfig {
 
     /// The exact device bytes the arena holds beside the region's memory and its per-page state:
     /// the step pages, the table backing (single-slot protected `DualReadOnly` when `"always"`,
-    /// linear tables when `"off"`), the extra mutable per-page state (when `"always"`), and the
-    /// attention workspace.
+    /// linear tables when `"off"`), and the extra mutable per-page state (when `"always"`).
+    ///
+    /// Transient attention scratch is sized per call by the kernel's plan entry (`hlse_plan`) and
+    /// allocated from the forward's temporary pool rather than reserved here as a fixed constant.
     pub(crate) fn fixed_bytes(&self) -> u64 {
         let step = self.step_pages().bytes();
         let tables_bytes = match self.write_protection {
@@ -171,20 +165,13 @@ impl KvCacheConfig {
             WriteProtection::Always => self.layout.per_page_bytes(layout::MAX_ALIGN),
         };
 
-        step + tables_bytes + extra + self.workspace_bytes
+        step + tables_bytes + extra
     }
 
-    /// Checks what the arena's tensors rely on: a class, the attention workspace of an arena of
-    /// appended classes (which attention reads beside its pages), and a region of units.
+    /// Checks what the arena's tensors rely on: a context class and a non-empty region of units.
     fn check(&self) -> Result<()> {
         if self.layout.classes.is_empty() {
             return Err(Error::Invalid("an arena needs a context class".into()));
-        }
-        if self.layout.appended().next().is_some() && self.workspace_bytes == 0 {
-            return Err(Error::Invalid(
-                "an arena of keys and values needs the attention workspace a forward is lent"
-                    .into(),
-            ));
         }
         if self.units == 0 || self.unit_bytes == 0 {
             return Err(Error::Invalid("an arena needs units of bytes".into()));
@@ -261,7 +248,7 @@ impl ShapePages {
     }
 }
 
-/// The arena of one rank: its storage, tables, per-page state, publisher, workspace and host tier.
+/// The arena of one rank: its storage, tables, per-page state, publisher and host tier.
 pub struct KvStorage {
     config: KvCacheConfig,
     arena: Arena,
@@ -274,9 +261,6 @@ pub struct KvStorage {
     /// live until the compute stream finishes them (reclaimed non-blockingly on subsequent steps
     /// and drained outside the mutex by `SplitRelease::run`).
     in_flight_work: VecDeque<Event<Pending>>,
-    /// The attention workspace on the device; `None` for an arena that holds no device or no
-    /// appended class.
-    workspace: Option<Arc<Storage>>,
     /// The regions of the arena's memory, once the buffer pool numbered them
     /// ([`Self::set_regions`]).
     regions: Option<CacheRegions>,
@@ -362,7 +346,6 @@ impl KvStorage {
             per_page,
             publisher: Publisher::none(),
             in_flight_work: VecDeque::new(),
-            workspace: None,
             regions: None,
             placements: Vec::new(),
             host: None,
@@ -374,8 +357,7 @@ impl KvStorage {
     /// Opens the arena of `config` on `device`: takes its storage from `owner` (the rank's
     /// Storage Server client, or storage local to the process), addressed by `device` and each
     /// of `peers`, its step pages keyed by `epoch`, the rank's own; allocates its tables, its
-    /// per-page state, publisher, and workspace on `stream`, which is synchronized before
-    /// returning.
+    /// per-page state, and publisher on `stream`, which is synchronized before returning.
     pub fn open(
         config: KvCacheConfig,
         (device, peers, epoch): (DeviceId, &[DeviceId], u64),
@@ -432,10 +414,10 @@ impl KvStorage {
             defer_shared_prefix,
         };
 
-        // Allocate arena-independent private structures (`tables`, `publisher`, `workspace`)
-        // BEFORE `Arena::open` maps the predecessor's shared `ImmutableArena` segments so any
-        // reclaim they trigger comes from the predecessor's still-unshared `ImmutableArena` empty
-        // tail instead of waiting on running requests in `MutableArena`.
+        // Allocate arena-independent private structures (`tables`, `publisher`) BEFORE `Arena::open`
+        // maps the predecessor's shared `ImmutableArena` segments so any reclaim they trigger comes
+        // from the predecessor's still-unshared `ImmutableArena` empty tail instead of waiting on
+        // running requests in `MutableArena`.
         let tables = if config.write_protection == WriteProtection::Off {
             DeviceTables::open_linear(
                 &config.layout,
@@ -455,11 +437,6 @@ impl KvStorage {
             Publisher::none()
         } else {
             Publisher::new(device)?
-        };
-        // An arena of no appended class is lent to no attention, so it holds no workspace.
-        let workspace = match config.workspace_bytes {
-            0 => None,
-            bytes => Some(Storage::linear(device, bytes as usize)?),
         };
 
         // Only a model that keeps a recurrent state steps through spare pages, which a
@@ -512,7 +489,6 @@ impl KvStorage {
             per_page,
             publisher,
             in_flight_work: VecDeque::new(),
-            workspace,
             regions: None,
             placements: Vec::new(),
             host: None,
@@ -539,32 +515,6 @@ impl KvStorage {
     /// The arena's view: what a kernel addresses its pages through.
     pub(crate) fn view(&self) -> View {
         self.arena.view()
-    }
-
-    /// The attention workspace, `[workspace_bytes]` U8.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Invalid`] for an arena of no appended class, which holds no workspace.
-    pub(crate) fn workspace(&self) -> Result<Tensor> {
-        let shape = [self.config.workspace_bytes as usize];
-        if self.config.workspace_bytes == 0 {
-            return Err(Error::Invalid(
-                "the arena holds no appended class, so it holds no attention workspace".into(),
-            ));
-        }
-
-        match &self.workspace {
-            // SAFETY: the arena owns the workspace for as long as it lives, and only the forwards
-            // of the runner that holds the arena, one at a time, address it.
-            Some(storage) => unsafe { storage.external(0, shape.as_slice(), DType::U8) },
-            // Non-null aligned meta address so planning walks satisfy native `hlse_plan` checks.
-            None => Ok(ops::meta_at(
-                ops::allocator::ALIGNMENT,
-                shape.as_slice(),
-                DType::U8,
-            )?),
-        }
     }
 
     /// The per-page state of appended class `class`.
@@ -597,7 +547,7 @@ impl KvStorage {
 
     /// Appended class `class` as a forward is lent it ([`Blocks`]): its page tables
     /// `[layers, slots + 1, width]`, a step gathering its rows of them, their writable bits, the
-    /// per-page state, the arena's view and the attention workspace.
+    /// per-page state, and the arena's view.
     ///
     /// # Errors
     ///
@@ -613,7 +563,6 @@ impl KvStorage {
             vec![self.arena.region_view()],
             tables,
             self.per_page_tensors(class)?,
-            self.workspace()?,
         ))
     }
 
@@ -953,7 +902,6 @@ pub fn meta_arena(
         slots,
         width,
         segments: None,
-        workspace_bytes: 1 << 10,
         step,
         queue_depth: 2,
         write_protection: WriteProtection::Off,

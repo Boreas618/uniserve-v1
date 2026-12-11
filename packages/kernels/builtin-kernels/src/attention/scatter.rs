@@ -271,11 +271,10 @@ mod tests {
             let offsets = mock.insert_raw(&[3], DType::U32);
             let queries = mock.insert_raw(&[2], DType::U32);
             let slots = mock.insert_raw(&[8], DType::I64);
-            let workspace = mock.insert_raw(&[1024], DType::U8);
             let entries = 0;
             mock.pages_handles = vec![
-                blocks, scales, written, tables, writable, lengths, offsets, queries, slots,
-                workspace, entries,
+                blocks, scales, written, tables, lengths, offsets, queries, slots, writable,
+                entries,
             ];
             (mock, launches)
         }
