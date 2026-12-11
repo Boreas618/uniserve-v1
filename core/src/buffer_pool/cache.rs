@@ -45,6 +45,8 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
             idx < final(self).store.cache.keys_spec().len(),
             old(self).store.cache.dom_spec().contains(key) ==> final(self).store.cache.keys_spec() == old(self).store.cache.keys_spec()
@@ -212,6 +214,8 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let ghost pre_cache = self.store.cache.vals_spec();
@@ -403,6 +407,8 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
             final(self).topology.sessions == old(self).topology.sessions,
             // The pushed copy is the block's one device copy.
@@ -767,6 +773,8 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let ghost pre_cache = self.store.cache.vals_spec();
@@ -1176,6 +1184,8 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
     {
         hide(cache_entries_wf);
         proof {
@@ -1412,6 +1422,7 @@ impl BufferPool {
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
+            reclaim_frame(*old(self), *final(self)),
     {
         let cidx = match self.store.cache_find(key) {
             Some(i) => i,

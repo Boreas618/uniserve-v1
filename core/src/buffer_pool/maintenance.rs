@@ -450,6 +450,7 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).topology.sessions == old(self).topology.sessions,
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            super::reclaim_frame(*old(self), *final(self)),
             res.2 <= budget,
     {
         let mut batch: Vec<super::arena::Held> = Vec::new();
@@ -480,6 +481,7 @@ impl BufferPool {
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 self.topology.sessions == old(self).topology.sessions,
                 regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                super::reclaim_frame(*old(self), *self),
                 batch@.len() <= budget,
                 0 <= i <= batch@.len(),
             decreases batch@.len() - i,
@@ -824,6 +826,7 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).topology.sessions == old(self).topology.sessions,
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            super::reclaim_frame(*old(self), *final(self)),
     {
         if (region as usize) >= self.topology.regions.len() {
             return;
@@ -1108,6 +1111,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::reclaim_frame(*old(self), *final(self)),
             res.2 <= budget,
     {
         proof {
@@ -1125,6 +1129,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::reclaim_frame(*old(self), *self),
                 consumed <= budget,
             decreases budget - consumed,
         {
@@ -1173,6 +1178,7 @@ impl BufferPool {
                     keeps_outputs(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    super::reclaim_frame(*old(self), *self),
                     0 <= r <= regions@.len(),
                 decreases regions@.len() - r,
             {

@@ -1354,7 +1354,17 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).store.blocks@ == old(self).store.blocks@,
+            match res {
+                Some(p) => old(self).paging.placing.dom_spec().contains(set)
+                    && old(self).paging.placing.map_view()[set] == p
+                    && super::task_is_placing(old(self).paging.placing, (p.queue, p.request)),
+                None => !old(self).paging.placing.dom_spec().contains(set),
+            },
+            forall|t: (QueueId, RequestId)|
+                #[trigger] super::task_is_placing(final(self).paging.placing, t)
+                    ==> super::task_is_placing(old(self).paging.placing, t),
     {
         let ghost pre_placing = self.paging.placing.vals_spec();
         let ghost pre_gh = self._ghost_held@;
@@ -1400,6 +1410,24 @@ impl BufferPool {
                         b,
                     ));
                     lemma_seq_sum_swap_remove(pre_placing, idx, f_placing_refs(b));
+                };
+                assert(super::task_is_placing(old(self).paging.placing, (p.queue, p.request))) by {
+                    assert(pre_placing[idx] == p);
+                };
+                assert forall|t: (QueueId, RequestId)|
+                    #[trigger] super::task_is_placing(self.paging.placing, t)
+                implies super::task_is_placing(old(self).paging.placing, t) by {
+                    let j = choose|j: int|
+                        0 <= j < self.paging.placing.vals_spec().len()
+                            && self.paging.placing.vals_spec()[j].queue == t.0
+                            && self.paging.placing.vals_spec()[j].request == t.1;
+                    if idx == pre_placing.len() - 1 {
+                        assert(pre_placing[j] == self.paging.placing.vals_spec()[j]);
+                    } else if j == idx {
+                        assert(pre_placing[pre_placing.len() - 1] == self.paging.placing.vals_spec()[j]);
+                    } else {
+                        assert(pre_placing[j] == self.paging.placing.vals_spec()[j]);
+                    }
                 };
                 assert forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b) <= held_at(self._ghost_held@, b)
                     && held_at(self._ghost_commit@, b) <= held_at(self._ghost_held@, b)
@@ -1462,7 +1490,12 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
             final(self).topology.classes == old(self).topology.classes,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).store.blocks@ == old(self).store.blocks@,
+            forall|t: (QueueId, RequestId)|
+                t != (placing.queue, placing.request) ==>
+                    #[trigger] super::task_is_placing(final(self).paging.placing, t)
+                        == super::task_is_placing(old(self).paging.placing, t),
     {
         let ghost pre_placing = self.paging.placing.vals_spec();
         let ghost pre_gh = self._ghost_held@;
@@ -1470,6 +1503,27 @@ impl BufferPool {
         let _ = self.paging.placing.insert(set, placing);
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
+            assert(self.paging.placing.vals_spec() =~= pre_placing.push(ins_p));
+            assert forall|t: (QueueId, RequestId)|
+                t != (ins_p.queue, ins_p.request)
+            implies #[trigger] super::task_is_placing(self.paging.placing, t)
+                == super::task_is_placing(old(self).paging.placing, t) by {
+                if super::task_is_placing(self.paging.placing, t) {
+                    let j = choose|j: int|
+                        0 <= j < self.paging.placing.vals_spec().len()
+                            && self.paging.placing.vals_spec()[j].queue == t.0
+                            && self.paging.placing.vals_spec()[j].request == t.1;
+                    assert(j < pre_placing.len());
+                    assert(pre_placing[j] == self.paging.placing.vals_spec()[j]);
+                }
+                if super::task_is_placing(old(self).paging.placing, t) {
+                    let j = choose|j: int|
+                        0 <= j < pre_placing.len()
+                            && pre_placing[j].queue == t.0
+                            && pre_placing[j].request == t.1;
+                    assert(self.paging.placing.vals_spec()[j] == pre_placing[j]);
+                }
+            };
             self._ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| placing_refs(ins_p, b)));
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                 self.store.blocks@,
@@ -1727,6 +1781,8 @@ impl BufferPool {
             final(self).store.cache == old(self).store.cache,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let ghost pre_ledgers = self.paging.ledgers.map_view();
@@ -1770,6 +1826,8 @@ impl BufferPool {
             final(self).store.cache == old(self).store.cache,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let ghost pre_ledgers = self.paging.ledgers.map_view();
@@ -1812,6 +1870,8 @@ impl BufferPool {
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         proof {
@@ -1850,6 +1910,8 @@ impl BufferPool {
                 self.handoffs.imported_sources == old(self).handoffs.imported_sources,
                 self.workload.owners == old(self).workload.owners,
                 self.store.cache == old(self).store.cache,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
                 0 <= k <= dirty@.len(),
             decreases dirty@.len() - k,
@@ -1990,6 +2052,8 @@ impl BufferPool {
             final(self).store.cache == old(self).store.cache,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let mut effects: Vec<Effect> = Vec::new();
@@ -2109,6 +2173,8 @@ impl BufferPool {
             final(self).store.cache == old(self).store.cache,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let mut rest = outputs;
@@ -2128,6 +2194,8 @@ impl BufferPool {
                 self.store.cache == old(self).store.cache,
                 self.topology.classes == old(self).topology.classes,
                 self.topology.trial == old(self).topology.trial,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
             decreases rest@.len(),
         {
@@ -2159,6 +2227,7 @@ impl BufferPool {
                 old(self).workload.copies.dom_spec().contains(t)
                 && final(self).workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
             ),
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let mut rest = effects;
         super::util::vec_reverse(&mut rest);
@@ -2181,6 +2250,7 @@ impl BufferPool {
                     old(self).workload.copies.dom_spec().contains(t)
                     && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
                 ),
+                super::reclaim_frame(*old(self), *self),
             decreases rest@.len(),
         {
             let effect = match rest.pop() {
@@ -2218,6 +2288,7 @@ impl BufferPool {
                                 old(self).workload.copies.dom_spec().contains(t)
                                 && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
                             ),
+                            super::reclaim_frame(*old(self), *self),
                             0 <= ai <= freed@.len(),
                         decreases freed@.len() - ai,
                     {
@@ -2256,6 +2327,7 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let placing = match self.placing_remove(set as u64) {
             Some(p) => p,
@@ -2318,6 +2390,7 @@ impl BufferPool {
                 self.workload.copies == old(self).workload.copies,
                 self.topology.sessions == old(self).topology.sessions,
                 self.handoffs.imports == old(self).handoffs.imports,
+                super::reclaim_frame(*old(self), *self),
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 0 <= i <= placing.blocks@.len(),
@@ -2416,6 +2489,8 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let trace = match self.handoffs.traces_get(task) {
@@ -2529,6 +2604,9 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
     {
         if bid >= self.store.blocks.len() {
@@ -2635,6 +2713,9 @@ impl BufferPool {
                 self.workload.copies == old(self).workload.copies,
                 self.topology.sessions == old(self).topology.sessions,
                 self.handoffs.imports == old(self).handoffs.imports,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                super::blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
                 self.store.blocks@.len() == old(self).store.blocks@.len(),
                 0 <= k <= pages@.len(),
             decreases pages@.len() - k,
@@ -2695,6 +2776,8 @@ impl BufferPool {
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         if rw_ledger.0.0 == ro_ledger.0.0
@@ -2743,6 +2826,8 @@ impl BufferPool {
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let lidx = match self.paging.ledger_find(ro_ledger) {
@@ -2815,6 +2900,9 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         if from.arena > 255 {
             return;
@@ -2863,6 +2951,9 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
     {
         // Peek `self.paging.places` before removing so a stale or unmatched repoint cannot erase the
         // `places` entry of another block that reused `(from.arena, from.offset)`.
@@ -3154,6 +3245,7 @@ impl BufferPool {
                 old(self).workload.copies.dom_spec().contains(t)
                 && final(self).workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
             ),
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let mut i: usize = 0;
         while i < demands.len()
@@ -3175,6 +3267,7 @@ impl BufferPool {
                     old(self).workload.copies.dom_spec().contains(t)
                     && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
                 ),
+                super::reclaim_frame(*old(self), *self),
                 0 <= i <= demands@.len(),
             decreases demands@.len() - i,
         {
@@ -3283,6 +3376,7 @@ impl BufferPool {
                                     old(self).workload.copies.dom_spec().contains(t)
                                     && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
                                 ),
+                                super::reclaim_frame(*old(self), *self),
                                 self._ghost_commit@ == pre_gc,
                                 forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(after_rm, b),
                                 forall|b: BlockId| #[trigger] held_at(pre_gc, b) <= held_at(after_rm, b),
@@ -3349,6 +3443,7 @@ impl BufferPool {
                             old(self).workload.copies.dom_spec().contains(t)
                             && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
                         ),
+                        super::reclaim_frame(*old(self), *self),
                         held_eq(self._ghost_priv@, pre_gp),
                         self._ghost_commit@ == pre_gc,
                         0 <= k <= placing.blocks@.len(),
@@ -3440,6 +3535,7 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             final(self).workload.copies == old(self).workload.copies,
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let oidx = match self.workload.owners_find(client, owner) {
             Some(i) => i,
@@ -4555,6 +4651,8 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         if self.paging.unpublished.len() == 0 {
@@ -4578,6 +4676,8 @@ impl BufferPool {
                 self.handoffs.imports == old(self).handoffs.imports,
                 self.topology.classes == old(self).topology.classes,
                 self.topology.trial == old(self).topology.trial,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
                 0 <= k <= num_pages,
             decreases num_pages - k,
@@ -4620,6 +4720,8 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         if self.paging.unpublished.len() == 0 {
@@ -4643,6 +4745,8 @@ impl BufferPool {
                 self.handoffs.imports == old(self).handoffs.imports,
                 self.topology.classes == old(self).topology.classes,
                 self.topology.trial == old(self).topology.trial,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
                 0 <= i <= indices@.len(),
             decreases indices@.len() - i,
@@ -4688,6 +4792,8 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         if moved_indices.len() == 0 || self.paging.unpublished.len() == 0 {
@@ -4735,6 +4841,8 @@ impl BufferPool {
                 self.handoffs.imports == old(self).handoffs.imports,
                 self.topology.classes == old(self).topology.classes,
                 self.topology.trial == old(self).topology.trial,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
                 0 <= ui <= moved_indices@.len(),
             decreases moved_indices@.len() - ui,
@@ -5100,6 +5208,8 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         if bid >= self.store.blocks.len() {
@@ -5250,6 +5360,8 @@ impl BufferPool {
                 self.handoffs.imports == old(self).handoffs.imports,
                 self.topology.classes == old(self).topology.classes,
                 self.topology.trial == old(self).topology.trial,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
                 0 <= di <= deferred@.len(),
             decreases deferred@.len() - di,
@@ -5295,6 +5407,8 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let mut i: usize = 0;
@@ -5315,6 +5429,8 @@ impl BufferPool {
                 self.handoffs.imports == old(self).handoffs.imports,
                 self.topology.classes == old(self).topology.classes,
                 self.topology.trial == old(self).topology.trial,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
                 0 <= i <= demands@.len(),
             decreases demands@.len() - i,
@@ -5420,6 +5536,8 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         if self.paging.unpublished.len() == 0 {
@@ -5469,6 +5587,8 @@ impl BufferPool {
                 self.handoffs.imports == old(self).handoffs.imports,
                 self.topology.classes == old(self).topology.classes,
                 self.topology.trial == old(self).topology.trial,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
                 queue.wf(),
                 deferred_seen.wf(),
@@ -5645,6 +5765,8 @@ impl BufferPool {
                 self.handoffs.imports == old(self).handoffs.imports,
                 self.topology.classes == old(self).topology.classes,
                 self.topology.trial == old(self).topology.trial,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
                 0 <= pi <= pins@.len(),
             decreases pins@.len() - pi,
@@ -5688,6 +5810,8 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let mut map: DenseMap<UnpublishedKey, UnpublishedItem> = DenseMap::new();
@@ -5721,6 +5845,8 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         if self.paging.unpublished.len() == 0 {
@@ -5749,6 +5875,8 @@ impl BufferPool {
                 self.handoffs.imports == old(self).handoffs.imports,
                 self.topology.classes == old(self).topology.classes,
                 self.topology.trial == old(self).topology.trial,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
                 0 <= i <= n,
             decreases n - i,
@@ -5854,7 +5982,10 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
             final(self).store.cache == old(self).store.cache,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
             (region as int) < old(self).topology.regions@.len() ==>
                 final(self).topology.regions@[region as int].target_units == target,
@@ -5927,7 +6058,10 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
             final(self).store.cache == old(self).store.cache,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let r_idx = region as usize;
@@ -5964,6 +6098,7 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             final(self).topology.sessions == old(self).topology.sessions,
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let r_idx = region as usize;
         if r_idx >= self.topology.regions.len() {
@@ -6231,6 +6366,11 @@ impl BufferPool {
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            forall|t: (QueueId, RequestId)|
+                t != (queue, request) ==>
+                    #[trigger] super::task_is_placing(final(self).paging.placing, t)
+                        == super::task_is_placing(old(self).paging.placing, t),
             final(self).store.blocks@.len() >= old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
                 ==> final(self).store.blocks@[b].is_some()
@@ -6324,6 +6464,8 @@ impl BufferPool {
                 self.topology.classes == old(self).topology.classes,
                 self.topology.sessions == old(self).topology.sessions,
                 self.handoffs.imports == old(self).handoffs.imports,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 self.store.blocks@.len() >= old(self).store.blocks@.len(),
                 forall|x: int| 0 <= x < old(self).store.blocks@.len() && old(self).store.blocks@[x].is_some()
@@ -6464,6 +6606,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let ghost pre_gh = self._ghost_held@;
         let ghost pre_gp = self._ghost_priv@;
@@ -6490,6 +6633,7 @@ impl BufferPool {
             invariant
                 self.inv(),
                 keeps_outputs(*old(self), *self),
+                super::reclaim_frame(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= i <= lists@.len(),
@@ -6515,6 +6659,7 @@ impl BufferPool {
                 invariant
                     self.inv(),
                     keeps_outputs(*old(self), *self),
+                    super::reclaim_frame(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
                     0 <= i < lists@.len(),
@@ -6754,6 +6899,8 @@ impl BufferPool {
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         if let Some(paged) = paged {
@@ -6776,6 +6923,8 @@ impl BufferPool {
                     self.workload.owners == old(self).workload.owners,
                     self.store.cache == old(self).store.cache,
                     self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                    self.handoffs.borrows == old(self).handoffs.borrows,
+                    self.paging.placing == old(self).paging.placing,
                     self.store.blocks@ == old(self).store.blocks@,
                     0 <= i <= paged.pages@.len(),
                 decreases paged.pages@.len() - i,
@@ -6955,6 +7104,7 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).topology.sessions == old(self).topology.sessions,
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            super::reclaim_frame(*old(self), *final(self)),
     {
         proof {
             reveal(super::dirty_ledgers_wf);
@@ -6987,6 +7137,7 @@ impl BufferPool {
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 self.topology.sessions == old(self).topology.sessions,
                 super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                super::reclaim_frame(*old(self), *self),
                 0 <= k <= dirty@.len(),
             decreases dirty@.len() - k,
         {
@@ -7015,6 +7166,11 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).topology.sessions == old(self).topology.sessions,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         if let Some(lidx) = self.paging.ledger_find(queue) {
             let lessee = self.paging.ledgers.val_at(lidx).lessee();
@@ -7063,6 +7219,7 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).topology.sessions == old(self).topology.sessions,
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let dirty = self.flush_dirty_ledgers(false);
         let mut shrink_targets: Vec<(u8, u64, u32)> = Vec::new();
@@ -7096,6 +7253,7 @@ impl BufferPool {
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 self.topology.sessions == old(self).topology.sessions,
                 super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                super::reclaim_frame(*old(self), *self),
                 0 <= si <= shrink_targets@.len(),
             decreases shrink_targets@.len() - si,
         {
@@ -7122,6 +7280,7 @@ impl BufferPool {
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 self.topology.sessions == old(self).topology.sessions,
                 super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                super::reclaim_frame(*old(self), *self),
                 0 <= k <= dirty@.len(),
             decreases dirty@.len() - k,
         {

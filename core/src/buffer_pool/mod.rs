@@ -79,6 +79,11 @@ pub(crate) use invariants::sync_immutable_partners;
 #[cfg(verus_keep_ghost)]
 pub(crate) use invariants::*;
 #[cfg(verus_keep_ghost)]
+pub use invariants::{
+    borrow_released_frame, borrower_gone_frame, borrows_preserved, borrows_unchanged_frame,
+    live_copies_preserved,
+};
+#[cfg(verus_keep_ghost)]
 pub(crate) use proofs::*;
 pub(crate) use types::{
     Block, BlockId, Copy, Deadline, Deferred, Encoding, Entry, Group, Held, ImportSourceKey,
