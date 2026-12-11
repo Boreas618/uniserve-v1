@@ -35,7 +35,7 @@ fn words(buffer: &PinnedBuffer) -> Vec<u32> {
 /// over other memory, without being instantiated again: only an executable CUPTI instruments
 /// node by node needs a fresh instantiation after a remapping.
 #[test]
-#[ignore = "requires a CUDA device and CUPTI 13.4.92 or later"]
+#[ignore = "[hw:gpu1] requires a CUDA device and CUPTI 13.4.92 or later"]
 fn a_graph_traced_whole_replays_after_its_storage_is_remapped() {
     let _driver = exclusive_driver();
     let device = Device::new(DEVICE).unwrap();

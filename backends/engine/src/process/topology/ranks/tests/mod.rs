@@ -485,7 +485,7 @@ fn layout_digest(cache: &std::sync::Mutex<KvStorage>) -> [u8; 32] {
 /// counts at least the bytes an arena of its drafts lays out in the storage its room is made
 /// for. The serving arena is left as it was laid out.
 #[test]
-#[ignore = "reads the headers of a released Qwen3.6 checkpoint, which the repository does not hold"]
+#[ignore = "[hw:checkpoint] reads the headers of a released Qwen3.6 checkpoint, which the repository does not hold"]
 fn a_shape_that_starts_speculating_steps_through_spare_pages_of_its_own() {
     use crate::runner::Runner as _;
 

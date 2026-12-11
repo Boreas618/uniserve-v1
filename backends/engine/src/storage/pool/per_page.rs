@@ -648,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a CUDA device"]
+    #[ignore = "[hw:gpu1] requires a CUDA device"]
     fn device_per_page_writes_moves_and_resets_flags_and_scales_on_gpu() {
         use super::super::fault_probe;
 

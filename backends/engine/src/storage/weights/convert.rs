@@ -253,7 +253,7 @@ mod tests {
     /// each element width a weight is stored in and padded shapes, over a stack of matrices: a
     /// weight converted on its device is bit-exact with one a load arranges.
     #[test]
-    #[ignore = "requires a GPU and the compile environment"]
+    #[ignore = "[hw:gpu1] requires a GPU and the compile environment"]
     fn the_device_converts_every_layout_as_the_host_does() {
         let device = DeviceId(0);
         let mut launch = testkit::serving::launch();

@@ -498,25 +498,25 @@ fn decode_rows(dtype: DType) -> TestResult {
 }
 
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn the_products_of_dispatched_rows_sum_the_held_experts_routes() -> TestResult {
     dispatched_rows(DType::BF16)
 }
 
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn the_products_of_a_decode_step_with_fewer_routes_than_experts_sum_each_route() -> TestResult {
     decode_rows(DType::BF16)
 }
 
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn the_fp16_products_of_dispatched_rows_sum_the_held_experts_routes() -> TestResult {
     dispatched_rows(DType::F16)
 }
 
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn the_fp16_products_of_a_decode_step_sum_each_route() -> TestResult {
     decode_rows(DType::F16)
 }

@@ -78,7 +78,7 @@ fn reported(pool: &GraphPool, name: &str) -> u64 {
 /// overlaps no other region, and is reserved in the GPU's quota with the resident buffers the
 /// pool maps afterwards.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
     let device = DeviceId(0);
     let server = StorageServer::with_transfer_server(crate::helper());
@@ -130,7 +130,7 @@ fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
 
 /// A pool whose regions the quota cannot hold is refused when it opens, and reserves nothing.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn regions_past_the_quota_are_refused_and_reserve_nothing() {
     let device = DeviceId(0);
     let server = StorageServer::with_transfer_server(crate::helper());
@@ -152,7 +152,7 @@ fn regions_past_the_quota_are_refused_and_reserve_nothing() {
 /// A suspended pool maps nothing and reserves nothing; restored, its regions are at the
 /// addresses they had and hold the bytes they held.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_suspended_pool_is_restored_at_the_same_addresses_with_its_bytes() {
     let device = DeviceId(0);
     let server = StorageServer::with_transfer_server(crate::helper());

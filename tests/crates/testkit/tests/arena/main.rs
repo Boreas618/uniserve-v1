@@ -173,7 +173,7 @@ impl Allocator for Lockstep {
 /// The indexed `slab` places every page and names every move as the rule that scans every slab
 /// for every page, call for call, on every workload.
 #[test]
-#[ignore = "the scanning rule takes about fifteen CPU-minutes a workload in an optimized build: \
+#[ignore = "[hw:benchmark] the scanning rule takes about fifteen CPU-minutes a workload in an optimized build: \
             cargo test -p testkit --test arena --config profile.dev.package.testkit.opt-level=3 \
             --config profile.dev.package.allocators.opt-level=3 -- --ignored"]
 fn slab_answers_every_call_as_the_scan_of_every_slab() {

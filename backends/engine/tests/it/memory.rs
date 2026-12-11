@@ -237,7 +237,7 @@ const DEVICE_ROWS: usize = (4 << 20) / (COLUMNS * 4);
 /// and a store that loads the checkpoint again maps what was published instead of converting
 /// it: the same keys, shapes, element types and bytes, with nothing published a second time.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_loader_publishes_a_checkpoint_and_a_second_load_maps_what_was_published() {
     let device = DeviceId(0);
     let cuda = DeviceLocation::Backend {
@@ -318,7 +318,7 @@ fn stated_bytes(field: &storage::manifest::Field, stored: &[u8], columns: u64) -
 /// the bytes its weight holds on the device: a packed norm, a whole embedding and a block of
 /// the embedding's rows, each by the logical indices it holds.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_finished_load_retains_a_manifest_that_states_each_weights_bytes() {
     use std::collections::BTreeMap;
 
@@ -487,7 +487,7 @@ fn host_storage(client: &StorageClient) -> (Vec<storage::Key>, u64) {
 /// host copy the server retains and writes none: the server lists the matrices once, in host
 /// storage of the same bytes.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn an_offloaded_stack_lies_in_host_storage_once_for_every_store_of_it() {
     let device = DeviceId(0);
     let server = StorageServer::with_transfer_server(crate::helper());
@@ -536,7 +536,7 @@ fn an_offloaded_stack_lies_in_host_storage_once_for_every_store_of_it() {
 /// writes it, and the store publishes nothing for it: it is the rank's own, and the store's
 /// order states it as a table beside the weights the load published.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_writable_table_is_zeros_on_the_device_and_published_nowhere() {
     let device = DeviceId(0);
     let cuda = DeviceLocation::Backend {
@@ -582,7 +582,7 @@ fn a_writable_table_is_zeros_on_the_device_and_published_nowhere() {
 /// rebind puts it at the address of the one it replaces, as an expert commit does: the tensors
 /// the first load returned, which a rank's modules and graphs hold, read the new bytes.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_rebind_puts_the_changed_weights_at_the_serving_addresses() {
     let device = DeviceId(0);
     let server = StorageServer::with_transfer_server(crate::helper());
@@ -650,7 +650,7 @@ fn write_device(lease: &platform::Lease, bytes: &[u8], stream: &platform::Stream
 /// its written flag reset by the tables' write of the epoch it is placed for, before a batch
 /// reads it.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn two_epochs_of_one_region_address_the_same_pages() {
     use engine::storage::context::{ContextLayout, StateField};
 
@@ -766,7 +766,7 @@ fn two_epochs_of_one_region_address_the_same_pages() {
 /// The tables' write resets the written flag of exactly the pages of the blocks the buffer pool
 /// placed, two blocks apart from each other alike, and leaves every other page's flag as it was.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
     use engine::storage::context::{ContextLayout, StateField};
 
@@ -848,7 +848,7 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
 /// positions past a row's last: bytes a page last held as an F32 state read as BF16 entries can
 /// be non-finite, which a zero weight does not cancel. Pages it did not place keep their bytes.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
     use engine::storage::context::{ContextLayout, StateField};
 
@@ -944,7 +944,7 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
 /// 100% bit-exact intact while allocating 2 fresh zeroed local `MutableArena` segments (exact
 /// physical conservation: `6 + 2 == 8`, zero HBM overshoot).
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
     use engine::storage::context::{ContextLayout, StateField};
     use engine::storage::pool::CacheRegions;

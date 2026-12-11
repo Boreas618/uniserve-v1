@@ -1214,7 +1214,7 @@ mod tests {
     /// and a rollback hands the token back, dropping the wider future's proposals. Every other
     /// table stays the one both shapes read, and each padding row stays zero.
     #[test]
-    #[ignore = "requires a CUDA device"]
+    #[ignore = "[hw:gpu1] requires a CUDA device"]
     fn a_wider_shape_takes_the_slots_next_tokens_at_the_switch_and_hands_them_back() {
         let stream = Stream::with_least_priority(DeviceId(0)).unwrap();
         let (slots, vocabulary, rows) = (3, 40, 4);
