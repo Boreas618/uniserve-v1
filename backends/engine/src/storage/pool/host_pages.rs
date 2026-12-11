@@ -22,11 +22,12 @@
 //! (`storage-server`'s `server::sessions`, which states what read-only units would take).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-use platform::{DeviceAttribute, DeviceId};
+use platform::{DeviceAllocation, DeviceAttribute, DeviceId};
 
 use crate::error::{Error, Result};
+use crate::process::control::host::EpochContext;
 use crate::storage::allocation::Storage;
 use crate::storage::client::StorageClient;
 
@@ -46,12 +47,33 @@ pub(crate) fn os_page_size() -> u64 {
     u64::try_from(size).ok().filter(|&n| n > 0).unwrap_or(4096)
 }
 
+/// Resolves the hardware/runtime physical segment target in bytes for incremental host-part
+/// registration on `device` from existing declared granularities (zero magic constants):
+/// 1. The resident [`platform::runtime::SlabPool::slab_bytes`] of `device` when an [`EpochContext`]
+///    runtime is active (derived from VMM granularity, GPU capacity, and POSIX `FD_SETSIZE`);
+/// 2. Otherwise the CUDA driver's [`DeviceAllocation::granularity`] on `device`;
+/// 3. Otherwise the host OS page size [`os_page_size`].
+fn host_registration_segment_target(device: DeviceId) -> u64 {
+    if let Some(runtime) = EpochContext::current().runtime
+        && let Ok(slab_bytes) = runtime.slab_pool().slab_bytes(device)
+        && slab_bytes > 0
+    {
+        return slab_bytes as u64;
+    }
+    if let Ok(granularity) = DeviceAllocation::granularity(device)
+        && granularity > 0
+    {
+        return granularity as u64;
+    }
+    os_page_size()
+}
+
 /// The rank's part of one host region, mapped into the rank and registered with its device.
 pub(crate) struct HostPart {
     /// The region's name in the session's layout, which errors name.
     region: String,
     storage: Arc<Storage>,
-    /// How many units the part holds.
+    /// How many units the part holds (`limit_units`).
     units: u32,
     /// The bytes of one unit of the part.
     bytes: u64,
@@ -59,9 +81,10 @@ pub(crate) struct HostPart {
 
 impl HostPart {
     /// Takes part `part` of the host region `region` at the rank's host's Storage Server, `bytes`
-    /// of every unit, and maps it registered with `device`: the part of the rank's index in its
-    /// worker group (`StorageClient::host_part`). The server creates the part on `numa_node` at
-    /// the first request of the index, and returns the part it holds otherwise, at its size.
+    /// of every unit, maps the full `limit_units × bytes` sparse `memfd` once, and incrementally
+    /// registers only the fixed-stride segments covering `0..active_units` (sized from the device's
+    /// declared physical slab/VMM granularity) so unused reserved tail capacity is never faulted or
+    /// pinned upfront.
     ///
     /// # Errors
     ///
@@ -74,6 +97,7 @@ impl HostPart {
         region: &str,
         part: u32,
         bytes: u64,
+        active_units: Option<u32>,
         numa_node: Option<u32>,
     ) -> Result<Self> {
         let (units, descriptor) = client.host_part(region, part, bytes, numa_node)?;
@@ -83,15 +107,18 @@ impl HostPart {
             ));
         }
 
-        let length = u64::from(units)
-            .checked_mul(bytes)
-            .and_then(|length| usize::try_from(length).ok())
-            .ok_or(Error::Resource(
-                "a rank's part of a host region exceeds the address space",
-            ))?;
-        let storage = Storage::map_host(descriptor, length, device, true)?;
+        let initial_active = active_units.unwrap_or(units).min(units);
+        let segment_target = host_registration_segment_target(device);
+        let storage = Storage::map_host_units(
+            descriptor,
+            (units, initial_active, bytes),
+            segment_target,
+            device,
+            true,
+        )?;
         tracing::info!(
             region,
+            active_units = initial_active,
             limit_units = units,
             bytes,
             numa_node,
@@ -106,6 +133,12 @@ impl HostPart {
         })
     }
 
+    /// Incrementally registers any host segments covering `0..active_units` not yet registered
+    /// with CUDA (O(1) no-op when already covered).
+    pub(crate) fn ensure_registered_units(&self, active_units: u32) -> Result<()> {
+        self.storage.ensure_host_units(active_units.min(self.units))
+    }
+
     /// The base host address of this part's mapping, used to qualify host-tier pages in traces.
     pub(crate) fn base(&self) -> u64 {
         self.storage.address()
@@ -116,7 +149,7 @@ impl HostPart {
     ///
     /// # Errors
     ///
-    /// When the range lies outside the part or past its currently registered prefix.
+    /// When the range lies outside the part or straddles two segment registrations.
     pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<platform::Lease> {
         let length = u64::from(self.units) * self.bytes;
         if offset.checked_add(bytes).is_none_or(|end| end > length) {
@@ -130,31 +163,105 @@ impl HostPart {
     }
 }
 
-/// One part's place in [`HostParts`]: its mapping once one succeeded, behind a lock of its own.
-type Slot = Arc<Mutex<Option<Arc<HostPart>>>>;
+/// Canonical process-wide lookup key for a host part: `(deployment, region, part)`.
+/// Scoping by deployment prevents distinct deployments hosted inside one resident engine process
+/// from ever aliasing the same region name.
+type PartKey = (Option<String>, String, u32);
 
-/// The parts of host regions one process maps, by region name and part index, each mapped and
-/// registered once (module documentation).
+/// One part's weak slot in [`HostPartCache`]: retains no strong reference of its own so the last
+/// rank/epoch dropping its [`Arc`] unregisters (`cuMemHostUnregister`) and unmaps (`munmap`) the
+/// part cleanly, while every co-resident epoch shares the same portable registration while live.
+type WeakSlot<T> = Arc<Mutex<Weak<T>>>;
+
+/// Generic weak-refcounted shared cache backing [`HostParts`] (also exercised directly by pure-CPU
+/// unit tests without a CUDA driver or Storage Server).
+struct HostPartCache<T> {
+    parts: Mutex<BTreeMap<PartKey, WeakSlot<T>>>,
+}
+
+impl<T> Default for HostPartCache<T> {
+    fn default() -> Self {
+        Self {
+            parts: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl<T> HostPartCache<T> {
+    fn get_or_map(
+        &self,
+        key: PartKey,
+        on_hit: impl FnOnce(&Arc<T>) -> Result<()>,
+        on_miss: impl FnOnce() -> Result<T>,
+    ) -> Result<Arc<T>> {
+        let slot = {
+            let mut parts = service::lock(&self.parts);
+            Arc::clone(parts.entry(key).or_default())
+        };
+
+        let mut guard = service::lock(&slot);
+        if let Some(held) = guard.upgrade() {
+            on_hit(&held)?;
+            return Ok(held);
+        }
+
+        let held = Arc::new(on_miss()?);
+        *guard = Arc::downgrade(&held);
+        Ok(held)
+    }
+
+    /// Removes `key` from the map only if the map holds the sole [`Arc`] handle to the slot
+    /// (`Arc::strong_count(slot) == 1`, guaranteeing zero in-flight `get_or_map` callers hold a
+    /// clone about to lock it) and its weak reference has no live strong owners
+    /// (`weak.strong_count() == 0`).
+    fn prune_key(&self, key: &PartKey) {
+        let mut parts = service::lock(&self.parts);
+        let dead = parts.get(key).is_some_and(|slot| {
+            Arc::strong_count(slot) == 1
+                && slot.try_lock().is_ok_and(|weak| weak.strong_count() == 0)
+        });
+        if dead {
+            parts.remove(key);
+        }
+    }
+
+    /// Removes every dead unshared slot belonging to `(deployment, region)` across all parts.
+    fn prune_region(&self, deployment: Option<&str>, region: &str) {
+        let mut parts = service::lock(&self.parts);
+        parts.retain(|(dep, name, _), slot| {
+            if dep.as_deref() != deployment || name != region {
+                return true;
+            }
+            !(Arc::strong_count(slot) == 1
+                && slot.try_lock().is_ok_and(|weak| weak.strong_count() == 0))
+        });
+    }
+}
+
+fn current_deployment() -> Option<String> {
+    EpochContext::current()
+        .epoch_key
+        .map(|(deployment, _, _)| deployment)
+}
+
+/// The parts of host regions one process maps, keyed by `(deployment, region, part)`, each mapped
+/// and portably registered once across all co-resident epochs and ranks (module documentation).
 ///
-/// Ownership is explicit (not a process-global static): callers within the same process that share
-/// host-region mappings across startup rank opening and live host-tier attachment must pass a
-/// shared `Arc<HostParts>` so each `(region, part)` is mapped and page-locked once.
-///
-/// Ranks map their parts on threads of their own: the first to ask for a part maps it while
-/// later askers of that part wait for it, and parts of other names or indices map at the same
-/// time. A part whose mapping failed is mapped again by its next asker. A part stays mapped while
-/// the registry or a rank holds it.
+/// Ownership is explicit (held by [`crate::process::control::host::Process`] and propagated via
+/// [`EpochContext`], never a process-global static). Slots store [`Weak<HostPart>`] so co-resident
+/// epochs share one mapping/registration while live, non-last epoch detaches leave sibling epochs
+/// untouched, and the last epoch dropping its [`Arc<HostPart>`] immediately unregisters and unmaps
+/// the region cleanly.
 #[derive(Default)]
 pub(crate) struct HostParts {
-    /// Each part's slot by `(region, part)`, filled once its mapping succeeded. A slot has a lock
-    /// of its own, so a mapping, which registers every byte of the part, holds no other part's.
-    parts: Mutex<BTreeMap<(String, u32), Slot>>,
+    cache: HostPartCache<HostPart>,
 }
 
 impl HostParts {
     /// The process's mapping of part `part` of host region `region`, `bytes` of every unit,
-    /// mapped through `client` and registered with `device` by [`HostPart::map`] when no rank of
-    /// the process mapped it before.
+    /// mapped through `client` and registered with `device` by [`HostPart::map`] when no live
+    /// rank or epoch of this process currently maps it. When already live, ensures segments up to
+    /// `active_units` are registered without re-mapping or re-registering existing segments.
     ///
     /// # Errors
     ///
@@ -165,41 +272,334 @@ impl HostParts {
         device: DeviceId,
         (region, part): (&str, u32),
         bytes: u64,
+        active_units: Option<u32>,
         numa_node: Option<u32>,
     ) -> Result<Arc<HostPart>> {
-        let slot = {
-            let mut parts = service::lock(&self.parts);
-            Arc::clone(parts.entry((region.to_owned(), part)).or_default())
-        };
+        let key = (current_deployment(), region.to_owned(), part);
+        self.cache.get_or_map(
+            key,
+            |held| {
+                if held.bytes != bytes {
+                    return Err(Error::Invalid(format!(
+                        "part {part} of host region {region} is mapped with {} bytes of a unit, \
+                         and asked for with {bytes}",
+                        held.bytes
+                    )));
+                }
+                held.ensure_registered_units(active_units.unwrap_or(held.units))?;
+                Ok(())
+            },
+            || HostPart::map(client, device, region, part, bytes, active_units, numa_node),
+        )
+    }
 
-        let mut slot = service::lock(&slot);
-        if let Some(held) = slot.as_ref() {
-            if held.bytes != bytes {
-                return Err(Error::Invalid(format!(
-                    "part {part} of host region {region} is mapped with {} bytes of a unit, \
-                     and asked for with {bytes}",
-                    held.bytes
-                )));
-            }
-            return Ok(Arc::clone(held));
+    /// Prunes the cached slot for `(region, part)` once no rank or sibling epoch still holds an
+    /// [`Arc<HostPart>`] for it.
+    pub(crate) fn prune(&self, region: &str, part: u32) {
+        let key = (current_deployment(), region.to_owned(), part);
+        self.cache.prune_key(&key);
+    }
+
+    /// Prunes every dead cached slot belonging to temporary host `region` in the current
+    /// deployment without disturbing any sibling epoch that still holds a live [`Arc<HostPart>`].
+    pub(crate) fn prune_region(&self, region: &str) {
+        let dep = current_deployment();
+        self.cache.prune_region(dep.as_deref(), region);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct FakePart {
+        bytes: u64,
+        registered_units: AtomicU32,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for FakePart {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
         }
-
-        let held = Arc::new(HostPart::map(
-            client, device, region, part, bytes, numa_node,
-        )?);
-        *slot = Some(Arc::clone(&held));
-        Ok(held)
     }
 
-    /// Drops the cached mapping slot for `(region, part)` so once every rank detaches a temporary
-    /// switch-time host region, the last [`Arc<HostPart>`] unregisters and unmaps cleanly.
-    pub(crate) fn remove(&self, region: &str, part: u32) {
-        service::lock(&self.parts).remove(&(region.to_owned(), part));
+    #[test]
+    fn shared_host_part_cache_maps_once_across_epochs_grows_and_drops_on_last_detach() {
+        let cache = HostPartCache::<FakePart>::default();
+        let map_calls = AtomicUsize::new(0);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let key = (Some("dep-a".to_owned()), "host kv 0 abc".to_owned(), 0);
+
+        // Epoch 1 maps the region with `active_units = 608`.
+        let epoch1 = cache
+            .get_or_map(
+                key.clone(),
+                |_| panic!("first epoch must miss cache"),
+                || {
+                    map_calls.fetch_add(1, Ordering::AcqRel);
+                    Ok(FakePart {
+                        bytes: 1_310_720,
+                        registered_units: AtomicU32::new(608),
+                        drops: Arc::clone(&drops),
+                    })
+                },
+            )
+            .expect("epoch 1 maps");
+        assert_eq!(map_calls.load(Ordering::Acquire), 1);
+
+        // Co-resident Epoch 2 reuses the exact same `Arc` with ZERO duplicate map/register and
+        // grows its registered prefix from 608 -> 1392.
+        let epoch2 = cache
+            .get_or_map(
+                key.clone(),
+                |held| {
+                    assert_eq!(held.bytes, 1_310_720);
+                    held.registered_units.fetch_max(1_392, Ordering::AcqRel);
+                    Ok(())
+                },
+                || panic!("co-resident epoch must reuse live portable mapping"),
+            )
+            .expect("epoch 2 reuses");
+        assert!(Arc::ptr_eq(&epoch1, &epoch2));
+        assert_eq!(map_calls.load(Ordering::Acquire), 1);
+        assert_eq!(epoch1.registered_units.load(Ordering::Acquire), 1_392);
+
+        // Epoch 1 detaches and prunes while Epoch 2 is still live: part must NOT drop and the
+        // shared slot stays live so Epoch 3 still reuses it with zero re-registration.
+        drop(epoch1);
+        cache.prune_key(&key);
+        cache.prune_region(Some("dep-a"), "host kv 0 abc");
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+
+        let epoch3 = cache
+            .get_or_map(
+                key.clone(),
+                |_| Ok(()),
+                || panic!("epoch 3 must still reuse while epoch 2 holds part"),
+            )
+            .expect("epoch 3 reuses");
+        assert!(Arc::ptr_eq(&epoch2, &epoch3));
+        assert_eq!(map_calls.load(Ordering::Acquire), 1);
+
+        // Different deployment with the same region name stays isolated.
+        let other_dep_key = (Some("dep-b".to_owned()), "host kv 0 abc".to_owned(), 0);
+        let other_dep = cache
+            .get_or_map(
+                other_dep_key.clone(),
+                |_| panic!("distinct deployment must not alias"),
+                || {
+                    map_calls.fetch_add(1, Ordering::AcqRel);
+                    Ok(FakePart {
+                        bytes: 1_310_720,
+                        registered_units: AtomicU32::new(64),
+                        drops: Arc::clone(&drops),
+                    })
+                },
+            )
+            .expect("dep-b maps independently");
+        assert!(!Arc::ptr_eq(&epoch2, &other_dep));
+        assert_eq!(map_calls.load(Ordering::Acquire), 2);
+
+        // Last epochs of `dep-a` detach -> `FakePart` drops immediately and slot prunes cleanly.
+        drop(epoch2);
+        drop(epoch3);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        cache.prune_region(Some("dep-a"), "host kv 0 abc");
+        assert_eq!(service::lock(&cache.parts).len(), 1);
+
+        drop(other_dep);
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+        cache.prune_key(&other_dep_key);
+        assert!(service::lock(&cache.parts).is_empty());
     }
 
-    /// Drops every cached mapping slot belonging to temporary host `region` (across all parts on
-    /// this process), including slots mapped before a partial-failure rollback completed install.
-    pub(crate) fn remove_region(&self, region: &str) {
-        service::lock(&self.parts).retain(|(name, _), _| name != region);
+    #[test]
+    fn epoch_context_shares_one_host_parts_registry_across_co_resident_epochs() {
+        let shared = Arc::new(HostParts::default());
+        let mut epoch_a = EpochContext::default();
+        epoch_a.host_parts = Some(Arc::clone(&shared));
+        epoch_a.epoch_key = Some(("dep".to_owned(), 1, 10));
+
+        let mut epoch_b = EpochContext::default();
+        epoch_b.host_parts = Some(Arc::clone(&shared));
+        epoch_b.epoch_key = Some(("dep".to_owned(), 1, 11));
+
+        let got_a = {
+            let _guard = epoch_a.enter();
+            EpochContext::current().shared_host_parts()
+        };
+        let got_b = {
+            let _guard = epoch_b.enter();
+            EpochContext::current().shared_host_parts()
+        };
+        assert!(Arc::ptr_eq(&shared, &got_a));
+        assert!(Arc::ptr_eq(&got_a, &got_b));
+
+        // Outside any hosted `Process`, `shared_host_parts()` allocates a standalone registry.
+        let standalone_1 = EpochContext::default().shared_host_parts();
+        let standalone_2 = EpochContext::default().shared_host_parts();
+        assert!(!Arc::ptr_eq(&standalone_1, &standalone_2));
+    }
+
+    /// Regression for `#2311` P1: `prune_key` and `prune_region` must never evict a slot while an
+    /// in-flight `get_or_map` caller already holds a cloned `Arc<Mutex<Weak<T>>>` before acquiring
+    /// the slot mutex (`Arc::strong_count(slot) > 1`), preventing detached orphan slots and
+    /// duplicate concurrent host mappings across sibling DP ranks or co-resident epochs.
+    #[test]
+    fn host_part_cache_prune_never_detaches_in_flight_slot_under_concurrent_get_or_map() {
+        let cache = Arc::new(HostPartCache::<FakePart>::default());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let key = (Some("dep-race".to_owned()), "host kv 1 race".to_owned(), 0);
+
+        // 1. Deterministic TOCTOU window: old epoch drops its last `Arc<FakePart>` leaving an
+        //    unlocked dead slot (`weak.strong_count() == 0`), a new caller clones the slot `Arc`
+        //    from `self.parts` before locking it (`Arc::strong_count == 2`), and the old epoch
+        //    invokes `prune_key` + `prune_region`.
+        let initial = cache
+            .get_or_map(
+                key.clone(),
+                |_| panic!("first call must miss"),
+                || {
+                    Ok(FakePart {
+                        bytes: 4096,
+                        registered_units: AtomicU32::new(8),
+                        drops: Arc::clone(&drops),
+                    })
+                },
+            )
+            .expect("initial map");
+        drop(initial);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+
+        let in_flight_slot = Arc::clone(
+            service::lock(&cache.parts)
+                .get(&key)
+                .expect("slot present before prune"),
+        );
+        assert_eq!(Arc::strong_count(&in_flight_slot), 2);
+        cache.prune_key(&key);
+        cache.prune_region(Some("dep-race"), "host kv 1 race");
+        let retained_slot = Arc::clone(
+            service::lock(&cache.parts)
+                .get(&key)
+                .expect("prune must not detach slot held by an in-flight get_or_map caller"),
+        );
+        assert!(Arc::ptr_eq(&in_flight_slot, &retained_slot));
+        drop(retained_slot);
+
+        // Completing the in-flight caller's miss inside `in_flight_slot` publishes into the live
+        // table entry so a sibling rank hits the exact same `Arc<FakePart>`.
+        let remapped = {
+            let mut guard = service::lock(&in_flight_slot);
+            assert!(guard.upgrade().is_none());
+            let fresh = Arc::new(FakePart {
+                bytes: 4096,
+                registered_units: AtomicU32::new(16),
+                drops: Arc::clone(&drops),
+            });
+            *guard = Arc::downgrade(&fresh);
+            fresh
+        };
+        drop(in_flight_slot);
+
+        let sibling = cache
+            .get_or_map(
+                key.clone(),
+                |held| {
+                    assert_eq!(held.registered_units.load(Ordering::Acquire), 16);
+                    Ok(())
+                },
+                || panic!("sibling rank must reuse non-detached slot without duplicate map"),
+            )
+            .expect("sibling reuses remapped part");
+        assert!(Arc::ptr_eq(&remapped, &sibling));
+
+        // Dropping both strong handles and pruning now removes the unshared dead slot cleanly.
+        drop(remapped);
+        drop(sibling);
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+        cache.prune_region(Some("dep-race"), "host kv 1 race");
+        assert!(service::lock(&cache.parts).is_empty());
+
+        // 2. Multi-threaded contention: 4 sibling mapper threads race against 2 pruner threads
+        //    across 100 rounds; every mapper in a round must observe the exact same live `Arc`
+        //    instance (single active mapping per key at all times).
+        let live_instances = Arc::new(AtomicUsize::new(0));
+        let max_concurrent_live = Arc::new(AtomicUsize::new(0));
+        struct TrackedPart {
+            live: Arc<AtomicUsize>,
+        }
+        impl Drop for TrackedPart {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let race_cache = Arc::new(HostPartCache::<TrackedPart>::default());
+        for _ in 0..100 {
+            let barrier = Arc::new(std::sync::Barrier::new(6));
+            let results: Vec<Arc<TrackedPart>> = std::thread::scope(|scope| {
+                let mut mappers = Vec::new();
+                for _ in 0..4 {
+                    let cache = Arc::clone(&race_cache);
+                    let key = key.clone();
+                    let barrier = Arc::clone(&barrier);
+                    let live = Arc::clone(&live_instances);
+                    let max_live = Arc::clone(&max_concurrent_live);
+                    mappers.push(scope.spawn(move || {
+                        barrier.wait();
+                        cache
+                            .get_or_map(
+                                key,
+                                |_| Ok(()),
+                                || {
+                                    let now = live.fetch_add(1, Ordering::AcqRel) + 1;
+                                    max_live.fetch_max(now, Ordering::AcqRel);
+                                    Ok(TrackedPart { live })
+                                },
+                            )
+                            .expect("concurrent get_or_map succeeds")
+                    }));
+                }
+                let mut pruners = Vec::new();
+                for idx in 0..2 {
+                    let cache = Arc::clone(&race_cache);
+                    let key = key.clone();
+                    let barrier = Arc::clone(&barrier);
+                    pruners.push(scope.spawn(move || {
+                        barrier.wait();
+                        if idx == 0 {
+                            cache.prune_key(&key);
+                        } else {
+                            cache.prune_region(Some("dep-race"), "host kv 1 race");
+                        }
+                    }));
+                }
+                for handle in pruners {
+                    handle.join().expect("pruner thread succeeds");
+                }
+                mappers
+                    .into_iter()
+                    .map(|handle| handle.join().expect("mapper thread succeeds"))
+                    .collect()
+            });
+            for other in &results[1..] {
+                assert!(
+                    Arc::ptr_eq(&results[0], other),
+                    "all concurrent sibling mappers must share one live mapping instance"
+                );
+            }
+            drop(results);
+            race_cache.prune_key(&key);
+        }
+        assert_eq!(live_instances.load(Ordering::Acquire), 0);
+        assert_eq!(
+            max_concurrent_live.load(Ordering::Acquire),
+            1,
+            "at most one live mapping may ever coexist per key"
+        );
+        assert!(service::lock(&race_cache.parts).is_empty());
     }
 }

@@ -874,7 +874,7 @@ pub(crate) fn start(
         } else {
             (None, None)
         };
-        let host_parts = Arc::new(crate::storage::pool::host_pages::HostParts::default());
+        let host_parts = crate::process::control::host::EpochContext::current().shared_host_parts();
         let mut created = open_ranks_with(&mut ranks, &open, &opened, markers.as_ref(), &store)?;
         bind(&mut ranks, &open, &opened, Placing::Here, &host_parts)?;
 

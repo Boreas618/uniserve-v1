@@ -431,9 +431,11 @@ pub(crate) struct WeightBinding {
     /// them is computed in the pools, so the restore recomputes it.
     derived_stale: AtomicBool,
     ledger: QuotaLedger,
-    /// Shared per-process registry of temporary switch-time host parts mapped on demand when
-    /// `host_tier = false`, evicted cleanly on [`Self::detach_temporary_host_parts`].
-    switch_host_parts: crate::storage::pool::host_pages::HostParts,
+    /// Process-wide shared registry of host parts (permanent and switch-time) inherited from
+    /// [`crate::process::control::host::EpochContext`], so co-resident epochs share a single
+    /// portable mapping/registration per `(deployment, region, part)` and dead slots prune cleanly
+    /// on [`Self::detach_temporary_host_parts`].
+    switch_host_parts: Arc<crate::storage::pool::host_pages::HostParts>,
 }
 
 /// An expert redistribution between its pairing and its commit.
@@ -627,7 +629,8 @@ impl WeightBinding {
             graphs_suspended: AtomicBool::new(false),
             derived_stale: AtomicBool::new(false),
             ledger,
-            switch_host_parts: crate::storage::pool::host_pages::HostParts::default(),
+            switch_host_parts: crate::process::control::host::EpochContext::current()
+                .shared_host_parts(),
         }
     }
 

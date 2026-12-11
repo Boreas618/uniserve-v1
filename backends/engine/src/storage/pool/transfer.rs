@@ -5,7 +5,7 @@ use platform::{CopyBatch, Event, Lease, Pending, ReadWrite, SmCopyBatch, Stream}
 use storage::runtime::Page;
 
 use super::KvStorage;
-use super::host::HostCache;
+use super::host::{HostCache, HostRegionSpec};
 use super::host_pages::HostParts;
 use super::layout;
 use super::per_page::push_matching_moves;
@@ -199,7 +199,7 @@ impl KvStorage {
     pub(crate) fn map_host_parts(
         &mut self,
         (mapped, client): (&HostParts, &StorageClient),
-        (regions, part): (&[Option<(&str, u64)>], u32),
+        (regions, part): (&[Option<HostRegionSpec<'_>>], u32),
         stream: Stream,
     ) -> Result<()> {
         let device = self.arena.device_id().ok_or(Error::State(

@@ -281,6 +281,60 @@ pub enum Message {
     Shutdown,
 }
 
+impl Message {
+    /// Static variant label emitted in `scheduler:apply` slow-loop diagnostics so stalls attribute
+    /// unambiguously to the exact message variant without formatting message payloads.
+    pub(crate) fn kind_name(&self) -> &'static str {
+        match self {
+            Self::AddRequest(..) => "AddRequest",
+            Self::WarmUp(..) => "WarmUp",
+            Self::Cancel(..) => "Cancel",
+            Self::Consumed(..) => "Consumed",
+            Self::Output(..) => "Output",
+            Self::Submit(..) => "Submit",
+            Self::Failed(..) => "Failed",
+            Self::Pause(..) => "Pause",
+            Self::Resume => "Resume",
+            Self::Relist => "Relist",
+            Self::Drain(..) => "Drain",
+            Self::AwaitDrainIdle(..) => "AwaitDrainIdle",
+            Self::Prepare(..) => "Prepare",
+            Self::SetSchedule(..) => "SetSchedule",
+            Self::RollbackSchedule(..) => "RollbackSchedule",
+            Self::CommitSchedule => "CommitSchedule",
+            Self::Numerics(..) => "Numerics",
+            Self::SetGraphs(..) => "SetGraphs",
+            Self::Retune => "Retune",
+            Self::Flush(..) => "Flush",
+            Self::Resize(..) => "Resize",
+            Self::Growing(..) => "Growing",
+            Self::PoolCapacity(..) => "PoolCapacity",
+            Self::PoolFree(..) => "PoolFree",
+            Self::CancelExpand { .. } => "CancelExpand",
+            Self::RegionSessions(..) => "RegionSessions",
+            Self::Bound(..) => "Bound",
+            Self::Demote(..) => "Demote",
+            Self::PrecopyDemand(..) => "PrecopyDemand",
+            Self::Precopy(..) => "Precopy",
+            Self::InspectTail(..) => "InspectTail",
+            Self::DemoteUnheld(..) => "DemoteUnheld",
+            Self::AttachHost(..) => "AttachHost",
+            Self::DetachHost(..) => "DetachHost",
+            Self::LiftBound(..) => "LiftBound",
+            Self::PinSharedPrefixes(..) => "PinSharedPrefixes",
+            Self::UnpinSharedPrefixes(..) => "UnpinSharedPrefixes",
+            Self::SeedSharedPrefixes(..) => "SeedSharedPrefixes",
+            Self::SetTransfer { .. } => "SetTransfer",
+            Self::SavePolicies(..) => "SavePolicies",
+            Self::RestorePolicies(..) => "RestorePolicies",
+            Self::Follow(..) => "Follow",
+            Self::CancelFollow { .. } => "CancelFollow",
+            Self::SetCacheReporting(..) => "SetCacheReporting",
+            Self::Shutdown => "Shutdown",
+        }
+    }
+}
+
 /// The bytes of a record's length word in a ring of a queue pair, sourced directly from
 /// [`storage::queue::LENGTH_WORD`].
 const LENGTH_WORD: usize = storage::queue::LENGTH_WORD;
@@ -866,6 +920,7 @@ impl Scheduler {
             };
 
             for message in first.into_iter().chain(inbox.try_iter()) {
+                let kind = message.kind_name();
                 let wall_start = Instant::now();
                 let cpu_start = service::thread_cpu_us();
                 self.apply(message);
@@ -878,8 +933,9 @@ impl Scheduler {
                         wall_us,
                         cpu_us,
                         format_args!(
-                            "scheduler={} running={} waiting={}",
+                            "scheduler={} msg={} running={} waiting={}",
                             self.policy.index,
+                            kind,
                             self.requests.len(),
                             self.requests.waiting.len()
                         ),
@@ -910,8 +966,10 @@ impl Scheduler {
                 );
             }
             let idle_moves = self.has_idle_moves();
+            let ready_demote = self.has_ready_demote_unheld();
             ready = formed
                 || idle_moves
+                || ready_demote
                 || (!self.lifecycle.stopped && !self.pair.arm(self.interest(), self.seen));
         }
     }
@@ -1279,6 +1337,8 @@ impl Scheduler {
             self.trigger_hold_shrink(&stalled_resize_arenas);
         }
 
+        self.advance_demote_unheld();
+        self.reply_to_demote();
         self.flush_evicts();
         if self.pair.give_up_late_copies() > 0 {
             self.pair.flush(self.executor.as_ref());
@@ -1355,6 +1415,8 @@ impl Scheduler {
         }
         self.refill();
         self.flush_stores();
+        self.advance_demote_unheld();
+        self.reply_to_demote();
         self.flush_evicts();
         self.pair.flush(self.executor.as_ref());
         if let Err(error) = self.pair.post() {

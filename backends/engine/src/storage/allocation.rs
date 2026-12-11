@@ -12,7 +12,7 @@
 //! graph captured over it, so the storage is released only once both are gone.
 
 use std::os::fd::OwnedFd;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use platform::private::{self, PrivateAllocation, PrivateReservation};
@@ -168,38 +168,8 @@ enum Kind {
     },
 }
 
-/// Non-destructively faults physical pages and installs page-table entries for
-/// `[pointer, pointer + len)` on the calling thread's NUMA node BEFORE entering
-/// `driver_gate` for `cuMemHostRegister_v2`.
-///
-/// On Linux `memfd`, newly extended tail pages are sparse holes until first fault; moving kernel
-/// page allocation and zero-fill out of `cuMemHostRegister_v2` avoids holding `driver_gate`
-/// (which blocks live collective decode launches) across page faults.
-fn prefault_host_slice(pointer: *mut u8, len: usize, writable: bool) {
-    if len == 0 {
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let advice = if writable {
-            libc::MADV_POPULATE_WRITE
-        } else {
-            libc::MADV_POPULATE_READ
-        };
-        // SAFETY: `[pointer, pointer + len)` is a live `mmap` range owned by the caller; `madvise`
-        // with `MADV_POPULATE_*` is strictly non-destructive and best-effort (ignores `EINVAL` on
-        // older kernels).
-        unsafe {
-            let _ = libc::madvise(pointer.cast(), len, advice);
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (pointer, len, writable);
-    }
-}
-
-/// Pre-faults `[pointer, pointer + len)` outside `driver_gate` and registers it with CUDA.
+/// Registers `[pointer, pointer + len)` with CUDA (`HostRegistration::register` already pre-faults
+/// the range once outside `driver_gate` before calling `cuMemHostRegister_v2`).
 ///
 /// # Safety
 /// `[pointer, pointer + len)` must lie within a live mapping that outlives the returned
@@ -207,13 +177,9 @@ fn prefault_host_slice(pointer: *mut u8, len: usize, writable: bool) {
 unsafe fn register_host_slice(
     device: DeviceId,
     read_only: bool,
-    writable: bool,
     pointer: *mut u8,
     len: usize,
 ) -> Result<HostRegistration> {
-    // Pre-fault backing memfd pages outside `driver_gate` so kernel page allocation and
-    // zero-fill never block live collective decode.
-    prefault_host_slice(pointer, len, writable);
     // SAFETY: caller guarantees `[pointer, pointer + len)` is live, disjoint, and outlives the
     // registration.
     let registration = unsafe {
@@ -235,10 +201,224 @@ pub(crate) fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-/// A shared mapping of a host memfd, registered once with CUDA so device copies read and write it
-/// directly. Field drop order is load-bearing: `registration` unregisters before `_memory` unmaps.
+/// Returns the alignment floor in bytes for host-part segment registration over `descriptor`: the
+/// maximum of the host OS page size (`sysconf(_SC_PAGESIZE)`) and the backing `memfd` block size
+/// (`fstat.st_blksize`, which reflects hugetlb page size when huge pages back the descriptor).
+fn backing_page_size(descriptor: &OwnedFd) -> u64 {
+    use std::os::fd::AsRawFd;
+
+    let os_page = crate::storage::pool::host_pages::os_page_size();
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `descriptor` is an open file descriptor and `stat` is a valid writable `libc::stat`.
+    let rc = unsafe { libc::fstat(descriptor.as_raw_fd(), stat.as_mut_ptr()) };
+    if rc == 0 {
+        // SAFETY: `fstat` succeeded and initialized `stat`.
+        let stat = unsafe { stat.assume_init() };
+        if let Ok(blk) = u64::try_from(stat.st_blksize)
+            && blk > 0
+        {
+            return os_page.max(blk);
+        }
+    }
+    os_page
+}
+
+/// Computes the fixed unit stride of each incrementally registered host segment from declared
+/// geometry:
+/// - `part_bytes`: bytes of one host unit on this rank,
+/// - `limit_units`: total capacity of the host part in units,
+/// - `page_size`: alignment floor in bytes (`max(os_page_size, fstat.st_blksize)`),
+/// - `target_segment_bytes`: hardware/runtime physical segment target (e.g. `SlabPool::slab_bytes`
+///   or `DeviceAllocation::granularity`).
+///
+/// Every non-zero segment boundary is a multiple of `lcm(part_bytes, page_size)`, so every
+/// incremental `cuMemHostRegister_v2` starts on a valid host/hugepage boundary and never splits a
+/// unit across two CUDA UVA registrations.
+pub(crate) fn host_segment_units(
+    part_bytes: u64,
+    limit_units: u32,
+    page_size: u64,
+    target_segment_bytes: u64,
+) -> u32 {
+    if limit_units <= 1 || part_bytes == 0 {
+        return limit_units.max(1);
+    }
+    let page = page_size.max(1);
+    let g = gcd_u64(part_bytes, page).max(1);
+    let align_units = u128::from(page / g);
+    if align_units >= u128::from(limit_units) {
+        return limit_units;
+    }
+    let align_bytes = align_units.saturating_mul(u128::from(part_bytes)).max(1);
+    let quanta = (u128::from(target_segment_bytes) / align_bytes).max(1);
+    let units = quanta
+        .saturating_mul(align_units)
+        .min(u128::from(limit_units));
+    u32::try_from(units).unwrap_or(limit_units).max(1)
+}
+
+/// One incrementally registered fixed-stride segment slot: lock-free `OnceLock` reads on the hot
+/// copy path paired with a per-segment init mutex so concurrent callers never double-register the
+/// same subrange and unrelated segments never contend.
+struct HostSegmentSlot<R> {
+    reg: OnceLock<R>,
+    init: Mutex<()>,
+}
+
+impl<R> Default for HostSegmentSlot<R> {
+    fn default() -> Self {
+        Self {
+            reg: OnceLock::new(),
+            init: Mutex::new(()),
+        }
+    }
+}
+
+/// Fixed-stride table of non-overlapping CUDA host registrations covering `[0, limit_units)` of
+/// one `SharedMap` host-tier part.
+///
+/// Partitioning on fixed multiples of `segment_units` guarantees:
+/// 1. Every single-unit host copy page lies strictly within one segment (preserving CUDA UVA's
+///    single-allocation `DeviceRange` contract);
+/// 2. Growing `active_units` registers only newly covered segments once, never overlapping or
+///    re-registering earlier segments;
+/// 3. Unused tail capacity `[active_units, limit_units)` is never prefaulted or registered.
+struct HostSegmentTable<R> {
+    part_bytes: usize,
+    limit_units: u32,
+    segment_units: u32,
+    total_bytes: usize,
+    slots: Vec<HostSegmentSlot<R>>,
+}
+
+impl<R> HostSegmentTable<R> {
+    fn new(limit_units: u32, part_bytes: usize, segment_units: u32) -> Result<Self> {
+        if limit_units == 0 || part_bytes == 0 || segment_units == 0 {
+            return Err(Error::Invalid(
+                "segmented host mapping requires positive limit_units, part_bytes, and segment_units"
+                    .into(),
+            ));
+        }
+        let total_bytes = usize::try_from(limit_units)
+            .ok()
+            .and_then(|units| units.checked_mul(part_bytes))
+            .ok_or_else(|| Error::Resource("host part byte length exceeds the address space"))?;
+        let segment_units = segment_units.min(limit_units).max(1);
+        let slot_count = usize::try_from(limit_units.div_ceil(segment_units))
+            .map_err(|_| Error::Resource("host segment count exceeds usize"))?;
+        let mut slots = Vec::with_capacity(slot_count);
+        slots.resize_with(slot_count, HostSegmentSlot::default);
+        Ok(Self {
+            part_bytes,
+            limit_units,
+            segment_units,
+            total_bytes,
+            slots,
+        })
+    }
+
+    fn segment_bounds(&self, idx: usize) -> (usize, usize) {
+        let start_unit = u64::try_from(idx)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::from(self.segment_units));
+        let end_unit = start_unit
+            .saturating_add(u64::from(self.segment_units))
+            .min(u64::from(self.limit_units));
+        let start = (start_unit as usize).saturating_mul(self.part_bytes);
+        let end = (end_unit as usize).saturating_mul(self.part_bytes);
+        (start, end)
+    }
+
+    fn ensure_segment<F>(&self, idx: usize, register: F) -> Result<&R>
+    where
+        F: FnOnce(usize, usize) -> Result<R>,
+    {
+        let slot = self.slots.get(idx).ok_or_else(|| {
+            Error::Invalid(format!(
+                "host segment index {idx} lies outside {} segments",
+                self.slots.len()
+            ))
+        })?;
+        if let Some(reg) = slot.reg.get() {
+            return Ok(reg);
+        }
+        let _guard = lock(&slot.init);
+        if let Some(reg) = slot.reg.get() {
+            return Ok(reg);
+        }
+        let (start, end) = self.segment_bounds(idx);
+        let reg = register(start, end - start)?;
+        let _ = slot.reg.set(reg);
+        slot.reg.get().ok_or_else(|| {
+            Error::Invariant("host segment registration missing immediately after init".into())
+        })
+    }
+
+    fn ensure_units<F>(&self, active_units: u32, mut register: F) -> Result<()>
+    where
+        F: FnMut(usize, usize) -> Result<R>,
+    {
+        let target = active_units.min(self.limit_units);
+        let needed =
+            usize::try_from(target.div_ceil(self.segment_units)).unwrap_or(self.slots.len());
+        for idx in 0..needed.min(self.slots.len()) {
+            let _ = self.ensure_segment(idx, &mut register)?;
+        }
+        Ok(())
+    }
+
+    fn segment_index_for(&self, offset: usize, bytes: usize) -> Result<(usize, usize)> {
+        let end = offset
+            .checked_add(bytes)
+            .ok_or_else(|| Error::Invalid("host lease offset + bytes overflows usize".into()))?;
+        if end > self.total_bytes {
+            return Err(Error::Invalid(format!(
+                "host lease [{offset}..{end}) lies outside {} mapped bytes",
+                self.total_bytes
+            )));
+        }
+        let unit = if offset == self.total_bytes && bytes == 0 {
+            (self.limit_units - 1) as usize
+        } else {
+            offset / self.part_bytes
+        };
+        let idx = unit / (self.segment_units as usize);
+        let (seg_start, seg_end) = self.segment_bounds(idx);
+        if offset < seg_start || end > seg_end {
+            return Err(Error::Invalid(format!(
+                "host lease [{offset}..{end}) crosses segment boundary [{seg_start}..{seg_end})"
+            )));
+        }
+        Ok((idx, offset - seg_start))
+    }
+
+    fn registered_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                slot.reg.get().map(|_| {
+                    let (start, end) = self.segment_bounds(idx);
+                    end - start
+                })
+            })
+            .sum()
+    }
+}
+
+enum HostRegistrations {
+    Whole(HostRegistration),
+    Segmented {
+        device: DeviceId,
+        read_only: bool,
+        table: HostSegmentTable<HostRegistration>,
+    },
+}
+
+/// A shared mapping of a host memfd, registered with CUDA so device copies read and write it
+/// directly. Field drop order is load-bearing: `registrations` unregisters before `_memory` unmaps.
 struct HostMapping {
-    registration: HostRegistration,
+    registrations: HostRegistrations,
     address: u64,
     bytes: usize,
     _memory: SharedMap,
@@ -258,14 +438,7 @@ impl Drop for SharedMap {
 }
 
 impl HostMapping {
-    /// Maps `total_bytes` of `descriptor` from its start, writable or read-only, and pins the full
-    /// range in `device`'s context (`cuMemHostRegister_v2`).
-    fn map(
-        descriptor: &OwnedFd,
-        total_bytes: usize,
-        device: DeviceId,
-        writable: bool,
-    ) -> Result<Self> {
+    fn mmap_shared(descriptor: &OwnedFd, total_bytes: usize, writable: bool) -> Result<SharedMap> {
         use std::os::fd::AsRawFd;
 
         if total_bytes == 0 {
@@ -298,41 +471,136 @@ impl HostMapping {
             ));
         }
 
-        // The mapping exists from here on, so a refused registration unmaps it on the way out.
-        let memory = SharedMap {
+        Ok(SharedMap {
             address: address as usize,
             bytes: total_bytes,
-        };
-        let pointer = address.cast::<u8>();
+        })
+    }
+
+    /// Maps `total_bytes` of `descriptor` from its start, writable or read-only, and pins the full
+    /// range in `device`'s context (`cuMemHostRegister_v2`).
+    fn map(
+        descriptor: &OwnedFd,
+        total_bytes: usize,
+        device: DeviceId,
+        writable: bool,
+    ) -> Result<Self> {
+        let memory = Self::mmap_shared(descriptor, total_bytes, writable)?;
+        let pointer = memory.address as *mut u8;
 
         // A read-only mapping registers for reads alone where the device supports it; elsewhere a
         // plain registration is used while the mmap itself remains `PROT_READ`.
         let read_only = !writable && HostRegistration::read_only_supported(device)?;
         // SAFETY: `[pointer, pointer + total_bytes)` lies strictly inside `memory`, which outlives
         // `registration` by struct field drop order.
-        let registration =
-            unsafe { register_host_slice(device, read_only, writable, pointer, total_bytes) }?;
+        let registration = unsafe { register_host_slice(device, read_only, pointer, total_bytes) }?;
         let base_address = registration.address();
 
         Ok(Self {
-            registration,
+            registrations: HostRegistrations::Whole(registration),
             address: base_address,
             bytes: total_bytes,
             _memory: memory,
         })
     }
 
-    /// Resolves `[offset, offset + bytes)` within the host registration.
+    /// Maps a unit-addressed host KV part covering `limit_units × part_bytes` once (`MAP_SHARED`,
+    /// touching zero sparse pages) and incrementally registers only the segments covering
+    /// `0..active_units`, releasing `driver_gate` between segments so live GPU work is never
+    /// blocked across a multi-gigabyte monolithic `cuMemHostRegister_v2`.
+    fn map_units(
+        descriptor: &OwnedFd,
+        (limit_units, active_units, part_bytes): (u32, u32, u64),
+        target_segment_bytes: u64,
+        device: DeviceId,
+        writable: bool,
+    ) -> Result<Self> {
+        let part_len = usize::try_from(part_bytes)
+            .map_err(|_| Error::Resource("host unit part_bytes exceeds usize"))?;
+        let page_size = backing_page_size(descriptor);
+        let segment_units =
+            host_segment_units(part_bytes, limit_units, page_size, target_segment_bytes);
+        let table = HostSegmentTable::new(limit_units, part_len, segment_units)?;
+        let total_bytes = table.total_bytes;
+        let memory = Self::mmap_shared(descriptor, total_bytes, writable)?;
+        let read_only = !writable && HostRegistration::read_only_supported(device)?;
+        let base_address = memory.address as u64;
+
+        let mapping = Self {
+            registrations: HostRegistrations::Segmented {
+                device,
+                read_only,
+                table,
+            },
+            address: base_address,
+            bytes: total_bytes,
+            _memory: memory,
+        };
+        mapping.ensure_registered_units(active_units)?;
+        Ok(mapping)
+    }
+
+    /// Ensures every fixed-stride segment covering `0..active_units` is registered with CUDA.
+    /// Already-registered segments are skipped in O(1); newly active segments register one by one,
+    /// releasing `driver_gate` between segments.
+    fn ensure_registered_units(&self, active_units: u32) -> Result<()> {
+        let HostRegistrations::Segmented {
+            device,
+            read_only,
+            table,
+        } = &self.registrations
+        else {
+            return Ok(());
+        };
+        let base = self._memory.address as *mut u8;
+        table.ensure_units(active_units, |offset, len| {
+            // SAFETY: `[base + offset, base + offset + len)` lies strictly within `self._memory`,
+            // which outlives `self.registrations` by struct field drop order, and fixed-stride
+            // slots never overlap.
+            unsafe { register_host_slice(*device, *read_only, base.add(offset), len) }
+        })
+    }
+
+    /// Resolves `[offset, offset + bytes)` within a single live CUDA host registration.
     fn slice_range(&self, offset: usize, bytes: usize) -> Result<DeviceRange> {
-        Ok(DeviceRange::from(&self.registration).slice(offset, bytes)?)
+        match &self.registrations {
+            HostRegistrations::Whole(registration) => {
+                Ok(DeviceRange::from(registration).slice(offset, bytes)?)
+            }
+            HostRegistrations::Segmented {
+                device,
+                read_only,
+                table,
+            } => {
+                let (idx, rel_offset) = table.segment_index_for(offset, bytes)?;
+                let base = self._memory.address as *mut u8;
+                let reg = table.ensure_segment(idx, |seg_offset, seg_len| {
+                    // SAFETY: `[base + seg_offset, base + seg_offset + seg_len)` lies strictly
+                    // inside `self._memory` and does not overlap any other segment slot.
+                    unsafe {
+                        register_host_slice(*device, *read_only, base.add(seg_offset), seg_len)
+                    }
+                })?;
+                Ok(DeviceRange::from(reg).slice(rel_offset, bytes)?)
+            }
+        }
     }
 
     fn registered_bytes(&self) -> usize {
-        self.bytes
+        match &self.registrations {
+            HostRegistrations::Whole(_) => self.bytes,
+            HostRegistrations::Segmented { table, .. } => table.registered_bytes(),
+        }
     }
 
     fn primary_range(&self) -> DeviceRange {
-        DeviceRange::from(&self.registration)
+        match &self.registrations {
+            HostRegistrations::Whole(registration) => DeviceRange::from(registration),
+            // Segmented host-tier mappings hold independent per-segment UVA registrations and are
+            // addressed strictly per segment through [`Storage::host_lease`], never as one
+            // cross-segment `DeviceRange`.
+            HostRegistrations::Segmented { .. } => DeviceRange::EMPTY,
+        }
     }
 }
 
@@ -1033,8 +1301,8 @@ impl Storage {
     }
 
     /// Maps host storage the Storage Server keeps, `bytes` long, through its `descriptor`,
-    /// writable or read-only, registered in `device`'s context: a rank's part of a host region,
-    /// which the rank's copies write and read.
+    /// writable or read-only, registered in `device`'s context: whole-buffer host storage such as
+    /// offloaded weights or exclusive retained host buffers.
     pub(crate) fn map_host(
         descriptor: OwnedFd,
         bytes: usize,
@@ -1045,6 +1313,40 @@ impl Storage {
         Ok(Arc::new(Self {
             kind: Kind::HostMapped(mapping),
         }))
+    }
+
+    /// Maps unit-addressed host KV-tier storage of capacity `limit_units × part_bytes` through
+    /// `descriptor`, incrementally registering only fixed-stride segments covering `0..active_units`
+    /// sized from `target_segment_bytes` (e.g. `SlabPool::slab_bytes`), leaving unused tail capacity
+    /// unfaulted and unregistered until needed.
+    pub(crate) fn map_host_units(
+        descriptor: OwnedFd,
+        (limit_units, active_units, part_bytes): (u32, u32, u64),
+        target_segment_bytes: u64,
+        device: DeviceId,
+        writable: bool,
+    ) -> Result<Arc<Self>> {
+        let mapping = HostMapping::map_units(
+            &descriptor,
+            (limit_units, active_units, part_bytes),
+            target_segment_bytes,
+            device,
+            writable,
+        )?;
+        Ok(Arc::new(Self {
+            kind: Kind::HostMapped(mapping),
+        }))
+    }
+
+    /// Incrementally registers any host segments covering `0..active_units` that have not been
+    /// registered yet (O(1) no-op for segments already registered).
+    pub(crate) fn ensure_host_units(&self, active_units: u32) -> Result<()> {
+        let Kind::HostMapped(mapping) = &self.kind else {
+            return Err(Error::State(
+                "ensure_host_units requires host-mapped storage",
+            ));
+        };
+        mapping.ensure_registered_units(active_units)
     }
 
     /// Returns a page-locked [`Lease`] over `[offset, offset + bytes)` of a host-mapped storage,
@@ -1397,33 +1699,126 @@ mod tests {
     }
 
     #[test]
-    fn prefault_host_slice_is_non_destructive_on_mapped_memory() {
-        let len = 131_072usize;
-        // SAFETY: anonymous private mapping for unit test; unmapped before return.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(ptr, libc::MAP_FAILED);
-        // Write sentinel bytes across two 64 KiB pages and verify prefaulting preserves them.
-        // SAFETY: `ptr` points to `len` writable bytes.
-        unsafe {
-            let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len);
-            slice[0] = 0x5A;
-            slice[65_536] = 0xA5;
-            super::prefault_host_slice(ptr.cast::<u8>(), len, true);
-            assert_eq!(slice[0], 0x5A);
-            assert_eq!(slice[65_536], 0xA5);
-            super::prefault_host_slice(ptr.cast::<u8>(), len, false);
-            assert_eq!(slice[0], 0x5A);
-            assert_eq!(slice[65_536], 0xA5);
-            libc::munmap(ptr, len);
-        }
+    fn host_segment_units_aligns_to_page_and_unit_boundaries_without_overflow() {
+        // Class 0 on GB200: 1.25 MiB units, 64 KiB OS page, 256 MiB slab target.
+        let c0_part = 1_310_720u64;
+        let slab_256m = 256u64 * 1024 * 1024;
+        let c0_stride = super::host_segment_units(c0_part, 21_951, 65_536, slab_256m);
+        assert_eq!(c0_stride, 204);
+        assert_eq!((u64::from(c0_stride) * c0_part) % 65_536, 0);
+
+        // Class 1 on GB200: 64,389,120 B units (multiple of 32 KiB, NOT 64 KiB).
+        // On a 64 KiB kernel, `align_units = 2` (122.8 MiB) so stride must be an even unit count.
+        let c1_part = 64_389_120u64;
+        let c1_stride_64k = super::host_segment_units(c1_part, 506, 65_536, slab_256m);
+        assert_eq!(c1_stride_64k, 4);
+        assert_eq!((u64::from(c1_stride_64k) * c1_part) % 65_536, 0);
+
+        // On a 4 KiB kernel, `align_units = 1`, stride = 4 units (245.6 MiB).
+        let c1_stride_4k = super::host_segment_units(c1_part, 506, 4_096, slab_256m);
+        assert_eq!(c1_stride_4k, 4);
+        assert_eq!((u64::from(c1_stride_4k) * c1_part) % 4_096, 0);
+
+        // Class 2 on GB200: 128 KiB units -> 2048 units = 256 MiB exact stride.
+        let c2_part = 131_072u64;
+        let c2_stride = super::host_segment_units(c2_part, 19_332, 65_536, slab_256m);
+        assert_eq!(c2_stride, 2_048);
+
+        // When `limit_units` is smaller than one alignment quantum, clamp cleanly to `limit_units`.
+        assert_eq!(super::host_segment_units(c1_part, 1, 65_536, slab_256m), 1);
+    }
+
+    #[test]
+    fn host_segment_table_registers_only_active_prefix_and_grows_incrementally_once() {
+        // 506 limit units × 64 KiB each, stride = 4 units per segment -> 127 segments.
+        let part_bytes = 65_536usize;
+        let table = super::HostSegmentTable::<(usize, usize)>::new(506, part_bytes, 4)
+            .expect("valid segment table");
+
+        // Initial active = 5 units -> registers ONLY segments 0 ([0..4)) and 1 ([4..8)), leaving
+        // segments 2..127 (498 units = 98.4% of limit) completely unregistered.
+        let mut calls = Vec::new();
+        table
+            .ensure_units(5, |off, len| {
+                calls.push((off, len));
+                Ok((off, len))
+            })
+            .expect("initial active registration");
+        assert_eq!(
+            calls,
+            vec![(0, 4 * part_bytes), (4 * part_bytes, 4 * part_bytes)]
+        );
+        assert_eq!(table.registered_bytes(), 8 * part_bytes);
+
+        // Repeating `ensure_units(5)` or smaller is a strict O(1) no-op (zero driver calls).
+        table
+            .ensure_units(5, |off, len| {
+                calls.push((off, len));
+                Ok((off, len))
+            })
+            .expect("idempotent ensure_units");
+        assert_eq!(calls.len(), 2);
+
+        // Growing active to 10 units registers ONLY segment 2 ([8..12)), never re-registering 0..2.
+        table
+            .ensure_units(10, |off, len| {
+                calls.push((off, len));
+                Ok((off, len))
+            })
+            .expect("incremental growth");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2], (8 * part_bytes, 4 * part_bytes));
+        assert_eq!(table.registered_bytes(), 12 * part_bytes);
+
+        // Single-unit lookup inside an already-registered segment succeeds without re-registering;
+        // cross-segment span is rejected; final partial segment clamps to `limit_units = 506`.
+        let (idx, rel) = table
+            .segment_index_for(9 * part_bytes + 128, 1024)
+            .expect("unit 9 inside segment 2");
+        assert_eq!((idx, rel), (2, part_bytes + 128));
+        assert!(
+            table
+                .segment_index_for(3 * part_bytes, 2 * part_bytes)
+                .is_err(),
+            "cross-segment span must be rejected"
+        );
+
+        let (last_idx, last_rel) = table
+            .segment_index_for(505 * part_bytes, part_bytes)
+            .expect("last unit inside final segment");
+        assert_eq!((last_idx, last_rel), (126, part_bytes));
+        assert_eq!(
+            table.segment_bounds(126),
+            (504 * part_bytes, 506 * part_bytes)
+        );
+    }
+
+    #[test]
+    fn host_segment_table_retries_cleanly_after_transient_registration_error() {
+        let part_bytes = 4_096usize;
+        let table = super::HostSegmentTable::<(usize, usize)>::new(8, part_bytes, 4)
+            .expect("valid segment table");
+
+        let mut attempts = 0usize;
+        let err = table.ensure_units(8, |off, len| {
+            attempts += 1;
+            if attempts == 2 {
+                return Err(super::Error::Resource("simulated transient driver failure"));
+            }
+            Ok((off, len))
+        });
+        assert!(err.is_err());
+        assert_eq!(table.registered_bytes(), 4 * part_bytes);
+
+        // Retrying succeeds by registering ONLY failed segment 1, without re-registering segment 0.
+        let mut retry_calls = Vec::new();
+        table
+            .ensure_units(8, |off, len| {
+                retry_calls.push((off, len));
+                Ok((off, len))
+            })
+            .expect("retry succeeds");
+        assert_eq!(retry_calls, vec![(4 * part_bytes, 4 * part_bytes)]);
+        assert_eq!(table.registered_bytes(), 8 * part_bytes);
     }
 }

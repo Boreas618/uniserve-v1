@@ -94,7 +94,7 @@ pub(super) fn start_peer(
         } else {
             (None, None)
         };
-        let host_parts = Arc::new(crate::storage::pool::host_pages::HostParts::default());
+        let host_parts = crate::process::control::host::EpochContext::current().shared_host_parts();
         let created = open_ranks_with(&mut ranks, &open, &opened, markers.as_ref(), &store)?;
         // The scheduler node states where the ranks keep their units at its own host's buffer
         // pool, naming this host's Storage Server.

@@ -41,14 +41,33 @@ pub(in crate::scheduler) enum Listing {
     },
 }
 
-/// In-flight `DemoteUnheld` offload tracking: replies with [`DemotedUnheld`] once all issued host
-/// stores finish.
+/// One queued live unheld full block waiting for its incremental `DemoteUnheld` store wave.
+pub(super) struct QueuedDemote {
+    pub(super) group_idx: usize,
+    pub(super) block: usize,
+    pub(super) key: Key,
+}
+
+/// In-flight `DemoteUnheld` offload tracking: feeds superseded/sub-block reclaims and unheld full
+/// block demotions incrementally within existing ring (`Pair::max_evict_keys` /
+/// `Pair::max_store_keys`) and `copy_budget` limits, and replies with [`DemotedUnheld`] once all
+/// queued and issued host stores settle.
 pub(in crate::scheduler) struct DemoteUnheld {
     pub(super) reply: Sender<DemotedUnheld>,
     /// Pending host-store keys awaited by this region's `DemoteUnheld`, mapped to the exact
     /// `Contexts` block identity on this region to demote or reclaim once the shared host store
     /// settles.
     pub(super) pending: HashMap<Key, usize>,
+    /// Remaining superseded checkpoints and sub-block tail blocks queued for incremental
+    /// `Input::Reclaim` slices bounded by `Pair::max_evict_keys()`.
+    pub(super) queued_reclaims: VecDeque<usize>,
+    /// Remaining live unheld full blocks queued per `(group, class)` for incremental
+    /// `Input::Demote` waves bounded by `copy_budget` and `Pair::max_store_keys()`.
+    pub(super) queued_demotes: BTreeMap<(GroupId, u8), VecDeque<QueuedDemote>>,
+    /// `(group, class)` buckets whose host store failed (e.g. `Completion::Shortage` on a full
+    /// host region), fast-circuited directly to `Input::Reclaim` without emitting extra `Store`
+    /// RPCs.
+    pub(super) failed_buckets: HashSet<(GroupId, u8)>,
     pub(super) blocks: u32,
     pub(super) bytes: u64,
     pub(super) by_class: Vec<u32>,
@@ -332,6 +351,30 @@ impl Scheduler {
                     .into_iter()
                     .map(|key| (key, StoreEnd::Failed)),
             );
+        }
+
+        // Fast-circuit any queued `DemoteUnheld` blocks for classes that no longer have an
+        // attached host tier directly into `Input::Reclaim` so the caller can reclaim GPU pages
+        // without waiting on a detached host region.
+        let mut detached_demote = false;
+        let hosted = &self.tier.hosted;
+        let switch_hosted = &self.tier.switch_hosted;
+        for demote in self.tier.demoting_unheld.values_mut() {
+            let detached_keys: Vec<(GroupId, u8)> = demote
+                .queued_demotes
+                .keys()
+                .copied()
+                .filter(|(_, class)| !hosted.contains(class) && !switch_hosted.contains(class))
+                .collect();
+            for bucket in detached_keys {
+                demote.failed_buckets.insert(bucket);
+                detached_demote = true;
+            }
+        }
+        if detached_demote {
+            self.advance_demote_unheld();
+            self.flush_evicts();
+            self.reply_to_demote();
         }
 
         // Abort any paused `loading.short` entries for detached classes so they cannot stall
