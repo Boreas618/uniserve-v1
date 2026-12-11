@@ -1004,28 +1004,15 @@ impl Default for Lender {
 
 /// The completion that no lease of an owner's memory is held: every lease it lent was dropped
 /// and returned, the reclaimer having returned those parked behind points the device had not
-/// passed. Only a lender ([`Lender::drained`]) and the drop of an owner whose every lease holds a
-/// share of it make one, so code outside this crate cannot state that memory is unleased without
-/// asking its lender:
+/// passed. Only a lender whose lease count has reached zero ([`Lender::drained`]) can construct
+/// one, so neither callers outside this crate nor arbitrary code inside it can forge a drained
+/// proof without draining the lender:
 ///
 /// ```compile_fail,E0423
 /// let drained = platform::Drained(());
 /// ```
 #[derive(Debug)]
 pub struct Drained(());
-
-impl Drained {
-    /// The completion of an owner whose last share was dropped: every lease of its memory holds a
-    /// share of it ([`Lender::keeping`]), so none is held once it drops.
-    pub(crate) fn of_dropped_owner() -> Self {
-        Self(())
-    }
-
-    /// The completion of memory its owner mapped and never lent: no lease of it was made.
-    pub(crate) fn of_unlent() -> Self {
-        Self(())
-    }
-}
 
 impl Lender {
     /// A lender of no lease yet.
@@ -1343,6 +1330,30 @@ mod tests {
         };
         assert_eq!(lender.leases(), 0);
         assert_eq!(completed.map(|v| v + 1).into_value(), 8);
+        Ok(())
+    }
+
+    /// `Drained` is minted exclusively by `Lender::drained()` once every active `Lease` has been
+    /// dropped and reclaimed; while any lease remains held, `drained()` returns `None`.
+    #[test]
+    fn drained_proof_is_minted_only_after_all_leases_drop() -> Result<()> {
+        let lender = Lender::new();
+        assert!(lender.drained()?.is_some());
+
+        let range = DeviceRange::new(DevicePtr::from_address(0x4000), 128);
+        // SAFETY: synthetic address used strictly to verify Lender/Lease/Drained refcounting.
+        let lease_a = unsafe { lender.lease(range) };
+        let lease_b = lease_a.clone();
+        assert_eq!(lender.leases(), 2);
+        assert!(lender.drained()?.is_none());
+
+        drop(lease_a);
+        assert_eq!(lender.leases(), 1);
+        assert!(lender.drained()?.is_none());
+
+        drop(lease_b);
+        assert_eq!(lender.leases(), 0);
+        assert!(lender.drained()?.is_some());
         Ok(())
     }
 }

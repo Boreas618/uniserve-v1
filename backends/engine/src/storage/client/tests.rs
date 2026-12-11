@@ -380,6 +380,7 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
         slots: Mutex::new(vec![(1, 1, Arc::clone(&slot1))]),
         window_holder: Mutex::new(None),
         platform_guard: Mutex::new(None),
+        ledger: Mutex::new(DeltaLedger::default()),
     };
 
     // Epoch 1 opens the exclusive GPU window on the real Storage Server.
@@ -434,13 +435,13 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
     // Verify `ServingAccounting::charge` surfaces typed `platform::Error::Quota` directly on
     // Storage Server `ErrorKind::Quota` refusal, and that a subsequent rollback lowering charge
     // still succeeds cleanly.
-    slot2.charge(device, 1 << 30).unwrap();
-    let refusal = slot2.charge(device, limit + (1 << 30)).unwrap_err();
+    slot2.reserve_total(device, 1 << 30).unwrap();
+    let refusal = slot2.reserve_total(device, limit + (1 << 30)).unwrap_err();
     assert!(
         matches!(refusal, platform::Error::Quota(_)) && refusal.is_quota(),
         "expected typed platform::Error::Quota, got {refusal:?}"
     );
-    slot2.charge(device, 1 << 30).unwrap();
+    slot2.reserve_total(device, 1 << 30).unwrap();
 }
 
 /// Retiring an earlier co-resident epoch must zero `StorageTag::Process` on its
@@ -525,6 +526,7 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
         slots: Mutex::new(vec![(1, 1, Arc::clone(&slot1)), (2, 2, Arc::clone(&slot2))]),
         window_holder: Mutex::new(None),
         platform_guard: Mutex::new(None),
+        ledger: Mutex::new(DeltaLedger::default()),
     });
     let pguard =
         platform::private::register(device, Arc::clone(&hub) as Arc<dyn StorageAccounting>)
@@ -532,14 +534,14 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
     *lock(&hub.platform_guard) = Some(pguard);
 
     // Epoch 1 books 2 GiB Private on `slot1.this` and 6 GiB Process on `slot1.client`.
-    slot1.charge(device, 2 << 30).unwrap();
+    slot1.reserve_total(device, 2 << 30).unwrap();
     slot1.begin_window(device).unwrap();
     slot1
         .end_window(device, StorageTag::Process, 6 << 30)
         .unwrap();
 
     // Epoch 2 books 4 GiB Private on `slot2.this` and 6 GiB Process on `slot2.client`.
-    slot2.charge(device, 4 << 30).unwrap();
+    slot2.reserve_total(device, 4 << 30).unwrap();
     let w = platform::private::MeasuredWindow::enter(device, StorageTag::Process, 6 << 30).unwrap();
     w.settle_total(6 << 30).unwrap();
 
@@ -698,6 +700,7 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
         slots: Mutex::new(Vec::new()),
         window_holder: Mutex::new(None),
         platform_guard: Mutex::new(None),
+        ledger: Mutex::new(DeltaLedger::default()),
     });
 
     // Epoch 1 registers first, reserves 2 GiB Private via `platform::private::reserve`, and

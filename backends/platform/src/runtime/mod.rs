@@ -445,6 +445,12 @@ pub trait DeviceRuntime: Send + Sync {
     /// Intra-process same-context copy engine (same-GPU batched and cross-GPU P2P).
     fn copy_engine(&self) -> &CopyEngine;
 
+    /// Ensures primary contexts are retained and symmetric local peer-to-peer access is enabled
+    /// across every device managed by this runtime (no-op on CPU/Meta backends).
+    fn ensure_peer_access(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Releases pooled resources (copy streams, free slabs) when the last epoch slot retires.
     /// Non-last slots must never call this; they only drop their leases.
     fn shutdown(&self) -> Result<()>;
@@ -465,6 +471,20 @@ pub trait DeviceRuntime: Send + Sync {
 pub fn open_runtime(kind: DeviceKind, config: &RuntimeConfig) -> Result<Arc<dyn DeviceRuntime>> {
     match kind {
         DeviceKind::Cuda => Ok(Arc::new(CudaRuntime::open(config)?)),
+        DeviceKind::Cpu | DeviceKind::Meta => Ok(Arc::new(MockRuntime::open_host(kind, config)?)),
+    }
+}
+
+/// Opens a [`DeviceRuntime`] for `kind` using `config` with deferred CUDA context retention.
+///
+/// Preserves the non-empty `config.devices` list and enables symmetric P2P access whenever
+/// contexts are retained or [`DeviceRuntime::ensure_peer_access`] is invoked.
+pub fn open_runtime_deferred(
+    kind: DeviceKind,
+    config: &RuntimeConfig,
+) -> Result<Arc<dyn DeviceRuntime>> {
+    match kind {
+        DeviceKind::Cuda => Ok(Arc::new(CudaRuntime::open_deferred(config)?)),
         DeviceKind::Cpu | DeviceKind::Meta => Ok(Arc::new(MockRuntime::open_host(kind, config)?)),
     }
 }

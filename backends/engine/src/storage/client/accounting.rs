@@ -30,6 +30,105 @@ pub(crate) struct ReclaimGpuInfo {
     pub has_other_epoch: bool,
 }
 
+/// Idempotent sequenced-delta ledger maintaining the exact net private VMM bytes booked on one
+/// device while compacting applied sequence numbers into a sliding watermark.
+#[derive(Debug, Default)]
+pub(super) struct DeltaLedger {
+    acked_through: u64,
+    applied_above: BTreeSet<u64>,
+    committed_bytes: u64,
+}
+
+impl DeltaLedger {
+    fn is_applied(&self, seq: u64) -> bool {
+        seq == 0 || seq <= self.acked_through || self.applied_above.contains(&seq)
+    }
+
+    fn mark_applied(&mut self, seq: u64) {
+        if seq == 0 || seq <= self.acked_through {
+            return;
+        }
+        self.applied_above.insert(seq);
+        while self.applied_above.remove(&(self.acked_through + 1)) {
+            self.acked_through += 1;
+        }
+    }
+
+    /// Computes the target cumulative total for a positive sequenced delta without mutating
+    /// `committed_bytes` yet. Returns `Ok(None)` when `seq` was already applied (idempotent).
+    fn prepare_positive(&self, seq: u64, add: u64) -> platform::Result<Option<u64>> {
+        if self.is_applied(seq) {
+            return Ok(None);
+        }
+        self.committed_bytes
+            .checked_add(add)
+            .map(Some)
+            .ok_or_else(|| platform::Error::InvalidArgument("private delta budget overflow".into()))
+    }
+
+    /// Records a succeeded positive sequenced delta. Returns `Some(net_total)` if a concurrent
+    /// negative delta lowered `committed_bytes` while the positive RPC was in flight so the
+    /// caller can immediately sync the lower net total to Storage Server.
+    fn commit_positive(&mut self, seq: u64, add: u64, charged_target: u64) -> Option<u64> {
+        if self.is_applied(seq) {
+            return None;
+        }
+        self.mark_applied(seq);
+        self.committed_bytes = self.committed_bytes.saturating_add(add);
+        (self.committed_bytes < charged_target).then_some(self.committed_bytes)
+    }
+
+    /// Records a negative sequenced delta idempotently and returns `Some(new_total)` when `seq`
+    /// had not yet been applied.
+    fn apply_negative(&mut self, seq: u64, release: u64) -> Option<u64> {
+        if self.is_applied(seq) {
+            return None;
+        }
+        self.mark_applied(seq);
+        self.committed_bytes = self.committed_bytes.saturating_sub(release);
+        Some(self.committed_bytes)
+    }
+
+    fn committed_bytes(&self) -> u64 {
+        self.committed_bytes
+    }
+}
+
+/// Applies one sequenced signed delta through `ledger` and `send_total` with idempotent sequence
+/// deduplication so positive raises pre-book before `cuMemCreate` and concurrent lowers never
+/// inflate the Storage Server's booked total.
+fn apply_sequenced_delta(
+    ledger: &Mutex<DeltaLedger>,
+    seq: u64,
+    delta_bytes: i64,
+    mut send_total: impl FnMut(u64) -> platform::Result<()>,
+) -> platform::Result<()> {
+    if delta_bytes == 0 {
+        return Ok(());
+    }
+    if delta_bytes < 0 {
+        let release = delta_bytes.unsigned_abs();
+        let target = {
+            let mut guard = lock(ledger);
+            guard.apply_negative(seq, release)
+        };
+        if let Some(total) = target {
+            send_total(total)?;
+        }
+        return Ok(());
+    }
+    let add = delta_bytes as u64;
+    let Some(target) = lock(ledger).prepare_positive(seq, add)? else {
+        return Ok(());
+    };
+    send_total(target)?;
+    let reconcile = lock(ledger).commit_positive(seq, add, target);
+    if let Some(lower_total) = reconcile {
+        let _ = send_total(lower_total);
+    }
+    Ok(())
+}
+
 /// Dedicated Storage Server connection implementing [`StorageAccounting`] for a serving rank's GPU.
 ///
 /// Uses its own server-side `WindowOwner` connection identity so `WindowEnd` settles directly
@@ -107,10 +206,7 @@ impl ServingAccounting {
             self.clear_reservations();
         }
     }
-}
-
-impl StorageAccounting for ServingAccounting {
-    fn charge(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
+    pub(super) fn reserve_total(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
         match self.this.inner.transport.reserve(
             self.gpu,
             self.total,
@@ -130,20 +226,25 @@ impl StorageAccounting for ServingAccounting {
         }
     }
 
-    fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
+    pub(super) fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
         self.client
             .window_begin(self.gpu)
             .map_err(|error| platform::Error::InvalidArgument(error.to_string()))
     }
 
-    fn end_window(&self, _device: DeviceId, tag: StorageTag, bytes: u64) -> platform::Result<()> {
+    pub(super) fn end_window(
+        &self,
+        _device: DeviceId,
+        tag: StorageTag,
+        bytes: u64,
+    ) -> platform::Result<()> {
         self.client
             .window_end(self.gpu, self.total, tag, bytes)
             .map(|_| ())
             .map_err(|error| platform::Error::InvalidArgument(error.to_string()))
     }
 
-    fn reclaim(&self, _device: DeviceId, bytes: u64) -> platform::Result<bool> {
+    pub(super) fn reclaim(&self, _device: DeviceId, bytes: u64) -> platform::Result<bool> {
         match self.client.request_reclaim(self.gpu, bytes) {
             Ok(freed) => Ok(freed > 0),
             Err(storage::Error::Server {
@@ -181,6 +282,7 @@ pub(super) struct DeviceAccounting {
     pub(super) slots: Mutex<Vec<(u64, u64, Arc<ServingAccounting>)>>,
     pub(super) window_holder: Mutex<Option<Arc<ServingAccounting>>>,
     pub(super) platform_guard: Mutex<Option<platform::private::AccountingGuard>>,
+    pub(super) ledger: Mutex<DeltaLedger>,
 }
 
 impl DeviceAccounting {
@@ -194,6 +296,7 @@ impl DeviceAccounting {
                 slots: Mutex::new(Vec::new()),
                 window_holder: Mutex::new(None),
                 platform_guard: Mutex::new(None),
+                ledger: Mutex::new(DeltaLedger::default()),
             })
         }))
     }
@@ -268,23 +371,25 @@ impl DeviceAccounting {
 }
 
 impl StorageAccounting for DeviceAccounting {
-    fn charge(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
-        loop {
-            let slot = self.active()?;
-            if !slot.is_active() {
-                continue;
-            }
-            let result = slot.charge(device, bytes);
-            if !slot.is_active() {
-                // Ownership moved while this RPC was in flight: zero the superseded slot so it
-                // never double-counts, and replay a succeeded reservation onto the current owner.
-                slot.clear_reservations();
-                if result.is_ok() {
+    fn apply_delta(&self, device: DeviceId, seq: u64, delta_bytes: i64) -> platform::Result<()> {
+        apply_sequenced_delta(&self.ledger, seq, delta_bytes, |total| {
+            loop {
+                let slot = self.active()?;
+                if !slot.is_active() {
                     continue;
                 }
+                let result = slot.reserve_total(device, total);
+                if !slot.is_active() {
+                    // Ownership moved while this RPC was in flight: zero the superseded slot so it
+                    // never double-counts, and replay a succeeded reservation onto the current owner.
+                    slot.clear_reservations();
+                    if result.is_ok() {
+                        continue;
+                    }
+                }
+                return result;
             }
-            return result;
-        }
+        })
     }
 
     fn begin_window(&self, device: DeviceId) -> platform::Result<()> {
@@ -344,6 +449,7 @@ impl Drop for AccountingGuard {
         // detaching this slot so its `GraphPool` zeroing, `PrivateReservation` drops, and
         // `created_bytes` decrements complete before we sample `reserved_bytes` for the survivor.
         let _ = platform::reclaim::flush();
+        platform::private::flush_releases();
         let (removed, survivor) = {
             // Wait for any active in-process `MeasuredWindow` on `hub.device` to complete before
             // detaching the retiring slot, then release the local window lock prior to RPCs.
@@ -388,32 +494,34 @@ impl Drop for AccountingGuard {
 pub(super) struct ShadowAccounting {
     pub(super) gpu: [u8; 16],
     pub(super) total: u64,
-    pub(super) private_bytes: AtomicU64,
+    pub(super) ledger: Mutex<DeltaLedger>,
     pub(super) driver_bytes: AtomicU64,
     pub(super) client: FullDuplex,
 }
 
 impl StorageAccounting for ShadowAccounting {
-    fn charge(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
-        self.private_bytes.store(bytes, Ordering::Release);
-        let total_shadow = bytes.saturating_add(self.driver_bytes.load(Ordering::Acquire));
-        match self.client.reserve(
-            self.gpu,
-            self.total,
-            None,
-            None,
-            vec![(StorageTag::Sanitizer, total_shadow)],
-        ) {
-            Ok(_) => Ok(()),
-            Err(storage::Error::Server {
-                kind: ErrorKind::Quota,
-                message,
-            }) => Err(platform::Error::Quota(format!(
-                "the {} storage on {device} does not fit its quota: {message}",
-                StorageTag::Sanitizer.name()
-            ))),
-            Err(error) => Err(platform::Error::InvalidArgument(error.to_string())),
-        }
+    fn apply_delta(&self, device: DeviceId, seq: u64, delta_bytes: i64) -> platform::Result<()> {
+        apply_sequenced_delta(&self.ledger, seq, delta_bytes, |private_total| {
+            let total_shadow =
+                private_total.saturating_add(self.driver_bytes.load(Ordering::Acquire));
+            match self.client.reserve(
+                self.gpu,
+                self.total,
+                None,
+                None,
+                vec![(StorageTag::Sanitizer, total_shadow)],
+            ) {
+                Ok(_) => Ok(()),
+                Err(storage::Error::Server {
+                    kind: ErrorKind::Quota,
+                    message,
+                }) => Err(platform::Error::Quota(format!(
+                    "the {} storage on {device} does not fit its quota: {message}",
+                    StorageTag::Sanitizer.name()
+                ))),
+                Err(error) => Err(platform::Error::InvalidArgument(error.to_string())),
+            }
+        })
     }
 
     fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
@@ -424,7 +532,8 @@ impl StorageAccounting for ShadowAccounting {
 
     fn end_window(&self, _device: DeviceId, _tag: StorageTag, bytes: u64) -> platform::Result<()> {
         self.driver_bytes.store(bytes, Ordering::Release);
-        let total_shadow = bytes.saturating_add(self.private_bytes.load(Ordering::Acquire));
+        let private_total = lock(&self.ledger).committed_bytes();
+        let total_shadow = bytes.saturating_add(private_total);
         self.client
             .window_end(self.gpu, self.total, StorageTag::Sanitizer, total_shadow)
             .map(|_| ())
@@ -440,5 +549,54 @@ impl StorageAccounting for ShadowAccounting {
             }) => Ok(false),
             Err(error) => Err(platform::Error::InvalidArgument(error.to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_ledger_is_idempotent_compacts_contiguous_watermarks_and_ignores_refused_raises() {
+        let ledger = Mutex::new(DeltaLedger::default());
+        let mut sent = Vec::new();
+
+        apply_sequenced_delta(&ledger, 1, 2048, |total| {
+            sent.push(total);
+            Ok(())
+        })
+        .unwrap();
+        // Duplicate seq=1 is an idempotent no-op (no extra RPC).
+        apply_sequenced_delta(&ledger, 1, 2048, |total| {
+            sent.push(total);
+            Ok(())
+        })
+        .unwrap();
+
+        // Out-of-order seq=3 arrives before seq=2; seq=2 fails quota and is NOT recorded.
+        apply_sequenced_delta(&ledger, 3, -512, |total| {
+            sent.push(total);
+            Ok(())
+        })
+        .unwrap();
+        let err = apply_sequenced_delta(&ledger, 2, 4096, |total| {
+            sent.push(total);
+            Err(platform::Error::Quota("full".to_owned()))
+        })
+        .unwrap_err();
+        assert!(err.is_quota());
+
+        // Retrying seq=2 with room compacts the sliding watermark through 3.
+        apply_sequenced_delta(&ledger, 2, 1024, |total| {
+            sent.push(total);
+            Ok(())
+        })
+        .unwrap();
+
+        let guard = lock(&ledger);
+        assert_eq!(guard.committed_bytes(), 2560);
+        assert_eq!(guard.acked_through, 3);
+        assert!(guard.applied_above.is_empty());
+        assert_eq!(sent, vec![2048, 1536, 5632, 2560]);
     }
 }
