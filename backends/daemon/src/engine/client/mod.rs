@@ -799,14 +799,14 @@ impl EngineClient {
     }
 
     /// Every engine process as the updater commands it, the scheduler node's
-    /// first: its host and its number. Empty for an engine whose host this client was not told.
+    /// first: its host and launch number. Empty for an engine whose host this client was not told.
     pub fn processes(&self) -> Vec<EpochProcess> {
         std::iter::once(self)
             .chain(&self.peers)
             .filter_map(|client| {
                 Some(EpochProcess {
                     host: client.host.clone()?,
-                    engine: client.engine,
+                    launch: client.engine,
                 })
             })
             .collect()
