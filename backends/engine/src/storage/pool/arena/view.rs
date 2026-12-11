@@ -158,7 +158,13 @@ impl View {
         } else {
             (last as u64 + 1) * size
         };
-        let window = lease.narrow(address, span)?;
+        // Table-addressed arena views are held inside captured CUDA graphs across dynamic segment
+        // map/unmap/park/move transitions (including segment 0 starting unmapped when `ro_held == 0`
+        // or shrinking to zero). Preserve reservation ownership without claiming a direct-mapping
+        // `DeviceModel` lease on segment 0 or its field offsets; page-level safety is verified via
+        // table entries (`Unit` / `GiveBack` / `Grow`) and `Range::Page`, while any direct copy or
+        // readback narrows via `Lease::narrow` to mint a live `TraceId`.
+        let window = lease.narrow_reservation(address, span)?;
         // A captured graph addresses this window for as long as it can replay.
         platform::trace::view(address, span, self.offset + (address - self.address));
         // SAFETY: the view lies inside the arena's memory, which the window's lease keeps

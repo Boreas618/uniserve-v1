@@ -1595,3 +1595,53 @@ fn plan_unpark_restores_exact_borrowed_handles_bit_for_bit() {
     assert_eq!(shell.pool.rw_slots(), before_rw.as_slice());
     assert_eq!(shell.pool.free_slots(), before_free.as_slice());
 }
+
+/// Regression: in dual-arena mode (`write_protection = "always"`), `Arena::unit_offset` must
+/// align `MutableArena` offsets relative to `mut_va_start` (past the non-unit-multiple
+/// `GuardPage`) so `DeviceModel` table-entry `unit` addresses match `DualMapping` segment base
+/// addresses rather than landing inside `GuardPage` or shifted by `guard_bytes`.
+#[test]
+fn dual_arena_unit_offset_aligns_mutable_pages_past_guard_page() {
+    use proto::config::WriteProtection;
+
+    let unit_bytes = 256 * 1024 * 1024u64; // 256 MiB per unit
+    let units = 4u32;
+    let dual = Arena::meta(
+        units,
+        unit_bytes,
+        0,
+        ArenaProtection {
+            mode: WriteProtection::Always,
+            initial_rw_segments: None,
+            rw_warm_segments: None,
+            defer_shared_prefix: None,
+        },
+    )
+    .expect("dual meta arena");
+
+    let guard = dual.guard_bytes();
+    assert!(guard > 0 && !guard.is_multiple_of(unit_bytes));
+    let mut_start = dual.mut_va_start();
+    assert_eq!(mut_start, u64::from(units) * unit_bytes + guard);
+
+    // ImmutableArena pages align to multiples of `unit_bytes` from byte 0.
+    assert_eq!(dual.unit_offset(0), 0);
+    assert_eq!(dual.unit_offset(4096), 0);
+    assert_eq!(dual.unit_offset(unit_bytes + 8192), unit_bytes);
+
+    // MutableArena pages align relative to `mut_va_start`, never landing on `GuardPage`.
+    assert_eq!(dual.unit_offset(mut_start), mut_start);
+    assert_eq!(dual.unit_offset(mut_start + 4096), mut_start);
+    assert_eq!(
+        dual.unit_offset(mut_start + unit_bytes + 8192),
+        mut_start + unit_bytes
+    );
+
+    // Meta arenas carry no device base address.
+    assert_eq!(dual.unit_address(mut_start + 4096), 0);
+
+    // Single-arena mode aligns directly to multiples of `unit_bytes`.
+    let linear =
+        Arena::meta(units, unit_bytes, 0, ArenaProtection::default()).expect("linear arena");
+    assert_eq!(linear.unit_offset(unit_bytes + 4096), unit_bytes);
+}

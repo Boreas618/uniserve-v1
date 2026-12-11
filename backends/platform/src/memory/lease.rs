@@ -179,6 +179,9 @@ pub struct Lease<A: Access = ReadOnly> {
     /// ([`Lender::lease_symmetric`]), which only a kernel issued as a collective of the
     /// communicator's ranks may take as an operand.
     symmetric: bool,
+    /// Whether this lease pins a segmented virtual-address reservation rather than a single
+    /// monolithically mapped region ([`Lease::reservation`]).
+    reservation: bool,
     _access: PhantomData<A>,
 }
 
@@ -190,6 +193,7 @@ impl<A: Access> Clone for Lease<A> {
             range: self.range,
             memory: self.memory,
             symmetric: self.symmetric,
+            reservation: self.reservation,
             _access: PhantomData,
         }
     }
@@ -262,6 +266,10 @@ impl<A: Access> Lease<A> {
     }
 
     fn narrow_raw(&self, address: u64, bytes: u64) -> Result<Self> {
+        self.narrow_impl(address, bytes, true)
+    }
+
+    fn narrow_impl(&self, address: u64, bytes: u64, trace_direct: bool) -> Result<Self> {
         let base = self.range.ptr().address();
         let in_bounds = address >= base
             && address
@@ -276,12 +284,14 @@ impl<A: Access> Lease<A> {
         let bytes = usize::try_from(bytes)
             .map_err(|_| Error::invalid("a lease larger than the address space"))?;
         let range = DeviceRange::new(DevicePtr::from_address(address), bytes);
+        let keep_reservation = !trace_direct && self.reservation;
         Ok(Self {
-            traced: grant_traced(range),
+            traced: (!keep_reservation).then(|| grant_traced(range)).flatten(),
             owner: Arc::clone(&self.owner),
             range,
             memory: self.memory,
             symmetric: self.symmetric,
+            reservation: keep_reservation,
             _access: PhantomData,
         })
     }
@@ -294,7 +304,11 @@ impl<A: Access> Lease<A> {
     /// segments that share one owner `Arc` but hold independent `Region`s and `TraceId`s) so each
     /// region retains its own live trace lease and `DeviceLedger` permission check.
     pub(crate) fn merge_contiguous(&self, next: &Self) -> Option<Self> {
-        if self.id() != next.id() || self.memory != next.memory || self.symmetric != next.symmetric
+        if self.reservation
+            || next.reservation
+            || self.id() != next.id()
+            || self.memory != next.memory
+            || self.symmetric != next.symmetric
         {
             return None;
         }
@@ -319,6 +333,7 @@ impl<A: Access> Lease<A> {
             range: DeviceRange::new(self.range.ptr(), combined),
             memory: self.memory,
             symmetric: self.symmetric,
+            reservation: false,
             _access: PhantomData,
         })
     }
@@ -331,7 +346,11 @@ impl<A: Access> Lease<A> {
     /// Refuses to extend across distinct `PermissionMap` regions so `extend_same_owner` can never
     /// bridge an intermediate guard page or drop a second segment's `TraceId` / permission check.
     pub(crate) fn extend_same_owner(&self, next: &Self, total_bytes: usize) -> Option<Self> {
-        if self.id() != next.id() || self.memory != next.memory || self.symmetric != next.symmetric
+        if self.reservation
+            || next.reservation
+            || self.id() != next.id()
+            || self.memory != next.memory
+            || self.symmetric != next.symmetric
         {
             return None;
         }
@@ -355,6 +374,7 @@ impl<A: Access> Lease<A> {
             range: DeviceRange::new(self.range.ptr(), total_bytes),
             memory: self.memory,
             symmetric: self.symmetric,
+            reservation: false,
             _access: PhantomData,
         })
     }
@@ -393,6 +413,36 @@ impl Lease<ReadOnly> {
             range,
             memory: Memory::Device,
             symmetric: false,
+            reservation: false,
+            _access: PhantomData,
+        }
+    }
+
+    /// A reservation lease of `range` that shares `owner` without claiming a direct-mapping
+    /// [`crate::trace::TraceId`] on `range`'s base address.
+    ///
+    /// Used by segmented virtual-address reservations (such as [`crate::DualMapping`]) whose
+    /// individual segments — including segment 0 at `range.ptr()` — are mapped, unmapped, parked,
+    /// and moved independently under table/unit rules while the reservation and captured graphs
+    /// live. Narrowing for a direct copy or fill ([`Self::narrow`] / [`Self::slice`]) still mints
+    /// a live [`crate::trace::TraceId`] at the narrowed slice's address; narrowing for a
+    /// table-addressed arena view uses [`Self::narrow_reservation`].
+    ///
+    /// # Safety
+    ///
+    /// `owner` keeps the virtual address reservation `[range.ptr(), range.ptr() + range.bytes())`
+    /// valid (never freeing the address reservation) for as long as it exists. Every byte actually
+    /// accessed directly through a narrowed copy/fill lease must be mapped for the lifetime of
+    /// that narrowed lease, and table-addressed accesses inside the reservation must obey the
+    /// arena's table and extent rules.
+    pub unsafe fn reservation<T: Any + Send + Sync>(owner: Arc<T>, range: DeviceRange) -> Self {
+        Self {
+            traced: None,
+            owner,
+            range,
+            memory: Memory::Device,
+            symmetric: false,
+            reservation: true,
             _access: PhantomData,
         }
     }
@@ -413,6 +463,7 @@ impl Lease<ReadOnly> {
             range,
             memory: Memory::PageLocked,
             symmetric: false,
+            reservation: false,
             _access: PhantomData,
         }
     }
@@ -426,6 +477,7 @@ impl Lease<ReadOnly> {
             range: DeviceRange::EMPTY,
             memory: Memory::Device,
             symmetric: false,
+            reservation: false,
             _access: PhantomData,
         }
     }
@@ -473,6 +525,22 @@ impl Lease<ReadOnly> {
     pub fn narrow(&self, address: u64, bytes: u64) -> Result<Self> {
         self.narrow_raw(address, bytes)
     }
+
+    /// Narrows a reservation lease ([`Lease::reservation`]) to `[address, address + bytes)` of the
+    /// same owner without minting a direct-mapping [`crate::trace::TraceId`].
+    ///
+    /// Used for table-addressed arena views (`View::tensor`) held by captured CUDA graphs across
+    /// dynamic segment map/unmap/park/move transitions (including segment 0 starting unmapped or
+    /// shrinking to zero). On an ordinary direct lease (created via [`Lease::new`] or
+    /// [`Lease::page_locked`]), behaves identically to [`Self::narrow`] so direct-mapping lease
+    /// enforcement is never weakened.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `[address, address + bytes)` lies outside this lease's range.
+    pub fn narrow_reservation(&self, address: u64, bytes: u64) -> Result<Self> {
+        self.narrow_impl(address, bytes, false)
+    }
 }
 
 impl Lease<ReadWrite> {
@@ -493,6 +561,7 @@ impl Lease<ReadWrite> {
             range,
             memory: Memory::Device,
             symmetric: false,
+            reservation: false,
             _access: PhantomData,
         }
     }
@@ -1355,5 +1424,254 @@ mod tests {
         assert_eq!(lender.leases(), 0);
         assert!(lender.drained()?.is_some());
         Ok(())
+    }
+
+    /// A reservation lease keeps its owner alive across clones and reservation narrowings, refuses
+    /// copy coalescing before narrowing to a mapped slice, and narrows inside bounds.
+    #[test]
+    fn reservation_lease_preserves_owner_and_refuses_unpinned_coalescing() {
+        let owner = Arc::new(0_u8);
+        let base = 0x1000_0000u64;
+        let len = 0x40_0000usize;
+        let range = DeviceRange::new(DevicePtr::from_address(base), len);
+        // SAFETY: synthetic pure-CPU reservation address; never dereferenced.
+        let res = unsafe { Lease::reservation(Arc::clone(&owner), range) };
+        assert_eq!(res.trace_id(), 0);
+
+        let view_a = res.narrow_reservation(base, 0x10_0000).unwrap();
+        let view_b = res.narrow_reservation(base + 0x10_0000, 0x10_0000).unwrap();
+        assert_eq!(view_a.trace_id(), 0);
+        assert_eq!(view_b.trace_id(), 0);
+        assert!(view_a.same_owner(&res));
+        assert!(view_a.merge_contiguous(&view_b).is_none());
+        assert!(view_a.extend_same_owner(&view_b, 0x20_0000).is_none());
+        assert!(res.narrow_reservation(base + len as u64, 1).is_err());
+
+        let weak = res.downgrade();
+        drop(owner);
+        drop(res);
+        drop(view_a);
+        assert!(weak.alive());
+        drop(view_b);
+        assert!(!weak.alive());
+    }
+
+    /// Child helper invoked by [`reservation_lease_lifecycle_under_live_device_ledger`] with
+    /// `HLSE_DEVICE_LEDGER=1` (pure CPU, zero GPU opened).
+    ///
+    /// Reproduces the dual-arena startup/shrink lifecycle where segment 0 (`ImmutableArena[0]`)
+    /// starts unmapped (`ro_held == 0`) while a reservation lease and table-addressed graph views
+    /// (`narrow_reservation` at `base + 0` and interior offsets) are already live:
+    /// 1. Mapping segment 0 later (`Region::map` + `trace::map`) incurs 0 refusals (no `Leased`).
+    /// 2. Slicing the reservation via `slice`/`narrow` for direct copy/fill mints a live
+    ///    `TraceId`, allows reads, refuses writes with `Rule::ReadOnly`, and blocks unmap with
+    ///    `Rule::Leased` until returned.
+    /// 3. Once direct copy slices return, unmapping and remapping segment 0 while reservation
+    ///    views stay live succeeds with 0 refusals.
+    /// 4. Passing an un-narrowed reservation lease directly to `try_issue` refuses `Rule::Lease`,
+    ///    and calling `narrow_reservation` on a direct `Lease::new` still enforces `Rule::Leased`.
+    #[test]
+    #[ignore = "[hw:helper] child helper invoked by reservation_lease_lifecycle_under_live_device_ledger"]
+    fn reservation_lease_live_device_ledger_child() {
+        if std::env::var("HLSE_TEST_RESERVATION_LEDGER_CHILD").as_deref() != Ok("1") {
+            return;
+        }
+        use crate::DeviceId;
+        use crate::ledger::{Refusal, Rule};
+        use crate::regions::{Region, RegionAccess};
+        use crate::trace::{self, Range};
+
+        let stream_raw = 0x6666_0001usize;
+        let base = 0x0591_c000_0000_u64;
+        let seg_bytes = 0x1000_0000usize;
+        let total_bytes = seg_bytes * 4;
+        let owner = Arc::new(());
+
+        // 1. Dual-arena opens with `ro_held == 0`: segment 0 at `base` is unmapped, while the
+        //    arena's reservation lease and captured-graph views at `base + 0` and `base + 0x1000`
+        //    are already live.
+        // SAFETY: synthetic pure-CPU reservation range; never dereferenced.
+        let reservation = unsafe {
+            Lease::reservation(
+                Arc::clone(&owner),
+                DeviceRange::new(DevicePtr::from_address(base), total_bytes),
+            )
+        };
+        let graph_view_k = reservation
+            .narrow_reservation(base, total_bytes as u64)
+            .expect("reservation view at base + 0");
+        let graph_view_v = reservation
+            .narrow_reservation(base + 0x1000, (total_bytes - 0x1000) as u64)
+            .expect("reservation view at interior offset");
+        assert_eq!(reservation.trace_id(), 0);
+        assert_eq!(graph_view_k.trace_id(), 0);
+        assert_eq!(graph_view_v.trace_id(), 0);
+
+        // 2. Post-warmup grow maps segment 0 (`ImmutableArena[0]`, ReadOnly) at `base` while
+        //    `reservation`, `graph_view_k`, and `graph_view_v` remain live.
+        let seg0_region =
+            Region::map(DeviceId(0), base, seg_bytes, RegionAccess::ReadOnly).expect("map seg0");
+        trace::map(Range::Address(base));
+
+        // 3. Direct copy slice narrowed via `slice` mints a live `TraceId`, passes reads, refuses
+        //    writes (`Rule::ReadOnly`), and blocks segment unmap while held (`Rule::Leased`).
+        let direct_slice = reservation.slice(0, 4096).expect("narrow mapped seg0");
+        assert_ne!(direct_slice.trace_id(), 0);
+        trace::try_issue(
+            stream_raw,
+            Range::Address(base),
+            (false, false),
+            false,
+            direct_slice.trace_id(),
+        )
+        .expect("read through mapped direct slice must pass");
+
+        let point = trace::try_record(stream_raw).expect("record point");
+        trace::try_observe(point).expect("observe read before lease drop");
+        let conformance = trace::conformance();
+        let dm = conformance
+            .iter()
+            .find(|c| c.checker == "device_model")
+            .expect("device_model active");
+        assert_eq!(
+            dm.refusals, 0,
+            "mapping seg0 under live reservation views + valid direct read must incur 0 refusals: {:?}",
+            dm.refused
+        );
+
+        // Dropping the direct copy slice returns its `TraceId`, while `reservation` and the
+        // captured-graph views remain live.
+        drop(direct_slice);
+
+        // 4. Shrinking `ImmutableArena` (`ro_held: 1 -> 0`) unmaps segment 0 and later remaps it
+        //    while `reservation`, `graph_view_k`, and `graph_view_v` remain live: 0 refusals.
+        seg0_region.release_owned().expect("release seg0");
+        trace::release(Range::Address(base));
+        trace::unmap(Range::Address(base));
+
+        let seg0_remapped =
+            Region::map(DeviceId(0), base, seg_bytes, RegionAccess::ReadOnly).expect("remap seg0");
+        trace::map(Range::Address(base));
+
+        // Verify direct write on RO slice is still caught (`Rule::ReadOnly`).
+        let direct_sub = reservation
+            .narrow(base + 0x2000, 4096)
+            .expect("narrow sub-slice");
+        assert_ne!(direct_sub.trace_id(), 0);
+        let ro_err = trace::try_issue(
+            stream_raw,
+            Range::Address(base + 0x2000),
+            (true, true),
+            false,
+            direct_sub.trace_id(),
+        )
+        .expect_err("write to ReadOnly segment 0 sub-slice must be refused");
+        assert!(
+            matches!(
+                ro_err,
+                Error::Ledger(Refusal {
+                    op: "issue",
+                    rule: Rule::ReadOnly,
+                })
+            ),
+            "expected Rule::ReadOnly, got {ro_err:?}"
+        );
+        drop(direct_sub);
+
+        // 5. Passing an un-narrowed reservation lease directly to `try_issue` has `trace_id == 0`
+        //    and is refused with `Rule::Lease`.
+        let lease_err = trace::try_issue(
+            stream_raw,
+            Range::Address(base),
+            (false, false),
+            false,
+            reservation.trace_id(),
+        )
+        .expect_err("direct issue without narrowing reservation lease must refuse Rule::Lease");
+        assert!(
+            matches!(
+                lease_err,
+                Error::Ledger(Refusal {
+                    op: "issue",
+                    rule: Rule::Lease,
+                })
+            ),
+            "expected Rule::Lease, got {lease_err:?}"
+        );
+
+        // 6. Calling `narrow_reservation` on an ordinary direct `Lease::new` still mints a live
+        //    `TraceId` and blocks unmap with `Rule::Leased` (cannot evade direct-mapping checks).
+        let direct_base = 0x7000_0000u64;
+        let direct_region =
+            Region::map(DeviceId(0), direct_base, 0x1_0000, RegionAccess::ReadWrite)
+                .expect("map direct");
+        trace::map(Range::Address(direct_base));
+        // SAFETY: synthetic pure-CPU address mapped in `PermissionMap` above; never dereferenced.
+        let direct_owner_lease = unsafe {
+            Lease::new(
+                Arc::clone(&owner),
+                DeviceRange::new(DevicePtr::from_address(direct_base), 0x1_0000),
+            )
+        };
+        let direct_narrow = direct_owner_lease
+            .narrow_reservation(direct_base + 0x1000, 0x1000)
+            .expect("narrow direct");
+        assert_ne!(
+            direct_narrow.trace_id(),
+            0,
+            "narrow_reservation on direct Lease::new must still mint a live TraceId"
+        );
+        drop(direct_owner_lease);
+
+        // Attempt to unmap `direct_base` while `direct_narrow` is still live: must refuse `Leased`.
+        trace::release(Range::Address(direct_base));
+        trace::unmap(Range::Address(direct_base));
+        let leased_err = trace::try_record(stream_raw).expect_err(
+            "unmapping direct region while narrow_reservation lives must refuse Leased",
+        );
+        assert!(
+            matches!(
+                leased_err,
+                Error::Ledger(Refusal {
+                    op: "unmap",
+                    rule: Rule::Leased,
+                })
+            ),
+            "expected unmap Rule::Leased, got {leased_err:?}"
+        );
+        drop(direct_narrow);
+        direct_region.release_owned().expect("release direct");
+
+        // Clean teardown of remapped seg0 while graph views still outlive it.
+        seg0_remapped
+            .release_owned()
+            .expect("release remapped seg0");
+        trace::release(Range::Address(base));
+        trace::unmap(Range::Address(base));
+        let final_pt = trace::try_record(stream_raw).expect("seg0 teardown must leave 0 pending");
+        trace::try_observe(final_pt).expect("observe final point");
+        drop(graph_view_v);
+        drop(graph_view_k);
+        drop(reservation);
+    }
+
+    #[test]
+    fn reservation_lease_lifecycle_under_live_device_ledger() {
+        let exe = std::env::current_exe().expect("current test binary");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "memory::lease::tests::reservation_lease_live_device_ledger_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(crate::ledger::ENV, "1")
+            .env("HLSE_TEST_RESERVATION_LEDGER_CHILD", "1")
+            .status()
+            .expect("spawn reservation live ledger child");
+        assert!(
+            status.success(),
+            "reservation_lease_live_device_ledger_child failed: {status}"
+        );
     }
 }

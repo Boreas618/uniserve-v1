@@ -650,6 +650,28 @@ impl Arena {
         self.unit_bytes
     }
 
+    /// The arena-relative byte offset of the unit containing `translated_offset` (an arena VA byte
+    /// offset already translated by [`Self::translate_page`]).
+    ///
+    /// In dual-arena mode (`write_protection = "always"`), `MutableArena` begins after the
+    /// `GuardPage` at `mut_va_start` (which need not be a multiple of `unit_bytes`), so offsets in
+    /// `[mut_va_start, mut_va_start + region_bytes)` align relative to `mut_va_start` rather than
+    /// byte 0 — matching the exact segment offsets `DualMapping` maps and unmaps.
+    pub(crate) fn unit_offset(&self, translated_offset: u64) -> u64 {
+        let mut_start = self.mut_va_start();
+        let sub_base = if self.is_dual() && translated_offset >= mut_start {
+            mut_start
+        } else {
+            0
+        };
+        sub_base + ((translated_offset - sub_base) / self.unit_bytes) * self.unit_bytes
+    }
+
+    /// The device address of the unit containing `translated_offset` (`0` for a meta arena).
+    pub(crate) fn unit_address(&self, translated_offset: u64) -> u64 {
+        self.address(self.unit_offset(translated_offset))
+    }
+
     /// The bytes of the region's memory: the offsets the buffer pool places pages at lie below.
     pub(crate) fn region_bytes(&self) -> u64 {
         u64::from(self.units) * self.unit_bytes
