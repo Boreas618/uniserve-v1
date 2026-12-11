@@ -308,6 +308,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let mut regions: Vec<u8> = Vec::new();
         if let Some(entry) = self.store.cache_get(key) {
@@ -337,6 +338,7 @@ impl BufferPool {
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 self.workload.groups == old(self).workload.groups,
+                super::reclaim_frame(*old(self), *self),
                 0 <= ri <= regions@.len(),
             decreases regions@.len() - ri,
         {
@@ -875,6 +877,7 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).topology.sessions == old(self).topology.sessions,
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            super::reclaim_frame(*old(self), *final(self)),
             res.4 <= budget,
     {
         let mut cur_offset = start_offset;
@@ -910,6 +913,7 @@ impl BufferPool {
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
                     self.topology.sessions == old(self).topology.sessions,
                     regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                    super::reclaim_frame(*old(self), *self),
                     batch@.len() <= budget,
                     0 <= i <= batch@.len(),
                     consumed == i,
@@ -1006,6 +1010,7 @@ impl BufferPool {
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
                     self.topology.sessions == old(self).topology.sessions,
                     regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                    super::reclaim_frame(*old(self), *self),
                     consumed <= budget,
                 decreases budget - consumed,
             {
@@ -1058,6 +1063,7 @@ impl BufferPool {
                         self.topology.regions@.len() == old(self).topology.regions@.len(),
                         self.topology.sessions == old(self).topology.sessions,
                         regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                        super::reclaim_frame(*old(self), *self),
                         0 <= m <= matches,
                     decreases matches - m,
                 {
@@ -1220,6 +1226,11 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
             res.2 <= budget,
     {
         proof {
@@ -1237,6 +1248,11 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.groups == old(self).workload.groups,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.workload.copies == old(self).workload.copies,
+                self.paging.placing == old(self).paging.placing,
+                self.store.blocks@ == old(self).store.blocks@,
                 consumed <= budget,
             decreases budget - consumed,
         {
@@ -1269,6 +1285,11 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.groups == old(self).workload.groups,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.workload.copies == old(self).workload.copies,
+                self.paging.placing == old(self).paging.placing,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= pi <= promoted@.len(),
             decreases promoted@.len() - pi,
         {
@@ -1327,6 +1348,8 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
             res.1 <= budget,
     {
         match item {
@@ -1342,6 +1365,7 @@ impl BufferPool {
                 match queue {
                     Some(q) => {
                         if self.topology.sessions_find(q.0).is_none() {
+                            proof { super::lemma_preserved_refl(*self); }
                             return (None, 0);
                         }
                     }
@@ -1350,6 +1374,7 @@ impl BufferPool {
                         // unnamed or closed-session regions; cancel immediately once an open
                         // session holds a lease on `region`.
                         if target_units.is_some() && self.has_active_lessee(region) {
+                            proof { super::lemma_preserved_refl(*self); }
                             return (None, 0);
                         }
                     }
@@ -1362,6 +1387,7 @@ impl BufferPool {
                             if upper_cursor.is_some()
                                 && self.region_has_unheld_past(region, target_bytes)
                             {
+                                proof { super::lemma_reclaim_frame_preserves(*old(self), *self); }
                                 return (
                                     Some(Maintenance::ConvergeTarget {
                                         queue: Some(q),
@@ -1391,13 +1417,23 @@ impl BufferPool {
                                 Ok(None) => {}
                                 Err(cause) => self.complete(q, id, Completion::Refused { cause }),
                             }
+                            let ghost before_settle = *self;
+                            proof { super::lemma_reclaim_frame_preserves(*old(self), before_settle); }
                             self.settle();
+                            proof {
+                                super::lemma_borrows_preserved_trans(*old(self), before_settle, *self);
+                                super::lemma_live_copies_preserved_trans(*old(self), before_settle, *self);
+                            }
                             (None, consumed)
                         }
                         None => match target_units {
-                            None => (None, consumed),
+                            None => {
+                                proof { super::lemma_reclaim_frame_preserves(*old(self), *self); }
+                                (None, consumed)
+                            }
                             Some(shrink_units) => {
                                 if self.has_active_lessee(region) {
+                                    proof { super::lemma_reclaim_frame_preserves(*old(self), *self); }
                                     return (None, consumed);
                                 }
                                 let r_idx = region as usize;
@@ -1426,6 +1462,7 @@ impl BufferPool {
                                         shrink_units,
                                     );
                                     if self.region_has_unheld_past(region, eff_bytes) {
+                                        proof { super::lemma_reclaim_frame_preserves(*old(self), *self); }
                                         return (
                                             Some(Maintenance::ConvergeTarget {
                                                 queue: None,
@@ -1446,6 +1483,7 @@ impl BufferPool {
                                         eff_shrink_bytes,
                                         eff_units,
                                     );
+                                    proof { super::lemma_reclaim_frame_preserves(*old(self), *self); }
                                     (None, consumed)
                                 } else {
                                     let eff_shrink_bytes =
@@ -1458,6 +1496,7 @@ impl BufferPool {
                                     if upper_cursor.is_some()
                                         && self.region_has_unheld_past(region, eff_bytes)
                                     {
+                                        proof { super::lemma_reclaim_frame_preserves(*old(self), *self); }
                                         return (
                                             Some(Maintenance::ConvergeTarget {
                                                 queue: None,
@@ -1471,12 +1510,14 @@ impl BufferPool {
                                             consumed,
                                         );
                                     }
+                                    proof { super::lemma_reclaim_frame_preserves(*old(self), *self); }
                                     (None, consumed)
                                 }
                             }
                         },
                     }
                 } else {
+                    proof { super::lemma_reclaim_frame_preserves(*old(self), *self); }
                     (
                         Some(Maintenance::ConvergeTarget {
                             queue,
@@ -1500,15 +1541,23 @@ impl BufferPool {
                 mut listed,
             } => {
                 if self.topology.sessions_find(queue.0).is_none() {
+                    proof { super::lemma_preserved_refl(*self); }
                     return (None, 0);
                 }
                 let (done, next_i, consumed) =
                     self.list_slice(client, &groups, next_index, budget, &mut listed);
                 if done {
                     self.complete(queue, id, Completion::Listing { keys: listed });
+                    let ghost before_settle = *self;
+                    proof { super::lemma_reclaim_frame_preserves(*old(self), before_settle); }
                     self.settle();
+                    proof {
+                        super::lemma_borrows_preserved_trans(*old(self), before_settle, *self);
+                        super::lemma_live_copies_preserved_trans(*old(self), before_settle, *self);
+                    }
                     (None, consumed)
                 } else {
+                    proof { super::lemma_preserved_refl(*self); }
                     (
                         Some(Maintenance::List {
                             queue,
@@ -1530,6 +1579,7 @@ impl BufferPool {
                 mut evicted,
             } => {
                 if self.topology.sessions_find(queue.0).is_none() {
+                    proof { super::lemma_preserved_refl(*self); }
                     return (None, 0);
                 }
                 let mut consumed: usize = 0;
@@ -1543,6 +1593,7 @@ impl BufferPool {
                         keeps_outputs(*old(self), *self),
                         self.workload.now == old(self).workload.now,
                         self.topology.regions@.len() == old(self).topology.regions@.len(),
+                        super::reclaim_frame(*old(self), *self),
                         consumed <= budget,
                     decreases budget - consumed,
                 {
@@ -1556,11 +1607,23 @@ impl BufferPool {
                 }
                 if next_index >= keys.len() {
                     self.complete(queue, id, Completion::Evicted { keys: evicted });
+                    let ghost before_settle = *self;
+                    proof { super::lemma_reclaim_frame_preserves(*old(self), before_settle); }
                     self.settle();
+                    proof {
+                        super::lemma_borrows_preserved_trans(*old(self), before_settle, *self);
+                        super::lemma_live_copies_preserved_trans(*old(self), before_settle, *self);
+                    }
                     (None, consumed)
                 } else {
+                    let ghost before_settle = *self;
+                    proof { super::lemma_reclaim_frame_preserves(*old(self), before_settle); }
                     if any {
                         self.settle();
+                        proof {
+                            super::lemma_borrows_preserved_trans(*old(self), before_settle, *self);
+                            super::lemma_live_copies_preserved_trans(*old(self), before_settle, *self);
+                        }
                     }
                     (
                         Some(Maintenance::Evict {
@@ -1584,10 +1647,12 @@ impl BufferPool {
                 if (region as usize) >= self.topology.regions.len()
                     || (require_closed && !self.topology.regions[region as usize].is_closed())
                 {
+                    proof { super::lemma_preserved_refl(*self); }
                     return (None, 0);
                 }
                 let (done, cur_offset, cur_paged_done, cur_np_cursor, consumed) = self
                     .close_region_slice(region, next_offset, paged_done, non_paged_cursor, budget);
+                proof { super::lemma_reclaim_frame_preserves(*old(self), *self); }
                 if done {
                     (None, consumed)
                 } else {
@@ -1608,6 +1673,7 @@ impl BufferPool {
                 if done || any_evicted {
                     self.return_due();
                 }
+                proof { super::lemma_reclaim_frame_preserves(*old(self), *self); }
                 if done {
                     (None, consumed)
                 } else {
@@ -1616,6 +1682,7 @@ impl BufferPool {
             }
             Maintenance::CommitUpdate { epoch, index } => {
                 let (done, next_index, consumed) = self.commit_update_slice(epoch, index, budget);
+                proof { super::lemma_reclaim_frame_preserves(*old(self), *self); }
                 if done {
                     (None, consumed)
                 } else {
@@ -1775,11 +1842,14 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            super::borrows_preserved(*old(self), *final(self)),
+            super::live_copies_preserved(*old(self), *final(self)),
     {
         // Hold the active slot and queue in locals while stepping so the termination measure
         // is directly visible without constraining every internal helper on queue identity.
         proof {
             reveal(super::pending_maintenance_wf);
+            super::lemma_preserved_refl(*self);
         }
         let mut active = self.workload.active_maintenance.take();
         let mut pending: FifoQueue<Maintenance> = FifoQueue::new();
@@ -1794,6 +1864,8 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::borrows_preserved(*old(self), *self),
+                super::live_copies_preserved(*old(self), *self),
             decreases
                 remaining,
                 (if active.is_some() { 1nat } else { 0nat }) + pending.view().len(),
@@ -1805,7 +1877,12 @@ impl BufferPool {
                     None => break,
                 },
             };
+            let ghost before_step = *self;
             let (rem, consumed) = self.step_one_maintenance(item, remaining);
+            proof {
+                super::lemma_borrows_preserved_trans(*old(self), before_step, *self);
+                super::lemma_live_copies_preserved_trans(*old(self), before_step, *self);
+            }
             match rem {
                 Some(still) => {
                     active = Some(still);
@@ -1831,6 +1908,8 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::borrows_preserved(*old(self), *self),
+                super::live_copies_preserved(*old(self), *self),
             decreases self.workload.pending_maintenance.view().len(),
         {
             if let Some(extra) = self.workload.pending_maintenance.pop_front() {

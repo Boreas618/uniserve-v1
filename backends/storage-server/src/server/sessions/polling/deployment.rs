@@ -846,20 +846,17 @@ impl Deployment {
             timing: None,
             reply_kind: None,
         };
-        // Drive online queue-pair inputs first: when no deterministic trace/switchover log is
-        // recording, route `Lane::Cold` background maintenance requests (`Request::List`, batch
-        // `Request::Evict`) through `take_budgeted(..., 0)` so they enqueue in O(1) and advance in
-        // time-bounded, hot-preemptive slices below. Route `Request::SetTarget` through
-        // `take_budgeted(..., 1)`: growing/no-op/invalid targets and already-clear shrinks finish
-        // immediately inline in O(log N), while multi-segment tail shrinks advance through bounded
-        // `Maintenance::ConvergeTarget` slices without stalling the polling thread or other
-        // sessions' `Lane::Hot` traffic; any subsequent non-reply `Lane::Hot` request on the same
-        // queue stays in `Queue::deferred_hot` until `Completion::Resized` arrives, preserving
-        // strict wire FIFO and `ResizeBeforeUpcall`. Any `Request::List` or `Request::Evict`
-        // arriving on `Lane::Hot` has a waiting online request and runs synchronously via
-        // `Machine::take` so it is never starved behind cold background maintenance. When `watch`
-        // is active, run synchronously so recorded completions match `log::replay` /
-        // `replay::replay` order exactly.
+        // Every request admitted by `Turn::admit_request` carries its exact inline maintenance
+        // budget inside `PoolInput::Request { budget, .. }`: cold-lane `Request::List` /
+        // `Request::Evict` carry `0` (enqueue in O(1) and advance in bounded slices below),
+        // `Request::SetTarget` carries `1` (grow/no-op/invalid/clear shrinks finish inline in
+        // O(log N), while multi-segment tail shrinks converge through bounded
+        // `Maintenance::ConvergeTarget` slices with subsequent same-queue `Lane::Hot` requests
+        // held in `Queue::deferred_hot` until `Completion::Resized`), and hot-lane online requests
+        // carry `usize::MAX`. Both production and `watch`-recorded runs (handover log & trace)
+        // execute this single segmented `Machine::take` path and record every `StepMaintenance`
+        // slice with its exact budget so `log::replay` and `replay::replay` reproduce the exact
+        // same transitions and completion ordering.
         while let Some(input) = turn.wait() {
             // An empty `Request::Grow` either refuses synchronously (`Cause::Group`/`Cause::Class`)
             // or succeeds synchronously with zero completions; remove any remaining `in_flight`
@@ -869,35 +866,11 @@ impl Deployment {
                     queue,
                     id,
                     request: Request::Grow { items, .. },
+                    ..
                 } if items.is_empty() => Some((*queue, *id)),
                 _ => None,
             };
-            let is_cold_maintenance = match &input {
-                PoolInput::Request { queue, id, .. } => turn
-                    .to
-                    .queues
-                    .get(queue)
-                    .and_then(|served| served.in_flight.get(&id.0))
-                    .is_some_and(|entry| entry.lane == Lane::Cold),
-                _ => false,
-            };
-            match input {
-                PoolInput::Request {
-                    queue,
-                    id,
-                    request: request @ (Request::List | Request::Evict { .. }),
-                } if is_cold_maintenance && !turn.watch.watching() => {
-                    self.pool.take_budgeted(queue, id, request, 0);
-                }
-                PoolInput::Request {
-                    queue,
-                    id,
-                    request: request @ Request::SetTarget { .. },
-                } if !turn.watch.watching() => {
-                    self.pool.take_budgeted(queue, id, request, 1);
-                }
-                other => Machine::take(&mut self.pool, other),
-            }
+            Machine::take(&mut self.pool, input);
             while let Some(output) = self.pool.next() {
                 turn.perform(output);
             }
@@ -909,30 +882,29 @@ impl Deployment {
         }
         turn.account();
         if self.pool.has_pending_maintenance() {
+            let deadline = Instant::now() + maintenance_slice;
+            let mut quantum = 1usize;
             let mut more = true;
-            if turn.watch.watching() {
-                while self.pool.step_maintenance(usize::MAX) {}
+            while more {
+                turn.watch
+                    .acted(deployment, || Input::StepMaintenance(quantum));
+                Machine::take(
+                    &mut self.pool,
+                    PoolInput::StepMaintenance { budget: quantum },
+                );
                 while let Some(output) = self.pool.next() {
                     turn.perform(output);
                 }
-                more = false;
-            } else {
-                let deadline = Instant::now() + maintenance_slice;
-                let mut quantum = 1usize;
-                while more {
-                    more = self.pool.step_maintenance(quantum);
-                    while let Some(output) = self.pool.next() {
-                        turn.perform(output);
-                    }
-                    if !more
-                        || turn.any_hot_signal()
-                        || turn.any_ready_deferred()
-                        || Instant::now() >= deadline
-                    {
-                        break;
-                    }
-                    quantum = quantum.saturating_mul(2);
+                turn.settle();
+                more = self.pool.has_pending_maintenance();
+                if !more
+                    || turn.any_hot_signal()
+                    || turn.any_ready_deferred()
+                    || Instant::now() >= deadline
+                {
+                    break;
                 }
+                quantum = quantum.saturating_mul(2);
             }
             if !more && let Some(advance) = turn.again(true) {
                 Machine::take(&mut self.pool, advance);
@@ -941,7 +913,7 @@ impl Deployment {
                 }
             }
             turn.settle();
-            turn.busy |= more;
+            turn.busy |= more || self.pool.has_pending_maintenance();
         }
         let Turn {
             busy,
@@ -991,12 +963,22 @@ impl Deployment {
         (busy, notices)
     }
 
-    /// Drains any queued bounded maintenance work to completion and delivers resulting outputs to
-    /// queue pairs so snapshot/trace/boundary operations observe a quiescent maintenance queue.
+    /// Drains any queued bounded maintenance work to completion through recorded
+    /// `Input::StepMaintenance(usize::MAX)` steps and delivers resulting outputs to queue pairs so
+    /// snapshot/trace/boundary operations observe a quiescent maintenance queue without mutating
+    /// the pool behind an active handover log or trace.
     fn drain_maintenance(&mut self, deployment: &str) {
         if self.pool.has_pending_maintenance() {
-            while self.pool.step_maintenance(usize::MAX) {}
-            self.deliver(deployment);
+            let _ = self.deliver(deployment);
+            while self.pool.has_pending_maintenance() {
+                self.watch
+                    .acted(deployment, || Input::StepMaintenance(usize::MAX));
+                Machine::take(
+                    &mut self.pool,
+                    PoolInput::StepMaintenance { budget: usize::MAX },
+                );
+                let _ = self.deliver(deployment);
+            }
         }
     }
 
@@ -1317,10 +1299,14 @@ impl Turn<'_> {
 
         let deployment = self.to.deployment;
         if let PoolInput::Request {
-            queue: id, request, ..
+            queue: id,
+            request,
+            budget,
+            ..
         } = &input
         {
-            self.watch.acted(deployment, || Input::Request(*id, record));
+            self.watch
+                .acted(deployment, || Input::Request(*id, *budget, record));
             self.again = matches!(
                 request,
                 Request::Detach { .. } | Request::Release { .. } | Request::Evict { .. }
@@ -1439,8 +1425,9 @@ impl Turn<'_> {
             let record = &self.record;
             match Request::decode(record) {
                 Ok((_, request)) if Outstanding::replies(&request) => {
-                    self.watch
-                        .acted(deployment, || Input::Request(id, record.clone()));
+                    self.watch.acted(deployment, || {
+                        Input::Request(id, usize::MAX, record.clone())
+                    });
                     if let Request::Reply { question, .. } = &request {
                         let qid = service::span::pool_id(id.0, *question);
                         service::span::end(service::span::Stage::Question, qid);
@@ -1480,8 +1467,9 @@ impl Turn<'_> {
                     return self.admit_request(queue, id, lane, number, request);
                 }
                 Err(error) => {
-                    self.watch
-                        .acted(deployment, || Input::Request(id, record.clone()));
+                    self.watch.acted(deployment, || {
+                        Input::Request(id, usize::MAX, record.clone())
+                    });
                     tracing::warn!(deployment, scheduler = id.1, ?lane, %error, "an engine submitted a record of no request");
                     if let Some(number) = storage::runtime::number(&self.record) {
                         let refused = Completion::Refused {
@@ -1641,10 +1629,16 @@ impl Turn<'_> {
         request.encode(pool_id, &mut logged);
         let held = service::span::pool_id(id.0, pool_id.0);
         service::span::begin(service::span::Stage::Held, held);
+        let budget = match (&request, lane) {
+            (Request::List | Request::Evict { .. }, Lane::Cold) => 0,
+            (Request::SetTarget { .. }, _) => 1,
+            _ => usize::MAX,
+        };
         let input = PoolInput::Request {
             queue: id,
             id: pool_id,
             request,
+            budget,
         };
         self.taken = Some((queue, logged, input));
         self.hand_taken()
@@ -2198,8 +2192,8 @@ impl Deployment {
         let version = match open.agree(VERSIONS) {
             Ok(version) => version,
             Err(refusal) => {
-                self.pool.end(client);
-                self.watch.acted(deployment, || Input::Close(client));
+                self.pool.end_budgeted(client, 0);
+                self.watch.acted(deployment, || Input::Close(client, 0));
                 return Err(refusal);
             }
         };
@@ -2216,8 +2210,8 @@ impl Deployment {
             let (pair, pair_descriptors) = match made {
                 Ok(made) => made,
                 Err(error) => {
-                    self.pool.end(client);
-                    self.watch.acted(deployment, || Input::Close(client));
+                    self.pool.end_budgeted(client, 0);
+                    self.watch.acted(deployment, || Input::Close(client, 0));
                     return Err(format!("a queue pair cannot be made: {error}"));
                 }
             };
@@ -2307,12 +2301,8 @@ impl Deployment {
         // What the pool produced goes out first: the session's own
         // completions leave with its queue pairs, the others' are kept.
         let mut notices = self.deliver(deployment);
-        if self.watch.watching() {
-            self.pool.end(client);
-        } else {
-            self.pool.end_budgeted(client, 0);
-        }
-        self.watch.acted(deployment, || Input::Close(client));
+        self.pool.end_budgeted(client, 0);
+        self.watch.acted(deployment, || Input::Close(client, 0));
         self.queues.retain(|queue, _| queue.0 != client);
         self.session_class_tokens
             .retain(|&(session, _), _| session != client);
@@ -2344,13 +2334,9 @@ impl Deployment {
         let Some(number) = self.pool.region_number(region) else {
             return true;
         };
-        let retired = if self.watch.watching() {
-            self.pool.retire_region(number)
-        } else {
-            self.pool.retire_region_budgeted(number, 0)
-        };
+        let retired = self.pool.retire_region_budgeted(number, 0);
         self.watch
-            .acted(deployment, || Input::RetireRegion(region.to_owned()));
+            .acted(deployment, || Input::RetireRegion(region.to_owned(), 0));
         // Evictions in a device arena would ask its allocator; a host region's give back units.
         self.deliver(deployment);
         if retired {
@@ -2407,13 +2393,10 @@ impl Deployment {
         let Some(number) = self.pool.region_number(region) else {
             return (true, true);
         };
-        let (retired, unnamed) = if self.watch.watching() {
-            self.pool.detach_host(client, number)
-        } else {
-            self.pool.detach_host_budgeted(client, number, 0)
-        };
-        self.watch
-            .acted(deployment, || Input::DetachHost(client, region.to_owned()));
+        let (retired, unnamed) = self.pool.detach_host_budgeted(client, number, 0);
+        self.watch.acted(deployment, || {
+            Input::DetachHost(client, region.to_owned(), 0)
+        });
         self.deliver(deployment);
         if unnamed {
             if retired {
@@ -2480,12 +2463,8 @@ impl Deployment {
 
     /// Rolls back the update of an epoch on trial ([`BufferPool::roll_back_budgeted`]).
     pub(super) fn roll_back(&mut self, deployment: &str, epoch: u64) {
-        if self.watch.watching() {
-            self.pool.roll_back(epoch);
-        } else {
-            self.pool.roll_back_budgeted(epoch, 0);
-        }
-        self.watch.acted(deployment, || Input::RollBack(epoch));
+        self.pool.roll_back_budgeted(epoch, 0);
+        self.watch.acted(deployment, || Input::RollBack(epoch, 0));
     }
 
     /// Marks the next key of a task done ([`BufferPool::done`]).

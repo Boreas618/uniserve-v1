@@ -6336,6 +6336,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            super::reclaim_frame(*old(self), *final(self)),
     {
         if arena > 255 || (region as usize) >= self.topology.regions.len() || arena as u8 != region {
             return Err(Cause::Class);

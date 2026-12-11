@@ -1998,7 +1998,7 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
     assert_eq!(cached_keys(&fixture.pool).0, vec![sibling_key]);
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(20, 20)
+        crate::storage::Versions::new(21, 21)
     );
     let snap = fixture
         .pool
@@ -2602,4 +2602,139 @@ fn set_target_loose_then_tight_concurrent_shrink_never_regrows() {
         assert_eq!(fixture.pool.region_units(UNITS), 100);
         fixture.checked();
     }
+}
+
+#[test]
+fn machine_take_budgeted_inputs_and_step_maintenance_preserve_equivalence() {
+    use crate::buffer_pool::{Input, Output};
+    use crate::machine::Machine;
+
+    let make_key = |idx: u32| -> Key {
+        let mut raw = [0u8; 32];
+        raw[0] = 0x7D;
+        raw[1..5].copy_from_slice(&idx.to_le_bytes());
+        Key(raw)
+    };
+
+    let build_populated = || -> (Fixture, Vec<Key>) {
+        let mut fixture = Fixture::built(PART, PART, 8, 2);
+        fixture.attach(1, PREFILL);
+        assert_eq!(fixture.allocate(1, 0, 4).len(), 4);
+        let keys: Vec<Key> = (0..4u32).map(make_key).collect();
+        for (pos, &key) in keys.iter().enumerate() {
+            let id = fixture.submit(
+                QUEUE,
+                Request::Commit {
+                    owner: OwnerId(1),
+                    class: KV,
+                    at: pos as u32,
+                    key,
+                    tokens: 1,
+                    after: Vec::new(),
+                },
+            );
+            assert_eq!(fixture.response(id), Some(Completion::Committed));
+        }
+        assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+        (fixture, keys)
+    };
+
+    // Segmented path through `Machine::take`: budgeted Request::Evict (`budget: 0`), bounded
+    // `Input::StepMaintenance { budget: 1 }` slices, and budgeted `Input::Close { budget: 0 }`.
+    let (mut segmented, keys) = build_populated();
+    let evict_id = RequestId(segmented.number + 1);
+    Machine::take(
+        &mut segmented.pool,
+        Input::Request {
+            queue: QUEUE,
+            id: evict_id,
+            request: Request::Evict {
+                keys: keys[..3].to_vec(),
+            },
+            budget: 0,
+        },
+    );
+    assert!(segmented.pool.has_pending_maintenance());
+    assert_eq!(segmented.pool.next(), None);
+
+    let mut evict_slices = 0usize;
+    let mut segmented_evict_completion = None;
+    while segmented.pool.has_pending_maintenance() {
+        evict_slices += 1;
+        Machine::take(&mut segmented.pool, Input::StepMaintenance { budget: 1 });
+        while let Some(output) = segmented.pool.next() {
+            match output {
+                Output::Completion { id, completion, .. } if id == evict_id => {
+                    segmented_evict_completion = Some(completion);
+                }
+                Output::Changed(_) => {
+                    panic!("Input::StepMaintenance must not emit Output::Changed")
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(evict_slices, 3);
+
+    // Synchronous path through `Machine::take` with `budget: usize::MAX`.
+    let (mut sync, _) = build_populated();
+    Machine::take(
+        &mut sync.pool,
+        Input::Request {
+            queue: QUEUE,
+            id: evict_id,
+            request: Request::Evict {
+                keys: keys[..3].to_vec(),
+            },
+            budget: usize::MAX,
+        },
+    );
+    assert!(!sync.pool.has_pending_maintenance());
+    let mut sync_evict_completion = None;
+    while let Some(output) = sync.pool.next() {
+        if let Output::Completion { id, completion, .. } = output
+            && id == evict_id
+        {
+            sync_evict_completion = Some(completion);
+        }
+    }
+    assert_eq!(segmented_evict_completion, sync_evict_completion);
+    assert_eq!(
+        format!("{:?}", segmented.pool.snapshot().unwrap()),
+        format!("{:?}", sync.pool.snapshot().unwrap())
+    );
+
+    // Budgeted `Input::Close { budget: 0 }` followed by `StepMaintenance` matches synchronous
+    // `Input::Close { budget: usize::MAX }`.
+    Machine::take(
+        &mut segmented.pool,
+        Input::Close {
+            client: QUEUE.0,
+            budget: 0,
+        },
+    );
+    assert!(segmented.pool.has_pending_maintenance());
+    while segmented.pool.has_pending_maintenance() {
+        Machine::take(&mut segmented.pool, Input::StepMaintenance { budget: 1 });
+        while let Some(output) = segmented.pool.next() {
+            assert!(
+                !matches!(output, Output::Changed(_)),
+                "Input::StepMaintenance must not emit Output::Changed"
+            );
+        }
+    }
+    Machine::take(
+        &mut sync.pool,
+        Input::Close {
+            client: QUEUE.0,
+            budget: usize::MAX,
+        },
+    );
+    while sync.pool.next().is_some() {}
+    assert_eq!(
+        format!("{:?}", segmented.pool.snapshot().unwrap()),
+        format!("{:?}", sync.pool.snapshot().unwrap())
+    );
+    segmented.checked();
+    sync.checked();
 }

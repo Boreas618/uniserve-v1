@@ -146,7 +146,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
     // each one, whatever its session's version.
     let mut owners = Vec::new();
     for (_, input) in &records {
-        if let Input::Request(queue, record) = input
+        if let Input::Request(queue, _, record) = input
             && let Ok((_, Request::Attach { owner, .. })) = Request::decode(record)
             && !owners.contains(&(*queue, owner))
         {
@@ -278,7 +278,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
         let Some(text) = text else {
             continue;
         };
-        let changes_layout = matches!(input, Input::Image(_) | Input::Open(..) | Input::Close(_));
+        let changes_layout = matches!(input, Input::Image(_) | Input::Open(..) | Input::Close(..));
         write(format!(
             "step {} {replayed} {}\n{}state {replayed}\n{}\n{}\n\n",
             replayed - 1,
@@ -479,11 +479,12 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
     match input {
         Input::Image(_) => "image".into(),
         Input::Open(_, _, response) => format!("open ok={}", u8::from(response.is_ok())),
-        Input::Close(client) => format!("close e={}", session(*client)),
-        Input::Request(queue, record) => match Request::decode(record) {
+        Input::Close(client, _) => format!("close e={}", session(*client)),
+        Input::Request(queue, _, record) => match Request::decode(record) {
             Ok((_, request)) => stated_request(&request, &session(queue.0), &session),
             Err(_) => "unreadable".into(),
         },
+        Input::StepMaintenance(budget) => format!("step-maintenance budget={budget}"),
         Input::Completed(client, group, value) => format!(
             "completed g={}.g{} value={value}",
             session(*client),
@@ -495,7 +496,7 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
         Input::Ended(_, ok) => format!("ended ok={}", u8::from(*ok)),
         Input::Lost(_) => "lost".into(),
         Input::Publish(epoch) => format!("publish e=e{epoch}"),
-        Input::RollBack(epoch) => format!("roll-back e=e{epoch}"),
+        Input::RollBack(epoch, _) => format!("roll-back e=e{epoch}"),
         Input::Hold(..) => "hold".into(),
         Input::ReleaseHolds(_) => "release-holds".into(),
         Input::Grant(.., response) => format!("grant ok={}", u8::from(response.is_ok())),
@@ -515,7 +516,7 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
             format!("release-borrows o={}.{}", session(*client), owner.0)
         }
         Input::BorrowerGone(_) => "borrower-gone".into(),
-        Input::RetireRegion(region) => format!("retire-region r={region}"),
+        Input::RetireRegion(region, _) => format!("retire-region r={region}"),
         Input::AttachHost(client, attach) => {
             format!(
                 "attach-host s={} r={}",
@@ -523,7 +524,7 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
                 attach.region.name
             )
         }
-        Input::DetachHost(client, region) => {
+        Input::DetachHost(client, region, _) => {
             format!("detach-host s={} r={region}", session(*client))
         }
     }
