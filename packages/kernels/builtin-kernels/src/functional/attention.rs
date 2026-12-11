@@ -523,11 +523,16 @@ impl Kernel<VsaSelectTiles> for BuiltinVsaSelectTiles {
 struct BuiltinSparseAttention;
 impl Kernel<SparseAttention> for BuiltinSparseAttention {
     fn launch(&self, a: SparseAttentionArgs<'_>) -> Result<()> {
-        let (major, minor) = compute::properties()?.capability;
-        if major != 10 {
-            return Err(Error::new(format!(
-                "sparse_attention tcgen05 kernel requires SM100 (Blackwell), got SM{major}{minor}"
-            )));
+        // Real GPU launches populate device properties during startup and must reject non-SM10x
+        // devices before compiling or executing the tcgen05 kernel. Pure-CPU meta-device profiling
+        // intentionally exposes no GPU properties and only traces tensor shapes and kernel keys.
+        if let Ok(properties) = compute::properties() {
+            let (major, minor) = properties.capability;
+            if major != 10 {
+                return Err(Error::new(format!(
+                    "sparse_attention tcgen05 kernel requires SM100 (Blackwell), got SM{major}{minor}"
+                )));
+            }
         }
         let dtype = dtype_of(a.dtype)?;
         let q_shape = a.query.shape();
@@ -815,4 +820,168 @@ pub(super) fn register() {
     register::kernel::<VsaCompressPooled>("", BuiltinVsaCompressPooled);
     register::kernel::<VsaAddGatedTiles>("", BuiltinVsaAddGatedTiles);
     register::kernel::<VsaComposeGatedRows>("", BuiltinVsaComposeGatedRows);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    use hlse::abi::{self, Argument};
+    use hlse::base::test_objects::{self, Dispatcher};
+    use hlse::compute::Properties;
+    use hlse::interface::{Interface, output};
+    use hlse::objects::{Device, Module, Tensor as TensorApi};
+    use hlse::tensor::{DType, Tensor};
+
+    use super::*;
+
+    struct MockSparseHost {
+        next_handle: u32,
+        tensors: BTreeMap<u32, (Vec<u64>, Vec<u64>, DType)>,
+        properties: std::result::Result<Properties, String>,
+        launches: Rc<RefCell<usize>>,
+    }
+
+    impl MockSparseHost {
+        fn new(properties: std::result::Result<Properties, String>) -> (Self, Rc<RefCell<usize>>) {
+            let launches = Rc::new(RefCell::new(0));
+            (
+                Self {
+                    next_handle: 10,
+                    tensors: BTreeMap::new(),
+                    properties,
+                    launches: Rc::clone(&launches),
+                },
+                launches,
+            )
+        }
+
+        fn insert_raw(&mut self, shape: &[usize], dtype: DType) -> u32 {
+            let id = self.next_handle;
+            self.next_handle += 1;
+            let mut strides = vec![1_u64; shape.len()];
+            for i in (0..shape.len().saturating_sub(1)).rev() {
+                strides[i] = strides[i + 1] * shape[i + 1] as u64;
+            }
+            let shape_u64: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+            self.tensors.insert(id, (shape_u64, strides, dtype));
+            id
+        }
+
+        fn insert(&mut self, shape: &[usize], dtype: DType) -> Tensor {
+            Tensor::from_handle_raw(self.insert_raw(shape, dtype))
+        }
+    }
+
+    impl Dispatcher for MockSparseHost {
+        fn call(
+            &mut self,
+            handle: u32,
+            interface: &str,
+            method: u32,
+            input: &[u8],
+        ) -> Result<Vec<u8>> {
+            let idx = method as usize;
+            match interface {
+                "Tensor" => match <dyn TensorApi as Interface>::METHODS.get(idx).copied() {
+                    Some("shape") => output(&self.tensors[&handle].0),
+                    Some("strides") => output(&self.tensors[&handle].1),
+                    Some("dtype") => output(&abi::dtype_code(self.tensors[&handle].2)),
+                    Some("release") => output(&()),
+                    other => Err(Error::new(format!("unexpected Tensor method {other:?}"))),
+                },
+                "Device" => match <dyn Device as Interface>::METHODS.get(idx).copied() {
+                    Some("properties") => match &self.properties {
+                        Ok(props) => output(props),
+                        Err(message) => Err(Error::new(message.clone())),
+                    },
+                    Some("tensor_temporary") => {
+                        let (shape, dtype_code): (Vec<u64>, u32) = abi::decode(input)?;
+                        let dtype = abi::dtype_of(dtype_code)
+                            .ok_or_else(|| Error::new("invalid dtype code"))?;
+                        let usize_shape: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+                        let id = self.insert_raw(&usize_shape, dtype);
+                        output(&id)
+                    }
+                    Some("compile_module") => output(&100_u32),
+                    other => Err(Error::new(format!("unexpected Device method {other:?}"))),
+                },
+                "Module" => match <dyn Module as Interface>::METHODS.get(idx).copied() {
+                    Some("launch") => {
+                        let (_grid, _args): ([u64; 3], Vec<Argument>) = abi::decode(input)?;
+                        *self.launches.borrow_mut() += 1;
+                        output(&())
+                    }
+                    other => Err(Error::new(format!("unexpected Module method {other:?}"))),
+                },
+                other => Err(Error::new(format!("unexpected interface {other}"))),
+            }
+        }
+
+        fn startup(&mut self, interface: &str) -> Result<u32> {
+            match interface {
+                "Device" => Ok(1),
+                other => Err(Error::new(format!("unexpected startup {other}"))),
+            }
+        }
+    }
+
+    fn run_sparse(properties: std::result::Result<Properties, String>) -> (Result<()>, usize) {
+        let (mut mock, launches) = MockSparseHost::new(properties);
+        let query = mock.insert(&[64, 4, 128], DType::Bf16);
+        let key = mock.insert(&[64, 4, 128], DType::Bf16);
+        let value = mock.insert(&[64, 4, 128], DType::Bf16);
+        let indices = mock.insert(&[4, 1, 1], DType::U32);
+        let counts = mock.insert(&[4, 1], DType::U32);
+        let sizes = mock.insert(&[1], DType::I32);
+        let mut out = Tensor::unbound();
+        let (_, result) = test_objects::scope(Box::new(mock), || {
+            let res = BuiltinSparseAttention.launch(SparseAttentionArgs {
+                query: &query,
+                key: &key,
+                value: &value,
+                indices: &indices,
+                counts: &counts,
+                sizes: &sizes,
+                max_keys: 64,
+                tile_rows: 64,
+                dtype: abi::dtype_code(DType::Bf16) as usize,
+                out: &mut out,
+            });
+            if res.is_ok() {
+                assert!(out.is_bound());
+                assert_eq!(out.shape(), vec![64, 4, 128]);
+            }
+            res
+        });
+        let count = *launches.borrow();
+        (result, count)
+    }
+
+    #[test]
+    fn sparse_attention_checks_sm100_when_gpu_properties_exist_and_allows_meta_profile() {
+        let (sm100_res, sm100_launches) = run_sparse(Ok(Properties {
+            capability: (10, 0),
+            multiprocessors: 148,
+        }));
+        assert!(sm100_res.is_ok(), "SM100 should succeed: {sm100_res:?}");
+        assert_eq!(sm100_launches, 1);
+
+        let (sm90_res, sm90_launches) = run_sparse(Ok(Properties {
+            capability: (9, 0),
+            multiprocessors: 132,
+        }));
+        let err = sm90_res.unwrap_err().to_string();
+        assert!(err.contains("requires SM100"), "unexpected error: {err}");
+        assert_eq!(sm90_launches, 0);
+
+        let (meta_res, meta_launches) = run_sparse(Err("no GPU visible".to_owned()));
+        assert!(
+            meta_res.is_ok(),
+            "pure-CPU meta-device profile should succeed: {meta_res:?}"
+        );
+        assert_eq!(meta_launches, 1);
+    }
 }

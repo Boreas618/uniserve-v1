@@ -84,7 +84,9 @@ use super::contexts::{Contexts, Hold};
 use super::network::{Inbound, Lease, Network, Source};
 use super::storage::{Fabric, Mapping};
 use super::storage_name;
-use super::transport::{ActiveTransfer, RegionHandle, RowTransfer, remote_path};
+use super::transport::{
+    ActiveTransfer, RegionHandle, RemoteHardware, RowTransfer, remote_path, select_remote_path,
+};
 
 /// What runs a copy thread's copies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2068,12 +2070,13 @@ pub(super) struct Sources {
 }
 
 /// Exposes remote regions through `network`, checks each span against its exposed range,
-/// registers local allocations (or imports NVLink fabric handles where `calibration` states
-/// copies over the fabric into the destination's GPU), and builds the pieces for task `task`.
-/// Releases any exposures acquired if preparing any move fails.
+/// registers local allocations (or imports NVLink fabric handles when [`select_remote_path`]
+/// selects [`RemotePath::Fabric`]), and builds the pieces for task `task`. Releases any exposures
+/// acquired if preparing any move fails.
 pub(super) fn pieces(
     network: &Network,
     calibration: &Calibration,
+    hardware: RemoteHardware,
     task: u64,
     moves: Vec<Inbound>,
     cancelled: &AtomicBool,
@@ -2087,7 +2090,15 @@ pub(super) fn pieces(
     let (sources, leases) = network.expose_sources(&moves, cancelled)?;
     let expose_ms = exposing.elapsed().as_millis() as u64;
     let registering = Instant::now();
-    match build_pieces(network, calibration, task, moves, &sources, cancelled) {
+    match build_pieces(
+        network,
+        calibration,
+        hardware,
+        task,
+        moves,
+        &sources,
+        cancelled,
+    ) {
         Ok(pieces) => {
             tracing::info!(
                 task,
@@ -2109,6 +2120,7 @@ pub(super) fn pieces(
 fn build_pieces(
     network: &Network,
     calibration: &Calibration,
+    hardware: RemoteHardware,
     task: u64,
     moves: Vec<Inbound>,
     sources: &super::network::ExposedSources,
@@ -2158,15 +2170,30 @@ fn build_pieces(
         let End::Given { mapped, hold } = &read.destination else {
             unreachable!("a READ's destination is this host's allocation");
         };
-        // A span over the Transfer Engine is the engine's to carry.
-        let fabric = source
-            .fabric
-            .filter(|_| transport == Transport::Nixl && network.fabric_reachable(&source.endpoint));
-        if let (Some(fabric), Some(hold)) = (fabric, hold)
-            && calibration
+        let selected = select_remote_path(
+            transport,
+            hardware,
+            source.fabric.is_some(),
+            hold.is_some(),
+            network.fabric_reachable(&source.endpoint),
+        );
+        if selected == RemotePath::Fabric {
+            // Do not silently degrade a selected fabric transfer to NIXL READ when calibration
+            // lacks its cost: calibration and execution share the same path derivation, so a
+            // missing cost entry is a real configuration/calibration error.
+            if calibration
                 .remote(RemotePath::Fabric, &mapped.link_end())
-                .is_some()
-        {
+                .is_none()
+            {
+                return Err(copy_err(format!(
+                    "the host's calibration states no rate of copies from another host \
+                     ({selected:?}) into {}",
+                    storage_name(&mapped.link_end())
+                )));
+            }
+            let (Some(fabric), Some(hold)) = (source.fabric, hold) else {
+                unreachable!("select_remote_path chose Fabric only for a fabric source into a GPU");
+            };
             match over_fabric(source, fabric, mapped, hold, &mut imports) {
                 Ok((thread, import)) => {
                     let source_offset = fabric
@@ -2194,6 +2221,7 @@ fn build_pieces(
                 }
             }
         }
+        let fallback_path = remote_path(transport);
         let reg_key = (transport, mapped.id());
         if !registered_local.contains(&reg_key) {
             network
@@ -2209,7 +2237,7 @@ fn build_pieces(
             ThreadKey {
                 link,
                 runner: Runner::Network,
-                path: Some(remote_path(transport)),
+                path: Some(fallback_path),
             },
             read,
         ));
@@ -2855,5 +2883,199 @@ mod tests {
         assert_eq!(disjoint[1].1.len(), 1);
         assert_eq!(serialized.len(), 1);
         assert_eq!(serialized[0].1.len(), 1);
+    }
+
+    /// Selecting `RemotePath::Fabric` on a fabric-capable host when the calibration omits fabric
+    /// costs fails explicitly instead of silently degrading to NIXL READ.
+    #[test]
+    fn missing_fabric_calibration_cost_fails_explicitly_without_silent_degradation() {
+        use super::super::calibration::{LinkCost, Method, RemoteCost};
+        use super::super::contexts::{Contexts, GpuContext, Reservations};
+        use ::storage::protocol::{ContextBytes, EndBandwidth, FabricExport, FabricHandle, Region};
+
+        let gpu_uuid = [7u8; 16];
+        let gpu_end = LinkEnd::Device { gpu: gpu_uuid };
+        let cost = Cost {
+            bytes_per_second: 100e9 as u64,
+            overhead_ns: 5_000,
+        };
+        // Calibration times NIXL READ into the GPU, but intentionally omits `RemotePath::Fabric`.
+        let calibration = Calibration {
+            format: super::super::calibration::FORMAT,
+            method: Method {
+                chunk_us: 1000,
+                sample_bytes: 64 << 20,
+                samples: 4,
+            },
+            gpus: vec![ContextBytes {
+                gpu: gpu_uuid,
+                bytes: 512 << 20,
+            }],
+            links: vec![
+                LinkCost {
+                    link: Link {
+                        source: LinkEnd::Host,
+                        destination: LinkEnd::Host,
+                    },
+                    cost,
+                },
+                LinkCost {
+                    link: Link {
+                        source: gpu_end.clone(),
+                        destination: gpu_end.clone(),
+                    },
+                    cost,
+                },
+                LinkCost {
+                    link: Link {
+                        source: LinkEnd::Host,
+                        destination: gpu_end.clone(),
+                    },
+                    cost,
+                },
+                LinkCost {
+                    link: Link {
+                        source: gpu_end.clone(),
+                        destination: LinkEnd::Host,
+                    },
+                    cost,
+                },
+            ],
+            ends: vec![
+                EndBandwidth {
+                    end: LinkEnd::Host,
+                    egress: 100e9 as u64,
+                    ingress: 100e9 as u64,
+                    duplex: 100e9 as u64,
+                },
+                EndBandwidth {
+                    end: gpu_end.clone(),
+                    egress: 100e9 as u64,
+                    ingress: 100e9 as u64,
+                    duplex: 100e9 as u64,
+                },
+            ],
+            remote: vec![RemoteCost {
+                path: RemotePath::Read,
+                destination: gpu_end.clone(),
+                cost,
+            }],
+            platform: None,
+            pools: Vec::new(),
+            rows: Vec::new(),
+        };
+
+        let network = Network::new(
+            ::storage::settings::Transports::Rdma,
+            "node".to_owned(),
+            None,
+        );
+        let (_, wake) = rustix::pipe::pipe().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let contexts = Arc::new(
+            Contexts::new(
+                vec![GpuContext {
+                    device: DeviceId(0),
+                    uuid: gpu_uuid,
+                    total: 1 << 30,
+                    context_bytes: 512 << 20,
+                    read_only_registration: false,
+                }],
+                Reservations {
+                    sender: tx,
+                    wake: Arc::new(wake),
+                },
+            )
+            .unwrap(),
+        );
+        let hold = contexts.hold(DeviceId(0)).unwrap();
+
+        let (fd, _) = crate::memory::shared_memory("test-fabric-err", 4096, None, false).unwrap();
+        let local = Arc::new(Mapping::created(
+            gpu_end.clone(),
+            4096,
+            fd,
+            Some((DeviceId(0), vec![DeviceId(0)])),
+            Arc::new(|_| {}),
+        ));
+        let region = Region::Part {
+            region: "kv".to_owned(),
+            rank: 0,
+        };
+        let source = Arc::new(Source {
+            endpoint: "peer:41001".to_owned(),
+            end: LinkEnd::Remote {
+                endpoint: "peer:41001".to_owned(),
+                gpu: Some([9u8; 16]),
+            },
+            reach: super::super::transport::RemoteTarget::Nixl(
+                super::super::transport::NixlEndpoint {
+                    peer: "peer-agent".to_owned(),
+                    region: super::super::nixl::Region {
+                        segment: super::super::nixl::Segment::Device,
+                        address: 0x1000,
+                        len: 4096,
+                        key: 1,
+                    },
+                },
+            ),
+            offset: 0,
+            len: 4096,
+            fabric: Some(FabricExport {
+                handle: FabricHandle([1u8; 64]),
+                bytes: 4096,
+                offset: 0,
+            }),
+        });
+        let mut sources = super::super::network::ExposedSources::new();
+        sources.insert(
+            (
+                "peer:41001".to_owned(),
+                "dep".to_owned(),
+                Transport::Nixl,
+                region.clone(),
+            ),
+            vec![source],
+        );
+        let moves = vec![Inbound {
+            endpoint: "peer:41001".to_owned(),
+            deployment: "dep".to_owned(),
+            transport: Transport::Nixl,
+            region,
+            remote_offset: 0,
+            local,
+            hold: Some(hold),
+            local_offset: 0,
+            bytes: 4096,
+            rows: 1,
+            remote_pitch: 0,
+            local_pitch: 0,
+            round: 0,
+        }];
+        let cancelled = AtomicBool::new(false);
+        let hardware = RemoteHardware {
+            has_gpus: true,
+            fabric: true,
+        };
+
+        let result = build_pieces(
+            &network,
+            &calibration,
+            hardware,
+            1,
+            moves,
+            &sources,
+            &cancelled,
+        );
+        let err = match result {
+            Ok(_) => panic!("expected explicit calibration error for missing Fabric cost"),
+            Err(err) => err,
+        };
+        assert_eq!(err.0, TaskFailure::Copy);
+        assert!(
+            err.1.contains("Fabric"),
+            "missing fabric cost must name Fabric instead of silently degrading: {}",
+            err.1
+        );
     }
 }

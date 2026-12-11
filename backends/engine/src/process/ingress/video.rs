@@ -122,7 +122,7 @@ fn invalid(param: Option<&str>, message: impl Into<String>) -> Failure {
 /// format the leader launches as a video model (`ModelKind::of` in the daemon), whatever
 /// `video_config` states.
 pub(crate) fn serves(config: &proto::config::EngineConfig) -> bool {
-    config.model.root == Some(proto::checkpoint::RootFile::ModularIndex)
+    crate::package::resolved_root(&config.model) == Some(proto::checkpoint::RootFile::ModularIndex)
 }
 
 /// What the deployment serves media requests in, from its options: the sizes it prepared, its
@@ -859,5 +859,32 @@ mod tests {
             .as_str()
             .expect("binary part encoded as data URL");
         assert!(data_url.starts_with("data:image/png;base64,"), "{data_url}");
+    }
+
+    #[test]
+    fn serves_classifies_modular_pipeline_on_disk_when_root_is_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let modular = dir.path().join("modular");
+        let flat = dir.path().join("flat");
+        std::fs::create_dir_all(&modular).unwrap();
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(modular.join("modular_model_index.json"), b"{}").unwrap();
+        std::fs::write(flat.join("config.json"), b"{}").unwrap();
+
+        let mut config = testkit::serving::launch().engine_config;
+        config.model.root = None;
+        config.model.model = modular.to_string_lossy().into_owned();
+        assert!(serves(&config));
+
+        config.model.model = flat.to_string_lossy().into_owned();
+        assert!(!serves(&config));
+
+        // Explicit leader-classified `root` takes precedence without re-scanning disk.
+        config.model.model = modular.to_string_lossy().into_owned();
+        config.model.root = Some(proto::checkpoint::RootFile::Config);
+        assert!(!serves(&config));
+        config.model.model = flat.to_string_lossy().into_owned();
+        config.model.root = Some(proto::checkpoint::RootFile::ModularIndex);
+        assert!(serves(&config));
     }
 }
