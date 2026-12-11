@@ -58,9 +58,7 @@ def test_every_admitted_duration_and_prompt_length_replays(
     with (
         deployments.serve(
             merged(
-                packages.read(
-                    repository / "configs" / "minimax_h3" / "ulysses4"
-                ),
+                packages.minimax_h3_ulysses4(),
                 {
                     "model": assets.CHECKPOINTS["fasth3"].model,
                     "served_model_name": "FastH3",

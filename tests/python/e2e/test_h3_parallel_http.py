@@ -476,9 +476,7 @@ def test_replicas_on_two_hosts_serve_complete_media(
     # The package lists the hosts it was written for: it serves on this host
     # and the second one, in its hosts' places.
     package = packages.on_hosts(
-        packages.read(
-            repository / "configs" / "minimax_h3" / "fasth3-ulysses4x2-two-host"
-        ),
+        packages.minimax_h3_ulysses4x2_two_host(),
         [peer_host.here, peer_host.name],
     )
 
@@ -527,9 +525,7 @@ def test_video_jobs_retain_content_and_cancel_active_work(
     with (
         deployments.serve(
             merged(
-                packages.read(
-                    repository / "configs" / "minimax_h3" / "ulysses4"
-                ),
+                packages.minimax_h3_ulysses4(),
                 {
                     "model": assets.CHECKPOINTS["fasth3"].model,
                     "served_model_name": "FastH3",
