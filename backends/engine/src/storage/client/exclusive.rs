@@ -217,15 +217,11 @@ impl ExclusiveStorage for StorageClient {
         }
         let fetch_ms = t_fetch.elapsed().as_millis() as u64;
 
-        // Phase 2: reserve VA ranges (`DualMapping` when `config.dual`, `SegmentedMapping`
-        // otherwise) and import existing VMM segments in parallel across planes.
+        // Phase 2: reserve `DualMapping` VA ranges and import existing VMM segments in parallel
+        // across planes.
         let t_import = std::time::Instant::now();
         let reserve = |config: &SegmentedConfig<'_>| -> Result<Arc<Storage>> {
-            if config.dual {
-                Storage::dual_segmented(config.device, &config.dual_segments(), config.access)
-            } else {
-                Storage::segmented(config.device, &config.lengths(), config.access)
-            }
+            Storage::segmented(config.device, &config.segments(), config.access)
         };
         let imported: Vec<(Arc<Storage>, Vec<bool>)> = if configs.len() == 1 {
             let config = &configs[0];
@@ -285,10 +281,8 @@ impl ExclusiveStorage for StorageClient {
                 }
                 if let Some(key) = key {
                     missing.push((plane_idx, part_idx, *key));
-                } else if config.dual {
-                    storage.create_segment_local_pooled(part_idx, self.inner.epoch, part.length)?;
                 } else {
-                    storage.create_segment(part_idx)?;
+                    storage.create_segment_local_pooled(part_idx, self.inner.epoch, part.length)?;
                 }
                 flags[part_idx] = true;
             }
@@ -532,15 +526,7 @@ impl ExclusiveStorage for StorageClient {
                     if part.kind == platform::SegmentKind::Guard || part.is_retained() {
                         continue;
                     }
-                    if config.dual {
-                        storage.create_segment_local_pooled(
-                            part_idx,
-                            self.inner.epoch,
-                            part.length,
-                        )?;
-                    } else {
-                        storage.create_segment(part_idx)?;
-                    }
+                    storage.create_segment_local_pooled(part_idx, self.inner.epoch, part.length)?;
                     local_parts.push(part_idx);
                 }
                 if !local_parts.is_empty() {

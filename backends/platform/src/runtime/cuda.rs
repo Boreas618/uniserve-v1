@@ -10,13 +10,15 @@ use std::sync::{Arc, Mutex};
 
 use super::slab::SlabPool;
 use super::{
-    CopyEngine, CopyOp, CopyPriority, CopyTicket, DeviceHealth, DeviceKind, DeviceRuntime,
-    RuntimeConfig,
+    CopyEngine, CopyPriority, CopyTicket, DeviceHealth, DeviceKind, DeviceRuntime, RuntimeConfig,
 };
 use crate::driver::driver;
 use crate::memory::copy::COPY_BATCH_CAPACITY;
+use crate::memory::lease::{Access, Event, HeldLease};
 use crate::sys::cuda as sys;
-use crate::{DeviceId, PhysicalAllocation, Point, PrimaryContext, Result, Stream, lock, reclaim};
+use crate::{
+    DeviceId, PhysicalAllocation, Pitched, Point, PrimaryContext, Result, Stream, lock, reclaim,
+};
 
 /// `CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE` (`cuda.h`): hints that batched background copies
 /// should route through asynchronous copy engines rather than competing with SMs running live
@@ -29,25 +31,30 @@ struct DeviceCopyStreams {
     critical: Stream,
 }
 
-/// Builds a device-pointer operand for `cuMemcpy3DBatchAsync_v2` (depth = 1, 2D strided copy).
-#[inline]
-fn ptr_3d_operand(
-    pointer: u64,
-    row_bytes: usize,
-    pitch: usize,
-    rows: usize,
-) -> sys::CUmemcpy3DOperand {
-    sys::CUmemcpy3DOperand {
-        type_: sys::CU_MEMCPY_OPERAND_TYPE_POINTER,
-        op: sys::CUmemcpy3DOperand_st__bindgen_ty_1 {
-            ptr: sys::CUmemcpy3DOperand_st__bindgen_ty_1__bindgen_ty_1 {
-                ptr: pointer,
-                rowLength: if rows > 1 { pitch } else { row_bytes },
-                layerHeight: rows,
-                locHint: sys::CUmemLocation::default(),
-            },
-        },
+/// Builds the [`crate::trace::IssueOp`] list for a destination device's [`Pitched`] copies,
+/// carrying each operand's real held [`crate::Lease`] trace identifier so `DeviceLedger` validates
+/// live ownership and read-only / guard rules with zero `Rule::Lease` refusals.
+pub(super) fn issue_ops_for_pitched<A: Access>(
+    ops: &[(DeviceId, Pitched<A>)],
+) -> Vec<crate::trace::IssueOp> {
+    let mut issue_ops = Vec::with_capacity(ops.len() * 2);
+    for (_, op) in ops {
+        issue_ops.push(crate::trace::IssueOp {
+            range: crate::trace::Range::Address(op.src_address()),
+            write: false,
+            fill: false,
+            moved: false,
+            lease: op.src_trace_id(),
+        });
+        issue_ops.push(crate::trace::IssueOp {
+            range: crate::trace::Range::Address(op.dst_address()),
+            write: true,
+            fill: op.is_linear(),
+            moved: false,
+            lease: op.dst_trace_id(),
+        });
     }
+    issue_ops
 }
 
 /// RAII guard that synchronizes every CUDA stream that already received asynchronous DMA in the
@@ -147,27 +154,26 @@ impl CudaCopyBackend {
         lock(&self.streams).clear();
     }
 
-    /// Submits one already-validated, coalesced chunk of [`CopyOp`]s fanned out by destination
-    /// device stream and returns one blocking completion [`Point`] per touched destination stream.
+    /// Submits one already-validated, coalesced chunk of [`Pitched`] copies fanned out by
+    /// destination device stream and returns an [`Event<Pending>`] holding every submitted
+    /// source/destination lease behind one blocking completion [`Point`] per touched stream.
     ///
     /// Every stream that receives asynchronous DMA is registered with `drain` before submission so
-    /// any partial failure drains already-queued DMA after releasing any background driver gate.
-    ///
-    /// # Safety
-    ///
-    /// Same device-address lifetime and non-overlap requirements as [`CopyEngine::submit_ops`].
-    unsafe fn submit_chunk(
+    /// any partial failure drains already-queued DMA while `held_leases` still pin every backing
+    /// allocation.
+    fn submit_chunk<A: Access>(
         &self,
-        ops: &[CopyOp],
+        ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
         priority: CopyPriority,
+        held_leases: &mut Vec<HeldLease>,
         drain: &mut DrainOnError,
     ) -> Result<Vec<Point>> {
-        let mut by_dst: BTreeMap<DeviceId, Vec<CopyOp>> = BTreeMap::new();
-        for &op in ops {
+        let mut by_dst: BTreeMap<DeviceId, Vec<(DeviceId, Pitched<A>)>> = BTreeMap::new();
+        for (src_device, dst_device, op) in ops {
             if op.total_bytes() == 0 {
                 continue;
             }
-            by_dst.entry(op.dst_device).or_default().push(op);
+            by_dst.entry(dst_device).or_default().push((src_device, op));
         }
         if by_dst.is_empty() {
             return Ok(Vec::new());
@@ -187,37 +193,32 @@ impl CudaCopyBackend {
             let dst_ctx = self.context_for(dst_device)?;
 
             if trace_issue {
-                let mut issue_ops = Vec::with_capacity(device_ops.len() * 2);
-                for op in &device_ops {
-                    issue_ops.push(crate::trace::IssueOp {
-                        range: crate::trace::Range::Address(op.src_ptr),
-                        write: false,
-                        fill: false,
-                        moved: false,
-                        lease: 0,
-                    });
-                    issue_ops.push(crate::trace::IssueOp {
-                        range: crate::trace::Range::Address(op.dst_ptr),
-                        write: true,
-                        fill: true,
-                        moved: false,
-                        lease: 0,
-                    });
-                }
+                let issue_ops = issue_ops_for_pitched(&device_ops);
                 crate::trace::try_issue_batch(stream.raw(), &issue_ops)?;
             }
 
-            let mut same_linear: Vec<CopyOp> = Vec::new();
-            let mut same_strided: Vec<CopyOp> = Vec::new();
-            let mut peer_linear: Vec<CopyOp> = Vec::new();
-            let mut peer_strided: Vec<CopyOp> = Vec::new();
-            for op in device_ops {
-                match (op.src_device == op.dst_device, op.is_linear()) {
+            let mut same_linear: Vec<Pitched<A>> = Vec::new();
+            let mut same_strided: Vec<Pitched<A>> = Vec::new();
+            let mut peer_linear: Vec<(DeviceId, Pitched<A>)> = Vec::new();
+            let mut peer_strided: Vec<(DeviceId, Pitched<A>)> = Vec::new();
+            for (src_device, op) in device_ops {
+                match (src_device == dst_device, op.is_linear()) {
                     (true, true) => same_linear.push(op),
                     (true, false) => same_strided.push(op),
-                    (false, true) => peer_linear.push(op),
-                    (false, false) => peer_strided.push(op),
+                    (false, true) => peer_linear.push((src_device, op)),
+                    (false, false) => peer_strided.push((src_device, op)),
                 }
+            }
+
+            // Hold every operand's lease before submitting DMA so `drain` (dropped before
+            // `held_leases`) synchronizes any partial failure while all leases remain live.
+            for op in same_linear.iter().chain(&same_strided) {
+                held_leases.push(op.source.clone().into_held());
+                held_leases.push(op.destination.clone().into_held());
+            }
+            for (_, op) in peer_linear.iter().chain(&peer_strided) {
+                held_leases.push(op.source.clone().into_held());
+                held_leases.push(op.destination.clone().into_held());
             }
 
             // Register `stream` before the first driver copy so any mid-batch or later-device
@@ -226,16 +227,16 @@ impl CudaCopyBackend {
 
             // Same-device contiguous 1D copies: `cuMemcpyBatchAsync_v2` in bounded chunks.
             for chunk in same_linear.chunks(COPY_BATCH_CAPACITY) {
-                let dsts: Vec<u64> = chunk.iter().map(|op| op.dst_ptr).collect();
-                let srcs: Vec<u64> = chunk.iter().map(|op| op.src_ptr).collect();
-                let sizes: Vec<usize> = chunk.iter().map(CopyOp::total_bytes).collect();
+                let dsts: Vec<u64> = chunk.iter().map(Pitched::dst_address).collect();
+                let srcs: Vec<u64> = chunk.iter().map(Pitched::src_address).collect();
+                let sizes: Vec<usize> = chunk.iter().map(Pitched::total_bytes).collect();
                 let mut attrs = sys::CUmemcpyAttributes {
                     srcAccessOrder: sys::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
                     flags: batch_flags,
                     ..Default::default()
                 };
                 drv.check(
-                    // SAFETY: caller guarantees every device range stays mapped and non-overlapping
+                    // SAFETY: every operand lies inside its validated `Lease` held by `held_leases`
                     // until the returned `CopyTicket` completes; `_scope` holds `dst_device`'s
                     // context.
                     unsafe {
@@ -245,25 +246,29 @@ impl CudaCopyBackend {
                 )?;
             }
 
-            // Same-device 2D strided copies: native `cuMemcpy3DBatchAsync_v2` (depth = 1).
+            // Same-device 2D/3D strided copies: native `cuMemcpy3DBatchAsync_v2`.
             for chunk in same_strided.chunks(COPY_BATCH_CAPACITY) {
                 let mut batch_ops: Vec<sys::CUDA_MEMCPY3D_BATCH_OP> = chunk
                     .iter()
                     .map(|op| sys::CUDA_MEMCPY3D_BATCH_OP {
-                        src: ptr_3d_operand(op.src_ptr, op.row_bytes, op.src_pitch, op.rows),
-                        dst: ptr_3d_operand(op.dst_ptr, op.row_bytes, op.dst_pitch, op.rows),
+                        src: op.operand(op.src_address(), op.source_pitch, op.source_layer),
+                        dst: op.operand(
+                            op.dst_address(),
+                            op.destination_pitch,
+                            op.destination_layer,
+                        ),
                         extent: sys::CUextent3D {
-                            width: op.row_bytes,
-                            height: op.rows,
-                            depth: 1,
+                            width: op.width,
+                            height: op.height,
+                            depth: op.depth,
                         },
                         srcAccessOrder: sys::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
                         flags: batch_flags,
                     })
                     .collect();
                 drv.check(
-                    // SAFETY: caller guarantees all strided rows stay mapped and disjoint until
-                    // completion; `_scope` holds `dst_device`'s context.
+                    // SAFETY: every strided operand lies inside its validated `Lease` held by
+                    // `held_leases` until completion; `_scope` holds `dst_device`'s context.
                     unsafe {
                         drv.memcpy_3d_batch_async(
                             batch_ops.len(),
@@ -278,17 +283,17 @@ impl CudaCopyBackend {
 
             // Cross-device contiguous 1D copies: explicit context-aware `cuMemcpyPeerAsync`
             // (VMM mappings may restrict per-device access rights to their owning context).
-            for op in peer_linear {
+            for (src_device, op) in peer_linear {
                 let bytes = op.total_bytes();
-                let src_ctx = self.context_for(op.src_device)?;
+                let src_ctx = self.context_for(src_device)?;
                 drv.check(
-                    // SAFETY: caller guarantees both peer ranges stay valid until `CopyTicket`
-                    // completes; both contexts are retained for the call.
+                    // SAFETY: both peer operands lie inside validated `Lease`s held by
+                    // `held_leases` until `CopyTicket` completes; both contexts are retained.
                     unsafe {
                         drv.memcpy_peer_async(
-                            op.dst_ptr,
+                            op.dst_address(),
                             dst_ctx.raw(),
-                            op.src_ptr,
+                            op.src_address(),
                             src_ctx.raw(),
                             bytes,
                             stream.handle(),
@@ -298,29 +303,45 @@ impl CudaCopyBackend {
                 )?;
             }
 
-            // Cross-device 2D strided copies: native `cuMemcpy3DPeerAsync` (single driver call per
-            // 2D tensor/KV shard instead of unrolling thousands of row copies).
-            for op in peer_strided {
-                let src_ctx = self.context_for(op.src_device)?;
+            // Cross-device 2D/3D strided copies: native `cuMemcpy3DPeerAsync` (single driver call
+            // per strided tensor/KV shard instead of unrolling thousands of row copies).
+            for (src_device, op) in peer_strided {
+                let src_ctx = self.context_for(src_device)?;
                 let params = sys::CUDA_MEMCPY3D_PEER {
                     srcMemoryType: sys::CU_MEMORYTYPE_DEVICE,
-                    srcDevice: op.src_ptr,
+                    srcDevice: op.src_address(),
                     srcContext: src_ctx.raw().cast(),
-                    srcPitch: op.src_pitch,
-                    srcHeight: op.rows,
+                    srcPitch: if op.height > 1 {
+                        op.source_pitch
+                    } else {
+                        op.width
+                    },
+                    srcHeight: if op.depth > 1 {
+                        op.source_layer
+                    } else {
+                        op.height
+                    },
                     dstMemoryType: sys::CU_MEMORYTYPE_DEVICE,
-                    dstDevice: op.dst_ptr,
+                    dstDevice: op.dst_address(),
                     dstContext: dst_ctx.raw().cast(),
-                    dstPitch: op.dst_pitch,
-                    dstHeight: op.rows,
-                    WidthInBytes: op.row_bytes,
-                    Height: op.rows,
-                    Depth: 1,
+                    dstPitch: if op.height > 1 {
+                        op.destination_pitch
+                    } else {
+                        op.width
+                    },
+                    dstHeight: if op.depth > 1 {
+                        op.destination_layer
+                    } else {
+                        op.height
+                    },
+                    WidthInBytes: op.width,
+                    Height: op.height,
+                    Depth: op.depth,
                     ..Default::default()
                 };
                 drv.check(
-                    // SAFETY: caller guarantees both strided peer ranges stay valid until
-                    // completion; both contexts are retained for the call.
+                    // SAFETY: both strided peer operands lie inside validated `Lease`s held by
+                    // `held_leases` until completion; both contexts are retained.
                     unsafe { drv.memcpy_3d_peer_async(&params, stream.handle()) },
                     "cuMemcpy3DPeerAsync",
                 )?;
@@ -333,24 +354,27 @@ impl CudaCopyBackend {
     }
 
     /// Submits already-coalesced `ops` directly onto the destination device copy streams and
-    /// returns a [`CopyTicket`] covering every touched destination stream.
-    ///
-    /// # Safety
-    ///
-    /// Same device-address lifetime and non-overlap requirements as [`CopyEngine::submit_ops`].
-    pub(super) unsafe fn submit_batch(
+    /// returns a [`CopyTicket`] holding all operand leases behind every touched destination
+    /// stream's completion point.
+    pub(super) fn submit_batch<A: Access>(
         &self,
-        ops: &[CopyOp],
+        ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
         priority: CopyPriority,
     ) -> Result<CopyTicket> {
         if ops.is_empty() {
             return Ok(CopyTicket::completed());
         }
+        // Declaration order is load-bearing: `drain` drops BEFORE `held_leases` on any error path
+        // so already-queued DMA synchronizes while every lease remains live.
+        let mut held_leases: Vec<HeldLease> = Vec::with_capacity(ops.len() * 2);
         let mut drain = DrainOnError::new();
-        // SAFETY: forwarded from `CopyEngine::submit_ops` caller contract.
-        let points = unsafe { self.submit_chunk(ops, priority, &mut drain) }?;
+        let points = self.submit_chunk(ops, priority, &mut held_leases, &mut drain)?;
         drain.disarm();
-        Ok(CopyTicket::from_points(points))
+        Ok(CopyTicket::from_event(Event::pending_erased(
+            (),
+            held_leases,
+            points,
+        )))
     }
 }
 

@@ -23,7 +23,8 @@ use std::sync::{Arc, Mutex};
 pub use cuda::CudaRuntime;
 pub use slab::{EpochId, PhysicalSlab, SlabDeviceStats, SlabLease, SlabPool, align_slab_bytes};
 
-use crate::{DeviceId, Error, Point, PrimaryContext, Result, lock};
+use crate::memory::lease::{Access, Event, Pending};
+use crate::{DeviceId, Error, Pitched, PrimaryContext, Result, lock};
 
 /// Hardware execution backend family selected by [`open_runtime`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -87,196 +88,134 @@ pub enum CopyPriority {
     Critical,
 }
 
-/// One device-to-device (same-GPU or cross-GPU P2P) linear or 2D strided copy descriptor for
-/// [`CopyEngine::submit_ops`].
+/// Recorded simulated copy tuple for unit-test assertions:
+/// `(priority, src_device, src_addr, dst_device, dst_addr, width, height, src_pitch, dst_pitch)`.
+pub type RecordedCopy = (
+    CopyPriority,
+    DeviceId,
+    u64,
+    DeviceId,
+    u64,
+    usize,
+    usize,
+    usize,
+    usize,
+);
+
+/// Normalizes and coalesces non-empty [`Pitched`] copies: tightly packed 2D (`depth == 1`) copies
+/// collapse to contiguous 1D, adjacent contiguous 1D copies between the same `(src_device,
+/// dst_device)` sharing backing owners merge into a single transfer, and adjacent identical-stride
+/// 2D copies sharing backing owners merge along `height`.
 ///
-/// Row `r` (`0..rows`) copies `row_bytes` bytes from `src_ptr + r * src_pitch` on `src_device`
-/// to `dst_ptr + r * dst_pitch` on `dst_device`. Contiguous 1D transfers have `rows == 1` and
-/// `src_pitch == dst_pitch == row_bytes` (constructed via [`CopyOp::linear`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CopyOp {
-    pub src_device: DeviceId,
-    pub src_ptr: u64,
-    pub dst_device: DeviceId,
-    pub dst_ptr: u64,
-    pub row_bytes: usize,
-    pub rows: usize,
-    pub src_pitch: usize,
-    pub dst_pitch: usize,
-}
-
-impl CopyOp {
-    /// Constructs a contiguous 1D device-to-device copy of `bytes` bytes.
-    #[must_use]
-    pub const fn linear(
-        src_device: DeviceId,
-        src_ptr: u64,
-        dst_device: DeviceId,
-        dst_ptr: u64,
-        bytes: usize,
-    ) -> Self {
-        Self {
-            src_device,
-            src_ptr,
-            dst_device,
-            dst_ptr,
-            row_bytes: bytes,
-            rows: if bytes == 0 { 0 } else { 1 },
-            src_pitch: bytes,
-            dst_pitch: bytes,
-        }
-    }
-
-    /// Total bytes transferred by this copy (`row_bytes * rows`).
-    #[must_use]
-    pub const fn total_bytes(&self) -> usize {
-        self.row_bytes.saturating_mul(self.rows)
-    }
-
-    /// Returns `true` when this copy transfers a single contiguous byte range.
-    #[must_use]
-    pub const fn is_linear(&self) -> bool {
-        self.rows <= 1 || (self.src_pitch == self.row_bytes && self.dst_pitch == self.row_bytes)
-    }
-
-    /// Validates row/pitch geometry so strided copies never read or write overlapping rows.
-    pub(crate) fn validate(&self) -> Result<()> {
-        if self.row_bytes == 0 || self.rows == 0 {
-            return Ok(());
-        }
-        if self.rows > 1 && (self.src_pitch < self.row_bytes || self.dst_pitch < self.row_bytes) {
-            return Err(Error::invalid(format!(
-                "strided CopyOp row_bytes {} exceeds pitches (src={}, dst={})",
-                self.row_bytes, self.src_pitch, self.dst_pitch
-            )));
-        }
-        Ok(())
-    }
-
-    /// Normalizes a valid non-empty op into canonical contiguous-1D or 2D-strided form.
-    #[must_use]
-    pub const fn normalized(self) -> Self {
-        if self.row_bytes == 0 || self.rows == 0 {
-            return Self::linear(
-                self.src_device,
-                self.src_ptr,
-                self.dst_device,
-                self.dst_ptr,
-                0,
-            );
-        }
-        if self.rows == 1 {
-            return Self::linear(
-                self.src_device,
-                self.src_ptr,
-                self.dst_device,
-                self.dst_ptr,
-                self.row_bytes,
-            );
-        }
-        if self.src_pitch == self.row_bytes
-            && self.dst_pitch == self.row_bytes
-            && let Some(total) = self.row_bytes.checked_mul(self.rows)
-        {
-            return Self::linear(
-                self.src_device,
-                self.src_ptr,
-                self.dst_device,
-                self.dst_ptr,
-                total,
-            );
-        }
-        self
-    }
-}
-
-/// Normalizes and coalesces non-empty [`CopyOp`]s: tightly-packed 2D ops collapse to 1D, adjacent
-/// contiguous 1D ops between the same `(src_device, dst_device)` merge into a single transfer, and
-/// adjacent identical-stride 2D ops merge along `rows`.
-///
-/// Safe because [`CopyEngine::submit_ops`] guarantees all destinations in one submission are
-/// disjoint and non-conflicting with sources.
-pub(crate) fn coalesce_copy_ops(ops: &[CopyOp]) -> Result<Vec<CopyOp>> {
-    let mut active: Vec<CopyOp> = Vec::with_capacity(ops.len());
-    for &op in ops {
+/// Safe because [`CopyEngine::submit`] guarantees all destinations in one submission are disjoint
+/// and non-conflicting with sources, and every merged [`Lease`] spans only the union of the
+/// original leases from the exact same owner.
+pub(crate) fn coalesce_pitched<A: Access>(
+    ops: &[(DeviceId, DeviceId, Pitched<A>)],
+) -> Result<Vec<(DeviceId, DeviceId, Pitched<A>)>> {
+    let mut active: Vec<(DeviceId, DeviceId, Pitched<A>)> = Vec::with_capacity(ops.len());
+    for (src_device, dst_device, op) in ops {
         op.validate()?;
-        let norm = op.normalized();
-        if norm.row_bytes == 0 || norm.rows == 0 {
+        if !op.between_devices() {
+            return Err(Error::invalid(
+                "CopyEngine only accepts device-to-device Pitched leases",
+            ));
+        }
+        let norm = op.clone().normalized();
+        if norm.total_bytes() == 0 {
             continue;
         }
-        active.push(norm);
+        active.push((*src_device, *dst_device, norm));
     }
     if active.len() <= 1 {
         return Ok(active);
     }
 
-    // Group linear ops first (by device pair, dst_ptr, src_ptr) and strided ops by identical
-    // `(row_bytes, src_pitch, dst_pitch)` so adjacent row runs coalesce in one linear pass.
-    active.sort_unstable_by_key(|op| {
+    // Group linear ops first (by device pair, dst address, src address) and strided ops by
+    // identical `(depth, width, source_pitch, destination_pitch)` so adjacent runs coalesce in one
+    // linear pass.
+    active.sort_unstable_by_key(|(src_dev, dst_dev, op)| {
         let linear = op.is_linear();
         let stride_key = if linear {
-            (0usize, 0usize, 0usize)
+            (0usize, 0usize, 0usize, 0usize)
         } else {
-            (op.row_bytes, op.src_pitch, op.dst_pitch)
+            (op.depth, op.width, op.source_pitch, op.destination_pitch)
         };
         (
-            op.dst_device,
-            op.src_device,
+            *dst_dev,
+            *src_dev,
             !linear,
             stride_key,
-            op.dst_ptr,
-            op.src_ptr,
+            op.dst_address(),
+            op.src_address(),
         )
     });
 
-    let mut merged: Vec<CopyOp> = Vec::with_capacity(active.len());
-    for next in active {
-        if let Some(prev) = merged.last_mut()
-            && prev.dst_device == next.dst_device
-            && prev.src_device == next.src_device
+    let mut merged: Vec<(DeviceId, DeviceId, Pitched<A>)> = Vec::with_capacity(active.len());
+    for (src_dev, dst_dev, next) in active {
+        if let Some((prev_src, prev_dst, prev)) = merged.last_mut()
+            && *prev_dst == dst_dev
+            && *prev_src == src_dev
         {
             if prev.is_linear() && next.is_linear() {
-                let prev_bytes = prev.total_bytes();
-                let next_bytes = next.total_bytes();
-                let contiguous = prev
-                    .src_ptr
-                    .checked_add(prev_bytes as u64)
-                    .is_some_and(|end| end == next.src_ptr)
-                    && prev
-                        .dst_ptr
-                        .checked_add(prev_bytes as u64)
-                        .is_some_and(|end| end == next.dst_ptr);
-                if contiguous && let Some(combined) = prev_bytes.checked_add(next_bytes) {
-                    *prev = CopyOp::linear(
-                        prev.src_device,
-                        prev.src_ptr,
-                        prev.dst_device,
-                        prev.dst_ptr,
-                        combined,
-                    );
+                if let (Some(merged_src), Some(merged_dst)) = (
+                    prev.source.merge_contiguous(&next.source),
+                    prev.destination.merge_contiguous(&next.destination),
+                ) && let Some(combined) = prev.total_bytes().checked_add(next.total_bytes())
+                {
+                    *prev = Pitched {
+                        destination: merged_dst,
+                        destination_pitch: combined,
+                        destination_layer: 1,
+                        source: merged_src,
+                        source_pitch: combined,
+                        source_layer: 1,
+                        width: combined,
+                        height: 1,
+                        depth: 1,
+                    };
                     continue;
                 }
             } else if !prev.is_linear()
                 && !next.is_linear()
-                && prev.row_bytes == next.row_bytes
-                && prev.src_pitch == next.src_pitch
-                && prev.dst_pitch == next.dst_pitch
+                && prev.depth == 1
+                && next.depth == 1
+                && prev.width == next.width
+                && prev.source_pitch == next.source_pitch
+                && prev.destination_pitch == next.destination_pitch
             {
-                let src_step = (prev.rows as u64).checked_mul(prev.src_pitch as u64);
-                let dst_step = (prev.rows as u64).checked_mul(prev.dst_pitch as u64);
+                let src_step = (prev.height as u64).checked_mul(prev.source_pitch as u64);
+                let dst_step = (prev.height as u64).checked_mul(prev.destination_pitch as u64);
                 let adjacent = src_step
-                    .and_then(|s| prev.src_ptr.checked_add(s))
-                    .is_some_and(|end| end == next.src_ptr)
+                    .and_then(|s| prev.src_address().checked_add(s))
+                    .is_some_and(|end| end == next.src_address())
                     && dst_step
-                        .and_then(|d| prev.dst_ptr.checked_add(d))
-                        .is_some_and(|end| end == next.dst_ptr);
-                if adjacent && let Some(rows) = prev.rows.checked_add(next.rows) {
-                    prev.rows = rows;
+                        .and_then(|d| prev.dst_address().checked_add(d))
+                        .is_some_and(|end| end == next.dst_address());
+                if adjacent
+                    && let Some(rows) = prev.height.checked_add(next.height)
+                    && let Some(src_span) = (rows - 1)
+                        .checked_mul(prev.source_pitch)
+                        .and_then(|v| v.checked_add(prev.width))
+                    && let Some(dst_span) = (rows - 1)
+                        .checked_mul(prev.destination_pitch)
+                        .and_then(|v| v.checked_add(prev.width))
+                    && let (Some(merged_src), Some(merged_dst)) = (
+                        prev.source.extend_same_owner(&next.source, src_span),
+                        prev.destination
+                            .extend_same_owner(&next.destination, dst_span),
+                    )
+                {
+                    prev.source = merged_src;
+                    prev.destination = merged_dst;
+                    prev.height = rows;
+                    prev.source_layer = rows;
+                    prev.destination_layer = rows;
                     continue;
                 }
             }
         }
-        merged.push(next);
+        merged.push((src_dev, dst_dev, next));
     }
     Ok(merged)
 }
@@ -291,62 +230,41 @@ pub struct CopyStats {
     pub bytes_submitted: u64,
 }
 
-/// Asynchronous completion handle returned by [`CopyEngine`].
+/// Asynchronous completion handle returned by [`CopyEngine`], keeping every submitted
+/// source/destination [`crate::Lease`] pinned until every touched destination stream passes its
+/// recorded point.
 pub struct CopyTicket {
-    points: Vec<Point>,
+    event: Event<Pending>,
 }
 
 impl CopyTicket {
     /// An already-completed ticket (used for empty batches and synchronous CPU/mock engines).
     #[must_use]
     pub fn completed() -> Self {
-        Self { points: Vec::new() }
+        Self {
+            event: Event::empty(),
+        }
     }
 
-    pub(crate) fn from_points(points: Vec<Point>) -> Self {
-        Self { points }
+    pub(crate) fn from_event(event: Event<Pending>) -> Self {
+        Self { event }
     }
 
-    /// Blocks until every copy associated with this ticket has completed on its device stream(s).
-    ///
-    /// Drains all remaining stream points even if an earlier point returns an error so callers do
-    /// not tear down buffers still referenced by peer streams.
-    pub fn wait(mut self) -> Result<()> {
-        let mut first_err = None;
-        for point in std::mem::take(&mut self.points) {
-            if let Err(err) = point.wait()
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+    /// Combines another [`CopyTicket`] into `self` so `self` completes only once both tickets'
+    /// streams have passed and retains all leases of both.
+    pub fn join(&mut self, other: Self) {
+        self.event.join(other.event);
+    }
+
+    /// Blocks until every copy associated with this ticket has completed on its device stream(s),
+    /// returning every held [`crate::Lease`] only after hardware completion.
+    pub fn wait(self) -> Result<()> {
+        self.event.wait().map(drop)
     }
 
     /// Non-blocking completion check; returns `Ok(true)` once every copy has finished.
     pub fn is_complete(&mut self) -> Result<bool> {
-        if self.points.is_empty() {
-            return Ok(true);
-        }
-        let mut unpassed = Vec::new();
-        let mut iter = std::mem::take(&mut self.points).into_iter();
-        while let Some(point) = iter.next() {
-            match point.poll() {
-                Ok(Ok(_observed)) => {}
-                Ok(Err(pending)) => unpassed.push(pending),
-                Err(err) => {
-                    unpassed.extend(iter);
-                    self.points = unpassed;
-                    return Err(err);
-                }
-            }
-        }
-        let done = unpassed.is_empty();
-        self.points = unpassed;
-        Ok(done)
+        self.event.is_complete()
     }
 }
 
@@ -354,7 +272,7 @@ impl fmt::Debug for CopyTicket {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("CopyTicket")
-            .field("pending", &!self.points.is_empty())
+            .field("event", &self.event)
             .finish()
     }
 }
@@ -366,12 +284,12 @@ enum CopyBackend {
         /// production `open_runtime(Cpu | Meta)` so submitted copy descriptors never leak
         /// unboundedly.
         record_ops: bool,
-        recorded_ops: Mutex<Vec<(CopyPriority, CopyOp)>>,
+        recorded_ops: Mutex<Vec<RecordedCopy>>,
     },
 }
 
-/// Intra-process same-context device copy engine supporting same-GPU batched and cross-GPU P2P
-/// copy lists.
+/// Intra-process same-context device copy engine selecting destination-device priority streams
+/// (`Background` / `Critical`) for lease-backed [`Pitched`] copies.
 pub struct CopyEngine {
     backend: CopyBackend,
     batches_submitted: AtomicU64,
@@ -404,24 +322,22 @@ impl CopyEngine {
         }
     }
 
-    /// Submits raw same-device and cross-device P2P [`CopyOp`]s concurrently across each
+    /// Submits same-device and cross-device P2P [`Pitched`] copies concurrently across each
     /// destination device's persistent `priority` copy stream, returning one [`CopyTicket`] that
-    /// completes once every destination stream finishes.
-    ///
-    /// # Safety
-    ///
-    /// Every `[op.src_ptr, op.src_ptr + op.bytes)` on `op.src_device` and
-    /// `[op.dst_ptr, op.dst_ptr + op.bytes)` on `op.dst_device` must remain validly mapped and
-    /// free of conflicting concurrent writes until the returned [`CopyTicket`] completes.
-    pub unsafe fn submit_ops(&self, ops: &[CopyOp], priority: CopyPriority) -> Result<CopyTicket> {
-        let coalesced = coalesce_copy_ops(ops)?;
+    /// holds all operand leases until every destination stream finishes.
+    pub fn submit<A: Access>(
+        &self,
+        ops: &[(DeviceId, DeviceId, Pitched<A>)],
+        priority: CopyPriority,
+    ) -> Result<CopyTicket> {
+        let coalesced = coalesce_pitched(ops)?;
         if coalesced.is_empty() {
             return Ok(CopyTicket::completed());
         }
         let mut total_ops = 0u64;
         let mut total_strided = 0u64;
         let mut total_bytes = 0u64;
-        for op in &coalesced {
+        for (_, _, op) in &coalesced {
             total_ops += 1;
             if !op.is_linear() {
                 total_strided += 1;
@@ -430,18 +346,25 @@ impl CopyEngine {
         }
 
         let ticket = match &self.backend {
-            CopyBackend::Cuda(cuda) => {
-                // SAFETY: forwarded from `CopyEngine::submit_ops` caller contract.
-                unsafe { cuda.submit_batch(&coalesced, priority)? }
-            }
+            CopyBackend::Cuda(cuda) => cuda.submit_batch(coalesced, priority)?,
             CopyBackend::Simulated {
                 record_ops,
                 recorded_ops,
             } => {
                 if *record_ops {
                     let mut log = lock(recorded_ops);
-                    for op in coalesced {
-                        log.push((priority, op));
+                    for (src_dev, dst_dev, op) in coalesced {
+                        log.push((
+                            priority,
+                            src_dev,
+                            op.src_address(),
+                            dst_dev,
+                            op.dst_address(),
+                            op.width,
+                            op.height,
+                            op.source_pitch,
+                            op.destination_pitch,
+                        ));
                     }
                 }
                 CopyTicket::completed()
@@ -479,7 +402,7 @@ impl CopyEngine {
         }
     }
 
-    fn recorded_ops(&self) -> Vec<(CopyPriority, CopyOp)> {
+    fn recorded_copies(&self) -> Vec<RecordedCopy> {
         match &self.backend {
             CopyBackend::Cuda(_) => Vec::new(),
             CopyBackend::Simulated { recorded_ops, .. } => lock(recorded_ops).clone(),
@@ -624,9 +547,9 @@ impl MockRuntime {
         self.reset_called.load(Ordering::Acquire)
     }
 
-    /// Recorded raw [`CopyOp`] submissions (for unit-test assertions).
-    pub fn recorded_copy_ops(&self) -> Vec<(CopyPriority, CopyOp)> {
-        self.copies.recorded_ops()
+    /// Recorded [`Pitched`] copy submissions (for unit-test assertions).
+    pub fn recorded_copies(&self) -> Vec<RecordedCopy> {
+        self.copies.recorded_copies()
     }
 }
 
@@ -837,6 +760,12 @@ mod tests {
         assert_eq!(pool.stats(dev0).total_physical_bytes, 0);
     }
 
+    fn synthetic_lease(owner: &Arc<()>, address: u64, bytes: usize) -> crate::Lease {
+        let range = crate::DeviceRange::new(crate::DevicePtr::from_address(address), bytes);
+        // SAFETY: pure-CPU test lease never dereferenced on a device.
+        unsafe { crate::Lease::new(Arc::clone(owner), range) }
+    }
+
     #[test]
     fn copy_engine_submits_same_device_and_cross_device_p2p_ops() {
         let rt = match MockRuntime::open(DeviceKind::Cpu, &RuntimeConfig::default()) {
@@ -844,13 +773,30 @@ mod tests {
             Err(_) => return,
         };
         let engine = rt.copy_engine();
+        let owner_a = Arc::new(());
+        let owner_b = Arc::new(());
 
         let ops = [
-            CopyOp::linear(DeviceId(0), 0x10_0000, DeviceId(0), 0x20_0000, 4096),
-            CopyOp::linear(DeviceId(2), 0x30_0000, DeviceId(0), 0x40_0000, 8192),
+            (
+                DeviceId(0),
+                DeviceId(0),
+                Pitched::linear(
+                    synthetic_lease(&owner_b, 0x20_0000, 4096),
+                    synthetic_lease(&owner_a, 0x10_0000, 4096),
+                )
+                .expect("linear pitched"),
+            ),
+            (
+                DeviceId(2),
+                DeviceId(0),
+                Pitched::linear(
+                    synthetic_lease(&owner_b, 0x40_0000, 8192),
+                    synthetic_lease(&owner_a, 0x30_0000, 8192),
+                )
+                .expect("peer linear pitched"),
+            ),
         ];
-        // SAFETY: `MockRuntime` records descriptors without dereferencing device pointers.
-        let mut op_ticket = match unsafe { engine.submit_ops(&ops, CopyPriority::Background) } {
+        let mut op_ticket = match engine.submit(&ops, CopyPriority::Background) {
             Ok(t) => t,
             Err(_) => return,
         };
@@ -863,104 +809,139 @@ mod tests {
         assert_eq!(stats.strided_ops_submitted, 0);
         assert_eq!(stats.background_chunks, 1);
         assert_eq!(stats.bytes_submitted, 12_288);
-        assert_eq!(rt.recorded_copy_ops().len(), 2);
+        assert_eq!(rt.recorded_copies().len(), 2);
     }
 
     #[test]
     fn copy_engine_coalesces_linear_and_strided_ops_and_chunks_background_with_driver_gate() {
+        let src_owner = Arc::new(());
+        let dst_owner = Arc::new(());
+
         // Verify contiguous 1D merging, tightly-packed 2D collapse, and adjacent identical-stride
-        // 2D merging.
+        // 2D merging when sharing backing owners.
         let raw = [
-            CopyOp::linear(DeviceId(1), 0x1000, DeviceId(0), 0x2000, 512),
-            CopyOp::linear(DeviceId(1), 0x1200, DeviceId(0), 0x2200, 1024),
+            (
+                DeviceId(1),
+                DeviceId(0),
+                Pitched::linear(
+                    synthetic_lease(&dst_owner, 0x2000, 512),
+                    synthetic_lease(&src_owner, 0x1000, 512),
+                )
+                .unwrap(),
+            ),
+            (
+                DeviceId(1),
+                DeviceId(0),
+                Pitched::linear(
+                    synthetic_lease(&dst_owner, 0x2200, 1024),
+                    synthetic_lease(&src_owner, 0x1200, 1024),
+                )
+                .unwrap(),
+            ),
             // Tightly packed 2D collapses to contiguous 1D and merges with the preceding run!
-            CopyOp {
-                src_device: DeviceId(1),
-                src_ptr: 0x1600,
-                dst_device: DeviceId(0),
-                dst_ptr: 0x2600,
-                row_bytes: 256,
-                rows: 4,
-                src_pitch: 256,
-                dst_pitch: 256,
-            }
-            .normalized(),
-            // Two adjacent 2D strided ops with matching pitches merge along `rows`.
-            CopyOp {
-                src_device: DeviceId(1),
-                src_ptr: 0x8000,
-                dst_device: DeviceId(0),
-                dst_ptr: 0x9000,
-                row_bytes: 128,
-                rows: 3,
-                src_pitch: 512,
-                dst_pitch: 256,
-            }
-            .normalized(),
-            CopyOp {
-                src_device: DeviceId(1),
-                src_ptr: 0x8000 + 3 * 512,
-                dst_device: DeviceId(0),
-                dst_ptr: 0x9000 + 3 * 256,
-                row_bytes: 128,
-                rows: 5,
-                src_pitch: 512,
-                dst_pitch: 256,
-            }
-            .normalized(),
+            (
+                DeviceId(1),
+                DeviceId(0),
+                Pitched {
+                    destination: synthetic_lease(&dst_owner, 0x2600, 1024),
+                    destination_pitch: 256,
+                    destination_layer: 4,
+                    source: synthetic_lease(&src_owner, 0x1600, 1024),
+                    source_pitch: 256,
+                    source_layer: 4,
+                    width: 256,
+                    height: 4,
+                    depth: 1,
+                },
+            ),
+            // Two adjacent 2D strided ops with matching pitches merge along `height`.
+            (
+                DeviceId(1),
+                DeviceId(0),
+                Pitched {
+                    destination: synthetic_lease(&dst_owner, 0x9000, 2 * 256 + 128),
+                    destination_pitch: 256,
+                    destination_layer: 3,
+                    source: synthetic_lease(&src_owner, 0x8000, 2 * 512 + 128),
+                    source_pitch: 512,
+                    source_layer: 3,
+                    width: 128,
+                    height: 3,
+                    depth: 1,
+                },
+            ),
+            (
+                DeviceId(1),
+                DeviceId(0),
+                Pitched {
+                    destination: synthetic_lease(&dst_owner, 0x9000 + 3 * 256, 4 * 256 + 128),
+                    destination_pitch: 256,
+                    destination_layer: 5,
+                    source: synthetic_lease(&src_owner, 0x8000 + 3 * 512, 4 * 512 + 128),
+                    source_pitch: 512,
+                    source_layer: 5,
+                    width: 128,
+                    height: 5,
+                    depth: 1,
+                },
+            ),
         ];
-        let coalesced = coalesce_copy_ops(&raw).expect("valid ops coalesce");
+        let coalesced = coalesce_pitched(&raw).expect("valid ops coalesce");
         assert_eq!(coalesced.len(), 2);
-        assert_eq!(
-            coalesced[0],
-            CopyOp::linear(DeviceId(1), 0x1000, DeviceId(0), 0x2000, 2560)
-        );
-        assert_eq!(
-            coalesced[1],
-            CopyOp {
-                src_device: DeviceId(1),
-                src_ptr: 0x8000,
-                dst_device: DeviceId(0),
-                dst_ptr: 0x9000,
-                row_bytes: 128,
-                rows: 8,
-                src_pitch: 512,
-                dst_pitch: 256,
-            }
-            .normalized()
-        );
+        assert_eq!(coalesced[0].0, DeviceId(1));
+        assert_eq!(coalesced[0].1, DeviceId(0));
+        assert!(coalesced[0].2.is_linear());
+        assert_eq!(coalesced[0].2.src_address(), 0x1000);
+        assert_eq!(coalesced[0].2.dst_address(), 0x2000);
+        assert_eq!(coalesced[0].2.total_bytes(), 2560);
+        assert_eq!(coalesced[0].2.source.bytes(), 2560);
+        assert_eq!(coalesced[0].2.destination.bytes(), 2560);
+
+        assert_eq!(coalesced[1].2.src_address(), 0x8000);
+        assert_eq!(coalesced[1].2.dst_address(), 0x9000);
+        assert_eq!(coalesced[1].2.width, 128);
+        assert_eq!(coalesced[1].2.height, 8);
+        assert_eq!(coalesced[1].2.source_pitch, 512);
+        assert_eq!(coalesced[1].2.destination_pitch, 256);
 
         // Verify invalid overlapping pitch is rejected.
-        let invalid = [CopyOp {
-            src_device: DeviceId(0),
-            src_ptr: 0x1000,
-            dst_device: DeviceId(0),
-            dst_ptr: 0x2000,
-            row_bytes: 256,
-            rows: 2,
-            src_pitch: 128,
-            dst_pitch: 256,
-        }];
-        assert!(coalesce_copy_ops(&invalid).is_err());
+        let invalid = [(
+            DeviceId(0),
+            DeviceId(0),
+            Pitched {
+                destination: synthetic_lease(&dst_owner, 0x2000, 1024),
+                destination_pitch: 256,
+                destination_layer: 2,
+                source: synthetic_lease(&src_owner, 0x1000, 1024),
+                source_pitch: 128,
+                source_layer: 2,
+                width: 256,
+                height: 2,
+                depth: 1,
+            },
+        )];
+        assert!(coalesce_pitched(&invalid).is_err());
 
         let rt = MockRuntime::open(DeviceKind::Cpu, &RuntimeConfig::default()).expect("open mock");
-        let bg_ops = [CopyOp {
-            src_device: DeviceId(1),
-            src_ptr: 0x1_0000,
-            dst_device: DeviceId(0),
-            dst_ptr: 0x2_0000,
-            row_bytes: 1024,
-            rows: 4,
-            src_pitch: 2048,
-            dst_pitch: 2048,
-        }
-        .normalized()];
-        // SAFETY: `MockRuntime` records descriptors without touching device memory.
-        let ticket = unsafe {
-            rt.copy_engine()
-                .submit_ops(&bg_ops, CopyPriority::Background)
-        }
-        .expect("background submit");
+        let bg_ops = [(
+            DeviceId(1),
+            DeviceId(0),
+            Pitched {
+                destination: synthetic_lease(&dst_owner, 0x2_0000, 3 * 2048 + 1024),
+                destination_pitch: 2048,
+                destination_layer: 4,
+                source: synthetic_lease(&src_owner, 0x1_0000, 3 * 2048 + 1024),
+                source_pitch: 2048,
+                source_layer: 4,
+                width: 1024,
+                height: 4,
+                depth: 1,
+            },
+        )];
+        let ticket = rt
+            .copy_engine()
+            .submit(&bg_ops, CopyPriority::Background)
+            .expect("background submit");
         ticket.wait().expect("wait");
         let stats = rt.copy_engine().stats();
         assert_eq!(stats.strided_ops_submitted, 1);
@@ -975,26 +956,26 @@ mod tests {
             slab_bytes: None,
             preallocate_bytes: Vec::new(),
         };
+        let owner = Arc::new(());
         // Production `Cpu` / `Meta` host stubs do not retain submitted copy descriptors in memory.
         let host_stub = MockRuntime::open_host(DeviceKind::Cpu, &config).expect("open host stub");
-        let op = [CopyOp::linear(
+        let op = [(
             DeviceId(0),
-            0x1000,
             DeviceId(0),
-            0x2000,
-            4096,
+            Pitched::linear(
+                synthetic_lease(&owner, 0x2000, 4096),
+                synthetic_lease(&owner, 0x1000, 4096),
+            )
+            .unwrap(),
         )];
-        // SAFETY: host stub does not dereference device pointers.
-        let ticket = unsafe {
-            host_stub
-                .copy_engine()
-                .submit_ops(&op, CopyPriority::Critical)
-        }
-        .expect("submit");
+        let ticket = host_stub
+            .copy_engine()
+            .submit(&op, CopyPriority::Critical)
+            .expect("submit");
         assert!(ticket.wait().is_ok());
         assert_eq!(host_stub.copy_engine().stats().ops_submitted, 1);
         assert!(
-            host_stub.recorded_copy_ops().is_empty(),
+            host_stub.recorded_copies().is_empty(),
             "production host stub must not retain unbounded copy logs"
         );
 
@@ -1077,5 +1058,303 @@ mod tests {
         let stats = rt.slab_pool().stats(dev0);
         assert_eq!(stats.total_slabs, 6);
         assert_eq!(stats.free_slabs, 6);
+    }
+
+    /// Child entry point invoked by [`pitched_copy_carries_real_leases_through_live_device_ledger`]
+    /// with `HLSE_DEVICE_LEDGER=1` (pure CPU, zero GPU opened): verifies that `Pitched` copies
+    /// carrying real `Lease` / `Lease<ReadWrite>` handles register non-zero trace lease IDs and
+    /// pass `trace::try_issue_batch` through the live `DeviceLedger` with **0 refusals**, whereas
+    /// `lease: 0` is refused with `Rule::Lease` and writing a `ReadOnly`
+    /// region is refused with `Rule::ReadOnly`.
+    #[test]
+    #[ignore = "child helper invoked by pitched_copy_carries_real_leases_through_live_device_ledger"]
+    fn pitched_copy_live_device_ledger_child() {
+        if std::env::var("HLSE_TEST_PITCHED_LEDGER_CHILD").as_deref() != Ok("1") {
+            return;
+        }
+        use crate::ledger::{Refusal, Rule};
+        use crate::regions::{Region, RegionAccess};
+        use crate::{DevicePtr, DeviceRange, Lease, ReadWrite};
+
+        let stream_raw = 0x5555_0001usize;
+        let src_addr = 0x4000_0000u64;
+        let dst_ro_addr = 0x5000_0000u64;
+        let dst_rw_addr = 0x6000_0000u64;
+        let len = 16 * 1024usize;
+
+        // Register real `PermissionMap` regions (RO source + RO kernel VA + RW write alias).
+        let _src_region =
+            Region::map(DeviceId(0), src_addr, len, RegionAccess::ReadOnly).expect("map src RO");
+        let _dst_ro_region =
+            Region::map(DeviceId(1), dst_ro_addr, len, RegionAccess::ReadOnly).expect("map dst RO");
+        let _dst_rw_region = Region::map(DeviceId(1), dst_rw_addr, len, RegionAccess::ReadWrite)
+            .expect("map dst RW");
+
+        let src_owner = Arc::new(());
+        let dst_owner = Arc::new(());
+
+        // 1. Real `Lease` (source) + real `Lease<ReadWrite>` (destination alias) for both linear
+        //    and 2D strided `Pitched` copies carry non-zero traced lease IDs and pass live
+        //    `DeviceLedger` with zero refusals.
+        // SAFETY: synthetic pure-CPU addresses mapped in `PermissionMap` above; never dereferenced.
+        let src_base = unsafe {
+            Lease::new(
+                Arc::clone(&src_owner),
+                DeviceRange::new(DevicePtr::from_address(src_addr), len),
+            )
+        };
+        // SAFETY: synthetic pure-CPU RW alias mapped in `PermissionMap` above; never dereferenced.
+        let dst_rw_base = unsafe {
+            Lease::<ReadWrite>::new_read_write(
+                Arc::clone(&dst_owner),
+                DeviceRange::new(DevicePtr::from_address(dst_rw_addr), len),
+            )
+        };
+
+        let linear_op = Pitched::linear(
+            dst_rw_base.slice(0, 1024).unwrap(),
+            src_base.slice(0, 1024).unwrap(),
+        )
+        .unwrap();
+        let linear_cont = Pitched::linear(
+            dst_rw_base.slice(1024, 1024).unwrap(),
+            src_base.slice(1024, 1024).unwrap(),
+        )
+        .unwrap();
+        let strided_op = Pitched {
+            destination: dst_rw_base.slice(4096, 3 * 512 + 128).unwrap(),
+            destination_pitch: 512,
+            destination_layer: 4,
+            source: src_base.slice(4096, 3 * 256 + 128).unwrap(),
+            source_pitch: 256,
+            source_layer: 4,
+            width: 128,
+            height: 4,
+            depth: 1,
+        };
+        let coalesced = coalesce_pitched(&[
+            (DeviceId(0), DeviceId(1), linear_op),
+            (DeviceId(0), DeviceId(1), linear_cont),
+            (DeviceId(0), DeviceId(1), strided_op),
+        ])
+        .expect("coalesce pitched with real leases");
+        assert_eq!(coalesced.len(), 2);
+
+        let device_ops: Vec<(DeviceId, Pitched<ReadWrite>)> = coalesced
+            .into_iter()
+            .map(|(src_dev, _, op)| (src_dev, op))
+            .collect();
+        let issue_ops = cuda::issue_ops_for_pitched(&device_ops);
+        assert_eq!(issue_ops.len(), 4);
+        for op in &issue_ops {
+            assert_ne!(
+                op.lease, 0,
+                "Pitched IssueOp must carry a real non-zero held lease id"
+            );
+        }
+        crate::trace::try_issue_batch(stream_raw, &issue_ops)
+            .expect("live DeviceLedger must accept Pitched copies with real leases");
+
+        let device_checker = crate::trace::conformance()
+            .into_iter()
+            .find(|c| c.checker == "device_model")
+            .expect("live device_model ledger active");
+        assert_eq!(
+            device_checker.refusals, 0,
+            "local copy with real leases must incur 0 DeviceLedger refusals"
+        );
+
+        // 2. Regression proof: issuing the exact same range with `lease: 0` (an unleased raw
+        //    address copy) is immediately refused by `DeviceLedger` with `Rule::Lease`.
+        let mut zero_lease_ops = issue_ops;
+        zero_lease_ops[0].lease = 0;
+        let err = crate::trace::try_issue_batch(stream_raw, &zero_lease_ops)
+            .expect_err("lease: 0 must be refused with Rule::Lease");
+        assert!(
+            matches!(
+                err,
+                Error::Ledger(Refusal {
+                    op: "issue",
+                    rule: Rule::Lease,
+                })
+            ),
+            "expected Rule::Lease for lease=0, got: {err}"
+        );
+
+        // 3. Writing into the hardware read-only VA via `Pitched<ReadOnly>` is refused with
+        //    `Rule::ReadOnly` before any CUDA call.
+        // SAFETY: synthetic pure-CPU RO range mapped in `PermissionMap` above; never dereferenced.
+        let dst_ro_lease = unsafe {
+            Lease::new(
+                Arc::clone(&dst_owner),
+                DeviceRange::new(DevicePtr::from_address(dst_ro_addr), 1024),
+            )
+        };
+        let ro_write = Pitched::linear(dst_ro_lease, src_base.slice(0, 1024).unwrap()).unwrap();
+        let ro_ops = [(DeviceId(0), ro_write)];
+        let ro_issue = cuda::issue_ops_for_pitched(&ro_ops);
+        let err = crate::trace::try_issue_batch(stream_raw, &ro_issue)
+            .expect_err("writing ReadOnly region must be refused with Rule::ReadOnly");
+        assert!(
+            matches!(
+                err,
+                Error::Ledger(Refusal {
+                    op: "issue",
+                    rule: Rule::ReadOnly,
+                })
+            ),
+            "expected Rule::ReadOnly, got: {err}"
+        );
+
+        // 4. Regression proof (P1-2): two adjacent independent `PermissionMap` regions sharing the
+        //    exact same backing owner `Arc` (RW immediately followed by RO, as across adjacent
+        //    `DualMapping` segments) must NEVER coalesce across the region boundary in either
+        //    linear (`merge_contiguous`) or 2D strided (`extend_same_owner`) copies: both retain
+        //    their own non-zero `TraceId`, and issuing the write targeting the RO region is refused
+        //    with `Rule::ReadOnly`.
+        let seg_a_addr = 0x7000_0000u64;
+        let seg_len = 4096usize;
+        let seg_b_addr = seg_a_addr + seg_len as u64;
+        let _seg_a =
+            Region::map(DeviceId(1), seg_a_addr, seg_len, RegionAccess::ReadWrite).expect("seg A");
+        let _seg_b =
+            Region::map(DeviceId(1), seg_b_addr, seg_len, RegionAccess::ReadOnly).expect("seg B");
+        let shared_owner = Arc::new(());
+        // SAFETY: synthetic pure-CPU ranges mapped in `PermissionMap` above; never dereferenced.
+        let seg_a_lease = unsafe {
+            Lease::new(
+                Arc::clone(&shared_owner),
+                DeviceRange::new(DevicePtr::from_address(seg_a_addr), seg_len),
+            )
+        };
+        // SAFETY: synthetic pure-CPU range mapped in `PermissionMap` above; never dereferenced.
+        let seg_b_lease = unsafe {
+            Lease::new(
+                Arc::clone(&shared_owner),
+                DeviceRange::new(DevicePtr::from_address(seg_b_addr), seg_len),
+            )
+        };
+
+        let cross_lin_a = Pitched::linear(
+            seg_a_lease.slice((seg_len - 1024) as u64, 1024).unwrap(),
+            src_base.slice(0, 1024).unwrap(),
+        )
+        .unwrap();
+        let cross_lin_b = Pitched::linear(
+            seg_b_lease.slice(0, 1024).unwrap(),
+            src_base.slice(1024, 1024).unwrap(),
+        )
+        .unwrap();
+        let cross_lin = coalesce_pitched(&[
+            (DeviceId(0), DeviceId(1), cross_lin_a),
+            (DeviceId(0), DeviceId(1), cross_lin_b),
+        ])
+        .expect("coalesce adjacent cross-region linear ops");
+        assert_eq!(
+            cross_lin.len(),
+            2,
+            "coalesce_pitched must not merge linear leases across independent PermissionMap regions"
+        );
+        let cross_lin_ops: Vec<(DeviceId, Pitched)> = cross_lin
+            .into_iter()
+            .map(|(src_dev, _, op)| (src_dev, op))
+            .collect();
+        let cross_lin_issues = cuda::issue_ops_for_pitched(&cross_lin_ops);
+        assert_eq!(cross_lin_issues.len(), 4);
+        assert!(
+            cross_lin_issues.iter().all(|op| op.lease != 0),
+            "every cross-region copy operand must retain its own non-zero TraceId"
+        );
+        let cross_err = crate::trace::try_issue_batch(stream_raw, &cross_lin_issues)
+            .expect_err("second op writing ReadOnly segment must be refused with Rule::ReadOnly");
+        assert!(
+            matches!(
+                cross_err,
+                Error::Ledger(Refusal {
+                    op: "issue",
+                    rule: Rule::ReadOnly,
+                })
+            ),
+            "expected Rule::ReadOnly on adjacent RO segment, got: {cross_err}"
+        );
+
+        let cross_strided_a = Pitched {
+            destination: seg_a_lease.slice((seg_len - 512) as u64, 128).unwrap(),
+            destination_pitch: 512,
+            destination_layer: 1,
+            source: src_base.slice(0, 128).unwrap(),
+            source_pitch: 256,
+            source_layer: 1,
+            width: 128,
+            height: 1,
+            depth: 1,
+        };
+        let cross_strided_b = Pitched {
+            destination: seg_b_lease.slice(0, 128).unwrap(),
+            destination_pitch: 512,
+            destination_layer: 1,
+            source: src_base.slice(256, 128).unwrap(),
+            source_pitch: 256,
+            source_layer: 1,
+            width: 128,
+            height: 1,
+            depth: 1,
+        };
+        let cross_strided = coalesce_pitched(&[
+            (DeviceId(0), DeviceId(1), cross_strided_a),
+            (DeviceId(0), DeviceId(1), cross_strided_b),
+        ])
+        .expect("coalesce adjacent cross-region strided ops");
+        assert_eq!(
+            cross_strided.len(),
+            2,
+            "coalesce_pitched must not merge strided 2D leases across independent PermissionMap regions"
+        );
+        let cross_strided_ops: Vec<(DeviceId, Pitched)> = cross_strided
+            .into_iter()
+            .map(|(src_dev, _, op)| (src_dev, op))
+            .collect();
+        let cross_strided_issues = cuda::issue_ops_for_pitched(&cross_strided_ops);
+        assert_eq!(cross_strided_issues.len(), 4);
+        assert!(
+            cross_strided_issues.iter().all(|op| op.lease != 0),
+            "every cross-region strided copy operand must retain its own non-zero TraceId"
+        );
+        let cross_strided_err = crate::trace::try_issue_batch(stream_raw, &cross_strided_issues)
+            .expect_err("strided op writing ReadOnly segment must be refused with Rule::ReadOnly");
+        assert!(
+            matches!(
+                cross_strided_err,
+                Error::Ledger(Refusal {
+                    op: "issue",
+                    rule: Rule::ReadOnly,
+                })
+            ),
+            "expected Rule::ReadOnly on adjacent strided RO segment, got: {cross_strided_err}"
+        );
+
+        // Observe stream completion before leases drop so `DeviceLedger` sees valid return order.
+        let point = crate::trace::try_record(stream_raw).expect("record stream point");
+        crate::trace::try_observe(point).expect("observe stream point");
+    }
+
+    #[test]
+    fn pitched_copy_carries_real_leases_through_live_device_ledger() {
+        let exe = std::env::current_exe().expect("current test binary");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "runtime::tests::pitched_copy_live_device_ledger_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(crate::ledger::ENV, "1")
+            .env("HLSE_TEST_PITCHED_LEDGER_CHILD", "1")
+            .status()
+            .expect("spawn pitched live ledger child");
+        assert!(
+            status.success(),
+            "pitched_copy_live_device_ledger_child failed: {status}"
+        );
     }
 }

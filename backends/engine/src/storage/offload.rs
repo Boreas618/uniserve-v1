@@ -465,7 +465,11 @@ impl HostLayers {
     fn slots(plan: &Plan, device: DeviceId) -> Result<Arc<Storage>> {
         let extent = usize::try_from(plan.extent)
             .map_err(|_| Error::Invalid("a layer's range overflows an address".into()))?;
-        let slots = Storage::segmented(device, &vec![extent; plan.layers.len()], &[])?;
+        let slots = Storage::segmented(
+            device,
+            &vec![(extent, platform::SegmentKind::ReadWrite); plan.layers.len()],
+            &[],
+        )?;
 
         let slot_count = plan.slots;
         let created = (0..slot_count)

@@ -68,6 +68,50 @@ enum LocalCopySubmission {
     Immediate { ok: bool, fallback: bool },
 }
 
+/// Submission adapter allowing [`submit_local_copy_via`] to submit both `ReadOnly` and
+/// `ReadWrite` copy batches through [`platform::runtime::CopyEngine`] in production and through
+/// deterministic failure-injection submitters in unit tests.
+trait BatchTicket: Sized {
+    fn join(&mut self, other: Self);
+    fn wait(self) -> platform::Result<()>;
+}
+
+impl BatchTicket for platform::runtime::CopyTicket {
+    fn join(&mut self, other: Self) {
+        platform::runtime::CopyTicket::join(self, other);
+    }
+
+    fn wait(self) -> platform::Result<()> {
+        platform::runtime::CopyTicket::wait(self)
+    }
+}
+
+trait PlanSubmitter {
+    type Ticket: BatchTicket;
+
+    fn completed(&self) -> Self::Ticket;
+
+    fn submit<A: platform::Access>(
+        &self,
+        ops: &[(platform::DeviceId, platform::DeviceId, platform::Pitched<A>)],
+    ) -> platform::Result<Self::Ticket>;
+}
+
+impl PlanSubmitter for platform::runtime::CopyEngine {
+    type Ticket = platform::runtime::CopyTicket;
+
+    fn completed(&self) -> Self::Ticket {
+        platform::runtime::CopyTicket::completed()
+    }
+
+    fn submit<A: platform::Access>(
+        &self,
+        ops: &[(platform::DeviceId, platform::DeviceId, platform::Pitched<A>)],
+    ) -> platform::Result<Self::Ticket> {
+        platform::runtime::CopyEngine::submit(self, ops, platform::runtime::CopyPriority::Critical)
+    }
+}
+
 /// Resolves `spans` against `registry` and asynchronously submits them to `runtime.copy_engine()`
 /// at `CopyPriority::Critical`, returning an [`InFlightLocalCopy`] whose `_plan` pins every source
 /// and destination mapping until completion.
@@ -83,32 +127,91 @@ fn submit_local_copy_with(
             fallback: true,
         };
     };
-    let Some(plan) = registry.resolve_spans(spans) else {
+    submit_local_copy_via(
+        number,
+        runtime.copy_engine(),
+        registry,
+        spans,
+        |plan| (&plan.ops, &plan.write_alias_ops),
+        |ticket| ticket,
+    )
+}
+
+fn submit_local_copy_via<S, B1, B2>(
+    number: u64,
+    submitter: &S,
+    registry: &crate::storage::pool::local_copy::DeviceBufferRegistry,
+    spans: &[storage::protocol::Span],
+    batches: impl FnOnce(
+        &crate::storage::pool::local_copy::ResolvedCopyPlan,
+    ) -> (
+        &[(
+            platform::DeviceId,
+            platform::DeviceId,
+            platform::Pitched<B1>,
+        )],
+        &[(
+            platform::DeviceId,
+            platform::DeviceId,
+            platform::Pitched<B2>,
+        )],
+    ),
+    into_copy_ticket: impl FnOnce(S::Ticket) -> platform::runtime::CopyTicket,
+) -> LocalCopySubmission
+where
+    S: PlanSubmitter,
+    B1: platform::Access,
+    B2: platform::Access,
+{
+    let Some(mut plan) = registry.resolve_spans(spans) else {
         return LocalCopySubmission::Immediate {
             ok: false,
             fallback: true,
         };
     };
-    let ops = plan.ops.len();
+    let ops = plan.op_count();
     let bytes = plan.total_bytes;
     let started = Instant::now();
-    // SAFETY: `plan` pins every source and destination backing storage keepalive inside the
-    // returned `InFlightLocalCopy` until `ticket.wait()` finishes, and `resolve_spans` verified
-    // exact byte bounds.
-    match unsafe {
-        runtime
-            .copy_engine()
-            .submit_ops(&plan.ops, platform::runtime::CopyPriority::Critical)
-    } {
-        Ok(ticket) => LocalCopySubmission::InFlight(InFlightLocalCopy {
-            number,
-            ticket: Some(ticket),
-            _plan: plan,
-            ops,
-            bytes,
-            started,
-        }),
+    let mut ticket = submitter.completed();
+    let submitted: platform::Result<()> = {
+        let (first, second) = batches(&plan);
+        (|| {
+            if !first.is_empty() {
+                ticket.join(submitter.submit(first)?);
+            }
+            if !second.is_empty() {
+                ticket.join(submitter.submit(second)?);
+            }
+            Ok(())
+        })()
+    };
+    match submitted {
+        Ok(()) => {
+            // Transfer trace-lease lifetime solely to `ticket` so `CopyTicket::wait()` returns
+            // every `Lease` before `_plan` drops its `BufferLeaseGuard`s to unblock VMM unmap.
+            plan.release_submitted_ops();
+            LocalCopySubmission::InFlight(InFlightLocalCopy {
+                number,
+                ticket: Some(into_copy_ticket(ticket)),
+                _plan: plan,
+                ops,
+                bytes,
+                started,
+            })
+        }
         Err(error) => {
+            // Drain any already-enqueued batch BEFORE dropping `plan`'s `BufferLeaseGuard`s so
+            // concurrent `Storage::prepare_unmap_segments` cannot unmap pages while earlier GPU
+            // DMA is still in flight.
+            if let Err(drain_error) = ticket.wait() {
+                tracing::warn!(
+                    number,
+                    %drain_error,
+                    ops,
+                    bytes,
+                    "in-process LocalCopy failed while draining partial batch on error"
+                );
+            }
             drop(plan);
             tracing::warn!(
                 number,
@@ -507,5 +610,218 @@ mod tests {
             *outcomes.lock().expect("lock"),
             vec![(10, true, false), (11, false, true)]
         );
+    }
+
+    #[test]
+    fn partial_dual_batch_failure_drains_first_ticket_before_dropping_lease_guards() {
+        use std::sync::atomic::AtomicUsize;
+
+        use super::{BatchTicket, PlanSubmitter, submit_local_copy_via};
+
+        struct ProbeTicket {
+            enqueued: usize,
+            waited: bool,
+            src_owner: std::sync::Weak<dyn std::any::Any + Send + Sync>,
+            waited_with_active_lease: Arc<AtomicBool>,
+            dropped_without_wait: Arc<AtomicBool>,
+        }
+
+        impl BatchTicket for ProbeTicket {
+            fn join(&mut self, mut other: Self) {
+                self.enqueued += other.enqueued;
+                other.waited = true;
+            }
+
+            fn wait(mut self) -> platform::Result<()> {
+                self.waited = true;
+                if self.enqueued > 0 {
+                    // `ResolvedCopyPlan` must still pin `src_owner` (`strong_count == 2`: test
+                    // binding + `plan._keepalives`) while the earlier enqueued batch drains.
+                    assert_eq!(
+                        self.src_owner.strong_count(),
+                        2,
+                        "BufferLeaseGuard / keepalive dropped before first-batch ticket.wait() drained"
+                    );
+                    self.waited_with_active_lease.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+        }
+
+        impl Drop for ProbeTicket {
+            fn drop(&mut self) {
+                if self.enqueued > 0 && !self.waited {
+                    self.dropped_without_wait.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        struct FailSecondSubmitter {
+            calls: AtomicUsize,
+            src_owner: std::sync::Weak<dyn std::any::Any + Send + Sync>,
+            waited_with_active_lease: Arc<AtomicBool>,
+            dropped_without_wait: Arc<AtomicBool>,
+        }
+
+        impl PlanSubmitter for FailSecondSubmitter {
+            type Ticket = ProbeTicket;
+
+            fn completed(&self) -> Self::Ticket {
+                ProbeTicket {
+                    enqueued: 0,
+                    waited: false,
+                    src_owner: std::sync::Weak::clone(&self.src_owner),
+                    waited_with_active_lease: Arc::clone(&self.waited_with_active_lease),
+                    dropped_without_wait: Arc::clone(&self.dropped_without_wait),
+                }
+            }
+
+            fn submit<A: platform::Access>(
+                &self,
+                ops: &[(platform::DeviceId, platform::DeviceId, platform::Pitched<A>)],
+            ) -> platform::Result<Self::Ticket> {
+                let call = self.calls.fetch_add(1, Ordering::AcqRel);
+                if call == 0 {
+                    Ok(ProbeTicket {
+                        enqueued: ops.len(),
+                        waited: false,
+                        src_owner: std::sync::Weak::clone(&self.src_owner),
+                        waited_with_active_lease: Arc::clone(&self.waited_with_active_lease),
+                        dropped_without_wait: Arc::clone(&self.dropped_without_wait),
+                    })
+                } else {
+                    Err(platform::Error::InvalidArgument(
+                        "injected second-batch failure".to_owned(),
+                    ))
+                }
+            }
+        }
+
+        let registry = Arc::new(DeviceBufferRegistry::new());
+        let gpu0 = [0xA1u8; 16];
+        let gpu1 = [0xA2u8; 16];
+        let k_src = Key([0xE1u8; 32]);
+        let k_dst_rw = Key([0xE2u8; 32]);
+        let k_dst_ro = Key([0xE3u8; 32]);
+
+        let src_owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(11u64);
+        let dst_rw_owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(22u64);
+        let dst_ro_owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(33u64);
+
+        let r_src = registry.register(
+            k_src,
+            LiveDeviceBuffer::new_weak(
+                DeviceId(0),
+                gpu0,
+                0x1000_0000,
+                None,
+                4096,
+                Arc::downgrade(&src_owner),
+            ),
+        );
+        let _r_dst_rw = registry.register(
+            k_dst_rw,
+            LiveDeviceBuffer::new_weak(
+                DeviceId(1),
+                gpu1,
+                0x2000_0000,
+                None,
+                4096,
+                Arc::downgrade(&dst_rw_owner),
+            ),
+        );
+        let _r_dst_ro = registry.register(
+            k_dst_ro,
+            LiveDeviceBuffer::new_weak(
+                DeviceId(1),
+                gpu1,
+                0x3000_0000,
+                Some(0x4000_0000),
+                4096,
+                Arc::downgrade(&dst_ro_owner),
+            ),
+        );
+
+        // One span targets a normal RW destination (`plan.ops`), and the second targets a
+        // `DualReadOnly` destination via its write alias (`plan.write_alias_ops`).
+        let spans = [
+            Span {
+                source: Region::Tensor {
+                    key: k_src,
+                    at: Some(Location::Device { gpu: gpu0 }),
+                },
+                source_offset: 0,
+                destination: Region::Tensor {
+                    key: k_dst_rw,
+                    at: Some(Location::Device { gpu: gpu1 }),
+                },
+                destination_offset: 0,
+                bytes: 256,
+                rows: 0,
+                source_pitch: 0,
+                destination_pitch: 0,
+            },
+            Span {
+                source: Region::Tensor {
+                    key: k_src,
+                    at: Some(Location::Device { gpu: gpu0 }),
+                },
+                source_offset: 256,
+                destination: Region::Tensor {
+                    key: k_dst_ro,
+                    at: Some(Location::Device { gpu: gpu1 }),
+                },
+                destination_offset: 0,
+                bytes: 256,
+                rows: 0,
+                source_pitch: 0,
+                destination_pitch: 0,
+            },
+        ];
+
+        let waited_with_active_lease = Arc::new(AtomicBool::new(false));
+        let dropped_without_wait = Arc::new(AtomicBool::new(false));
+        let submitter = FailSecondSubmitter {
+            calls: AtomicUsize::new(0),
+            src_owner: Arc::downgrade(&src_owner),
+            waited_with_active_lease: Arc::clone(&waited_with_active_lease),
+            dropped_without_wait: Arc::clone(&dropped_without_wait),
+        };
+
+        let result = submit_local_copy_via(
+            99,
+            &submitter,
+            &registry,
+            &spans,
+            |plan| (&plan.ops[..1], &plan.ops[1..]),
+            |_| panic!("second batch fails before reaching InFlightLocalCopy"),
+        );
+        assert_eq!(
+            Arc::strong_count(&src_owner),
+            1,
+            "plan keepalive must drop after ticket.wait() drains"
+        );
+        assert!(matches!(
+            result,
+            LocalCopySubmission::Immediate {
+                ok: false,
+                fallback: false,
+            }
+        ));
+        assert_eq!(submitter.calls.load(Ordering::Acquire), 2);
+        assert!(
+            waited_with_active_lease.load(Ordering::Acquire),
+            "first batch ticket must be waited while BufferLeaseGuard is still held"
+        );
+        assert!(
+            !dropped_without_wait.load(Ordering::Acquire),
+            "enqueued ticket must never drop without waiting on partial submission failure"
+        );
+
+        // Once the failed submission returns, all `BufferLeaseGuard`s are released and drain
+        // completes immediately.
+        r_src
+            .unregister_and_drain(COPY_DRAIN_BOUND)
+            .expect("source buffer drains cleanly after partial submission failure");
     }
 }

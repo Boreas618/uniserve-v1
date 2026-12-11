@@ -11,8 +11,7 @@
 //!   empty segments via [`crate::reclaim`] once every [`Lease`] of their blocks has dropped.
 //! - [`reserve`] pre-books exact physical bytes in the same cumulative per-device budget for
 //!   callers that manage their own local VMM handles directly (`DualMapping` local segments,
-//!   `SegmentedMapping` local segments, NCCL multicast/fabric arenas, and `alltoall` exchange
-//!   windows).
+//!   NCCL multicast/fabric arenas, and `alltoall` exchange windows).
 //! - [`MeasuredWindow`] serializes driver-internal GPU allocations (primary context, eager module
 //!   loading, CUDA graph instantiation, NCCL/DeepEP communicator init, and graph trimming) per
 //!   device both inside this process and across processes via [`StorageAccounting`], flushing
@@ -64,7 +63,7 @@ pub enum NvmlPresence {
     /// [`StorageTag::Process`] subtracts them once and never double-counts [`StorageTag::Private`].
     Counted,
     /// Physical pages are already counted in [`crate::created_bytes`] (e.g.
-    /// `SegmentedMapping::create` via `PhysicalAllocation::create`), so [`nvml_counted_bytes`]
+    /// `DualMapping::create` via `PhysicalAllocation::create`), so [`nvml_counted_bytes`]
     /// excludes them to avoid double subtraction.
     Excluded,
 }

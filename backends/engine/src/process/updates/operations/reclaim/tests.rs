@@ -96,7 +96,7 @@ fn reclaimable_tail_order_prefers_retained_immutable_cache_before_local_mutable_
 fn execute_local_copy_with_submits_critical_p2p_ops_and_falls_back_cleanly() {
     use crate::storage::pool::local_copy::{DeviceBufferRegistry, LiveDeviceBuffer};
     use platform::DeviceId;
-    use platform::runtime::{CopyOp, CopyPriority, DeviceKind, MockRuntime, RuntimeConfig};
+    use platform::runtime::{CopyPriority, DeviceKind, MockRuntime, RuntimeConfig};
     use storage::protocol::{Region, Span};
     use storage::{Key, Location};
 
@@ -156,10 +156,17 @@ fn execute_local_copy_with_submits_critical_p2p_ops_and_falls_back_cleanly() {
         (true, false)
     );
     assert_eq!(
-        rt.recorded_copy_ops(),
+        rt.recorded_copies(),
         vec![(
             CopyPriority::Critical,
-            CopyOp::linear(DeviceId(0), 0x1000_0100, DeviceId(1), 0x3000_0200, 1024)
+            DeviceId(0),
+            0x1000_0100,
+            DeviceId(1),
+            0x3000_0200,
+            1024,
+            1,
+            1024,
+            1024,
         )]
     );
 
@@ -190,7 +197,7 @@ fn execute_local_copy_with_submits_critical_p2p_ops_and_falls_back_cleanly() {
         execute_local_copy_with(Some(&rt), &registry, &[missing_span]),
         (false, true)
     );
-    assert_eq!(rt.recorded_copy_ops().len(), 1);
+    assert_eq!(rt.recorded_copies().len(), 1);
 }
 
 #[test]
@@ -340,7 +347,7 @@ fn local_copy_pipeline_overlaps_submissions_without_blocking_on_prior_completion
             (7, false, true),
         ]
     );
-    // Every 2D strided span stayed a single native 2D CopyOp (6 ops, not 12 unrolled rows).
+    // Every 2D strided span stayed a single native 2D `Pitched` copy (6 ops, not 12 unrolled rows).
     assert_eq!(rt.copy_engine().stats().ops_submitted, 6);
     assert_eq!(rt.copy_engine().stats().strided_ops_submitted, 6);
 }

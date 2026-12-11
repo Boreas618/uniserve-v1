@@ -4,8 +4,8 @@ use std::ffi::c_void;
 
 use platform::cupti::activity::{StreamActivity, take};
 use platform::{
-    Capture, CaptureMode, Device, DeviceId, HandleType, LaunchConfig, Library, PinnedBuffer,
-    Protection, SegmentedMapping, Stream,
+    Capture, CaptureMode, Device, DeviceId, DualMapping, HandleType, LaunchConfig, Library,
+    PinnedBuffer, SegmentKind, Stream,
 };
 
 use crate::{at, locked};
@@ -45,13 +45,14 @@ fn a_graph_traced_whole_replays_after_its_storage_is_remapped() {
     let recording = StreamActivity::start([("device", &stream)], true).unwrap();
 
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
-    let mut storage = SegmentedMapping::reserve(DEVICE, &[granularity], &[]).unwrap();
-    let _first = storage.create(0).unwrap();
+    let mut storage =
+        DualMapping::reserve(DEVICE, &[(granularity, SegmentKind::ReadWrite)], &[]).unwrap();
+    let _first = storage.create_segment(0).unwrap();
     let host = PinnedBuffer::new(DEVICE, 32).unwrap();
 
     // One kernel node writing 7 to the first eight words of the storage.
     let capture = Capture::begin(&stream, CaptureMode::Relaxed).unwrap();
-    let mut out = storage.address();
+    let mut out = storage.kernel_address();
     let mut seven = 7u32;
     let mut parameters: [*mut c_void; 2] = [(&raw mut out).cast(), (&raw mut seven).cast()];
     // SAFETY: `parameters` matches `write(u64, u32)`; the storage stays reserved for every
@@ -69,12 +70,11 @@ fn a_graph_traced_whole_replays_after_its_storage_is_remapped() {
     stream.synchronize().unwrap();
 
     // The range now maps other memory; the executable is replayed as it is.
-    let mut source = SegmentedMapping::reserve(DEVICE, &[granularity], &[]).unwrap();
-    let other = source.create(0).unwrap();
-    let quiet = platform::quiesce(DEVICE).unwrap();
-    storage
-        .remap(&quiet, &[(granularity, &other)], Protection::ReadWrite)
-        .unwrap();
+    let mut source =
+        DualMapping::reserve(DEVICE, &[(granularity, SegmentKind::ReadWrite)], &[]).unwrap();
+    let other = source.create_segment(0).unwrap();
+    storage.release_segment(0).unwrap();
+    storage.import_segments(&[(0, &other)]).unwrap();
     for _ in 0..4 {
         executable.launch(&stream).unwrap();
     }

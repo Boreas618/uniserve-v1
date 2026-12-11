@@ -467,8 +467,9 @@ impl StorageClient {
 /// that holds its storage as the location. What a rank places at its own server
 /// ([`StorageClient::place`]) and a peer's rank has the scheduler node place for it
 /// ([`StorageClient::place_remote`]).
-pub(crate) fn unit_runs(runs: &[CachePlaneRun]) -> Vec<UnitRun> {
-    runs.iter()
+pub(crate) fn unit_runs(runs: impl AsRef<[CachePlaneRun]>) -> Vec<UnitRun> {
+    runs.as_ref()
+        .iter()
         .map(|run| UnitRun {
             field: run.field.clone(),
             key: run.key,

@@ -1,5 +1,5 @@
 //! Dual-aliased VMM reservation (`DualMapping`) with inline guard pages and transactional batch
-//! mapping, migration, parking, release, and in-place protection transitions.
+//! mapping, migration, parking, and release.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -16,8 +16,7 @@ use super::release::{ReleasedItem, ReleasedSegments, defer_backing};
 use crate::driver::{Driver, driver};
 use crate::regions::{Region, RegionAccess, region_access};
 use crate::{
-    DeviceId, DevicePtr, DeviceRange, Error, Lease, PrimaryContext, Quiet, ReadWrite, Result,
-    reclaim,
+    DeviceId, DevicePtr, DeviceRange, Error, Lease, PrimaryContext, ReadWrite, Result, reclaim,
 };
 
 /// Access role of one segment inside a contiguous [`DualMapping`] virtual reservation.
@@ -32,7 +31,6 @@ pub enum SegmentKind {
     DualReadOnly,
     /// Single-mapped [`Protection::ReadWrite`] segment in the kernel-facing VA range (no
     /// base-private write alias; e.g. `MutableArena`, step pages, or mutable per-page suffix).
-    /// Supports in-place [`DualMapping::protect_segments`] for `"trial"` mode.
     ReadWrite,
 }
 
@@ -284,6 +282,21 @@ impl DualView {
             .1
             .get(index)
             .is_some_and(|(_, mapped)| mapped.load(Ordering::Acquire) > 0)
+    }
+
+    /// Byte offset of segment `index` within `kernel_range`.
+    pub fn segment_offset(&self, index: usize) -> Option<usize> {
+        self.0.1.get(index).map(|(plan, _)| plan.kernel_offset)
+    }
+
+    /// Reserved byte length of segment `index`.
+    pub fn segment_reserved(&self, index: usize) -> Option<usize> {
+        self.0.1.get(index).map(|(plan, _)| plan.reserved)
+    }
+
+    /// Access role of segment `index`.
+    pub fn segment_kind(&self, index: usize) -> Option<SegmentKind> {
+        self.0.1.get(index).map(|(plan, _)| plan.kind)
     }
 
     /// Pure lock-free span resolver translating `[kernel_offset, kernel_offset + bytes)` into an
@@ -1882,7 +1895,7 @@ impl DualMapping {
     }
 
     /// Creates `bytes` of process-local physical storage at the start of segment `index` (leaving
-    /// `[bytes, reserved)` unmapped), mirroring [`super::SegmentedMapping::create_within`].
+    /// `[bytes, reserved)` unmapped).
     pub fn create_segment_within(&mut self, index: usize, bytes: usize) -> Result<()> {
         let plan = self.prepare_map_slots(&[(index, Some(bytes))])?;
         match plan.execute_create_local() {
@@ -2146,121 +2159,6 @@ impl DualMapping {
     /// so callers can run `cuMemRelease` outside the mapping mutex.
     pub fn take_release_parked_indices(&mut self, indices: &[usize]) -> (usize, ReleasedSegments) {
         self.table.take_release_parked_indices(indices)
-    }
-
-    /// Changes the kernel-facing access protection of every mapped [`SegmentKind::ReadWrite`]
-    /// segment in `indices` in one context entry, authorized through the permission map under
-    /// `quiet` and issuing `cuMemSetAccess` at natural single-segment granularity so foreground
-    /// serving collectives interleave cleanly across multi-GiB arenas.
-    ///
-    /// Validates every index before issuing any driver call: refuses out-of-range, unmapped,
-    /// [`SegmentKind::Guard`], and [`SegmentKind::DualReadOnly`] segments. If a later segment
-    /// fails after earlier segments succeeded, reverts the earlier segments and updates
-    /// `kernel_protection` for any segment whose driver protection remains changed.
-    pub fn protect_segments(
-        &mut self,
-        indices: &[usize],
-        protection: Protection,
-        quiet: &Quiet,
-    ) -> Result<()> {
-        let mut selected: Vec<(usize, usize, usize, Protection)> =
-            Vec::with_capacity(indices.len());
-        for &index in indices {
-            let Some(seg) = self.table.segments.get(index) else {
-                return Err(Error::invalid(format!("segment {index} does not exist")));
-            };
-            if seg.kind != SegmentKind::ReadWrite {
-                return Err(Error::invalid(format!(
-                    "segment {index} has role {:?}: only ReadWrite segments support protect_segments",
-                    seg.kind
-                )));
-            }
-            if seg.in_flight {
-                return Err(Error::invalid(format!(
-                    "segment {index} has a VMM operation in flight"
-                )));
-            }
-            if !seg.is_fully_mapped() {
-                return Err(Error::invalid(format!("segment {index} is not mapped")));
-            }
-            selected.push((seg.kernel_offset, seg.mapped, index, seg.kernel_protection));
-        }
-        if selected.is_empty() {
-            return Ok(());
-        }
-        selected.sort_unstable_by_key(|&(offset, ..)| offset);
-        selected.dedup_by_key(|entry| entry.0);
-
-        let regions: Vec<&Region> = selected
-            .iter()
-            .map(|&(_, _, index, _)| {
-                self.table.segments[index]
-                    .kernel_region
-                    .as_ref()
-                    .ok_or_else(|| {
-                        Error::invalid(format!("mapped segment {index} lacks a permission region"))
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut stuck_changed: Vec<(usize, usize)> = Vec::new();
-        let rebind_result = Region::rebind_many(&regions, quiet, region_access(protection), || {
-            let context = PrimaryContext::retain(self.table.device)?;
-            let _guard = context.enter()?;
-            // Issue `cuMemSetAccess` at natural single-segment granularity (releasing
-            // `driver_gate` between segments) so multi-segment protection changes never stall
-            // foreground `collective_submit`.
-            for (applied_count, &(offset, bytes, _, _)) in selected.iter().enumerate() {
-                if bytes == 0 {
-                    continue;
-                }
-                if let Err(error) = grant_devices(
-                    self.table.kernel_address + offset as u64,
-                    bytes,
-                    &self.table.access,
-                    protection,
-                ) {
-                    for &(seg_off, seg_bytes, idx, old_prot) in &selected[..applied_count] {
-                        if seg_bytes == 0 {
-                            continue;
-                        }
-                        if grant_devices(
-                            self.table.kernel_address + seg_off as u64,
-                            seg_bytes,
-                            &self.table.access,
-                            old_prot,
-                        )
-                        .is_err()
-                        {
-                            stuck_changed.push((idx, seg_off));
-                        }
-                    }
-                    return Err(error);
-                }
-            }
-            Ok(())
-        });
-
-        match rebind_result {
-            Ok(()) => {
-                for &(offset, _, index, _) in &selected {
-                    crate::trace::remap(crate::trace::Range::Address(
-                        self.table.kernel_address + offset as u64,
-                    ));
-                    self.table.segments[index].kernel_protection = protection;
-                }
-                Ok(())
-            }
-            Err(error) => {
-                for (index, offset) in stuck_changed {
-                    crate::trace::remap(crate::trace::Range::Address(
-                        self.table.kernel_address + offset as u64,
-                    ));
-                    self.table.segments[index].kernel_protection = protection;
-                }
-                Err(error)
-            }
-        }
     }
 
     /// Kernel-facing [`Lease`] covering the entire reserved kernel VA range `[kernel_address,
