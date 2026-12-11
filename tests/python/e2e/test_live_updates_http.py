@@ -306,12 +306,38 @@ def _change_epoch(server: Server, changes: Config) -> dict:
     return update
 
 
-def _executed(server: Server, applied: admin.Result, after: int) -> dict:
-    """The record of a change whose daemon options the daemon's exec applies,
-    once the next image serves: the command follows the change across the
-    exec, which keeps the daemon's process, and ends with the converged
-    record; the next image records that it serves the deployment (a ``node``
-    log of state ``serving``) after the moment `after`.
+def _assert_initial_admin_listener(server: Server) -> tuple[int, int]:
+    """Check that `server`'s admin socket is served by its supervisor shell's
+    initial serving daemon child (or `server.pid` itself when run directly),
+    and return its ``(listener_pid, inode)`` identity for cross-switchover
+    comparison.
+    """  # noqa: D205
+    assert server.process.poll() is None, "the daemon's supervisor shell ended"
+    identity = admin.admin_socket_identity(server)
+    listener_pid, _ = identity
+    assert (
+        listener_pid == server.pid
+        or admin.parent_pid(listener_pid) == server.pid
+    ), (
+        f"admin socket listener {listener_pid} is neither server.pid "
+        f"{server.pid} nor a child of it"
+    )
+    return identity
+
+
+def _executed(
+    server: Server,
+    applied: admin.Result,
+    after: int,
+    admin_socket_before: tuple[int, int],
+) -> dict:
+    """The record of a change whose daemon options the daemon's switchover
+    applies, once the next image serves: the command follows the change across
+    the switchover, which keeps the foreground supervisor shell (`server.pid`)
+    alive and hands the admin listening descriptor over in place without
+    rebinding, and ends with the converged record; the next image records that
+    it serves the deployment (a ``node`` log of state ``serving``) after the
+    moment `after`.
     """  # noqa: D205
     record = admin.revision(applied)
     assert record["effect"] == "daemon", record
@@ -323,17 +349,28 @@ def _executed(server: Server, applied: admin.Result, after: int) -> dict:
         what="the daemon's next image did not serve the deployment",
         state="serving",
     )
-    assert admin.daemon_pid(server) == server.pid, (
-        "another process serves the admin socket after the exec"
+    assert server.process.poll() is None, (
+        "the daemon's supervisor shell ended across the switchover"
+    )
+    assert admin.admin_socket_identity(server) == admin_socket_before, (
+        "the admin socket was rebound instead of handed over across the "
+        "switchover"
     )
     return record
 
 
-def _exec(server: Server) -> dict:
-    """Execute the daemon's image again in place: a change of one of its own
-    options (``logging_config.log_requests``, turned over); the change's
-    record once the next image serves (:func:`_executed`).
+def _exec(
+    server: Server, admin_socket_before: tuple[int, int] | None = None
+) -> dict:
+    """Execute the daemon's image again via in-place switchover: a change of
+    one of its own options (``logging_config.log_requests``, turned over); the
+    change's record once the next image serves (:func:`_executed`).
     """  # noqa: D205
+    before_socket = (
+        admin_socket_before
+        if admin_socket_before is not None
+        else admin.admin_socket_identity(server)
+    )
     after = admin.now(server)
     logging = admin.current(server).config.get("logging_config", {})
     stated = logging.get("log_requests", False)
@@ -341,6 +378,7 @@ def _exec(server: Server) -> dict:
         server,
         admin.change(server, {"logging_config": {"log_requests": not stated}}),
         after,
+        before_socket,
     )
 
 
@@ -538,10 +576,11 @@ def test_a_switch_after_the_daemons_exec_finds_the_storage_of_the_epoch_before(
     """  # noqa: E501
     name = "qwen3-live-restart-switch"
     with _serve(deployments, name) as server:
+        admin_socket_before = _assert_initial_admin_listener(server)
         revisions = [updates.epoch_change(index + 1) for index in range(2)]
         response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
         _change_epoch(server, revisions[0])
-        _exec(server)
+        _exec(server, admin_socket_before)
         _ask(server.base_url, name, RECOVERY_PROMPT, tokens=8)
         _change_epoch(server, revisions[1])
         assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
@@ -550,6 +589,7 @@ def test_a_switch_after_the_daemons_exec_finds_the_storage_of_the_epoch_before(
 
 
 def _exec_while_streaming(server: Server, name: str) -> None:
+    admin_socket_before = _assert_initial_admin_listener(server)
     engines_before = updates.running_engine_pids(server)
     replica = admin.replica(server)
     assert replica.state == "serving", replica
@@ -579,7 +619,7 @@ def _exec_while_streaming(server: Server, name: str) -> None:
     # the rest.
     before_restart = [len(stream.deltas) for stream in streams]
     stopped_before = numbers("".join(stopped.deltas))
-    _exec(server)
+    _exec(server, admin_socket_before)
 
     # The next image serves the package the previous one served rather than
     # a command line of its own.
@@ -635,12 +675,13 @@ def _exec_while_streaming(server: Server, name: str) -> None:
 
     # A one-body chat response in flight at a further exec is written by the
     # next image too, whole (design 7.5.1: every response in flight moves).
-    restarted = _exec_with_a_json_body(server, name)
+    restarted = _exec_with_a_json_body(server, name, admin_socket_before)
 
-    # The daemon the case started is the process that serves throughout, on
-    # the same address, and the engine and its workers are the same processes.
-    assert server.process.poll() is None, "the daemon's process ended"
-    assert admin.daemon_pid(server) == server.pid
+    # The supervisor shell the case started stays alive throughout, the admin
+    # listening socket was handed over in place without rebinding, and the
+    # engine and its workers are the same processes.
+    assert server.process.poll() is None, "the daemon's supervisor shell ended"
+    assert admin.admin_socket_identity(server) == admin_socket_before
     assert _ask(server.base_url, name, "Say hello.")
     replica = admin.replica(server)
     assert replica.state == "serving", replica
@@ -664,7 +705,7 @@ def _exec_while_streaming(server: Server, name: str) -> None:
     )
 
     # The next image executes in turn, and takes a change at the next step.
-    _exec(server)
+    _exec(server, admin_socket_before)
     assert _ask(server.base_url, name, "Say hello.")
     # A scheduling limit takes effect at a scheduler's next step;
     # `max_running_requests` sizes what the engine is started for and would
@@ -682,6 +723,7 @@ def _exec_while_streaming(server: Server, name: str) -> None:
             server, {"admin_config": {"host": "localhost", "port": port}}
         ),
         after,
+        admin_socket_before,
     )
     # The next image binds the new address once it holds the deployment, and
     # records the revision converged.
@@ -712,6 +754,7 @@ def _exec_while_streaming(server: Server, name: str) -> None:
             ),
         ),
         before,
+        admin_socket_before,
     )
     both_url = f"http://127.0.0.1:{port}"
     ended = admin.wait_for_log(
@@ -753,7 +796,9 @@ def _exec_while_streaming(server: Server, name: str) -> None:
     assert _ask(both_url, name, "Say hello.")
 
 
-def _exec_with_a_json_body(server: Server, name: str) -> dict:
+def _exec_with_a_json_body(
+    server: Server, name: str, admin_socket_before: tuple[int, int]
+) -> dict:
     """A non-streaming chat body in flight across the daemon's exec is written
     whole; the record of the change that executed the daemon.
 
@@ -793,7 +838,7 @@ def _exec_with_a_json_body(server: Server, name: str) -> dict:
         ADMITTED_S,
         "the one-body request was never served",
     )
-    restarted = _exec(server)
+    restarted = _exec(server, admin_socket_before)
     request.join()
     assert not failures, failures
     assert bodies, "the one-body request responded nothing"
