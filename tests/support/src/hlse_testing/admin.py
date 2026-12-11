@@ -405,25 +405,11 @@ def gauge(
         TimeoutError: When no whole second after `after` was recorded in
             time.
     """  # noqa: D205
-    lower = (
-        str(int(after))
-        if after is not None
-        else f"CAST(now() AS BIGINT) - {int(SPAN_S * 1e9)}"
-    )
-    window = (
-        f"name = {literal(name)} AND CAST(time AS BIGINT) > {lower} "
-        "AND time < date_trunc('second', now())"
-    )
+    lower = _gauge_start(after)
+    window = _gauge_window(name, lower)
     # The second that must be whole before the gauge is read: one holding
     # the gauge, or with `sampled` one holding the leader's sampling.
-    awaited = (
-        window
-        if not sampled
-        else (
-            f"name = {literal(SAMPLED)} AND CAST(time AS BIGINT) > {lower} "
-            "AND time < date_trunc('second', now())"
-        )
-    )
+    awaited = _gauge_window(SAMPLED, lower) if sampled else window
     deadline = time.monotonic() + server.scaled(SAMPLED_S)
     while not query(
         server, f"SELECT 1 AS stated FROM stats WHERE {awaited} LIMIT 1"
@@ -436,6 +422,31 @@ def gauge(
             )
         time.sleep(POLL_S)
 
+    return latest_gauge(server, name, after=after, **labels)
+
+
+def _gauge_start(after: int | None) -> str:
+    if after is not None:
+        return str(int(after))
+    return f"CAST(now() AS BIGINT) - {int(SPAN_S * 1e9)}"
+
+
+def _gauge_window(name: str, lower: str) -> str:
+    return (
+        f"name = {literal(name)} AND CAST(time AS BIGINT) > {lower} "
+        "AND time < date_trunc('second', now())"
+    )
+
+
+def latest_gauge(
+    server: Server, name: str, *, after: int | None = None, **labels: str
+) -> list[Sample]:
+    """Read the latest completed second in the same window as `gauge`.
+
+    Return an empty list immediately if no sample matches. This lets a
+    caller keep driving the workload that produces the next observation.
+    """
+    window = _gauge_window(name, _gauge_start(after))
     rows = query(
         server,
         "SELECT CAST(time AS BIGINT) AS time, labels, value FROM stats "

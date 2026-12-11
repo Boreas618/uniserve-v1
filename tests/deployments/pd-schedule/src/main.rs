@@ -1,7 +1,7 @@
 //! A deployment whose schedule is the package `pd-schedule` and whose controller is `chunk`, each
-//! reading the deployment's latencies: the schedule its p99 time to first token and time per
-//! output token every five seconds, publishing how many groups prefill as a gauge, and the
-//! controller the same p99s every ten seconds.
+//! reading the deployment's p99 time to first token and time per output token. The schedule
+//! publishes the number of prefill groups when a request triggers its five-second review.
+//! The controller derives its period from the first-token target with a minimum of one second.
 //!
 //! The time-to-first-token targets are out of reach of any request and the time-per-output-token
 //! targets of none, so that every reading of an observed time to first token acts: the schedule
