@@ -12,7 +12,7 @@
 //! ([`changes`] with `None`), so every option counts as changed and the start is the same
 //! comparison as every later change.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use proto_derive::Reload;
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,10 @@ impl Change {
     }
 }
 
+/// Canonical map of every option path whose declared reload effect at start (`previous == None`)
+/// is [`Effect::Epoch`], mapped to its JSON value for deterministic identity hashing.
+pub type EpochFields = BTreeMap<String, serde_json::Value>;
+
 /// A configuration structure whose fields declare how a change of each takes effect.
 ///
 /// Derived, never written by hand: `#[derive(Reload)]` with one `#[reload(...)]` attribute per
@@ -91,6 +95,71 @@ pub trait Reload {
     /// what a process that applies that effect alone, such as the daemon's next image, serves
     /// with while the rest of the change is still to come.
     fn take(&mut self, next: &Self, effect: Effect);
+
+    /// Inserts into `fields` every option of `self`, under `path`, whose declared reload effect
+    /// at start (`previous == None`) is [`Effect::Epoch`].
+    fn epoch_fields(&self, path: &str, fields: &mut EpochFields);
+}
+
+/// Encodes one plain configuration field into canonical JSON for [`Reload::epoch_fields`].
+pub fn encode_field(value: &impl Serialize) -> serde_json::Value {
+    match serde_json::to_value(value) {
+        Ok(encoded) => encoded,
+        Err(error) => unreachable!("a configuration field always encodes to JSON: {error}"),
+    }
+}
+
+/// Encodes `value` as compact canonical JSON with every object's keys sorted lexicographically,
+/// independent of `serde_json`'s `preserve_order` or `HashMap` iteration order, and returns the
+/// lowercase hexadecimal SHA-256 digest.
+pub(crate) fn canonical_sha256(value: &impl Serialize) -> String {
+    fn write_value(value: &serde_json::Value, out: &mut Vec<u8>) {
+        match value {
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {
+                if let Err(error) = serde_json::to_writer(&mut *out, value) {
+                    unreachable!("a scalar JSON value always encodes: {error}");
+                }
+            }
+            serde_json::Value::Array(items) => {
+                out.push(b'[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    write_value(item, out);
+                }
+                out.push(b']');
+            }
+            serde_json::Value::Object(map) => {
+                // Sort object keys lexicographically so hash identity never depends on map
+                // insertion or hash-table iteration order.
+                let mut entries: Vec<(&str, &serde_json::Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_unstable_by_key(|(k, _)| *k);
+                out.push(b'{');
+                for (index, (key, val)) in entries.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    if let Err(error) = serde_json::to_writer(&mut *out, key) {
+                        unreachable!("a JSON object key always encodes: {error}");
+                    }
+                    out.push(b':');
+                    write_value(val, out);
+                }
+                out.push(b'}');
+            }
+        }
+    }
+
+    let json = encode_field(value);
+    let mut bytes = Vec::new();
+    write_value(&json, &mut bytes);
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The option path `key` under `path`.
@@ -108,6 +177,20 @@ pub fn changes<T: Reload>(previous: Option<&T>, next: &T) -> Vec<Change> {
     let mut changes = Vec::new();
     T::reload(previous, next, "", &mut changes);
     changes
+}
+
+/// Every option of `value` whose declared reload effect at start (`previous == None`) is
+/// [`Effect::Epoch`], keyed by its full configuration path.
+pub fn epoch_fields<T: Reload>(value: &T) -> EpochFields {
+    let mut fields = EpochFields::new();
+    value.epoch_fields("", &mut fields);
+    fields
+}
+
+/// Deterministic SHA-256 digest of every option of `value` whose declared reload effect at start
+/// (`previous == None`) is [`Effect::Epoch`].
+pub fn epoch_identity<T: Reload>(value: &T) -> String {
+    canonical_sha256(&epoch_fields(value))
 }
 
 /// The effects one change executes once merged: what each process of the deployment does.
@@ -312,5 +395,38 @@ mod tests {
         stepped.take(&target, Effect::Step);
         assert_eq!(stepped.limits, target.limits);
         assert_eq!(stepped.kernel, base.kernel);
+    }
+
+    /// `epoch_fields` and `epoch_identity` derive strictly from the `#[reload(...)]` declarations:
+    /// `epoch` and start-`Epoch` `by = ...` fields enter the identity while `step`, `generation`,
+    /// and `daemon` fields do not.
+    #[test]
+    fn epoch_identity_derives_directly_from_reload_attributes() {
+        let base = Config {
+            limits: Limits {
+                chunk: 8192,
+                budget: 16,
+            },
+            kernel: "flash".to_owned(),
+            level: "info".to_owned(),
+            layout: 1,
+        };
+        let fields = epoch_fields(&base);
+        let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["layout", "limits.budget"]);
+
+        let mut non_epoch = base.clone();
+        non_epoch.limits.chunk = 4096;
+        non_epoch.kernel = "trtllm".to_owned();
+        non_epoch.level = "debug".to_owned();
+        assert_eq!(epoch_identity(&base), epoch_identity(&non_epoch));
+
+        let mut layout_changed = base.clone();
+        layout_changed.layout = 2;
+        assert_ne!(epoch_identity(&base), epoch_identity(&layout_changed));
+
+        let mut budget_changed = base.clone();
+        budget_changed.limits.budget = 32;
+        assert_ne!(epoch_identity(&base), epoch_identity(&budget_changed));
     }
 }

@@ -735,9 +735,8 @@ mod tests {
             assert_eq!(
                 crate::config::engine_config(&set(*change))
                     .expect("the configuration resolves")
-                    .build_part()
-                    .identity(),
-                base.engine.build_part().identity(),
+                    .build_identity(),
+                base.engine.build_identity(),
                 "{what} is not a build-config value"
             );
         }
@@ -745,9 +744,8 @@ mod tests {
             assert_ne!(
                 crate::config::engine_config(&set(*change))
                     .expect("the configuration resolves")
-                    .build_part()
-                    .identity(),
-                base.engine.build_part().identity(),
+                    .build_identity(),
+                base.engine.build_identity(),
                 "{what} builds the engine"
             );
         }

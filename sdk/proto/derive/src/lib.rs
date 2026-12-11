@@ -152,6 +152,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
     let mut compared = Vec::new();
     let mut taken = Vec::new();
+    let mut epoch_collected = Vec::new();
     for field in &fields.named {
         let Some(ident) = field.ident.as_ref() else {
             return Err(Error::new_spanned(
@@ -179,6 +180,14 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                         self.#ident.clone_from(&next.#ident);
                     }
                 });
+                if effect == "Epoch" {
+                    epoch_collected.push(quote! {
+                        fields.insert(
+                            ::proto::reload::join(path, #key),
+                            ::proto::reload::encode_field(&self.#ident),
+                        );
+                    });
+                }
             }
             Declared::By(function) => {
                 compared.push(quote! {
@@ -197,6 +206,16 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                         self.#ident.clone_from(&next.#ident);
                     }
                 });
+                epoch_collected.push(quote! {
+                    if #function(::core::option::Option::None, &self.#ident)
+                        == ::proto::reload::Effect::Epoch
+                    {
+                        fields.insert(
+                            ::proto::reload::join(path, #key),
+                            ::proto::reload::encode_field(&self.#ident),
+                        );
+                    }
+                });
             }
             Declared::Fields => {
                 compared.push(quote! {
@@ -209,6 +228,13 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 });
                 taken.push(quote! {
                     ::proto::reload::Reload::take(&mut self.#ident, &next.#ident, effect);
+                });
+                epoch_collected.push(quote! {
+                    ::proto::reload::Reload::epoch_fields(
+                        &self.#ident,
+                        &::proto::reload::join(path, #key),
+                        fields,
+                    );
                 });
             }
             Declared::Flatten => {
@@ -223,10 +249,18 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 taken.push(quote! {
                     ::proto::reload::Reload::take(&mut self.#ident, &next.#ident, effect);
                 });
+                epoch_collected.push(quote! {
+                    ::proto::reload::Reload::epoch_fields(&self.#ident, path, fields);
+                });
             }
         }
     }
 
+    let epoch_body = if epoch_collected.is_empty() {
+        quote! { let _ = (path, fields); }
+    } else {
+        quote! { #(#epoch_collected)* }
+    };
     let (implemented, arguments, clauses) = input.generics.split_for_impl();
     Ok(quote! {
         impl #implemented ::proto::reload::Reload for #name #arguments #clauses {
@@ -241,6 +275,10 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 
             fn take(&mut self, next: &Self, effect: ::proto::reload::Effect) {
                 #(#taken)*
+            }
+
+            fn epoch_fields(&self, path: &str, fields: &mut ::proto::reload::EpochFields) {
+                #epoch_body
             }
         }
     })

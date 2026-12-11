@@ -2467,14 +2467,16 @@ impl Deployment {
             .is_none_or(|number| self.pool.retired(number))
     }
 
-    /// Commits the update of an epoch on trial ([`BufferPool::commit_update_budgeted`]).
-    pub(super) fn commit_update(&mut self, deployment: &str, epoch: u64) {
-        if self.watch.watching() {
-            self.pool.commit_update(epoch);
-        } else {
-            self.pool.commit_update_budgeted(epoch, 0);
-        }
+    /// Commits the update of an epoch on trial ([`BufferPool::commit_update`]).
+    ///
+    /// Runs synchronously over `trial_keys` (`O(|trial_keys|)`, `O(1)` when no trial entries
+    /// exist) and delivers emitted outputs before returning, upholding the atomic publish barrier
+    /// so any subsequent `Lane::Hot` `Request::Pin` from another epoch immediately observes the
+    /// newly published entries without racing background maintenance slices.
+    pub(super) fn commit_update(&mut self, deployment: &str, epoch: u64) -> Vec<Notice> {
+        self.pool.commit_update(epoch);
         self.watch.acted(deployment, || Input::Publish(epoch));
+        self.deliver(deployment)
     }
 
     /// Rolls back the update of an epoch on trial ([`BufferPool::roll_back_budgeted`]).
