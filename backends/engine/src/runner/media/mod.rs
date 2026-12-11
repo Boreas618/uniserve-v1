@@ -267,9 +267,7 @@ impl MediaRunner {
         function: &str,
         row: &MediaRow,
     ) -> Result<crate::batch::CallOutput> {
-        let Some((media, computing)) = self.turn(function, row)? else {
-            return Ok(passed());
-        };
+        let (media, computing) = self.turn(function, row)?;
         self.compute_round(function, row, &media)?;
         if self.slots.take_ahead(row.slot, row.call) {
             return self.ended(row, &computing);
@@ -367,7 +365,7 @@ impl MediaRunner {
         Ok(())
     }
 
-    fn turn(&mut self, function: &str, row: &MediaRow) -> Result<Option<(Arc<Media>, Vec<usize>)>> {
+    fn turn(&mut self, function: &str, row: &MediaRow) -> Result<(Arc<Media>, Vec<usize>)> {
         self.slots.keep_conditions(row);
         let media = row.record.clone().ok_or_else(|| {
             Error::Invalid(format!(
@@ -375,8 +373,15 @@ impl MediaRunner {
                 row.request.0
             ))
         })?;
+        // A block placed on other ranks of this worker group still has a placement entry here
+        // (and non-computing ranks skip after buffer exchange in `call`). No placement entry means
+        // no rank in the worker group runs `function` at all, so refuse explicitly rather than
+        // returning a silent zero-work pass.
         if !self.topology.has_placement(function) {
-            return Ok(None);
+            return Err(Error::Unsupported(format!(
+                "function `{function}` is not placed in this worker group (request {})",
+                row.request.0
+            )));
         }
         let deals = self.topology.deals();
         let unit = {
@@ -403,7 +408,7 @@ impl MediaRunner {
             }
         }
         self.slots.note_writes(function, row, &computing);
-        Ok(Some((media, computing)))
+        Ok((media, computing))
     }
 
     fn encode_finished(
@@ -474,9 +479,7 @@ impl MediaRunner {
         }
         self.flight.ensure_lander()?;
 
-        let (media, _) = self.turn(function, row)?.ok_or(Error::Invariant(
-            "a call the rank computes takes its turn on it".into(),
-        ))?;
+        let (media, _) = self.turn(function, row)?;
         let pages = {
             let cache = lock(&self.cache);
             live_pages(&cache, self.slots.contexts(), row.slot)?
@@ -678,8 +681,13 @@ impl Runner for MediaRunner {
             )));
         }
         let function = batch.function.as_ref();
+        if !batch.media.is_empty() && !self.topology.has_placement(function) {
+            return Err(Error::Unsupported(format!(
+                "batch {} calls `{function}`, which is not placed in this worker group",
+                batch.id.0
+            )));
+        }
         let deals = self.topology.deals();
-        let has_placement = self.topology.has_placement(function);
         for row in &batch.media {
             // Retain condition containers carried on a request's first call before any
             // `ensure_held` / `decode_conditions` runs, matching `MediaRunner::turn`.
@@ -690,9 +698,6 @@ impl Runner for MediaRunner {
                     row.request.0
                 ))
             })?;
-            if !has_placement {
-                continue;
-            }
             let plan = {
                 let progress = self.slots.ensure_progress(&self.model, deals, row, media)?;
                 self.topology.row_preparation(function, row, progress)?

@@ -627,25 +627,17 @@ A route that names two replicas migrates the request's KV via `KvConnector`:
 
 ## Deployment layout
 
-The `worker_groups` option is the deployment layout: one `[[worker_groups]]` table per group, placing it on devices and hosts, and one `[worker_groups.blocks.<name>]` table per block it runs (under `[package.metadata.hlse]`). For example, FastH3 on eight GPUs of one host, two Ulysses4 denoiser copies, each with its own TP4 text encoder:
+The `worker_groups` option is the deployment layout: one `[[worker_groups]]` table per group, placing it on devices and hosts, and one `[worker_groups.blocks.<name>]` table per block it runs (under `[package.metadata.hlse]`). For example, FastH3 on eight GPUs of one host, two copies each running a TP4 text encoder, Ulysses4 denoiser, and temporal-unit decoders inside one worker group:
 
 ```toml
 [[worker_groups]]
-id = "text"
+id = "model"
 copies = 2
 ranks = ["cuda:0-7"]
 queue_depth = 6
-mem_fraction_static = 0.26
 
 [worker_groups.blocks.text_encoder]
 tensor_parallel_size = 4
-
-[[worker_groups]]
-id = "flow"
-copies = 2
-ranks = ["cuda:0-7"]
-queue_depth = 6
-mem_fraction_static = 0.73
 
 [worker_groups.blocks.transformer]
 sequence_parallel = { kind = "ulysses", ulysses_degree = 4, projection = "exchange" }
@@ -657,7 +649,7 @@ distribution = "temporal_units"
 distribution = "temporal_units"
 ```
 
-The blocks a group may state are those the served model declares (`hlse::model::Model::blocks`): a text model declares the one block `model`; MiniMax-H3 declares `text_encoder`, a denoiser per network the checkpoint presents (`transformer`, and `transformer_ref` of a reference release), `video_decoder` and `audio_decoder`. Startup refuses a block the model does not declare, a split along an axis the block does not admit, and a layout in which no group serving requests runs a block that computes one of the model's functions. The collective groups of each block's axes are formed at startup ([Parallelism](architecture.md#parallelism)).
+The blocks a group may state are those the served model declares (`hlse::model::Model::blocks`): a text model declares the one block `model`; MiniMax-H3 declares `text_encoder`, a denoiser per network the checkpoint presents (`transformer`, and `transformer_ref` of a reference release), `video_decoder` and `audio_decoder`. Startup refuses a block the model does not declare, a split along an axis the block does not admit, and a layout in which any group serving requests omits a block needed to compute one of the model's functions (blocks may still be placed on disjoint ranks within the same worker group). The collective groups of each block's axes are formed at startup ([Parallelism](architecture.md#parallelism)).
 
 A `[[worker_groups]]` table takes:
 
