@@ -112,8 +112,8 @@ use std::time::Duration;
 
 use ::storage::client::Client;
 use ::storage::protocol::{
-    Allocation, Event, FabricHandle, Link, LinkEnd, LinkShare, Move, Priority, Registration,
-    Request, Response, Role, Rounds, StorageTag, TaskFailure, TaskStatus,
+    Allocation, Event, FabricHandle, Link, LinkEnd, LinkShare, Priority, Registration, Request,
+    Response, Role, Rounds, Span, StorageTag, TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
 use platform::{DeviceId, PhysicalAllocation};
@@ -125,7 +125,7 @@ use devices::Gpus;
 use network::{Exposure, Inbound, Leases, Network};
 use staging::Staging;
 use storage::{Fabric, Held, Mapping};
-use threads::{CopyThreads, End, Piece, Policy, Runner, Sources, ThreadKey};
+use threads::{CopyThreads, End, Policy, Runner, Sources, ThreadKey};
 pub use transport::RemoteHardware;
 
 /// Lazily initialized cell that caches only a successful [`Ok`] value and allows subsequent
@@ -1578,7 +1578,7 @@ impl TransferServer {
         &mut self,
         task: u64,
         priority: Priority,
-        moves: &[Move],
+        moves: &[Span<Allocation>],
         rounds: &Rounds,
         pre_copy: Vec<LinkShare>,
     ) {
@@ -1632,8 +1632,8 @@ impl TransferServer {
                     Ok(())
                 }),
                 _ => self
-                    .piece(task, copy, &mut imports, &mut holds)
-                    .map(|(thread, piece)| pieces.push((thread, Piece { round, ..piece }))),
+                    .piece(copy, &mut imports, &mut holds)
+                    .map(|(thread, span)| pieces.push((thread, round, span))),
             };
             if let Err(message) = taken {
                 let failure = TaskFailure::Copy;
@@ -2135,16 +2135,15 @@ impl TransferServer {
         Ok(hold)
     }
 
-    /// The copy thread and the piece of one move between allocations of this host
+    /// The copy thread and the span of one move between allocations of this host
     /// and of the fabric; `imports` holds the task's imports of other
     /// hosts' allocations, and `holds` its holds on the GPUs.
     fn piece(
         &self,
-        task: u64,
-        copy: &Move,
+        copy: &Span<Allocation>,
         imports: &mut Imports,
         holds: &mut TaskHolds,
-    ) -> Result<(ThreadKey, Piece), String> {
+    ) -> Result<(ThreadKey, Span<End>), String> {
         let source = self.side(&copy.source)?;
         let destination = self.side(&copy.destination)?;
         let link = Link {
@@ -2157,19 +2156,11 @@ impl TransferServer {
             .into_iter()
             .any(|side| matches!(side, Side::Fabric { .. }))
             .then_some(calibration::RemotePath::Fabric);
-        let piece = Piece {
-            task,
-            source: self.end(&source, runner, imports, holds)?,
-            source_offset: copy.source_offset,
-            destination: self.end(&destination, runner, imports, holds)?,
-            destination_offset: copy.destination_offset,
-            bytes: copy.bytes,
-            rows: copy.rows,
-            source_pitch: copy.source_pitch,
-            destination_pitch: copy.destination_pitch,
-            round: 0,
-        };
-        Ok((ThreadKey { link, runner, path }, piece))
+        let span = copy.with_ends(
+            self.end(&source, runner, imports, holds)?,
+            self.end(&destination, runner, imports, holds)?,
+        );
+        Ok((ThreadKey { link, runner, path }, span))
     }
 
     /// A piece's end on `runner`, holding the GPU whose context reaches it:

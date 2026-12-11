@@ -7,7 +7,7 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use ::storage::protocol::{LinkEnd, Registration};
+use ::storage::protocol::{LinkEnd, Registration, Span};
 use ::storage::settings::Transports;
 use hlse::kv::Transport as TransportKind;
 use serde::{Deserialize, Serialize};
@@ -69,50 +69,10 @@ pub(crate) enum MemoryKind {
     Device,
 }
 
-/// A transport-agnostic 2D row-strided RDMA READ between a local and remote registration.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RowTransfer {
-    pub(crate) local_offset: u64,
-    pub(crate) local_pitch: u64,
-    pub(crate) remote_offset: u64,
-    pub(crate) remote_pitch: u64,
-    pub(crate) row_bytes: u64,
-    pub(crate) rows: u64,
-}
-
-impl RowTransfer {
-    /// A single contiguous RDMA READ of `len` bytes from offset 0 into offset 0.
-    pub(crate) const fn contiguous_read(len: usize) -> Self {
-        Self {
-            local_offset: 0,
-            local_pitch: 0,
-            remote_offset: 0,
-            remote_pitch: 0,
-            row_bytes: len as u64,
-            rows: 1,
-        }
-    }
-
-    /// Folds a 2D transfer whose rows are strictly contiguous on both sides
-    /// (`rows > 1 && local_pitch == row_bytes && remote_pitch == row_bytes`) into a single
-    /// contiguous row when `rows * row_bytes` does not overflow.
-    pub(crate) fn folded_rows(self) -> (u64, u64) {
-        if self.rows > 1
-            && self.row_bytes > 0
-            && self.local_pitch == self.row_bytes
-            && self.remote_pitch == self.row_bytes
-            && let Some(total) = self.rows.checked_mul(self.row_bytes)
-        {
-            return (1, total);
-        }
-        (self.rows, self.row_bytes)
-    }
-
-    /// Number of RDMA descriptors this transfer produces after folding contiguous 2D rows.
-    pub(crate) fn descriptor_count(self) -> usize {
-        let (rows, _) = self.folded_rows();
-        usize::try_from(rows).unwrap_or(usize::MAX)
-    }
+/// Number of RDMA descriptors `span` produces after folding contiguous 2D rows.
+pub(crate) fn descriptor_count<S, D>(span: &Span<S, D>) -> usize {
+    let (rows, _) = span.folded_rows();
+    usize::try_from(rows).unwrap_or(usize::MAX)
 }
 
 /// Associated-type contract implemented by every RDMA transfer transport (NIXL and Mooncake
@@ -160,21 +120,19 @@ pub(crate) trait Transport: Send + Sync + 'static {
     /// can be combined into a single batched RDMA transfer.
     fn same_target(a: &Self::Endpoint, b: &Self::Endpoint) -> bool;
 
-    /// Posts a 2D row-strided RDMA READ between `local` and `remote`.
-    fn post_rows(
+    /// Posts a 2D row-strided RDMA READ from a remote source endpoint into a local destination.
+    fn post_read(
         &self,
-        local: Self::Region,
-        remote: &Self::Endpoint,
-        transfer: RowTransfer,
+        span: Span<&Self::Endpoint, Self::Region>,
     ) -> Result<Self::Transfer, Error> {
-        self.post_batch(&[(local, remote, transfer)])
+        self.post_reads(&[span])
     }
 
-    /// Posts a batch of 2D row-strided RDMA READs sharing compatible remote endpoints
+    /// Posts a batch of 2D row-strided RDMA READs sharing compatible remote source endpoints
     /// ([`Self::same_target`]), coalescing adjacent contiguous descriptors.
-    fn post_batch(
+    fn post_reads(
         &self,
-        items: &[(Self::Region, &Self::Endpoint, RowTransfer)],
+        items: &[Span<&Self::Endpoint, Self::Region>],
     ) -> Result<Self::Transfer, Error>;
 
     /// Waits until `transfer` completes, from `expected` on, bounded by `timeout`.
@@ -273,17 +231,17 @@ impl Transport for nixl::Agent {
         a.peer == b.peer && a.region.segment == b.region.segment
     }
 
-    fn post_batch(
+    fn post_reads(
         &self,
-        items: &[(Self::Region, &Self::Endpoint, RowTransfer)],
+        items: &[Span<&Self::Endpoint, Self::Region>],
     ) -> Result<Self::Transfer, Error> {
-        let Some((_, first_remote, _)) = items.first() else {
+        let Some(first) = items.first() else {
             return Err(Error::NixlArgument(
                 "a batched NIXL transfer has at least one item".to_owned(),
             ));
         };
         let copies = build_nixl_batch_descs(items)?;
-        self.read(&first_remote.peer, &copies)
+        self.read(&first.source.peer, &copies)
     }
 
     fn wait(
@@ -371,17 +329,17 @@ impl Transport for mooncake::Engine {
         a.segment == b.segment
     }
 
-    fn post_batch(
+    fn post_reads(
         &self,
-        items: &[(Self::Region, &Self::Endpoint, RowTransfer)],
+        items: &[Span<&Self::Endpoint, Self::Region>],
     ) -> Result<Self::Transfer, Error> {
-        let Some((_, first_remote, _)) = items.first() else {
+        let Some(first) = items.first() else {
             return Err(Error::TransferEngineArgument(
                 "a batched Transfer Engine transfer has at least one item".to_owned(),
             ));
         };
         let copies = build_mooncake_batch_descs(items)?;
-        self.read(first_remote.segment, &copies)
+        self.read(first.source.segment, &copies)
     }
 
     fn wait(
@@ -545,8 +503,16 @@ impl<T: Transport> LoopbackPair<T> {
         destination: T::Region,
         len: usize,
     ) -> Result<T::Transfer, Error> {
-        self.reader
-            .post_rows(destination, source, RowTransfer::contiguous_read(len))
+        self.reader.post_read(Span {
+            source,
+            source_offset: 0,
+            destination,
+            destination_offset: 0,
+            bytes: len as u64,
+            rows: 1,
+            source_pitch: 0,
+            destination_pitch: 0,
+        })
     }
 }
 
@@ -627,48 +593,49 @@ impl RemoteTarget {
         }
     }
 
-    /// Posts a batch of 2D row-strided RDMA READs sharing compatible targets.
-    pub(super) fn post_batch(
+    /// Posts a batch of 2D row-strided RDMA READs sharing compatible remote source targets.
+    pub(super) fn post_reads(
         &self,
         network: &Network,
         endpoint: &str,
-        items: &[(RegionHandle, &RemoteTarget, RowTransfer)],
+        items: &[Span<&RemoteTarget, RegionHandle>],
     ) -> Result<ActiveTransfer, String> {
         match self {
             Self::Nixl(_) => {
                 let mut typed = Vec::with_capacity(items.len());
-                for &(local, remote, transfer) in items {
-                    let (RegionHandle::Nixl(local_region), Self::Nixl(remote_ep)) = (local, remote)
+                for item in items {
+                    let (Self::Nixl(remote_ep), RegionHandle::Nixl(local_region)) =
+                        (item.source, item.destination)
                     else {
                         return Err(format!(
                             "transport mismatch posting a READ from {endpoint}: batched targets \
                              belong to different transports"
                         ));
                     };
-                    typed.push((local_region, remote_ep, transfer));
+                    typed.push(item.with_ends(remote_ep, local_region));
                 }
                 network
                     .agent()?
-                    .post_batch(&typed)
+                    .post_reads(&typed)
                     .map(ActiveTransfer::Nixl)
                     .map_err(|error| format!("posting a READ from {endpoint}: {error}"))
             }
             Self::Mooncake(_) => {
                 let mut typed = Vec::with_capacity(items.len());
-                for &(local, remote, transfer) in items {
-                    let (RegionHandle::Mooncake(local_addr), Self::Mooncake(remote_ep)) =
-                        (local, remote)
+                for item in items {
+                    let (Self::Mooncake(remote_ep), RegionHandle::Mooncake(local_addr)) =
+                        (item.source, item.destination)
                     else {
                         return Err(format!(
                             "transport mismatch posting a READ from {endpoint}: batched targets \
                              belong to different transports"
                         ));
                     };
-                    typed.push((local_addr, remote_ep, transfer));
+                    typed.push(item.with_ends(remote_ep, local_addr));
                 }
                 network
                     .engine()?
-                    .post_batch(&typed)
+                    .post_reads(&typed)
                     .map(ActiveTransfer::Mooncake)
                     .map_err(|error| format!("posting a READ from {endpoint}: {error}"))
             }
@@ -708,64 +675,66 @@ fn nixl_segment(kind: MemoryKind) -> nixl::Segment {
     }
 }
 
-/// Expands a batch of NIXL 2D transfers into coalesced [`nixl::CopyDesc`] descriptors, folding
+/// Expands a batch of NIXL 2D READ spans into coalesced [`nixl::CopyDesc`] descriptors, folding
 /// contiguous 2D rows and merging adjacent contiguous spans sharing the same registered keys.
 fn build_nixl_batch_descs(
-    items: &[(nixl::Region, &NixlEndpoint, RowTransfer)],
+    items: &[Span<&NixlEndpoint, nixl::Region>],
 ) -> Result<Vec<nixl::CopyDesc>, Error> {
-    let Some(&(first_local, first_remote, _)) = items.first() else {
+    let Some(first) = items.first() else {
         return Err(Error::NixlArgument(
             "a batched NIXL transfer has at least one item".to_owned(),
         ));
     };
     let mut copies: Vec<nixl::CopyDesc> = Vec::with_capacity(items.len());
 
-    for &(local, remote, transfer) in items {
-        if remote.peer != first_remote.peer {
+    for item in items {
+        if item.source.peer != first.source.peer {
             return Err(Error::NixlArgument(
                 "all items in a batched NIXL transfer target one peer".to_owned(),
             ));
         }
-        if local.segment != first_local.segment
-            || remote.region.segment != first_remote.region.segment
+        if item.destination.segment != first.destination.segment
+            || item.source.region.segment != first.source.region.segment
         {
             return Err(Error::NixlArgument(
                 "all items in a batched NIXL transfer share one memory kind per side".to_owned(),
             ));
         }
 
-        let (rows, row_bytes) = transfer.folded_rows();
+        let (rows, row_bytes) = item.folded_rows();
         let len = usize::try_from(row_bytes)
             .map_err(|_| Error::NixlArgument("a chunk exceeds the address space".to_owned()))?;
-        let local_base = local
+        let local_base = item
+            .destination
             .address
-            .checked_add(transfer.local_offset)
+            .checked_add(item.destination_offset)
             .ok_or_else(|| Error::NixlArgument("a chunk's local offset overflows".to_owned()))?;
-        let remote_base = remote
+        let remote_base = item
+            .source
             .region
             .address
-            .checked_add(transfer.remote_offset)
+            .checked_add(item.source_offset)
             .ok_or_else(|| Error::NixlArgument("a chunk's remote offset overflows".to_owned()))?;
 
         for row in 0..rows {
             let local_step = row
-                .checked_mul(transfer.local_pitch)
+                .checked_mul(item.destination_pitch)
                 .and_then(|step| local_base.checked_add(step))
                 .ok_or_else(|| Error::NixlArgument("a chunk's local row overflows".to_owned()))?;
             let remote_step = row
-                .checked_mul(transfer.remote_pitch)
+                .checked_mul(item.source_pitch)
                 .and_then(|step| remote_base.checked_add(step))
                 .ok_or_else(|| Error::NixlArgument("a chunk's remote row overflows".to_owned()))?;
 
             let local_row = nixl::Region {
                 address: local_step,
                 len,
-                ..local
+                ..item.destination
             };
             let remote_row = nixl::Region {
                 address: remote_step,
                 len,
-                ..remote.region
+                ..item.source.region
             };
             let desc = nixl::CopyDesc {
                 source: remote_row,
@@ -799,44 +768,48 @@ fn push_coalesced_nixl_desc(copies: &mut Vec<nixl::CopyDesc>, desc: nixl::CopyDe
     copies.push(desc);
 }
 
-/// Expands a batch of Mooncake Transfer Engine 2D transfers into coalesced [`mooncake::CopyDesc`]
+/// Expands a batch of Mooncake Transfer Engine 2D READ spans into coalesced [`mooncake::CopyDesc`]
 /// descriptors, folding contiguous 2D rows and merging adjacent contiguous spans.
 fn build_mooncake_batch_descs(
-    items: &[(u64, &MooncakeEndpoint, RowTransfer)],
+    items: &[Span<&MooncakeEndpoint, u64>],
 ) -> Result<Vec<mooncake::CopyDesc>, Error> {
-    let Some(&(_, first_remote, _)) = items.first() else {
+    let Some(first) = items.first() else {
         return Err(Error::TransferEngineArgument(
             "a batched Transfer Engine transfer has at least one item".to_owned(),
         ));
     };
     let mut copies: Vec<mooncake::CopyDesc> = Vec::with_capacity(items.len());
 
-    for &(local, remote, transfer) in items {
-        if remote.segment != first_remote.segment {
+    for item in items {
+        if item.source.segment != first.source.segment {
             return Err(Error::TransferEngineArgument(
                 "all items in a batched Transfer Engine transfer target one segment".to_owned(),
             ));
         }
-        let (rows, row_bytes) = transfer.folded_rows();
-        let local_base = local.checked_add(transfer.local_offset).ok_or_else(|| {
-            Error::TransferEngineArgument("a chunk's local offset overflows".to_owned())
-        })?;
-        let remote_base = remote
+        let (rows, row_bytes) = item.folded_rows();
+        let local_base = item
+            .destination
+            .checked_add(item.destination_offset)
+            .ok_or_else(|| {
+                Error::TransferEngineArgument("a chunk's local offset overflows".to_owned())
+            })?;
+        let remote_base = item
+            .source
             .address
-            .checked_add(transfer.remote_offset)
+            .checked_add(item.source_offset)
             .ok_or_else(|| {
                 Error::TransferEngineArgument("a chunk's remote offset overflows".to_owned())
             })?;
 
         for row in 0..rows {
             let local_step = row
-                .checked_mul(transfer.local_pitch)
+                .checked_mul(item.destination_pitch)
                 .and_then(|step| local_base.checked_add(step))
                 .ok_or_else(|| {
                     Error::TransferEngineArgument("a chunk's local row overflows".to_owned())
                 })?;
             let remote_step = row
-                .checked_mul(transfer.remote_pitch)
+                .checked_mul(item.source_pitch)
                 .and_then(|step| remote_base.checked_add(step))
                 .ok_or_else(|| {
                     Error::TransferEngineArgument("a chunk's remote row overflows".to_owned())
@@ -918,54 +891,46 @@ mod tests {
         // Piece 2: non-contiguous gap -> stays separate in the same batch.
         // Piece 3: different remote key -> stays separate in the same batch.
         let items = [
-            (
-                local,
-                &remote_a,
-                RowTransfer {
-                    local_offset: 0,
-                    local_pitch: 4096,
-                    remote_offset: 0,
-                    remote_pitch: 4096,
-                    row_bytes: 4096,
-                    rows: 4,
-                },
-            ),
-            (
-                local,
-                &remote_a,
-                RowTransfer {
-                    local_offset: 16_384,
-                    local_pitch: 0,
-                    remote_offset: 16_384,
-                    remote_pitch: 0,
-                    row_bytes: 8192,
-                    rows: 1,
-                },
-            ),
-            (
-                local,
-                &remote_a,
-                RowTransfer {
-                    local_offset: 32_768,
-                    local_pitch: 0,
-                    remote_offset: 65_536,
-                    remote_pitch: 0,
-                    row_bytes: 4096,
-                    rows: 1,
-                },
-            ),
-            (
-                local,
-                &remote_b,
-                RowTransfer {
-                    local_offset: 36_864,
-                    local_pitch: 0,
-                    remote_offset: 69_632,
-                    remote_pitch: 0,
-                    row_bytes: 4096,
-                    rows: 1,
-                },
-            ),
+            Span {
+                source: &remote_a,
+                source_offset: 0,
+                destination: local,
+                destination_offset: 0,
+                bytes: 4096,
+                rows: 4,
+                source_pitch: 4096,
+                destination_pitch: 4096,
+            },
+            Span {
+                source: &remote_a,
+                source_offset: 16_384,
+                destination: local,
+                destination_offset: 16_384,
+                bytes: 8192,
+                rows: 1,
+                source_pitch: 0,
+                destination_pitch: 0,
+            },
+            Span {
+                source: &remote_a,
+                source_offset: 65_536,
+                destination: local,
+                destination_offset: 32_768,
+                bytes: 4096,
+                rows: 1,
+                source_pitch: 0,
+                destination_pitch: 0,
+            },
+            Span {
+                source: &remote_b,
+                source_offset: 69_632,
+                destination: local,
+                destination_offset: 36_864,
+                bytes: 4096,
+                rows: 1,
+                source_pitch: 0,
+                destination_pitch: 0,
+            },
         ];
 
         let descs = build_nixl_batch_descs(&items).unwrap();
@@ -984,7 +949,7 @@ mod tests {
             peer: "peer-1".to_owned(),
             region: remote_a.region,
         };
-        let bad_peer = [items[0], (local, &other_peer, items[1].2)];
+        let bad_peer = [items[0], items[1].with_ends(&other_peer, local)];
         assert!(build_nixl_batch_descs(&bad_peer).is_err());
     }
 
@@ -995,42 +960,36 @@ mod tests {
             address: 0x40_0000,
         };
         let items = [
-            (
-                0x30_0000,
-                &ep,
-                RowTransfer {
-                    local_offset: 0,
-                    local_pitch: 2048,
-                    remote_offset: 0,
-                    remote_pitch: 2048,
-                    row_bytes: 2048,
-                    rows: 3,
-                },
-            ),
-            (
-                0x30_0000,
-                &ep,
-                RowTransfer {
-                    local_offset: 6144,
-                    local_pitch: 0,
-                    remote_offset: 6144,
-                    remote_pitch: 0,
-                    row_bytes: 2048,
-                    rows: 1,
-                },
-            ),
-            (
-                0x30_0000,
-                &ep,
-                RowTransfer {
-                    local_offset: 16_384,
-                    local_pitch: 0,
-                    remote_offset: 16_384,
-                    remote_pitch: 0,
-                    row_bytes: 4096,
-                    rows: 1,
-                },
-            ),
+            Span {
+                source: &ep,
+                source_offset: 0,
+                destination: 0x30_0000,
+                destination_offset: 0,
+                bytes: 2048,
+                rows: 3,
+                source_pitch: 2048,
+                destination_pitch: 2048,
+            },
+            Span {
+                source: &ep,
+                source_offset: 6144,
+                destination: 0x30_0000,
+                destination_offset: 6144,
+                bytes: 2048,
+                rows: 1,
+                source_pitch: 0,
+                destination_pitch: 0,
+            },
+            Span {
+                source: &ep,
+                source_offset: 16_384,
+                destination: 0x30_0000,
+                destination_offset: 16_384,
+                bytes: 4096,
+                rows: 1,
+                source_pitch: 0,
+                destination_pitch: 0,
+            },
         ];
 
         let descs = build_mooncake_batch_descs(&items).unwrap();
