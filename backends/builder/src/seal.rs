@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::key::hex;
+use crate::{Error, Result};
 
 /// The record of a sealed tree, in the tree's directory.
 pub const MANIFEST: &str = ".sealed";
@@ -62,42 +63,6 @@ pub enum Trust<'a> {
     /// The tree was sealed under a key the reader does not hold and is trusted by configuration:
     /// its content must match its record, whatever key tagged it.
     Content,
-}
-
-/// Why a sealed artifact was refused.
-#[derive(Debug, thiserror::Error)]
-pub enum Refused {
-    /// The artifact, or its record, is not there.
-    #[error("{} is not sealed", .0.display())]
-    Unsealed(PathBuf),
-
-    /// The artifact is not what its record states, or the record is not a base process's.
-    #[error("{}: {reason}", path.display())]
-    Altered { path: PathBuf, reason: String },
-
-    /// A file of the artifact, its record or the key cannot be read or written.
-    #[error("{}: {source}", path.display())]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-}
-
-impl Refused {
-    fn io(path: &Path, source: io::Error) -> Self {
-        Self::Io {
-            path: path.to_owned(),
-            source,
-        }
-    }
-
-    fn altered(path: &Path, reason: impl Into<String>) -> Self {
-        Self::Altered {
-            path: path.to_owned(),
-            reason: reason.into(),
-        }
-    }
 }
 
 /// The directory of the user's cache directory that holds the user's sealing key, created
@@ -159,8 +124,8 @@ impl SealKey {
     /// # Errors
     ///
     /// As [`Self::in_directory`], or when the user's cache directory is not stated.
-    pub fn user() -> Result<Self, Refused> {
-        let directory = key_directory().map_err(|error| Refused::io(Path::new(KEYS), error))?;
+    pub fn user() -> Result<Self> {
+        let directory = key_directory().map_err(|error| Error::io(Path::new(KEYS), error))?;
         Self::read(&directory)
     }
 
@@ -171,15 +136,15 @@ impl SealKey {
     ///
     /// # Errors
     ///
-    /// [`Refused::Io`] when the directory or the key cannot be made or read;
-    /// [`Refused::Altered`] for a key file that is not 32 bytes.
-    pub fn in_directory(directory: &Path) -> Result<Self, Refused> {
-        private_directory(directory).map_err(|error| Refused::io(directory, error))?;
+    /// [`Error::Io`] when the directory or the key cannot be made or read;
+    /// [`Error::Altered`] for a key file that is not 32 bytes.
+    pub fn in_directory(directory: &Path) -> Result<Self> {
+        private_directory(directory).map_err(|error| Error::io(directory, error))?;
         Self::read(directory)
     }
 
     /// The key of the file `seal` in `directory`, made there when there is none.
-    fn read(directory: &Path) -> Result<Self, Refused> {
+    fn read(directory: &Path) -> Result<Self> {
         let path = directory.join(KEY);
         {
             let read = KEYS_READ
@@ -194,11 +159,11 @@ impl SealKey {
         // concurrent seal lookups/verifications never serialize on I/O.
         let key = match std::fs::read(&path) {
             Ok(bytes) => <[u8; 32]>::try_from(bytes.as_slice())
-                .map_err(|_| Refused::altered(&path, "the sealing key is not 32 bytes"))?,
+                .map_err(|_| Error::altered(&path, "the sealing key is not 32 bytes"))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let mut fresh = [0_u8; 32];
                 getrandom::fill(&mut fresh)
-                    .map_err(|error| Refused::io(&path, io::Error::other(error.to_string())))?;
+                    .map_err(|error| Error::io(&path, io::Error::other(error.to_string())))?;
                 // Written whole and synced under a globally unique staged name, then hard-linked
                 // into place: a link fails on a name that exists, so exactly one key is ever made,
                 // and a reader on another host finds it whole.
@@ -218,15 +183,14 @@ impl SealKey {
                     }
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                         let bytes =
-                            std::fs::read(&path).map_err(|error| Refused::io(&path, error))?;
-                        <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
-                            Refused::altered(&path, "the sealing key is not 32 bytes")
-                        })?
+                            std::fs::read(&path).map_err(|error| Error::io(&path, error))?;
+                        <[u8; 32]>::try_from(bytes.as_slice())
+                            .map_err(|_| Error::altered(&path, "the sealing key is not 32 bytes"))?
                     }
-                    Err(error) => return Err(Refused::io(&path, error)),
+                    Err(error) => return Err(Error::io(&path, error)),
                 }
             }
-            Err(error) => return Err(Refused::io(&path, error)),
+            Err(error) => return Err(Error::io(&path, error)),
         };
 
         let mut read = KEYS_READ
@@ -324,20 +288,20 @@ fn file_body(context: &str, digest: &str) -> String {
 /// # Errors
 ///
 /// When the key, the file or its record cannot be written.
-pub fn write_file(path: &Path, bytes: &[u8], context: &str) -> Result<(), Refused> {
+pub fn write_file(path: &Path, bytes: &[u8], context: &str) -> Result<()> {
     let digest = hex(&Sha256::digest(bytes));
     let body = file_body(context, &digest);
     let record = format!("{body}tag {}\n", SealKey::user()?.tag(&body));
 
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| Refused::io(parent, error))?;
+        std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
     }
     write_whole(path, bytes)?;
     write_whole(&record_path(path), record.as_bytes())
 }
 
 /// Writes `bytes` to `path` whole, read-only, fsynced, and renamed into place over what was there.
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), Refused> {
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.part", unique_tag()));
     let staged = path.with_file_name(name);
@@ -354,7 +318,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), Refused> {
         });
     if let Err(error) = written {
         let _ = std::fs::remove_file(&staged);
-        return Err(Refused::io(path, error));
+        return Err(Error::io(path, error));
     }
     Ok(())
 }
@@ -365,43 +329,43 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), Refused> {
 ///
 /// # Errors
 ///
-/// [`Refused::Unsealed`] when the file or its record is not there; [`Refused::Altered`] when the
+/// [`Error::Unsealed`] when the file or its record is not there; [`Error::Altered`] when the
 /// content, the context or the tag is not the record's.
-pub fn open_file(path: &Path, context: &str) -> Result<File, Refused> {
+pub fn open_file(path: &Path, context: &str) -> Result<File> {
     let mut file = match open_regular(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(Refused::Unsealed(path.to_owned()));
+            return Err(Error::Unsealed(path.to_owned()));
         }
-        Err(error) => return Err(Refused::io(path, error)),
+        Err(error) => return Err(Error::io(path, error)),
     };
     let record = match std::fs::read_to_string(record_path(path)) {
         Ok(record) => record,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(Refused::Unsealed(path.to_owned()));
+            return Err(Error::Unsealed(path.to_owned()));
         }
-        Err(error) => return Err(Refused::io(path, error)),
+        Err(error) => return Err(Error::io(path, error)),
     };
 
-    let digest = digest_reader(&mut file).map_err(|error| Refused::io(path, error))?;
+    let digest = digest_reader(&mut file).map_err(|error| Error::io(path, error))?;
     let body = file_body(context, &digest);
     let stated = record
         .strip_prefix(&body)
         .and_then(|rest| rest.strip_prefix("tag "))
         .map(str::trim_end)
         .ok_or_else(|| {
-            Refused::altered(
+            Error::altered(
                 path,
                 format!("its content or name is not the one sealed as {context}"),
             )
         })?;
     if !equal(stated.as_bytes(), SealKey::user()?.tag(&body).as_bytes()) {
-        return Err(Refused::altered(
+        return Err(Error::altered(
             path,
             "its record was not sealed by this user's base",
         ));
     }
-    io::Seek::seek(&mut file, io::SeekFrom::Start(0)).map_err(|error| Refused::io(path, error))?;
+    io::Seek::seek(&mut file, io::SeekFrom::Start(0)).map_err(|error| Error::io(path, error))?;
     Ok(file)
 }
 
@@ -410,11 +374,11 @@ pub fn open_file(path: &Path, context: &str) -> Result<File, Refused> {
 /// # Errors
 ///
 /// As [`open_file`].
-pub fn read_file(path: &Path, context: &str) -> Result<Vec<u8>, Refused> {
+pub fn read_file(path: &Path, context: &str) -> Result<Vec<u8>> {
     let mut file = open_file(path, context)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
-        .map_err(|error| Refused::io(path, error))?;
+        .map_err(|error| Error::io(path, error))?;
     Ok(bytes)
 }
 
@@ -453,9 +417,9 @@ impl Manifest {
 ///
 /// # Errors
 ///
-/// [`Refused::Altered`] for a symbolic link, a named pipe, a socket, a device or a hard link;
-/// [`Refused::Io`] when a file cannot be read or the manifest written.
-pub fn seal_tree(directory: &Path, context: &str, key: &SealKey) -> Result<(), Refused> {
+/// [`Error::Altered`] for a symbolic link, a named pipe, a socket, a device or a hard link;
+/// [`Error::Io`] when a file cannot be read or the manifest written.
+pub fn seal_tree(directory: &Path, context: &str, key: &SealKey) -> Result<()> {
     let files = digests(directory)?;
     let mut manifest = Manifest {
         format: FORMAT.to_owned(),
@@ -477,7 +441,7 @@ pub fn seal_tree(directory: &Path, context: &str, key: &SealKey) -> Result<(), R
         .mode(0o444)
         .open(&path)
         .and_then(|mut file| file.write_all(&text).and_then(|()| file.sync_all()))
-        .map_err(|error| Refused::io(&path, error))?;
+        .map_err(|error| Error::io(&path, error))?;
     read_only(directory)
 }
 
@@ -487,21 +451,21 @@ pub fn seal_tree(directory: &Path, context: &str, key: &SealKey) -> Result<(), R
 ///
 /// # Errors
 ///
-/// [`Refused::Unsealed`] for a tree without a manifest; [`Refused::Altered`] for a tree that is
+/// [`Error::Unsealed`] for a tree without a manifest; [`Error::Altered`] for a tree that is
 /// not what its manifest states, or a manifest not tagged under the key it is trusted by.
-pub fn verify_tree(directory: &Path, context: &str, trust: Trust<'_>) -> Result<(), Refused> {
+pub fn verify_tree(directory: &Path, context: &str, trust: Trust<'_>) -> Result<()> {
     let path = directory.join(MANIFEST);
     let text = match std::fs::read(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(Refused::Unsealed(directory.to_owned()));
+            return Err(Error::Unsealed(directory.to_owned()));
         }
-        Err(error) => return Err(Refused::io(&path, error)),
+        Err(error) => return Err(Error::io(&path, error)),
     };
     let manifest: Manifest = serde_json::from_slice(&text)
-        .map_err(|error| Refused::altered(&path, format!("the manifest does not read: {error}")))?;
+        .map_err(|error| Error::altered(&path, format!("the manifest does not read: {error}")))?;
     if manifest.format != FORMAT || manifest.context != context {
-        return Err(Refused::altered(
+        return Err(Error::altered(
             directory,
             format!("it is sealed as `{}`, not as `{context}`", manifest.context),
         ));
@@ -512,7 +476,7 @@ pub fn verify_tree(directory: &Path, context: &str, trust: Trust<'_>) -> Result<
             key.tag(&manifest.body()).as_bytes(),
         )
     {
-        return Err(Refused::altered(
+        return Err(Error::altered(
             directory,
             "its manifest was not sealed under the key it is trusted by",
         ));
@@ -525,7 +489,7 @@ pub fn verify_tree(directory: &Path, context: &str, trust: Trust<'_>) -> Result<
             .find(|file| found.get(*file) != manifest.files.get(*file))
             .cloned()
             .unwrap_or_default();
-        return Err(Refused::altered(
+        return Err(Error::altered(
             directory,
             format!("its file `{changed}` is not the one sealed"),
         ));
@@ -600,41 +564,40 @@ pub fn remove_tree(directory: &Path) -> io::Result<()> {
 
 /// The digest of every file of the tree `directory` but its manifest, by its path relative to
 /// the tree with `/` between components.
-fn digests(directory: &Path) -> Result<BTreeMap<String, String>, Refused> {
+fn digests(directory: &Path) -> Result<BTreeMap<String, String>> {
     let mut found = Vec::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative) = pending.pop() {
         let here = directory.join(&relative);
-        let entries = std::fs::read_dir(&here).map_err(|error| Refused::io(&here, error))?;
+        let entries = std::fs::read_dir(&here).map_err(|error| Error::io(&here, error))?;
         for entry in entries {
-            let entry = entry.map_err(|error| Refused::io(&here, error))?;
+            let entry = entry.map_err(|error| Error::io(&here, error))?;
             let name = relative.join(entry.file_name());
             if name.as_os_str() == MANIFEST {
                 continue;
             }
             let path = directory.join(&name);
-            let meta =
-                std::fs::symlink_metadata(&path).map_err(|error| Refused::io(&path, error))?;
+            let meta = std::fs::symlink_metadata(&path).map_err(|error| Error::io(&path, error))?;
             let kind = meta.file_type();
             if kind.is_dir() {
                 pending.push(name);
                 continue;
             }
             if !kind.is_file() {
-                return Err(Refused::altered(
+                return Err(Error::altered(
                     &path,
                     "it is not a regular file or a directory: a sealed tree holds only those",
                 ));
             }
             if meta.nlink() != 1 {
-                return Err(Refused::altered(
+                return Err(Error::altered(
                     &path,
                     "it is linked from elsewhere: a sealed tree's files are its own",
                 ));
             }
             let key = name
                 .to_str()
-                .ok_or_else(|| Refused::altered(&path, "its name is not UTF-8"))?
+                .ok_or_else(|| Error::altered(&path, "its name is not UTF-8"))?
                 .to_owned();
             found.push((key, path));
         }
@@ -643,8 +606,8 @@ fn digests(directory: &Path) -> Result<BTreeMap<String, String>, Refused> {
     // Each file is read on a thread of its own among a few: on a network file system every read
     // is a round trip, which the threads overlap.
     let digested = service::fork_join(&found, |(_, path)| {
-        let mut file = open_regular(path).map_err(|error| Refused::io(path, error))?;
-        digest_reader(&mut file).map_err(|error| Refused::io(path, error))
+        let mut file = open_regular(path).map_err(|error| Error::io(path, error))?;
+        digest_reader(&mut file).map_err(|error| Error::io(path, error))
     });
     found
         .into_iter()
@@ -684,16 +647,15 @@ fn digest_reader(reader: &mut impl io::Read) -> io::Result<String> {
 }
 
 /// Makes every file and directory of the tree `directory` read-only, the directories last.
-fn read_only(directory: &Path) -> Result<(), Refused> {
+fn read_only(directory: &Path) -> Result<()> {
     let mut files = Vec::new();
     let mut directories = vec![directory.to_path_buf()];
     let mut pending = vec![directory.to_path_buf()];
     while let Some(here) = pending.pop() {
-        let entries = std::fs::read_dir(&here).map_err(|error| Refused::io(&here, error))?;
+        let entries = std::fs::read_dir(&here).map_err(|error| Error::io(&here, error))?;
         for entry in entries {
-            let path = entry.map_err(|error| Refused::io(&here, error))?.path();
-            let meta =
-                std::fs::symlink_metadata(&path).map_err(|error| Refused::io(&path, error))?;
+            let path = entry.map_err(|error| Error::io(&here, error))?.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|error| Error::io(&path, error))?;
             if meta.is_dir() {
                 directories.push(path.clone());
                 pending.push(path);
@@ -707,13 +669,13 @@ fn read_only(directory: &Path) -> Result<(), Refused> {
     // directories, the deepest first, so no directory is read-only before what lies in it is.
     service::fork_join(&files, |path| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444))
-            .map_err(|error| Refused::io(path, error))
+            .map_err(|error| Error::io(path, error))
     })
     .into_iter()
-    .collect::<Result<(), Refused>>()?;
+    .collect::<Result<()>>()?;
     for directory in directories.iter().rev() {
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o555))
-            .map_err(|error| Refused::io(directory, error))?;
+            .map_err(|error| Error::io(directory, error))?;
     }
     Ok(())
 }
@@ -752,7 +714,7 @@ mod tests {
         assert_eq!(read_file(&path, "module a").unwrap(), b"code");
         assert!(matches!(
             read_file(&path, "module b"),
-            Err(Refused::Altered { .. })
+            Err(Error::Altered { .. })
         ));
 
         let other = directory.path().join("other");
@@ -760,13 +722,13 @@ mod tests {
         std::fs::rename(&other, &path).unwrap();
         assert!(matches!(
             read_file(&path, "module a"),
-            Err(Refused::Altered { .. })
+            Err(Error::Altered { .. })
         ));
 
         std::fs::remove_file(record_path(&path)).unwrap();
         assert!(matches!(
             read_file(&path, "module a"),
-            Err(Refused::Unsealed(_))
+            Err(Error::Unsealed(_))
         ));
     }
 
@@ -785,12 +747,12 @@ mod tests {
         verify_tree(&tree, "module k", Trust::Key(&key)).unwrap();
         assert!(matches!(
             verify_tree(&tree, "module j", Trust::Key(&key)),
-            Err(Refused::Altered { .. })
+            Err(Error::Altered { .. })
         ));
         let other = SealKey::in_directory(&directory.path().join("other keys")).unwrap();
         assert!(matches!(
             verify_tree(&tree, "module k", Trust::Key(&other)),
-            Err(Refused::Altered { .. })
+            Err(Error::Altered { .. })
         ));
 
         // Another host's tag over the same content.
@@ -804,7 +766,7 @@ mod tests {
         verify_tree(&tree, "module k", Trust::Content).unwrap();
         assert!(matches!(
             verify_tree(&tree, "module k", Trust::Key(&key)),
-            Err(Refused::Altered { .. })
+            Err(Error::Altered { .. })
         ));
 
         // A file changed after sealing.
@@ -815,7 +777,7 @@ mod tests {
         std::fs::write(&cubin, b"changed").unwrap();
         assert!(matches!(
             verify_tree(&tree, "module k", Trust::Content),
-            Err(Refused::Altered { .. })
+            Err(Error::Altered { .. })
         ));
         remove_tree(&tree).unwrap();
         assert!(!tree.exists());
@@ -848,10 +810,7 @@ mod tests {
             std::fs::create_dir_all(&tree).unwrap();
             make(&tree.join("entry"));
             assert!(
-                matches!(
-                    seal_tree(&tree, "module", &key),
-                    Err(Refused::Altered { .. })
-                ),
+                matches!(seal_tree(&tree, "module", &key), Err(Error::Altered { .. })),
                 "{name}"
             );
         }

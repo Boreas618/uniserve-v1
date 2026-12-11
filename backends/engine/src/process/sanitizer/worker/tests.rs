@@ -84,7 +84,7 @@ fn spawn_rank_inherits_parent_source_scope_and_non_meta_build() {
                     assert_ne!(child_build.target, "meta");
                     assert_eq!(child_build.target, "test-arch");
                     assert_eq!(child_build.device, "test-gpu");
-                    assert_eq!(child_build.toolchain, "tc-sanitizer-test");
+                    assert_eq!(child_build.toolchains.all, "tc-sanitizer-test");
 
                     let sources = child_scope.sources();
                     let source = sources

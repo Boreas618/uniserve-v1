@@ -13,9 +13,9 @@
 
 use std::borrow::Cow;
 
-use engine::batch::cache::ContextPolicy;
 use engine::batch::philox::request_sampling_key;
 use engine::batch::{NewSlot, Row, StateCopy, StepMode};
+use hlse_core::contexts::ContextDecl;
 use proto::request::{FinishReason, GenerationRequest, SamplingParams};
 use storage::runtime::{Completion, Request};
 
@@ -234,8 +234,8 @@ fn a_decode_behind_a_call_in_flight_continues_the_positions_after_it() {
 fn a_recurrent_state_is_restored_where_a_cached_prefix_ends() {
     let mut harness = Deployment::tokens()
         .cache(&[
-            (ContextPolicy::append(), BLOCK),
-            (ContextPolicy::overwrite(), BLOCK),
+            (ContextDecl::append(), BLOCK),
+            (ContextDecl::overwrite(), BLOCK),
         ])
         .build();
     let first = harness.submit(token(1, 10, 3));
@@ -278,8 +278,8 @@ fn a_recurrent_prompt_s_chunk_ends_where_its_cached_blocks_end() {
     let mut harness = Deployment::tokens()
         .chunk(8)
         .cache(&[
-            (ContextPolicy::append(), BLOCK),
-            (ContextPolicy::overwrite(), BLOCK),
+            (ContextDecl::append(), BLOCK),
+            (ContextDecl::overwrite(), BLOCK),
         ])
         .build();
     // Chunks of 8 positions checkpoint the state at 8, 16, and 20.
@@ -353,9 +353,9 @@ fn block_aligned_recurrent_lanes_reuse_their_last_boundary_on_first_repeat() {
     // cross-lane shared prefix is 12 tokens (3 blocks) and each lane's tail past 12 is 12 tokens,
     // fitting within `chunk = 16` (`max_batch = 16`).
     let contexts = [
-        (ContextPolicy::append(), BLOCK),
-        (ContextPolicy::overwrite(), BLOCK),
-        (ContextPolicy::append().after(1), BLOCK),
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
+        (ContextDecl::append().after(1), BLOCK),
     ];
     let mut harness = Deployment::tokens()
         .batch(8, 16)
@@ -458,8 +458,8 @@ fn block_aligned_recurrent_lanes_reuse_their_last_boundary_on_first_repeat() {
 #[test]
 fn recurrent_subprefix_prompt_reaches_last_boundary_and_only_splits_when_needed() {
     let contexts = [
-        (ContextPolicy::append(), BLOCK),
-        (ContextPolicy::overwrite(), BLOCK),
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
     ];
     let mut harness = Deployment::tokens().chunk(16).cache(&contexts).build();
 
@@ -632,8 +632,8 @@ fn a_chunk_that_does_not_end_its_prompt_states_the_prompt_token_after_it() {
 fn a_recurrent_request_decodes_to_its_length() {
     let mut harness = Deployment::tokens()
         .cache(&[
-            (ContextPolicy::append(), BLOCK),
-            (ContextPolicy::overwrite(), BLOCK),
+            (ContextDecl::append(), BLOCK),
+            (ContextDecl::overwrite(), BLOCK),
         ])
         .build();
     let id = harness.submit(token(1, 10, 8));

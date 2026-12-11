@@ -214,6 +214,7 @@ impl ContextLayout {
     #[must_use]
     pub fn after(mut self, positions: u32) -> Self {
         self.after = positions;
+        self.decl.after = positions as usize;
         self
     }
 

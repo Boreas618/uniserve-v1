@@ -57,27 +57,19 @@ pub mod live {
     pub const SLOTS: usize = 13;
 }
 
-/// Cache query and hit counters for one reporting interval.
+/// Prefix-cache counters, where query fields count tokens.
+///
+/// The engine's scheduler fills `queries`, `hits` and `host_hits`; it reports the
+/// request and preemption counters as zero.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct BaseCacheStats {
+pub struct PrefixCacheStats {
     /// The number of requests in this update.
     pub requests: u64,
     /// The number of queries in these requests.
     pub queries: u64,
     /// The number of hits in these requests.
     pub hits: u64,
-}
-
-/// Prefix-cache counters, where query fields count tokens.
-///
-/// The engine's scheduler fills `base.queries`, `base.hits` and `host_hits`; it reports the
-/// request and preemption counters as zero.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct PrefixCacheStats {
-    /// Embedded base cache counters.
-    #[serde(flatten)]
-    pub base: BaseCacheStats,
-    /// The part of `base.hits` loaded from the host KV cache, in tokens.
+    /// The part of `hits` loaded from the host KV cache, in tokens.
     pub host_hits: u64,
     /// The number of requests preempted before this stats update.
     pub preempted_requests: u64,
@@ -87,52 +79,7 @@ pub struct PrefixCacheStats {
     pub preempted_hits: u64,
 }
 
-/// Per-domain scheduler accounting for one stats update.
-///
-/// The engine aggregates call kinds into the `prefill`, `decode`, and `flow`
-/// domains. `active_credits` is a gauge and `peak_credits` a lifetime maximum;
-/// every other count and time field is an interval delta. The worker-reported
-/// time fields (`launch_us`, `device_us`, `completion_us`) add, once per batch
-/// result report that contains calls of the domain, the maximum over those
-/// calls of each `TimingCounters` field they draw on. Batches of different
-/// domains can overlap on a device, so time fields must not be summed
-/// across domains to estimate aggregate GPU busy time.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DomainSchedulerStats {
-    /// Stable execution-domain name.
-    pub domain: String,
-    /// Credits currently occupied by in-flight work.
-    pub active_credits: u64,
-    /// Highest active-credit count since the scheduler started.
-    pub peak_credits: u64,
-    /// Calls launched in the interval.
-    pub launched_calls: u64,
-    /// Call results in the interval, including predicated and error results.
-    pub completed_calls: u64,
-    /// Calls skipped by a false predicate.
-    pub predicated_calls: u64,
-    /// Calls that returned an error status or whose credit was reclaimed
-    /// after an execution failure.
-    pub error_calls: u64,
-    /// Submission attempts rejected by worker backpressure.
-    pub backpressure_events: u64,
-    /// Scheduling credits returned on completion or execution failure.
-    pub reclaimed_credits: u64,
-    /// Batch result reports in the interval that contained calls of this
-    /// domain.
-    pub completed_batches: u64,
-    /// Scheduler time from preparing a call to registering it in flight, in
-    /// microseconds. Calls of diffusion media requests contribute zero.
-    pub queue_us: u64,
-    /// Worker-reported wait before execution (`TimingCounters::queued_us`),
-    /// in microseconds.
-    pub launch_us: u64,
-    /// Device execution time in microseconds.
-    pub device_us: u64,
-    /// Worker completion copy plus host processing time
-    /// (`TimingCounters::copy_us` and `host_us`), in microseconds.
-    pub completion_us: u64,
-}
+pub use crate::request::wire::DomainSchedulerStats;
 
 /// Serializable scheduler snapshot for one reporting interval.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

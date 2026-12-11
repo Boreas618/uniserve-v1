@@ -582,11 +582,22 @@ mod boundary {
         /// Its most likely token at every depth: a verification judges the drafts by the target's
         /// choices ([`Rule::Standard`]) or one-hot draft distributions ([`Rule::Block`]).
         #[default]
+        #[serde(rename = "greedy")]
         Argmax,
         /// A draw from its own distribution at every depth, under the request's sampling
         /// temperature: the drafter keeps the distribution each draft was drawn from, which the
         /// verification reads.
+        #[serde(rename = "probabilistic")]
         Sampled,
+    }
+
+    impl Drafting {
+        /// Whether this is the default (`Argmax` / `"greedy"`), omitted during serialization for
+        /// wire compatibility with earlier daemons whose `SpeculativeConfig` rejects unknown
+        /// fields.
+        pub fn is_default(&self) -> bool {
+            *self == Self::Argmax
+        }
     }
 
     /// How the deployment's verifications accept drafts, as a model reads it when it opens
@@ -788,10 +799,11 @@ mod boundary {
     }
 
     /// The shape a chat template takes message `content` in (`chat_config.template_content_format`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum ContentFormat {
         /// Content is one string.
+        #[default]
         String,
         /// Content is a list of typed parts, as OpenAI states it.
         OpenAi,

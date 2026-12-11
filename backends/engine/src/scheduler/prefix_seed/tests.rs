@@ -17,12 +17,12 @@ use storage::runtime::{
 use storage::{Key, QueuePair};
 
 use super::*;
-use crate::batch::cache::ContextPolicy;
 use crate::batch::capacity::CapturedShapes;
 use crate::batch::{Generations, Numerics, ScheduleOutput, Shape, StepMode};
 use crate::scheduler::serving::isolation_salt;
 use crate::scheduler::tests::{built_in, capacity, tuned};
 use crate::scheduler::{Executor, Message, Scheduler};
+use hlse_core::contexts::ContextDecl;
 
 struct DummyExecutor {
     stamped: Arc<Mutex<Vec<PoolRequest>>>,
@@ -193,9 +193,9 @@ fn hybrid_scheduler(
         Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
     ]);
     cap.cache_groups = vec![
-        (ContextPolicy::append(), 0),
-        (ContextPolicy::overwrite(), 0),
-        (ContextPolicy::append().after(1), 0),
+        (ContextDecl::append(), 0),
+        (ContextDecl::overwrite(), 0),
+        (ContextDecl::append().after(1), 0),
     ];
     cap.seeds = vec![
         Key([seed_byte; 32]),

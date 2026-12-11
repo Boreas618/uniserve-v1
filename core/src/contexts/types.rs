@@ -14,6 +14,8 @@ pub type Token = u32;
 
 /// How a declared context evolves across steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
 pub enum Kind {
     /// Positions are appended at the tail and never overwritten once written.
     Append,
@@ -24,6 +26,7 @@ pub enum Kind {
 /// Declaration of one context of a model (`Contexts.tla` `Kind`, `Window`, `ByContent`, `Ahead`,
 /// `After`).
 #[derive(Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct ContextDecl {
     /// Logical name declared by the model (e.g. `"kv"`, `"mtp"`, `"recurrent"`, `"vision"`).
     pub name: String,
@@ -622,8 +625,14 @@ pub fn cell_eq(a: &Cell, b: &Cell) -> (res: bool)
 
 // ---------------------------------------------------------------------------
 // Plain-Rust trait impls and constructors
-// (outside `verus!`, zero `external_body`, zero `serde`, zero exec `.unwrap()`)
+// (outside `verus!`, zero `external_body`, zero exec `.unwrap()`)
 // ---------------------------------------------------------------------------
+
+impl Default for ContextDecl {
+    fn default() -> Self {
+        Self::append()
+    }
+}
 
 impl Clone for ContextDecl {
     fn clone(&self) -> Self {
@@ -654,6 +663,21 @@ impl ContextDecl {
         }
     }
 
+    /// Unbounded appended context (full history retention).
+    pub fn append() -> Self {
+        Self::new(String::new(), Kind::Append, 0, false)
+    }
+
+    /// Appended context retaining the trailing `window` positions.
+    pub fn windowed(window: usize) -> Self {
+        Self::new(String::new(), Kind::Append, window, false)
+    }
+
+    /// Overwritten context kept live in place with checkpoints at block boundaries.
+    pub fn overwrite() -> Self {
+        Self::new(String::new(), Kind::Overwrite, 0, false)
+    }
+
     /// A step writes this appended context at up to `positions` positions past its bound.
     #[must_use]
     pub fn ahead(mut self, positions: usize) -> Self {
@@ -666,6 +690,30 @@ impl ContextDecl {
     pub fn after(mut self, positions: usize) -> Self {
         self.after = positions;
         self
+    }
+
+    /// Sliding-window bound in positions, or `None` when unbounded or overwritten.
+    pub const fn window_positions(&self) -> Option<usize> {
+        if matches!(self.kind, Kind::Append) && self.window > 0 {
+            Some(self.window)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the context holds overwritten state and its checkpoints rather than appended rows.
+    pub const fn is_overwrite(&self) -> bool {
+        matches!(self.kind, Kind::Overwrite)
+    }
+
+    /// Whether the context retains full unbounded history on a required appended context.
+    pub const fn is_full_history(&self) -> bool {
+        matches!(self.kind, Kind::Append) && self.window == 0 && !self.by_content
+    }
+
+    /// Whether the context holds required appended rows every request needs.
+    pub const fn required_rows(&self) -> bool {
+        matches!(self.kind, Kind::Append) && !self.by_content
     }
 }
 

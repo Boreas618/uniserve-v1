@@ -10,8 +10,8 @@
 //! otherwise. The cases assert that relation through the `Commit`s and `Pin`s the buffer pool
 //! takes, never a key's bytes.
 
-use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
+use hlse_core::contexts::ContextDecl;
 use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
 use storage::Key;
 use storage::runtime::{Cause, Completion, OwnerId, Request};
@@ -498,9 +498,9 @@ fn read_requests(harness: &Harness, skip: usize) -> Vec<Request> {
 /// key that names no full block and no other class's tail.
 #[test]
 fn a_migrating_request_commits_its_partial_last_block_of_each_class_under_its_tail_key() {
-    let window = ContextPolicy::windowed(8);
+    let window = ContextDecl::windowed(8);
     let mut harness = Deployment::tokens()
-        .cache(&[(ContextPolicy::append(), BLOCK), (window, BLOCK)])
+        .cache(&[(ContextDecl::append(), BLOCK), (window, BLOCK)])
         .build();
     let id = harness.submit(token(1, 6, 20));
     let (owner, _, written) = migrate(&mut harness, id, 5);
@@ -788,8 +788,8 @@ fn a_generation_changing_only_the_drafter_keys_draft_cache_blocks_apart() {
     let mut harness = Deployment::tokens()
         .speculative(3)
         .cache(&[
-            (ContextPolicy::append(), BLOCK),
-            (ContextPolicy::append(), BLOCK),
+            (ContextDecl::append(), BLOCK),
+            (ContextDecl::append(), BLOCK),
         ])
         .numerics(numerics_a)
         .build();
@@ -895,8 +895,8 @@ fn a_generation_changing_only_the_drafter_keys_draft_cache_blocks_apart() {
         Deployment::tokens()
             .speculative(3)
             .cache(&[
-                (ContextPolicy::append(), BLOCK),
-                (ContextPolicy::append(), BLOCK),
+                (ContextDecl::append(), BLOCK),
+                (ContextDecl::append(), BLOCK),
             ])
             .numerics(numerics)
     };

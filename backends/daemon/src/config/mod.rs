@@ -33,10 +33,9 @@ use serde_json::Value;
 pub use args::{Stated, parse, parse_printed, parse_table, printed};
 use proto::admin::InFlight;
 pub use proto::config::{
-    ChatConfig, ChatTemplateContentFormat, CudaGraphConfig, DeviceConfig, KvCacheConfig,
-    LoadConfig, LoggingConfig, MediaConfig, MigrationConfig, MoeConfig, ProfilingConfig,
-    ReasoningParser, SchedulerConfig, SchedulerOptions, ServerConfig, SpeculativeConfig,
-    VideoConfig, WorkerConfig,
+    ChatConfig, ContentFormat, CudaGraphConfig, DeviceConfig, KvCacheConfig, LoadConfig,
+    LoggingConfig, MediaConfig, MigrationConfig, MoeConfig, ProfilingConfig, ReasoningParser,
+    SchedulerConfig, ServerConfig, SpeculativeConfig, VideoConfig, WorkerConfig,
 };
 use proto::config::{budget_effect, fraction_effect, positive, values, worker_groups_effect};
 
@@ -154,13 +153,22 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
         flush: Every,
         adapters: Of(Kind::Chat),
     });
-    let scheduler = classified!(SchedulerOptions, "scheduler_config.", {
+    let scheduler = classified!(SchedulerConfig, "scheduler_config.", {
         max_queued_requests: Every,
         chunked_prefill_size: Of(Kind::Chat),
         max_batch: Every,
+        max_num_batched_tokens: Every,
+        max_running_requests: Every,
+        draft_tokens: Every,
         schedule_fuel: Every,
         starvation_timeout: Every,
         prefetch_min_tokens: Every,
+        block_tokens: Every,
+        prefetch_timeout_base: Every,
+        prefetch_timeout_per_ki_token: Every,
+        report_period: Every,
+        lease: Every,
+        storage: Every,
     });
     let devices = classified!(DeviceConfig, "device_config.", {
         device: Shorthand,
@@ -430,19 +438,20 @@ pub struct EngineOptions {
     #[reload(generation)]
     pub max_logprobs: u32,
     /// Each rank's share of its device's total storage for weights, static
-    /// allocations and the KV cache, in (0, 1]. A deployment group's
+    /// allocations and the KV cache, in (0, 1]. Required in every deployment
+    /// package (`[package.metadata.hlse]`). A deployment group's
     /// `mem_fraction_static` overrides it. Lowered, it takes effect in the serving engines: the
     /// KV cache gives back its tail, the blocks it evicts demoted to the host tier first, and
     /// every rank reserves under the lower share; raised, it takes a new epoch, whose ranks
-    /// divide the larger share ([`fraction_effect`]).
-    #[reload(by = fraction_effect)]
-    pub mem_fraction_static: f64,
+    /// divide the larger share ([`optional_fraction_effect`]).
+    #[reload(by = optional_fraction_effect)]
+    pub mem_fraction_static: Option<f64>,
     /// KV cache tiering and prefix caching options (`kv_cache_config`).
     #[reload(fields, rename = "kv_cache_config")]
     pub kv_cache: KvCacheConfig,
     /// Scheduler batching and admission options (`scheduler_config`).
     #[reload(fields, rename = "scheduler_config")]
-    pub scheduler: SchedulerOptions,
+    pub scheduler: SchedulerConfig,
     /// Speculative decoding options (`speculative_config`).
     #[reload(fields, rename = "speculative_config")]
     pub speculative: SpeculativeConfig,
@@ -472,9 +481,9 @@ impl Default for EngineOptions {
             // The most the OpenAI API admits per position (`top_logprobs` lies in 0..=20), so
             // every request of that API is served.
             max_logprobs: 20,
-            mem_fraction_static: 0.7,
+            mem_fraction_static: None,
             kv_cache: KvCacheConfig::default(),
-            scheduler: SchedulerOptions::default(),
+            scheduler: SchedulerConfig::default(),
             speculative: SpeculativeConfig::default(),
             moe: MoeConfig::default(),
             cuda_graph: CudaGraphConfig::default(),
@@ -691,7 +700,7 @@ impl Default for UpdateConfig {
 ///
 /// A template file that does not read.
 fn chat(config: &ChatConfig) -> anyhow::Result<hlse::processor::ChatOptions> {
-    use hlse::processor::{ChatOptions, ContentFormat};
+    use hlse::processor::ChatOptions;
 
     let template = match &config.template {
         None => None,
@@ -710,15 +719,8 @@ fn chat(config: &ChatConfig) -> anyhow::Result<hlse::processor::ChatOptions> {
             .flatten()
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
-        content_format: config.template_content_format.map(|format| match format {
-            ChatTemplateContentFormat::String => ContentFormat::String,
-            ChatTemplateContentFormat::OpenAi => ContentFormat::OpenAi,
-            ChatTemplateContentFormat::Preserve => ContentFormat::Preserve,
-        }),
-        reasoning_parser: match config.reasoning_parser {
-            ReasoningParser::Auto => hlse::processor::ReasoningParser::Auto,
-            ReasoningParser::None => hlse::processor::ReasoningParser::None,
-        },
+        content_format: config.template_content_format,
+        reasoning_parser: config.reasoning_parser,
     })
 }
 
@@ -755,6 +757,12 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
             config.placement.data_parallel_size.get(),
         )?,
     };
+    let mem_fraction_static = config.engine.mem_fraction_static.ok_or_else(|| {
+        anyhow::anyhow!(
+            "the package sets no `mem_fraction_static`: set `mem_fraction_static` in (0, 1] \
+             in its `[package.metadata.hlse]`"
+        )
+    })?;
     let engine = proto::config::EngineConfig {
         executable: builder::sysroot::engine_build(),
         model: proto::config::ModelConfig {
@@ -785,9 +793,9 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         max_num_batched_tokens: config.engine.max_num_batched_tokens,
         max_logprobs: config.engine.max_logprobs,
         device: config.placement.device.clone(),
-        scheduler: config.engine.scheduler.clone().into(),
+        scheduler: config.engine.scheduler.clone(),
         media: config.checkpoint.media.clone(),
-        mem_fraction_static: config.engine.mem_fraction_static,
+        mem_fraction_static,
         load: {
             let mut load = config.checkpoint.load.clone();
             if let Some(format) = &config.checkpoint.load_format {
@@ -898,7 +906,7 @@ pub fn served_model_name(config: &Config) -> &str {
 ///
 /// # Errors
 ///
-/// Fails when `model` is unset, `mem_fraction_static` lies outside
+/// Fails when `model` or `mem_fraction_static` is unset, `mem_fraction_static` lies outside
 /// (0, 1], a rank layout-shorthand option is stated with `worker_groups`, the
 /// server host or Unix socket path is blank, or
 /// `video_config.max_seconds` lies outside the durations the video API
@@ -1069,13 +1077,16 @@ fn validate_compute_and_graphs(config: &Config, stated: &Stated) -> anyhow::Resu
         .check()
         .map_err(anyhow::Error::msg)?;
     // Each rank grants itself this share of every device's total
-    // storage, so any finite value in (0, 1] is meaningful.
+    // storage, so every package states a finite value in (0, 1].
+    let Some(fraction) = config.engine.mem_fraction_static else {
+        anyhow::bail!(
+            "the package sets no `mem_fraction_static`: set `mem_fraction_static` in (0, 1] \
+             in its `[package.metadata.hlse]`"
+        );
+    };
     anyhow::ensure!(
-        config.engine.mem_fraction_static.is_finite()
-            && config.engine.mem_fraction_static > 0.0
-            && config.engine.mem_fraction_static <= 1.0,
-        "invalid `mem_fraction_static`: {} must be finite and in (0, 1]",
-        config.engine.mem_fraction_static
+        fraction.is_finite() && fraction > 0.0 && fraction <= 1.0,
+        "invalid `mem_fraction_static`: {fraction} must be finite and in (0, 1]"
     );
     if config.placement.worker_groups.is_some()
         && let Some((option, _)) = scoped_options()
@@ -1099,6 +1110,16 @@ fn validate_compute_and_graphs(config: &Config, stated: &Stated) -> anyhow::Resu
 
 /// Validates worker, server, media, and update timing bounds and cross-timeout invariants.
 fn validate_timeouts_and_updates(config: &Config) -> anyhow::Result<()> {
+    config
+        .engine
+        .builder
+        .validate()
+        .map_err(anyhow::Error::msg)?;
+    config
+        .diagnostics
+        .sanitizer
+        .validate()
+        .map_err(anyhow::Error::msg)?;
     // Zero worker/scheduler/KV/storage bounds would trip watchdogs, rendezvous, or staging
     // immediately.
     for (name, value) in [
@@ -1286,6 +1307,18 @@ pub fn check_hosts_change(previous: &[String], next: &[String]) -> anyhow::Resul
     Ok(())
 }
 
+/// How a change of `mem_fraction_static` from `previous` to `next` takes effect, delegating to
+/// the single authoritative [`proto::config::fraction_effect`] rule once both values are stated.
+fn optional_fraction_effect(
+    previous: Option<&Option<f64>>,
+    next: &Option<f64>,
+) -> proto::reload::Effect {
+    match (previous, next) {
+        (Some(Some(previous)), Some(next)) => fraction_effect(Some(previous), next),
+        _ => proto::reload::Effect::Epoch,
+    }
+}
+
 /// How a change of `worker_groups` from `previous` to `next` takes effect, delegating to the
 /// single authoritative [`proto::config::worker_groups_effect`] rule.
 fn groups_effect(
@@ -1405,7 +1438,21 @@ mod tests {
     fn valid_config() -> Config {
         let mut config = Config::default();
         config.checkpoint.model = Some("org/model".to_owned());
+        config.engine.mem_fraction_static = Some(0.7);
         config
+    }
+
+    #[test]
+    fn validate_and_engine_config_require_explicit_mem_fraction_static() {
+        let stated = Stated::default();
+        let mut missing = Config::default();
+        missing.checkpoint.model = Some("org/model".to_owned());
+
+        let err = validate(&missing, &stated).unwrap_err().to_string();
+        assert!(err.contains("mem_fraction_static"), "{err}");
+
+        let err = engine_config(&missing).unwrap_err().to_string();
+        assert!(err.contains("mem_fraction_static"), "{err}");
     }
 
     #[test]

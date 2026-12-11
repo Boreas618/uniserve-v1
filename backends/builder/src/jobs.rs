@@ -457,7 +457,11 @@ impl Jobs {
             cache.record_toolchain(described.identities())?;
         }
 
-        let build = Build::from_toolchains(toolchains, target.as_str(), device);
+        let build = Build {
+            toolchains,
+            target: target.as_str().to_owned(),
+            device,
+        };
         std::fs::create_dir_all(&slots).map_err(|error| Error::io(&slots, error))?;
         Ok(Self {
             cache,
@@ -736,7 +740,7 @@ impl Jobs {
                 constants: constants(&request.constants),
                 target: self.build.target.clone(),
                 device: self.build.device.clone(),
-                toolchain: self.build.toolchain_for(kind).to_owned(),
+                toolchain: self.build.toolchains.for_kind(kind).to_owned(),
             };
             let published = self.cache.publish(&request.key, &staged, &record);
             if published.is_err() {

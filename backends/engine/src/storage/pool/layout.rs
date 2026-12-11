@@ -55,6 +55,7 @@
 use std::collections::BTreeMap;
 
 use hlse::context::{Shard, Slice};
+use hlse_core::contexts::ContextDecl;
 use proto::config::ContextKind;
 use storage::manifest::Segment;
 use storage::manifest::pages::{self, EntryField};
@@ -62,7 +63,6 @@ use storage::manifest::region::IndexRange;
 use storage::protocol::{ArenaClass, ArenaPage};
 use tensor::DType;
 
-use crate::batch::cache::ContextPolicy;
 use crate::error::{Error, Result};
 use crate::storage::context::{ContextLayout, StateField};
 
@@ -458,8 +458,8 @@ pub struct CacheLayout {
     pub classes: Vec<Class>,
     /// The context each class lays out, by its index among the model's contexts.
     pub contexts: Vec<usize>,
-    /// Each class's retention and keying policy, as its context declares it.
-    pub policies: Vec<ContextPolicy>,
+    /// Each class's context declaration, as its model declares it.
+    pub decls: Vec<ContextDecl>,
     /// Each layer field of the overwritten contexts, in their order: the state table's fields
     /// axis.
     pub fields: Vec<StatePage>,
@@ -487,7 +487,7 @@ impl CacheLayout {
 
         let mut classes = Vec::new();
         let mut indices = Vec::new();
-        let mut policies = Vec::new();
+        let mut decls = Vec::new();
         let mut fields = Vec::new();
         for (index, context) in contexts.iter().enumerate() {
             if context.is_content() || context.ephemeral {
@@ -520,7 +520,7 @@ impl CacheLayout {
             };
             classes.push(class);
             indices.push(index);
-            policies.push(policy(context));
+            decls.push(context.decl.clone());
         }
         if classes.is_empty() {
             return Err(Error::Invalid(
@@ -532,17 +532,17 @@ impl CacheLayout {
             positions,
             classes,
             contexts: indices,
-            policies,
+            decls,
             fields,
         })
     }
 
-    /// Each class's policy and the positions of one of its blocks, in class order
+    /// Each class's context declaration and the positions of one of its blocks, in class order
     /// (`crate::batch::Capacity::cache_groups`).
-    pub fn cache_groups(&self) -> Vec<(ContextPolicy, u32)> {
-        self.policies
+    pub fn cache_groups(&self) -> Vec<(ContextDecl, u32)> {
+        self.decls
             .iter()
-            .map(|policy| (*policy, self.positions))
+            .map(|decl| (decl.clone(), self.positions))
             .collect()
     }
 
@@ -763,9 +763,9 @@ impl CacheLayout {
     /// one model hold the same content.
     fn content(&self, digest: &mut ::storage::key::Digest, class: usize) {
         digest.number(u64::from(self.positions));
-        let policy = self.policies[class];
-        digest.number(u64::from(policy.window().unwrap_or(0)));
-        digest.number(u64::from(policy.after));
+        let decl = &self.decls[class];
+        digest.number(u64::try_from(decl.window_positions().unwrap_or(0)).unwrap_or(u64::MAX));
+        digest.number(u64::try_from(decl.after).unwrap_or(u64::MAX));
         match &self.classes[class] {
             Class::Appended(appended) => {
                 digest.text("appended");
@@ -836,18 +836,6 @@ impl CacheLayout {
 fn digest_part(digest: &mut ::storage::key::Digest, part: &Part) {
     digest.text(ops::abi::name(part.dtype));
     digest.numbers(&[part.offset, part.bytes]);
-}
-
-/// The retention and keying policy `context` declares.
-fn policy(context: &ContextLayout) -> ContextPolicy {
-    if context.is_overwrite() {
-        return ContextPolicy::overwrite();
-    }
-    let policy = match context.decl.window {
-        0 => ContextPolicy::append(),
-        window => ContextPolicy::windowed(u32::try_from(window).unwrap_or(u32::MAX)),
-    };
-    policy.after(context.after)
 }
 
 /// The DLPack name of `dtype`, as the copy manifest names element types.

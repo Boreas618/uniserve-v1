@@ -285,7 +285,7 @@ impl Layout {
 
 /// Dual-frontier storage band layout across every arena of the host.
 ///
-/// Pages of `high_context` (the appended KV context declared by the model's `ContextPolicy`) grow
+/// Pages of `high_context` (the appended KV context declared by the model) grow
 /// downwards from the top of each arena, while pages of every other context grow upwards from the
 /// bottom.
 #[derive(Debug)]
@@ -295,8 +295,8 @@ pub struct Bands {
 }
 
 impl Bands {
-    /// Creates a band allocator whose upper band serves `high_context` (declared by the model's
-    /// `ContextPolicy::Append` index).
+    /// Creates a band allocator whose upper band serves `high_context` (the index of the model's
+    /// primary appended context).
     pub fn new(high_context: usize) -> Self {
         Self {
             high_context,

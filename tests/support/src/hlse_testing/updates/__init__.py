@@ -52,6 +52,7 @@ from hlse_testing.servers import Server, environment
 #: prefill graph it captures.
 PROFILE: dict[str, Any] = {
     "dtype": "bfloat16",
+    "mem_fraction_static": 0.7,
     "kv_cache_config": {"arena_bytes": 3 << 30},
     "chat_config": {"reasoning_parser": "none"},
     "cuda_graph_config": {

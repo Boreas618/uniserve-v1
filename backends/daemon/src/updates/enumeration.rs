@@ -23,7 +23,6 @@ use proto::process::{self, report};
 use serde_json::Value;
 use testkit::process::Refusals;
 
-use crate::config::Config;
 use crate::epoch::{Epoch, EpochRecord, Epochs};
 use crate::package::trace::Trace;
 use crate::supervision::processes::Processes;
@@ -315,7 +314,8 @@ impl Deployment {
         let updater = Updater::new(Arc::clone(&epochs), processes);
         let trace = Trace::memory();
 
-        let serving = Epoch::of(Config::default()).expect("the configuration resolves");
+        let serving =
+            Epoch::of(crate::test_support::default_config()).expect("the configuration resolves");
         let recorded = epochs.record(
             SERVING,
             EpochRecord {

@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::OnceLock;
 
+use hlse_core::contexts::ContextDecl;
 use proto::config::KvCacheConfig;
 use proto::request::ImageEncoder;
 use serde::{Deserialize, Serialize};
 
-use super::cache::ContextPolicy;
 use super::{ScheduleOutput, Shape};
 
 mod serde_keys {
@@ -52,9 +52,9 @@ pub struct Capacity {
     /// no cache.
     pub kv_cache: Option<KvCacheConfig>,
     /// The model's cache groups, in class order: class `c` of the session is cache group `c`,
-    /// with its retention kind (a sliding window's window) and its block size in tokens. Empty
-    /// for a group that holds no cache.
-    pub cache_groups: Vec<(ContextPolicy, u32)>,
+    /// with its context declaration (retention kind, sliding window, content keying, lookahead)
+    /// and its block size in tokens. Empty for a group that holds no cache.
+    pub cache_groups: Vec<(ContextDecl, u32)>,
     /// The page seed of each cache group, in class order (`storage::key::page_seed` of the
     /// group's page identity: the weights that compute its pages and their layout), which,
     /// bound to the numerics the serving kernels compute with (`super::Numerics::key`), roots

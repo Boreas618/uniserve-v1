@@ -197,7 +197,7 @@ fn an_update_report_crosses_the_checkpoint() {
 
 #[test]
 fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() {
-    let options = Config::default();
+    let options = crate::test_support::default_config();
     let earlier = "1.0.0+0123456789abcdef";
     let served = crate::config::engine_config(&options).expect("the configuration resolves");
     let (record, process) = adopted_epoch(
@@ -218,7 +218,7 @@ fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() 
 
 #[test]
 fn inferred_previous_build_finds_adopted_replica_build_when_checkpoint_predates_previous_build() {
-    let options = Config::default();
+    let options = crate::test_support::default_config();
     let current = "2.0.0+newbuild00000000";
     let old = "2.0.0+oldbuild00000000";
 
@@ -312,7 +312,7 @@ async fn connections_snapshot_msgpack_does_not_duplicate_buffered_socket_bytes()
 /// `hosts[0]` entry so subsequent updates find the serving engine's ranks.
 #[test]
 fn a_single_node_launch_renames_its_host_when_growing_to_several_nodes() {
-    let mut config = Config::default();
+    let mut config = crate::test_support::default_config();
     config.placement.engine_host = Some("rank-0".to_owned());
     let engine_config = crate::config::engine_config(&config).unwrap();
     let mut served = proto::config::EngineArgs::new(engine_config.clone());
@@ -338,7 +338,7 @@ fn a_single_node_launch_renames_its_host_when_growing_to_several_nodes() {
     assert_eq!(placed[0].host, "10.0.0.1");
 
     // A launch already placed on a joined member host must not be rewritten to the leader.
-    let mut member_cfg = Config::default();
+    let mut member_cfg = crate::test_support::default_config();
     member_cfg.placement.engine_host = Some("10.0.0.2".to_owned());
     let mut on_member =
         proto::config::EngineArgs::new(crate::config::engine_config(&member_cfg).unwrap());
@@ -351,7 +351,7 @@ fn a_single_node_launch_renames_its_host_when_growing_to_several_nodes() {
 
 #[test]
 fn adopted_processes_preserves_and_self_heals_member_hosted_replicas() {
-    let mut member_cfg = Config::default();
+    let mut member_cfg = crate::test_support::default_config();
     member_cfg.placement.hosts = vec!["10.0.0.1".to_owned(), "10.0.0.2".to_owned()];
     member_cfg.placement.engine_host = Some("10.0.0.2".to_owned());
     let served = proto::config::EngineArgs::new(crate::config::engine_config(&member_cfg).unwrap());
@@ -377,7 +377,7 @@ fn adopted_processes_preserves_and_self_heals_member_hosted_replicas() {
 /// accepting pre-fix payloads that omitted the field (defaulting to `0`).
 #[test]
 fn switchover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() {
-    let mut config = Config::default();
+    let mut config = crate::test_support::default_config();
     config.checkpoint.model = Some("org/model".to_owned());
     config.placement.hosts = vec!["10.0.0.2".to_owned()];
     let payload = SwitchoverPayload {
@@ -551,8 +551,9 @@ fn add_field(value: &mut serde_json::Value, name: &str, added: serde_json::Value
 /// longer has. A package's options, which a user states, are still read strictly.
 #[test]
 fn a_checkpoint_with_configuration_this_image_lacks_reads_as_what_it_captured() {
-    let served =
-        proto::config::EngineArgs::new(crate::config::engine_config(&Config::default()).unwrap());
+    let served = proto::config::EngineArgs::new(
+        crate::config::engine_config(&crate::test_support::default_config()).unwrap(),
+    );
     let replica = ReplicaSnapshot {
         control: None,
         peer_controls: Vec::new(),
@@ -604,8 +605,9 @@ async fn a_launch_after_an_exec_with_no_engine_takes_no_checkpointed_number() {
         )
         .unwrap(),
     );
-    let served =
-        proto::config::EngineArgs::new(crate::config::engine_config(&Config::default()).unwrap());
+    let served = proto::config::EngineArgs::new(
+        crate::config::engine_config(&crate::test_support::default_config()).unwrap(),
+    );
     // The previous image launched engines 1 to 5; the epoch of the last one failed, so no engine
     // serves at the exec.
     let replica = ReplicaSnapshot {
@@ -626,7 +628,7 @@ async fn a_launch_after_an_exec_with_no_engine_takes_no_checkpointed_number() {
     let adopted = adopt_replicas(
         &control,
         vec![(replica, crate::engine::control::WorldControls::default())],
-        &Config::default(),
+        &crate::test_support::default_config(),
         &crate::test_support::recorder(),
     )
     .await
@@ -643,7 +645,7 @@ async fn a_launch_after_an_exec_with_no_engine_takes_no_checkpointed_number() {
 async fn a_replica_whose_engine_was_lost_after_a_rollback_starts_in_the_image_that_serves() {
     let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
     let directory = tempfile::tempdir().unwrap();
-    let mut config = Config::default();
+    let mut config = crate::test_support::default_config();
     config.checkpoint.model = Some("m".to_owned());
     let control = Arc::new(
         EngineControl::new(

@@ -9,7 +9,7 @@
 //! requests the schedule names give way: each is preempted, giving back every page it holds, and
 //! resumed once its group has room for its record, which it computes again before it samples on.
 
-use engine::batch::cache::ContextPolicy;
+use hlse_core::contexts::ContextDecl;
 use proto::request::FinishReason;
 use storage::Key;
 use storage::runtime::{Completion, Request};
@@ -689,8 +689,8 @@ fn steps_of_long_prompts_through_a_cache_full_of_unheld_blocks_are_never_short()
 #[test]
 fn a_recurrent_decode_through_a_cache_full_of_unheld_blocks_is_never_short() {
     let recurrent = [
-        (ContextPolicy::append(), BLOCK),
-        (ContextPolicy::overwrite(), BLOCK),
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
     ];
     let mut harness = Deployment::tokens().cache(&recurrent).kv_units(48).build();
     fill_with_unheld_blocks(&mut harness, 4);
@@ -721,8 +721,8 @@ fn a_recurrent_decode_through_a_cache_full_of_unheld_blocks_is_never_short() {
 fn requests_decoding_together_through_a_cache_full_of_appended_blocks_find_their_checkpoint_pages()
 {
     let recurrent = [
-        (ContextPolicy::append(), BLOCK),
-        (ContextPolicy::overwrite(), BLOCK),
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
     ];
     let (kv, state) = (640 << 10, 3 << 20);
     // 120 slabs of 2 MiB, ten cells. Each filling request leaves fifteen appended blocks and
@@ -846,8 +846,8 @@ fn blocks_held_when_the_reserve_reads_them_give_way_once_their_requests_end() {
 #[test]
 fn a_prompt_s_checkpoint_outlives_the_checkpoints_a_later_decode_leaves_behind() {
     let recurrent = [
-        (ContextPolicy::append(), BLOCK),
-        (ContextPolicy::overwrite(), BLOCK),
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
     ];
     // 32 units: two ended requests leave twelve appended blocks and two checkpoints, the
     // prompt four blocks and its checkpoint; the decode's blocks and checkpoints outgrow the rest.
@@ -1070,8 +1070,8 @@ fn concurrent_shortages_over_unheld_blocks_evict_once_in_batch_without_preemptin
 fn a_request_preempted_before_its_live_page_is_placed_releases_only_what_it_holds() {
     // Eight blocks of four positions per class, shared by an appended and an overwritten context.
     let cache = [
-        (ContextPolicy::append(), BLOCK),
-        (ContextPolicy::overwrite(), BLOCK),
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
     ];
     let mut harness = Deployment::tokens().cache(&cache).kv_units(8).build();
     let cached = harness.submit(token(1, 9, 1));
@@ -1118,8 +1118,8 @@ fn a_request_preempted_before_its_live_page_is_placed_releases_only_what_it_hold
 fn a_request_preempted_before_its_first_batch_restores_no_checkpoint_it_gave_back() {
     // Ten blocks of four positions per class, shared by an appended and an overwritten context.
     let cache = [
-        (ContextPolicy::append(), BLOCK),
-        (ContextPolicy::overwrite(), BLOCK),
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
     ];
     let mut harness = Deployment::tokens().cache(&cache).kv_units(10).build();
     let cached = harness.submit(token(1, 9, 1));
@@ -1152,8 +1152,8 @@ fn a_request_preempted_before_its_first_batch_restores_no_checkpoint_it_gave_bac
 #[test]
 fn preemption_during_concurrent_shared_prefix_mapping_causes_no_refused_releases() {
     let cache = [
-        (ContextPolicy::append(), BLOCK),
-        (ContextPolicy::overwrite(), BLOCK),
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
     ];
     let mut harness = Deployment::tokens()
         .cache(&cache)
@@ -1260,12 +1260,12 @@ fn dual_arena_rw_shortage_preempts_rw_without_evicting_ro_prefix_cache() {
 #[test]
 fn dual_arena_mixed_hybrid_publish_eviction_preserves_small_context_prefix_cache() {
     let hybrid = [
-        (ContextPolicy::append(), BLOCK),    // kv
-        (ContextPolicy::overwrite(), BLOCK), // gdn (large state)
-        (ContextPolicy::overwrite(), BLOCK), // ple
-        (ContextPolicy::overwrite(), BLOCK), // ring
-        (ContextPolicy::append(), BLOCK),    // mtp
-        (ContextPolicy::overwrite(), BLOCK), // mtp_ring (tiny state)
+        (ContextDecl::append(), BLOCK),    // kv
+        (ContextDecl::overwrite(), BLOCK), // gdn (large state)
+        (ContextDecl::overwrite(), BLOCK), // ple
+        (ContextDecl::overwrite(), BLOCK), // ring
+        (ContextDecl::append(), BLOCK),    // mtp
+        (ContextDecl::overwrite(), BLOCK), // mtp_ring (tiny state)
     ];
     // 1,536x size ratio between GDN (3 MiB, one 4 MiB cell per checkpoint) and mtp_ring (2 KiB).
     let shapes = [64 << 10, 3 << 20, 32 << 10, 8 << 10, 16 << 10, 2 << 10];

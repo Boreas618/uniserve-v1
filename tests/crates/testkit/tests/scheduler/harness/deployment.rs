@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::unbounded;
-use engine::batch::cache::ContextPolicy;
 use engine::batch::{Capacity, Generations, ScheduleOutput, Shape, StepMode};
 use engine::scheduler::{Clock, GraphLimits, ModelCheckpoint, Scheduler};
 use engine::storage::pool::layout::align_of;
+use hlse_core::contexts::ContextDecl;
 use proto::config::{
     BlockConfig, KvCacheConfig, SchedulerConfig, Tuning, WorkerGroupConfig, WorkerGroupId,
     WorkerGroupRole, WorkerRank,
@@ -28,7 +28,7 @@ pub(crate) struct Deployment {
     /// Per worker group, in session order from [`A`]: its role and the functions it serves.
     groups: Vec<(WorkerGroupRole, Vec<String>)>,
     /// The model's cache groups, class `c` being cache group `c`: kind and block size in tokens.
-    cache: Vec<(ContextPolicy, u32)>,
+    cache: Vec<(ContextDecl, u32)>,
     /// The drafts a verification carries; 0 for a deployment that does not speculate.
     drafts: u32,
     /// The KV units of each group's arena.
@@ -115,7 +115,7 @@ impl Deployment {
                 WorkerGroupRole::Model,
                 vec!["prefill".to_owned(), "decode".to_owned()],
             )],
-            cache: vec![(ContextPolicy::append(), BLOCK)],
+            cache: vec![(ContextDecl::append(), BLOCK)],
             drafts: 0,
             kv_units: 256,
             dual_ro_units: None,
@@ -173,7 +173,7 @@ impl Deployment {
                     .map(|name| (*name).to_owned())
                     .collect(),
             )],
-            cache: vec![(ContextPolicy::overwrite(), 1)],
+            cache: vec![(ContextDecl::overwrite(), 1)],
             schedule: Some(crate::execution::schedule::ranked()),
             media: true,
             ..Self::tokens()
@@ -190,7 +190,7 @@ impl Deployment {
 
     /// The model's cache groups, each with its kind and block size in tokens: full attention,
     /// a sliding window, a recurrent state.
-    pub(crate) fn cache(mut self, groups: &[(ContextPolicy, u32)]) -> Self {
+    pub(crate) fn cache(mut self, groups: &[(ContextDecl, u32)]) -> Self {
         self.cache = groups.to_vec();
         self
     }
@@ -705,7 +705,7 @@ impl Deployment {
     }
 
     /// The class of the first cache group of a kind.
-    fn class_of(&self, kind: impl Fn(&ContextPolicy) -> bool) -> Option<u8> {
+    fn class_of(&self, kind: impl Fn(&ContextDecl) -> bool) -> Option<u8> {
         let found = self.cache.iter().position(|(of, _)| kind(of))?;
         u8::try_from(found).ok()
     }

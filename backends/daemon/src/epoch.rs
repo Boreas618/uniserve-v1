@@ -320,7 +320,8 @@ mod tests {
 
     /// A serving epoch's record at the default configuration.
     fn record() -> EpochRecord {
-        let config = Config::default();
+        let mut config = Config::default();
+        config.engine.mem_fraction_static = Some(0.7);
         EpochRecord {
             config: crate::config::engine_config(&config).expect("the configuration resolves"),
             previous: None,
@@ -334,8 +335,9 @@ mod tests {
     /// serving record differs from it.
     #[test]
     fn model_file_change_and_different_build_require_an_epoch_update() {
-        let serving = Config::default();
-        let mut other = Config::default();
+        let mut serving = Config::default();
+        serving.engine.mem_fraction_static = Some(0.7);
+        let mut other = serving.clone();
         other.checkpoint.model = Some("org/other-model".to_owned());
         let effects = proto::reload::Effects::of(&proto::reload::changes(Some(&serving), &other));
         assert!(effects.has(proto::reload::Effect::Epoch));
@@ -411,7 +413,7 @@ mod tests {
     /// launch's step values state them as the deployment does.
     #[test]
     fn the_steps_budget_is_a_step_value() {
-        let mut config = Config::default();
+        let mut config = crate::test_support::default_config();
         config.engine.max_num_batched_tokens = NonZeroUsize::new(4096);
         config.engine.scheduler.chunked_prefill_size = NonZeroUsize::new(1024);
         config.engine.scheduler.max_batch = NonZeroUsize::new(16).unwrap();
@@ -443,7 +445,7 @@ mod tests {
 
         /// How a case changes the default configuration.
         fn set(change: fn(&mut Config)) -> Config {
-            let mut config = Config::default();
+            let mut config = crate::test_support::default_config();
             change(&mut config);
             config
         }
@@ -469,7 +471,7 @@ mod tests {
             }),
             // A larger share is divided by a new epoch's ranks.
             ("mem_fraction_static", |config: &mut Config| {
-                config.engine.mem_fraction_static = 0.9
+                config.engine.mem_fraction_static = Some(0.9)
             }),
             ("lora", |config: &mut Config| {
                 config.checkpoint.lora = Some("org/adapter".to_owned())
@@ -628,7 +630,7 @@ mod tests {
             }),
             // A smaller share of the GPUs is given back by the serving engines' caches.
             ("mem_fraction_static", |config: &mut Config| {
-                config.engine.mem_fraction_static = 0.5
+                config.engine.mem_fraction_static = Some(0.5)
             }),
             // Daemon-local policies read live on the next request or update.
             ("server_config.request_id_headers", |config: &mut Config| {
@@ -642,7 +644,9 @@ mod tests {
             }),
         ];
 
-        let base = Epoch::of(Config::default()).expect("the configuration resolves");
+        let mut base_config = Config::default();
+        base_config.engine.mem_fraction_static = Some(0.7);
+        let base = Epoch::of(base_config).expect("the configuration resolves");
         let effects_of = |a: &Epoch, b: &Epoch| {
             proto::reload::Effects::of(&proto::reload::changes(Some(&a.config), &b.config))
         };
@@ -698,7 +702,7 @@ mod tests {
         // releases beside the serving weights: a kernel generation captures them from none, to
         // none and between two counts.
         let drafting = |drafts: u32| {
-            let mut config = Config::default();
+            let mut config = crate::test_support::default_config();
             config.engine.speculative.num_draft_tokens = drafts;
             Epoch::of(config).expect("the configuration resolves")
         };
@@ -721,7 +725,7 @@ mod tests {
         assert!(is_generation_only(&separate("/a"), &separate("/b")));
         assert!(!drafting(2).engine.requires_epoch(&separate("/a").engine));
         // Switched on, the capability needs the storage a new epoch lays out.
-        let mut uncached = Config::default();
+        let mut uncached = crate::test_support::default_config();
         uncached.engine.kv_cache.prefix_caching = false;
         uncached.engine.kv_cache.host_tier = false;
         let uncached = Epoch::of(uncached).expect("the configuration resolves");
@@ -794,7 +798,7 @@ mod tests {
     /// not refused.
     #[test]
     fn an_engine_config_reads_back_what_it_wrote() {
-        let config = Config::default();
+        let config = crate::test_support::default_config();
         let build = crate::config::engine_config(&config).expect("the configuration resolves");
         assert!(build.cuda_graph.decode_batch_sizes.is_none());
         let text = serde_json::to_string(&build).expect("an engine config is JSON");

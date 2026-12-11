@@ -87,7 +87,7 @@ fn an_ended_engine_control_start_stays_its_launchs_epochs_ended_engine() {
     assert_eq!(welcome.refusal, None);
 
     let mut launch = proto::config::EngineArgs::new(
-        crate::config::engine_config(&crate::config::Config::default()).unwrap(),
+        crate::config::engine_config(&crate::test_support::default_config()).unwrap(),
     );
     launch.engine = 5;
     launch.epoch = 3;
@@ -261,7 +261,7 @@ fn a_leader_of_one_node_leads_several_after_its_exec() {
         ..proto::process::Spawn::default()
     };
     let mut launch = proto::config::EngineArgs::new(
-        crate::config::engine_config(&crate::config::Config::default()).unwrap(),
+        crate::config::engine_config(&crate::test_support::default_config()).unwrap(),
     );
     launch.engine = 2;
     launch.devices.clear();
@@ -572,7 +572,7 @@ fn sleeper_image(dir: &std::path::Path) -> PathBuf {
 
 /// Minimal CPU-only `EngineArgs` JSON placing one rank on `host` under `engine`.
 fn cpu_launch(host: &str, engine: u64, epoch: u64) -> Vec<u8> {
-    let mut config = crate::config::engine_config(&crate::config::Config::default()).unwrap();
+    let mut config = crate::config::engine_config(&crate::test_support::default_config()).unwrap();
     config.parallel.engine_host = host.to_owned();
     config.parallel.worker_groups = vec![proto::config::WorkerGroupConfig {
         id: proto::config::WorkerGroupId("engine".to_owned()),

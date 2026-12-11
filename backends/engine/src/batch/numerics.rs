@@ -53,7 +53,7 @@ impl Numerics {
         drafter: Option<&Key>,
     ) -> Self {
         let mut digest = Digest::new(b"hlse-numerics");
-        digest.text(&build.toolchain);
+        digest.text(&build.toolchains.all);
         digest.text(&build.target);
         digest.text(&build.device);
 

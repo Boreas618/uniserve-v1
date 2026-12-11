@@ -1262,7 +1262,7 @@ fn a_gsm8k_run_records_the_content_of_the_checkpoint_it_served() {
         package.join("Cargo.toml"),
         format!(
             "[package]\nname = \"cell\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-             [package.metadata.hlse]\nmodel_dir = \"{}\"\n",
+             [package.metadata.hlse]\nmodel_dir = \"{}\"\nmem_fraction_static = 0.7\n",
             checkpoint.display()
         ),
     )

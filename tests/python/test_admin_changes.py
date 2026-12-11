@@ -53,7 +53,10 @@ def _server(tmp_path: Path, trial_s: float) -> Server:
 
     package = tmp_path / f"trial-{trial_s}"
     state = tmp_path / "state" / "hlse" / "deployments" / package.name
-    packages.write(state / "revisions" / "1" / "source", {"model": "m"})
+    packages.write(
+        state / "revisions" / "1" / "source",
+        {"model": "m", "mem_fraction_static": 0.7},
+    )
     (state / "current").symlink_to(state / "revisions" / "1")
     # The record of the revision the change writes, which the command's
     # record line names by number.

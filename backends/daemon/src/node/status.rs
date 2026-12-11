@@ -524,7 +524,7 @@ mod tests {
         let recorder = leader.recorder();
         let epochs = leader.epochs();
         let engine_config =
-            crate::config::engine_config(&crate::config::Config::default()).unwrap();
+            crate::config::engine_config(&crate::test_support::default_config()).unwrap();
         let record = |status| crate::epoch::EpochRecord {
             config: engine_config.clone(),
             previous: None,

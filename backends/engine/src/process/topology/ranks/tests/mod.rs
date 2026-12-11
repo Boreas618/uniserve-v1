@@ -1,8 +1,8 @@
 //! A rank started on the meta device against a Storage Server in the test's process, in the
 //! order a session opens before its ranks map memory.
 
-use crate::batch::cache::ContextPolicy;
 use crate::worker::completion::{Status, Submission};
+use hlse_core::contexts::Kind;
 use proto::config::EngineArgs;
 use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId};
 use storage::{Interest, QueuePair};
@@ -211,7 +211,13 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
         assert_eq!(capacity.rows(function), 0);
     }
     assert_eq!(capacity.slots, SLOTS);
-    assert_eq!(capacity.cache_groups, vec![(ContextPolicy::append(), 64)]);
+    assert_eq!(capacity.cache_groups.len(), 1);
+    let (decl, block) = &capacity.cache_groups[0];
+    assert_eq!(decl.kind, Kind::Append);
+    assert_eq!(
+        (decl.window, decl.by_content, decl.after, *block),
+        (0, false, 0, 64)
+    );
 
     // The group's one key chain roots at the seed of the page identity its cache states for the
     // weights the process serves, which a meta start loads none of.

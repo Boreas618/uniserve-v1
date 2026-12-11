@@ -84,6 +84,7 @@ cat >> Cargo.toml <<'TOML'
 
 [package.metadata.hlse]
 model = "Qwen/Qwen3-8B"
+mem_fraction_static = 0.85
 admin_config = { host = "127.0.0.1", port = 8000 }
 TOML
 
@@ -114,6 +115,7 @@ minimax-h3 = { path = "$sysroot/packages/models/minimax-h3" }
 [package.metadata.hlse]
 model = "FastVideo/FastVideo-FastH3-8-Step-V2"
 served_model_name = "FastH3"
+mem_fraction_static = 0.85
 admin_config = { host = "127.0.0.1", port = 8000 }
 
 [[package.metadata.hlse.worker_groups]]

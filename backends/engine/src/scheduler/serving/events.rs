@@ -467,7 +467,6 @@ mod tests {
         Request as PoolRequest, RequestId as PoolRequestId, Segments,
     };
 
-    use crate::batch::cache::ContextPolicy;
     use crate::batch::capacity::CapturedShapes;
     use crate::batch::{
         BatchExtent, BatchId, BatchOutput, CallOutput, CallStatus, Columns, ErrorCode, Generations,
@@ -475,6 +474,7 @@ mod tests {
     };
     use crate::scheduler::types::tests::{built_in, capacity, tuned};
     use crate::scheduler::{Executor, Message, Scheduler};
+    use hlse_core::contexts::ContextDecl;
 
     const PAGE: u64 = 4096;
 
@@ -578,7 +578,7 @@ mod tests {
             host_tier: false,
             ..KvCacheConfig::default()
         });
-        cap.cache_groups = vec![(ContextPolicy::append(), 16)];
+        cap.cache_groups = vec![(ContextDecl::append(), 16)];
         cap.functions.insert("prefill".to_owned(), 16);
         cap.functions.insert("decode".to_owned(), 16);
         cap.buckets = CapturedShapes::from(vec![

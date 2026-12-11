@@ -877,7 +877,7 @@ mod tests {
 
     /// A configuration serving the checkpoint directory `directory`.
     fn serving_directory(directory: &Path) -> Config {
-        let mut config = Config::default();
+        let mut config = crate::test_support::default_config();
         config.checkpoint.model_dir = Some(directory.to_path_buf());
         config
     }
@@ -995,7 +995,7 @@ mod tests {
             )
         };
         let (model, lora, base) = publish_all(first);
-        let mut config = Config::default();
+        let mut config = crate::test_support::default_config();
         config.checkpoint.model = Some("Org/Export".to_owned());
         config.checkpoint.lora = Some("Org/Adapter/vsa".to_owned());
 

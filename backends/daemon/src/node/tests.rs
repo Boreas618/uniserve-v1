@@ -96,7 +96,7 @@ async fn a_node_refuses_invalid_or_mismatched_package_submissions() {
     }
 
     let mut invalid = config.clone();
-    invalid.engine.mem_fraction_static = 2.0;
+    invalid.engine.mem_fraction_static = Some(2.0);
     let crates = tempfile::tempdir().unwrap();
     for (name, options) in [("sim", &invalid), ("other", &config)] {
         let directory = crates.path().join(name);
@@ -1108,7 +1108,7 @@ async fn serving_the_committed_package_again_starts_a_replica_that_serves_no_eng
         r#"{"architectures": ["Qwen3ForCausalLM"]}"#,
     )
     .unwrap();
-    let mut config = Config::default();
+    let mut config = crate::test_support::default_config();
     config.checkpoint.model = Some(checkpoint.path().to_string_lossy().into_owned());
     // The stated device places the recovery's rank where the options say, so the test's process
     // socket is asked for no description.
