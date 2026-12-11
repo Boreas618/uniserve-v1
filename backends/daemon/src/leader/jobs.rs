@@ -557,9 +557,9 @@ pub(crate) async fn drive(
                     pause = None;
                     continue;
                 };
-                let stream = events.checkpoint().map(|saved| ResumeToken {
-                    replica,
-                    engine_request: saved.engine_request.map_or(0, |id| id.0),
+                let stream = events.checkpoint(replica).map(|saved| ResumeToken {
+                    replica: saved.replica,
+                    engine_request: saved.engine_request,
                     consumed: saved.consumed,
                     record: saved.record,
                     continuity: saved.continuity,

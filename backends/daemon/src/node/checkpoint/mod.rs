@@ -145,8 +145,8 @@ mod vec_bytes {
 }
 
 /// One in-flight compute response (streaming SSE or accumulated JSON body) preserved across the
-/// daemon's succession so the successor takes over the engine request stream and finishes
-/// writing to the inherited client connection.
+/// daemon's succession so the successor takes over each choice's engine request stream and
+/// finishes writing to the inherited client connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StreamSnapshot {
     pub(crate) conn_id: u64,
@@ -154,15 +154,6 @@ pub(crate) struct StreamSnapshot {
     /// of the `request` events of its choices, which the next image records when they end.
     #[serde(default)]
     pub(crate) arrival: u64,
-    pub(crate) replica: usize,
-    pub(crate) engine_request: u64,
-    pub(crate) consumed: u64,
-    #[serde(default, with = "option_bytes")]
-    pub(crate) record: Option<Vec<u8>>,
-    /// What the stream's events carry across the succession beside the stream and the record,
-    /// for a response of one choice.
-    #[serde(default)]
-    pub(crate) continuity: crate::leader::wal::Continuity,
     #[serde(with = "serde_bytes")]
     pub(crate) session: Vec<u8>,
     pub(crate) streamed: bool,
@@ -172,9 +163,8 @@ pub(crate) struct StreamSnapshot {
     /// pairing).
     #[serde(default, with = "vec_bytes")]
     pub(crate) buffered_events: Vec<Vec<u8>>,
-    /// Every choice of a response of several, in index order, each with its own engine stream;
-    /// empty for a response of one, whose stream the fields above state.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Every choice of the response, in index order, each with its own engine stream (one entry
+    /// for a single-choice response).
     pub(crate) choices: Vec<super::choices::ChoiceSnapshot>,
 }
 

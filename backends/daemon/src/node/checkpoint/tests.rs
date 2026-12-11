@@ -217,12 +217,12 @@ fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() 
 }
 
 #[test]
-fn format_v7_rejects_v6_switchover_and_missing_previous_build() {
-    assert_eq!(FORMATS, service::Versions::new(7, 7));
-    assert!(!FORMATS.speaks(6), "format 6 must be rejected by format 7");
+fn format_v8_rejects_v7_switchover_and_missing_previous_build() {
+    assert_eq!(FORMATS, service::Versions::new(8, 8));
+    assert!(!FORMATS.speaks(7), "format 7 must be rejected by format 8");
 
     let payload = SwitchoverPayload {
-        format: 6,
+        format: 7,
         deployment: "demo".to_owned(),
         revision: 1,
         elapsed_s: 0.0,
@@ -245,9 +245,9 @@ fn format_v7_rejects_v6_switchover_and_missing_previous_build() {
     };
     let encoded = encode_switchover(&payload).expect("payload encodes");
     let err = decode_and_validate_switchover(&encoded, "demo", "h0")
-        .expect_err("format 6 switchover must be rejected");
+        .expect_err("format 7 switchover must be rejected");
     assert!(
-        err.to_string().contains("format 6"),
+        err.to_string().contains("format 7"),
         "expected format mismatch error, got: {err:#}"
     );
 
@@ -262,6 +262,92 @@ fn format_v7_rejects_v6_switchover_and_missing_previous_build() {
         serde_json::from_value::<PreviousSnapshot>(value).is_err(),
         "PreviousSnapshot without required build tag must be rejected"
     );
+}
+
+#[test]
+fn stream_snapshot_roundtrips_single_and_multi_choice_uniformly() {
+    use crate::leader::wal::{Continuity, RecoveryCursor};
+    use crate::node::choices::ChoiceSnapshot;
+
+    let single = StreamSnapshot {
+        conn_id: 11,
+        arrival: 1_700_000_000,
+        session: b"sess-1".to_vec(),
+        streamed: true,
+        return_logprobs: false,
+        buffered_events: Vec::new(),
+        choices: vec![ChoiceSnapshot {
+            replica: 0,
+            engine_request: 42,
+            consumed: 5,
+            record: Some(b"rec-0".to_vec()),
+            ended: false,
+            continuity: Continuity {
+                scheduled: Some(true),
+                recovery: Some(RecoveryCursor {
+                    last_emitted_epoch: Some(2),
+                    untrusted_epoch: Some(2),
+                    terminated_reason: None,
+                }),
+                ..Continuity::default()
+            },
+        }],
+    };
+    let single_bytes = service::msgpack::encode(&single).expect("encode single-choice snapshot");
+    let single_back: StreamSnapshot =
+        service::msgpack::decode_lenient(&single_bytes).expect("decode single-choice snapshot");
+    assert_eq!(single_back.choices.len(), 1);
+    assert_eq!(single_back.choices[0].engine_request, 42);
+    assert_eq!(single_back.choices[0].consumed, 5);
+    assert_eq!(
+        single_back.choices[0].record.as_deref(),
+        Some(&b"rec-0"[..])
+    );
+    assert!(!single_back.choices[0].ended);
+    assert_eq!(
+        single_back.choices[0].continuity.recovery,
+        Some(RecoveryCursor {
+            last_emitted_epoch: Some(2),
+            untrusted_epoch: Some(2),
+            terminated_reason: None,
+        })
+    );
+
+    let multi = StreamSnapshot {
+        conn_id: 12,
+        arrival: 1_700_000_100,
+        session: b"sess-2".to_vec(),
+        streamed: false,
+        return_logprobs: true,
+        buffered_events: vec![b"ev-0".to_vec()],
+        choices: vec![
+            ChoiceSnapshot {
+                replica: 0,
+                ended: true,
+                ..ChoiceSnapshot::default()
+            },
+            ChoiceSnapshot {
+                replica: 1,
+                engine_request: 99,
+                consumed: 12,
+                record: Some(b"rec-1".to_vec()),
+                ended: false,
+                continuity: Continuity {
+                    counted: 1,
+                    ..Continuity::default()
+                },
+            },
+        ],
+    };
+    let multi_bytes = service::msgpack::encode(&multi).expect("encode multi-choice snapshot");
+    let multi_back: StreamSnapshot =
+        service::msgpack::decode_lenient(&multi_bytes).expect("decode multi-choice snapshot");
+    assert_eq!(multi_back.choices.len(), 2);
+    assert!(multi_back.choices[0].ended);
+    assert!(!multi_back.choices[1].ended);
+    assert_eq!(multi_back.choices[1].replica, 1);
+    assert_eq!(multi_back.choices[1].engine_request, 99);
+    assert_eq!(multi_back.choices[1].continuity.counted, 1);
 }
 
 #[test]

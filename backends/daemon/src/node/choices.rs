@@ -131,7 +131,11 @@ impl Choices {
             .choices
             .iter_mut()
             .map(|choice| {
-                let Some(saved) = choice.events.as_mut().and_then(RequestEvents::checkpoint) else {
+                let Some(saved) = choice
+                    .events
+                    .as_mut()
+                    .and_then(|events| events.checkpoint(choice.replica))
+                else {
                     return ChoiceSnapshot {
                         replica: choice.replica,
                         ended: true,
@@ -142,14 +146,7 @@ impl Choices {
                 if let Some(request) = &mut choice.request {
                     request.checkpoint();
                 }
-                ChoiceSnapshot {
-                    replica: choice.replica,
-                    engine_request: saved.engine_request.map_or(0, |id| id.0),
-                    consumed: saved.consumed,
-                    record: saved.record,
-                    ended: false,
-                    continuity: saved.continuity,
-                }
+                saved
             })
             .collect();
         open.then_some(snapshots)

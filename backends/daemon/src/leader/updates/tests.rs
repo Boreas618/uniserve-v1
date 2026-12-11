@@ -1849,7 +1849,7 @@ async fn run_generation_trial_rollback_scenario(
         assert!(Instant::now() < deadline, "trial did not enter WAL");
     }
 
-    // Emit one token on `emitted_stream` during the trial so it crosses `trial_start_emitted`,
+    // Emit one token on `emitted_stream` during the trial so it becomes untrusted on epoch 1,
     // leaving `clean_stream` with zero trial-emitted tokens.
     emit_tx
         .send(vec![(
@@ -1976,9 +1976,9 @@ async fn healthy_generation_trial_rollback_keeps_inflight_streams_alive() {
         .unwrap();
 }
 
-/// A soft-fault trial rollback (`FailureKind::NonFiniteLogits`) invokes WAL soft-fault recovery,
-/// cleanly terminating streams whose trial tokens already crossed `emitted_cursor` while leaving
-/// streams with no trial-emitted tokens un-terminated to continue cleanly.
+/// An untrusted trial rollback (`FailureKind::NonFiniteLogits`) terminates only streams that
+/// emitted trial tokens on the trial epoch while leaving streams with no trial-emitted tokens
+/// un-terminated to continue cleanly.
 #[tokio::test(flavor = "multi_thread")]
 async fn soft_fault_generation_trial_rollback_terminates_emitted_streams_and_restores_clean_ones() {
     use proto::admin::{Failure, FailureKind};
@@ -1998,7 +1998,7 @@ async fn soft_fault_generation_trial_rollback_terminates_emitted_streams_and_res
     {
         Some(Event::Error { message }) => {
             assert!(
-                message.contains("emitted past cursor") && message.contains("non-finite logits"),
+                message.contains("untrusted trial tokens") && message.contains("non-finite logits"),
                 "unexpected WAL termination message: {message}"
             );
         }
@@ -3672,7 +3672,7 @@ async fn program_swap_syncs_wal_transfer_for_drain_continuation_and_checkpoint()
 
     // Verify daemon `exec` checkpoint carries updated `transfer == true`.
     let snapshot = ckpt_stream
-        .checkpoint()
+        .checkpoint(0)
         .expect("active stream checkpoints cleanly");
     let encoded = snapshot.record.expect("checkpoint carries encoded record");
     let decoded = proto::request::Request::decode_wire(&encoded).expect("decode checkpoint record");
@@ -4175,7 +4175,7 @@ async fn program_swap_set_transfer_rpc_failure_reverts_wal_and_aborts_failed_sou
 
     // Verify WAL `transfer` flag on request #1 was reverted to `false` (not left dirty as `true`).
     let snapshot = streams[0]
-        .checkpoint()
+        .checkpoint(0)
         .expect("active stream checkpoints cleanly");
     let record = snapshot
         .record
