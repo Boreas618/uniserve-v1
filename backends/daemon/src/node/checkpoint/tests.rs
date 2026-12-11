@@ -285,7 +285,7 @@ fn stream_snapshot_roundtrips_single_and_multi_choice_uniformly() {
             continuity: Continuity {
                 scheduled: Some(true),
                 recovery: Some(RecoveryCursor {
-                    last_emitted_epoch: Some(2),
+                    highest_emitted_epoch: Some(2),
                     untrusted_epoch: Some(2),
                     terminated_reason: None,
                 }),
@@ -307,7 +307,7 @@ fn stream_snapshot_roundtrips_single_and_multi_choice_uniformly() {
     assert_eq!(
         single_back.choices[0].continuity.recovery,
         Some(RecoveryCursor {
-            last_emitted_epoch: Some(2),
+            highest_emitted_epoch: Some(2),
             untrusted_epoch: Some(2),
             terminated_reason: None,
         })
