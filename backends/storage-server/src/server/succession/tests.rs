@@ -321,6 +321,22 @@ fn a_storage_allocated_during_the_copy_travels_with_the_boundary() {
     head.publish(vec![1]).unwrap();
     publish(&mut worker, Key([1; 32]), "weight");
     let gpu = [7; 16];
+    let (noted, _) = transfer
+        .call(
+            &::storage::protocol::Request::Measured {
+                links: Vec::new(),
+                ends: Vec::new(),
+                reads: Vec::new(),
+                contexts: Vec::new(),
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+                granularities: vec![(gpu, 64)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(noted, ::storage::protocol::Response::Noted));
     worker
         .reserve(gpu, 4096, None, vec![(StorageTag::Process, 100)])
         .unwrap();

@@ -21,8 +21,8 @@ use crate::ClientId;
 use crate::memory;
 
 /// Maximum number of settlement-time reclaim retries per worker device allocation request if the
-/// Transfer Server reports a larger observed VMM size (e.g., before granularity is known) or
-/// concurrent device reservations consume headroom while the allocation was in flight.
+/// Transfer Server reports a larger observed VMM size or concurrent device reservations consume
+/// headroom while the allocation was in flight.
 const MAX_SETTLEMENT_RETRIES: u8 = 4;
 
 /// Linear ledger token carried by a pending device allocation until the Transfer Server reports
@@ -341,11 +341,6 @@ impl Server {
             (None, _) => false,
         };
         let quota_in_scope = in_quota || tightens_limit;
-        let shortfall = if raises_bytes > 0 || tightens_limit {
-            self.compute_shortfall(caller, location, raises_bytes, quota_in_scope, limit)
-        } else {
-            0
-        };
         let physical_shortfall = if raises_bytes > 0 || tightens_limit {
             self.physical_shortfall(caller, location, raises_bytes, quota_in_scope, limit)
         } else {
@@ -359,8 +354,8 @@ impl Server {
         {
             return Err(err);
         }
-        if (raises_bytes > 0 && self.must_queue_on(location, owner)) || physical_shortfall > 0 {
-            if let Some(held) = self.try_enqueue_admission(
+        if ((raises_bytes > 0 && self.must_queue_on(location, owner)) || physical_shortfall > 0)
+            && let Some(held) = self.try_enqueue_admission(
                 (id, request_id),
                 owner,
                 caller,
@@ -375,18 +370,9 @@ impl Server {
                     outside_limit,
                     tags: items.to_vec(),
                 },
-            ) {
-                return Ok(held);
-            }
-            if raises_bytes > 0 && self.pending_derive_rounding(location) > 0 && shortfall > 0 {
-                return Err((
-                    ErrorKind::Quota,
-                    format!(
-                        "reservation on GPU {} deferred while an active derivation needs the room",
-                        platform::DeviceUuid(gpu)
-                    ),
-                ));
-            }
+            )
+        {
+            return Ok(held);
         }
         let prev_usage = self.device_total_usage(location);
         match self.try_reserve_immediate(
@@ -756,7 +742,7 @@ impl Server {
     /// Exact physical byte size the Transfer Server's VMM allocator allocates for `bytes` on
     /// `gpu`, matching `transfer::device_storage` (`bytes.checked_next_multiple_of(granularity)`).
     fn physical_device_bytes(&self, gpu: [u8; 16], bytes: u64) -> Result<u64, (ErrorKind, String)> {
-        let gran = self.gpu_granularity(gpu);
+        let gran = self.gpu_granularity(gpu)?;
         bytes.checked_next_multiple_of(gran).ok_or_else(|| {
             (
                 ErrorKind::Resource,
@@ -771,7 +757,7 @@ impl Server {
         gpu: [u8; 16],
         sizes: &[u64],
     ) -> Result<(Vec<u64>, u64), (ErrorKind, String)> {
-        let gran = self.gpu_granularity(gpu);
+        let gran = self.gpu_granularity(gpu)?;
         let mut physical_sizes = Vec::with_capacity(sizes.len());
         let mut total_bytes: u64 = 0;
         for &bytes in sizes {
@@ -804,6 +790,12 @@ impl Server {
         segment: Option<Segment>,
     ) -> Result<Handling, (ErrorKind, String)> {
         if let Location::Device { gpu } = location {
+            if self.transfers.awaiting_measurement() {
+                return Ok(Handling::Wait);
+            }
+            if self.transfers.client.is_none() {
+                return Err(super::transfers::unavailable());
+            }
             // Align to the GPU's exact VMM allocation granularity up front so shortfall calculation,
             // `ReclaimQueue` demand, and in-flight `DeviceStorage` booking match the physical size
             // the Transfer Server allocates (preventing settlement-time rounding overshoot).
@@ -823,14 +815,11 @@ impl Server {
                     self.compute_shortfall(caller, location_id, physical_bytes, true, None);
                 let physical_shortfall =
                     self.physical_shortfall(caller, location_id, physical_bytes, true, None);
-                if self.is_reclaim_target_on(location_id, caller)
-                    || (self.pending_derive_rounding(location_id) > 0 && shortfall > 0)
-                {
+                if self.is_reclaim_target_on(location_id, caller) {
                     return Err((
                         ErrorKind::Quota,
                         format!(
-                            "KV segment growth on GPU {} deferred while reclaim or an active \
-                             derivation needs the room",
+                            "KV segment growth on GPU {} deferred while reclaim needs the room",
                             platform::DeviceUuid(gpu)
                         ),
                     ));
@@ -856,10 +845,9 @@ impl Server {
                     );
                 }
             }
-            if self.must_queue_on(location_id, owner)
-                || self.physical_shortfall(caller, location_id, physical_bytes, true, None) > 0
-            {
-                if let Some(held) = self.try_enqueue_admission(
+            if (self.must_queue_on(location_id, owner)
+                || self.physical_shortfall(caller, location_id, physical_bytes, true, None) > 0)
+                && let Some(held) = self.try_enqueue_admission(
                     (id, request),
                     owner,
                     caller,
@@ -872,21 +860,9 @@ impl Server {
                         segment,
                         settlement_retries: 0,
                     },
-                ) {
-                    return Ok(held);
-                }
-                if self.pending_derive_rounding(location_id) > 0
-                    && self.compute_shortfall(caller, location_id, physical_bytes, true, None) > 0
-                {
-                    return Err((
-                        ErrorKind::Quota,
-                        format!(
-                            "allocation on GPU {} deferred while an active derivation needs the \
-                             room",
-                            platform::DeviceUuid(gpu)
-                        ),
-                    ));
-                }
+                )
+            {
+                return Ok(held);
             }
             match self.try_allocate_immediate((id, request), location, physical_bytes, segment, 0) {
                 Ok(handling) => return Ok(handling),
@@ -1027,6 +1003,12 @@ impl Server {
         };
         let has_segments = segments_vec.iter().any(Option::is_some);
         if let Location::Device { gpu } = location {
+            if self.transfers.awaiting_measurement() {
+                return Ok(Handling::Wait);
+            }
+            if self.transfers.client.is_none() {
+                return Err(super::transfers::unavailable());
+            }
             // Round every storage in the batch up to the GPU's exact VMM allocation granularity up
             // front so shortfall calculation, `ReclaimQueue` demand, and in-flight `DeviceStorage`
             // booking match the physical sizes the Transfer Server allocates.
@@ -1043,14 +1025,12 @@ impl Server {
                     self.compute_shortfall(caller, location_id, physical_total, true, None);
                 let physical_shortfall =
                     self.physical_shortfall(caller, location_id, physical_total, true, None);
-                if self.is_reclaim_target_on(location_id, caller)
-                    || (self.pending_derive_rounding(location_id) > 0 && shortfall > 0)
-                {
+                if self.is_reclaim_target_on(location_id, caller) {
                     return Err((
                         ErrorKind::Quota,
                         format!(
-                            "KV segment batch growth on GPU {} deferred while reclaim or an \
-                             active derivation needs the room",
+                            "KV segment batch growth on GPU {} deferred while reclaim needs the \
+                             room",
                             platform::DeviceUuid(gpu)
                         ),
                     ));
@@ -1070,10 +1050,9 @@ impl Server {
                     );
                 }
             }
-            if self.must_queue_on(location_id, owner)
-                || self.physical_shortfall(caller, location_id, physical_total, true, None) > 0
-            {
-                if let Some(held) = self.try_enqueue_admission(
+            if (self.must_queue_on(location_id, owner)
+                || self.physical_shortfall(caller, location_id, physical_total, true, None) > 0)
+                && let Some(held) = self.try_enqueue_admission(
                     (id, request),
                     owner,
                     caller,
@@ -1087,21 +1066,9 @@ impl Server {
                         total_bytes: physical_total,
                         settlement_retries: 0,
                     },
-                ) {
-                    return Ok(held);
-                }
-                if self.pending_derive_rounding(location_id) > 0
-                    && self.compute_shortfall(caller, location_id, physical_total, true, None) > 0
-                {
-                    return Err((
-                        ErrorKind::Quota,
-                        format!(
-                            "batch allocation on GPU {} deferred while an active derivation needs \
-                             the room",
-                            platform::DeviceUuid(gpu)
-                        ),
-                    ));
-                }
+                )
+            {
+                return Ok(held);
             }
             match self.try_allocate_batch_immediate(
                 (id, request),
@@ -1441,9 +1408,9 @@ impl Server {
                 self.storage_released(storage, device_release);
             }
             // If settlement hit `QuotaExceeded` or `DeviceExceeded` (for example because the
-            // Transfer Server rounded up before granularity was known or concurrent reservations
-            // took headroom while the RPC was in flight), flush the rolled-back headroom and
-            // re-enter `ReclaimQueue` with the exact observed size when reclaimable epochs exist.
+            // Transfer Server returned a larger observed size or concurrent reservations took
+            // headroom while the RPC was in flight), flush the rolled-back headroom and re-enter
+            // `ReclaimQueue` with the exact observed size when reclaimable epochs exist.
             if outcome.quota_or_device_refused
                 && settlement_retries < MAX_SETTLEMENT_RETRIES
                 && self.connections.clients.contains_key(&client)

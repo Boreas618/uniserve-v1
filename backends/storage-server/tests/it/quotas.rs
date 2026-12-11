@@ -1547,9 +1547,8 @@ fn allocate_batch_is_atomic_under_quota_device_room_and_rounding() {
     assert_eq!(server_error(err), ErrorKind::Quota);
     assert_eq!(quota_of(&mut head).usage(), 5);
 
-    // Asked sum 6 + 6 + 6 = 18 + 5 = 23 <= 25 fits at ask time, but stand-in rounds each to 10
-    // bytes (observed sum 30 + 5 = 35 > 25): `DeviceStorage::do_allocated_batch` rolls back all
-    // three storages atomically and leaves quota usage at 5.
+    // Asked sum 6 + 6 + 6 rounds to 10 + 10 + 10 = 30 (+ 5 = 35 > 25): refused atomically
+    // without leaking quota usage (stays at 5).
     let err = worker.allocate_batch(gpu, vec![6, 6, 6]);
     assert_eq!(server_error(err), ErrorKind::Quota);
     assert_eq!(quota_of(&mut head).usage(), 5);
@@ -2406,17 +2405,33 @@ fn allocate_batch_reclaims_predecessor_kv_cache_and_aligns_to_gpu_granularity() 
 }
 
 /// Regression test: if `Input::AllocatedBatch(observed)` hits `QuotaExceeded` at settlement time
-/// (for instance when the Transfer Server rounds beyond an unreported granularity or concurrent
-/// device reservations consume headroom while the allocation is in flight) while non-exhausted
-/// reclaimable epochs remain, the server rolls back the batch, re-enqueues it in `ReclaimQueue`
-/// with the exact observed sizes, reclaims the deficit, and retries cleanly.
+/// (for instance when the Transfer Server returns larger observed VMM allocations than the
+/// upfront granularity-aligned estimate) while non-exhausted reclaimable epochs remain, the
+/// server rolls back the batch, re-enqueues it in `ReclaimQueue` with the exact observed sizes,
+/// reclaims the deficit, and retries cleanly.
 #[test]
-fn allocate_batch_reclaims_on_settlement_quota_refusal_when_granularity_unknown() {
-    use ::storage::protocol::Location;
+fn allocate_batch_reclaims_on_settlement_quota_refusal() {
+    use ::storage::protocol::{Event, Location, Request as ServerRequest};
 
-    // Stand-in Transfer Server WITHOUT reported granularities (`gpu_granularity(GPU) == 1`),
-    // while still rounding each allocated storage up to 10 bytes at creation time.
-    let server = crate::server::with_stand_in();
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let meas_id = transfer
+        .submit(
+            &ServerRequest::Measured {
+                links: Vec::new(),
+                ends: Vec::new(),
+                reads: Vec::new(),
+                contexts: Vec::new(),
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+                granularities: vec![(GPU, 10)],
+            },
+            &[],
+        )
+        .unwrap();
+    transfer.wait_response(meas_id, None, None).unwrap();
+
     let mut daemon = head(&server.socket);
     let claim = daemon
         .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
@@ -2438,12 +2453,13 @@ fn allocate_batch_reclaims_on_settlement_quota_refusal_when_granularity_unknown(
     .unwrap();
     let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
 
-    // Epoch 1 holds 975 / 1000 bytes (25 bytes free).
-    // Epoch 2 requests [7, 7, 7]: unaligned sum 21 <= 25 passes upfront admission and reaches the
-    // Transfer Server, which returns observed [10, 10, 10] (30 > 25) -> `grant_batch` refuses with
-    // `QuotaExceeded` -> server rolls back and re-enqueues with exact observed shortfall 5 bytes.
+    // Epoch 1 holds 970 / 1000 bytes (30 bytes free).
+    // Epoch 2 requests [7, 7, 7]: aligns upfront to [10, 10, 10] (30 <= 30) and reaches the
+    // Transfer Server. The Transfer Server returns larger observed [20, 20, 20] (60 > 30) ->
+    // `grant_batch` refuses with `QuotaExceeded` -> server rolls back and re-enqueues with exact
+    // observed shortfall 30 bytes.
     pred_worker
-        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 975)])
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 970)])
         .unwrap();
 
     let gpu_loc = Location::Device { gpu: GPU };
@@ -2455,110 +2471,152 @@ fn allocate_batch_reclaims_on_settlement_quota_refusal_when_granularity_unknown(
             .unwrap();
         assert_eq!(batch.len(), 3);
         for (_, record, _) in &batch {
-            assert_eq!(record.bytes, 10);
+            assert_eq!(record.bytes, 20);
         }
         (target_worker, batch)
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // First attempt: upfront-aligned [10, 10, 10]; reply with larger observed [20, 20, 20].
+    match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((
+            Event::AllocateBatch {
+                request, storages, ..
+            },
+            _,
+        )) => {
+            assert_eq!(storages.len(), 3);
+            let fds: Vec<_> = (0..3).map(|_| memfd(&[0u8; 20])).collect();
+            let borrowed: Vec<_> = fds.iter().map(|fd| fd.as_fd()).collect();
+            let entries: Vec<_> = storages.iter().map(|&(id, _)| (id, 20, None)).collect();
+            let id = transfer
+                .submit(
+                    &ServerRequest::AllocatedBatch {
+                        request,
+                        storages: entries,
+                        failure: None,
+                    },
+                    &borrowed,
+                )
+                .unwrap();
+            transfer.wait_response(id, None, Some(deadline)).unwrap();
+        }
+        other => panic!("expected first Event::AllocateBatch, got {other:?}"),
+    }
+
+    match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((::storage::protocol::Event::Reclaim { gpu, bytes }, _)) => {
+            assert_eq!(gpu, GPU);
+            // Exact observed shortfall: 970 + 60 - 1000 = 30.
+            assert_eq!(bytes, 30);
+        }
+        other => {
+            panic!(
+                "expected Event::Reclaim(30) after AllocatedBatch settlement QuotaExceeded, \
+                 got {other:?}"
+            )
+        }
+    }
+
+    // Predecessor frees 30 bytes (970 -> 940, total 940 + 60 = 1000) and reports `Reclaimed`.
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 940)])
+        .unwrap();
+    pred_head.reclaimed(GPU, false).unwrap();
+
+    // Retry: server re-issues AllocateBatch with observed sizes [20, 20, 20], which now settle.
+    match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((
+            Event::AllocateBatch {
+                request, storages, ..
+            },
+            _,
+        )) => {
+            assert_eq!(storages.len(), 3);
+            assert!(storages.iter().all(|&(_, bytes)| bytes == 20));
+            let fds: Vec<_> = (0..3).map(|_| memfd(&[0u8; 20])).collect();
+            let borrowed: Vec<_> = fds.iter().map(|fd| fd.as_fd()).collect();
+            let entries: Vec<_> = storages.iter().map(|&(id, _)| (id, 20, None)).collect();
+            let id = transfer
+                .submit(
+                    &ServerRequest::AllocatedBatch {
+                        request,
+                        storages: entries,
+                        failure: None,
+                    },
+                    &borrowed,
+                )
+                .unwrap();
+            transfer.wait_response(id, None, Some(deadline)).unwrap();
+        }
+        other => panic!("expected retry Event::AllocateBatch, got {other:?}"),
+    }
+
+    let (_target_worker, _batch) = target_thread.join().unwrap();
+    assert_eq!(quota_of(&mut daemon).usage(), 1000);
+}
+
+/// Regression test: single `Request::Allocate` aligns to GPU VMM granularity up front and
+/// reclaims the exact aligned deficit from a reclaimable predecessor epoch.
+#[test]
+fn allocate_single_reclaims_on_granularity_alignment() {
+    use ::storage::protocol::Location;
+
+    let server = crate::server::with_stand_in_gpus(&[GPU]);
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+
+    let mut pred_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+
+    // Epoch 1 holds 992 / 1000 bytes (8 bytes free). Epoch 2 asks for 7 bytes (rounds to 10 ->
+    // exact shortfall = 2 bytes).
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 992)])
+        .unwrap();
+
+    let gpu_loc = Location::Device { gpu: GPU };
+    let socket = server.socket.clone();
+    let target_thread = std::thread::spawn(move || {
+        let mut target_worker = epoch_worker(&socket, scope("text", 0), 2, claim);
+        let (_, record, fd) = target_worker.allocate(gpu_loc, 7, None).unwrap();
+        assert_eq!(record.bytes, 10);
+        (target_worker, fd)
     });
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
         ::storage::client::Wait::Done((::storage::protocol::Event::Reclaim { gpu, bytes }, _)) => {
             assert_eq!(gpu, GPU);
-            // Exact observed shortfall: 975 + 30 - 1000 = 5.
-            assert_eq!(bytes, 5);
+            assert_eq!(bytes, 2);
         }
         other => {
-            panic!(
-                "expected Event::Reclaim(5) after AllocatedBatch settlement QuotaExceeded, \
-                 got {other:?}"
-            )
+            panic!("expected Event::Reclaim(2) for single Allocate, got {other:?}")
         }
     }
 
-    // Predecessor frees 5 bytes (975 -> 970, total 970 + 30 = 1000) and reports `Reclaimed`.
     pred_worker
-        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 970)])
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 990)])
         .unwrap();
     pred_head.reclaimed(GPU, false).unwrap();
 
-    let (_target_worker, _batch) = target_thread.join().unwrap();
+    let (_target_worker, _fd) = target_thread.join().unwrap();
     assert_eq!(quota_of(&mut daemon).usage(), 1000);
-}
-
-/// Regression test: single `Request::Allocate` aligns to GPU VMM granularity up front when known
-/// AND re-enqueues into `ReclaimQueue` with the exact observed size if settlement hits
-/// `QuotaExceeded` while a reclaimable predecessor epoch remains.
-#[test]
-fn allocate_single_reclaims_on_granularity_and_settlement_quota_refusal() {
-    use ::storage::protocol::Location;
-
-    for report_granularity in [true, false] {
-        let server = if report_granularity {
-            crate::server::with_stand_in_gpus(&[GPU])
-        } else {
-            crate::server::with_stand_in()
-        };
-        let mut daemon = head(&server.socket);
-        let claim = daemon
-            .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
-            .unwrap();
-        daemon.publish(vec![1]).unwrap();
-        daemon
-            .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
-            .unwrap();
-
-        let mut pred_head = Client::connect(
-            &server.socket,
-            Role::Head {
-                deployment: "model".to_owned(),
-                epoch: 1,
-                generation: 1,
-                claim: Some(claim),
-            },
-        )
-        .unwrap();
-        let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
-
-        // Epoch 1 holds 992 / 1000 bytes (8 bytes free). Epoch 2 asks for 7 bytes (rounds to 10 ->
-        // exact shortfall = 2 bytes).
-        pred_worker
-            .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 992)])
-            .unwrap();
-
-        let gpu_loc = Location::Device { gpu: GPU };
-        let socket = server.socket.clone();
-        let target_thread = std::thread::spawn(move || {
-            let mut target_worker = epoch_worker(&socket, scope("text", 0), 2, claim);
-            let (_, record, fd) = target_worker.allocate(gpu_loc, 7, None).unwrap();
-            assert_eq!(record.bytes, 10);
-            (target_worker, fd)
-        });
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
-            ::storage::client::Wait::Done((
-                ::storage::protocol::Event::Reclaim { gpu, bytes },
-                _,
-            )) => {
-                assert_eq!(gpu, GPU);
-                assert_eq!(bytes, 2);
-            }
-            other => {
-                panic!(
-                    "expected Event::Reclaim(2) for single Allocate \
-                     (report_granularity={report_granularity}), got {other:?}"
-                )
-            }
-        }
-
-        pred_worker
-            .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 990)])
-            .unwrap();
-        pred_head.reclaimed(GPU, false).unwrap();
-
-        let (_target_worker, _fd) = target_thread.join().unwrap();
-        assert_eq!(quota_of(&mut daemon).usage(), 1000);
-    }
 }
 
 /// Regression test: rolling back to an offloaded epoch (`Request::Restore`) enters `ReclaimQueue`
@@ -2782,9 +2840,9 @@ fn transfer_server_held_staging_quota_does_not_block_subsequent_reports() {
 }
 
 /// Regression test: a `WindowEnd` (such as `TransferServer` retaining a CUDA context during an
-/// active cross-layout `Request::Derive`) and subsequent `absorb_overruns` must preserve the exact
-/// `pending_derive_rounding` headroom (`observed - tensor.bytes`) so `Derive::done(observed)`
-/// never fails with `QuotaExceeded`, while preserving each derived tensor's logical byte length.
+/// active cross-layout `Request::Derive`) and subsequent `absorb_overruns` see the full physical
+/// granularity-aligned bytes booked directly in `DeviceStorage` so `Derive::done(observed)` never
+/// fails with `QuotaExceeded`, while preserving each derived tensor's logical byte length.
 #[test]
 fn window_end_during_active_derive_preserves_rounding_headroom() {
     use ::storage::protocol::{
@@ -2854,7 +2912,7 @@ fn window_end_during_active_derive_preserves_rounding_headroom() {
     );
 
     // Epoch 2 derives 10 tensors of 1 byte each on GPU from the host source: logical sum = 10 B,
-    // aligned sum = 100 B (pending_derive_rounding = 90 B). All 100 B fit right now (900 + 100 = 1000).
+    // physical granularity-aligned sum = 100 B booked directly in `DeviceStorage` (900 + 100 = 1000).
     let host_loc = Location::Host { numa_node: None };
     let gpu_loc = Location::Device { gpu: GPU };
     let socket = server.socket.clone();
@@ -2962,10 +3020,10 @@ fn window_end_during_active_derive_preserves_rounding_headroom() {
         }
     };
 
-    // While the derivation copy is in flight (ledger booked 910 B, pending_derive_rounding = 90 B),
-    // TransferServer retains its CUDA context and settles 150 B via WindowBegin/WindowEnd.
-    // All 90 B of ledger slack belong to `pending_derive_rounding`, so `available_headroom` must
-    // be 0 and the full 150 B must enter overruns (triggering `Event::Reclaim(150)`).
+    // While the derivation copy is in flight (ledger booked all 1000 B: 900 B private + 100 B
+    // physical derived storages), TransferServer retains its CUDA context and settles 150 B via
+    // WindowBegin/WindowEnd. Zero ledger headroom remains, so the full 150 B must enter overruns
+    // (triggering `Event::Reclaim(150)`).
     let wb = transfer
         .submit(&ServerRequest::WindowBegin { gpu: GPU }, &[])
         .unwrap();
@@ -2997,8 +3055,8 @@ fn window_end_during_active_derive_preserves_rounding_headroom() {
         other => panic!("expected Event::Reclaim(150) preserving rounding slack, got {other:?}"),
     }
 
-    // Even when predecessor partially frees 50 B (`absorb_overruns` runs), `available_headroom`
-    // must still protect the 90 B of `pending_derive_rounding`.
+    // Even when predecessor partially frees 60 B (`absorb_overruns` runs), the 100 B of physical
+    // derived storages remain booked in `DeviceStorage`.
     pred_worker
         .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 840)])
         .unwrap();
@@ -3024,11 +3082,12 @@ fn window_end_during_active_derive_preserves_rounding_headroom() {
     let _target_worker = target_thread.join().unwrap();
 }
 
-/// Regression test (`HANDOFF.md:1094-1098`): when a target GPU's VMM allocation granularity was
-/// not reported by the Transfer Server at startup, `Request::Derive` MUST fail explicitly with
+/// Regression test (`HANDOFF.md:1094-1098`, `#2221`): when a target GPU's VMM allocation
+/// granularity was not reported by the Transfer Server at startup, `Request::Allocate`,
+/// `Request::AllocateBatch`, and `Request::Derive` MUST all fail explicitly with
 /// `ErrorKind::Unavailable` rather than falling back to granularity `1`.
 #[test]
-fn derive_refuses_gpu_without_startup_granularity_instead_of_falling_back_to_one() {
+fn device_allocations_and_derive_refuse_gpu_without_startup_granularity() {
     use ::storage::protocol::{
         ErrorKind, Link, LinkBandwidth, LinkEnd, Location, Region, Request as ServerRequest,
         Rounds, Span, TensorRecord,
@@ -3077,6 +3136,33 @@ fn derive_refuses_gpu_without_startup_granularity_instead_of_falling_back_to_one
         .get(vec![key(1)], Mode::Read, vec![host_loc])
         .unwrap();
     assert_eq!(found.tensors.len(), 1);
+
+    let alloc_err = worker
+        .allocate(gpu_loc, 16, None)
+        .expect_err("allocate targeting a GPU without startup granularity must fail explicitly");
+    assert!(
+        matches!(
+            alloc_err,
+            ::storage::Error::Server {
+                kind: ErrorKind::Unavailable,
+                ..
+            }
+        ),
+        "expected ErrorKind::Unavailable on Allocate without startup granularity, got {alloc_err:?}"
+    );
+    let batch_err = worker.allocate_batch(gpu_loc, vec![16, 16]).expect_err(
+        "allocate_batch targeting a GPU without startup granularity must fail explicitly",
+    );
+    assert!(
+        matches!(
+            batch_err,
+            ::storage::Error::Server {
+                kind: ErrorKind::Unavailable,
+                ..
+            }
+        ),
+        "expected ErrorKind::Unavailable on AllocateBatch without startup granularity, got {batch_err:?}"
+    );
 
     let err = worker
         .derive(
