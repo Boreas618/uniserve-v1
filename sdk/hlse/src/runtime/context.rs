@@ -691,9 +691,6 @@ pub struct Pages {
     pub queries: Tensor,
     /// `[tokens]` I64: the slot each token writes, `-1` for none.
     pub slots: Tensor,
-    /// `[bytes]` U8: the kernel's transient memory, which the base reserves for the step and
-    /// zeroes before its first use.
-    pub workspace: Tensor,
     /// `[rows, width]` U32, entry for entry of `tables`: non-zero where the step may write the
     /// entry's block, zero where it only reads it (a shared block) and on the padding. A kernel
     /// that computes a token's slot from the tables itself writes no slot whose entry is zero.
@@ -731,12 +728,11 @@ pub fn pages(present: &Tensor, layer: usize, name: &str) -> Result<Pages> {
         offsets,
         queries,
         slots,
-        workspace,
         writable,
         entries,
     ] = handles.try_into().map_err(|handles: Vec<u32>| {
         crate::Error::new(format!(
-            "an appended context's field is eleven tensors, and the base lent {}",
+            "an appended context's field is ten tensors, and the base lent {}",
             handles.len()
         ))
     })?;
@@ -762,7 +758,6 @@ pub fn pages(present: &Tensor, layer: usize, name: &str) -> Result<Pages> {
         offsets: Tensor::from_handle(offsets),
         queries: Tensor::from_handle(queries),
         slots: Tensor::from_handle(slots),
-        workspace: Tensor::from_handle(workspace),
         writable: Tensor::from_handle(writable),
         entries: lent(entries),
         page: page as usize,

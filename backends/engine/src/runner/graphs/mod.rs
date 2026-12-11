@@ -172,6 +172,15 @@ impl Profiles {
             .unwrap_or(0);
     }
 
+    /// Per-bucket activation peak bytes currently recorded in these profiles (omitting buckets
+    /// with no recorded peak).
+    pub(crate) fn bucket_peaks(&self) -> std::collections::HashMap<Bucket, u64> {
+        self.buckets
+            .iter()
+            .filter_map(|(bucket, profile)| profile.peak.map(|peak| (bucket.clone(), peak)))
+            .collect()
+    }
+
     /// The profiles of a runner that profiles no bucket (a media rank's, whose calls are profiled
     /// apart: `MediaRunner::profile`), whose forwards stage `values` bytes of host values.
     pub(crate) fn of_values(values: u64) -> Self {
@@ -574,6 +583,27 @@ impl Graphs {
         Self {
             device: None,
             profile: Context::meta(None),
+            preparing: Context::meta(None),
+            inputs,
+            slots: 2,
+            input_block: RefCell::new(None),
+            launch_barrier: RefCell::new(None),
+            extra_launch_barriers: RefCell::new(Vec::new()),
+            eager_staging: RefCell::new(VecDeque::new()),
+            shadow_graphs: RefCell::new(std::collections::HashMap::new()),
+            arena: RefCell::new(None),
+            state: RefCell::new(State::new(kernels, None)),
+        }
+    }
+
+    /// Meta graphs backed by a workspace-sizing context on `stream` ([`Context::sizing`]):
+    /// allocates no device memory and launches no kernels, while answering native `hlse_plan`
+    /// workspace queries so each profiled bucket's peak includes exact plan-sized temporary
+    /// workspaces (`Tensor::temporary`).
+    pub fn sizing(stream: Stream, kernels: Arc<Generation>, inputs: u64) -> Self {
+        Self {
+            device: None,
+            profile: Context::sizing(stream),
             preparing: Context::meta(None),
             inputs,
             slots: 2,
@@ -1136,6 +1166,23 @@ impl Graphs {
     /// As [`Graphs::set_axes`].
     pub fn measuring(&self, kernels: Arc<Generation>, inputs: u64) -> Result<Self> {
         let graphs = Self::meta(kernels, inputs);
+        self.apply_splits(&graphs)?;
+        Ok(graphs)
+    }
+
+    /// As [`Graphs::measuring`], but uses a workspace-sizing context on these graphs' device
+    /// stream when present ([`Graphs::sizing`]) so each profiled bucket's peak includes exact
+    /// native `hlse_plan` workspaces (`Tensor::temporary`) without allocating GPU memory or
+    /// launching kernels.
+    ///
+    /// # Errors
+    ///
+    /// As [`Graphs::set_axes`].
+    pub fn measuring_workspaces(&self, kernels: Arc<Generation>, inputs: u64) -> Result<Self> {
+        let graphs = match &self.device {
+            Some(cuda) => Self::sizing(cuda.stream.clone(), kernels, inputs),
+            None => Self::meta(kernels, inputs),
+        };
         self.apply_splits(&graphs)?;
         Ok(graphs)
     }

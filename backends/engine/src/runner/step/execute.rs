@@ -1764,6 +1764,42 @@ impl ModelRunner {
         })
     }
 
+    /// Walks `buckets` of `model` under a workspace-sizing context ([`Graphs::measuring_workspaces`])
+    /// once `kernels` holds the compiled modules, returning each bucket's exact activation peak
+    /// including plan-sized temporary workspaces (`Tensor::temporary`) without allocating GPU
+    /// memory or launching kernels.
+    pub(crate) fn size_shadow_workspaces(
+        &self,
+        model: &Arc<crate::package::PackageModel>,
+        kernels: &Arc<ops::Generation>,
+        buckets: &[Bucket],
+        width: u32,
+    ) -> Result<std::collections::HashMap<Bucket, u64>> {
+        let graphs = self
+            .active
+            .graphs
+            .measuring_workspaces(Arc::clone(kernels), self.active.graphs.inputs_bytes())?;
+        let mut profiled = self.remodeled(model, graphs)?;
+        let distributed = model.keeps_distributions();
+        profiled.active.slots = match profiled.active.slots.holds_less(width, distributed) {
+            true => profiled.active.slots.with_future(width, distributed)?,
+            false => profiled.active.slots.keeping(distributed),
+        };
+        let graphs = Forward::graphs(profiled.as_ref());
+        graphs.set_defer_profile_symmetric(true);
+        let result = buckets.iter().try_for_each(|bucket| {
+            graphs
+                .profile_with(bucket, Forward::packages(profiled.as_ref()), || {
+                    profiled.shadow_forward(bucket).map(drop)
+                })
+                .map(|_| ())
+        });
+        graphs.set_defer_profile_symmetric(false);
+        let _ = graphs.take_deferred_profile_symmetric();
+        result?;
+        Ok(graphs.profiles().bucket_peaks())
+    }
+
     /// The runner of `model`, a candidate generation's, over this runner's stream, slot state,
     /// cache, communicators and expert union, computing under `kernels` in `region` (this
     /// runner's region for `None`) with input slots of `values` bytes, its graphs adopting

@@ -351,7 +351,6 @@ fn kv_storage_open_runs_protected_tables_and_per_page_end_to_end_on_gpu() {
         slots: 2,
         width: 4,
         segments: None,
-        workspace_bytes: 1 << 20,
         step: StepCounts::default(),
         queue_depth: 2,
         write_protection: proto::config::WriteProtection::Always,
@@ -485,7 +484,6 @@ fn dual_arena_meta_layout_translates_ro_and_rw_and_enforces_trial_publish_barrie
         slots: 2,
         width: 4,
         segments: None,
-        workspace_bytes: 1 << 20,
         step: StepCounts { pages: 4 },
         queue_depth: 2,
         write_protection: WriteProtection::Always,
@@ -642,7 +640,6 @@ fn dual_arena_sync_host_accepts_imported_blocks_moved_to_immutable_and_direct_ro
         slots: 3,
         width: 4,
         segments: None,
-        workspace_bytes: 1 << 20,
         step: StepCounts { pages: 4 },
         queue_depth: 2,
         write_protection: WriteProtection::Always,
@@ -839,7 +836,6 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
         slots: 2,
         width: 8,
         segments: None,
-        workspace_bytes: 1 << 20,
         step: StepCounts { pages: 4 },
         queue_depth: 2,
         write_protection: WriteProtection::Always,
@@ -1097,7 +1093,6 @@ fn dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu() {
                 slots: 2,
                 width: 4,
                 segments: None,
-                workspace_bytes: 1 << 20,
                 step: StepCounts { pages: 4 },
                 queue_depth: 2,
                 write_protection: WriteProtection::Always,
@@ -1143,7 +1138,6 @@ fn off_mode_disables_kv_and_table_dual_mapping_on_gpu() {
             slots: 2,
             width: 4,
             segments: None,
-            workspace_bytes: 1 << 20,
             step: StepCounts { pages: 4 },
             queue_depth: 2,
             write_protection: WriteProtection::Off,
@@ -1236,7 +1230,6 @@ fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premappe
         slots,
         width: 4,
         segments: None,
-        workspace_bytes: 1 << 20,
         step: StepCounts {
             pages: slots * spares_per_slot,
         },
@@ -1433,4 +1426,60 @@ fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premappe
         )
         .unwrap();
     assert_eq!(handle.mapped_chunks(), 2);
+}
+
+#[test]
+fn kv_cache_fixed_bytes_reserves_zero_static_attention_workspace() {
+    use proto::config::WriteProtection;
+    use tensor::DType;
+
+    let field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: DType::BF16,
+        dims: vec![4, 128],
+    };
+    let kv = ContextLayout::appended_planes("kv", (0, 0), 32, vec![field("keys"), field("values")]);
+    let layout = std::sync::Arc::new(super::CacheLayout::new(&[kv], 64, DType::BF16).unwrap());
+    let slots = 64;
+    let width = 64;
+    let step = StepCounts::default();
+
+    for write_protection in [WriteProtection::Off, WriteProtection::Always] {
+        let config = super::KvCacheConfig {
+            layout: std::sync::Arc::clone(&layout),
+            units: 16,
+            unit_bytes: super::layout::MAX_ALIGN,
+            slots,
+            width,
+            segments: None,
+            step,
+            queue_depth: 2,
+            write_protection,
+        };
+        let expected_tables = match write_protection {
+            WriteProtection::Off => {
+                super::tables::DeviceTables::logical_bytes(&layout, slots, width)
+            }
+            WriteProtection::Always => super::tables::DeviceTables::protected_bytes(
+                &layout,
+                slots,
+                width,
+                super::layout::MAX_ALIGN,
+            ),
+        };
+        let expected_extra = match write_protection {
+            WriteProtection::Off => 0,
+            WriteProtection::Always => layout.per_page_bytes(super::layout::MAX_ALIGN),
+        };
+        assert_eq!(
+            config.fixed_bytes(),
+            expected_tables + expected_extra,
+            "fixed_bytes must equal exact step + tables + per-page state with zero hardcoded \
+             attention workspace ({write_protection:?})"
+        );
+        let cache =
+            KvStorage::meta(config).expect("appended meta arena opens without static workspace");
+        let blocks = cache.blocks(0).expect("appended class lends blocks");
+        assert_eq!(blocks.layers(), 32);
+    }
 }

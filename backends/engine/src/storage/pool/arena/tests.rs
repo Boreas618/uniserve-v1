@@ -1230,7 +1230,6 @@ fn split_release_uncommitted_drop_triggers_raii_rollback_once() {
         slots: 2,
         width: 4,
         segments: None,
-        workspace_bytes: 1 << 20,
         step: StepCounts { pages: 0 },
         queue_depth: 1,
         write_protection: WriteProtection::Off,

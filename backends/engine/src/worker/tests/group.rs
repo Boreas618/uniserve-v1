@@ -985,7 +985,6 @@ impl HeldArena {
             slots: 2,
             width: 4,
             segments: None,
-            workspace_bytes: 1 << 20,
             step: Default::default(),
             queue_depth: 2,
             write_protection: proto::config::WriteProtection::Off,

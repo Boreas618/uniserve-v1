@@ -375,9 +375,22 @@ fn remodel_rank(
             .with_modules(loaded),
     );
 
+    // Query exact plan-sized temporary workspaces (such as trtllm multi-CTA attention scratch) now
+    // that candidate modules are loaded, without allocating GPU scratch or launching kernels.
+    let (planned_peaks, inputs_bytes) = {
+        let runner = service::lock(&rank.runner);
+        let peaks = runner
+            .size_shadow_workspaces(&opened.model, &kernels, buckets, width)
+            .map_err(|error| Failure::clean(format!("sizing candidate workspaces: {error}")))?;
+        (peaks, runner.graphs().inputs_bytes())
+    };
+    let mut profiles = profile.profiles;
+    profiles.plan_peaks(&planned_peaks);
+    let planned_region = profiles.region_bytes(inputs_bytes).max(profile.peak);
+
     // Exact activation region allocation (zero headroom): reuse `GoldenRank`'s region when the
-    // candidate's profiled peak fits; otherwise book exact VMM-rounded peak in `DeviceStorage`.
-    let peak = (profile.peak as usize).max(1);
+    // candidate's planned peak fits; otherwise book exact VMM-rounded peak in `DeviceStorage`.
+    let peak = (planned_region as usize).max(1);
     let client = rank.client.as_deref();
     let mut prior_outside: Option<u64> = None;
     let (range, region) = match peak <= rank.region_bytes {
@@ -411,7 +424,7 @@ fn remodel_rank(
             &opened.model,
             Arc::clone(&kernels),
             (range, profile.inputs.max(1)),
-            &profile.profiles,
+            &profiles,
             width,
         )
         .map_err(|error| {
