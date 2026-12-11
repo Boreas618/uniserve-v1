@@ -77,6 +77,8 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Mtp",
     "MC_MtpLong",
     "MC_Tenants",
+    "MC_Replace",
+    "MC_Pause",
     "MC_Tier",
     "MC_Disagg",
     "MC_SkipReading",
@@ -150,6 +152,16 @@ CONFIG_DECLS: dict[str, dict[str, Any]] = {
         "prompts": {"r1": "aba", "r2": "aba"},
         "homes": {"r1": "g1", "r2": "g1"},
         "salts": {"r1": "s1", "r2": "s2"},
+    },
+    "MC_Replace": {
+        "contexts": [("kv", _KV), ("gdn", _GDN)],
+        "prompts": {"r1": "aba", "r2": "abb"},
+        "homes": {"r1": "g1", "r2": "g1"},
+    },
+    "MC_Pause": {
+        "contexts": [("kv", _KV), ("gdn", _GDN)],
+        "prompts": {"r1": "aba", "r2": "aba"},
+        "homes": {"r1": "g1", "r2": "g1"},
     },
     "MC_Tier": {
         "contexts": [("kv", _KV), ("gdn", _GDN)],
@@ -333,6 +345,7 @@ class Normalizer:
                 (self.key(t[0]) for t in st["tier"]["$set"]), key=json.dumps
             ),
             "ver": st["ver"],
+            "publishing": st["publishing"],
         }
 
     def trace(self, trace: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -399,6 +412,10 @@ class Normalizer:
                 norm["g"] = self.meta["groups"].index(args[1])
             elif act == "Fault":
                 norm["g"] = self.meta["groups"].index(args[0])
+            elif act == "Replace":
+                norm["ver"] = st["ver"]
+            elif act == "SetPublishing":
+                norm["publishing"] = st["publishing"]
             elif args:
                 norm["r"] = self.meta["requests"].index(args[0])
             out.append(norm)

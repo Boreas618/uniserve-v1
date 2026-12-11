@@ -219,13 +219,12 @@ pub(crate) fn switch(
 
             // A scheduler that refuses the schedule, or that stopped before it took the trial's
             // numerics, serves its own, and so do the others.
-            let taken =
-                every(replies, "the generation's schedule").and_then(|()| renumber(schedulers, trial));
+            let taken = every(replies, "the generation's schedule")
+                .and_then(|()| renumber(schedulers, trial, false));
             if let Err(failure) = taken {
-                let back = renumber(schedulers, kept_numerics).and_then(|()| {
-                    ask(&took, Message::RollbackSchedule)
-                        .and_then(|replies| every(replies, "the previous schedule"))
-                });
+                let back = ask(&took, Message::RollbackSchedule)
+                    .and_then(|replies| every(replies, "the previous schedule"))
+                    .and_then(|()| renumber(schedulers, kept_numerics, false));
                 if let Err(error) = back {
                     tracing::error!(%error, generation, "a scheduler did not serve its schedule again");
                 }
@@ -262,10 +261,10 @@ pub(crate) fn switch(
                 );
                 served.set_schedule(kept);
                 served.set_kernels(kept);
-                let renumbered = renumber(schedulers, kept_numerics);
                 let schedules = ask(schedulers, Message::RollbackSchedule)
                     .and_then(|replies| every(replies, "the previous schedule"));
-                devices.and(renumbered).and(schedules)
+                let renumbered = renumber(schedulers, kept_numerics, true);
+                devices.and(schedules).and(renumbered)
             });
             if let Err(error) = back {
                 tracing::error!(%error, generation, "a switch that failed was not rolled back");
@@ -363,7 +362,7 @@ fn switch_whole(
         )?;
         served.set_schedule(generation);
         served.set_kernels(generation);
-        renumber(schedulers, trial)?;
+        renumber(schedulers, trial, false)?;
         ask(schedulers, |reply| {
             Message::SetGraphs(Arc::clone(next), reply)
         })
@@ -377,13 +376,13 @@ fn switch_whole(
             give_back();
             served.set_schedule(kept_generation);
             served.set_kernels(kept_generation);
-            let renumbered = renumber(schedulers, kept_numerics);
+            let schedules = ask(&took, Message::RollbackSchedule)
+                .and_then(|replies| every(replies, "the previous schedule"));
+            let renumbered = renumber(schedulers, kept_numerics, false);
             let limits = ask(schedulers, |reply| {
                 Message::SetGraphs(Arc::clone(kept), reply)
             });
-            let schedules = ask(&took, Message::RollbackSchedule)
-                .and_then(|replies| every(replies, "the previous schedule"));
-            renumbered.and(limits.map(drop)).and(schedules)
+            schedules.and(renumbered).and(limits.map(drop))
         });
         if let Err(error) = back {
             tracing::error!(%error, generation, "a switch that failed was not rolled back");
@@ -625,7 +624,7 @@ pub(crate) fn commit(
             .map_err(|_| stopped(index))?;
     }
     if let Some(numerics) = numerics {
-        at_boundary(schedulers, || renumber(schedulers, numerics))
+        at_boundary(schedulers, || renumber(schedulers, numerics, false))
             .with_context(|| format!("keying the blocks of generation {generation}"))?;
     }
     if let Err(error) = reclaim_at_boundary(schedulers, workers, binding) {
@@ -658,6 +657,7 @@ pub(crate) fn rollback(
     served: &Generations,
     ((generation, kept), numerics): ((u64, u64), Numerics),
     limits: Option<&Arc<GraphLimits>>,
+    untrusted: bool,
 ) -> Result<()> {
     at_boundary(schedulers, || {
         let devices = ended(
@@ -666,7 +666,12 @@ pub(crate) fn rollback(
         );
         served.set_kernels(kept);
         served.set_schedule(kept);
-        let renumbered = renumber(schedulers, numerics);
+        // Restore the kept schedule and re-enable publication before `renumber` preempts and
+        // resumes running requests so resumed traffic executes under the kept schedule with
+        // publishing active.
+        let schedules = ask(schedulers, Message::RollbackSchedule)
+            .and_then(|replies| every(replies, "the previous schedule"));
+        let renumbered = renumber(schedulers, numerics, untrusted);
 
         let shaped = match limits {
             Some(limits) => ask(schedulers, |reply| {
@@ -675,8 +680,6 @@ pub(crate) fn rollback(
             .map(drop),
             None => Ok(()),
         };
-        let schedules = ask(schedulers, Message::RollbackSchedule)
-            .and_then(|replies| every(replies, "the previous schedule"));
         // A device that did not roll back may still serve the generation: its regions and
         // models stay until the epoch ends.
         let (regions, models) = match &devices {
@@ -689,22 +692,27 @@ pub(crate) fn rollback(
             tracing::warn!(generation, %error, "boundary reclamation after rollback failed");
         }
         devices
+            .and(schedules)
             .and(renumbered)
             .and(shaped)
-            .and(schedules)
             .and(regions)
             .and(models)
     })
 }
 
 /// Has every scheduler key the blocks of the batches it forms from here on by `numerics`
-/// (`Message::Numerics`), within a boundary of every scheduler that its caller holds.
+/// (`Message::Numerics`), within a boundary of every scheduler that its caller holds. When
+/// `force_preempt` is true (an untrusted rollback), running requests are preempted and resumed
+/// from pre-trial trusted blocks even if `numerics` is unchanged.
 ///
 /// # Errors
 ///
 /// A scheduler that stopped.
-fn renumber(schedulers: &[Sender<Message>], numerics: Numerics) -> Result<()> {
-    ask(schedulers, |reply| Message::Numerics(numerics, reply)).map(drop)
+fn renumber(schedulers: &[Sender<Message>], numerics: Numerics, force_preempt: bool) -> Result<()> {
+    ask(schedulers, |reply| {
+        Message::Numerics(numerics, force_preempt, reply)
+    })
+    .map(drop)
 }
 
 /// Maximum unreferenced GPU module images unloaded inside one quiescent boundary pause so

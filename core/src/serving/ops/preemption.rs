@@ -84,7 +84,7 @@ impl Serving {
             final(self).contexts.reqs@[slot as int].state == RequestState::Waiting,
             final(self).contexts.reqs@[slot as int].steps@.len() == 0,
             final(self).pending == old(self).pending,
-            final(self).contexts.ver == old(self).contexts.ver,
+            final(self).contexts.computation == old(self).contexts.computation,
             final(self).contexts.max_ahead == old(self).contexts.max_ahead,
     {
         let ghost pre = *self;

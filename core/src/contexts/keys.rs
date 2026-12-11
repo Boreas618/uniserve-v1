@@ -8,11 +8,12 @@
 //! are the placeholder its prompt's text stands at them; the input's digest and the rows of it
 //! the block holds key it, as vLLM keys a block by the `mm_hash` of each input it overlaps
 //! (`extra_keys`), so two prompts whose text is the same and whose inputs differ share no block. The key of a
-//! block (or snapshot) is the digest of the declaration's version, the context, the key's form,
-//! the chain value of the prefix it covers (a `content` block's own tokens and rows chained from
-//! the same root), and the tokens past the block a context declared `after` depends on. Every
-//! key thus covers the salt: requests of different salts never name the same block (C15
-//! `SaltIsolated`).
+//! block (or snapshot) is the digest of the declaration's computation digest, the context, the
+//! key's form, the chain value of the prefix it covers (a `content` block's own tokens and rows
+//! chained from the same root), and the tokens past the block a context declared `after` depends
+//! on. Every key thus covers both the computation digest and the salt: requests of different
+//! computations or salts never name the same block (C15 `SaltIsolated`), while returning to a
+//! prior computation digest maps blocks previously published under it again.
 //!
 //! Named backend assumption H1: these digests do not collide. Every comparison of keys in the
 //! layer compares digests; the layer's proofs keep each shared position a request maps in a
@@ -106,13 +107,19 @@ pub open spec fn spec_form_tag(form: KeyForm) -> u64 {
     }
 }
 
-/// The digest of a key: its version, context and form, the chain value of the prefix it
+/// The digest of a key: its computation digest, context and form, the chain value of the prefix it
 /// covers, and the `tail` tokens past that prefix it covers too.
-pub open spec fn spec_final(ver: nat, ctx: nat, form: KeyForm, chain: Seq<u8>, tail: Seq<Token>) -> Seq<u8> {
+pub open spec fn spec_final(
+    computation: Key,
+    ctx: nat,
+    form: KeyForm,
+    chain: Seq<u8>,
+    tail: Seq<Token>,
+) -> Seq<u8> {
     let x = spec_sha256(spec_page_key_input(chain, 0, 1, tail));
     spec_sha256(
         spec_len_prefixed(b"hlse-context-key"@)
-            + spec_u64_to_le_bytes(ver as u64)
+            + spec_len_prefixed(computation.0@)
             + spec_u64_to_le_bytes(ctx as u64)
             + spec_u64_to_le_bytes(spec_form_tag(form))
             + spec_len_prefixed(x),
@@ -124,7 +131,7 @@ pub open spec fn spec_final(ver: nat, ctx: nat, form: KeyForm, chain: Seq<u8>, t
 /// rows, else the chain of the prefix through it and the `after` tokens past it
 /// (`spec::block_key_spec`), each chained from `salt`'s root.
 pub open spec fn spec_block_digest(
-    ver: nat,
+    computation: Key,
     c: nat,
     by_content: bool,
     after: nat,
@@ -136,7 +143,7 @@ pub open spec fn spec_block_digest(
 ) -> Seq<u8> {
     if by_content {
         spec_final(
-            ver,
+            computation,
             c,
             KeyForm::Content,
             spec_sha256(spec_page_key_input(spec_chain_root(salt), 0, 0, spec_block_words(s, x, (k + 1) as nat, b))),
@@ -144,7 +151,7 @@ pub open spec fn spec_block_digest(
         )
     } else {
         spec_final(
-            ver,
+            computation,
             c,
             KeyForm::Prefix,
             spec_chain(salt, s, x, (k + 1) as nat, b),
@@ -156,7 +163,7 @@ pub open spec fn spec_block_digest(
 /// The digest of the snapshot of an overwritten context at block-aligned depth `d` of a request
 /// of isolation key `salt` (`spec::snap_key_spec`).
 pub open spec fn spec_snap_digest(
-    ver: nat,
+    computation: Key,
     c: nat,
     salt: Seq<u8>,
     s: Seq<Token>,
@@ -164,7 +171,7 @@ pub open spec fn spec_snap_digest(
     d: int,
     b: nat,
 ) -> Seq<u8> {
-    spec_final(ver, c, KeyForm::Snapshot, spec_chain(salt, s, x, (d / (b as int)) as nat, b), Seq::empty())
+    spec_final(computation, c, KeyForm::Snapshot, spec_chain(salt, s, x, (d / (b as int)) as nat, b), Seq::empty())
 }
 
 /// The digest of the tail of an appended context at depth `e` (inside a block) of a request of
@@ -173,7 +180,7 @@ pub open spec fn spec_snap_digest(
 /// partial block `[(e / b) * b, e)`, under the tail's own form, so that it names no block key's
 /// digest and no key is chained from it.
 pub open spec fn spec_tail_digest(
-    ver: nat,
+    computation: Key,
     c: nat,
     salt: Seq<u8>,
     s: Seq<Token>,
@@ -183,7 +190,7 @@ pub open spec fn spec_tail_digest(
 ) -> Seq<u8> {
     let lo = (e / (b as int)) * (b as int);
     spec_final(
-        ver,
+        computation,
         c,
         KeyForm::Tail,
         spec_chain(salt, s, x, (e / (b as int)) as nat, b),
@@ -376,9 +383,9 @@ fn chain_next(prev: &Key, s: &[Token], x: &[Placeholder], k: usize, b: usize) ->
 }
 
 /// The digest of a key (`spec_final`).
-pub(crate) fn final_digest(ver: usize, ctx: usize, form: KeyForm, chain: &Key, tail: &[Token]) -> (res: Key)
+pub(crate) fn final_digest(computation: Key, ctx: usize, form: KeyForm, chain: &Key, tail: &[Token]) -> (res: Key)
     ensures
-        res.0@ == spec_final(ver as nat, ctx as nat, form, chain.0@, tail@),
+        res.0@ == spec_final(computation, ctx as nat, form, chain.0@, tail@),
 {
     let x = page_key(chain, 0, 1, tail);
     let tag: u64 = match form {
@@ -388,7 +395,7 @@ pub(crate) fn final_digest(ver: usize, ctx: usize, form: KeyForm, chain: &Key, t
         KeyForm::Tail => 3,
     };
     let mut digest = Digest::new(b"hlse-context-key");
-    digest.number(ver as u64);
+    digest.bytes(&computation.0);
     digest.number(ctx as u64);
     digest.number(tag);
     digest.bytes(&x.0);
@@ -453,10 +460,10 @@ pub(crate) fn extend_chain(chain: &mut Vec<Key>, Ghost(salt): Ghost<Seq<u8>>, s:
     }
 }
 
-/// Version, context index, and block size identifying a digest computation scope.
+/// Computation digest, context index, and block size identifying a digest computation scope.
 #[derive(Clone, Copy)]
 pub(crate) struct DigestScope {
-    pub(crate) ver: usize,
+    pub(crate) computation: Key,
     pub(crate) ctx: usize,
     pub(crate) block_size: usize,
 }
@@ -485,9 +492,9 @@ pub(crate) fn block_digest(
         rec.chain@.len() == (rec.tokens@.len() as int) / (scope.block_size as int) + 1,
         forall|j: int| 0 <= j < rec.chain@.len() ==> (#[trigger] rec.chain@[j]).0@ == spec_chain(rec._salt@, rec.tokens@, rec.inputs@, j as nat, scope.block_size as nat),
     ensures
-        res.0@ == spec_block_digest(scope.ver as nat, scope.ctx as nat, by_content, after as nat, rec._salt@, rec.tokens@, rec.inputs@, k as int, scope.block_size as nat),
+        res.0@ == spec_block_digest(scope.computation, scope.ctx as nat, by_content, after as nat, rec._salt@, rec.tokens@, rec.inputs@, k as int, scope.block_size as nat),
 {
-    let ver = scope.ver;
+    let computation = scope.computation;
     let c = scope.ctx;
     let b = scope.block_size;
     let s = rec.tokens;
@@ -509,13 +516,13 @@ pub(crate) fn block_digest(
             assert(chain@[0].0@ == spec_chain(salt, s@, x@, 0, b as nat));
         }
         let none: Vec<Token> = Vec::new();
-        final_digest(ver, c, KeyForm::Content, &one, none.as_slice())
+        final_digest(computation, c, KeyForm::Content, &one, none.as_slice())
     } else {
         let tail = vstd::slice::slice_subrange(s, (k + 1) * b, (k + 1) * b + after);
         proof {
             assert(tail@ =~= s@.subrange(((k + 1) * b) as int, ((k + 1) * b + after) as int));
         }
-        final_digest(ver, c, KeyForm::Prefix, &chain[k + 1], tail)
+        final_digest(computation, c, KeyForm::Prefix, &chain[k + 1], tail)
     }
 }
 
@@ -531,9 +538,9 @@ pub(crate) fn tail_digest(
         rec.chain@.len() == (rec.tokens@.len() as int) / (scope.block_size as int) + 1,
         forall|j: int| 0 <= j < rec.chain@.len() ==> (#[trigger] rec.chain@[j]).0@ == spec_chain(rec._salt@, rec.tokens@, rec.inputs@, j as nat, scope.block_size as nat),
     ensures
-        res.0@ == spec_tail_digest(scope.ver as nat, scope.ctx as nat, rec._salt@, rec.tokens@, rec.inputs@, e as int, scope.block_size as nat),
+        res.0@ == spec_tail_digest(scope.computation, scope.ctx as nat, rec._salt@, rec.tokens@, rec.inputs@, e as int, scope.block_size as nat),
 {
-    let ver = scope.ver;
+    let computation = scope.computation;
     let c = scope.ctx;
     let b = scope.block_size;
     let s = rec.tokens;
@@ -548,7 +555,7 @@ pub(crate) fn tail_digest(
     }
     let lo = full * b;
     let words = block_words(s, x, lo, e);
-    final_digest(ver, c, KeyForm::Tail, &chain[full], words.as_slice())
+    final_digest(computation, c, KeyForm::Tail, &chain[full], words.as_slice())
 }
 
 /// The digest of the snapshot at block-aligned depth `d` of an overwritten context over the
@@ -565,9 +572,9 @@ pub(crate) fn snap_digest(
         chain@.len() == (rec.1.len() as int) / (scope.block_size as int) + 1,
         forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(rec.0, rec.1, rec.2, j as nat, scope.block_size as nat),
     ensures
-        res.0@ == spec_snap_digest(scope.ver as nat, scope.ctx as nat, rec.0, rec.1, rec.2, d as int, scope.block_size as nat),
+        res.0@ == spec_snap_digest(scope.computation, scope.ctx as nat, rec.0, rec.1, rec.2, d as int, scope.block_size as nat),
 {
-    let ver = scope.ver;
+    let computation = scope.computation;
     let c = scope.ctx;
     let b = scope.block_size;
     let ghost salt = rec.0;
@@ -578,7 +585,7 @@ pub(crate) fn snap_digest(
             requires d <= s.len(), b >= 1;
     }
     let none: Vec<Token> = Vec::new();
-    final_digest(ver, c, KeyForm::Snapshot, &chain[d / b], none.as_slice())
+    final_digest(computation, c, KeyForm::Snapshot, &chain[d / b], none.as_slice())
 }
 
 /// A request's record with the chain values of every block prefix of it under its isolation key
@@ -612,21 +619,21 @@ impl Chained {
 
     /// The chain values under `salt` of the record `prompt` with placeholders `inputs` in
     /// blocks of `block_size` positions, and the digests of the blocks of each context of
-    /// `decls` that appends, as the declaration of version `ver` keys them; `None` for blocks
-    /// of no position.
+    /// `decls` that appends, as the declaration of computation digest `computation` keys them;
+    /// `None` for blocks of no position.
     pub fn new(
         salt: Vec<u8>,
         prompt: Vec<Token>,
         inputs: Vec<Placeholder>,
         block_size: usize,
-        ver: usize,
+        computation: Key,
         decls: &[ContextDecl],
     ) -> (res: Option<Self>) {
         if block_size == 0 {
             return None;
         }
         let chain = chain_of(salt.as_slice(), prompt.as_slice(), inputs.as_slice(), block_size);
-        let digests = Box::new(Digests::new(Ghost(salt@), &prompt, &inputs, block_size, &chain, ver, decls));
+        let digests = Box::new(Digests::new(Ghost(salt@), &prompt, &inputs, block_size, &chain, computation, decls));
         Some(Chained { salt, prompt, inputs, block_size, chain, digests })
     }
 
@@ -638,7 +645,7 @@ impl Chained {
     pub fn extend_prefix(
         &self,
         prompt: Vec<Token>,
-        ver: usize,
+        computation: Key,
         decls: &[ContextDecl],
     ) -> (res: Option<Self>) {
         proof {
@@ -681,7 +688,7 @@ impl Chained {
             &prompt,
             &inputs,
             &chain,
-            (b, ver),
+            (b, computation),
             decls,
         ));
         Some(Chained { salt, prompt, inputs, block_size: b, chain, digests })
@@ -730,13 +737,13 @@ impl Chained {
     }
 
     /// The snapshot digest at block-aligned depth `k` (`0 <= k < chain_len()`) of overwritten
-    /// context `ctx` under declaration version `ver`.
-    pub fn snapshot_digest(&self, ver: usize, ctx: usize, k: usize) -> (res: Option<Key>) {
+    /// context `ctx` under computation digest `computation`.
+    pub fn snapshot_digest(&self, computation: Key, ctx: usize, k: usize) -> (res: Option<Key>) {
         if k >= self.chain.len() {
             return None;
         }
         let none: Vec<Token> = Vec::new();
-        Some(final_digest(ver, ctx, KeyForm::Snapshot, &self.chain[k], none.as_slice()))
+        Some(final_digest(computation, ctx, KeyForm::Snapshot, &self.chain[k], none.as_slice()))
     }
 }
 
@@ -757,10 +764,10 @@ impl Clone for Chained {
 }
 
 /// The digests of every block of each appended context over a request's record
-/// (`spec_block_digest`), as the declaration of version `ver` keys them, hashed with its chain
-/// ([`Chained`]). The layer keeps them with the waiting request (`digests_inv` ties them to
-/// that request's record, placeholders, isolation key, and block size, so no second copy of the
-/// prompt or placeholders is retained), and admission moves them directly (`Digests::into_memos`)
+/// (`spec_block_digest`), as the declaration of computation digest `computation` keys them, hashed
+/// with its chain ([`Chained`]). The layer keeps them with the waiting request (`digests_inv` ties
+/// them to that request's record, placeholders, isolation key, and block size, so no second copy of
+/// the prompt or placeholders is retained), and admission moves them directly (`Digests::into_memos`)
 /// while `tier_hits` borrows them in place (`Digests::blocks_ref`) once the declaration still
 /// matches.
 pub(crate) struct Digests {
@@ -773,7 +780,7 @@ pub(crate) struct Digests {
     inputs: Ghost<Seq<Placeholder>>,
     #[cfg_attr(not(verus_keep_ghost), allow(dead_code))]
     block_size: Ghost<nat>,
-    ver: usize,
+    computation: Key,
     /// `[ctx]`: the `content` and `after` the digests of each context are hashed with.
     by_content: Vec<bool>,
     after: Vec<usize>,
@@ -809,7 +816,7 @@ impl Digests {
             || self.blocks@[c]@.len() * (self.block_size@ as int) + (self.after@[c] as int) <= self.record@.len()
         )
         &&& forall|c: int, k: int| 0 <= c < self.blocks@.len() && 0 <= k < self.blocks@[c]@.len()
-            ==> (#[trigger] self.blocks@[c]@[k]).0@ == spec_block_digest(self.ver as nat, c as nat,
+            ==> (#[trigger] self.blocks@[c]@[k]).0@ == spec_block_digest(self.computation, c as nat,
                 self.by_content@[c], self.after@[c] as nat, self.salt@, self.record@, self.inputs@, k, self.block_size@)
     }
 
@@ -821,7 +828,7 @@ impl Digests {
         inputs: &Vec<Placeholder>,
         b: usize,
         chain: &Vec<Key>,
-        ver: usize,
+        computation: Key,
         decls: &[ContextDecl],
     ) -> (res: Self)
         requires
@@ -853,7 +860,7 @@ impl Digests {
                     || blocks@[cc]@.len() * (b as int) + (after@[cc] as int) <= prompt@.len()
                 ),
                 forall|cc: int, k: int| 0 <= cc < c && 0 <= k < blocks@[cc]@.len()
-                    ==> (#[trigger] blocks@[cc]@[k]).0@ == spec_block_digest(ver as nat, cc as nat,
+                    ==> (#[trigger] blocks@[cc]@[k]).0@ == spec_block_digest(computation, cc as nat,
                         by_content@[cc], after@[cc] as nat, salt, prompt@, inputs@, k, b as nat),
             decreases decls@.len() - c,
         {
@@ -882,7 +889,7 @@ impl Digests {
                             == spec_chain(salt, prompt@, inputs@, j as nat, b as nat),
                         k <= count,
                         digests@.len() == k,
-                        forall|i: int| 0 <= i < k ==> (#[trigger] digests@[i]).0@ == spec_block_digest(ver as nat, c as nat,
+                        forall|i: int| 0 <= i < k ==> (#[trigger] digests@[i]).0@ == spec_block_digest(computation, c as nat,
                             decl.by_content, decl.after as nat, salt, prompt@, inputs@, i, b as nat),
                     decreases count - k,
                 {
@@ -901,7 +908,7 @@ impl Digests {
                         _salt: Ghost(salt),
                     };
                     let x = block_digest(
-                        DigestScope { ver, ctx: c, block_size: b },
+                        DigestScope { computation, ctx: c, block_size: b },
                         decl.by_content,
                         decl.after,
                         &rec_chain,
@@ -924,7 +931,7 @@ impl Digests {
                     }
                 };
                 assert forall|cc: int, k: int| 0 <= cc < c + 1 && 0 <= k < blocks@[cc]@.len()
-                    implies (#[trigger] blocks@[cc]@[k]).0@ == spec_block_digest(ver as nat, cc as nat,
+                    implies (#[trigger] blocks@[cc]@[k]).0@ == spec_block_digest(computation, cc as nat,
                         by_content@[cc], after@[cc] as nat, salt, prompt@, inputs@, k, b as nat)
                 by {
                     if cc == c {
@@ -939,7 +946,7 @@ impl Digests {
             record: Ghost(prompt@),
             inputs: Ghost(inputs@),
             block_size: Ghost(b as nat),
-            ver,
+            computation,
             by_content,
             after,
             blocks,
@@ -947,9 +954,9 @@ impl Digests {
     }
 
     /// Extends precomputed digests over a prefix `self.record@` to an extending record `prompt`
-    /// with the same `(salt, inputs, b)`: when `(ver, decls)` matches, every already-hashed block
-    /// of `self` is copied directly (proved equal via [`lemma_block_digest_extend`]) and only the
-    /// suffix blocks beyond `self.blocks[c].len()` are hashed; otherwise hashes from scratch.
+    /// with the same `(salt, inputs, b)`: when `(computation, decls)` matches, every already-hashed
+    /// block of `self` is copied directly (proved equal via [`lemma_block_digest_extend`]) and only
+    /// the suffix blocks beyond `self.blocks[c].len()` are hashed; otherwise hashes from scratch.
     #[verifier::spinoff_prover]
     fn extend_prefix(
         &self,
@@ -957,7 +964,7 @@ impl Digests {
         prompt: &Vec<Token>,
         inputs: &Vec<Placeholder>,
         chain: &Vec<Key>,
-        scope: (usize, usize),
+        scope: (usize, Key),
         decls: &[ContextDecl],
     ) -> (res: Self)
         requires
@@ -973,9 +980,9 @@ impl Digests {
         ensures
             res.spec_for(salt, prompt@, inputs@, scope.0 as nat),
     {
-        let (b, ver) = scope;
-        if !self.matches_decls_slice(ver, decls) {
-            return Digests::new(Ghost(salt), prompt, inputs, b, chain, ver, decls);
+        let (b, computation) = scope;
+        if !self.matches_decls_slice(computation, decls) {
+            return Digests::new(Ghost(salt), prompt, inputs, b, chain, computation, decls);
         }
         let len = prompt.len();
         let mut by_content: Vec<bool> = Vec::with_capacity(decls.len());
@@ -998,7 +1005,7 @@ impl Digests {
                 ),
                 forall|cc: int, k: int| 0 <= cc < self.blocks@.len() && 0 <= k < self.blocks@[cc]@.len()
                     ==> (#[trigger] self.blocks@[cc]@[k]).0@ == spec_block_digest(
-                        ver as nat,
+                        computation,
                         cc as nat,
                         decls@[cc].by_content,
                         decls@[cc].after as nat,
@@ -1020,7 +1027,7 @@ impl Digests {
                     || blocks@[cc]@.len() * (b as int) + (after@[cc] as int) <= prompt@.len()
                 ),
                 forall|cc: int, k: int| 0 <= cc < c && 0 <= k < blocks@[cc]@.len()
-                    ==> (#[trigger] blocks@[cc]@[k]).0@ == spec_block_digest(ver as nat, cc as nat,
+                    ==> (#[trigger] blocks@[cc]@[k]).0@ == spec_block_digest(computation, cc as nat,
                         by_content@[cc], after@[cc] as nat, salt, prompt@, inputs@, k, b as nat),
             decreases decls@.len() - c,
         {
@@ -1054,7 +1061,7 @@ impl Digests {
                         prev@.len() == 0
                             || prev@.len() * (b as int) + (decl.after as int) <= self.record@.len(),
                         forall|i: int| 0 <= i < prev@.len() ==> (#[trigger] prev@[i]).0@ == spec_block_digest(
-                            ver as nat,
+                            computation,
                             c as nat,
                             decl.by_content,
                             decl.after as nat,
@@ -1066,7 +1073,7 @@ impl Digests {
                         ),
                         k <= reuse,
                         digests@.len() == k,
-                        forall|i: int| 0 <= i < k ==> (#[trigger] digests@[i]).0@ == spec_block_digest(ver as nat, c as nat,
+                        forall|i: int| 0 <= i < k ==> (#[trigger] digests@[i]).0@ == spec_block_digest(computation, c as nat,
                             decl.by_content, decl.after as nat, salt, prompt@, inputs@, i, b as nat),
                     decreases reuse - k,
                 {
@@ -1080,7 +1087,7 @@ impl Digests {
                                 b >= 1,
                                 prev@.len() * (b as int) + (decl.after as int) <= self.record@.len();
                         lemma_block_digest_extend(
-                            ver as nat,
+                            computation,
                             c as nat,
                             decl.by_content,
                             decl.after as nat,
@@ -1107,7 +1114,7 @@ impl Digests {
                             == spec_chain(salt, prompt@, inputs@, j as nat, b as nat),
                         k <= count,
                         digests@.len() == k,
-                        forall|i: int| 0 <= i < k ==> (#[trigger] digests@[i]).0@ == spec_block_digest(ver as nat, c as nat,
+                        forall|i: int| 0 <= i < k ==> (#[trigger] digests@[i]).0@ == spec_block_digest(computation, c as nat,
                             decl.by_content, decl.after as nat, salt, prompt@, inputs@, i, b as nat),
                     decreases count - k,
                 {
@@ -1126,7 +1133,7 @@ impl Digests {
                         _salt: Ghost(salt),
                     };
                     let x = block_digest(
-                        DigestScope { ver, ctx: c, block_size: b },
+                        DigestScope { computation, ctx: c, block_size: b },
                         decl.by_content,
                         decl.after,
                         &rec_chain,
@@ -1149,7 +1156,7 @@ impl Digests {
                     }
                 };
                 assert forall|cc: int, k: int| 0 <= cc < c + 1 && 0 <= k < blocks@[cc]@.len()
-                    implies (#[trigger] blocks@[cc]@[k]).0@ == spec_block_digest(ver as nat, cc as nat,
+                    implies (#[trigger] blocks@[cc]@[k]).0@ == spec_block_digest(computation, cc as nat,
                         by_content@[cc], after@[cc] as nat, salt, prompt@, inputs@, k, b as nat)
                 by {
                     if cc == c {
@@ -1164,16 +1171,16 @@ impl Digests {
             record: Ghost(prompt@),
             inputs: Ghost(inputs@),
             block_size: Ghost(b as nat),
-            ver,
+            computation,
             by_content,
             after,
             blocks,
         }
     }
 
-    /// O(C) check that these digests were hashed under version `ver` and matching per-context
-    /// `(by_content, after)` settings of slice `decls`.
-    fn matches_decls_slice(&self, ver: usize, decls: &[ContextDecl]) -> (ok: bool)
+    /// O(C) check that these digests were hashed under computation digest `computation` and
+    /// matching per-context `(by_content, after)` settings of slice `decls`.
+    fn matches_decls_slice(&self, computation: Key, decls: &[ContextDecl]) -> (ok: bool)
         ensures
             ok ==> {
                 &&& self.blocks@.len() == decls@.len()
@@ -1183,7 +1190,7 @@ impl Digests {
                 )
                 &&& forall|c: int, k: int| 0 <= c < self.blocks@.len() && 0 <= k < self.blocks@[c]@.len()
                     ==> (#[trigger] self.blocks@[c]@[k]).0@ == spec_block_digest(
-                        ver as nat,
+                        computation,
                         c as nat,
                         decls@[c].by_content,
                         decls@[c].after as nat,
@@ -1198,13 +1205,13 @@ impl Digests {
         proof {
             use_type_invariant(self);
         }
-        if self.ver != ver || self.blocks.len() != decls.len() {
+        if !self.computation.key_eq(&computation) || self.blocks.len() != decls.len() {
             return false;
         }
         let mut c: usize = 0;
         while c < decls.len()
             invariant
-                self.ver == ver,
+                self.computation == computation,
                 self.blocks@.len() == decls@.len(),
                 self.by_content@.len() == decls@.len(),
                 self.after@.len() == decls@.len(),
@@ -1214,7 +1221,7 @@ impl Digests {
                 ),
                 forall|cc: int, k: int| 0 <= cc < self.blocks@.len() && 0 <= k < self.blocks@[cc]@.len()
                     ==> (#[trigger] self.blocks@[cc]@[k]).0@ == spec_block_digest(
-                        self.ver as nat,
+                        self.computation,
                         cc as nat,
                         self.by_content@[cc],
                         self.after@[cc] as nat,
@@ -1237,9 +1244,9 @@ impl Digests {
         true
     }
 
-    /// O(C) check that these digests were hashed under version `ver` and matching per-context
-    /// `(by_content, after)` settings of `decls`.
-    fn matches_decls(&self, ver: usize, decls: &Vec<ContextDecl>) -> (ok: bool)
+    /// O(C) check that these digests were hashed under computation digest `computation` and
+    /// matching per-context `(by_content, after)` settings of `decls`.
+    fn matches_decls(&self, computation: Key, decls: &Vec<ContextDecl>) -> (ok: bool)
         ensures
             ok ==> {
                 &&& self.blocks@.len() == decls@.len()
@@ -1249,7 +1256,7 @@ impl Digests {
                 )
                 &&& forall|c: int, k: int| 0 <= c < self.blocks@.len() && 0 <= k < self.blocks@[c]@.len()
                     ==> (#[trigger] self.blocks@[c]@[k]).0@ == spec_block_digest(
-                        ver as nat,
+                        computation,
                         c as nat,
                         decls@[c].by_content,
                         decls@[c].after as nat,
@@ -1261,14 +1268,14 @@ impl Digests {
                     )
             },
     {
-        self.matches_decls_slice(ver, decls.as_slice())
+        self.matches_decls_slice(computation, decls.as_slice())
     }
 
     /// Moves the precomputed per-context block digests out without cloning when the declaration
-    /// still matches `(ver, decls)`.
+    /// still matches `(computation, decls)`.
     pub(crate) fn into_memos(
         self,
-        ver: usize,
+        computation: Key,
         decls: &Vec<ContextDecl>,
         Ghost(salt): Ghost<Seq<u8>>,
         Ghost(rec): Ghost<Seq<Token>>,
@@ -1286,23 +1293,23 @@ impl Digests {
                         || memos@[c]@.len() * (b as int) + (decls@[c].after as int) <= rec.len()
                     )
                     &&& forall|c: int, k: int| 0 <= c < memos@.len() && 0 <= k < memos@[c]@.len()
-                        ==> (#[trigger] memos@[c]@[k]).0@ == spec_block_digest(ver as nat, c as nat,
+                        ==> (#[trigger] memos@[c]@[k]).0@ == spec_block_digest(computation, c as nat,
                             decls@[c].by_content, decls@[c].after as nat, salt, rec, inputs, k, b)
                 },
                 None => true,
             },
     {
-        if !self.matches_decls(ver, decls) {
+        if !self.matches_decls(computation, decls) {
             return None;
         }
         Some(self.blocks)
     }
 
     /// Borrows the precomputed per-context block digests in place without cloning when the
-    /// declaration still matches `(ver, decls)`.
+    /// declaration still matches `(computation, decls)`.
     pub(crate) fn blocks_ref(
         &self,
-        ver: usize,
+        computation: Key,
         decls: &Vec<ContextDecl>,
         Ghost(salt): Ghost<Seq<u8>>,
         Ghost(rec): Ghost<Seq<Token>>,
@@ -1320,13 +1327,13 @@ impl Digests {
                         || memos@[c]@.len() * (b as int) + (decls@[c].after as int) <= rec.len()
                     )
                     &&& forall|c: int, k: int| 0 <= c < memos@.len() && 0 <= k < memos@[c]@.len()
-                        ==> (#[trigger] memos@[c]@[k]).0@ == spec_block_digest(ver as nat, c as nat,
+                        ==> (#[trigger] memos@[c]@[k]).0@ == spec_block_digest(computation, c as nat,
                             decls@[c].by_content, decls@[c].after as nat, salt, rec, inputs, k, b)
                 },
                 None => true,
             },
     {
-        if !self.matches_decls(ver, decls) {
+        if !self.matches_decls(computation, decls) {
             return None;
         }
         Some(&self.blocks)
@@ -1367,7 +1374,7 @@ impl Digests {
             record: Ghost(self.record@),
             inputs: Ghost(self.inputs@),
             block_size: Ghost(self.block_size@),
-            ver: self.ver,
+            computation: self.computation,
             by_content,
             after,
             blocks,
@@ -1444,7 +1451,7 @@ fn same_inputs(a: &[Placeholder], b: &[Placeholder]) -> (res: bool)
 
 impl PartialEq for Digests {
     fn eq(&self, other: &Self) -> bool {
-        self.ver == other.ver
+        self.computation == other.computation
             && self.by_content == other.by_content
             && self.after == other.after
             && self.blocks == other.blocks
@@ -1456,7 +1463,7 @@ impl Eq for Digests {}
 impl core::fmt::Debug for Digests {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Digests")
-            .field("ver", &self.ver)
+            .field("computation", &self.computation)
             .field(
                 "blocks",
                 &self.blocks.iter().map(Vec::len).collect::<Vec<_>>(),

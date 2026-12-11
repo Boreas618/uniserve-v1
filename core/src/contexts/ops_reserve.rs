@@ -45,7 +45,7 @@ spec fn step_body(s: Contexts, req: Request) -> bool {
 
 /// `Contexts::content_inv` for one running request `req` of `s`.
 spec fn content_body(s: Contexts, req: Request) -> bool {
-    super::ops_fault::content_body(s.decls@, s.num_indices, s.block_size, s.ver, req)
+    super::ops_fault::content_body(s.decls@, s.num_indices, s.block_size, s.computation, req)
 }
 
 /// `Contexts::retained_inv` for one running request `req` of `s`.
@@ -56,9 +56,10 @@ spec fn retained_body(s: Contexts, req: Request) -> bool {
 /// `post` differs from `pre` in running request `r` alone (the frame every reservation keeps).
 spec fn reserve_frame(pre: Contexts, post: Contexts, r: int) -> bool {
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& 0 <= r < pre.reqs@.len()
     &&& spec_others_same(pre, post, r)
@@ -477,7 +478,7 @@ proof fn lemma_reserve_content(pre: Contexts, post: Contexts, r: usize, bound: u
         && 0 <= i < spec_dev_n(q)
         && #[trigger] q.tab@[c]@[block_of(i, b)] == Cell::Own implies
         q.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
-            post.ver as nat,
+            post.computation,
             c as nat,
             post.decls@[c].by_content,
             post.decls@[c].after as nat,
@@ -503,7 +504,7 @@ proof fn lemma_reserve_content(pre: Contexts, post: Contexts, r: usize, bound: u
         && 0 <= k < post.num_indices as int implies
         match #[trigger] q.tab@[c]@[k] {
             Cell::Shared(d) => d.0@ == spec_block_digest(
-                post.ver as nat,
+                post.computation,
                 c as nat,
                 post.decls@[c].by_content,
                 post.decls@[c].after as nat,
@@ -970,7 +971,7 @@ proof fn lemma_trim_content(pre: Contexts, post: Contexts, r: int, keep: int)
         && 0 <= i < spec_dev_n(q)
         && #[trigger] q.tab@[c]@[block_of(i, b)] == Cell::Own implies
         q.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
-            post.ver as nat,
+            post.computation,
             c as nat,
             post.decls@[c].by_content,
             post.decls@[c].after as nat,
@@ -990,7 +991,7 @@ proof fn lemma_trim_content(pre: Contexts, post: Contexts, r: int, keep: int)
         && 0 <= k < post.num_indices as int implies
         match #[trigger] q.tab@[c]@[k] {
             Cell::Shared(d) => d.0@ == spec_block_digest(
-                post.ver as nat,
+                post.computation,
                 c as nat,
                 post.decls@[c].by_content,
                 post.decls@[c].after as nat,

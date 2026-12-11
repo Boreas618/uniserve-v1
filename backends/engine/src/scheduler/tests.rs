@@ -3302,18 +3302,15 @@ fn handoff_admit_and_lend_flush_stats_without_waiting_for_report_period() {
 
 /// Regression for Stage 5 in-place generation trial: while an in-place generation update is on
 /// trial (`SetSchedule` -> `CommitSchedule` / `RollbackSchedule`), workers arm
-/// `KvStorage::begin_trial` and refuse `kv_rw -> kv_ro` moves into `ImmutableArena`.
-///
-/// The scheduler must:
-/// 1. Answer `kv_ro` publish upcalls (`migrate = false`) with `None` offsets (and emit zero
-///    `Evict`/`Resize` relief) so `BufferPool` leaves blocks unpinned in `MutableArena` and emits
-///    zero refused `Move`s, while `kv_rw` allocations continue normally;
-/// 2. Defer any pre-trial `Completion::Move(kv_rw -> kv_ro)` without head-of-line blocking
-///    intra-arena `kv_rw -> kv_rw` compaction moves;
-/// 3. Immediately resume `kv_rw -> kv_ro` moves and `kv_ro` publish allocations once
-///    `CommitSchedule` or `RollbackSchedule` ends the trial.
+/// During an in-place generation trial (`SetSchedule` -> `CommitSchedule` / `RollbackSchedule`):
+/// 1. `SetSchedule` pauses prefix-cache publication on `Contexts` (`publishing() == false`), so
+///    trial commits keep filled blocks private and never register them in the pool;
+/// 2. Any pre-trial `Completion::Move(kv_rw -> kv_ro)` stays deferred without head-of-line
+///    blocking intra-arena `kv_rw -> kv_rw` compaction moves while workers hold `begin_trial`;
+/// 3. `CommitSchedule` and `RollbackSchedule` immediately restore `publishing() == true` and
+///    dispatch deferred `kv_rw -> kv_ro` moves.
 #[test]
-fn generation_trial_defers_immutable_publish_upcalls_and_moves_until_commit_or_rollback() {
+fn generation_trial_pauses_publishing_and_defers_immutable_moves_until_commit_or_rollback() {
     let DualSchedulerFixture {
         mut sched,
         mut pool,
@@ -3322,6 +3319,11 @@ fn generation_trial_defers_immutable_publish_upcalls_and_moves_until_commit_or_r
         ..
     } = make_dual_scheduler_full(512, 512);
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    assert!(
+        sched.serving.contexts().publishing(),
+        "publication must start active before any generation trial"
+    );
 
     // Enter an in-place generation trial via the real `Prepare` + `SetSchedule` protocol.
     let enter_trial = |sched: &mut Scheduler| {
@@ -3335,82 +3337,13 @@ fn generation_trial_defers_immutable_publish_upcalls_and_moves_until_commit_or_r
         assert!(set_rx.recv().unwrap().is_ok());
     };
     enter_trial(&mut sched);
-
-    let ro_demand = runtime::Demand {
-        owner: OwnerId(1),
-        context: 0,
-        position: 0,
-        arena: 1,
-        bytes: PAGE,
-        align: 64,
-        optional: false,
-        copy_of: None,
-    };
-    let rw_demand = runtime::Demand {
-        arena: 0,
-        ..ro_demand
-    };
-
-    // 1a. `kv_ro` publish upcall during trial replies `[None]` with zero `Evict`/`Resize`.
-    push_completion(
-        &mut pool,
-        RequestId(0),
-        Completion::Upcall {
-            question: 1,
-            migrate: false,
-            arena: Some(1),
-            demands: vec![ro_demand],
-            held: Some(Vec::new()),
-        },
-    );
-    sched.step();
-    let reqs = drain_requests(&mut pool);
     assert!(
-        reqs.iter().any(|(_, r)| matches!(
-            r,
-            Request::Reply {
-                question: 1,
-                offsets,
-                moves,
-            } if offsets == &[None] && moves.is_empty()
-        )),
-        "expected deferred all-None Reply for kv_ro publish upcall during trial, got {reqs:?}"
-    );
-    assert!(
-        !reqs
-            .iter()
-            .any(|(_, r)| matches!(r, Request::Evict { .. } | Request::SetTarget { .. })),
-        "intentional trial deferral must not trigger immutable publish eviction/resize: {reqs:?}"
+        !sched.serving.contexts().publishing(),
+        "SetSchedule must pause prefix-cache publication during a generation trial"
     );
 
-    // 1b. `kv_rw` allocation upcall during trial still places normally.
-    push_completion(
-        &mut pool,
-        RequestId(0),
-        Completion::Upcall {
-            question: 2,
-            migrate: false,
-            arena: Some(0),
-            demands: vec![rw_demand],
-            held: Some(Vec::new()),
-        },
-    );
-    sched.step();
-    let rw_reqs = drain_requests(&mut pool);
-    assert!(
-        rw_reqs.iter().any(|(_, r)| matches!(
-            r,
-            Request::Reply {
-                question: 2,
-                offsets,
-                ..
-            } if offsets.len() == 1 && offsets[0].is_some()
-        )),
-        "kv_rw allocations must continue normally during generation trial, got {rw_reqs:?}"
-    );
-
-    // 2. A pre-trial `kv_rw -> kv_ro` move queued ahead of an intra-arena `kv_rw -> kv_rw` move
-    //    stays deferred without head-of-line blocking the compaction move.
+    // A pre-trial `kv_rw -> kv_ro` move queued ahead of an intra-arena `kv_rw -> kv_rw` move
+    // stays deferred without head-of-line blocking the compaction move.
     let publish_move = Completion::Move {
         id: 10,
         page: Page {
@@ -3474,9 +3407,13 @@ fn generation_trial_defers_immutable_publish_upcalls_and_moves_until_commit_or_r
         "deferred rw -> ro publish move must remain held while trial is active"
     );
 
-    // 3. `CommitSchedule` ends the trial: the deferred `rw -> ro` move dispatches immediately and
-    //    new `kv_ro` publish upcalls allocate normally again.
+    // `CommitSchedule` ends the trial: publication resumes immediately and the deferred
+    // `rw -> ro` move dispatches.
     sched.apply(Message::CommitSchedule);
+    assert!(
+        sched.serving.contexts().publishing(),
+        "CommitSchedule must resume prefix-cache publication"
+    );
     sched.step();
     {
         let mapped_now = mapped.lock().unwrap();
@@ -3487,59 +3424,16 @@ fn generation_trial_defers_immutable_publish_upcalls_and_moves_until_commit_or_r
         );
         assert!(matches!(mapped_now[1], Completion::Move { id: 10, .. }));
     }
-    push_completion(
-        &mut pool,
-        RequestId(0),
-        Completion::Upcall {
-            question: 3,
-            migrate: false,
-            arena: Some(1),
-            demands: vec![ro_demand],
-            held: Some(Vec::new()),
-        },
-    );
-    sched.step();
-    let post_commit_reqs = drain_requests(&mut pool);
-    assert!(
-        post_commit_reqs.iter().any(|(_, r)| matches!(
-            r,
-            Request::Reply {
-                question: 3,
-                offsets,
-                ..
-            } if offsets.len() == 1 && offsets[0].is_some()
-        )),
-        "kv_ro publish upcalls must allocate normally after CommitSchedule, got {post_commit_reqs:?}"
-    );
 
-    // 4. `RollbackSchedule` also clears `generation_trial` and restores `kv_ro` publishing.
+    // `RollbackSchedule` also clears `generation_trial` and restores `publishing`.
     enter_trial(&mut sched);
+    assert!(!sched.serving.contexts().publishing());
     let (rb_tx, rb_rx) = crossbeam_channel::bounded(1);
     sched.apply(Message::RollbackSchedule(rb_tx));
     assert!(rb_rx.recv().unwrap().is_ok());
-    push_completion(
-        &mut pool,
-        RequestId(0),
-        Completion::Upcall {
-            question: 4,
-            migrate: false,
-            arena: Some(1),
-            demands: vec![ro_demand],
-            held: Some(Vec::new()),
-        },
-    );
-    sched.step();
-    let post_rollback_reqs = drain_requests(&mut pool);
     assert!(
-        post_rollback_reqs.iter().any(|(_, r)| matches!(
-            r,
-            Request::Reply {
-                question: 4,
-                offsets,
-                ..
-            } if offsets.len() == 1 && offsets[0].is_some()
-        )),
-        "kv_ro publish upcalls must allocate normally after RollbackSchedule, got {post_rollback_reqs:?}"
+        sched.serving.contexts().publishing(),
+        "RollbackSchedule must resume prefix-cache publication"
     );
 }
 

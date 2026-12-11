@@ -12,6 +12,7 @@ mod support;
 
 use hlse_core::Machine;
 use hlse_core::contexts::{ContextDecl, Contexts, Input as ContextInput, Kind, Output};
+use hlse_core::key::Key;
 use hlse_core::serving::{Input as ServingInput, Output as ServingOutput};
 use hlse_core::storage::{Cause, Completion, Medium, OwnerId, Request};
 use support::{
@@ -85,7 +86,7 @@ fn b06_positions_count_as_computed_only_once_a_finished_step_wrote_them() {
 #[test]
 fn b05_positions_past_a_request_s_length_are_refused() {
     let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
-    let mut machine = Contexts::new(2, 4, 4, 2, declarations, 1);
+    let mut machine = Contexts::new(2, 4, 4, 2, declarations, 1, Key([1; 32]));
     step(
         &mut machine,
         ContextInput::AddRequest {

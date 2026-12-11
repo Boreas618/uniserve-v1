@@ -612,17 +612,6 @@ impl Allocator {
         self.instances[idx].answer((question, migrate), demands, held, requests, pending)
     }
 
-    pub(super) fn defer_publish(
-        &mut self,
-        question: u64,
-        arena: Option<u32>,
-        demands: &[runtime::Demand],
-        held: Option<Vec<runtime::Page>>,
-    ) -> Result<Vec<runtime::Request>, Fault> {
-        let idx = self.target_for_upcall(arena, demands, &held)?;
-        self.instances[idx].defer_publish(question, demands.len(), held)
-    }
-
     pub(super) fn unplaced_all(&self) -> Vec<u64> {
         self.instances
             .iter()
@@ -1247,26 +1236,6 @@ impl LedgerAllocator {
             return self.tell_fixed();
         }
         Ok(Vec::new())
-    }
-
-    fn defer_publish(
-        &mut self,
-        question: u64,
-        demand_count: usize,
-        held: Option<Vec<runtime::Page>>,
-    ) -> Result<Vec<runtime::Request>, Fault> {
-        let mut answers = self.apply_upcall_preamble(held)?;
-        self.unplaced.clear();
-        self.unplaced_places.clear();
-        answers.insert(
-            0,
-            runtime::Request::Reply {
-                question,
-                offsets: vec![None; demand_count],
-                moves: Vec::new(),
-            },
-        );
-        Ok(answers)
     }
 
     fn answer(

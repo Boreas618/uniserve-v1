@@ -22,8 +22,8 @@ USE Assumptions DEF Design, Sizes
 LEMMA Stutter ==
   ASSUME IndInv, UNCHANGED vars
   PROVE  IndInv'
-  <1>1. UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver,
-                    faults, moves, preempts, forgets, ever, pubs>>
+  <1>1. UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver, publishing,
+                    replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
     BY DEF vars
   <1>2. TypeInv'
     BY <1>1 DEF IndInv, TypeInv
@@ -97,8 +97,10 @@ LEMMA LayerTier ==
     BY <1>0, <1>4 DEF Reclaim
   <1>5. CASE \E g \in Groups, key \in pubs : Learned(g, key)
     BY <1>0, <1>5 DEF Learned
-  <1>6. CASE Replace
+  <1>6. CASE \E v \in 1 .. MaxVersions : Replace(v)
     BY <1>0, <1>6 DEF Replace
+  <1>6b. CASE \E p \in BOOLEAN : SetPublishing(p)
+    BY <1>0, <1>6b DEF SetPublishing
   <1>7. CASE \E g \in Groups : Fault(g)
     BY <1>0, <1>7 DEF Fault
   <1>8. CASE \E r \in Requests : AdmitHit(r)
@@ -114,7 +116,7 @@ LEMMA LayerTier ==
       BY <1>0, <2>2 DEF Import
   <1> QED
     BY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f, <1>1g, <1>1h, <1>1i, <1>1j, <1>1k,
-       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF Next
+       <1>2, <1>3, <1>4, <1>5, <1>6, <1>6b, <1>7, <1>8, <1>9, <1>10 DEF Next
 
 (* The steps of the layer's own actions keep IndInv.                       *)
 LEMMA LayerStep ==
@@ -154,8 +156,10 @@ LEMMA LayerStep ==
     BY <1>14, StepLearned
   <1>15. CASE \E g \in Groups : Fault(g)
     BY <1>15, StepFault
-  <1>16. CASE Replace
+  <1>16. CASE \E v \in 1 .. MaxVersions : Replace(v)
     BY <1>16, StepReplace
+  <1>20. CASE \E p \in BOOLEAN : SetPublishing(p)
+    BY <1>20, StepSetPublishing
   <1>17. CASE UNCHANGED vars
     BY <1>17, Stutter
   <1>19. CASE \E r \in Requests : KeepTail(r)
@@ -169,7 +173,7 @@ LEMMA LayerStep ==
       BY <2>2, StepImport
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12,
-       <1>13, <1>14, <1>15, <1>16, <1>17, <1>18, <1>19 DEF Next
+       <1>13, <1>14, <1>15, <1>16, <1>17, <1>18, <1>19, <1>20 DEF Next
 
 (* TailEver holds after a step that leaves the request records, their     *)
 (* phases and committed positions alone, and after one that changes them   *)
@@ -325,7 +329,7 @@ LEMMA LayerTailEver ==
       BY <2>1, <2>2 DEF Move
     <2> QED
       BY <1>U, <2>3
-  <1>5. CASE Replace
+  <1>5. CASE \E v \in 1 .. MaxVersions : Replace(v)
     <2>1. /\ phase' = [x \in Requests |-> IF x \in {y \in Requests : phase[y] = "running"}
                                           THEN "waiting" ELSE phase[x]]
           /\ n' = [x \in Requests |-> IF x \in {y \in Requests : phase[y] = "running"} THEN 0 ELSE n[x]]
@@ -353,9 +357,10 @@ LEMMA LayerTailEver ==
              \/ \E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2])
              \/ \E g \in Groups, t \in tier : Load(g, t[1])
              \/ \E key \in pubs : TierLearned(key)
+             \/ \E p \in BOOLEAN : SetPublishing(p)
              \/ UNCHANGED vars
     <2>1. UNCHANGED <<phase, rec, n, ever>>
-      BY <1>8 DEF Reclaim, Learned, Store, Demote, Load, TierLearned, vars
+      BY <1>8 DEF Reclaim, Learned, Store, Demote, Load, TierLearned, SetPublishing, vars
     <2> QED
       BY <1>U, <2>1
   <1>9. CASE \E r \in Requests : AdmitHit(r)
@@ -483,8 +488,9 @@ LEMMA NextHandoff == IndInv /\ [Next]_vars => [HandoffStep]_vars
     BY <1>0, <1>5 DEF Reclaim
   <1>6. CASE \E g \in Groups, key \in pubs : Learned(g, key)
     BY <1>0, <1>6 DEF Learned
-  <1>7. CASE (\E g \in Groups : Fault(g)) \/ Replace
-    BY <1>0, <1>7 DEF Fault, Replace
+  <1>7. CASE (\E g \in Groups : Fault(g)) \/ (\E v \in 1 .. MaxVersions : Replace(v))
+             \/ (\E p \in BOOLEAN : SetPublishing(p))
+    BY <1>0, <1>7 DEF Fault, Replace, SetPublishing
   <1>8. CASE UNCHANGED vars
     BY <1>8
   <1>9. CASE \E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2])
@@ -556,8 +562,8 @@ LEMMA NextFault == IndInv /\ [Next]_vars => [FaultStep]_vars
     BY <1>0, <1>4 DEF Reclaim
   <1>5. CASE \E g \in Groups, key \in pubs : Learned(g, key)
     BY <1>0, <1>5 DEF Learned
-  <1>6. CASE Replace
-    BY <1>0, <1>6 DEF Replace
+  <1>6. CASE (\E v \in 1 .. MaxVersions : Replace(v)) \/ (\E p \in BOOLEAN : SetPublishing(p))
+    BY <1>0, <1>6 DEF Replace, SetPublishing
   <1>7. CASE \E g \in Groups : Fault(g)
     <2> SUFFICES ASSUME faults' > faults, NEW r \in Requests, phase[r] = "running",
                         Ran(r) = {} \/ Overwritten = {}
@@ -759,9 +765,9 @@ LEMMA NextRecorded == IndInv /\ [Next]_vars => [RecordedStep]_vars
       BY <1>7 DEF Fault
     <2> QED
       BY <1>0, <2>1, RecUnchangedRecorded
-  <1>8. CASE Replace
+  <1>8. CASE (\E v \in 1 .. MaxVersions : Replace(v)) \/ (\E p \in BOOLEAN : SetPublishing(p))
     <2>1. UNCHANGED rec
-      BY <1>8 DEF Replace
+      BY <1>8 DEF Replace, SetPublishing
     <2> QED
       BY <1>0, <2>1, RecUnchangedRecorded
   <1>9. CASE UNCHANGED vars
@@ -809,15 +815,16 @@ THEOREM RecordedSafe == Spec => Recorded
     BY <1>1, Invariant, PTL DEF Spec, Recorded, RecordedStep
 
 -----------------------------------------------------------------------------
-(* C17 WriteAround: a commit of a request of NoWrite publishes nothing.    *)
-(* Under the design its filled blocks are not full (they stay its own) and *)
-(* it takes no snapshot, so the commit adds no shared block and no key.    *)
+(* C17 WriteAround: a commit of a request of NoWrite, or of any request    *)
+(* while publication is paused, publishes nothing. Under the design its    *)
+(* filled blocks are not full (they stay its own) and it takes no          *)
+(* snapshot, so the commit adds no shared block and no key.                *)
 
 WriteAroundStep ==
-  \A r \in Requests : r \in NoWrite /\ Commit(r) => UNCHANGED <<shared, pubs>>
+  \A r \in Requests : (r \in NoWrite \/ ~publishing) /\ Commit(r) => UNCHANGED <<shared, pubs>>
 
 LEMMA CommitWritesAround ==
-  ASSUME NEW r \in Requests, r \in NoWrite, Commit(r)
+  ASSUME NEW r \in Requests, r \in NoWrite \/ ~publishing, Commit(r)
   PROVE  shared' = shared /\ pubs' = pubs
   <1>0. "PublishNoWrite" \notin Hazards
     BY ONLY Assumptions DEF Design
@@ -829,7 +836,7 @@ LEMMA CommitWritesAround ==
     <2> QED
       BY <2>1 DEF CmPubs, CmPubKeys
   <1>3. PICK snaps \in SUBSET Overwritten :
-           /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ snaps = {}
+           /\ (r \notin NoWrite /\ publishing) \/ "PublishNoWrite" \in Hazards \/ snaps = {}
            /\ shared' = shared \cup CmPubs(r) \cup CmSnaps(r, snaps)
            /\ pubs' = pubs \cup CmPubKeys(r) \cup CmSnapKeys(r, snaps)
     BY CommitAction

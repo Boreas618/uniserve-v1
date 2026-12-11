@@ -68,6 +68,7 @@ TypeOK ==
     /\ grp \in [Requests -> Groups]
     /\ live \in [Requests -> [Contexts -> BOOLEAN]]
     /\ ver \in 1 .. MaxVersions
+    /\ publishing \in BOOLEAN
 
 Running == {r \in Requests : phase[r] = "running"}
 
@@ -165,7 +166,7 @@ Filled ==
     \A r \in Running \ NoWrite : \A c \in Appended, k \in Indices :
         tab[r][c][k] = Own =>
             \/ k * B > n[r]
-            \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs
+            \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs \cup skipped
 
 \* A running request holds no block of an appended context its window passed:
 \* each commit drops the blocks that left the window, so a commit changes only
@@ -189,10 +190,11 @@ TierKeyed ==
         /\ t[2] = KeyContent(t[1])
         /\ t[1][3] \in {"prefix", "snapshot", "tail"} => t[1][4] \in ever
 
-\* A request of `NoWrite` publishes nothing: a commit of it adds no shared
-\* block to its group and no key to those published.
+\* A request of `NoWrite`, or any request while publication is paused, publishes
+\* nothing: a commit of it adds no shared block to its group and no key to those
+\* published.
 WriteAround ==
-    [][\A r \in Requests : r \in NoWrite /\ Commit(r) => UNCHANGED <<shared, pubs>>]_vars
+    [][\A r \in Requests : (r \in NoWrite \/ ~publishing) /\ Commit(r) => UNCHANGED <<shared, pubs>>]_vars
 
 \* No request holds a tail by reference: a request that continues from a tail
 \* holds a private copy of it, the only copy it writes, so a tail is never

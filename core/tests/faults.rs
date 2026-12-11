@@ -282,6 +282,7 @@ fn fault_injection_preserves_contexts_requests_connections_and_executor() {
         2,
         vec![ContextDecl::new("kv", Kind::Append, 0, false)],
         1,
+        Key([1; 32]),
     );
     ctx.take(CtxInput::AddRequest {
         home: 0,
@@ -534,6 +535,7 @@ fn serving(stall: u32) -> Serving {
         max_bound: 16,
         decls: vec![ContextDecl::new("kv", Kind::Append, 0, false)],
         snapshots: Vec::new(),
+        computation: Key([1; 32]),
     })
     .unwrap()
 }

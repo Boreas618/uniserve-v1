@@ -38,18 +38,24 @@ impl Serving {
         true
     }
 
-    /// The deployment's packages are replaced at a step boundary by ones whose context
-    /// declaration is `decls` (the same declaration when `None`) and whose commits snapshot the
-    /// overwritten contexts `snapshots` (the same when `None`): every running request is
-    /// preempted ([`Release`] of its cells; it waits with its record), then `Contexts` advances
-    /// its declaration version and takes the new declaration's tables for every slot, so a key
-    /// of the old version names no block a request maps again. The backend resumes the preempted
-    /// requests ([`Input::Resume`]). Refused, changing nothing, while an answer waits for its
-    /// placements, a request has a reservation or a row on the device, a copy of a request's
-    /// positions between hosts runs (its cells are read until the copy ends), a withdrawn
-    /// reservation awaits the pool's answer, a step is in flight, the version is exhausted, or a
+    /// The deployment's packages are replaced at a step boundary by ones whose numerical
+    /// computation identity is `computation`, whose context declaration is `decls` (the same
+    /// declaration when `None`) and whose commits snapshot the overwritten contexts `snapshots`
+    /// (the same when `None`): every running request is preempted ([`Release`] of its cells; it
+    /// waits with its record), then `Contexts` switches its active computation identity and takes
+    /// the new declaration's tables for every slot, so keys of another computation name no block
+    /// a request maps again while restoring an earlier `computation` re-hits blocks cached for it.
+    /// The backend resumes the preempted requests ([`Input::Resume`]). Refused, changing nothing,
+    /// while an answer waits for its placements, a request has a reservation or a row on the
+    /// device, a copy of a request's positions between hosts runs (its cells are read until the
+    /// copy ends), a withdrawn reservation awaits the pool's answer, a step is in flight, or a
     /// declaration is one the layer cannot run.
-    pub(super) fn replace(&mut self, decls: Option<Vec<ContextDecl>>, snapshots: Option<Vec<usize>>)
+    pub(super) fn replace(
+        &mut self,
+        computation: Key,
+        decls: Option<Vec<ContextDecl>>,
+        snapshots: Option<Vec<usize>>,
+    )
         requires
             old(self).spec_inv(),
         ensures
@@ -132,15 +138,16 @@ impl Serving {
             };
         }
 
-        // `Contexts` advances its version and takes the new declaration in every slot.
+        // `Contexts` switches its active computation identity and takes the new declaration in
+        // every slot.
         let ghost before = *self;
-        self.contexts.replace(decls);
+        self.contexts.replace(computation, decls);
         let ghost replaced = self.contexts;
         // `Replace` queues no output the backend performs: a waiting request holds no cell.
         let mut none: Vec<(usize, usize)> = Vec::new();
         let _ = self.drain_contexts(0, 0, 0, 0, &mut none);
         proof {
-            lemma_replaced(before, replaced, *self, arg);
+            lemma_replaced(before, replaced, *self, computation, arg);
         }
         match snapshots {
             Some(snapshots) => {
@@ -151,6 +158,22 @@ impl Serving {
                 }
             },
             None => {},
+        }
+    }
+
+    /// Pauses (`false`) or resumes (`true`) publication of newly filled blocks and snapshots into
+    /// the shared catalogue (`Contexts::set_publishing`).
+    pub(super) fn set_publishing(&mut self, publishing: bool)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        self.contexts.set_publishing(publishing);
+        proof {
+            reveal(spec_set_publishing);
+            lemma_same_links(pre, *self, Set::empty());
         }
     }
 }
@@ -168,10 +191,16 @@ pub(super) open spec fn spec_idle(e: Entry) -> bool {
 /// `Replace` with no running request: every slot keeps its agreements, a preempted request's
 /// link reading its context request with no position and no step, its record kept, under the
 /// new declaration's tables.
-pub(super) proof fn lemma_replaced(pre: Serving, replaced: Contexts, post: Serving, decls: Option<Seq<ContextDecl>>)
+pub(super) proof fn lemma_replaced(
+    pre: Serving,
+    replaced: Contexts,
+    post: Serving,
+    computation: Key,
+    decls: Option<Seq<ContextDecl>>,
+)
     requires
         pre.spec_inv(),
-        spec_replace(pre.contexts, replaced, decls),
+        spec_replace(pre.contexts, replaced, computation, decls),
         forall|s: int| 0 <= s < pre.contexts.reqs@.len()
             ==> (#[trigger] pre.contexts.reqs@[s]).state != RequestState::Running,
         post.wf(),

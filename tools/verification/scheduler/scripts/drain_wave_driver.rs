@@ -11,6 +11,7 @@ use std::num::NonZeroU32;
 
 use hlse_core::contexts::{ContextDecl, Kind};
 use hlse_core::fault::RequestId;
+use hlse_core::key::Key;
 use hlse_core::machine::{Machine, drain};
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 use hlse_core::requests::Stop;
@@ -33,6 +34,7 @@ fn make_serving() -> Serving {
         max_bound: 16,
         decls: vec![ContextDecl::new("kv", Kind::Append, 0, false)],
         snapshots: Vec::new(),
+        computation: Key([1; 32]),
     })
     .expect("valid serving parameters")
 }

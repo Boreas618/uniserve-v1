@@ -128,22 +128,24 @@ impl Scheduler {
                     if call.error_code == Some(ErrorCode::NumericalFault) {
                         faulted.push(*id);
                     }
-                    let terminal = if call.error_code == Some(ErrorCode::InputError) {
-                        Event::Rejected {
+                    let terminal = match call.error_code {
+                        Some(ErrorCode::NumericalFault) => {
+                            super::super::types::migratable(proto::request::MigrationCause::Loss)
+                        }
+                        Some(ErrorCode::InputError) => Event::Rejected {
                             kind: RejectionKind::Invalid,
                             message: call.error_message.clone().unwrap_or_else(|| {
                                 "the worker refused the request's inputs".to_owned()
                             }),
-                        }
-                    } else {
-                        Event::Error {
+                        },
+                        _ => Event::Error {
                             message: format!(
                                 "call {row} of batch {} ({}) failed: {}",
                                 batch.id.0,
                                 batch.function,
                                 call.error_message.as_deref().unwrap_or("no message")
                             ),
-                        }
+                        },
                     };
                     if let Some(entry) = self.requests.get_mut(id) {
                         entry.delivery.terminal.get_or_insert(terminal);

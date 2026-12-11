@@ -34,7 +34,7 @@ verus! {
 
 /// `f` is shared block `e` copied to another group under its key, without an identity there.
 spec fn move_copy(e: Shared, f: Shared) -> bool {
-    &&& f.ver == e.ver
+    &&& f.computation == e.computation
     &&& f.ctx == e.ctx
     &&& f.form == e.form
     &&& f.id.is_none()
@@ -62,9 +62,11 @@ spec fn move_copied(pre: Contexts, cur: Contexts, r: int, g2: int, c: int, k: in
     &&& cur.num_indices == pre.num_indices
     &&& cur.decls@ == pre.decls@
     &&& cur.tier == pre.tier
-    &&& cur.ver == pre.ver
+    &&& cur.computation == pre.computation
+    &&& cur.publishing == pre.publishing
     &&& cur.ever@ == pre.ever@
     &&& cur.pubs@ == pre.pubs@
+    &&& cur.skipped@ == pre.skipped@
     &&& cur.outputs == pre.outputs
     &&& cur.reqs@ == pre.reqs@
     &&& cur.by_id == pre.by_id
@@ -171,9 +173,11 @@ proof fn lemma_move_spec(pre: Contexts, cur: Contexts, post: Contexts, request: 
         post.num_indices == cur.num_indices,
         post.decls@ == cur.decls@,
         post.tier == cur.tier,
-        post.ver == cur.ver,
+        post.computation == cur.computation,
+        post.publishing == cur.publishing,
         post.ever@ == cur.ever@,
         post.pubs@ == cur.pubs@,
+        post.skipped@ == cur.skipped@,
         post.shared@ == cur.shared@,
         post.reqs@.len() == cur.reqs@.len(),
         forall|rr: int| 0 <= rr < cur.reqs@.len() && rr != request as int ==>
@@ -241,7 +245,7 @@ proof fn lemma_move_request_body(pre: Contexts, post: Contexts, r: usize, group:
             &&& req_body(post, q)
             &&& q.state == RequestState::Running ==> {
                 &&& step_body(post.decls@, post.num_indices, post.block_size, post.max_len, q)
-                &&& content_body(post.decls@, post.num_indices, post.block_size, post.ver, q)
+                &&& content_body(post.decls@, post.num_indices, post.block_size, post.computation, q)
                 &&& retained_body(post.decls@, post.block_size, q)
             }
         }),
@@ -274,7 +278,7 @@ proof fn lemma_move_request_body(pre: Contexts, post: Contexts, r: usize, group:
     };
     if p.state == RequestState::Running {
         assert(step_body(pre.decls@, pre.num_indices, pre.block_size, pre.max_len, p));
-        assert(content_body(pre.decls@, pre.num_indices, pre.block_size, pre.ver, p));
+        assert(content_body(pre.decls@, pre.num_indices, pre.block_size, pre.computation, p));
         assert(retained_body(pre.decls@, pre.block_size, p));
     }
 }
@@ -380,7 +384,7 @@ proof fn lemma_move_preserves(pre: Contexts, post: Contexts, r: usize, group: us
         &&& req_body(post, post.reqs@[rr])
         &&& post.reqs@[rr].state == RequestState::Running ==> {
             &&& step_body(post.decls@, post.num_indices, post.block_size, post.max_len, post.reqs@[rr])
-            &&& content_body(post.decls@, post.num_indices, post.block_size, post.ver, post.reqs@[rr])
+            &&& content_body(post.decls@, post.num_indices, post.block_size, post.computation, post.reqs@[rr])
             &&& retained_body(post.decls@, post.block_size, post.reqs@[rr])
         }
     } by {
@@ -956,7 +960,7 @@ impl Contexts {
                             if !self.shared[g2].contains_key(&d) {
                                 if let Some(e) = self.shared[g1].get(&d) {
                                     let f = Shared {
-                                        ver: e.ver,
+                                        computation: e.computation,
                                         ctx: e.ctx,
                                         form: e.form,
                                         id: None,
@@ -1208,7 +1212,7 @@ impl Contexts {
                     if !self.shared[g2].contains_key(&d) {
                         if let Some(e) = self.shared[g1].get(&d) {
                             let f = Shared {
-                                ver: e.ver,
+                                computation: e.computation,
                                 ctx: e.ctx,
                                 form: e.form,
                                 id: None,

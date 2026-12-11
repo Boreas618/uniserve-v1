@@ -34,9 +34,10 @@ proof fn lemma_tier_frame(pre: Contexts, post: Contexts)
     requires
         pre.state_wf(),
         spec_same_dims(pre, post),
-        post.ver == pre.ver,
+        post.computation == pre.computation,
         post.ever@ == pre.ever@,
         post.pubs@ == pre.pubs@,
+        post.skipped@ == pre.skipped@,
         spec_shared_same(pre, post),
         post.reqs@ == pre.reqs@,
         tier_wf(post.tier),
@@ -478,7 +479,7 @@ impl Contexts {
         }
         let _ = self.by_id.remove(&block);
         if let Some(entry) = removed {
-            let at = (entry.ver, entry.ctx);
+            let at = (entry.computation, entry.ctx);
             proof {
                 let gi = g as int;
                 assert(old(self).has(gi, digest) && old(self).entry(gi, digest) == entry);
@@ -515,7 +516,7 @@ impl Contexts {
             }
             proof {
                 let gi = g as int;
-                assert forall|k: (usize, usize)| k != at implies
+                assert forall|k: (Key, usize)| k != at implies
                     #[trigger] Contexts::unheld_of(self.shared@[gi].map_view(), self.held@[gi].map_view(), k)
                         =~= Contexts::unheld_of(old(self).shared@[gi].map_view(), old(self).held@[gi].map_view(), k)
                 by {};
@@ -667,7 +668,7 @@ impl Contexts {
 
         // The tier's copy carries the block's key and content; it names no pool identity.
         let copy = match self.shared[g].get(&digest) {
-            Some(e) => Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val },
+            Some(e) => Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val },
             None => {
                 proof {
                     assert(false);
@@ -725,12 +726,12 @@ impl Contexts {
         }
         let entry = match self.tier.get(&digest) {
             Some(e) => {
-                // A block of another declaration is never looked up again.
-                if e.ver == 0 || e.ver > self.ver || e.ctx >= self.decls.len() {
+                // Context index must be valid for the current declarations.
+                if e.ctx >= self.decls.len() {
                     self.emit(Output::Rejected { reason: "load: block of another declaration" });
                     return;
                 }
-                Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: Some(block), tokens: e.tokens, val: e.val }
+                Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: Some(block), tokens: e.tokens, val: e.val }
             },
             None => {
                 self.emit(Output::Rejected { reason: "load: tier lacks the digest" });
@@ -741,7 +742,7 @@ impl Contexts {
             assert(entry == loaded_copy(old(self).tier.map_view()[digest], block));
         }
 
-        let entry_at = (entry.ver, entry.ctx);
+        let entry_at = (entry.computation, entry.ctx);
         let entry_is_tail = matches!(entry.form, KeyForm::Tail);
         let mut map = DenseMap::new();
         self.shared.set_and_swap(group, &mut map);
@@ -806,7 +807,7 @@ impl Contexts {
             self.unheld_named.set_and_swap(group, &mut unheld_map);
             proof {
                 let g = group as int;
-                assert forall|k: (usize, usize)| k != entry_at implies
+                assert forall|k: (Key, usize)| k != entry_at implies
                     #[trigger] Contexts::unheld_of(self.shared@[g].map_view(), self.held@[g].map_view(), k)
                         =~= Contexts::unheld_of(old(self).shared@[g].map_view(), old(self).held@[g].map_view(), k)
                 by {};
@@ -829,7 +830,7 @@ impl Contexts {
                     old(self).shared@[g].map_view(),
                     old(self).held@[g].map_view(),
                 ));
-                assert forall|k: (usize, usize)|
+                assert forall|k: (Key, usize)|
                     #[trigger] Contexts::unheld_of(self.shared@[g].map_view(), self.held@[g].map_view(), k)
                         =~= Contexts::unheld_of(old(self).shared@[g].map_view(), old(self).held@[g].map_view(), k)
                 by {};
@@ -960,8 +961,8 @@ impl Contexts {
         proof {
             reveal(tier_wf);
         }
-        // A block of another declaration is never looked up again.
-        if key.ver == 0 || key.ver > self.ver || key.ctx >= self.decls.len() {
+        // Context index must be valid for the current declarations.
+        if key.ctx >= self.decls.len() {
             self.emit(Output::Rejected { reason: "tier learned: key out of range" });
             return;
         }
@@ -982,7 +983,7 @@ impl Contexts {
             self.ever = Ghost(self.ever@.insert(key.tokens@));
         }
         let copy = Shared {
-            ver: key.ver,
+            computation: key.computation,
             ctx: key.ctx,
             form: key.form,
             id: None,
@@ -1073,7 +1074,7 @@ impl Contexts {
         // The tier keeps the block's copy, unless it holds the digest already.
         if !self.tier.contains_key(&digest) {
             let copy = match self.shared[g].get(&digest) {
-                Some(e) => Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val },
+                Some(e) => Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val },
                 None => {
                     proof {
                         assert(false);
@@ -1098,7 +1099,7 @@ impl Contexts {
         }
         let _ = self.by_id.remove(&block);
         if let Some(entry) = removed {
-            let at = (entry.ver, entry.ctx);
+            let at = (entry.computation, entry.ctx);
             proof {
                 let gi = g as int;
                 assert(old(self).has(gi, digest) && old(self).entry(gi, digest) == entry);
@@ -1135,7 +1136,7 @@ impl Contexts {
             }
             proof {
                 let gi = g as int;
-                assert forall|k: (usize, usize)| k != at implies
+                assert forall|k: (Key, usize)| k != at implies
                     #[trigger] Contexts::unheld_of(self.shared@[gi].map_view(), self.held@[gi].map_view(), k)
                         =~= Contexts::unheld_of(old(self).shared@[gi].map_view(), old(self).held@[gi].map_view(), k)
                 by {};
@@ -1286,7 +1287,7 @@ impl Contexts {
                     &&& self.reqs@[r as int].state != RequestState::Free
                     &&& (self.decls@[c as int].kind == Kind::Append ==>
                         x.0@ == spec_block_digest(
-                            self.ver as nat,
+                            self.computation,
                             c as nat,
                             self.decls@[c as int].by_content,
                             self.decls@[c as int].after as nat,
@@ -1298,7 +1299,7 @@ impl Contexts {
                         ))
                     &&& (self.decls@[c as int].kind == Kind::Overwrite ==>
                         x.0@ == spec_snap_digest(
-                            self.ver as nat,
+                            self.computation,
                             c as nat,
                             self.reqs@[r as int].salt@,
                             self.reqs@[r as int].rec@,
@@ -1348,7 +1349,7 @@ impl Contexts {
                     _salt: Ghost(req.salt@),
                 };
                 Some(block_digest(
-                    DigestScope { ver: self.ver, ctx: c, block_size: b },
+                    DigestScope { computation: self.computation, ctx: c, block_size: b },
                     decl.by_content,
                     decl.after,
                     &rec_chain,
@@ -1364,7 +1365,7 @@ impl Contexts {
                     return None;
                 }
                 Some(snap_digest(
-                    DigestScope { ver: self.ver, ctx: c, block_size: b },
+                    DigestScope { computation: self.computation, ctx: c, block_size: b },
                     &req.chain,
                     d,
                     Ghost((req.salt@, req.rec@, req.inputs@)),
@@ -1379,7 +1380,7 @@ impl Contexts {
 spec fn tier_digest_ok(s: Contexts, r: int, c: int, j: int, x: Key) -> bool {
     &&& (s.decls@[c].kind == Kind::Append ==>
         x.0@ == spec_block_digest(
-            s.ver as nat,
+            s.computation,
             c as nat,
             s.decls@[c].by_content,
             s.decls@[c].after as nat,
@@ -1391,7 +1392,7 @@ spec fn tier_digest_ok(s: Contexts, r: int, c: int, j: int, x: Key) -> bool {
         ))
     &&& (s.decls@[c].kind == Kind::Overwrite ==>
         x.0@ == spec_snap_digest(
-            s.ver as nat,
+            s.computation,
             c as nat,
             s.reqs@[r].salt@,
             s.reqs@[r].rec@,
@@ -1408,7 +1409,7 @@ spec fn tier_pre_ok(s: Contexts, r: int, pre: Option<&Vec<Vec<Key>>>) -> bool {
             &&& p@.len() == s.decls@.len()
             &&& forall|cc: int, kk: int| 0 <= cc < p@.len() && 0 <= kk < p@[cc]@.len()
                 ==> (#[trigger] p@[cc]@[kk]).0@ == spec_block_digest(
-                    s.ver as nat,
+                    s.computation,
                     cc as nat,
                     s.decls@[cc].by_content,
                     s.decls@[cc].after as nat,
@@ -1536,7 +1537,7 @@ impl Contexts {
                     assert(self.reqs@[request as int].digests == Some(*d));
                 }
                 d.blocks_ref(
-                    self.ver,
+                    self.computation,
                     &self.decls,
                     Ghost(self.reqs@[request as int].salt@),
                     Ghost(self.reqs@[request as int].rec@),

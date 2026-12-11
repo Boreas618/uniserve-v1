@@ -168,8 +168,10 @@ pub enum Message {
     CommitSchedule,
     /// Key every block from the next batch on by the numerics the batches compute with from
     /// there: a generation's switch, its commit and its rollback, at a boundary of every
-    /// scheduler (`Kv::renumber`). The reply is sent once the scheduler took them.
-    Numerics(Numerics, Sender<()>),
+    /// scheduler (`Scheduler::renumber`). When the second flag is set (an untrusted rollback),
+    /// running requests are preempted and resumed from pre-trial trusted blocks even if the
+    /// numerics did not change. The reply is sent once the scheduler took them.
+    Numerics(Numerics, bool, Sender<()>),
     /// Form every batch from the next step on within what a kernel generation's graphs capture
     /// (`GraphLimits`): the generation of other graph options that switches, or the one a
     /// rollback serves again. The reply is sent once the scheduler took them.
@@ -436,6 +438,12 @@ impl Scheduler {
         };
         let groups_count = u32::try_from(workers.len()).unwrap_or(u32::MAX);
         let stall = u32::MAX;
+        let seeds = workers
+            .iter()
+            .find(|worker| !worker.capacity.seeds.is_empty())
+            .map(|worker| worker.capacity.seeds.as_slice())
+            .unwrap_or(&[]);
+        let computation = hlse_core::key::Key(serving::computation_root(seeds, numerics));
         let serving = Serving::try_new(ServingConfig {
             groups: groups_count,
             budget: core_budget,
@@ -443,6 +451,7 @@ impl Scheduler {
             block_size,
             max_len,
             max_bound: bounds.tokens.max(1) as usize,
+            computation,
             decls,
             snapshots: overwritten
                 .iter()
@@ -916,19 +925,25 @@ impl Scheduler {
                 });
                 if switched.is_ok() {
                     self.lifecycle.generation_trial = true;
+                    self.take(Input::SetPublishing { publishing: false });
+                    self.perform();
                 }
                 let _ = reply.send(switched);
             }
             Message::RollbackSchedule(reply) => {
                 self.lifecycle.generation_trial = false;
+                self.take(Input::SetPublishing { publishing: true });
+                self.perform();
                 let _ = reply.send(self.schedule.rollback());
             }
             Message::CommitSchedule => {
                 self.lifecycle.generation_trial = false;
+                self.take(Input::SetPublishing { publishing: true });
+                self.perform();
                 service::logging::timed("commit", || self.schedule.commit());
             }
-            Message::Numerics(numerics, reply) => {
-                self.renumber(numerics);
+            Message::Numerics(numerics, force_preempt, reply) => {
+                self.renumber(numerics, force_preempt);
                 let _ = reply.send(());
             }
             Message::SetGraphs(limits, reply) => {
@@ -1314,7 +1329,7 @@ impl Scheduler {
             | Input::Invalidate => cost::Operation::Drain,
             Input::MoveGroup { .. } => cost::Operation::Move,
             Input::Migrated(_) => cost::Operation::Migrated,
-            Input::Replace { .. } => cost::Operation::Replace,
+            Input::Replace { .. } | Input::SetPublishing { .. } => cost::Operation::Replace,
             Input::Lost(_) => cost::Operation::Lost,
             Input::Store { .. } | Input::Demote { .. } | Input::Stored(_) => cost::Operation::Store,
             Input::Prefetch { .. } | Input::Loaded(_) => cost::Operation::Load,

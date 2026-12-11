@@ -3469,7 +3469,18 @@ fn tokens_json(tokens: &[u32]) -> Json {
     Json::Arr(tokens.iter().map(|&t| Json::Uint(u64::from(t))).collect())
 }
 
-/// A shared block's key as `Contexts.tla` states it: the declaration's version, the context,
+fn comp_key(ver: usize) -> Key {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&(ver as u64).to_le_bytes());
+    Key(bytes)
+}
+
+fn key_to_ver(key: Key) -> usize {
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = key.0;
+    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]) as usize
+}
+
+/// A shared block's key as `Contexts.tla` states it: the computation identity, the context,
 /// the key's form and the tokens it covers. The implementation keeps those tokens as ghost
 /// state and names the key by their digest; the driver learns them from the commit that
 /// published the key, as the record the commit left.
@@ -3539,6 +3550,7 @@ impl ContextsDriver {
             max_in_flight,
             decls.clone(),
             groups,
+            comp_key(1),
         );
         for (slot, (home, prompt)) in arrivals.iter().enumerate() {
             machine.take(CtxInput::AddRequest {
@@ -3709,8 +3721,8 @@ impl ContextsDriver {
             for (digest, entry) in self.machine.shared_blocks(g) {
                 let key = self.key_of(&digest);
                 assert_eq!(
-                    (key.ver, key.ctx, key.form),
-                    (entry.ver, entry.ctx, entry.form),
+                    (comp_key(key.ver), key.ctx, key.form),
+                    (entry.computation, entry.ctx, entry.form),
                     "group {g} holds {digest:?} under another key than the one published"
                 );
                 shared.push(Json::obj(vec![("g", Json::usize(g)), ("key", key.json())]));
@@ -3749,7 +3761,8 @@ impl ContextsDriver {
             ("steps", Json::Arr(steps)),
             ("shared", Json::Arr(shared)),
             ("tier", Json::Arr(tier)),
-            ("ver", Json::usize(self.machine.version())),
+            ("ver", Json::usize(key_to_ver(self.machine.computation()))),
+            ("publishing", Json::Bool(self.machine.publishing())),
             ("faults", Json::usize(self.faults)),
             ("moves", Json::usize(self.moves)),
             ("preempts", Json::usize(self.preempts)),
@@ -3855,13 +3868,20 @@ impl ContextsDriver {
                 )
             }
             CtxInput::Fault { group } => ("Fault", Json::obj(vec![("g", Json::usize(*group))])),
-            CtxInput::Replace { decls } => {
+            CtxInput::Replace { computation, decls } => {
                 assert!(
                     decls.is_none(),
                     "the model replaces packages under one declaration"
                 );
-                ("Replace", Json::obj(vec![]))
+                (
+                    "Replace",
+                    Json::obj(vec![("ver", Json::usize(key_to_ver(*computation)))]),
+                )
             }
+            CtxInput::SetPublishing { publishing } => (
+                "SetPublishing",
+                Json::obj(vec![("publishing", Json::Bool(*publishing))]),
+            ),
             CtxInput::MoveGroup { request, group } => (
                 "Move",
                 Json::obj(vec![r(request), ("g", Json::usize(*group))]),
@@ -3927,7 +3947,7 @@ impl ContextsDriver {
                 KeyForm::Tail => rec[..self.machine.requests()[request].n].to_vec(),
             };
             let model = ModelKey {
-                ver: key.ver,
+                ver: key_to_ver(key.computation),
                 ctx: key.ctx,
                 form: key.form,
                 tokens,
@@ -4156,7 +4176,10 @@ fn export_contexts_traces() {
     assert_eq!(text.admit(0), 0);
     text.pick(0, 2);
     text.refuse(CtxInput::Preempt { request: 0 });
-    text.refuse(CtxInput::Replace { decls: None });
+    text.refuse(CtxInput::Replace {
+        computation: comp_key(2),
+        decls: None,
+    });
     text.refuse(CtxInput::Forward {
         request: 0,
         tokens: Vec::new(),
@@ -4198,8 +4221,27 @@ fn export_contexts_traces() {
     text.accept(CtxInput::Preempt { request: 1 });
     text.accept(CtxInput::Reclaim { block: 0 });
     assert_eq!(text.admit(1), 0);
-    text.accept(CtxInput::Replace { decls: None });
-    assert_eq!(text.machine.version(), 2);
+    text.accept(CtxInput::Replace {
+        computation: comp_key(2),
+        decls: None,
+    });
+    assert_eq!(text.machine.computation(), comp_key(2));
+    assert_eq!(text.admit(1), 0);
+    // Pause publication for a trial commit (fills block 0 without publishing it), then resume and
+    // restore computation 1 (`1 -> 2 -> 1`) before continuing under computation 2.
+    text.accept(CtxInput::SetPublishing { publishing: false });
+    assert_eq!(text.step(1, 2, 0, Vec::new()), 2);
+    text.accept(CtxInput::SetPublishing { publishing: true });
+    text.accept(CtxInput::Replace {
+        computation: comp_key(1),
+        decls: None,
+    });
+    assert_eq!(text.machine.computation(), comp_key(1));
+    text.accept(CtxInput::Replace {
+        computation: comp_key(2),
+        decls: None,
+    });
+    assert_eq!(text.machine.computation(), comp_key(2));
     assert_eq!(text.admit(1), 0);
     assert_eq!(text.step(1, 2, 0, Vec::new()), 2);
     text.pick(1, 1);
@@ -4874,6 +4916,7 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
             2,
             vec![ContextDecl::new("kv", CtxKind::Append, window, false)],
             1,
+            comp_key(1),
         )
     }
     let ctx_inputs = vec![
@@ -4962,6 +5005,7 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
         max_bound: 8,
         decls,
         snapshots: Vec::new(),
+        computation: comp_key(1),
     }) else {
         panic!("the serving configuration of the fault trace is valid");
     };

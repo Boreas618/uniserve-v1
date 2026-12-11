@@ -15,9 +15,10 @@
 /// ```compile_fail,E0594
 /// use hlse_core::Machine;
 /// use hlse_core::contexts::{ContextDecl, Contexts, Input, Kind};
+/// use hlse_core::key::Key;
 ///
 /// let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
-/// let mut machine = Contexts::new(2, 16, 4, 2, declarations, 1);
+/// let mut machine = Contexts::new(2, 16, 4, 2, declarations, 1, Key([1; 32]));
 /// machine.take(Input::AddRequest { home: 0, prompt: vec![1, 2, 3, 4], inputs: Vec::new(), salt: Vec::new(), skip_reading_prefix_cache: false, no_write: false, chain: None });
 /// machine.take(Input::Admit { request: 0 });
 ///
@@ -30,9 +31,10 @@
 /// ```
 /// use hlse_core::Machine;
 /// use hlse_core::contexts::{ContextDecl, Contexts, Input, Kind};
+/// use hlse_core::key::Key;
 ///
 /// let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
-/// let mut machine = Contexts::new(2, 16, 4, 2, declarations, 1);
+/// let mut machine = Contexts::new(2, 16, 4, 2, declarations, 1, Key([1; 32]));
 /// machine.take(Input::AddRequest { home: 0, prompt: vec![1, 2, 3, 4], inputs: Vec::new(), salt: Vec::new(), skip_reading_prefix_cache: false, no_write: false, chain: None });
 /// machine.take(Input::Admit { request: 0 });
 ///

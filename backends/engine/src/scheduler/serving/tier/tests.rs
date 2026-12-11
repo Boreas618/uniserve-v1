@@ -847,11 +847,11 @@ fn background_store_copy_piggybacks_on_active_decode_and_carries_when_idle() {
 fn chain_for_prompt(sched: &Scheduler, prompt: &[u32]) -> hlse_core::contexts::Chained {
     let contexts = sched.serving.contexts();
     hlse_core::contexts::Chained::new(
-        sched.key_root(0).to_vec(),
+        Vec::new(),
         prompt.to_vec(),
         Vec::new(),
         sched.arenas.block_size,
-        contexts.version(),
+        contexts.computation(),
         contexts.decls(),
     )
     .expect("chained digests for hybrid prompt")
@@ -909,7 +909,7 @@ fn non_boundary_shared_prefix_snapshot_anchored_and_preserved_across_eviction() 
     let chain_c = chain_for_prompt(&sched, &prompt_c);
     let chain_cold_1 = chain_for_prompt(&sched, &cold_1);
     let chain_cold_2 = chain_for_prompt(&sched, &cold_2);
-    let ver = sched.serving.contexts().version();
+    let computation = sched.serving.contexts().computation();
 
     let app_shared: Vec<Key> = chain_a.block_digests()[0][..4]
         .iter()
@@ -918,15 +918,15 @@ fn non_boundary_shared_prefix_snapshot_anchored_and_preserved_across_eviction() 
     // Only the shallower snapshot `k = 2` (32 tokens) is resident; exact branch `k = 4` (64
     // tokens) and `k = 3` (48 tokens) do not exist.
     let snap_shared_k2 = Key(chain_a
-        .snapshot_digest(ver, 1, 2)
+        .snapshot_digest(computation, 1, 2)
         .expect("k = 2 shared snapshot digest")
         .0);
     let snap_cold_1 = Key(chain_cold_1
-        .snapshot_digest(ver, 1, 1)
+        .snapshot_digest(computation, 1, 1)
         .expect("cold_1 snapshot digest")
         .0);
     let snap_cold_2 = Key(chain_cold_2
-        .snapshot_digest(ver, 1, 1)
+        .snapshot_digest(computation, 1, 1)
         .expect("cold_2 snapshot digest")
         .0);
 

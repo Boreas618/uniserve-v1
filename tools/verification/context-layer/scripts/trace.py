@@ -127,6 +127,7 @@ def view(cfg, st):
         ),
         "tier": frozenset(model_key(k, ctx_names) for k in st["tier"]),
         "ver": int(st["ver"]),
+        "publishing": bool(st["publishing"]),
         "faults": int(st["faults"]),
         "moves": int(st["moves"]),
         "preempts": int(st["preempts"]),
@@ -159,7 +160,7 @@ def action(cfg, rec):
             out["tokens"] = len(value)
         elif field == "snapshots":
             out["snaps"] = frozenset(ctx_names[c] for c in value)
-        elif field in ("bound", "through", "stale", "known", "named"):
+        elif field in ("bound", "through", "stale", "known", "named", "ver", "publishing"):
             out[field] = value
     out["view"] = view(cfg, rec["state"])
     return out
@@ -200,7 +201,10 @@ def build_module(cfg, lines):
         "THome": Fn(
             (req_name(r), grp_name(q["home"])) for r, q in enumerate(reqs)
         ).tla(),
-        "TMaxVersions": bound("ver"),
+        "TMaxVersions": str(max(int(bound("ver")), 2)),
+        "TMaxReplaces": str(
+            sum(1 for rec in lines[1:] if rec["action"] == "Replace") + 1
+        ),
         "TMaxFaults": bound("faults"),
         "TMaxMoves": bound("moves"),
         "TMaxPreempts": bound("preempts"),
@@ -212,6 +216,7 @@ def build_module(cfg, lines):
         "TSkipReading": "{}",
         # ... and write it (none writes nothing).
         "TNoWrite": "{}",
+        "TCanPause": "TRUE",
         "THazards": "{}",
         "TStart": tla(view(cfg, lines[0]["state"])),
         "TRunLength": str(len(steps)),
@@ -220,9 +225,9 @@ def build_module(cfg, lines):
         (c, f"T{c}")
         for c in (
             "Requests Prompt Salt Vocab B MaxLen MaxBound MaxInFlight Contexts "
-            "Kind Window ByContent Ahead After Groups Home MaxVersions "
+            "Kind Window ByContent Ahead After Groups Home MaxVersions MaxReplaces "
             "MaxFaults MaxMoves MaxPreempts MaxForgets MaxTier Imports "
-            "SkipReading NoWrite Hazards RunLength"
+            "SkipReading NoWrite CanPause Hazards RunLength"
         ).split()
     ]
     constants += [
