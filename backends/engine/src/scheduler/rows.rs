@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 
 use hlse::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 use hlse_core::serving::LaunchRow;
-use proto::request::{RequestId, SamplingParams};
+use proto::request::SamplingParams;
 use storage::runtime::GroupId;
 
 use crate::batch::philox::{DrawAddress, request_sampling_key};
@@ -87,7 +87,7 @@ impl Scheduler {
         // The batch starts each request's sampling state on its slot and restores its state:
         // its later rows on the group continue them.
         for row in rows {
-            if let Some(entry) = self.requests.get_mut(&RequestId(row.request)) {
+            if let Some(entry) = self.requests.get_mut(&row.request) {
                 entry.cursor.mark_launched(row.staged.map(|(_, to)| to));
                 entry.binding.restore = None;
             }
@@ -140,7 +140,7 @@ impl Scheduler {
             if row.staged.is_some() {
                 continue;
             }
-            let Some(entry) = self.requests.get(&RequestId(row.request)) else {
+            let Some(entry) = self.requests.get(&row.request) else {
                 continue;
             };
             let index = call.rows.start as usize;
@@ -185,7 +185,7 @@ impl Scheduler {
 
     /// Appends `row` to `batch`; `None`, with the batch unchanged, when the row cannot be stated.
     fn append_row(&self, batch: &mut ScheduleOutput, row: &LaunchRow) -> Option<()> {
-        let id = RequestId(row.request);
+        let id = row.request;
         let capacity = &self.group(batch.group)?.capacity;
         let entry = self.requests.get(&id)?;
         let (owner, _) = entry.owner?;
@@ -309,7 +309,7 @@ impl Scheduler {
 
         // Each row draws at the position of the token it samples, in its request's stream.
         let draw = DrawAddress {
-            key: request_sampling_key(input.sampling.seed, 0, row.request, 0),
+            key: request_sampling_key(input.sampling.seed, 0, row.request.0, 0),
             position: u64::try_from(end).ok()?,
         };
         let penalties = row.samples && uses_penalties(&input.sampling);

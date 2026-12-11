@@ -138,7 +138,7 @@ impl Serving {
         let ghost replaced = self.contexts;
         // `Replace` queues no output the backend performs: a waiting request holds no cell.
         let mut none: Vec<(usize, usize)> = Vec::new();
-        let _ = self.drain_contexts(0, 0, 0, 0, &mut none);
+        let _ = self.drain_contexts(RequestId(0), 0, 0, 0, &mut none);
         proof {
             lemma_replaced(before, replaced, *self, arg);
         }

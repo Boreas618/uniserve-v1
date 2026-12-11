@@ -10,7 +10,7 @@ fn batches_of(v: &JsonValue) -> Vec<Batch> {
                 work: b[1]
                     .as_arr()
                     .iter()
-                    .map(|w| Work { request: w.as_arr()[0].as_u64(), tokens: w.as_arr()[1].as_u64() as u32 })
+                    .map(|w| Work { request: RequestId(w.as_arr()[0].as_u64()), tokens: w.as_arr()[1].as_u64() as u32 })
                     .collect(),
             }
         })
@@ -18,7 +18,7 @@ fn batches_of(v: &JsonValue) -> Vec<Batch> {
 }
 
 fn fault_of(v: &JsonValue) -> Fault {
-    let request = v.get("request").as_u64();
+    let request = RequestId(v.get("request").as_u64());
     match v.get("name").as_str() {
         "Pinned" => Fault::Pinned { request, group: v.get("group").as_u64() as GroupId },
         "BeyondPending" => Fault::BeyondPending {
@@ -45,7 +45,7 @@ fn assert_state(s: &Scheduler, expect: &JsonValue, stall: u32, max_refused: u64,
                 JsonValue::Null => None,
                 g => Some(g.as_u64() as GroupId),
             };
-            (r[0].as_u64(), r[1].as_u64() as u32, group, r[3].as_u64() as u32, r[4].as_u64() as u32)
+            (RequestId(r[0].as_u64()), r[1].as_u64() as u32, group, r[3].as_u64() as u32, r[4].as_u64() as u32)
         })
         .collect();
     let capped: Vec<_> = got.requests.iter().map(|&(id, p, g, f, idle)| (id, p, g, f, idle.min(stall + 1))).collect();
@@ -59,7 +59,7 @@ fn assert_state(s: &Scheduler, expect: &JsonValue, stall: u32, max_refused: u64,
                 .iter()
                 .map(|b| {
                     let b = b.as_arr();
-                    (b[0].as_u64(), b[1].as_arr().iter().map(|m| m.as_u64()).collect())
+                    (b[0].as_u64(), b[1].as_arr().iter().map(|m| RequestId(m.as_u64())).collect())
                 })
                 .collect()
         })
@@ -72,7 +72,7 @@ fn assert_state(s: &Scheduler, expect: &JsonValue, stall: u32, max_refused: u64,
     assert_eq!(sorted, queues, "{ctx}: queues");
     assert_eq!(got.step, expect.get("step").as_u64(), "{ctx}: step");
     assert_eq!(got.refused.min(max_refused), expect.get("refused").as_u64(), "{ctx}: refused");
-    let ready: Vec<RequestId> = expect.get("ready").as_arr().iter().map(|r| r.as_u64()).collect();
+    let ready: Vec<RequestId> = expect.get("ready").as_arr().iter().map(|r| RequestId(r.as_u64())).collect();
     assert_eq!(got.ready, ready, "{ctx}: Ready");
 }
 
@@ -121,13 +121,13 @@ impl TraceReplay for SchedulerReplay {
             "init" => Vec::new(),
             "demand" => {
                 s.take(Input::Demand {
-                    request: input.get("request").as_u64(),
+                    request: RequestId(input.get("request").as_u64()),
                     pending: input.get("pending").as_u64() as u32,
                 });
                 drain(s)
             }
             "dropped" => {
-                s.take(Input::Dropped { request: input.get("request").as_u64() });
+                s.take(Input::Dropped { request: RequestId(input.get("request").as_u64()) });
                 drain(s)
             }
             "decide" | "refuse" => {
@@ -159,7 +159,7 @@ impl TraceReplay for SchedulerReplay {
         match input.get("kind").as_str() {
             "decide" => {
                 if let JsonValue::Int(r) = input.get("stalled") {
-                    let id = *r as RequestId;
+                    let id = RequestId(*r as u64);
                     let idle = before.request(id).map_or(0, |r| r.3);
                     expected.push(Out::Fault(Fault::Stalled { request: id, steps: idle + 1 }));
                 }

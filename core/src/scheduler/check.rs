@@ -75,7 +75,7 @@ impl Scheduler {
         }
 
         let mut stalled: Option<Fault> = None;
-        let ghost mut stalled_req_id: RequestId = 0;
+        let ghost mut stalled_req_id: RequestId = RequestId(0);
         let ghost mut stalled_steps: u32 = 0;
         let n = self.requests.len();
         proof {

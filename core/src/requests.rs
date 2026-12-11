@@ -915,7 +915,7 @@ impl RecordMap {
     pub closed spec fn wf(&self) -> bool {
         forall|i: int, j: int|
             0 <= i < j < self.entries@.len() ==>
-                (#[trigger] self.entries@[i]).0 < (#[trigger] self.entries@[j]).0
+                (#[trigger] self.entries@[i]).0.0 < (#[trigger] self.entries@[j]).0.0
     }
 
     /// Backing entry sequence.
@@ -947,9 +947,9 @@ impl RecordMap {
             0 <= i < self.entries@.len() && 0 <= j < self.entries@.len() && i != j
         implies self.entries@[i].0 != self.entries@[j].0 by {
             if i < j {
-                assert(self.entries@[i].0 < self.entries@[j].0);
+                assert(self.entries@[i].0.0 < self.entries@[j].0.0);
             } else {
-                assert(self.entries@[j].0 < self.entries@[i].0);
+                assert(self.entries@[j].0.0 < self.entries@[i].0.0);
             }
         };
     }
@@ -1033,13 +1033,13 @@ impl RecordMap {
             self.wf(),
         ensures
             res.0 <= self.entries@.len(),
-            forall|k: int| 0 <= k < res.0 ==> self.entries@[k].0 < request,
+            forall|k: int| 0 <= k < res.0 ==> self.entries@[k].0.0 < request.0,
             res.1 ==> (res.0 as int) < self.entries@.len()
                 && self.entries@[res.0 as int].0 == request
                 && self.map_view().dom().contains(request)
                 && self.map_view()[request] == self.entries@[res.0 as int].1,
             !res.1 ==> !self.map_view().dom().contains(request)
-                && ((res.0 as int) < self.entries@.len() ==> request < self.entries@[res.0 as int].0),
+                && ((res.0 as int) < self.entries@.len() ==> request.0 < self.entries@[res.0 as int].0.0),
     {
         let mut lo: usize = 0;
         let mut hi: usize = self.entries.len();
@@ -1047,15 +1047,15 @@ impl RecordMap {
             invariant
                 self.wf(),
                 0 <= lo <= hi <= self.entries@.len(),
-                forall|k: int| 0 <= k < lo ==> self.entries@[k].0 < request,
-                forall|k: int| hi <= k < self.entries@.len() ==> request < self.entries@[k].0,
+                forall|k: int| 0 <= k < lo ==> self.entries@[k].0.0 < request.0,
+                forall|k: int| hi <= k < self.entries@.len() ==> request.0 < self.entries@[k].0.0,
             decreases hi - lo,
         {
             let mid = lo + (hi - lo) / 2;
             let key = self.entries[mid].0;
-            if key < request {
+            if key.0 < request.0 {
                 lo = mid + 1;
-            } else if key == request {
+            } else if key.0 == request.0 {
                 proof {
                     self.lemma_map_view_spec();
                 }
@@ -1070,9 +1070,9 @@ impl RecordMap {
                 if self.map_view().dom().contains(request) {
                     let k = choose|k: int| 0 <= k < self.entries@.len() && self.entries@[k].0 == request;
                     if k < lo as int {
-                        assert(self.entries@[k].0 < request);
+                        assert(self.entries@[k].0.0 < request.0);
                     } else {
-                        assert(request < self.entries@[k].0);
+                        assert(request.0 < self.entries@[k].0.0);
                     }
                 }
             };
@@ -1120,20 +1120,20 @@ impl RecordMap {
         requires
             pre.wf(),
             0 <= pos <= pre.entries@.len(),
-            forall|k: int| 0 <= k < pos ==> pre.entries@[k].0 < request,
-            pos < pre.entries@.len() ==> request < pre.entries@[pos].0,
+            forall|k: int| 0 <= k < pos ==> pre.entries@[k].0.0 < request.0,
+            pos < pre.entries@.len() ==> request.0 < pre.entries@[pos].0.0,
             post.entries@ =~= pre.entries@.insert(pos, (request, record)),
         ensures
             post.wf(),
     {
         assert forall|a: int, b: int| 0 <= a < b < post.entries@.len() implies
-            (#[trigger] post.entries@[a]).0 < (#[trigger] post.entries@[b]).0
+            (#[trigger] post.entries@[a]).0.0 < (#[trigger] post.entries@[b]).0.0
         by {
             if a == pos {
                 if b == pos + 1 {
                     assert(post.entries@[b] == pre.entries@[pos]);
                 } else {
-                    assert(pre.entries@[pos].0 < pre.entries@[b - 1].0);
+                    assert(pre.entries@[pos].0.0 < pre.entries@[b - 1].0.0);
                 }
             } else if b == pos {
                 assert(a < pos);
@@ -1208,8 +1208,8 @@ impl RecordMap {
             old(self).wf(),
             pos <= old(self).entries@.len(),
             !old(self).map_view().dom().contains(request),
-            forall|k: int| 0 <= k < pos ==> old(self).entries@[k].0 < request,
-            (pos as int) < old(self).entries@.len() ==> request < old(self).entries@[pos as int].0,
+            forall|k: int| 0 <= k < pos ==> old(self).entries@[k].0.0 < request.0,
+            (pos as int) < old(self).entries@.len() ==> request.0 < old(self).entries@[pos as int].0.0,
         ensures
             final(self).wf(),
             final(self).entries_spec() =~= old(self).entries_spec().insert(pos as int, (request, record)),
@@ -1232,7 +1232,7 @@ impl RecordMap {
             post.wf(),
     {
         assert forall|a: int, b: int| 0 <= a < b < post.entries@.len() implies
-            (#[trigger] post.entries@[a]).0 < (#[trigger] post.entries@[b]).0
+            (#[trigger] post.entries@[a]).0.0 < (#[trigger] post.entries@[b]).0.0
         by {
             // Entry `k` of `post` is entry `k` of `pre` below `pos` and entry `k + 1` from `pos` on.
             let oa = if a < pos { a } else { a + 1 };
@@ -1276,9 +1276,9 @@ impl RecordMap {
             assert(pre.entries@[ok].0 != req) by {
                 reveal(RecordMap::wf);
                 if ok < pos {
-                    assert(pre.entries@[ok].0 < pre.entries@[pos].0);
+                    assert(pre.entries@[ok].0.0 < pre.entries@[pos].0.0);
                 } else {
-                    assert(pre.entries@[pos].0 < pre.entries@[ok].0);
+                    assert(pre.entries@[pos].0.0 < pre.entries@[ok].0.0);
                 }
             };
         };
@@ -1323,7 +1323,7 @@ impl RecordMap {
             post.map_view() =~= pre.map_view().insert(pre.entries@[idx].0, post.entries@[idx].1),
     {
         assert forall|a: int, b: int| 0 <= a < b < post.entries@.len() implies
-            (#[trigger] post.entries@[a]).0 < (#[trigger] post.entries@[b]).0
+            (#[trigger] post.entries@[a]).0.0 < (#[trigger] post.entries@[b]).0.0
         by {
             assert(post.entries@[a].0 == pre.entries@[a].0);
             assert(post.entries@[b].0 == pre.entries@[b].0);

@@ -638,6 +638,7 @@ impl DeviceStorage {
             indexes: LedgerIndexes {
                 retained: DenseMap::new(),
                 refs: DenseMap::new(),
+                members: DenseMap::new(),
                 bytes: DenseMap::new(),
                 pending: DenseMap::new(),
             },
@@ -686,7 +687,7 @@ impl DeviceStorage {
                 };
             };
             assert(index_view(res.indexes.refs) =~= Map::empty());
-            assert(members_view(res.storages) =~= Map::empty());
+            assert(members_view(res.indexes.members) =~= Map::empty());
             assert forall|d: DeploymentId, g: LocationId|
                 #![trigger count_of(res.indexes.bytes.map_view(), (d, g))]
                 #![trigger owned_bytes(storages_view(res.storages), d, g)]

@@ -3,11 +3,12 @@ use hlse_core::machine::{Machine, drain};
 use hlse_core::replay::{
     JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep, numbered_ids,
 };
+use hlse_core::fault::RequestId;
 use hlse_core::requests::{Input, Output, RankId, RecordState, Requests, Stop, Token};
 
 /// The model's symbols (requests, ranks, tokens, seeds) and the ids the machine knows them by.
 struct Ids {
-    reqs: BTreeMap<String, u64>,
+    reqs: BTreeMap<String, RequestId>,
     ranks: BTreeMap<String, RankId>,
     toks: BTreeMap<String, Token>,
     seeds: BTreeMap<String, u64>,
@@ -113,7 +114,7 @@ impl TraceReplay for RequestsReplay {
         let ids = &self.ids;
 
             let q_str = args.first().map(|a| a.as_str().to_owned()).unwrap_or_default();
-            let q = ids.reqs.get(&q_str).copied().unwrap_or(0);
+            let q = ids.reqs.get(&q_str).copied().unwrap_or(RequestId(0));
             let post = |var: &str| post_st.get(var).tla_fn_get(&q_str);
 
             let expected_out: Vec<Output> = match act {
@@ -212,7 +213,10 @@ fn main() {
     let root = JsonValue::parse(&raw).expect("parse JSON");
     let constants = root.get("constants");
     let ids = Ids {
-        reqs: numbered_ids(constants.get("MCRequests").tla_str_set(), 1),
+        reqs: numbered_ids(constants.get("MCRequests").tla_str_set(), 1)
+            .into_iter()
+            .map(|(k, v)| (k, RequestId(v)))
+            .collect(),
         ranks: numbered_ids(constants.get("MCRanks").tla_str_set(), 0),
         toks: numbered_ids(constants.get("MCTokens").tla_str_set(), 1),
         seeds: numbered_ids(constants.get("MCSeeds").tla_str_set(), 1),

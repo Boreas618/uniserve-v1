@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 
 use hlse_core::serving::Load;
-use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
@@ -39,7 +38,7 @@ impl Scheduler {
         let mut blocked_groups = HashSet::new();
         let mut index = 0;
         while index < self.tier.loads_waiting.len() {
-            let id = RequestId(self.tier.loads_waiting[index].request());
+            let id = self.tier.loads_waiting[index].request();
             let owner = self
                 .requests
                 .get(&id)
@@ -66,8 +65,8 @@ impl Scheduler {
                 continue;
             }
             let busy = self.loading_in(home).next().is_some()
-                || self.requests.homes.iter().any(|(request, group)| {
-                    *group == home && self.serving.view(request.0).is_some()
+                || self.requests.homes.iter().any(|(&request, group)| {
+                    *group == home && self.serving.view(request).is_some()
                 });
             if busy && self.spare_positions(home) < self.waiting_record(id) {
                 blocked_groups.insert(home);
@@ -162,7 +161,7 @@ impl Scheduler {
         if relieved {
             return;
         }
-        let id = RequestId(loading.load.request());
+        let id = loading.load.request();
         let last = loading
             .blocks
             .iter()

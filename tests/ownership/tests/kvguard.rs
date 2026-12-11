@@ -12,6 +12,7 @@ mod support;
 
 use hlse_core::Machine;
 use hlse_core::contexts::{ContextDecl, Contexts, Input as ContextInput, Kind, Output};
+use hlse_core::fault::RequestId;
 use hlse_core::serving::{Input as ServingInput, Output as ServingOutput};
 use hlse_core::storage::{Cause, Completion, Medium, OwnerId, Request};
 use support::{
@@ -26,15 +27,17 @@ use support::{
 #[test]
 fn b00_positions_a_launched_step_still_reads_are_released_only_once_it_ended() {
     let mut machine = serving();
-    let arrived = arrive(&mut machine, 1, &[1, 2, 3, 4, 5]);
+    let arrived = arrive(&mut machine, RequestId(1), &[1, 2, 3, 4, 5]);
     let _ = answer_next(&mut machine, arrived, 5);
-    let accepted = decide(&mut machine, &[(1, 5)]);
+    let accepted = decide(&mut machine, &[(RequestId(1), 5)]);
     let mut placed = place(&mut machine, accepted);
     let Some(launch) = launches(&mut placed).pop() else {
         panic!("the prompt's step launches: {placed:?}");
     };
 
-    machine.take(ServingInput::Cancelled { request: 1 });
+    machine.take(ServingInput::Cancelled {
+        request: RequestId(1),
+    });
     let cancelled = settled(&mut machine);
     assert!(
         !cancelled
@@ -46,7 +49,7 @@ fn b00_positions_a_launched_step_still_reads_are_released_only_once_it_ended() {
     let ended = finish(&mut machine, launch, 10);
     assert!(
         ended.iter().any(
-            |output| matches!(output, ServingOutput::Release(release) if release.request() == 1)
+            |output| matches!(output, ServingOutput::Release(release) if release.request() == RequestId(1))
         ),
         "{ended:?}"
     );
@@ -61,22 +64,26 @@ fn b00_positions_a_launched_step_still_reads_are_released_only_once_it_ended() {
 fn b06_positions_count_as_computed_only_once_a_finished_step_wrote_them() {
     let prompt: Vec<u32> = (1..=9).collect();
     let mut machine = serving();
-    let arrived = arrive(&mut machine, 1, &prompt);
+    let arrived = arrive(&mut machine, RequestId(1), &prompt);
     let _ = answer_next(&mut machine, arrived, 9);
-    let accepted = decide(&mut machine, &[(1, 9)]);
+    let accepted = decide(&mut machine, &[(RequestId(1), 9)]);
     let mut placed = place(&mut machine, accepted);
     let Some(launch) = launches(&mut placed).pop() else {
         panic!("the prompt's step launches: {placed:?}");
     };
 
     // The step that writes the prefix is still on the device: nothing of it is mapped.
-    let during = arrive(&mut machine, 2, &prompt);
-    assert_eq!(mapped_prefix(&during, 2), Some(0), "{during:?}");
+    let during = arrive(&mut machine, RequestId(2), &prompt);
+    assert_eq!(mapped_prefix(&during, RequestId(2)), Some(0), "{during:?}");
 
     let ended = finish(&mut machine, launch, 10);
     let _ = publish(&mut machine, ended, 0);
-    let after = arrive(&mut machine, 3, &prompt);
-    assert_eq!(mapped_prefix(&after, 3), Some(2 * BLOCK), "{after:?}");
+    let after = arrive(&mut machine, RequestId(3), &prompt);
+    assert_eq!(
+        mapped_prefix(&after, RequestId(3)),
+        Some(2 * BLOCK),
+        "{after:?}"
+    );
 }
 
 /// B5: a resumable request grows past its maximum length, taking positions beyond its table.

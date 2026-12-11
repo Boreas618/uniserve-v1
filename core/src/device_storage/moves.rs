@@ -668,25 +668,39 @@ impl DeviceStorage {
             },
         };
         // Every tensor in `s` is read-only, and for an offload retained by the epoch alone.
+        proof {
+            assert(self.indexes.members.map_view().dom() =~= self.indexes.members.dom_spec());
+            assert(members_view(self.indexes.members).dom() =~= self.indexes.members.dom_spec());
+            assert(storages_view(self.storages).dom() =~= self.storages.dom_spec());
+        }
+        let members = match self.indexes.members.get(&s) {
+            Some(m) => m,
+            None => {
+                proof { assert(false); }
+                return None;
+            }
+        };
         let mut i: usize = 0;
         proof {
-            rec.members.lemma_wf_facts();
+            members.lemma_wf_facts();
         }
-        while i < rec.members.len()
+        while i < members.len()
             invariant
                 self.wf_struct(),
-                rec.members.wf(),
+                members.wf(),
                 self.storages.dom_spec().contains(s),
+                self.indexes.members.dom_spec().contains(s),
                 *rec == self.storages.map_view()[s],
-                0 <= i <= rec.members.keys_spec().len(),
+                *members == self.indexes.members.map_view()[s],
+                0 <= i <= members.keys_spec().len(),
                 forall|j: int| 0 <= j < i ==> {
-                    let x = #[trigger] rec.members.keys_spec()[j];
+                    let x = #[trigger] members.keys_spec()[j];
                     &&& tensors_view(self.tensors).contains_key(x)
                     &&& tensors_view(self.tensors)[x].access == TensorAccess::Shared
                 },
-            decreases rec.members.keys_spec().len() - i,
+            decreases members.keys_spec().len() - i,
         {
-            let x = *rec.members.key_at(i);
+            let x = *members.key_at(i);
             proof {
                 assert(self.tensors.map_view().dom() =~= self.tensors.dom_spec());
             }
@@ -705,13 +719,13 @@ impl DeviceStorage {
         }
         proof {
             let sv = self.spec_view();
-            let mem = members_view(self.storages);
-            assert(mem[s] == rec.members.dom_spec());
+            let mem = members_view(self.indexes.members);
+            assert(mem[s] == members.dom_spec());
             assert forall|id: TensorId| #[trigger] sv.tensors.contains_key(id) && sv.tensors[id].storage == s
                 implies sv.tensors[id].access == TensorAccess::Shared by {
                 assert(mem[sv.tensors[id].storage].contains(id));
-                assert(rec.members.keys_spec().contains(id));
-                let j = choose|j: int| 0 <= j < rec.members.keys_spec().len() && rec.members.keys_spec()[j] == id;
+                assert(members.keys_spec().contains(id));
+                let j = choose|j: int| 0 <= j < members.keys_spec().len() && members.keys_spec()[j] == id;
             };
         }
         Some((s, loc, origin, rec.size))
@@ -1121,10 +1135,12 @@ impl DeviceStorage {
                 self.spec_view().tensors.contains_key(x) && self.spec_view().tensors[x].storage == s),
     {
         proof {
-            assert(self.storages.map_view().dom() =~= self.storages.dom_spec());
+            assert(self.indexes.members.map_view().dom() =~= self.indexes.members.dom_spec());
+            assert(members_view(self.indexes.members).dom() =~= self.indexes.members.dom_spec());
+            assert(storages_view(self.storages).dom() =~= self.storages.dom_spec());
         }
-        let rec = match self.storages.get(&s) {
-            Some(r) => r,
+        let members = match self.indexes.members.get(&s) {
+            Some(m) => m,
             None => {
                 proof {
                     assert(false);
@@ -1135,24 +1151,24 @@ impl DeviceStorage {
         let mut out: Vec<TensorId> = Vec::new();
         let mut i: usize = 0;
         proof {
-            rec.members.lemma_wf_facts();
+            members.lemma_wf_facts();
         }
-        while i < rec.members.len()
+        while i < members.len()
             invariant
-                rec.members.wf(),
-                0 <= i <= rec.members.keys_spec().len(),
-                out@ =~= rec.members.keys_spec().subrange(0, i as int),
-            decreases rec.members.keys_spec().len() - i,
+                members.wf(),
+                0 <= i <= members.keys_spec().len(),
+                out@ =~= members.keys_spec().subrange(0, i as int),
+            decreases members.keys_spec().len() - i,
         {
-            out.push(*rec.members.key_at(i));
+            out.push(*members.key_at(i));
             i += 1;
         }
         proof {
-            rec.members.lemma_wf_facts();
-            assert(out@ =~= rec.members.keys_spec());
+            members.lemma_wf_facts();
+            assert(out@ =~= members.keys_spec());
             let sv = self.spec_view();
-            let mem = members_view(self.storages);
-            assert(mem[s] == rec.members.dom_spec());
+            let mem = members_view(self.indexes.members);
+            assert(mem[s] == members.dom_spec());
             assert forall|x: TensorId| #[trigger] out@.contains(x) <==> (sv.tensors.contains_key(x) && sv.tensors[x].storage == s) by {
                 if out@.contains(x) {
                     assert(mem[s].contains(x));
@@ -1606,7 +1622,7 @@ impl DeviceStorage {
         } else {
             proof {
                 // No copy lies in the target: every key had a copy at `loc` already.
-                let mem = members_view(self.storages);
+                let mem = members_view(self.indexes.members);
                 assert forall|x: TensorId| !mem[target].contains(x) by {
                     if mem[target].contains(x) {
                         assert(mem.contains_key(target));
@@ -1620,7 +1636,7 @@ impl DeviceStorage {
         }
         proof {
             // No copy lies in the source any more.
-            let mem = members_view(self.storages);
+            let mem = members_view(self.indexes.members);
             assert forall|x: TensorId| !mem[source].contains(x) by {
                 if mem[source].contains(x) {
                     assert(mem.contains_key(source));

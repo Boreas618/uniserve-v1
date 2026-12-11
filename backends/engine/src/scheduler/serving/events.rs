@@ -419,7 +419,7 @@ impl Scheduler {
             return;
         }
         entry.delivery.cancelled = Some(reason);
-        self.take(Input::Cancelled { request: id.0 });
+        self.take(Input::Cancelled { request: id });
         self.perform();
     }
 

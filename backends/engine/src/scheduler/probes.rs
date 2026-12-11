@@ -14,7 +14,7 @@
 
 use hlse::probe::Function;
 use hlse::probe::{Batch as Computed, Work};
-use hlse::request::{Request as View, RequestId as ViewId};
+use hlse::request::Request as View;
 use hlse::schedule::{Group, Queue};
 use hlse::time::Instant as At;
 use proto::config::KvEventsConfig;
@@ -48,10 +48,7 @@ impl Scheduler {
         let view = |id: &RequestId| {
             let entry = self.requests.get(id)?;
             let group = self.requests.homes.get(id).copied();
-            Some((
-                View::new(ViewId(id.0), group),
-                self.record(*id, entry, None),
-            ))
+            Some((View::new(*id, group), self.record(*id, entry, None)))
         };
         let mut held: Vec<RequestId> = self.requests.homes.keys().copied().collect();
         held.sort_unstable();
@@ -109,13 +106,13 @@ impl Scheduler {
                 });
                 if self
                     .serving
-                    .view(id.0)
+                    .view(*id)
                     .is_some_and(|view| view.generated == 0)
                 {
                     prefill += tokens;
                 }
                 Work {
-                    request: ViewId(id.0),
+                    request: *id,
                     tokens,
                 }
             })
@@ -151,7 +148,7 @@ impl Scheduler {
             .timing
             .admitted
             .map_or(arrived, |at| registry::clock::at(at).max(arrived));
-        let view = self.serving.view(id.0);
+        let view = self.serving.view(id);
         let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
         let generated = view.map_or(0, |view| count(view.generated));
         let (emitted_at, added) = match newly_emitted {
@@ -166,7 +163,7 @@ impl Scheduler {
             emitted_at,
             prompt: count(entry.prompt.len()),
             generated: generated.saturating_add(added),
-            pending: self.serving.stated(id.0).unwrap_or(0),
+            pending: self.serving.stated(id).unwrap_or(0),
         }
     }
 }

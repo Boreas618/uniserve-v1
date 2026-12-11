@@ -886,8 +886,8 @@ impl Scheduler {
             options: hlse::abi::encode(&self.options()).unwrap_or_default(),
             ..Inputs::default()
         };
-        for (id, entry) in &self.requests {
-            let view = self.serving.view(id.0);
+        for (&id, entry) in &self.requests {
+            let view = self.serving.view(id);
             let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
             let prompt = count(entry.prompt.len());
             // A preempted request holds no position: admitted again, it computes its whole record,
@@ -895,8 +895,8 @@ impl Scheduler {
             let record = self
                 .serving
                 .requests()
-                .get(id.0)
-                .filter(|_| self.requests.preempted.contains(id));
+                .get(id)
+                .filter(|_| self.requests.preempted.contains(&id));
             let (computed, in_flight, generated) = match (view, record) {
                 (Some(view), _) => (
                     count(view.computed),
@@ -907,7 +907,7 @@ impl Scheduler {
                 (None, None) => (0, 0, 0),
             };
             let pending = match (view, record) {
-                (Some(_), _) => self.serving.stated(id.0).unwrap_or(0),
+                (Some(_), _) => self.serving.stated(id).unwrap_or(0),
                 (None, Some(record)) => count(record.prompt.len() + record.generated.len()),
                 (None, None) => prompt,
             };
@@ -926,7 +926,7 @@ impl Scheduler {
             );
             extras(&mut inputs, entry);
             // The positions of a request its group holds: what it computed.
-            if let Some(&home) = self.requests.homes.get(id) {
+            if let Some(&home) = self.requests.homes.get(&id) {
                 inputs
                     .hits
                     .insert((u32::try_from(home).unwrap_or(u32::MAX), id.0), computed);
