@@ -261,7 +261,7 @@ An update on trial (`generation` or `epoch`) commits by itself once it served fo
 
 ### A deployment's servers
 
-Each node of a deployment runs the daemon (`hlse serve`), the node's state-holding process, and its `hlse engine` processes started from the daemon's image. Current-build epochs on a node multiplex as isolated logical `EpochSlot`s inside a persistent `EngineHost` (`hlse engine --host-control FD`), sharing one `DeviceRuntime` (primary CUDA contexts, `SlabPool` adaptive coarse slabs, and intra-process `CopyEngine` for zero-IPC same-PID `LocalCopy` v57 imports) while isolating each slot's device build and kernel sources via thread-scoped `ops::SourceScope`; cross-build upgrades launch an isolated standalone `hlse engine` process without `--host-control`. The daemon serves the deployment's storage on the node itself, `StorageServer` ([The Storage Server](architecture.md#the-storage-server)), configured by [`storage_config`](#storage_config); copies between separate OS processes or across hosts run in its Transfer Server, a child process that holds the CUDA contexts those copies need. Kernels compile in build jobs ([`builder_config`](#builder_config)), and every engine builds the deployment's module itself (the daemon executes no package code). No server is shared between deployments, and each GPU belongs to one deployment: before an engine starts, the daemon claims its GPUs in the node's GPU registration file (`hlse-gpus` in the system's temporary directory), and a GPU another deployment holds refuses the start, naming the holder. GPUs are named by their CUDA ordinal on the node, through `CUDA_VISIBLE_DEVICES` when the daemon's environment narrows its devices. `hlse storage-server status` and `hlse storage-server list` print the running `StorageServer`'s readiness record and what it holds.
+Each node of a deployment runs the daemon (`hlse serve`), the node's state-holding process, and its `hlse engine` processes started from the daemon's image. Current-build epochs on a node are multiplexed inside a resident `hlse engine` host process (`--host-control`), sharing one device runtime (resident primary CUDA contexts, coarse VMM `SlabPool`, and intra-process `CopyEngine` for same-PID local KV copies) while isolating each epoch's kernel sources via thread-scoped `SourceScope`; cross-build upgrades launch an isolated standalone `hlse engine` process. The daemon serves the deployment's storage on the node itself, `StorageServer` ([The Storage Server](architecture.md#the-storage-server)), configured by [`storage_config`](#storage_config); copies between separate OS processes or across hosts run in its Transfer Server, a child process that holds the CUDA contexts those copies need. Kernels compile in build jobs ([`builder_config`](#builder_config)), and every engine builds the deployment's module itself (the daemon executes no package code). No server is shared between deployments, and each GPU belongs to one deployment: before an engine starts, the daemon claims its GPUs in the node's GPU registration file (`hlse-gpus` in the system's temporary directory), and a GPU another deployment holds refuses the start, naming the holder. GPUs are named by their CUDA ordinal on the node, through `CUDA_VISIBLE_DEVICES` when the daemon's environment narrows its devices. `hlse storage-server status` and `hlse storage-server list` print the running `StorageServer`'s readiness record and what it holds.
 
 ### Media component
 
@@ -363,7 +363,8 @@ The settings of the Storage Server on every node ([A deployment's servers](#a-de
 | `buffer_pool_trace` | Unset | Directory to record every buffer pool's inputs in, for `tools/verification/` |
 | `server_trace` | Unset | Directory to record the server's trace in, for `tools/verification/device-storage` |
 | `directory` | Set by the leader | TCP endpoint of the leader node's Storage Server, which holds the cluster directory of which node holds which pages |
-| `peer_hosts` | Set from `hosts` | The deployment's other hosts, for which each GPU keeps room for a transfer staging of up to 512 MiB |
+| `peer_hosts` | Set from `hosts` | The deployment's other hosts, for which each GPU keeps room in its quota for incoming transfer staging |
+| `peer_staging_bytes` | Unset | Optional per-peer transfer staging cap on each exposed GPU or host end, in bytes; when unset, staging is bounded only by the host's available device or host quota |
 | `directory_period_ms` | `1000` | How often the server reports its node's pages to the cluster directory, in milliseconds |
 | `handoff_transports` | `["nixl"]` | RDMA `Transport` backends cross-host KV migration (`KvConnector`) may use: `"nixl"` and `"mooncake"` (Mooncake Transfer Engine, which needs the Mooncake 0.3.13.post1 package with `libtransfer_engine.so` on each host); empty, a cross-host decode replica recomputes the prompt ([Replicas](#replicas)) |
 
@@ -377,7 +378,7 @@ Effect: `epoch`.
 
 ### `kv_cache_config`
 
-Effect: `epoch`, except `prefix_caching` and `host_tier` switched off (`step`), `checkpoint_interval` (`step`), and `boundary_interval`, `prefetch_timeout_base`, `prefetch_timeout_per_ki_token` and `lease` (`step`). Every rank's device KV cache is backed by a single dynamic VMM-aligned physical segment pool (`Arena`, no static immutable/mutable split) — sized to the resident `EngineHost`'s `SlabPool` adaptive coarse slab granularity (`adaptive_slab_bytes`: `16–128 MiB` aligned to CUDA VMM granularity, recycling process-local slabs across logical `EpochSlot`s via `SlabLease`, alongside VMM granularity-aligned `StorageServer`-retained segments) — and accounted strictly by exact `DeviceStorage` requests and serialized per-process NVML device windows (`no memory estimation`). When an update encounters a GPU memory shortfall, unheld cached KV blocks are offloaded to temporary host storage rather than dropped (`host_tier = false` keeps steady-state capacity unchanged).
+Effect: `epoch`, except `prefix_caching` and `host_tier` switched off (`step`), `checkpoint_interval` (`step`), and `boundary_interval`, `prefetch_timeout_base`, `prefetch_timeout_per_ki_token` and `lease` (`step`). Every rank's device KV cache is backed by a single dynamic VMM-aligned physical segment pool (`Arena`, with no static read-only/writable split), sized to the resident engine's coarse physical `SlabPool` granularity (the smallest power-of-two multiple of hardware CUDA VMM granularity that covers the GPU's memory within the POSIX `FD_SETSIZE` exportable-handle bound, recycled across co-resident epochs, alongside hardware VMM granularity-aligned `StorageServer`-retained segments) and accounted strictly by exact `DeviceStorage` requests and serialized per-process NVML device windows. When an update encounters a GPU memory shortfall, unheld cached KV blocks are offloaded to temporary host storage rather than dropped (`host_tier = false` keeps steady-state capacity unchanged).
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -391,11 +392,11 @@ Effect: `epoch`, except `prefix_caching` and `host_tier` switched off (`step`), 
 | `host_gib` | Unset | With `host_tier`, `HostCache` per host in GiB, in place of `host_ratio` (SGLang's `--hicache-size`) |
 | `mooncake` | Unset | With `host_tier`, keep `HostCache`'s pages in Mooncake Store and prefetch long hits back: `master` (`host:port`, required), `metadata` (`"P2PHANDSHAKE"`, the default, or an `http://`, `etcd://` or `redis://` URL), `transport` (`"tcp"`, the default, or `"rdma"`), `device` (RDMA devices, automatic when empty), `segment_gib` (host memory each host contributes, `0`), `events` (the master's KV event publisher, `host:port`). Needs the Mooncake 0.3.13.post1 package on each host, whose `libmooncake_store.so` (built with `WITH_STORE_C_SHARED`) the loader's default path finds |
 | `boundary_interval` | `64` | With `host_tier`, the pages between the aligned boundaries a long prompt offloads its sliding windows before |
-| `prefetch_timeout_base` | `"1s"` | Time a copy of cached blocks may take whatever its size before the scheduler gives it up and computes those tokens (SGLang's `prefetch_timeout_base`) |
-| `prefetch_timeout_per_ki_token` | `"250ms"` | Time such a copy may take beyond the base for every 1024 tokens |
-| `lease` | `"30s"` | How long a prefill replica keeps a migrated request's KV for the decode replica's import, at most ([Replicas](#replicas)) |
-| `write_protection` | `"always"` | Hardware write-protection mode for device KV storage (`"always"` or `"off"`). `"always"` maps the single `N`-segment physical pool through dual full-span virtual windows `[ImmutableArena \| GuardPage \| MutableArena]` (`immut_segs + mut_segs <= N`, zero static partition split, zero steady-state VMM calls) with hardware-RO `PageTable<DeviceTableStorage>` and `SmCopier` copy-on-publish; `"off"` disables KV/table dual mapping while retaining read-only `WeightStore`, host-RAM `Wal` zero-copy hard-fault restart, and `Sanitizer`. Effect: `epoch` |
-| `checkpoint_interval` | `64` | Periodic recurrent-state checkpoint interval in positions (matching `block_size`), published into `ImmutableArena` for soft-fault and hard-fault `Recovery`. Effect: `step` |
+| `prefetch_timeout_base` | Unset | Optional base time a copy of cached blocks may take whatever its size before the scheduler gives it up and computes those tokens (SGLang's `prefetch_timeout_base`); when both `prefetch_timeout_base` and `prefetch_timeout_per_ki_token` are unset, copy deadlines are derived from measured link bandwidth |
+| `prefetch_timeout_per_ki_token` | Unset | Optional additional time such a copy may take beyond the base for every 1024 tokens |
+| `lease` | Unset (falls back to `admin_config.node_lease`, `"30s"` by default) | How long a prefill replica keeps a migrated request's KV for the decode replica's import, at most ([Replicas](#replicas)) |
+| `write_protection` | `"always"` | Hardware write-protection mode for device KV storage (`"always"` or `"off"`). `"always"` maps the single dynamic physical segment pool through dual read-only and writable virtual windows separated by an unmapped guard page (zero static partition split, zero steady-state VMM calls), with hardware read-only device page tables (`DeviceTables`) and stream-ordered copy-on-publish of committed blocks; `"off"` disables KV and page-table dual mapping while retaining hardware read-only weights, host-RAM `Wal` fault recovery, and `Sanitizer`. Effect: `epoch` |
+| `checkpoint_interval` | `64` | Periodic recurrent-state checkpoint interval in positions (matching `block_size`), published into the read-only KV window for soft-fault and hard-fault `Recovery`. Effect: `step` |
 
 ### `scheduler_config`
 
@@ -407,8 +408,8 @@ The limits each scheduler obeys and hands the schedule ([Schedule](#schedule)). 
 | `chunked_prefill_size` | The step's token budget | Prompt tokens one request prefills in one step; chat models only |
 | `max_batch` | `128` | Calls assembled into one forward batch, clamped to the captured buckets and `max_running_requests` |
 | `schedule_fuel` | `10000000` | Wasmtime fuel each call into the schedule may consume per 256 candidates it is lent; a call past it is the package's fault |
-| `starvation_timeout` | `"30s"` | How long a ready request may go without progress before the stall is the schedule's fault |
-| `prefetch_min_tokens` | `256` | Smallest prefix-hit deepening worth fetching from the host or remote tier, in tokens |
+| `starvation_timeout` | Unset | Optional bound on how long a ready request that waits for no transfer may go without progress before the stall is treated as the schedule's fault; positive when set, disabled when unset |
+| `prefetch_min_tokens` | Unset | Optional smallest prefix-hit deepening worth fetching from another tier, in tokens |
 
 ### `speculative_config`
 
@@ -481,10 +482,10 @@ Effect: `step` for `watchdog_timeout`, `join_timeout` (read by the next process 
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `watchdog_timeout` | `"150s"` | Time a job may stay in flight on a worker before it is reported stalled, which fails the epoch (an update on trial rolls back); positive |
+| `watchdog_timeout` | `"150s"` | Time a job may stay in flight on a worker before it is reported stalled, which fails the epoch (an update on trial rolls back); positive when set |
 | `join_timeout` | `"5m"` | How long the main processes of an epoch spanning several hosts wait for one another as they start |
-| `report_period` | `"1s"` | How often each main process reports metrics and each scheduler its statistics; positive |
-| `copy_budget` | `"512MiB"` | Bytes, summed over a worker group's ranks, the copies started with one batch may move beside its forward; a larger copy starts alone |
+| `report_period` | Unset (runtime cadence, `"1s"` for periodic scheduler stats) | Optional reporting interval for each main process's metrics and each scheduler's statistics; positive when set |
+| `copy_budget` | Unset (derived dynamically from measured transfer bandwidth and step cadence) | Optional per-step byte cap, summed over a worker group's ranks, for copies started beside a forward batch; a larger copy starts alone |
 | `host_threads` | Half the CPUs the process may run on | Threads of a main process's host work: its media pool and condition media conversion |
 | `host_queue_depth` | `4` | Tasks one media pool thread has room for |
 | `standby` | `false` | Keep a parked standby beside every node's main process of the serving epoch, promoted in place on `Failover` when its failure domain fails; each holds its own CUDA context, graph pools and workspaces within `mem_fraction_static` |
@@ -493,7 +494,7 @@ Effect: `step` for `watchdog_timeout`, `join_timeout` (read by the next process 
 
 ### `sanitizer_config`
 
-Pre-switch colocated sanitizer configuration ([admin](admin.md#the-sanitizer)). Spawns on demand in an independent non-MPS child process (`hlse engine --sanitizer`, `0` idle workers at cold start), replaying real captured batches from the leader's in-memory `ReplayBuffer` against pinned Gen 0 `GoldenRef` inside a `0x7FC0_0000` NaN-poisoned `PoisonPool` with `D = 4` teacher-forced decode steps and matched-sample `B/2 + B/2` self-calibrated Jensen–Shannon gating (`NumericGate`). Internal invariants (`D = 4`, `0x7FC0_0000`, `eps_min = 1e-4`, and the `0.25` catastrophic ceiling) stay engine-internal. Effect: `step`.
+Pre-switch colocated sanitizer configuration ([admin](admin.md#the-sanitizer)). Spawns on demand as an independent non-MPS child process (`hlse engine --sanitizer`, `0` idle workers at cold start), replaying real captured batches from the leader's in-memory `ReplayBuffer` against the epoch's pinned Gen 0 reference inside a quiet-NaN poisoned KV pool, followed by teacher-forced decode steps and matched-sample self-calibrated Jensen–Shannon gating (`NumericGate`). Effect: `step`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -501,7 +502,7 @@ Pre-switch colocated sanitizer configuration ([admin](admin.md#the-sanitizer)). 
 | `timeout` | `"5m"` | Wall-clock deadline for one sanitizer verification pass (waiting for `ReplayBuffer` traffic, replay, and judgement); positive |
 | `memory_limit` | `"2GiB"` | Hard per-GPU outside-quota device storage limit booked under `QuotaClass::DeviceRoomOnly` (`StorageTag::Sanitizer`); positive |
 | `replay_tokens` | `8192` | Maximum total prompt and decode tokens selected from `ReplayBuffer` per pass; positive |
-| `tolerance` | `2.0` | Fixed multiplier $\alpha$ for the matched-sample `B/2 + B/2` self-calibrated `NumericGate` ($d_{\max} \le \alpha \cdot \max(\epsilon_{\text{nat,max}}, 10^{-4})$ and $d_{\text{mean}} \le \alpha \cdot \max(\epsilon_{\text{nat,mean}}, 10^{-4})$); finite positive |
+| `tolerance` | `2.0` | Fixed multiplier applied to the matched-sample natural noise floor in `NumericGate`; finite positive |
 
 ### `builder_config`
 
@@ -512,8 +513,8 @@ The kernel builder cache the engines find and compile their kernels' modules in 
 | `read_only_roots` | `[]` | Roots searched in order before the writable root and never written, such as a module root a release ships |
 | `writable_root` | `$XDG_CACHE_HOME/hlse/deployments/<name>/modules` (`~/.cache/...` without it) | The root build jobs publish into, its modules sealed under the key the root holds in `.keys` (readable by the user alone), so every host that mounts the root finds the modules any of them published. Ranks of one tensor group across hosts state one writable root on storage every host mounts at one path |
 | `max_jobs` | `4` | Build jobs the host runs at once, and the compiler processes each job runs |
-| `host_reserve` | `"8GiB"` | Host memory build jobs leave free: a job starts only when available memory less this holds its toolchain's `peak_memory` |
-| `peak_memory` | `{ triton = "8GiB", cute_dsl = "10GiB", cuda = "8GiB" }` | Host memory one job of each toolchain reserves, and the most its processes may hold before it is killed |
+| `host_reserve` | `"8GiB"` | Host memory build jobs leave free: a job starts only when available memory less this holds its reservation |
+| `peak_memory` | `{}` (`triton`, `cute_dsl`, `cuda` all unset) | Optional per-toolchain host memory reservation overrides (`triton`, `cute_dsl`, `cuda`); when unset, the builder derives job memory budgets dynamically from host available memory |
 | `timeout` | `"5m"` | Wall-clock deadline enforced on each kernel build job and sanitizer module compilation; positive |
 
 To ship precompiled kernels for hosts of the same GPU model, start the deployment once on a host with the target GPU and compile environment, distribute its `writable_root` (with its `toolchain` record, and without its `.keys` directory: a read-only root is verified by its content), and name it in `read_only_roots`:
@@ -577,7 +578,7 @@ Every chat processor reads these options as it opens; a template file is read on
 | `template_content_format` | `"auto"` | How message content renders: `string` or `openai`; `auto` detects it from the template |
 | `reasoning_parser` | `"auto"` | `auto` splits `reasoning_content` from `content` in the model's format; `none` streams reasoning delimiters as content |
 
-A chat family that takes images (Qwen3.6-35B-A3B) serves `image_url` parts given as base64 `data:` URIs through the vision tower its checkpoint declares; each image takes cache tokens that count against `max_model_len` and `max_num_batched_tokens`. Other families refuse an image part with `unsupported feature image_input`.
+A chat family that takes images (Qwen3.6-35B-A3B) serves `image_url` parts given as base64 `data:` URIs through the vision tower its checkpoint declares; each image takes cache tokens that count against `max_model_len` and `max_num_batched_tokens`. Other families refuse an image part with `unsupported multimodal content: image_url`.
 
 ### `video_config`
 
@@ -621,8 +622,8 @@ fn main() {
 
 A route that names two replicas migrates the request's KV via `KvConnector`:
 
-1. The prefill replica computes the prompt and samples the first token, which the client receives, and lends the request's pages for at most `kv_cache_config.lease`.
-2. The decode replica imports the lent pages: for co-resident `EpochSlot`s inside one `EngineHost` process, Storage Server protocol v57 delegates same-PID device-to-device spans directly to in-process `CopyEngine` (`Event::LocalCopy`); across separate processes on one host it runs a device copy through the Transfer Server; and across hosts it executes a READ over the first `Transport` of `storage_config.handoff_transports` ([Transfers](architecture.md#transfers)).
+1. The prefill replica computes the prompt and samples the first token, which the client receives, and lends the request's pages for at most `kv_cache_config.lease`. Multi-chunk prompts can also begin streaming committed blocks to the decode replica before the prompt finishes.
+2. The decode replica imports the lent pages: for co-resident epochs inside one engine host process, `StorageServer` delegates same-PID device-to-device spans directly to the importing engine's in-process `CopyEngine` (`LocalCopy`); across separate processes on one host it runs a device copy through the Transfer Server; and across hosts it executes a READ over the first `Transport` of `storage_config.handoff_transports` ([Transfers](architecture.md#transfers)).
 3. Pages of contexts the model splits by heads or channels are resharded, so the two replicas may run other tensor-parallel degrees; other contexts need replicas split alike. A model with a recurrent state migrates its state with its pages. An import that fails computes the prompt again on the decode replica, and the import's end releases the prefill replica's pages.
 
 ## Deployment layout

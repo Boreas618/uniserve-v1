@@ -11,16 +11,16 @@ HLSE is organized into three strict layers linked by a shared SDK ([docs/archite
 | **Verified core** | `core/` (`hlse-core`) | Pure, `unsafe`-free state machines (`BufferPool`, `DeviceStorage`, `Updater`, `Contexts`, `Scheduler`/`Executor`, `Registry`/`Handles`, `Connections`, `Requests`, `PermissionMap`) and the shared `core::replay` trace driver. Depends only on `vstd`, `verus_builtin`, and `verus_builtin_macros`. |
 | **Cross-layer SDK** | `sdk/` (`hlse`, `proto`, `service`, `storage`) | Contracts shared across native backends and WebAssembly packages: public package interface with 6 registration families and 9 capability host APIs (`sdk/hlse`), Protobuf/IPC schemas (`sdk/proto`), `Checkpointable`/`FdTable`/`shm` and host framing services (`sdk/service`), and buffer-pool/manifest/`ByteSpan`/storage protocols (`sdk/storage`). |
 | **Native backends** | `backends/` (`daemon`, `engine`, `registry`, `storage-server`, `platform`, `tensor`, `ops`, `weights`, `builder`, `download`, `media`) | OS sockets and shared-memory buffers, `StorageServer` and Transfer Server (CUDA VMM, `HostCache`, NIXL/Mooncake RDMA `Transport`), CUDA streams/graphs/NCCL, `wasmtime` package runtime (`backends/registry`), three-layer compute stack (`tensor` → `ops` + `weights`), kernel builder cache (`backends/builder`), checkpoint download, tokenization/parsing, and media codecs. |
-| **WebAssembly packages** | `packages/` (`builtins`, `layers`, `chat`, `models/*`, `protocols/*`, `schedules`, `allocators`, `runners/*`, `tiers/*`, `probes`, `controllers`, `kernels/*`) | Every model (`qwen3`, `qwen3-vl`, `qwen36` with its MTP drafter, `qwen4-exp`, `deepseek-v41` with its DSpark drafter, `ergo` with DSpark, `minimax-h3`), sole neural layers library (`packages/layers`) and chat formats (`packages/chat`), protocol handlers (`http-api`, `openai`, `sql-query`, `telemetry`, `dynamo`, `kv-events`), composable `SchedClass` schedules (`packages/schedules`), `Arena` allocators (`packages/allocators`), runner policies (`graph-runner`), storage tiers (`HostCache`), probes (`packages/probes`), controllers (`packages/controllers`), and kernel packages (`accept`, `builtin-kernels`), executed on one `wasmtime` path (`hlse-builtins` + deployment module). |
+| **WebAssembly packages** | `packages/` (`builtins`, `layers`, `chat`, `models/*`, `protocols/*`, `schedules`, `allocators`, `runners/*`, `tiers/*`, `probes`, `controllers`, `kernels/*`) | Every model (`qwen3`, `qwen36` with its Qwen3-VL vision tower and MTP drafter, `qwen4-exp`, `deepseek-v41` with its DSpark drafter, `ergo` with DSpark, `minimax-h3`), sole neural layers library (`packages/layers`) and chat formats (`packages/chat`), protocol handlers (`http-api`, `openai`, `sql-query`, `telemetry`, `dynamo`, `kv-events`), composable `SchedClass` schedules (`packages/schedules`), storage allocators (`packages/allocators`), runner policies (`graph-runner`), storage tiers (`HostCache`), probes (`packages/probes`), controllers (`packages/controllers`), and kernel packages (`accept`, `builtin-kernels`), executed on one `wasmtime` path (`hlse-builtins` + deployment module). |
 
 Each node runs two processes from the single `hlse` binary:
 
-- **`hlse serve` (daemon)** — owns listening sockets, shared-memory connection buffers, the single zero-clone in-memory `Wal` (`Recovery`) and `ReplayBuffer`, and `StorageServer` (`backends/storage-server`). It executes no package code (`wasmtime` is absent from `daemon`) and upgrades in place via dual-process `Switchover` (`Checkpoint`/`Restore` over `serve --succeed FD`) without dropping connections, request records, or cached blocks.
-- **`hlse engine` (`EngineHost`)** — persistent multi-slot host process for the daemon's current build (`--host-control FD`), multiplexing concurrent same-build logical `EpochSlot`s over one shared `DeviceRuntime` (primary CUDA contexts, `SlabPool` with `adaptive_slab_bytes` 16–128 MiB coarse slabs, and in-process zero-IPC `CopyEngine` / `LocalCopy` protocol v57) with per-slot thread-scoped `ops::SourceScope` isolation; cross-build upgrades run in an isolated standalone `hlse engine` process. Owns hardware read-only `WeightStore`, single-pool dynamic `Arena` (`[ImmutableArena | GuardPage | MutableArena]`) with hardware-RO `TableRing`, communicators, compiled kernels, captured graphs (`ModelRunner`/`MediaRunner`), the WebAssembly `Registry`, and the on-demand colocated `Sanitizer` (`hlse engine --sanitizer`, 0 idle workers at cold start). Configuration and code updates verify candidates on real `ReplayBuffer` traffic (`NumericGate`) and switch without failing in-flight requests ([docs/admin.md](docs/admin.md)).
+- **`hlse serve` (daemon)** — owns listening sockets, shared-memory connection buffers, the single zero-clone in-memory request write-ahead log (`Wal`) and `ReplayBuffer`, and `StorageServer` (`backends/storage-server`). It executes no package code (`wasmtime` is absent from `daemon`) and upgrades in place via dual-process `Switchover` (`Checkpoint`/`Restore` over `serve --succeed FD`) without dropping connections, request records, or cached blocks.
+- **`hlse engine`** — a resident multi-epoch host process for the daemon's current build (`--host-control`) that multiplexes concurrent same-build epochs over one shared device runtime (resident primary CUDA contexts, coarse VMM `SlabPool`, and intra-process `CopyEngine` for same-PID local KV copies) with per-epoch kernel-source isolation; cross-build upgrades launch an isolated standalone `hlse engine` process. Owns hardware read-only weights, a single dynamic VMM-backed KV arena with dual read-only/writable virtual mappings and hardware read-only device page tables, communicators, compiled kernels, captured CUDA graphs, the WebAssembly `Registry`, and the on-demand colocated `Sanitizer` (`hlse engine --sanitizer`, 0 idle workers at cold start). Configuration and code updates verify candidates on real `ReplayBuffer` traffic and switch without failing in-flight requests ([docs/admin.md](docs/admin.md)).
 
 ## Formal Verification
 
-The shipped source files in `core/src/` are verified directly in place under Verus with zero `assume`, `admit`, `external_body`, `external_fn_specification`, `external_type_specification`, `verifier::external`, `unsafe`, or `serde`, and zero duplicate model copies. One command verifies the whole crate; [tools/verification/README.md](tools/verification/README.md) publishes the single crate-wide count for a stated revision and Verus release (`3,774 verified, 0 errors` at revision `61ed9aff7` with Verus `0.2026.11.22.1ce6a59`) and details what each model covers:
+The shipped source files in `core/src/` are verified directly in place under Verus with zero `assume`, `admit`, `external_body`, `external_fn_specification`, `external_type_specification`, `verifier::external`, `unsafe`, or `serde`, and zero duplicate model copies. One command verifies the whole crate; [tools/verification/README.md](tools/verification/README.md) publishes the maintained crate-wide verification count, revision, and Verus release and details what each model covers:
 
 ```bash
 VERUS_THREADS=16 tools/verification/scripts/verus_core.sh
@@ -28,7 +28,7 @@ VERUS_THREADS=16 tools/verification/scripts/verus_core.sh
 
 Across the **13 formal models** in [`tools/verification/`](tools/verification/README.md):
 
-- **Unbounded TLAPS safety proofs** (`11/13` models proved unboundedly with `0` failed obligations: `buffer-pool`, `data-plane`, `convergence`, `device-storage`, `context-layer`, `scheduler`, `registry`, `connections`, `requests`, `request-events`, and `device` including `ResourceOwnership.tla`; the remaining `2` models — `client-release` and `graph-lease` — are checked exhaustively by TLC).
+- **Unbounded TLAPS safety proofs** (`12/13` models proved unboundedly with `0` failed obligations: `buffer-pool`, `data-plane`, `convergence`, `device-storage`, `context-layer`, `scheduler`, `registry`, `connections`, `requests`, `request-events`, `graph-lease`, and `device` including `ResourceOwnership.tla`; the remaining model — `client-release` — is checked exhaustively by TLC).
 - **Bidirectional TLC ↔ Rust cross-checks and dual-side hazards** (`8/8` core state-machine suites — `buffer-pool`, `convergence`, `device-storage`, `context-layer`, `scheduler`, `registry`, `connections`, `requests` — plus live `DeviceLedger` / `device-verify --pool` + `trace.py` on `device` and serving handoff trace replay on `data-plane`, alongside TLC hazards/witnesses across all 13 models: Rust traces accepted by TLC, TLC traces driving shipped Rust with exact output agreement, and every hazard breaking its invariant on both the TLA+ and Rust sides).
 
 ## Requirements
@@ -184,28 +184,28 @@ target/release/hlse-eval run  --config <profile.toml> <point>
 ## Repository Layout
 
 ```text
-cli/                    `hlse` CLI entrypoint (`serve`, `engine`, `storage-server`, `stats`)
+cli/                    `hlse` CLI entrypoint (`serve`, `engine`, `storage-server`, `stats`, `live-gate`, `sysroot`)
 core/                   In-place Verus-verified pure state machines (`hlse-core`, zero unsafe/serde)
 sdk/
   hlse/                 Public package interface crate (6 registration families, 9 capability host APIs)
   proto/                Cross-build Protobuf/IPC schemas and configuration types (`builder_config`, `sanitizer_config`, `kv_cache_config`)
   service/              Deployment runtime directories, owner locks, detached starts, `Checkpointable`/`FdTable`, `shm`, and framing
-  storage/              `StorageServer` protocol (v57 `LocalCopy`) and client, `QuotaClass`/`StorageTag`, `ByteSpan`, queue pair, and copy manifests
+  storage/              `StorageServer` protocol and client, `QuotaClass`/`StorageTag`, `ByteSpan`, queue pair, and copy manifests
 backends/
   daemon/               the node daemon: supervision, GPU claims, dual-process `Switchover`, `Wal`/`Recovery`, `ReplayBuffer`, routing, updates, observation
-  engine/               persistent multi-slot `EngineHost` (`--host-control FD`, `EpochSlot`s) and standalone cross-build engines: `process/{control,ingress,topology,updates,sanitizer}`, `storage/` (`KvStorage`, `Arena`, `DeviceBufferRegistry`, `PageTable<B>`, `CapacityPlanner`), `ModelRunner`/`MediaRunner`, `executor`, `worker`
+  engine/               resident multi-epoch engine process (`--host-control`) and standalone cross-build engines: `process/{control,ingress,topology,updates,sanitizer}`, `storage/` (`KvStorage`, `Arena`, `DeviceBufferRegistry`, `PageTable`, `DeviceTables`, `CapacityPlanner`), `ModelRunner`/`MediaRunner`, `executor`, `worker`
   registry/             `wasmtime` package runtime (`HostObject`, `Tracer`, `hlse-builtins` embedding, fuel/epoch interruption, package builds)
   storage-server/       Multi-tier buffer pool, `StorageServer`, Transfer Server (`Transport` for NIXL/Mooncake)
-  platform/, tensor/, ops/, weights/  CUDA driver/VMM/NCCL (`DualMapping`, `GuardPage`, `Lease<A>`, `Event<S, T>`, `StorageAccounting`, `SlabPool`/`adaptive_slab_bytes`, `CopyEngine`, `driver_gate`), tensor runtime, GPU/Meta operators (`SourceScope`), checkpoint/Safetensors weight loader
+  platform/, tensor/, ops/, weights/  CUDA driver/VMM/NCCL (`DualMapping`, `Lease`, `Event`, `StorageAccounting`, `SlabPool`, `CopyEngine`, `driver_gate`), tensor runtime, GPU/Meta operators (`SourceScope`), checkpoint/Safetensors weight loader
   builder/, download/, media/  Kernel builder cache and compile environment (`builder_config`), checkpoint fetch, FFmpeg
 packages/
   builtins/             Precompiled `hlse-builtins` WebAssembly bundle of built-in packages
   layers/               Sole reusable neural layers library linked by model packages
   chat/                 Chat templates, conversations, and reasoning/tool-call formats for model processors
-  models/               Model packages (`deepseek-v41` with DSpark, `ergo` with DSpark, `minimax-h3`, `qwen3`, `qwen3-vl`, `qwen36` with its MTP drafter, `qwen4-exp`)
+  models/               Model packages (`deepseek-v41` with DSpark, `ergo` with DSpark, `minimax-h3`, `qwen3`, `qwen36` with Qwen3-VL vision and MTP drafter, `qwen4-exp`)
   protocols/            Protocol packages (`dynamo`, `http-api`, `kv-events`, `openai`, `sql-query`, `telemetry`)
   schedules/            Composable schedule library (`SchedClass` + `Compose`: `arrival`, `cache-aware`, `chunked-prefill`, `deadline`, `disaggregation`, `hierarchical`, `pd-schedule`, `prefill-share`, `priority`, `reclaim`, `shortest-first`, `speculation`)
-  allocators/           Allocator library (`arena`, `slab`, `bands`)
+  allocators/           Allocator library (`slab`, `bands`, re-exporting SDK `arena`)
   runners/              Runner policy packages (`graph-runner`)
   tiers/                Storage tier packages (`HostCache`)
   probes/               Built-in and reference probe library (`latency`, `request`, `step`)
@@ -223,7 +223,7 @@ docs/                   User and architecture documentation
 
 | Document | Topic |
 | --- | --- |
-| [docs/architecture.md](docs/architecture.md) | Three-layer architecture, `EngineHost`/`EpochSlot`/`SourceScope`, `SlabPool` & `LocalCopy` v57, hardware-protected `Arena`, `Wal`/`Recovery`, `Sanitizer`, transfers, and the system-wide concurrency & consistency model |
+| [docs/architecture.md](docs/architecture.md) | Three-layer architecture, resident multi-epoch engine processes, `SlabPool` & in-process `LocalCopy`, hardware-protected `Arena`, `Wal`/`Recovery`, `Sanitizer`, transfers, and the system-wide concurrency & consistency model |
 | [docs/configuration.md](docs/configuration.md) | Deployment packages, option tree (`builder_config`, `sanitizer_config`, `kv_cache_config`), schedules, runners, handlers, and controllers |
 | [docs/admin.md](docs/admin.md) | Live updates, on-demand `Sanitizer`, dual-process daemon `Switchover`, revisions, `/admin/query` SQL observability, request timelines and `hlse stats` |
 | [docs/licenses.md](docs/licenses.md) | What each distribution contains under which license, third-party code, the license policy and inventory |
