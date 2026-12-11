@@ -280,6 +280,9 @@ fn faulting(
                 request: id,
                 scheduler: 0,
                 engine_request: id,
+                session: None,
+                owner: None,
+                endpoint: None,
             }),
             wire::from_engine::Kind::Event(token.to_wire(RequestId(id)).0),
             refused,
@@ -629,6 +632,9 @@ async fn a_request_s_events_pass_a_report_the_sink_is_still_recording() {
                 request: id,
                 scheduler: 0,
                 engine_request: id,
+                session: None,
+                owner: None,
+                endpoint: None,
             }),
             from_engine::Kind::Stats(wire::Stats {
                 scheduler: 0,
@@ -1349,6 +1355,9 @@ async fn a_frame_of_events_is_one_step_of_its_stream() {
                 request: id,
                 scheduler: 0,
                 engine_request: id,
+                session: None,
+                owner: None,
+                endpoint: None,
             }),
             unit(vec![token(1), token(2), token(3)]),
             unit(vec![token(4), token(5), finished]),
@@ -1404,6 +1413,9 @@ async fn an_earlier_engine_s_step_is_the_events_already_received() {
             request: id,
             scheduler: 0,
             engine_request: id,
+            session: None,
+            owner: None,
+            endpoint: None,
         });
         let events = [token(1), token(2), token(3)]
             .into_iter()

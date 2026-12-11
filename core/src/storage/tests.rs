@@ -34,7 +34,7 @@ fn wire_records_round_trip() {
             session: 42,
             owner: OwnerId(7),
         },
-        push: true,
+        follow: true,
         transport: TransportCode(1),
         trace: 99,
     };
@@ -276,7 +276,7 @@ fn wire_codec_validates_group_id_store_tier_and_transport_symmetrically() {
             session: 1,
             owner: OwnerId(2),
         },
-        push: false,
+        follow: false,
         transport: TransportCode(0),
         trace: 0,
     }
@@ -285,12 +285,31 @@ fn wire_codec_validates_group_id_store_tier_and_transport_symmetrically() {
     bad_transport[transport_idx] = MAX_TRANSPORT_CODE + 1;
     assert!(Request::decode(&bad_transport).is_err());
 
-    // Unknown request tag reports the current 16..=20 version window.
+    // Unknown request tag reports the current version window (21).
     let mut bad_tag = Vec::new();
     bad_tag.extend_from_slice(&1u64.to_le_bytes());
     bad_tag.push(200);
     let err = Request::decode(&bad_tag).unwrap_err();
-    assert!(err.0.contains("16 to 20"), "unexpected error: {}", err.0);
+    assert!(err.0.contains("21"), "unexpected error: {}", err.0);
+
+    // Completion::Followed round-trips both incremental (`done: false`) and terminal (`done: true`).
+    for done in [false, true] {
+        let followed = Completion::Followed {
+            blocks: vec![(0, 3)],
+            pages: vec![Page {
+                arena: 2,
+                offset: 4096,
+                bytes: 4096,
+            }],
+            done,
+        };
+        let mut encoded = Vec::new();
+        followed.encode(RequestId(77), &mut encoded);
+        assert_eq!(
+            Completion::decode(&encoded).unwrap(),
+            (RequestId(77), followed)
+        );
+    }
 }
 
 #[test]
@@ -328,7 +347,7 @@ fn import_encode_rejects_out_of_range_transport_fail_closed() {
             session: 1,
             owner: OwnerId(2),
         },
-        push: false,
+        follow: false,
         transport: TransportCode(MAX_TRANSPORT_CODE + 1),
         trace: 0,
     }

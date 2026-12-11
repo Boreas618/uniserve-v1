@@ -376,11 +376,6 @@ impl Server {
                 self.send_events();
                 StepQueue::Stopped
             }
-            Ok(Handling::Landing(exposure)) => {
-                self.begin_landing(id, request_id, exposure);
-                self.send_events();
-                StepQueue::Stopped
-            }
             Ok(Handling::Held) => {
                 // Multiplexed connections (`Transfer`, `Head`, `Worker`) tag each RPC with its own
                 // `request_id`: never head-of-line block their queue when one request suspends in
@@ -977,12 +972,11 @@ impl Server {
                 deployment,
                 ranges,
                 transport,
-                write,
             } => {
                 Self::peer_of(role, deployment)?;
-                self.expose(id, deployment, ranges, *transport, *write)
+                self.expose(id, deployment, ranges, *transport)
             }
-            Request::Unexpose { exposure, land } => Ok(self.unexpose(id, *exposure, *land)),
+            Request::Unexpose { exposure } => Ok(self.unexpose(id, *exposure)),
             Request::Borrow {
                 deployment,
                 session,
@@ -991,6 +985,15 @@ impl Server {
                 Self::peer_of(role, deployment)?;
                 self.sessions
                     .borrow_lend(id, deployment, (*session, *owner))
+            }
+            Request::Follow {
+                deployment,
+                session,
+                owner,
+            } => {
+                Self::peer_of(role, deployment)?;
+                self.sessions
+                    .follow_lend(id, deployment, (*session, *owner))
             }
             Request::Return {
                 deployment,

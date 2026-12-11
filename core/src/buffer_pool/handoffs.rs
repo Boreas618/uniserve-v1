@@ -43,13 +43,20 @@ pub(crate) struct Handoffs {
     pub(crate) imported_by_client_region: DenseMap<(ClientId, u8), Vec<ImportSourceKey>>,
     /// The blocks of a lend another host's Storage Server borrowed.
     pub(crate) borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    /// Active streaming follow imports keyed by their request `(queue, request)`.
+    /// Holds zero [`BlockId`]s: in-flight copy blocks live in `workload.copies`, so ending or
+    /// cancelling a follow structurally leaves zero block references.
+    pub(crate) follows: DenseMap<(QueueId, RequestId), lends::Follow>,
+    /// Active cross-host streaming follows served by this pool, keyed by `(peer, client, owner)`.
+    /// Holds zero [`BlockId`]s: all borrowed source blocks live in [`Self::borrows`].
+    pub(crate) peer_follows: DenseMap<(u64, ClientId, OwnerId), lends::PeerFollow>,
     /// The trace id of each import's request.
     pub(crate) traces: DenseMap<(QueueId, RequestId), u64>,
 }
 
 impl Handoffs {
-    /// Structural invariant of lends, imports, bidirectional import-dedup indices, borrows, and
-    /// traces.
+    /// Structural invariant of lends, imports, bidirectional import-dedup indices, borrows,
+    /// streaming follows, and traces.
     pub(crate) open spec fn wf(&self) -> bool {
         &&& self.lends.wf()
         &&& self.imports.wf()
@@ -60,6 +67,8 @@ impl Handoffs {
         )
         &&& self.imported_by_client_region.wf()
         &&& self.borrows.wf()
+        &&& self.follows.wf()
+        &&& self.peer_follows.wf()
         &&& self.traces.wf()
     }
 
@@ -75,6 +84,8 @@ impl Handoffs {
             res.borrows.dom_spec() =~= Set::empty(),
             res.borrows.keys_spec() =~= Seq::empty(),
             res.borrows.vals_spec() =~= Seq::empty(),
+            res.follows.dom_spec() =~= Set::empty(),
+            res.peer_follows.dom_spec() =~= Set::empty(),
             res.traces.dom_spec() =~= Set::empty(),
     {
         let res = Self {
@@ -84,12 +95,28 @@ impl Handoffs {
             imported_by_block: DenseMap::new(),
             imported_by_client_region: DenseMap::new(),
             borrows: DenseMap::new(),
+            follows: DenseMap::new(),
+            peer_follows: DenseMap::new(),
             traces: DenseMap::new(),
         };
         proof {
             reveal(imported_by_block_wf);
         }
         res
+    }
+
+    pub(crate) fn follows_find(&self, task: (QueueId, RequestId)) -> (res: Option<usize>)
+        requires
+            self.follows.wf(),
+        ensures
+            match res {
+                Some(idx) => idx < self.follows.keys_spec().len()
+                    && self.follows.keys_spec()[idx as int] == task
+                    && self.follows.dom_spec().contains(task),
+                None => !self.follows.dom_spec().contains(task),
+            },
+    {
+        self.follows.find(&task)
     }
 
     pub(crate) fn imports_find(&self, task: (QueueId, RequestId)) -> (res: Option<usize>)
@@ -1413,6 +1440,198 @@ impl BufferPool {
             }
         }
         res
+    }
+
+    /// Appends `extra` retained blocks onto an existing borrow entry `key` in `self.handoffs.borrows`,
+    /// transferring their references from `_ghost_held` into `borrows[key]` without releasing prior
+    /// blocks. Used by cross-host streaming follow (`PeerFollow`) under a single borrow lifecycle.
+    pub(crate) fn borrows_extend(
+        &mut self,
+        key: (u64, ClientId, OwnerId),
+        extra: Vec<BlockId>,
+    )
+        requires
+            old(self).inv(),
+            old(self).handoffs.borrows.dom_spec().contains(key),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_held@, b) >= bid_seq_count(extra@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) + bid_seq_count(extra@, b)
+                <= held_at(old(self)._ghost_held@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) + bid_seq_count(extra@, b)
+                <= held_at(old(self)._ghost_held@, b),
+        ensures
+            final(self).inv(),
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b) + bid_seq_count(extra@, b)
+                == held_at(old(self)._ghost_held@, b),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+    {
+        let idx = match self.handoffs.borrows.find(&key) {
+            Some(i) => i,
+            None => return,
+        };
+        let ghost pre_borrows = self.handoffs.borrows.vals_spec();
+        let ghost pre_gh = self._ghost_held@;
+        let ghost pre_entry = pre_borrows[idx as int];
+        let mut held: Vec<BlockId> = Vec::new();
+        self.handoffs.borrows.swap_val(idx, &mut held);
+        let mut i: usize = 0;
+        while i < extra.len()
+            invariant
+                0 <= i <= extra@.len(),
+                held@ =~= pre_entry@ + extra@.subrange(0, i as int),
+            decreases extra@.len() - i,
+        {
+            let b = extra[i];
+            held.push(b);
+            proof {
+                assert(extra@.subrange(0, i as int).push(b) =~= extra@.subrange(0, i + 1));
+            }
+            i = i + 1;
+        }
+        proof {
+            assert(extra@.subrange(0, extra@.len() as int) =~= extra@);
+            assert(held@ =~= pre_entry@ + extra@);
+        }
+        let ghost new_entry = held;
+        self.handoffs.borrows.swap_val(idx, &mut held);
+        proof {
+            self._ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| bid_seq_count(extra@, b)));
+            assert(self.handoffs.borrows.vals_spec() =~= pre_borrows.update(idx as int, new_entry));
+            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                b,
+            ) by {
+                assert(block_refs_ok_fields(
+                    self.store.blocks@,
+                    pre_gh,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    pre_borrows,
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    b,
+                ));
+                lemma_seq_sum_concat(pre_entry@, extra@, f_bid_count(b));
+                lemma_seq_sum_update(pre_borrows, idx as int, new_entry, f_vec_bid_refs(b));
+            };
+            lemma_roles_ok_ghost_held_monotone(
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                pre_gh,
+                self._ghost_held@,
+                self._ghost_priv@,
+                self._ghost_commit@,
+            );
+        }
+    }
+
+    pub(crate) fn follows_insert(&mut self, task: (QueueId, RequestId), follow: lends::Follow)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).handoffs.follows.dom_spec().contains(task),
+    {
+        let _ = self.handoffs.follows.insert(task, follow);
+    }
+
+    pub(crate) fn follows_remove(&mut self, task: (QueueId, RequestId)) -> Option<lends::Follow>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            !final(self).handoffs.follows.dom_spec().contains(task),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).store.blocks@ == old(self).store.blocks@,
+    {
+        self.handoffs.follows.remove(&task)
+    }
+
+    pub(crate) fn peer_follows_insert(
+        &mut self,
+        key: (u64, ClientId, OwnerId),
+        follow: lends::PeerFollow,
+    )
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+    {
+        let _ = self.handoffs.peer_follows.insert(key, follow);
+    }
+
+    pub(crate) fn peer_follows_remove(
+        &mut self,
+        key: (u64, ClientId, OwnerId),
+    ) -> Option<lends::PeerFollow>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            !final(self).handoffs.peer_follows.dom_spec().contains(key),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+    {
+        self.handoffs.peer_follows.remove(&key)
     }
 
 

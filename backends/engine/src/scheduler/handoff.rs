@@ -172,6 +172,15 @@ impl BlockRanges {
     pub(in crate::scheduler) fn is_empty(&self) -> bool {
         self.by_class.is_empty()
     }
+
+    /// Whether `self` covers every block position contained in `target`.
+    pub(in crate::scheduler) fn covers(&self, target: &Self) -> bool {
+        target.by_class.iter().all(|(&class, ranges)| {
+            ranges
+                .iter()
+                .all(|&(start, end)| self.lacking(class, start, end).is_empty())
+        })
+    }
 }
 
 /// Shared room-gated `Request::Import` transfer state for cross-replica handoffs and intra-engine
@@ -212,15 +221,43 @@ pub(in crate::scheduler) enum SeedStage {
     Done,
 }
 
+/// Unique identity of a streaming follow's lender: `(normalized_remote_endpoint, session, owner)`.
+pub(in crate::scheduler) type FollowKey = (Option<String>, u32, u64);
+
+/// Origin of a streaming follower holder in `HandoffState::imports`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::scheduler) enum FollowOrigin {
+    /// Cross-replica (P/D) streaming follow initiated by `Message::Follow`.
+    CrossReplica,
+    /// Intra-engine multi-group streaming follow initiated on multi-chunk prefill admission.
+    IntraGroup,
+    /// Config-switch epoch-update pre-copy initiated by `Message::Precopy`.
+    Precopy,
+}
+
 /// Role-specific lifecycle phase of a [`PendingImport`] entry in `HandoffState::imports`.
 pub(in crate::scheduler) enum ImportPhase {
-    /// Pre-copy holder owner copying or zero-copy pinning a predecessor running owner's committed
-    /// blocks until a continuation adopts it at the epoch switch.
-    Precopy {
-        /// Runs of the in-flight `Request::Import`, `(class, at, count)`; empty when none is.
-        importing: Vec<(u8, u32, u32)>,
-        /// Number of in-flight zero-copy `Request::Pin` chunks for seeded prefix blocks.
+    /// Streaming follower holder copying (and optionally zero-copy pinning for seeded config-switch
+    /// prefixes) a running lender's committed blocks via a single `Request::Import { follow: true }`
+    /// until a continuation/group-move adopts it, shortage abandons it, or cancellation detaches it.
+    Following {
+        origin: FollowOrigin,
+        /// Remote Storage Server TCP endpoint (normalized: `None` when same host).
+        endpoint: Option<String>,
+        /// Whether a `Request::Import { follow: true }` is currently open on the pool.
+        follow_active: bool,
+        /// Number of in-flight zero-copy `Request::Pin` chunks for seeded prefix blocks
+        /// (`FollowOrigin::Precopy` only).
         pinning_pending: usize,
+        /// Initial committed blocks listed by `Owners` whose arrival satisfies `Message::Precopy`
+        /// readiness (`FollowOrigin::Precopy` only; empty for P/D and intra-group follow).
+        precopy_target: BlockRanges,
+        /// Unseeded, short-pin fallback, and open-ended follow ranges queued for the single
+        /// `Request::Import { follow: true }` launched once all zero-copy `Request::Pin` chunks on
+        /// this holder have settled (`FollowOrigin::Precopy` only).
+        pending_follow: Vec<(u8, u32, u32)>,
+        /// Creation timestamp for stale follower cleanup.
+        created_at: Instant,
     },
     /// Cross-layout prefix-seeding helper owner importing and committing one shared prefix.
     Seed {
@@ -272,18 +309,54 @@ pub(in crate::scheduler) struct PendingImport {
 }
 
 impl PendingImport {
-    pub(super) fn is_precopy(&self) -> bool {
-        matches!(self.phase, ImportPhase::Precopy { .. })
+    pub(super) fn is_following(&self) -> bool {
+        matches!(self.phase, ImportPhase::Following { .. })
     }
 
-    pub(super) fn is_precopy_busy(&self) -> bool {
+    pub(super) fn is_precopy(&self) -> bool {
         matches!(
-            &self.phase,
-            ImportPhase::Precopy {
-                importing,
-                pinning_pending,
-            } if !importing.is_empty() || *pinning_pending > 0
+            self.phase,
+            ImportPhase::Following {
+                origin: FollowOrigin::Precopy,
+                ..
+            }
         )
+    }
+
+    pub(super) fn is_follow_active(&self) -> bool {
+        matches!(
+            self.phase,
+            ImportPhase::Following {
+                follow_active: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn is_precopy_waiting(&self) -> bool {
+        match &self.phase {
+            ImportPhase::Following {
+                origin: FollowOrigin::Precopy,
+                follow_active,
+                pinning_pending,
+                precopy_target,
+                pending_follow,
+                ..
+            } => {
+                *pinning_pending > 0
+                    || !pending_follow.is_empty()
+                    || (*follow_active && !self.held.covers(precopy_target))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn follow_key(&self) -> Option<FollowKey> {
+        let (session, owner) = self.lender?;
+        let ImportPhase::Following { endpoint, .. } = &self.phase else {
+            return None;
+        };
+        Some((endpoint.clone(), session, owner.0))
     }
 
     pub(super) fn is_adopting(&self) -> bool {
@@ -508,6 +581,9 @@ pub(super) struct HandoffState {
     pub(super) adopted_holders: AdoptedHolders,
     /// Active pre-copy operation (`Message::Precopy`), if any.
     pub(super) precopy: Option<serving::Precopy>,
+    /// Lenders whose streaming follow was abandoned due to target shortage (`noFollow` in
+    /// `KvPlane.tla`): never re-followed; falls back cleanly to final `Import`.
+    pub(super) abandoned_follows: HashSet<FollowKey>,
     /// Active predecessor-side shared-prefix pin operation (`Message::PinSharedPrefixes`).
     pub(super) prefix_pin: Option<prefix_seed::PrefixPin>,
     /// Active target-side cross-layout shared-prefix seeding (`Message::SeedSharedPrefixes`).
@@ -530,6 +606,7 @@ impl HandoffState {
             in_place: HashMap::new(),
             adopted_holders: AdoptedHolders::default(),
             precopy: None,
+            abandoned_follows: HashSet::new(),
             prefix_pin: None,
             prefix_seed: None,
             transports,
@@ -537,17 +614,33 @@ impl HandoffState {
         }
     }
 
-    /// Whether any pre-copy holder currently lives in `imports`.
+    /// Whether any streaming follower holder currently lives in `imports`.
     pub(super) fn has_holders(&self) -> bool {
-        self.imports.values().any(PendingImport::is_precopy)
+        self.imports.values().any(PendingImport::is_following)
     }
 
-    /// Finds the pre-copy holder owner currently copying predecessor `(session, lent)`.
-    pub(super) fn holder_owner_for(&self, session: u32, lent: u64) -> Option<OwnerId> {
+    /// Finds the streaming follower holder matching `(endpoint, session, lent)`.
+    pub(super) fn follower_owner_for(
+        &self,
+        endpoint: Option<&str>,
+        session: u32,
+        lent: u64,
+    ) -> Option<OwnerId> {
         let target = Some((session, OwnerId(lent)));
-        self.imports
-            .values()
-            .find_map(|entry| (entry.is_precopy() && entry.lender == target).then_some(entry.owner))
+        self.imports.values().find_map(|entry| {
+            let ImportPhase::Following {
+                endpoint: entry_ep, ..
+            } = &entry.phase
+            else {
+                return None;
+            };
+            (entry.lender == target && entry_ep.as_deref() == endpoint).then_some(entry.owner)
+        })
+    }
+
+    /// Finds the same-host streaming follower holder copying `(session, lent)`.
+    pub(super) fn holder_owner_for(&self, session: u32, lent: u64) -> Option<OwnerId> {
+        self.follower_owner_for(None, session, lent)
     }
 
     /// Whether any room-gated `Handoff` or `Moving(Importing)` transfer is active in `imports`.

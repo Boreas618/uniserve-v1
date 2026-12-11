@@ -2053,6 +2053,9 @@ impl BufferPool {
         }
         self.sweep();
         self.settle();
+        if self.handoffs.follows_find(task).is_some() {
+            self.advance_follow(task);
+        }
     }
 
     /// Tells the buffer pool the time. A task past its deadline is told to stop.

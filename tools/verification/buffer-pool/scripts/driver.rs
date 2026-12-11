@@ -1788,7 +1788,7 @@ impl Driver {
                         owner: oid,
                         tables,
                         lender,
-                        push: false,
+                        follow: false,
                         transport: TransportCode(0),
                         trace: 0,
                     },

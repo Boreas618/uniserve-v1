@@ -1269,6 +1269,19 @@ impl Pair {
         id: runtime::RequestId,
         completion: &Completion,
     ) -> Result<(Option<OwnerId>, runtime::Request, Lane), Error> {
+        // Streaming follow emits intermediate `Completion::Followed { done: false }` updates
+        // while keeping the original `Request::Import { follow: true }` outstanding until the
+        // terminal `done: true` (or `Shortage`/`Failed`/`Refused`).
+        if matches!(completion, Completion::Followed { done: false, .. }) {
+            let (owner, request, _, lane) = self.outstanding.get(&id.0).ok_or_else(|| {
+                Error::Storage(format!(
+                    "a completion responds to request {}, which is not outstanding",
+                    id.0
+                ))
+            })?;
+            return Ok((*owner, request.clone(), *lane));
+        }
+
         let item_owner = match completion {
             Completion::Place { owner, .. } => Some(*owner),
             Completion::Shortage { owner, .. } => *owner,
@@ -1432,6 +1445,40 @@ impl Pair {
                 });
                 if !taken {
                     self.give(executor, *owner, id, request, completion);
+                }
+            }
+            (
+                runtime::Request::Import {
+                    owner,
+                    lender,
+                    transport,
+                    trace,
+                    ..
+                },
+                Completion::Followed { blocks, pages, .. },
+            ) if !blocks.is_empty() && !pages.is_empty() => {
+                // Each incremental follow batch carries its exact `(class, pos)` block list in
+                // 1:1 order with `pages`. Synthesize an `Import`/`Imported` pair for this batch
+                // so worker device tables enter every landed block at its exact `(class, pos)`.
+                let gone = self.superseded(*owner, id.0);
+                let taken = blocks.iter().any(|&(class, position)| {
+                    gone.iter().any(|taken| names(*taken, class, position))
+                });
+                if !taken {
+                    let batch_tables: Vec<(u8, u32, u32)> =
+                        blocks.iter().map(|&(class, pos)| (class, pos, 1)).collect();
+                    let synthetic_import = runtime::Request::Import {
+                        owner: *owner,
+                        tables: batch_tables,
+                        lender: lender.clone(),
+                        follow: false,
+                        transport: *transport,
+                        trace: *trace,
+                    };
+                    let synthetic_comp = Completion::Imported {
+                        pages: pages.clone(),
+                    };
+                    self.give(executor, *owner, id, &synthetic_import, &synthetic_comp);
                 }
             }
             // A host-tier store's copy is queued for the next batch of the group whose device
@@ -1715,22 +1762,38 @@ impl Pair {
             runtime::Request::Take { class, count, .. } => self
                 .shape(*class)
                 .map(|shape| LIST + (*count as usize).saturating_mul(LIST + PAGE * shape.pages)),
-            // One `Imported { pages }` (or smaller `Shortage`/`Failed`/`Refused`), plus one
-            // allocator `Upcall` per table run (`BufferPool::import` calls `alloc_pages` per run).
-            runtime::Request::Import { tables, .. } => {
+            // One `Imported { pages }` (or `Followed { blocks, pages, done }` / smaller
+            // `Shortage`/`Failed`/`Refused`), plus one allocator `Upcall` per table run
+            // (`BufferPool::import` calls `alloc_pages` per run).
+            runtime::Request::Import { tables, follow, .. } => {
+                let mut total_blocks: usize = 0;
                 let mut total_pages: usize = 0;
                 let mut upcalls: usize = 0;
                 for &(class, _, count) in tables {
                     let Some(shape) = self.shape(class) else {
                         return ring;
                     };
-                    let pages = (count as usize).saturating_mul(shape.pages);
+                    let blocks = count as usize;
+                    let pages = blocks.saturating_mul(shape.pages);
+                    total_blocks = total_blocks.saturating_add(blocks);
                     total_pages = total_pages.saturating_add(pages);
                     let ask = record_bytes(ring, 8 + 1 + LIST + DEMAND.saturating_mul(pages) + 1);
                     upcalls = upcalls.saturating_add(ask);
                 }
-                let imported = record_bytes(ring, LIST + PAGE.saturating_mul(total_pages));
-                return imported.saturating_add(upcalls).min(ring);
+                let followed_extra = if *follow {
+                    LIST + total_blocks.saturating_mul(5) + 1
+                } else {
+                    0
+                };
+                let imported = record_bytes(
+                    ring,
+                    LIST + PAGE.saturating_mul(total_pages) + followed_extra,
+                );
+                let needed = imported.saturating_add(upcalls);
+                if *follow {
+                    return needed.min((ring / 4).max(256)).min(ring);
+                }
+                return needed.min(ring);
             }
             // One `Place` (or `Shortage`) per item, and before them the allocator's question
             // about their pages ([`GrowBytes`]).
@@ -2142,7 +2205,7 @@ mod tests {
                 session: 1,
                 owner: OwnerId(lent),
             },
-            push: false,
+            follow: false,
             transport: runtime::TransportCode(0),
             trace: 0,
         };

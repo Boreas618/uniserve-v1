@@ -21,31 +21,31 @@ LEMMA Stutter ==
 
 LEMMA PlaneStepRequest ==
   ASSUME IndInv, NEW q \in Requests,
-         \/ Route(q) \/ Compute(q) \/ Reserve(q) \/ Choose(q) \/ Decode(q) \/ Finish(q)
+         \/ Route(q) \/ Compute(q) \/ Abandon(q) \/ Reserve(q) \/ Choose(q) \/ Decode(q) \/ Finish(q)
          \/ Release(q) \/ Abort(q)
-         \/ \E i \in ItemsOf(q) : StartPush(q, i)
+         \/ \E i \in Full[q] : EarlyTransfer(q, i)
          \/ \E i \in ItemsOf(q) : StartRead(q, i)
          \/ \E i \in ItemsOf(q) : StartGet(q, i)
          \/ \E i \in ItemsOf(q) : Recompute(q, i)
   PROVE  IndInv'
-  BY StepRoute, StepCompute, StepReserve, StepChoose, StepDecode, StepFinish, StepRelease, StepAbort,
-     StepStartPush, StepStartRead, StepStartGet, StepRecompute
+  BY StepRoute, StepCompute, StepEarlyTransfer, StepAbandon, StepReserve, StepChoose, StepDecode,
+     StepFinish, StepRelease, StepAbort, StepStartRead, StepStartGet, StepRecompute
 
 THEOREM Step == IndInv /\ [Next]_vars => IndInv'
   <1> SUFFICES ASSUME IndInv, [Next]_vars PROVE IndInv'
     OBVIOUS
   <1>1. CASE \E q \in Requests :
-               \/ Route(q) \/ Compute(q) \/ Reserve(q) \/ Choose(q) \/ Decode(q) \/ Finish(q)
+               \/ Route(q) \/ Compute(q) \/ Abandon(q) \/ Reserve(q) \/ Choose(q) \/ Decode(q) \/ Finish(q)
                \/ Release(q) \/ Abort(q)
-               \/ \E i \in ItemsOf(q) : StartPush(q, i)
+               \/ \E i \in Full[q] : EarlyTransfer(q, i)
                \/ \E i \in ItemsOf(q) : StartRead(q, i)
                \/ \E i \in ItemsOf(q) : StartGet(q, i)
                \/ \E i \in ItemsOf(q) : Recompute(q, i)
     BY <1>1, PlaneStepRequest
   <1>2. CASE \E t \in xfers : \E j \in Ranks : Span(t, j)
     BY <1>2, StepSpan
-  <1>3. CASE \E t \in xfers : FinishPush(t) \/ Ack(t) \/ Fail(t) \/ FinishGet(t)
-    BY <1>3, StepFinishPush, StepAck, StepFail, StepFinishGet
+  <1>3. CASE \E t \in xfers : Ack(t) \/ Fail(t) \/ FinishGet(t)
+    BY <1>3, StepAck, StepFail, StepFinishGet
   <1>4. CASE \E q \in Requests, f \in Frames : Expire(q, f)
     BY <1>4, StepExpire
   <1>5. CASE StartMove \/ \E m \in moves : FinishMove(m)
@@ -86,16 +86,16 @@ Config == (role' # role \/ seed' # seed) => switches' = switches + 1
 LEMMA PlaneConfig ==
   ASSUME Plane
   PROVE  role' = role /\ seed' = seed
-  <1>1. CASE \E q \in Requests : Route(q) \/ Compute(q) \/ Reserve(q) \/ Choose(q)
-    BY <1>1 DEF Route, Compute, Reserve, Choose, env
+  <1>1. CASE \E q \in Requests : Route(q) \/ Compute(q) \/ Abandon(q) \/ Reserve(q) \/ Choose(q)
+    BY <1>1 DEF Route, Compute, Abandon, Reserve, Choose, env
   <1>2. CASE \E q \in Requests : Decode(q) \/ Finish(q) \/ Release(q) \/ Abort(q)
     BY <1>2 DEF Decode, Finish, Release, Abort, env
-  <1>3. CASE \E q \in Requests : \E i \in ItemsOf(q) :
-               StartPush(q, i) \/ StartRead(q, i) \/ StartGet(q, i) \/ Recompute(q, i)
-    BY <1>3 DEF StartPush, StartRead, StartGet, Recompute, env
-  <1>4. CASE \E t \in xfers : (\E j \in Ranks : Span(t, j)) \/ FinishPush(t) \/ Ack(t) \/ Fail(t)
+  <1>3. CASE \E q \in Requests : (\E i \in Full[q] : EarlyTransfer(q, i)) \/ (\E i \in ItemsOf(q) :
+               StartRead(q, i) \/ StartGet(q, i) \/ Recompute(q, i))
+    BY <1>3 DEF EarlyTransfer, StartRead, StartGet, Recompute, env
+  <1>4. CASE \E t \in xfers : (\E j \in Ranks : Span(t, j)) \/ Ack(t) \/ Fail(t)
                              \/ FinishGet(t)
-    BY <1>4 DEF Span, FinishPush, Ack, Fail, FinishGet, env
+    BY <1>4 DEF Span, Ack, Fail, FinishGet, env
   <1>5. CASE \/ \E q \in Requests, f \in Frames : Expire(q, f)
              \/ StartMove \/ \E m \in moves : FinishMove(m)
     BY <1>5 DEF Expire, StartMove, FinishMove, env

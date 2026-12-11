@@ -530,14 +530,9 @@ impl Agent {
         self.post(peer, spans, Op::Read)
     }
 
-    /// Posts one WRITE of every span's source, in storage this agent registered, into its
-    /// destination, in storage `peer` registered: [`Agent::read`] the other way, which a
-    /// handoff's push takes. The caller keeps every source unchanged until the transfer
-    /// completes, and the peer's process reads no destination before then.
-    ///
-    /// # Errors
-    ///
-    /// As [`Agent::read`].
+    /// Test-only WRITE helper retained solely for `nixl::tests::read` (which exercises NIXL
+    /// C-API symmetry); production data-plane transfers are strictly one-sided RDMA READs.
+    #[cfg(test)]
     pub(crate) fn write(&self, peer: &str, spans: &[CopyDesc]) -> Result<Transfer> {
         self.post(peer, spans, Op::Write)
     }
@@ -591,6 +586,7 @@ impl Agent {
         }
         let (local, remote, code, what) = match op {
             Op::Read => (&destinations, &sources, capi::XFER_OP_READ, "a READ"),
+            #[cfg(test)]
             Op::Write => (&sources, &destinations, capi::XFER_OP_WRITE, "a WRITE"),
         };
 
@@ -651,6 +647,7 @@ impl Agent {
                 Err(Error::Nixl {
                     call: match op {
                         Op::Read => "posting a READ",
+                        #[cfg(test)]
                         Op::Write => "posting a WRITE",
                     },
                     status,
@@ -711,6 +708,7 @@ fn can_coalesce_copy_desc(prev: &CopyDesc, next: &CopyDesc) -> bool {
 #[derive(Clone, Copy)]
 enum Op {
     Read,
+    #[cfg(test)]
     Write,
 }
 

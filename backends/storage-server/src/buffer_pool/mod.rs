@@ -224,7 +224,7 @@ mod image_tests {
                     session: 1,
                     owner: OwnerId(1),
                 },
-                push: false,
+                follow: false,
                 transport: TransportCode(0),
                 trace: 0,
             },

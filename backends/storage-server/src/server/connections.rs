@@ -144,6 +144,7 @@ pub(super) fn is_high_priority(request: &Request) -> bool {
         | Request::AttachHost(_)
         | Request::DetachHost { .. }
         | Request::Borrow { .. }
+        | Request::Follow { .. }
         | Request::Return { .. }
         | Request::Expose { .. }
         | Request::Unexpose { .. }

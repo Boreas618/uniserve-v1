@@ -1020,6 +1020,7 @@ impl BufferPool {
     {
         self.settle_loop();
         self.return_due();
+        self.advance_all_follows();
     }
 
     fn settle_loop(&mut self)

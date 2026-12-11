@@ -138,7 +138,7 @@ pub(crate) mod device {
 
     /// The import of the two lent pages into owner 2's positions 0 and 1, over `transport`
     /// between two hosts.
-    fn import(lender: Lender, push: bool, transport: Transport) -> Request {
+    fn import(lender: Lender, transport: Transport) -> Request {
         let code = match transport {
             Transport::Nixl => ::storage::runtime::TransportCode(0),
             Transport::Mooncake => ::storage::runtime::TransportCode(1),
@@ -147,7 +147,7 @@ pub(crate) mod device {
             owner: OwnerId(2),
             tables: vec![(KV, 0, 2)],
             lender,
-            push,
+            follow: false,
             transport: code,
             trace: 0,
         }
@@ -155,16 +155,15 @@ pub(crate) mod device {
 
     /// Two replicas of one engine on one server: the prefill rank on the first GPU, the two
     /// decode ranks on the next two. The decode scheduler imports the two pages the prefill
-    /// scheduler lent, read on this host's Transfer Server, or pushed, which is the same host's
-    /// here.
-    fn on_one_host(push: bool) {
-        import_on_one_host(&gpu_server(&[], None), push);
+    /// scheduler lent on this host's Transfer Server.
+    fn on_one_host() {
+        import_on_one_host(&gpu_server(&[], None));
     }
 
     /// The scenario of [`on_one_host`] on `server`, whose Transfer Server copies on the GPUs the
     /// driver shows; the trace's case replays it (`super::super::trace`). The import ends the
     /// lend: another import of it fails at once.
-    pub(crate) fn import_on_one_host(server: &Running, push: bool) {
+    pub(crate) fn import_on_one_host(server: &Running) {
         let [first, second, third] = gpus::<3>();
         let claim = peer_head(&server.socket)
             .claim(
@@ -204,11 +203,10 @@ pub(crate) mod device {
         let lender = lend_two_pages(&mut schedulers, &opened, |units| {
             upload(prefill.storage.device(), &pages(units, (0, HEADS)));
         });
-        let units =
-            imported_units(schedulers[1].ask(import(lender.clone(), push, Transport::Nixl)));
+        let units = imported_units(schedulers[1].ask(import(lender.clone(), Transport::Nixl)));
         assert_imported(&[&decode[0], &decode[1]], &units);
 
-        let mut again = import(lender, push, Transport::Nixl);
+        let mut again = import(lender, Transport::Nixl);
         if let Request::Import { tables, .. } = &mut again {
             *tables = vec![(KV, 2, 2)];
         }
@@ -218,13 +216,7 @@ pub(crate) mod device {
     #[test]
     #[ignore = "requires three CUDA devices whose copy engines address each other"]
     fn an_import_reads_lent_pages_from_one_gpu_into_two_and_reshards_them() {
-        on_one_host(false);
-    }
-
-    #[test]
-    #[ignore = "requires three CUDA devices whose copy engines address each other"]
-    fn an_import_pushed_from_one_gpu_into_two_reshards_the_lent_pages() {
-        on_one_host(true);
+        on_one_host();
     }
 
     /// A rank of `group` on `gpu` holding a hybrid model's units (`hybrid_kv_layout`): its head
@@ -358,7 +350,7 @@ pub(crate) mod device {
             owner: OwnerId(2),
             tables: vec![(KV, 0, 2), (STATE, 0, 1)],
             lender,
-            push: false,
+            follow: false,
             transport: ::storage::runtime::transport_code(Transport::Nixl),
             trace: 0,
         };
@@ -387,10 +379,9 @@ pub(crate) mod device {
     }
 
     /// The prefill replica's engine and rank on one server, its rank on the first GPU; the decode
-    /// replica's engine and its two ranks on another, on the next two GPUs. Each server's Transfer
-    /// Server reaches the other's GPU storage over `transport`: a read runs on the decode
-    /// replica's server and a push on the prefill replica's.
-    fn across_servers(push: bool, transport: Transport) {
+    /// replica's engine and its two ranks on another, on the next two GPUs. The decode server's
+    /// Transfer Server reads the prefill server's GPU storage over `transport`.
+    fn across_servers(transport: Transport) {
         let [first, second, third] = gpus::<3>();
         let lending = gpu_server(&[transport], None);
         let importing = gpu_server(&[transport], None);
@@ -442,7 +433,7 @@ pub(crate) mod device {
         });
         lender.endpoint = Some(lending.tcp.clone());
         let [_lending_scheduler, mut decode_scheduler] = both;
-        let units = imported_units(decode_scheduler.ask(import(lender, push, transport)));
+        let units = imported_units(decode_scheduler.ask(import(lender, transport)));
         assert_imported(&[&decode[0], &decode[1]], &units);
         assert!(matches!(
             decode_scheduler.ask(Request::Release {
@@ -459,25 +450,13 @@ pub(crate) mod device {
     #[test]
     #[ignore = "requires three CUDA devices, the NIXL package and a usable RDMA port"]
     fn an_import_reads_a_lend_in_another_server_s_gpu_through_nixl() {
-        across_servers(false, Transport::Nixl);
-    }
-
-    #[test]
-    #[ignore = "requires three CUDA devices, the NIXL package and a usable RDMA port"]
-    fn an_import_pushed_into_this_server_s_gpus_is_written_through_nixl() {
-        across_servers(true, Transport::Nixl);
+        across_servers(Transport::Nixl);
     }
 
     #[test]
     #[ignore = "requires three CUDA devices, Mooncake Transfer Engine and a usable RDMA port"]
     fn an_import_reads_a_lend_in_another_server_s_gpu_through_the_transfer_engine() {
-        across_servers(false, Transport::Mooncake);
-    }
-
-    #[test]
-    #[ignore = "requires three CUDA devices, Mooncake Transfer Engine and a usable RDMA port"]
-    fn an_import_pushed_into_this_server_s_gpus_is_written_through_the_transfer_engine() {
-        across_servers(true, Transport::Mooncake);
+        across_servers(Transport::Mooncake);
     }
 
     /// The environment variable that names the second host of the cases across two hosts: any
@@ -655,10 +634,9 @@ pub(crate) mod device {
     }
 
     /// The decode replica's engine and its two ranks on this host's first two GPUs; the prefill
-    /// replica's engine and rank on the second host ([`lending_host`]). The two hosts' Transfer
-    /// Servers reach each other's GPU storage over `transport` through their RDMA ports: a read
-    /// runs on this host's Transfer Server and a push on the second host's.
-    fn across_hosts(push: bool, transport: Transport) {
+    /// replica's engine and rank on the second host ([`lending_host`]). This host's Transfer
+    /// Server reads the second host's GPU storage over `transport` through their RDMA ports.
+    fn across_hosts(transport: Transport) {
         let [first, second] = gpus::<2>();
         let importing = gpu_server(&[transport], Some(&toward_peer()));
         let claim = peer_head(&importing.socket)
@@ -692,12 +670,8 @@ pub(crate) mod device {
 
         let (lending, lender) = lending_host(transport);
         let started = std::time::Instant::now();
-        let units = imported_units(decode_scheduler.ask(import(lender, push, transport)));
-        eprintln!(
-            "{transport:?} {} across hosts in {:?}",
-            if push { "push" } else { "read" },
-            started.elapsed()
-        );
+        let units = imported_units(decode_scheduler.ask(import(lender, transport)));
+        eprintln!("{transport:?} read across hosts in {:?}", started.elapsed());
         assert_imported(&[&decode[0], &decode[1]], &units);
         drop(lending);
     }
@@ -705,24 +679,12 @@ pub(crate) mod device {
     #[test]
     #[ignore = "requires a second host (HLSE_PEER_HOST), two CUDA devices on each, NIXL and RDMA ports"]
     fn an_import_reads_a_lend_on_another_host_through_nixl() {
-        across_hosts(false, Transport::Nixl);
-    }
-
-    #[test]
-    #[ignore = "requires a second host (HLSE_PEER_HOST), two CUDA devices on each, NIXL and RDMA ports"]
-    fn an_import_pushed_from_another_host_is_written_through_nixl() {
-        across_hosts(true, Transport::Nixl);
+        across_hosts(Transport::Nixl);
     }
 
     #[test]
     #[ignore = "requires a second host (HLSE_PEER_HOST), two CUDA devices on each, Mooncake Transfer Engine and RDMA ports"]
     fn an_import_reads_a_lend_on_another_host_through_the_transfer_engine() {
-        across_hosts(false, Transport::Mooncake);
-    }
-
-    #[test]
-    #[ignore = "requires a second host (HLSE_PEER_HOST), two CUDA devices on each, Mooncake Transfer Engine and RDMA ports"]
-    fn an_import_pushed_from_another_host_is_written_through_the_transfer_engine() {
-        across_hosts(true, Transport::Mooncake);
+        across_hosts(Transport::Mooncake);
     }
 }

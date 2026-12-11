@@ -75,9 +75,19 @@ struct Pending {
     scheduler: Option<u32>,
 }
 
-/// How an engine admitted a request: the scheduler that serves it, and the
-/// engine's own identity of it (`wire::Accepted::engine_request`).
-type Admission = (u32, RequestId);
+/// Storage lender metadata returned on `wire::Accepted` for a prefill request that will hand off
+/// to a decode replica, allowing the daemon to notify the decode replica to start streaming KV
+/// follow immediately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AcceptedLender {
+    pub(crate) endpoint: Option<String>,
+    pub(crate) session: u32,
+    pub(crate) owner: u64,
+}
+
+/// How an engine admitted a request: the scheduler that serves it, the engine's own identity of it
+/// (`wire::Accepted::engine_request`), and optional storage lender identity for streaming follow.
+type Admission = (u32, RequestId, Option<AcceptedLender>);
 
 /// The requests in flight on the engine's request link, and whether the link takes more.
 #[derive(Default)]
@@ -849,6 +859,7 @@ impl EngineClient {
         let mut stream = EventStream {
             id,
             engine: None,
+            lender: None,
             events: receiver,
             step: std::collections::VecDeque::new(),
             stepped: self.writes_steps(),
@@ -893,8 +904,30 @@ impl EngineClient {
                 None
             }
         };
-        stream.engine = admission.map(|(_, engine)| engine);
-        Ok((stream, admission.map(|(scheduler, _)| scheduler)))
+        let (scheduler, engine, lender) = match admission {
+            Some((scheduler, engine, lender)) => (Some(scheduler), Some(engine), lender),
+            None => (None, None, None),
+        };
+        stream.engine = engine;
+        stream.lender = lender;
+        Ok((stream, scheduler))
+    }
+
+    /// Asks this decode engine to begin streaming KV follow for a prefill request running on
+    /// another replica. Fire-and-forget over the priority write lane.
+    pub(crate) fn follow(&self, follow: wire::Follow) {
+        if !self.shared.detached.load(Ordering::Acquire) {
+            self.shared.send(to_engine::Kind::Follow(follow));
+        }
+    }
+
+    /// Asks this decode engine to cancel an in-flight streaming KV follow (e.g. when the prefill
+    /// request is cancelled, retargeted, or faulted before handoff). Fire-and-forget over the
+    /// priority write lane.
+    pub(crate) fn cancel_follow(&self, cancel: wire::CancelFollow) {
+        if !self.shared.detached.load(Ordering::Acquire) {
+            self.shared.send(to_engine::Kind::CancelFollow(cancel));
+        }
     }
 
     /// Takes the event stream of the request the engine knows as `engine`
@@ -936,6 +969,7 @@ impl EngineClient {
         let stream = EventStream {
             id: request,
             engine: Some(engine),
+            lender: None,
             events: receiver,
             step: std::collections::VecDeque::new(),
             stepped: self.writes_steps(),
@@ -1752,7 +1786,15 @@ fn file_accepted(shared: &Shared, accepted: wire::Accepted) {
         pending.scheduler = Some(accepted.scheduler);
         if let Some(responder) = pending.accepted.take() {
             let engine = RequestId(accepted.engine_request);
-            let _ = responder.send(Some((accepted.scheduler, engine)));
+            let lender = accepted
+                .session
+                .zip(accepted.owner)
+                .map(|(session, owner)| AcceptedLender {
+                    endpoint: accepted.endpoint.filter(|ep| !ep.is_empty()),
+                    session,
+                    owner,
+                });
+            let _ = responder.send(Some((accepted.scheduler, engine, lender)));
         }
     }
 }
@@ -2052,6 +2094,9 @@ pub struct EventStream {
     /// its private cache pages are kept under; `None` for a request the
     /// engine did not admit.
     engine: Option<RequestId>,
+    /// Optional storage lender coordinates returned on `Accepted` when this prefill request will
+    /// hand off KV to a decode replica via streaming follow.
+    lender: Option<AcceptedLender>,
     events: mpsc::UnboundedReceiver<Vec<Event>>,
     /// The events of the unit the last received event came with that the consumer has not taken
     /// yet.
@@ -2095,6 +2140,11 @@ impl EventStream {
     /// stream over by; `None` for a request the engine did not admit.
     pub fn engine_id(&self) -> Option<RequestId> {
         self.engine
+    }
+
+    /// Storage lender coordinates returned on `Accepted` for streaming KV follow, if any.
+    pub(crate) fn accepted_lender(&self) -> Option<&AcceptedLender> {
+        self.lender.as_ref()
     }
 
     /// The events its consumer took in all, as the engine counts them.

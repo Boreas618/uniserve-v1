@@ -1969,7 +1969,13 @@ impl BufferPool {
                 class,
                 at,
                 keys,
-            } => self.pin(queue, owner, class, at, keys.as_slice()),
+            } => {
+                let res = self.pin(queue, owner, class, at, keys.as_slice());
+                if res.is_ok() {
+                    self.notify_committed(queue.0, owner);
+                }
+                res
+            }
             Request::Release {
                 owner,
                 class,
@@ -1985,7 +1991,10 @@ impl BufferPool {
                 tokens,
                 after,
             } => match self.commit_imported(queue, (owner, class, at), key, tokens, &after) {
-                Ok(Some(completion)) => Ok(Some(completion)),
+                Ok(Some(completion)) => {
+                    self.notify_committed(queue.0, owner);
+                    Ok(Some(completion))
+                }
                 Err(cause) => Err(cause),
                 Ok(None) => match self.committed(queue, owner, class, at, &after) {
                     Err(cause) => Err(cause),
@@ -2002,6 +2011,7 @@ impl BufferPool {
                             rest: Vec::new(),
                         };
                         self.defer(queue.0, after, commit);
+                        self.notify_committed(queue.0, owner);
                         Ok(None)
                     }
                 },
@@ -2035,7 +2045,13 @@ impl BufferPool {
             }
             Request::Save { owner, key, units } => self.save(queue, id, owner, key, units),
             Request::Restore { owner, key } => self.restore(queue, id, owner, key),
-            Request::Finish { copy, ok, after } => self.finish(queue, id, copy, ok, after),
+            Request::Finish { copy, ok, after } => {
+                let res = self.finish(queue, id, copy, ok, after);
+                if res.is_ok() {
+                    self.advance_all_follows();
+                }
+                res
+            }
             Request::Lend {
                 owner,
                 lease,
@@ -2045,14 +2061,14 @@ impl BufferPool {
                 owner,
                 tables,
                 lender,
-                push,
+                follow,
                 transport,
                 trace,
             } => {
                 if trace != 0 {
                     self.traces_insert((queue, id), trace);
                 }
-                self.import(queue, id, owner, tables.as_slice(), (lender, push, transport))
+                self.import(queue, id, owner, tables.as_slice(), (lender, follow, transport))
             }
             Request::Prefetch {
                 group,
@@ -2100,7 +2116,10 @@ impl BufferPool {
         if self.topology.sessions_find(queue.0).is_none() {
             return Err(Cause::Request);
         }
-        if self.workload.copies_find((queue, id)).is_some() || self.handoffs.imports_find((queue, id)).is_some() {
+        if self.workload.copies_find((queue, id)).is_some()
+            || self.handoffs.imports_find((queue, id)).is_some()
+            || self.handoffs.follows_find((queue, id)).is_some()
+        {
             return Err(Cause::Request);
         }
         match self.workload.numbers_find(queue) {

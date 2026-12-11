@@ -688,6 +688,41 @@ impl Pools {
             .borrow(deployment, peer, session, owner)
     }
 
+    /// Opens a single-borrow streaming follow of running owner `owner` of `session` in
+    /// `deployment`'s pool for `peer` ([`BufferPool::borrow_follow`]).
+    pub(super) fn borrow_follow(
+        &mut self,
+        deployment: &str,
+        peer: u64,
+        session: ClientId,
+        owner: OwnerId,
+    ) -> Option<LentBlocks> {
+        self.deployments
+            .get_mut(deployment)?
+            .borrow_follow(deployment, peer, session, owner)
+    }
+
+    /// Feeds newly committed remote lender positions into a cross-host follow
+    /// ([`BufferPool::follow_remote_batch`]).
+    pub(super) fn follow_remote_batch(
+        &mut self,
+        deployment: &str,
+        task: (QueueId, RequestId),
+        positions: Vec<(u8, u32)>,
+    ) {
+        if let Some(hosted) = self.deployments.get_mut(deployment) {
+            hosted.follow_remote_batch(deployment, task, positions);
+        }
+    }
+
+    /// Notifies a cross-host follow that its remote lender ended
+    /// ([`BufferPool::follow_remote_ended`]).
+    pub(super) fn follow_remote_ended(&mut self, deployment: &str, task: (QueueId, RequestId)) {
+        if let Some(hosted) = self.deployments.get_mut(deployment) {
+            hosted.follow_remote_ended(deployment, task);
+        }
+    }
+
     /// `peer` returned its borrow of `lend` in `deployment`'s pool on its connection
     /// ([`BufferPool::release_borrows`]).
     pub(super) fn release_borrows(

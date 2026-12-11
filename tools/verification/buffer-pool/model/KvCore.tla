@@ -1091,6 +1091,37 @@ Import(o, ps, l) ==
     /\ UNCHANGED <<ostate, ogroup, oslot, table, hcache, deferred, copies, ncopy, trial, member, valid,
                    vis, plane>>
 
+(* Streaming follow (`Request::Import { follow: true }`): reads only       *)
+(* committed (`shared`) blocks of running (non-moving) owner l (or remote  *)
+(* l = NONE) into free positions ps of owner o. Uses the same `import`     *)
+(* task lifecycle (`ImportEnd`, `ImportLost`, `LostEnd`), holding its      *)
+(* source and destination units until `ImportEnd` (R9) and leaving zero    *)
+(* block references once ended or cancelled.                               *)
+Follow(o, ps, l) ==
+    /\ Handoffs
+    /\ ps # {}
+    /\ ostate[o] = "live"
+    /\ On("R1") => /\ ~Moving(o)
+                   /\ \A p \in ps : table[o][p] = Empty /\ ~CopyFor(o, p)
+    /\ l # NONE => /\ ostate[l] = "live"
+                   /\ ~Moving(l)
+                   /\ \A p \in ps : table[l][p] # Empty /\ table[l][p].k = "shared"
+    /\ \E w \in [ps -> RegionUnits(o)] :
+         LET taken == {w[p] : p \in ps}
+             reads == IF l = NONE THEN {} ELSE {table[l][p].u : p \in ps}
+         IN /\ \A p, q \in ps : p # q => w[p] # w[q]
+            /\ taken \subseteq free
+            /\ cache' = cache
+            /\ free' = free \ taken
+            /\ alloc' = [u \in AllUnits |-> IF u \in taken THEN o ELSE alloc[u]]
+            /\ sharedKey' = [u \in AllUnits |-> IF u \in taken THEN NONE ELSE sharedKey[u]]
+            /\ tasks' = tasks \cup
+                 {[Task("import", NONE, NONE)
+                     EXCEPT !.o = o, !.units = reads \cup taken, !.writes = taken,
+                            !.places = {<<p, w[p]>> : p \in ps}]}
+    /\ UNCHANGED <<ostate, ogroup, oslot, table, hcache, deferred, copies, ncopy, trial, member, valid,
+                   vis, plane>>
+
 (* A5: the import's task ends after it stopped touching its blocks. When   *)
 (* it copied every page and the owner is still there, the new blocks enter *)
 (* the owner's table, private and valid where they lie for its group, and *)
@@ -1495,7 +1526,7 @@ Serving ==
            \/ TakeReplicate(r)
     \/ \E d \in deferred :
          ReleaseDue(d) \/ CommitDue(d) \/ FinishDue(d) \/ LendDue(d) \/ ReplicateDue(d)
-    \/ \E o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} : Import(o, ps, l)
+    \/ \E o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} : Import(o, ps, l) \/ Follow(o, ps, l)
     \/ \E o \in Owners : Borrow(o)
     \/ \E t \in tasks : GiveBack(t) \/ ReleaseBorrow(t) \/ BorrowerGone(t) \/ Revoked(t)
     \/ \E t \in tasks : ImportLost(t) \/ LostEnd(t)

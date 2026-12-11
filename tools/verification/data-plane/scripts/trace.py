@@ -216,7 +216,7 @@ class Request:
         self.prefill = None     # (host, owner)
         self.decode = None      # (host, owner)
         self.rp = self.rd = None
-        self.push = True
+        self.follow = False
         self.items = []         # item names
         self.places = {}        # (class, position) -> item
         self.full = []          # full pages' names
@@ -240,7 +240,7 @@ def requests_of(pools, endpoints):
                 request = Request(f"q{len(found) + 1}")
                 request.prefill = (host, f"{session}.{number}")
                 request.decode = (pool.host, fields["o"])
-                request.push = fields["push"]
+                request.follow = fields.get("follow", False)
                 # The lend's pages of the KV class: the import's table of class 0.
                 # The lend's pages the import copies, by class: the KV class's pages, and a
                 # hybrid model's state class's snapshot.
@@ -609,12 +609,11 @@ class Composer:
                 self.fill[q][item] = "wait"
                 self.via[q][item] = NONE
         self.step(f"{label} (reserve)", ("Reserve", q), set(writes.values()))
-        way = "push" if request.push else "read"
+        way = "read"
         for item in request.items:
             if self.fill[q].get(item) == "wait":
                 self.via[q][item] = way
-                if way == "read":
-                    self.lease[self.pf[q][item]].add(q)
+                self.lease[self.pf[q][item]].add(q)
         self.phase[q] = "handoff"
         self.step(f"{label} (choose)", ("Choose", q), set())
         for item in request.items:
@@ -622,7 +621,7 @@ class Composer:
                 continue
             self.fill[q][item] = "moving"
             self.xfers.add(self.copy(way, request, item, self.pf[q][item]))
-            self.step(f"{label} (start {item})", ("Start" + way.capitalize(), q, item), set())
+            self.step(f"{label} (start {item})", ("StartRead", q, item), set())
         self.reads = getattr(self, "reads", {})
         for class_, position, write, reads in importing["c"]:
             item = request.item((class_, position))
@@ -631,7 +630,7 @@ class Composer:
 
     def copy(self, kind, request, item, source, left=(1,)):
         return Rec(kind=kind, q=request.name, i=item, src=source, dst=self.df[request.name][item],
-                   k=NOKEY, l=NONE, held=kind == "push", left=frozenset(left))
+                   k=NOKEY, l=NONE, held=False, left=frozenset(left))
 
     def import_ended(self, pool, line, label):
         ok = "ok=1" in line["input"]
@@ -655,19 +654,14 @@ class Composer:
                     self.xfers.add(spanned)
                     self.step(f"{label} (span {item})", ("Span", q, item), set())
                     self.xfers.discard(spanned)
-                    if t.get("kind") == "push":
-                        self.fill[q][item] = "ok"
-                        self.step(f"{label} (finish {item})", ("FinishPush", q, item), set())
-                    else:
-                        kept = q in self.lease[t.get("src")]
-                        self.fill[q][item] = "ok" if kept else "miss"
-                        self.lease[t.get("src")].discard(q)
-                        self.step(f"{label} (ack {item})", ("Ack", q, item), set())
+                    kept = q in self.lease[t.get("src")]
+                    self.fill[q][item] = "ok" if kept else "miss"
+                    self.lease[t.get("src")].discard(q)
+                    self.step(f"{label} (ack {item})", ("Ack", q, item), set())
                 else:
                     self.xfers.discard(t)
                     self.fill[q][item] = "miss"
-                    if t.get("kind") == "read":
-                        self.lease[t.get("src")].discard(q)
+                    self.lease[t.get("src")].discard(q)
                     self.step(f"{label} (fail {item})", ("Fail", q, item), set())
             for item in request.items:
                 if self.fill[q].get(item) == "miss":
@@ -750,22 +744,22 @@ class Composer:
                     break
         return stale
 
-    def forge_push(self):
-        """Appends a transition made by hand that the model forbids: the run's first push, its
+    def forge_read(self):
+        """Appends a transition made by hand that the model forbids: the run's first read, its
         destination written with another request's content. Returns its window."""
         found = next(
             (
                 (index, action)
                 for index, (_, action, _) in enumerate(self.steps)
-                if action and action[0] == "FinishPush"
+                if action and action[0] == "Ack"
             ),
             None,
         )
         if found is None:
-            raise SystemExit("FAIL  the run has no push to forge")
+            raise SystemExit("FAIL  the run has no read to forge")
         index, action = found
         q, item = action[1], action[2]
-        before = self.steps[index - 2]          # the state before the push's span
+        before = self.steps[index - 2]          # the state before the read's span
         span_label, span_action, spanned = self.steps[index - 1]
         wrong = dict(spanned)
         wrong["content"] = dict(spanned["content"])
@@ -782,7 +776,7 @@ class Composer:
 
 VARIABLES = ["content", "fkey", "owner", "pins", "lease", "hkey", "hcontent", "store", "dir", "seen",
              "role", "seed", "switches", "phase", "rp", "rd", "ps", "ds", "pstate", "pf", "df", "via",
-             "fill", "xfers", "moves", "nmoves", "misread"]
+             "fill", "noFollow", "xfers", "moves", "nmoves", "misread"]
 
 
 def full_state(state, composer, constants):
@@ -814,6 +808,7 @@ def full_state(state, composer, constants):
         "df": {q: {i: state["df"][q].get(i, NONE) for i in items} for q in requests},
         "via": {q: {i: state["via"][q].get(i, NONE) for i in items} for q in requests},
         "fill": {q: {i: state["fill"][q].get(i, NONE) for i in items} for q in requests},
+        "noFollow": {q: False for q in requests},
         "xfers": state["xfers"],
         "moves": state["moves"],
         "nmoves": state["nmoves"],
@@ -885,11 +880,11 @@ def action_text(action):
     if action is None:
         return "Next"
     name, *args = action
-    if name in ("Route", "Compute", "Reserve", "Choose", "Decode", "Finish", "Release", "Abort"):
+    if name in ("Route", "Compute", "Abandon", "Reserve", "Choose", "Decode", "Finish", "Release", "Abort"):
         return f"{name}({tla(args[0])})"
-    if name in ("StartPush", "StartRead", "Recompute"):
+    if name in ("EarlyTransfer", "StartRead", "Recompute"):
         return f"{name}({tla(args[0])}, {tla(args[1])})"
-    if name in ("Span", "FinishPush", "Ack", "Fail", "FinishGet"):
+    if name in ("Span", "Ack", "Fail", "FinishGet"):
         q, item = args
         step = f"{name}(t, 1)" if name == "Span" else f"{name}(t)"
         return f"\\E t \\in xfers : t.q = {tla(q)} /\\ t.i = {tla(item)} /\\ {step}"
@@ -926,7 +921,7 @@ def write_check(out, composer, constants, windows):
     cfg += [f"    {line.split(' ==')[0][len('Const'):]} <- {line.split(' ==')[0]}" for line in constant_lines]
     cfg += ["    Assignments <- TraceAssignments", "    Pinned <- TracePinned", "    Hazards = {}",
             "CONSTRAINT First", "INVARIANTS",
-            "    TypeOK Faithful Filled Integrity Reserved LeaseHeld Holding UnkeyedPushed OneKey Resharded",
+            "    TypeOK Faithful Filled Integrity Reserved LeaseHeld Holding UnkeyedDirect OneKey Resharded",
             "CHECK_DEADLOCK FALSE"]
 
     batches = []
@@ -1047,7 +1042,7 @@ def main():
     windows = list(range(composer.window_count()))
     forged = None
     if args.forge:
-        forged = composer.forge_push()
+        forged = composer.forge_read()
         windows.append(forged)
     composer.write_steps(out / "steps.txt")
     batches = write_check(out, composer, constants, windows)
@@ -1071,7 +1066,7 @@ def main():
         if forged in reached:
             print(f"FAIL  {summary}; the forged transition is a step of the model")
             return 1
-        summary += "; the forged transition (a push that wrote another request's content) is reported"
+        summary += "; the forged transition (a read that wrote another request's content) is reported"
     if missing or errors:
         first = missing[0] if missing else None
         detail = composer.step_label(first + 1) if first is not None else errors[0]

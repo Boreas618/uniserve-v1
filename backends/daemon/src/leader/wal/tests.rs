@@ -1462,6 +1462,9 @@ async fn soft_fault_recovery_actively_wakes_blocked_stream_without_engine_frame(
                     request: req_id,
                     scheduler: 0,
                     engine_request: req_id,
+                    session: None,
+                    owner: None,
+                    endpoint: None,
                 })),
             })
             .unwrap();
@@ -1756,6 +1759,9 @@ async fn hard_gpu_fault_on_one_replica_continues_in_flight_requests_without_affe
                     request: req_id,
                     scheduler: 0,
                     engine_request: 101,
+                    session: None,
+                    owner: None,
+                    endpoint: None,
                 })),
             })
             .unwrap();
@@ -1846,6 +1852,9 @@ async fn hard_gpu_fault_on_one_replica_continues_in_flight_requests_without_affe
                             request: req_id,
                             scheduler: 0,
                             engine_request: engine_req,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
                         })),
                     });
                     let decoded = Request::from_wire(item.clone()).unwrap();
@@ -2026,4 +2035,138 @@ async fn hard_gpu_fault_on_one_replica_continues_in_flight_requests_without_affe
     client1.detach();
     let _ = engine0_thread.join();
     let _ = engine1_thread.join();
+}
+
+/// When a prefill engine returns `(session, owner, endpoint)` in `Accepted` for a request routed
+/// with a decode target, `Migrator::submit` immediately dispatches `ToEngine::Follow` to the
+/// decode engine and dispatches `ToEngine::CancelFollow` if the stream is cancelled before handoff.
+#[tokio::test]
+async fn streaming_follow_dispatches_on_accepted_and_cancels_on_abort() {
+    use std::os::unix::net::UnixStream;
+
+    use proto::request::wire::{self, from_engine, to_engine};
+    use service::Connection;
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+
+    // Prefill engine: answers Accepted with storage lender `(session=7, owner=99, endpoint)`.
+    let (p_daemon, p_engine) = UnixStream::pair().unwrap();
+    let mut prefill_conn = Connection::new(p_engine).unwrap();
+    let prefill_client = Arc::new(
+        crate::engine::client::EngineClient::new(
+            Connection::new(p_daemon.try_clone().unwrap()).unwrap(),
+            Connection::new(p_daemon).unwrap(),
+            1,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::engine::client::EngineProcess {
+                engine: 1,
+                processes: crate::engine::ProcessSocket::new(
+                    supervision.endpoint.clone(),
+                    "test".to_owned(),
+                ),
+                control: None,
+            },
+        )
+        .unwrap(),
+    );
+    let prefill_thread = std::thread::spawn(move || {
+        while let Ok(msg) = prefill_conn.recv_next::<wire::ToEngine>() {
+            if let Some(to_engine::Kind::Submit(sub)) = msg.kind {
+                let req_id = sub.requests[0].id;
+                let _ = prefill_conn.deliver(&wire::FromEngine {
+                    kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                        request: req_id,
+                        scheduler: 0,
+                        engine_request: 500,
+                        session: Some(7),
+                        owner: Some(99),
+                        endpoint: Some("10.0.0.1:9000".to_owned()),
+                    })),
+                });
+            }
+        }
+    });
+
+    // Decode engine: records received `Follow` and `CancelFollow` frames.
+    let (d_daemon, d_engine) = UnixStream::pair().unwrap();
+    let mut decode_conn = Connection::new(d_engine).unwrap();
+    let decode_client = Arc::new(
+        crate::engine::client::EngineClient::new(
+            Connection::new(d_daemon.try_clone().unwrap()).unwrap(),
+            Connection::new(d_daemon).unwrap(),
+            1,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::engine::client::EngineProcess {
+                engine: 2,
+                processes: crate::engine::ProcessSocket::new(
+                    supervision.endpoint.clone(),
+                    "test".to_owned(),
+                ),
+                control: None,
+            },
+        )
+        .unwrap(),
+    );
+    let (follow_tx, follow_rx) = std::sync::mpsc::channel();
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+    let decode_thread = std::thread::spawn(move || {
+        while let Ok(msg) = decode_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Follow(f)) => {
+                    let _ = follow_tx.send(f);
+                }
+                Some(to_engine::Kind::CancelFollow(c)) => {
+                    let _ = cancel_tx.send(c);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let p_hold = Arc::new(RequestHold::new());
+    p_hold.set_target(HoldTarget::Engine(Arc::clone(&prefill_client)));
+    let d_hold = Arc::new(RequestHold::new());
+    d_hold.set_target(HoldTarget::Engine(Arc::clone(&decode_client)));
+
+    let migrator = Migrator::new(p_hold, 2, None);
+    let (mut events, _) = migrator
+        .submit(
+            Request::Generation(Box::new(request(12))),
+            Some(0),
+            Some(Next {
+                hold: d_hold,
+                replica: 1,
+                scheduler: 2,
+            }),
+        )
+        .await
+        .unwrap();
+
+    let follow = follow_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("decode engine must receive Follow on prefill Accepted");
+    assert_eq!(follow.scheduler, Some(2));
+    assert_eq!(follow.session, 7);
+    assert_eq!(follow.owner, 99);
+    assert_eq!(follow.endpoint.as_deref(), Some("10.0.0.1:9000"));
+    assert_eq!(follow.prompt_tokens, 4);
+
+    // Cancelling the stream before handoff sends CancelFollow to decode.
+    events.cancel();
+    let cancel = cancel_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("decode engine must receive CancelFollow when prefill stream is cancelled");
+    assert_eq!(cancel.scheduler, Some(2));
+    assert_eq!(cancel.session, 7);
+    assert_eq!(cancel.owner, 99);
+    assert_eq!(cancel.endpoint.as_deref(), Some("10.0.0.1:9000"));
+
+    prefill_client.detach();
+    decode_client.detach();
+    let _ = prefill_thread.join();
+    let _ = decode_thread.join();
 }

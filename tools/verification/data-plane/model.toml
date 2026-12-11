@@ -26,17 +26,16 @@ configs = [
 ]
 
 [suite.parts.hazards]
-only = "Faithful Filled Integrity Reserved LeaseHeld Holding UnkeyedPushed OneKey Resharded"
+only = "Faithful Filled Integrity Reserved LeaseHeld Holding UnkeyedDirect OneKey Resharded"
 hazards = [
   { module = "MC_Handoff", hazards = "EarlyRelease", expected = "LeaseHeld" },
-  { module = "MC_Handoff", hazards = "UnreservedPush", expected = "Reserved" },
-  { module = "MC_Handoff", hazards = "KeyedTail", expected = "UnkeyedPushed" },
+  { module = "MC_Handoff", hazards = "KeyedTail", expected = "UnkeyedDirect" },
   { module = "MC_Reuse", hazards = "Unfenced", expected = "Filled" },
   { module = "MC_Stale", hazards = "StaleAddress", expected = "Integrity|Filled" },
   { module = "MC_Switch", hazards = "SeedBlind", expected = "Filled" },
   { module = "MC_Switch", hazards = "SeedlessKey", expected = "Faithful|Filled" },
   { module = "MC_Switch", hazards = "RoleFlush", expected = "Holding|Reserved|LeaseHeld" },
-  { module = "MC_Reshard", hazards = "SameRank", expected = "Resharded" },
+  { module = "MC_Reshard", hazards = "SameRank", expected = "Resharded|Filled" },
   { module = "MC_Reshard", hazards = "LayoutBlind", expected = "Integrity|Filled" },
 ]
 
@@ -45,18 +44,17 @@ only_expected = true
 hazards = [
   { module = "MC_Handoff", hazards = "KeyedTail", expected = "Filled|Faithful" },
   { module = "MC_Reuse", hazards = "EarlyRelease", expected = "Filled|Faithful" },
-  { module = "MC_Reuse", hazards = "UnreservedPush", expected = "Filled|Faithful" },
   { module = "MC_Switch", hazards = "RoleFlush", expected = "Filled|Faithful" },
   { module = "MC_Reshard", hazards = "SameRank", expected = "Filled|Faithful" },
 ]
 
 [suite.parts.witnesses]
 witnesses = [
-  { module = "MC_Handoff", names = ["NoPush", "NoRead", "NoPullHost", "NoPullStore", "NoUnkeyedRead", "NoStaleMiss", "NoExpiredRead", "NoFailedPush", "NoLapsedHold"] },
+  { module = "MC_Handoff", names = ["NoEarlyTransfer", "NoAbandon", "NoRead", "NoPullHost", "NoPullStore", "NoUnkeyedRead", "NoStaleMiss", "NoExpiredRead", "NoLapsedHold"] },
   { module = "MC_Reuse", names = ["NoReuse"] },
   { module = "MC_Switch", names = ["NoSeedMix", "NoRoleDrain"] },
   { module = "MC_Reshard", names = ["NoReshard", "NoStaleMiss"] },
-  { module = "MC_Hybrid", names = ["NoStatePush", "NoStateRead", "NoStateComputed"] },
+  { module = "MC_Hybrid", names = ["NoStateRead", "NoStateComputed"] },
 ]
 
 [suite.parts.finality]

@@ -16,8 +16,8 @@ use storage::protocol::{
 };
 use storage::queue::Lane;
 use storage::runtime::{
-    ARENA_UPCALL_SINCE, Cause, Completion, Context, FIXED_SINCE, GroupId, Open, Opened, OwnerId,
-    Registers, Request, RequestId, VERSIONS,
+    ARENA_UPCALL_SINCE, Cause, Completion, Context, FIXED_SINCE, GroupId, Lender, Open, Opened,
+    OwnerId, Registers, Request, RequestId, VERSIONS,
 };
 use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 
@@ -101,6 +101,53 @@ pub(in crate::server::sessions) enum Notice {
     RegionCapLifted {
         deployment: String,
         client: ClientId,
+    },
+    /// Receiver-side prompt from the buffer pool to open a single-borrow cross-host follow stream
+    /// to `lender` for follow task `task` of `deployment`.
+    FollowRemote {
+        deployment: String,
+        task: PoolTask,
+        lender: Lender,
+    },
+    /// Receiver-side prompt from the buffer pool to stop and return the cross-host follow stream
+    /// for `task` of `deployment`.
+    StopFollowRemote {
+        deployment: String,
+        task: PoolTask,
+    },
+    /// Lender-side streaming update pushing newly committed blocks to peer `peer`.
+    FollowBatch {
+        deployment: String,
+        peer: u64,
+        session: ClientId,
+        owner: OwnerId,
+        blocks: Vec<(u8, u32, Vec<NamedPage>)>,
+    },
+    /// Lender-side streaming end notification telling peer `peer` no further blocks will commit.
+    FollowEnded {
+        deployment: String,
+        peer: u64,
+        session: ClientId,
+        owner: OwnerId,
+    },
+    /// Receiver-side helper opened the single-borrow follow stream at `endpoint` and received the
+    /// lender's layout and any already-committed blocks.
+    FollowRemoteStarted {
+        deployment: String,
+        task: PoolTask,
+        endpoint: String,
+        lent: Result<Lent, String>,
+    },
+    /// Receiver-side helper received a `Event::FollowBatch` update from the lender host.
+    FollowRemoteBatch {
+        deployment: String,
+        task: PoolTask,
+        pages: Vec<(u8, u32, Vec<NamedPage>)>,
+    },
+    /// Receiver-side helper observed `Event::FollowEnded` or connection drop from the lender host.
+    FollowRemoteEnded {
+        deployment: String,
+        task: PoolTask,
     },
 }
 
@@ -615,6 +662,7 @@ impl Deployment {
     pub(super) fn deliver(&mut self, deployment: &str) -> Vec<Notice> {
         let mut produced = Vec::new();
         let mut cap_lifts = Vec::new();
+        let mut follow_notices = Vec::new();
         while let Some((queue, id, completion)) = self.pool.next_completion() {
             let output = Output::Completion {
                 queue,
@@ -647,6 +695,43 @@ impl Deployment {
                         cap_lifts.push(client);
                     }
                 }
+                Some(Output::FollowRemote {
+                    queue,
+                    request,
+                    lender,
+                }) => follow_notices.push(Notice::FollowRemote {
+                    deployment: deployment.to_owned(),
+                    task: (queue, request),
+                    lender,
+                }),
+                Some(Output::StopFollowRemote { queue, request }) => {
+                    follow_notices.push(Notice::StopFollowRemote {
+                        deployment: deployment.to_owned(),
+                        task: (queue, request),
+                    });
+                }
+                Some(Output::FollowBatch {
+                    peer,
+                    client,
+                    owner,
+                    blocks,
+                }) => follow_notices.push(Notice::FollowBatch {
+                    deployment: deployment.to_owned(),
+                    peer,
+                    session: client,
+                    owner,
+                    blocks,
+                }),
+                Some(Output::FollowEnded {
+                    peer,
+                    client,
+                    owner,
+                }) => follow_notices.push(Notice::FollowEnded {
+                    deployment: deployment.to_owned(),
+                    peer,
+                    session: client,
+                    owner,
+                }),
                 Some(output) => {
                     tracing::error!(
                         deployment,
@@ -657,13 +742,15 @@ impl Deployment {
             }
         }
         self.watch.completed(deployment, &produced);
-        cap_lifts
+        let mut notices: Vec<Notice> = cap_lifts
             .into_iter()
             .map(|client| Notice::RegionCapLifted {
                 deployment: deployment.to_owned(),
                 client,
             })
-            .collect()
+            .collect();
+        notices.extend(follow_notices);
+        notices
     }
 
     /// One turn for the deployment; returns whether the thread has work
@@ -714,6 +801,7 @@ impl Deployment {
             started: Vec::new(),
             stopped: Vec::new(),
             cap_lifts: Vec::new(),
+            follow_notices: Vec::new(),
             ledger: &mut self.ledger,
             timing: None,
             reply_kind: None,
@@ -804,6 +892,7 @@ impl Deployment {
             started,
             stopped,
             cap_lifts,
+            follow_notices,
             next_cold_cursor,
             ..
         } = turn;
@@ -826,6 +915,7 @@ impl Deployment {
             deployment: deployment.to_owned(),
             client,
         }));
+        notices.extend(follow_notices);
         (busy, notices)
     }
 
@@ -958,8 +1048,10 @@ impl Carry<'_> {
             } else if let Some(entry) = served.in_flight.get_mut(&id.0) {
                 let out_lane = entry.lane;
                 let wire_id = entry.engine_id;
-                let terminal =
-                    matches!(completion, Completion::Refused { .. }) || entry.remaining <= 1;
+                let intermediate_follow =
+                    matches!(completion, Completion::Followed { done: false, .. });
+                let terminal = matches!(completion, Completion::Refused { .. })
+                    || (!intermediate_follow && entry.remaining <= 1);
                 if terminal {
                     if let Some(done) = served.in_flight.remove(&id.0) {
                         if matches!(completion, Completion::Copy { .. }) {
@@ -980,7 +1072,9 @@ impl Carry<'_> {
                         }
                     }
                 } else {
-                    entry.remaining -= 1;
+                    if !intermediate_follow {
+                        entry.remaining -= 1;
+                    }
                     request_finished = false;
                 }
                 (out_lane, wire_id)
@@ -1092,6 +1186,8 @@ struct Turn<'a> {
     stopped: Vec<(QueueId, RequestId)>,
     /// Open sessions whose active-writer peer cap rose or disappeared during this turn.
     cap_lifts: Vec<ClientId>,
+    /// Cross-host streaming follow prompts and lender-side batch/end notifications emitted this turn.
+    follow_notices: Vec<Notice>,
     /// The account of what the pool's inputs cost, and the input the pool is taking: its kind
     /// ([`Ledger::add`]) and when the turn handed it over.
     ledger: &'a mut Ledger,
@@ -1365,6 +1461,43 @@ impl Backend<BufferPool> for Turn<'_> {
                     self.cap_lifts.push(client);
                 }
             }
+            Some(Output::FollowRemote {
+                queue,
+                request,
+                lender,
+            }) => self.follow_notices.push(Notice::FollowRemote {
+                deployment: deployment.to_owned(),
+                task: (queue, request),
+                lender,
+            }),
+            Some(Output::StopFollowRemote { queue, request }) => {
+                self.follow_notices.push(Notice::StopFollowRemote {
+                    deployment: deployment.to_owned(),
+                    task: (queue, request),
+                });
+            }
+            Some(Output::FollowBatch {
+                peer,
+                client,
+                owner,
+                blocks,
+            }) => self.follow_notices.push(Notice::FollowBatch {
+                deployment: deployment.to_owned(),
+                peer,
+                session: client,
+                owner,
+                blocks,
+            }),
+            Some(Output::FollowEnded {
+                peer,
+                client,
+                owner,
+            }) => self.follow_notices.push(Notice::FollowEnded {
+                deployment: deployment.to_owned(),
+                peer,
+                session: client,
+                owner,
+            }),
             Some(output) => {
                 tracing::error!(
                     deployment,
@@ -2343,6 +2476,42 @@ impl Deployment {
         self.watch
             .acted(deployment, || Input::Borrow(peer, session, owner));
         lent
+    }
+
+    /// Starts a single-borrow cross-host streaming follow of running owner `owner` of `session`
+    /// for `peer` ([`BufferPool::borrow_follow`]).
+    pub(super) fn borrow_follow(
+        &mut self,
+        deployment: &str,
+        peer: u64,
+        session: ClientId,
+        owner: OwnerId,
+    ) -> Option<LentBlocks> {
+        let lent = self.pool.borrow_follow(peer, session, owner);
+        self.watch
+            .acted(deployment, || Input::BorrowFollow(peer, session, owner));
+        lent
+    }
+
+    /// Feeds newly committed remote lender positions into a cross-host streaming follow
+    /// ([`BufferPool::follow_remote_batch`]).
+    pub(super) fn follow_remote_batch(
+        &mut self,
+        deployment: &str,
+        task: (QueueId, RequestId),
+        positions: Vec<(u8, u32)>,
+    ) {
+        self.pool.follow_remote_batch(task, positions.clone());
+        self.watch
+            .acted(deployment, || Input::FollowRemoteBatch(task, positions));
+    }
+
+    /// Notifies a cross-host streaming follow that its remote lender ended
+    /// ([`BufferPool::follow_remote_ended`]).
+    pub(super) fn follow_remote_ended(&mut self, deployment: &str, task: (QueueId, RequestId)) {
+        self.pool.follow_remote_ended(task);
+        self.watch
+            .acted(deployment, || Input::FollowRemoteEnded(task));
     }
 
     /// Records that `peer` returned its borrow of `lend` ([`BufferPool::release_borrows`]).

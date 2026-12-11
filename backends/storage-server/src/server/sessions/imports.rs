@@ -23,15 +23,17 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use storage::protocol::{Lent, LentRank, Region, Span};
-use storage::runtime::OwnerId;
+use storage::client::Wait;
+use storage::protocol::{Event, Lent, LentRank, Priority, Region, Span};
+use storage::runtime::{Lender, OwnerId};
 use storage::{Client, Result};
 
 use super::arena;
-use super::hosts::Here;
+use super::hosts::{self, Here};
 use super::placement::Rank;
 use super::polling::{Notice, Notifier};
 use super::{Calibration, Dispatch, PoolTask, Running, Session, Sessions};
@@ -39,6 +41,33 @@ use crate::ClientId;
 use crate::Secrets;
 use crate::buffer_pool::{ImportWork, NamedPage};
 use crate::server::{Handling, invalid, resource};
+
+/// Receiver-side state for one active cross-host streaming follow (`Request::Import { follow: true }`),
+/// opened ONCE by [`Sessions::start_follow_remote`] via `Request::Follow` and held until
+/// `Output::StopFollowRemote` (after any in-flight batch transfer finishes).
+pub(super) struct RemoteFollowState {
+    endpoint: String,
+    /// Lender's ranks by region and part, learned once from `Response::Following`.
+    source: Sources,
+    /// Cumulative committed pages announced by `Response::Following` and `Event::FollowBatch`,
+    /// indexed by `(class, position)`.
+    pages: BTreeMap<(u8, u32), Vec<NamedPage>>,
+    /// Pipe stopping the single long-lived follow helper so it calls `Request::Return` once.
+    stop: hosts::Stop,
+    /// Set when `Output::StopFollowRemote` arrived while a batch transfer for this follow task
+    /// was still in flight; released in `end_pool_parts` once the transfer finishes.
+    pub(super) stop_requested: bool,
+}
+
+impl RemoteFollowState {
+    pub(super) fn stop(self) {
+        self.stop.stop();
+    }
+
+    pub(super) fn into_stop(self) -> hosts::Stop {
+        self.stop
+    }
+}
 
 /// The spans of an import, by the host whose Transfer Server runs them (`None` for this one).
 type Tasks = BTreeMap<Option<String>, Vec<(Span, Here)>>;
@@ -243,10 +272,88 @@ impl Sessions {
                     self.end_pool_task(number, false);
                     return None;
                 }
+                if work.follow {
+                    // Streaming cross-host follow reuses the single borrow opened by
+                    // `FollowRemote` without issuing per-batch `Request::Borrow`/`Return`.
+                    return self.import_remote_follow(
+                        &session,
+                        task,
+                        number,
+                        endpoint,
+                        &work,
+                        calibration,
+                    );
+                }
                 if let Err(reason) = self.borrow_remote(&session, number, endpoint, work.clone()) {
                     refused(&session, task, &work, &reason);
                     self.end_pool_task(number, false);
                 }
+                None
+            }
+        }
+    }
+
+    /// Plans and dispatches one streaming follow batch from the cached single-borrow remote
+    /// follow state opened by [`Self::start_follow_remote`], at `Priority::Warming`.
+    fn import_remote_follow(
+        &mut self,
+        session: &Session,
+        task: PoolTask,
+        number: u64,
+        endpoint: &str,
+        work: &ImportWork,
+        calibration: Calibration<'_>,
+    ) -> Option<Dispatch> {
+        if work.pages.is_empty() {
+            self.end_pool_task(number, true);
+            return None;
+        }
+        let key = (session.0.clone(), task);
+        let prepared: std::result::Result<(Sources, Vec<ImportPage>), String> = (|| {
+            let state = self
+                .remote_follows
+                .get(&key)
+                .ok_or_else(|| "the cross-host follow stream is no longer active".to_owned())?;
+            let mut pages: Vec<ImportPage> = Vec::with_capacity(work.pages.len());
+            for (class, position, destination, _) in &work.pages {
+                let source = state
+                    .pages
+                    .get(&(*class, *position))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "the follow stream at {} announced no page {position} of class {class}",
+                            state.endpoint
+                        )
+                    })?;
+                pages.push(ImportPage {
+                    class: *class,
+                    position: *position,
+                    reads: vec![(*position, source)],
+                    destination: destination.clone(),
+                });
+            }
+            Ok((state.source.clone(), pages))
+        })();
+        let started = prepared.and_then(|(source, pages)| {
+            let tasks = self.plan_import(
+                number,
+                session,
+                work,
+                (&source, &pages),
+                (Some(endpoint), calibration),
+            )?;
+            Ok(self.prepare_transfer_with_heads(session, number, tasks, Priority::Warming, None))
+        });
+        match started {
+            Ok(Some(dispatch)) => Some(dispatch),
+            Ok(None) => {
+                self.end_pool_task(number, true);
+                None
+            }
+            Err(reason) => {
+                refused(session, task, work, &reason);
+                self.end_pool_task(number, false);
                 None
             }
         }
@@ -302,12 +409,24 @@ impl Sessions {
                 (None, calibration),
             )
             .map_err(LocalImportError::Refused)?;
-        let dst_head = self
-            .running
-            .get(&number)
-            .and_then(|running| self.session_head_client(&session.0, running.task.0.0));
-        let lender_head = self.session_head_client(&session.0, work.lender.session);
-        Ok(self.prepare_transfer_with_heads(session, number, tasks, dst_head.zip(lender_head)))
+        let priority = if work.follow {
+            Priority::Warming
+        } else {
+            Priority::Request
+        };
+        let local_heads = if work.follow {
+            // Streaming follow batches run on the Transfer Server at `Priority::Warming` so
+            // `pre_copy_shares` paces them beneath active decode transfers.
+            None
+        } else {
+            let dst_head = self
+                .running
+                .get(&number)
+                .and_then(|running| self.session_head_client(&session.0, running.task.0.0));
+            let lender_head = self.session_head_client(&session.0, work.lender.session);
+            dst_head.zip(lender_head)
+        };
+        Ok(self.prepare_transfer_with_heads(session, number, tasks, priority, local_heads))
     }
 
     /// The import from a lender of another host: a helper borrows the lend there
@@ -399,7 +518,7 @@ impl Sessions {
                 (&source, &pages),
                 (Some(endpoint), calibration),
             )?;
-            Ok(self.prepare_transfer(&session, number, tasks))
+            Ok(self.prepare_transfer(&session, number, tasks, Priority::Request))
         });
         match started {
             Ok(Some(dispatch)) => Some(dispatch),
@@ -438,9 +557,10 @@ impl Sessions {
         Ok(tasks)
     }
 
-    /// The spans of an import, by the host that runs them, with what their copies cost: a read
-    /// on each destination's host, a push on each source's. `pages` are the import's blocks; `source` the lender's ranks by
-    /// region and part; `lender` the host of the lender's server, `None` for this one.
+    /// The spans of an import, by the host that runs them (each destination's host, reading the
+    /// lender's units via receiver-side RDMA READ), with what their copies cost. `pages` are the
+    /// import's blocks; `source` the lender's ranks by region and part; `lender` the host of the
+    /// lender's server, `None` for this one.
     ///
     /// The blocks of each pair of regions, the lender's and the importer's, are copied through
     /// one copy manifest of the two sides' layouts, which every rank of both states of each
@@ -455,7 +575,7 @@ impl Sessions {
         session: &Session,
         work: &ImportWork,
         (source, pages): (&Sources, &[ImportPage]),
-        (lender, calibration): (Option<&str>, Calibration<'_>),
+        (_lender, calibration): (Option<&str>, Calibration<'_>),
     ) -> std::result::Result<(Tasks, Cost), String> {
         // The blocks of each pair of regions, the lender's and the importer's.
         let mut regions: BTreeMap<(String, String), Vec<&ImportPage>> = BTreeMap::new();
@@ -530,12 +650,8 @@ impl Sessions {
                 Region::Remote { endpoint, .. } => Some(endpoint.clone()),
                 _ => None,
             };
-            // A push runs where the lender's units are; a read where the importer's are.
-            let runs_on = if work.push {
-                host(&span.source).or_else(|| lender.map(str::to_owned))
-            } else {
-                host(&span.destination)
-            };
+            // Every import runs on each destination's host (receiver-side RDMA READ).
+            let runs_on = host(&span.destination);
             let mut here = Here::Neither;
             let transport = storage::runtime::transport_from_code(work.transport);
             let mut name = |region: Region, destination: bool| match region {
@@ -547,12 +663,8 @@ impl Sessions {
                 // This host's storage, which the host that runs the span reaches by address,
                 // unless the span runs here.
                 region => {
-                    if runs_on.is_some() {
-                        here = if destination {
-                            Here::Destination(transport)
-                        } else {
-                            Here::Source(transport)
-                        };
+                    if runs_on.is_some() && !destination {
+                        here = Here::Source(transport);
                     }
                     region
                 }
@@ -562,6 +674,203 @@ impl Sessions {
             tasks.entry(runs_on).or_default().push((span, here));
         }
         Ok((tasks, cost))
+    }
+
+    /// See [`storage::protocol::Request::Follow`], from peer `id`: opens a single-borrow
+    /// streaming follow of running owner `(session, owner)` and returns the lender's full region
+    /// rank layout plus any already-committed blocks.
+    pub(crate) fn follow_lend(
+        &mut self,
+        id: ClientId,
+        deployment: &str,
+        (session, owner): (u32, u64),
+    ) -> std::result::Result<Handling, (storage::protocol::ErrorKind, String)> {
+        let named = deployment.to_owned();
+        let followed = self
+            .thread
+            .call(move |pools| pools.borrow_follow(&named, id, session, OwnerId(owner)))
+            .map_err(resource)?;
+        let Some((memory, blocks)) = followed else {
+            return Err(invalid(&format!(
+                "no running owner {owner} of session {session} stands to follow"
+            )));
+        };
+        let lender_epoch = self.session_epoch(deployment, session);
+        // Include all regions placed for the lender's memory so the follower can plan later
+        // `Event::FollowBatch` blocks even when zero blocks were committed at follow start.
+        let ranks: Vec<LentRank> = self
+            .memory_ranks(deployment, lender_epoch, &memory)
+            .into_iter()
+            .map(|(region, part, rank)| LentRank {
+                region,
+                part,
+                endpoint: rank.endpoint.clone(),
+                runs: rank.runs.clone(),
+                layout: rank.layout.clone(),
+            })
+            .collect();
+        self.peer_follow_borrows
+            .insert((id, deployment.to_owned(), session, owner));
+        Ok(Handling::Response(
+            storage::protocol::Response::Following {
+                lent: Lent {
+                    ranks,
+                    pages: blocks,
+                },
+            },
+            Vec::new(),
+        ))
+    }
+
+    /// Opens the single-borrow remote follow helper for receiver follow task `task` of
+    /// `deployment` (`Output::FollowRemote`).
+    pub(super) fn start_follow_remote(
+        &mut self,
+        deployment: String,
+        task: PoolTask,
+        lender: Lender,
+    ) {
+        let Some(endpoint) = lender.endpoint else {
+            self.thread
+                .send(move |pools| pools.follow_remote_ended(&deployment, task));
+            return;
+        };
+        let started = hosts::Stop::new().and_then(|(stop, stopped)| {
+            follow_at(
+                (self.thread.notifier(), self.secrets.clone()),
+                (deployment.clone(), task),
+                (endpoint.clone(), lender.session, lender.owner.0),
+                stopped,
+            )
+            .map(|()| stop)
+        });
+        match started {
+            Ok(stop) => {
+                self.remote_follows.insert(
+                    (deployment, task),
+                    RemoteFollowState {
+                        endpoint,
+                        source: BTreeMap::new(),
+                        pages: BTreeMap::new(),
+                        stop,
+                        stop_requested: false,
+                    },
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    deployment,
+                    endpoint,
+                    %error,
+                    "a cross-host streaming follow helper cannot start"
+                );
+                self.thread
+                    .send(move |pools| pools.follow_remote_ended(&deployment, task));
+            }
+        }
+    }
+
+    /// Records the initial `Response::Following` layout and committed blocks from `follow_at` and
+    /// feeds initial positions into the receiver's buffer pool.
+    pub(super) fn follow_remote_started(
+        &mut self,
+        deployment: String,
+        task: PoolTask,
+        endpoint: String,
+        lent: std::result::Result<Lent, String>,
+    ) {
+        let key = (deployment.clone(), task);
+        let Some(state) = self.remote_follows.get_mut(&key) else {
+            return;
+        };
+        let lent = match lent {
+            Ok(lent) => lent,
+            Err(error) => {
+                tracing::debug!(
+                    deployment,
+                    endpoint,
+                    %error,
+                    "cross-host streaming follow did not open; falling back to final import"
+                );
+                self.thread
+                    .send(move |pools| pools.follow_remote_ended(&deployment, task));
+                return;
+            }
+        };
+        let mut source: Sources = BTreeMap::new();
+        for LentRank {
+            region,
+            part,
+            endpoint: at,
+            runs,
+            layout,
+        } in lent.ranks
+        {
+            let host = at.or_else(|| Some(endpoint.clone()));
+            source.entry(region).or_default().insert(
+                part,
+                Rank {
+                    endpoint: host,
+                    runs,
+                    layout,
+                },
+            );
+        }
+        state.source = source;
+        let mut positions = Vec::with_capacity(lent.pages.len());
+        for (class, position, pages) in lent.pages {
+            state.pages.insert((class, position), pages);
+            positions.push((class, position));
+        }
+        if !positions.is_empty() {
+            self.thread
+                .send(move |pools| pools.follow_remote_batch(&deployment, task, positions));
+        }
+    }
+
+    /// Caches newly announced remote follow pages and notifies the receiver's buffer pool.
+    pub(super) fn follow_remote_batch(
+        &mut self,
+        deployment: String,
+        task: PoolTask,
+        pages: Vec<(u8, u32, Vec<NamedPage>)>,
+    ) {
+        let key = (deployment.clone(), task);
+        let Some(state) = self.remote_follows.get_mut(&key) else {
+            return;
+        };
+        let mut positions = Vec::with_capacity(pages.len());
+        for (class, position, named) in pages {
+            state.pages.insert((class, position), named);
+            positions.push((class, position));
+        }
+        if !positions.is_empty() {
+            self.thread
+                .send(move |pools| pools.follow_remote_batch(&deployment, task, positions));
+        }
+    }
+
+    /// Forwards lender completion / disconnect for a cross-host follow to the receiver's pool.
+    pub(super) fn follow_remote_ended(&mut self, deployment: String, task: PoolTask) {
+        self.thread
+            .send(move |pools| pools.follow_remote_ended(&deployment, task));
+    }
+
+    /// Ends the single cross-host follow borrow once no batch transfer for `(deployment, task)`
+    /// is still in flight (deferring release until `end_pool_parts` if a batch is running).
+    pub(super) fn stop_follow_remote(&mut self, deployment: String, task: PoolTask) {
+        let in_flight = self
+            .running
+            .values()
+            .any(|running| running.session.0 == deployment && running.task == task);
+        let key = (deployment, task);
+        if in_flight {
+            if let Some(state) = self.remote_follows.get_mut(&key) {
+                state.stop_requested = true;
+            }
+        } else if let Some(state) = self.remote_follows.remove(&key) {
+            state.stop();
+        }
     }
 
     /// See [`storage::protocol::Request::Borrow`], from the peer `id`.
@@ -615,6 +924,10 @@ impl Sessions {
     }
 
     /// See [`storage::protocol::Request::Return`], from the peer `id`.
+    ///
+    /// A borrow opened via [`storage::protocol::Request::Follow`] releases only the peer's
+    /// follow borrow without calling `give_back` on any subsequent `Lend` (which belongs to the
+    /// final non-follow import).
     pub(crate) fn return_lend(
         &mut self,
         id: ClientId,
@@ -622,9 +935,14 @@ impl Sessions {
         (session, owner): (u32, u64),
     ) -> std::result::Result<Handling, (storage::protocol::ErrorKind, String)> {
         let named = deployment.to_owned();
+        let is_follow = self
+            .peer_follow_borrows
+            .remove(&(id, named.clone(), session, owner));
         self.thread.send(move |pools| {
             pools.release_borrows(&named, id, (session, OwnerId(owner)));
-            pools.give_back(&named, session, OwnerId(owner));
+            if !is_follow {
+                pools.give_back(&named, session, OwnerId(owner));
+            }
         });
         Ok(Handling::Response(
             storage::protocol::Response::Returned,
@@ -749,6 +1067,118 @@ fn borrow_at(
                 None => false,
             };
             notifier.send(Notice::Returned { number, returned });
+        })?;
+    Ok(())
+}
+
+/// Long-lived helper thread for one cross-host streaming follow (`Output::FollowRemote`):
+/// connects ONCE to `endpoint`, opens ONE borrow via `Client::follow`, pumps `Event::FollowBatch`
+/// and `Event::FollowEnded` notices to the main loop, and sends ONE `Client::give_back` only
+/// after `stop` fires (when `Output::StopFollowRemote` signals no batch transfer reads it).
+fn follow_at(
+    (notifier, secrets): (Notifier, Secrets),
+    (deployment, task): (String, PoolTask),
+    (endpoint, session, owner): (String, u32, u64),
+    stop: OwnedFd,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("lend-follow".into())
+        .spawn(move || {
+            let opened: Result<(Client, Lent)> = secrets
+                .get(&deployment)
+                .ok_or_else(|| {
+                    storage::Error::Protocol(format!(
+                        "no peer secret of {deployment} was stated, which the lender's server \
+                         asks this host to prove"
+                    ))
+                })
+                .and_then(|secret| Client::connect_peer(&endpoint, &deployment, &secret))
+                .and_then(|mut client| {
+                    let lent = client.follow(deployment.clone(), session, owner)?;
+                    Ok((client, lent))
+                });
+            let mut client = match opened {
+                Ok((client, lent)) => {
+                    notifier.send(Notice::FollowRemoteStarted {
+                        deployment: deployment.clone(),
+                        task,
+                        endpoint: endpoint.clone(),
+                        lent: Ok(lent),
+                    });
+                    client
+                }
+                Err(error) => {
+                    notifier.send(Notice::FollowRemoteStarted {
+                        deployment,
+                        task,
+                        endpoint: endpoint.clone(),
+                        lent: Err(format!("following the owner at {endpoint}: {error}")),
+                    });
+                    return;
+                }
+            };
+
+            let mut lender_ended = false;
+            let mut connection_broken = false;
+            loop {
+                match client.wait_next_event(Some(stop.as_fd()), None) {
+                    Ok(Wait::Done((
+                        Event::FollowBatch {
+                            session: s,
+                            owner: o,
+                            pages,
+                            ..
+                        },
+                        _,
+                    ))) if s == session && o == owner => {
+                        notifier.send(Notice::FollowRemoteBatch {
+                            deployment: deployment.clone(),
+                            task,
+                            pages,
+                        });
+                    }
+                    Ok(Wait::Done((
+                        Event::FollowEnded {
+                            session: s,
+                            owner: o,
+                            ..
+                        },
+                        _,
+                    ))) if s == session && o == owner => {
+                        lender_ended = true;
+                        notifier.send(Notice::FollowRemoteEnded {
+                            deployment: deployment.clone(),
+                            task,
+                        });
+                        break;
+                    }
+                    Ok(Wait::Done(_)) | Ok(Wait::TimedOut) => {}
+                    Ok(Wait::Interrupted) => break,
+                    Err(error) => {
+                        tracing::warn!(
+                            endpoint,
+                            %error,
+                            "cross-host streaming follow connection ended before completion"
+                        );
+                        connection_broken = true;
+                        notifier.send(Notice::FollowRemoteEnded {
+                            deployment: deployment.clone(),
+                            task,
+                        });
+                        break;
+                    }
+                }
+            }
+
+            // If the lender finished committing while the final batch may still be reading over
+            // RDMA, keep the borrow open until `StopFollowRemote` signals `stop`.
+            if lender_ended && !connection_broken {
+                let mut fds = [::service::readable_fd(stop.as_raw_fd())];
+                let _ = ::service::wait_ready(&mut fds, None);
+            }
+            if !connection_broken && let Err(error) = client.give_back(deployment, session, owner) {
+                tracing::warn!(endpoint, %error, "returning a cross-host follow borrow failed");
+            }
         })?;
     Ok(())
 }

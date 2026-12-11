@@ -196,7 +196,7 @@ impl Scheduler {
                         session: prefix.pred_session,
                         owner: prefix.pred_owner,
                     },
-                    push: false,
+                    follow: false,
                     transport,
                     trace: 0,
                 });

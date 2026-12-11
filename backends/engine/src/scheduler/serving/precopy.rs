@@ -1,89 +1,343 @@
-//! An epoch update's pre-copy: the target copies the committed KV of every request its
-//! predecessor runs into its own layout after the shadow sandbox judges it and immediately before
-//! it reports `Parked`, while the predecessor still serves, so that each request's move at the
-//! switch carries only its tail and its recurrent state.
+//! Streaming KV follow for:
+//! 1. **Cross-replica P/D follow (`Message::Follow` / `Message::CancelFollow`)**: a decode
+//!    replica attaches a holder owner and submits a single `Request::Import { follow: true }` to
+//!    stream each committed block from the prefill replica as soon as it commits.
+//! 2. **Intra-engine multi-group follow**: when a multi-chunk prompt is admitted on one group
+//!    while the schedule predicts decode on another group of the same scheduler, a local holder
+//!    follows the prefill owner into the predicted decode group.
+//! 3. **Config-switch pre-copy (`Message::Precopy` / `Message::PrecopyDemand`)**: lists the
+//!    predecessor's running owners **once** (`Request::Owners`), mounts seeded shared prefix
+//!    blocks via zero-copy `Request::Pin`, and submits a single `Request::Import { follow: true }`
+//!    per unseeded owner — replying ready once the initially-listed committed blocks land (while
+//!    leaving the open follow to stream any newer commits until the predecessor's `Lend`, with no
+//!    repeated `Owners` polling loop or stagnation heuristics).
 //!
-//! The pool lists the predecessor's running owners on the devices this session's groups address
-//! whose committed blocks this session cannot read in place (`Request::Owners`: another parallel
-//! configuration, another region, or another representation of the class).
-//! For each, the scheduler attaches a holder owner on one of its groups and imports the listed
-//! positions of every appended class from the running owner (`Request::Import` of a lender that
-//! holds no lend): the copy manifest converts them, and the pool holds the blocks it reads until
-//! the copy ends, so the predecessor runs, evicts and detaches meanwhile. Each round lists again
-//! and imports what the predecessor committed since; the rounds end once nothing is left, once
-//! the residue no longer shrinks (the predecessor commits as fast as the copies run), once no
-//! further imports fit, or on pool refusal/cancellation: what is left moves at the switch.
-//!
-//! At the switch the predecessor's drain lends each request, and its continuation arrives with
-//! the lend. The holder of the lent owner becomes the request's owner ([`Scheduler::adopt`]):
-//! the request reads no cached prefix, and its import names only the positions the holder lacks.
-//! A holder whose request finished before the drain, or that no continuation took, is detached
-//! when the scheduler resumes.
-//!
-//! The copies run as pool tasks on the Transfer Server, whose per-link budget paces them; the
-//! scheduler issues every listed import at once and adds no pacing of its own.
+//! All three paths share one `ImportPhase::Following` state machine in `HandoffState::imports`,
+//! one adoption path ([`Scheduler::adopt`]), one shortage-abandonment path
+//! ([`Scheduler::abandon_follower`], marking `abandoned_follows` so abandoned requests are never
+//! re-followed and fall back cleanly to final `Import`), and one detach/cleanup path
+//! ([`Scheduler::release_holder`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Instant;
+use std::num::NonZeroUsize;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use storage::Key;
-use storage::runtime::{self, Completion, OwnerId};
+use storage::runtime::{self, Completion, OwnerId, TransportCode};
 
-use super::super::Scheduler;
-use super::super::handoff::{BlockRanges, ImportPhase, PendingImport};
+use super::super::handoff::{BlockRanges, FollowOrigin, ImportPhase, PendingImport};
+use super::super::{FollowRequest, Scheduler};
 
-/// What one round of a pre-copy listed and copied, for the update's stage table.
-#[derive(Clone, Copy, Debug, Default)]
-struct Round {
-    /// The blocks the listing names that no holder holds: what the round copies.
-    residue_blocks: u64,
-    /// Their bytes in this session's representation.
-    residue_bytes: u64,
-    /// The bytes the round's imports filled: those its holders hold once the pool answered them.
-    copied_bytes: u64,
-}
+/// Default stale-follower horizon when no lend lease duration is configured.
+const DEFAULT_FOLLOWER_TTL: Duration = Duration::from_secs(60);
 
 enum PrecopyReply {
-    /// Complete pre-copy rounds completed.
+    /// Complete pre-copy once every listed owner's initial committed blocks have landed.
     Run(Sender<()>),
     /// Demand-only probe returning exact raw unseeded `(region_number, needed_bytes)` across all
     /// listed predecessor owners (after deducting blocks already seeded in the target prefix cache).
     Demand(Sender<Vec<(u8, u64)>>),
 }
 
-/// An epoch update's pre-copy running on the scheduler's loop (`Message::Precopy` /
-/// `Message::PrecopyDemand`).
+/// Active epoch-update pre-copy (`Message::Precopy` / `Message::PrecopyDemand`).
 ///
-/// The pre-copy alternates between listing the predecessor's running owners (`Listing`) and
-/// waiting for the round's holder pins and imports to land (`Importing`), replying once converged,
-/// when no runnable pins/imports fit, on pool refusal, or on cancellation.
+/// Lists `Request::Owners` exactly once (`Listing`), then launches zero-copy `Pin` + single
+/// streaming `Request::Import { follow: true }` per unseeded owner (`Following`) and replies once
+/// every holder has caught up to the initially-listed committed blocks (or ended on shortage/error).
 pub(in crate::scheduler) struct Precopy {
     reply: PrecopyReply,
     began: Instant,
-    round: usize,
-    previous: Option<u64>,
-    /// Whether the immediately preceding round deliberately submitted only one owner (`seed_only`)
-    /// to warm session-scoped `imported_sources`, so Round 1 must not treat concurrent predecessor
-    /// growth on the uncopied owners as stagnation convergence.
-    seeded_round_zero: bool,
-    /// Whether any zero-copy `Request::Pin` in the immediately preceding round returned short or
-    /// was refused and evicted stale seeded positions, granting the next round one clean
-    /// `Request::Import` fallback pass without tripping stagnation.
-    fallback_pin_evicted: bool,
-    total: u64,
     phase: Phase,
 }
 
 enum Phase {
-    /// Waiting for `Completion::Owners` to list the predecessor's running owners.
+    /// Waiting for the single `Completion::Owners` listing.
     Listing,
-    /// Waiting for every holder's `Request::Import` in the current round to be answered.
-    Importing { stated: Round, before: u64 },
+    /// Waiting for every `FollowOrigin::Precopy` holder to finish its zero-copy pins and cover
+    /// its initial `precopy_target` (or terminate via `Followed { done: true }` / `Shortage` /
+    /// `Failed` / `Refused`).
+    Following,
 }
 
 impl Scheduler {
-    /// Starts either a full pre-copy (`PrecopyReply::Run`) or a demand-only probe
+    /// Normalizes a lender endpoint relative to this scheduler's own Storage Server TCP endpoint:
+    /// empty strings or endpoints matching `self.policy.config.storage` normalize to `None`
+    /// (same-host pool).
+    pub(super) fn normalized_endpoint(&self, endpoint: Option<&str>) -> Option<String> {
+        endpoint
+            .filter(|ep| !ep.is_empty() && Some(*ep) != self.policy.config.storage.as_deref())
+            .map(ToOwned::to_owned)
+    }
+
+    /// Computes full committed block runs `(class, first, count)` for a prompt of `prompt_tokens`,
+    /// excluding overwritten/recurrent classes and trimming sliding-window classes to the window
+    /// that will still be live at the end of the prompt.
+    fn follow_tables_for_prompt(&self, prompt_tokens: usize) -> Vec<(u8, u32, u32)> {
+        let block = self.arenas.block_size.max(1);
+        let end = u32::try_from(prompt_tokens / block).unwrap_or(u32::MAX);
+        let mut tables = Vec::new();
+        for (context, &class) in self.arenas.contexts.iter().enumerate() {
+            if self.arenas.overwritten.contains(&class) {
+                continue;
+            }
+            let window = self.arenas.windows.get(context).copied().unwrap_or(0);
+            let first = if window == 0 {
+                0
+            } else {
+                u32::try_from(prompt_tokens.saturating_sub(window) / block).unwrap_or(u32::MAX)
+            };
+            if end > first {
+                tables.push((class, first, end - first));
+            }
+        }
+        tables
+    }
+
+    /// Starts a cross-replica streaming KV follow (`Message::Follow`) for a prefill request
+    /// running on another replica.
+    pub(in crate::scheduler) fn start_cross_replica_follow(&mut self, follow: FollowRequest) {
+        let endpoint = self.normalized_endpoint(follow.endpoint.as_deref());
+        let key = (endpoint.clone(), follow.session, follow.owner.0);
+        if self.handoff.abandoned_follows.contains(&key) {
+            return;
+        }
+        if self
+            .handoff
+            .follower_owner_for(endpoint.as_deref(), follow.session, follow.owner.0)
+            .is_some()
+        {
+            return;
+        }
+        // Single-chunk prompts finish in one step and gain nothing from streaming follow.
+        let chunk = self
+            .policy
+            .config
+            .chunked_prefill_size
+            .map(NonZeroUsize::get);
+        if chunk.is_none_or(|c| (follow.prompt_tokens as usize) <= c) {
+            return;
+        }
+        let tables = self.follow_tables_for_prompt(follow.prompt_tokens as usize);
+        if tables.is_empty() {
+            return;
+        }
+        let transport = match self.handoff.transports.first().copied() {
+            Some(t) => t,
+            None if endpoint.is_some() => return,
+            None => TransportCode(0),
+        };
+        let Some(home) = self.holder_home() else {
+            return;
+        };
+        let owner = self.alloc_owner();
+        let group = self.groups[home].id();
+        self.groups[home].held += 1;
+        self.pair.submit(runtime::Request::Attach { owner, group });
+        self.handoff.imports.insert(
+            owner,
+            PendingImport {
+                owner,
+                home,
+                lender: Some((follow.session, follow.owner)),
+                held: BlockRanges::default(),
+                phase: ImportPhase::Following {
+                    origin: FollowOrigin::CrossReplica,
+                    endpoint: endpoint.clone(),
+                    follow_active: true,
+                    pinning_pending: 0,
+                    precopy_target: BlockRanges::default(),
+                    pending_follow: Vec::new(),
+                    created_at: self.clock.now(),
+                },
+            },
+        );
+        self.pair.submit(runtime::Request::Import {
+            owner,
+            tables,
+            lender: runtime::Lender {
+                endpoint,
+                session: follow.session,
+                owner: follow.owner,
+            },
+            follow: true,
+            transport,
+            trace: follow.trace,
+        });
+    }
+
+    /// Starts an intra-engine multi-group streaming KV follow on `dest_home` for a multi-chunk
+    /// prefill request admitted on another group of this scheduler.
+    pub(super) fn start_intra_group_follow(
+        &mut self,
+        from_owner: OwnerId,
+        dest_home: usize,
+        prompt_tokens: usize,
+        trace: u64,
+    ) {
+        if dest_home >= self.groups.len() || self.groups[dest_home].held >= self.slots(dest_home) {
+            return;
+        }
+        let session = self.handoff.session;
+        let key = (None, session, from_owner.0);
+        if self.handoff.abandoned_follows.contains(&key) {
+            return;
+        }
+        if self
+            .handoff
+            .follower_owner_for(None, session, from_owner.0)
+            .is_some()
+        {
+            return;
+        }
+        let tables = self.follow_tables_for_prompt(prompt_tokens);
+        if tables.is_empty() {
+            return;
+        }
+        let transport = self
+            .handoff
+            .transports
+            .first()
+            .copied()
+            .unwrap_or(TransportCode(0));
+        let owner = self.alloc_owner();
+        let group = self.groups[dest_home].id();
+        self.groups[dest_home].held += 1;
+        self.pair.submit(runtime::Request::Attach { owner, group });
+        self.handoff.imports.insert(
+            owner,
+            PendingImport {
+                owner,
+                home: dest_home,
+                lender: Some((session, from_owner)),
+                held: BlockRanges::default(),
+                phase: ImportPhase::Following {
+                    origin: FollowOrigin::IntraGroup,
+                    endpoint: None,
+                    follow_active: true,
+                    pinning_pending: 0,
+                    precopy_target: BlockRanges::default(),
+                    pending_follow: Vec::new(),
+                    created_at: self.clock.now(),
+                },
+            },
+        );
+        self.pair.submit(runtime::Request::Import {
+            owner,
+            tables,
+            lender: runtime::Lender {
+                endpoint: None,
+                session,
+                owner: from_owner,
+            },
+            follow: true,
+            transport,
+            trace,
+        });
+    }
+
+    /// Cancels an active cross-replica streaming follow (`Message::CancelFollow`), detaching its
+    /// holder cleanly and leaving zero holders.
+    pub(in crate::scheduler) fn cancel_cross_replica_follow(
+        &mut self,
+        endpoint: Option<String>,
+        session: u32,
+        lent: OwnerId,
+    ) {
+        let normalized = self.normalized_endpoint(endpoint.as_deref());
+        self.handoff
+            .abandoned_follows
+            .remove(&(normalized.clone(), session, lent.0));
+        if let Some(holder) =
+            self.handoff
+                .follower_owner_for(normalized.as_deref(), session, lent.0)
+        {
+            self.release_holder(holder);
+        }
+    }
+
+    /// Cancels any intra-engine multi-group follower watching `from_owner` (e.g. when the request
+    /// finishes, cancels, or is evicted without migrating).
+    pub(super) fn cancel_intra_group_follow(&mut self, from_owner: OwnerId) {
+        let session = self.handoff.session;
+        let holder = self.handoff.imports.values().find_map(|entry| {
+            matches!(
+                entry.phase,
+                ImportPhase::Following {
+                    origin: FollowOrigin::IntraGroup,
+                    ..
+                }
+            )
+            .then_some(entry)
+            .filter(|entry| entry.lender == Some((session, from_owner)))
+            .map(|entry| entry.owner)
+        });
+        if let Some(owner) = holder {
+            self.release_holder(owner);
+        }
+    }
+
+    /// Abandons a streaming follower on shortage: detaches its holder owner and records its lender
+    /// in `abandoned_follows` (`noFollow = true`) so it is never re-followed and falls back
+    /// cleanly to final `Import`.
+    pub(super) fn abandon_follower(&mut self, owner: OwnerId) {
+        if let Some(entry) = self.handoff.imports.remove(&owner) {
+            if let Some(key) = entry.follow_key() {
+                self.handoff.abandoned_follows.insert(key);
+            }
+            self.exec.detaching.insert(entry.owner, entry.home);
+            self.pair.submit(runtime::Request::Detach {
+                owner: entry.owner,
+                after: Vec::new(),
+            });
+            self.finish_precopy_if_ready();
+            self.admit();
+        }
+    }
+
+    /// Abandons every streaming follower on worker group `home` first when target memory hits
+    /// `Completion::Shortage` so speculative follow holders never starve real serving requests or
+    /// final handoffs. Returns the number of followers abandoned.
+    pub(super) fn abandon_followers_on_group(&mut self, home: usize) -> usize {
+        let victims: Vec<OwnerId> = self
+            .handoff
+            .imports
+            .values()
+            .filter(|entry| entry.home == home && entry.is_following())
+            .map(|entry| entry.owner)
+            .collect();
+        let count = victims.len();
+        for owner in victims {
+            self.abandon_follower(owner);
+        }
+        count
+    }
+
+    /// Releases every active `CrossReplica` and `IntraGroup` follower holder (used on drain,
+    /// fault, or shutdown).
+    pub(in crate::scheduler) fn release_all_followers(&mut self) {
+        let followers: Vec<OwnerId> = self
+            .handoff
+            .imports
+            .values()
+            .filter(|entry| {
+                matches!(
+                    entry.phase,
+                    ImportPhase::Following {
+                        origin: FollowOrigin::CrossReplica | FollowOrigin::IntraGroup,
+                        ..
+                    }
+                )
+            })
+            .map(|entry| entry.owner)
+            .collect();
+        for owner in followers {
+            self.release_holder(owner);
+        }
+        self.handoff.abandoned_follows.clear();
+    }
+
+    /// Starts either a full streaming pre-copy (`PrecopyReply::Run`) or a demand-only probe
     /// (`PrecopyReply::Demand`), cancelling any superseded pre-copy first.
     fn begin_precopy(&mut self, reply: PrecopyReply) {
         self.abort_precopy();
@@ -92,11 +346,6 @@ impl Scheduler {
         self.handoff.precopy = Some(Precopy {
             reply,
             began: now,
-            round: 0,
-            previous: None,
-            seeded_round_zero: false,
-            fallback_pin_evicted: false,
-            total: 0,
             phase: Phase::Listing,
         });
     }
@@ -109,35 +358,32 @@ impl Scheduler {
         self.begin_precopy(PrecopyReply::Demand(reply));
     }
 
-    /// Starts copying the committed blocks of every request the predecessor runs into holder
-    /// owners of this scheduler until convergence, replying on `reply` once the pre-copy ends.
-    /// Driven by the scheduler's loop (`Message::Precopy`) after the target's shadow sandbox
-    /// passes and immediately before the engine reports `Parked`, so the holders reflect the
-    /// requests still running at the switch.
+    /// Starts streaming pre-copy of the predecessor's running requests into holder owners of this
+    /// scheduler, replying on `reply` once the initially-listed committed blocks land.
     pub(in crate::scheduler) fn start_precopy(&mut self, reply: Sender<()>) {
         self.begin_precopy(PrecopyReply::Run(reply));
     }
 
-    /// Detaches any pre-copy holder whose round pin or import is still in flight so an aborted
-    /// pre-copy leaks neither temporary owners nor `groups[home].held` slots.
-    fn release_importing_holders(&mut self) {
-        let in_flight: Vec<OwnerId> = self
+    /// Detaches any pre-copy holder that is still waiting for pins or initial follow blocks so an
+    /// aborted pre-copy leaks neither temporary owners nor `groups[home].held` slots.
+    fn release_waiting_precopy_holders(&mut self) {
+        let waiting: Vec<OwnerId> = self
             .handoff
             .imports
             .values()
-            .filter(|entry| entry.is_precopy_busy())
+            .filter(|entry| entry.is_precopy_waiting())
             .map(|entry| entry.owner)
             .collect();
-        for owner in in_flight {
+        for owner in waiting {
             self.release_holder(owner);
         }
     }
 
     /// Aborts any active pre-copy on cancellation, drain, fault, or shutdown, detaching holders
-    /// whose imports are still in flight.
+    /// that have not yet finished pre-copying.
     pub(in crate::scheduler) fn abort_precopy(&mut self) {
         if let Some(precopy) = self.handoff.precopy.take() {
-            self.release_importing_holders();
+            self.release_waiting_precopy_holders();
             match precopy.reply {
                 PrecopyReply::Run(tx) => {
                     let _ = tx.send(());
@@ -150,8 +396,8 @@ impl Scheduler {
     }
 
     /// The runs of each listed owner's appended classes that its holder does not hold, by the
-    /// listed `(session, owner)`. A holder whose owner the listing no longer names (its request
-    /// ended, or the predecessor lent it) is detached: its copies serve nothing.
+    /// listed `(session, owner)`. A pre-copy holder whose owner the listing no longer names is
+    /// detached.
     fn missing(&mut self, runs: &[OwnerRun]) -> Missing {
         let listed: HashSet<(u32, u64)> = runs
             .iter()
@@ -175,9 +421,6 @@ impl Scheduler {
 
         let mut missing: Missing = BTreeMap::new();
         for &(session, owner, class, at, count) in runs {
-            // An overwritten class's value moves at the switch: its live page is written by
-            // every step, and the checkpoints the admission would map are not read by a request
-            // that imports its state.
             if self.arenas.overwritten.contains(&class) || !self.arenas.contexts.contains(&class) {
                 continue;
             }
@@ -197,10 +440,9 @@ impl Scheduler {
 
     /// Splits `runs` for predecessor `lender` on target `home` into:
     /// - `pin_runs`: maximal contiguous runs `(class, at, keys)` already resident in this target's
-    ///   prefix cache from cross-layout `prefix_seed` (mounted via zero-copy `Request::Pin`, 0 HBM
-    ///   allocation, 0 DMA copy);
-    /// - `import_runs`: maximal contiguous runs `(class, at, count)` not yet seeded (imported via
-    ///   `Request::Import`).
+    ///   prefix cache from cross-layout `prefix_seed` (mounted via zero-copy `Request::Pin`);
+    /// - `import_runs`: maximal contiguous runs `(class, at, count)` not yet seeded (streamed via
+    ///   `Request::Import { follow: true }`).
     fn split_seeded_and_unseeded(
         &self,
         home: usize,
@@ -245,33 +487,19 @@ impl Scheduler {
         (pin_runs, import_runs)
     }
 
-    /// Submits zero-copy `Request::Pin` for seeded shared prefix blocks and `Request::Import` for
-    /// unseeded unique tail blocks per listed owner, attaching a holder on the group with the most
-    /// free slots and skipping any owner's `Import` whose unseeded runs do not fit in remaining
-    /// free arena bytes.
-    ///
-    /// Returns `true` iff this round intentionally stopped after 1 owner (`seed_only`) to populate
-    /// `imported_sources` on unseeded cross-layout pre-copy.
-    fn import_missing(&mut self, missing: Missing) -> bool {
-        let Some(&transport) = self.handoff.transports.first() else {
+    /// Launches zero-copy `Request::Pin` (for seeded prefix blocks) and a single streaming
+    /// `Request::Import { follow: true }` (for unseeded blocks) per listed predecessor owner.
+    fn start_precopy_follows(&mut self, missing: Missing) {
+        if self.handoff.transports.is_empty() {
             tracing::warn!("the Storage Server states no transport: nothing is pre-copied");
-            return false;
-        };
+            return;
+        }
         let mut reserved: HashMap<u32, u64> = HashMap::new();
-        // When `prefix_seed` has NOT already seeded shared prefixes, seed Round 0 with a single
-        // holder when multiple predecessor owners are listed so the pool populates session-scoped
-        // `imported_sources` before Round 1 submits the remaining holders.
-        let seed_only =
-            !self.handoff.has_holders() && missing.len() > 1 && !self.has_seeded_owners();
         let mut ordered: Vec<MissingOwner> = missing.into_iter().collect();
         if ordered.len() > 1 {
-            // Partition starting offsets across sibling multi-DP schedulers sharing `Owners` using
-            // the low-discrepancy bit-reversal (van der Corput) sequence so replicas at indices
-            // `0, 1, 2, 3, ...` start at `0, 1/2, 1/4, 3/4, ...` without knowing sibling count.
             let offset = rotation_offset(self.policy.index as usize, ordered.len());
             ordered.rotate_left(offset);
         }
-        let mut used_seed_only = false;
         for ((session, lent), runs) in ordered {
             let existing = self.handoff.holder_owner_for(session, lent);
             let home = match existing.and_then(|owner| self.handoff.imports.get(&owner)) {
@@ -284,6 +512,8 @@ impl Scheduler {
             let (pin_runs, mut import_runs) =
                 self.split_seeded_and_unseeded(home, (session, lent), &runs);
 
+            let mut follow_runs: Vec<ImportRun> = Vec::new();
+            let mut fits = true;
             if !import_runs.is_empty() {
                 let mut needs: HashMap<u32, u64> = HashMap::new();
                 if let Some(group) = self.groups.get(home) {
@@ -298,7 +528,7 @@ impl Scheduler {
                         }
                     }
                 }
-                let fits = needs.iter().all(|(&arena, &need)| {
+                fits = needs.iter().all(|(&arena, &need)| {
                     let (held, capacity) = self.allocator.usage(arena);
                     let in_round = reserved.get(&arena).copied().unwrap_or(0);
                     need <= capacity.saturating_sub(held).saturating_sub(in_round)
@@ -311,9 +541,37 @@ impl Scheduler {
                     import_runs.clear();
                 }
             }
+            if fits {
+                // Build open-ended follow ranges covering every initially unseeded run plus any
+                // future commits past each class's listed frontier (`class_end..u32::MAX`) so the
+                // single `Request::Import { follow: true }` stays open until `Lend` while
+                // `precopy_target` stays bounded to the initially listed runs.
+                let mut follow_ranges = BlockRanges::default();
+                for &(class, at, count) in &import_runs {
+                    follow_ranges.insert_range(class, at, count);
+                }
+                let mut class_ends: BTreeMap<u8, u32> = BTreeMap::new();
+                for &(class, at, count) in &runs {
+                    let end = at.saturating_add(count);
+                    class_ends
+                        .entry(class)
+                        .and_modify(|cur| *cur = (*cur).max(end))
+                        .or_insert(end);
+                }
+                for (class, class_end) in class_ends {
+                    if class_end < u32::MAX {
+                        follow_ranges.insert_range(class, class_end, u32::MAX - class_end);
+                    }
+                }
+                follow_runs = follow_ranges.runs().collect();
+            }
 
-            if pin_runs.is_empty() && import_runs.is_empty() {
+            if pin_runs.is_empty() && follow_runs.is_empty() {
                 continue;
+            }
+            let mut target_ranges = BlockRanges::default();
+            for &(class, at, count) in &import_runs {
+                target_ranges.insert_range(class, at, count);
             }
             let owner = match existing {
                 Some(owner) => owner,
@@ -329,9 +587,14 @@ impl Scheduler {
                             home,
                             lender: Some((session, OwnerId(lent))),
                             held: BlockRanges::default(),
-                            phase: ImportPhase::Precopy {
-                                importing: Vec::new(),
+                            phase: ImportPhase::Following {
+                                origin: FollowOrigin::Precopy,
+                                endpoint: None,
+                                follow_active: false,
                                 pinning_pending: 0,
+                                precopy_target: BlockRanges::default(),
+                                pending_follow: Vec::new(),
+                                created_at: self.clock.now(),
                             },
                         },
                     );
@@ -353,39 +616,25 @@ impl Scheduler {
                 }
             }
             if let Some(entry) = self.handoff.imports.get_mut(&owner)
-                && let ImportPhase::Precopy {
-                    importing,
+                && let ImportPhase::Following {
                     pinning_pending,
+                    precopy_target,
+                    pending_follow,
+                    ..
                 } = &mut entry.phase
             {
                 *pinning_pending += pin_chunks;
-                if !import_runs.is_empty() {
-                    importing.clone_from(&import_runs);
-                }
+                precopy_target.merge_from(&target_ranges);
+                pending_follow.extend(follow_runs);
             }
-            if !import_runs.is_empty() {
-                self.pair.submit(runtime::Request::Import {
-                    owner,
-                    tables: import_runs,
-                    lender: runtime::Lender {
-                        endpoint: None,
-                        session,
-                        owner: OwnerId(lent),
-                    },
-                    push: false,
-                    transport,
-                    trace: 0,
-                });
-            }
-            if seed_only {
-                used_seed_only = true;
-                break;
-            }
+            // Launches immediately when `pin_chunks == 0`; when zero-copy pins are in flight,
+            // waits one pool turn so any short-pinned tail coalesces into the single open follow
+            // without racing or deadlocking `Message::Precopy`.
+            self.launch_pending_follow(owner);
         }
-        used_seed_only
     }
 
-    /// The bytes every holder holds, in this session's representation.
+    /// The bytes every pre-copy holder holds, in this session's representation.
     fn held_bytes(&self) -> u64 {
         self.handoff
             .imports
@@ -397,15 +646,15 @@ impl Scheduler {
     }
 
     /// The group a new holder is attached to: the one with the most slots free, if any is.
-    fn holder_home(&self) -> Option<usize> {
+    pub(super) fn holder_home(&self) -> Option<usize> {
         (0..self.groups.len())
             .filter(|&index| self.groups[index].held < self.slots(index))
             .max_by_key(|&index| self.slots(index) - self.groups[index].held)
     }
 
-    /// Detaches the pre-copy holder `owner`: its group takes another owner once the pool answers
-    /// the detach.
-    fn release_holder(&mut self, owner: OwnerId) {
+    /// Detaches follower/pre-copy holder `owner`: its group takes another owner once the pool
+    /// answers the detach.
+    pub(super) fn release_holder(&mut self, owner: OwnerId) {
         if let Some(entry) = self.handoff.imports.remove(&owner) {
             self.exec.detaching.insert(entry.owner, entry.home);
             self.pair.submit(runtime::Request::Detach {
@@ -415,38 +664,57 @@ impl Scheduler {
         }
     }
 
-    /// Detaches every holder no continuation took once a drain's lend has stood its span since
-    /// the scheduler resumed ([`Scheduler::holders_until`]): every continuation of the
-    /// predecessor's drain that can still import has arrived by then, and a holder left copied a
-    /// request that finished before the drain.
+    /// Detaches stale holders:
+    /// - pre-copy holders no continuation took once `holders_until` passes;
+    /// - `CrossReplica` / `IntraGroup` followers older than the lease TTL (guarding against a
+    ///   lost cancel notification).
     pub(in crate::scheduler) fn release_stale_holders(&mut self) {
-        let Some(until) = self.handoff.holders_until else {
-            return;
-        };
-        if self.clock.now() < until {
-            return;
+        let now = self.clock.now();
+        if let Some(until) = self.handoff.holders_until
+            && now >= until
+        {
+            self.handoff.holders_until = None;
+            let holders: Vec<OwnerId> = self
+                .handoff
+                .imports
+                .values()
+                .filter(|entry| entry.is_precopy())
+                .map(|entry| entry.owner)
+                .collect();
+            if !holders.is_empty() {
+                tracing::info!(
+                    holders = holders.len(),
+                    "the pre-copy's holders no continuation took are given back"
+                );
+            }
+            for owner in holders {
+                self.release_holder(owner);
+            }
         }
-        self.handoff.holders_until = None;
-        let holders: Vec<OwnerId> = self
+        let ttl = self.policy.config.lease.unwrap_or(DEFAULT_FOLLOWER_TTL);
+        let stale_followers: Vec<OwnerId> = self
             .handoff
             .imports
             .values()
-            .filter(|entry| entry.is_precopy())
+            .filter(|entry| {
+                matches!(
+                    entry.phase,
+                    ImportPhase::Following {
+                        origin: FollowOrigin::CrossReplica | FollowOrigin::IntraGroup,
+                        created_at,
+                        ..
+                    } if now.saturating_duration_since(created_at) >= ttl
+                )
+            })
             .map(|entry| entry.owner)
             .collect();
-        if !holders.is_empty() {
-            tracing::info!(
-                holders = holders.len(),
-                "the pre-copy's holders no continuation took are given back"
-            );
-        }
-        for owner in holders {
+        for owner in stale_followers {
             self.release_holder(owner);
         }
     }
 
-    /// The pool's answer to an `Owners` listing: computes what each running owner lacks and
-    /// submits the round's holder imports, or ends the pre-copy once converged or refused.
+    /// The pool's answer to the single `Owners` listing: computes demand or launches streaming
+    /// follow holders once without any polling loop.
     pub(super) fn owners_answered(&mut self, completion: Completion) {
         let Some(mut precopy) = self.handoff.precopy.take() else {
             return;
@@ -458,7 +726,6 @@ impl Scheduler {
                     ?other,
                     "the buffer pool refused the listing of running owners"
                 );
-                tracing::warn!("the buffer pool listed no running owners: the pre-copy ends");
                 match precopy.reply {
                     PrecopyReply::Run(tx) => {
                         let _ = tx.send(());
@@ -473,11 +740,6 @@ impl Scheduler {
 
         let missing = self.missing(&runs);
         if let PrecopyReply::Demand(tx) = precopy.reply {
-            // Sum exact raw UNSEEDED bytes per primary device region across all listed predecessor
-            // owners (deducting every shared prefix block already seeded into this target's prefix
-            // cache). `epoch::ready_promotion` partitions this session-wide raw total across
-            // sibling target schedulers and subtracts available capacity so multi-DP replicas do
-            // not 4x over-grow.
             let mut needed_by_region: BTreeMap<u8, u64> = BTreeMap::new();
             if let Some(group) = self.groups.first() {
                 for (&lender, runs) in &missing {
@@ -508,75 +770,86 @@ impl Scheduler {
             let _ = tx.send(needed);
             return;
         }
-        let now = self.clock.now();
-        let elapsed_ms = now.saturating_duration_since(precopy.began).as_millis() as u64;
-        let mut stated = Round::default();
-        for runs in missing.values() {
-            for &(class, _, count) in runs {
-                stated.residue_blocks += u64::from(count);
-                stated.residue_bytes += u64::from(count) * self.class_block_bytes(class);
-            }
-        }
-        // The residue no longer shrinks: the predecessor commits as fast as the copies run, and
-        // the switch's imports move what is left. Skip stagnation detection immediately after a
-        // deliberate 1-owner `seed_only` Round 0 (so concurrent growth on uncopied owners does not
-        // abort Round 1) or immediately after a stale zero-copy `Pin` fell back to `Import`.
-        let skip_stagnation = precopy.seeded_round_zero || precopy.fallback_pin_evicted;
-        precopy.fallback_pin_evicted = false;
-        let stagnated = !skip_stagnation
-            && precopy
-                .previous
-                .is_some_and(|previous| stated.residue_blocks >= previous);
-        let converged = stated.residue_blocks == 0 || stagnated;
-        if converged {
+        if missing.is_empty() {
             self.clear_seeded_owners();
+            let elapsed_ms = self
+                .clock
+                .now()
+                .saturating_duration_since(precopy.began)
+                .as_millis() as u64;
             tracing::info!(
-                round = precopy.round,
-                residue_blocks = stated.residue_blocks,
-                residue_bytes = stated.residue_bytes,
-                copied_bytes = precopy.total,
+                copied_bytes = self.held_bytes(),
                 elapsed_ms,
-                "the pre-copy ends: what is left moves at the switch"
+                "streaming pre-copy ready: zero missing blocks"
             );
             if let PrecopyReply::Run(tx) = precopy.reply {
                 let _ = tx.send(());
             }
             return;
         }
-        precopy.previous = Some(stated.residue_blocks);
 
-        // What the round copied is what its holders hold after its pins/imports were answered more
-        // than before: an import the pool answers without its pages copies nothing.
-        let before = self.held_bytes();
-        precopy.seeded_round_zero = self.import_missing(missing);
-        if self
-            .handoff
-            .imports
-            .values()
-            .all(|entry| !entry.is_precopy_busy())
-        {
-            self.clear_seeded_owners();
-            tracing::info!(
-                round = precopy.round,
-                residue_blocks = stated.residue_blocks,
-                residue_bytes = stated.residue_bytes,
-                copied_bytes = precopy.total,
-                elapsed_ms,
-                "the pre-copy ends: what is left moves at the switch"
-            );
-            if let PrecopyReply::Run(tx) = precopy.reply {
-                let _ = tx.send(());
+        self.start_precopy_follows(missing);
+        precopy.phase = Phase::Following;
+        self.handoff.precopy = Some(precopy);
+        self.finish_precopy_if_ready();
+    }
+
+    /// Launches the single coalesced `Request::Import { follow: true }` queued in `pending_follow`
+    /// on `owner` once all pending zero-copy pins have settled and no earlier follow is active.
+    fn launch_pending_follow(&mut self, owner: OwnerId) {
+        let Some(&transport) = self.handoff.transports.first() else {
+            if let Some(entry) = self.handoff.imports.get_mut(&owner)
+                && let ImportPhase::Following { pending_follow, .. } = &mut entry.phase
+            {
+                pending_follow.clear();
             }
             return;
+        };
+        let to_launch = self.handoff.imports.get_mut(&owner).and_then(|entry| {
+            let (session, lent) = entry.lender?;
+            let ImportPhase::Following {
+                follow_active,
+                pinning_pending,
+                pending_follow,
+                ..
+            } = &mut entry.phase
+            else {
+                return None;
+            };
+            if *follow_active || *pinning_pending > 0 || pending_follow.is_empty() {
+                return None;
+            }
+            let mut coalesced = BlockRanges::default();
+            for (class, at, count) in pending_follow.drain(..) {
+                coalesced.insert_range(class, at, count);
+            }
+            let tables: Vec<(u8, u32, u32)> = coalesced.runs().collect();
+            if tables.is_empty() {
+                return None;
+            }
+            *follow_active = true;
+            Some((session, lent, tables))
+        });
+        if let Some((session, lent, tables)) = to_launch {
+            self.pair.submit(runtime::Request::Import {
+                owner,
+                tables,
+                lender: runtime::Lender {
+                    endpoint: None,
+                    session,
+                    owner: lent,
+                },
+                follow: true,
+                transport,
+                trace: 0,
+            });
         }
-        precopy.phase = Phase::Importing { stated, before };
-        self.handoff.precopy = Some(precopy);
     }
 
     /// Intercepts `Completion::Pinned` (or refusal) for a pre-copy holder's zero-copy seeded
-    /// prefix pins before `Scheduler::responded`. Any unpinned tail is removed from the passive
-    /// seeded-owner index so the next round imports it cleanly via `Request::Import`. Returns
-    /// `true` if consumed.
+    /// prefix pins before `Scheduler::responded`. Any unpinned tail is evicted from the passive
+    /// seeded-owner index and coalesced into the single `Request::Import { follow: true }` once
+    /// all pins settle, without re-polling `Request::Owners`. Returns `true` if consumed.
     pub(in crate::scheduler) fn handle_holder_pin_completion(
         &mut self,
         request: Option<&runtime::Request>,
@@ -595,8 +868,11 @@ impl Scheduler {
         let Some(entry) = self.handoff.imports.get_mut(owner) else {
             return false;
         };
-        let ImportPhase::Precopy {
-            pinning_pending, ..
+        let ImportPhase::Following {
+            pinning_pending,
+            precopy_target,
+            pending_follow,
+            ..
         } = &mut entry.phase
         else {
             return false;
@@ -619,97 +895,132 @@ impl Scheduler {
                 class,
                 at,
                 ?completion,
-                "a pre-copy zero-copy prefix pin was not answered with pages: remaining blocks will import"
+                "a pre-copy zero-copy prefix pin was not answered with pages: remaining blocks will follow"
             );
             0
         };
-        if pinned < requested
-            && let Some(lender) = lender
-        {
+        if pinned < requested {
             let missing_start = at.saturating_add(pinned);
             let missing_count = requested - pinned;
-            if self.evict_seeded_positions(home, lender, *class, missing_start, missing_count)
-                && let Some(precopy) = self.handoff.precopy.as_mut()
-            {
-                precopy.fallback_pin_evicted = true;
+            precopy_target.insert_range(*class, missing_start, missing_count);
+            pending_follow.push((*class, missing_start, missing_count));
+            if let Some(lender) = lender {
+                let _ =
+                    self.evict_seeded_positions(home, lender, *class, missing_start, missing_count);
             }
         }
-        self.advance_precopy_round_if_done();
+        self.launch_pending_follow(*owner);
+        self.finish_precopy_if_ready();
         true
     }
 
-    /// The pool's answer to a holder's import: `Imported` adds the imported positions to what the
-    /// holder holds; any other answer leaves them to the switch. Once every pin and import of the
-    /// active pre-copy round is answered, starts the next listing round to check convergence.
-    pub(super) fn holder_imported(&mut self, owner: OwnerId, completion: &Completion) {
-        let Some(entry) = self.handoff.imports.get_mut(&owner) else {
-            return;
-        };
-        let ImportPhase::Precopy { importing, .. } = &mut entry.phase else {
-            return;
-        };
-        let runs = std::mem::take(importing);
-        if matches!(completion, Completion::Imported { .. }) {
-            for (class, at, count) in runs {
-                entry.held.insert_range(class, at, count);
+    /// Handles `Completion::Followed` / `Shortage` / `Failed` / `Refused` for any streaming
+    /// follower holder (`CrossReplica`, `IntraGroup`, or `Precopy`).
+    pub(super) fn holder_followed(&mut self, owner: OwnerId, completion: &Completion) {
+        match completion {
+            Completion::Followed { blocks, done, .. } => {
+                let Some(entry) = self.handoff.imports.get_mut(&owner) else {
+                    return;
+                };
+                let ImportPhase::Following { follow_active, .. } = &mut entry.phase else {
+                    return;
+                };
+                for &(class, pos) in blocks {
+                    entry.held.insert_range(class, pos, 1);
+                }
+                if *done {
+                    *follow_active = false;
+                }
+                if *done {
+                    self.launch_pending_follow(owner);
+                }
+                self.finish_precopy_if_ready();
+                if *done {
+                    self.admit();
+                }
             }
-        } else {
-            tracing::warn!(
-                owner = owner.0,
-                ?completion,
-                "a pre-copy import was not answered with its pages: they move at the switch"
-            );
+            Completion::Shortage { .. } => {
+                self.abandon_follower(owner);
+            }
+            Completion::Failed | Completion::Refused { .. } => {
+                let drop_empty = self.handoff.imports.get_mut(&owner).is_some_and(|entry| {
+                    if let ImportPhase::Following {
+                        follow_active,
+                        pending_follow,
+                        ..
+                    } = &mut entry.phase
+                    {
+                        *follow_active = false;
+                        pending_follow.clear();
+                    }
+                    entry.held.is_empty()
+                });
+                if drop_empty {
+                    self.release_holder(owner);
+                }
+                self.finish_precopy_if_ready();
+                self.admit();
+            }
+            _ => {}
         }
-        self.advance_precopy_round_if_done();
     }
 
-    /// Advances an active pre-copy round to the next `Request::Owners` listing once every holder
-    /// finishes both its zero-copy pins and its unseeded imports.
-    fn advance_precopy_round_if_done(&mut self) {
-        let round_done = matches!(
-            self.handoff.precopy.as_ref().map(|precopy| &precopy.phase),
-            Some(Phase::Importing { .. })
+    /// Completes `Message::Precopy` as soon as every `FollowOrigin::Precopy` holder has finished
+    /// its zero-copy pins, drained any short-pin fallback, and covered its initial
+    /// `precopy_target` (or its follow terminated).
+    fn finish_precopy_if_ready(&mut self) {
+        let ready = matches!(
+            self.handoff.precopy.as_ref().map(|p| &p.phase),
+            Some(Phase::Following)
         ) && self
             .handoff
             .imports
             .values()
-            .all(|entry| !entry.is_precopy_busy());
-        if !round_done {
+            .all(|entry| !entry.is_precopy_waiting());
+        if !ready {
             return;
         }
-        let Some(mut precopy) = self.handoff.precopy.take() else {
+        let Some(precopy) = self.handoff.precopy.take() else {
             return;
         };
-        let Phase::Importing { mut stated, before } = precopy.phase else {
-            return;
-        };
-        let now = self.clock.now();
-        let elapsed_ms = now.saturating_duration_since(precopy.began).as_millis() as u64;
-        stated.copied_bytes = self.held_bytes().saturating_sub(before);
-        precopy.total += stated.copied_bytes;
+        self.clear_seeded_owners();
+        let elapsed_ms = self
+            .clock
+            .now()
+            .saturating_duration_since(precopy.began)
+            .as_millis() as u64;
         tracing::info!(
-            round = precopy.round,
-            residue_blocks = stated.residue_blocks,
-            residue_bytes = stated.residue_bytes,
-            copied_bytes = stated.copied_bytes,
+            copied_bytes = self.held_bytes(),
             elapsed_ms,
-            "a pre-copy round"
+            "streaming pre-copy caught up: ready for switch"
         );
-        precopy.round += 1;
-        self.pair.submit(runtime::Request::Owners);
-        precopy.phase = Phase::Listing;
-        self.handoff.precopy = Some(precopy);
+        if let PrecopyReply::Run(tx) = precopy.reply {
+            let _ = tx.send(());
+        }
     }
 
-    /// The holder of the owner `lend` names, taken for the continuation that arrives with that
-    /// lend: its owner becomes the request's, attached to its group, and the positions it holds
-    /// are kept aside for the request's import ([`Scheduler::import`]), which names only the
-    /// others. `None` when no holder holds that owner's blocks.
+    /// Whether a follower holder for `lend` exists and still has an open `follow: true` import in
+    /// flight on the pool (awaiting `Completion::Followed { done: true }`).
+    pub(super) fn has_active_follow_for(&self, lend: &proto::request::Lend) -> bool {
+        let endpoint = self.normalized_endpoint(lend.endpoint.as_deref());
+        self.handoff
+            .follower_owner_for(endpoint.as_deref(), lend.session, lend.owner)
+            .and_then(|owner| self.handoff.imports.get(&owner))
+            .is_some_and(PendingImport::is_follow_active)
+    }
+
+    /// Takes the follower holder matching `lend` (same-host or cross-host) for an arriving
+    /// continuation: its owner becomes the request's, already attached to its group, and the
+    /// positions it holds are kept aside for the final import ([`Scheduler::import`]), which names
+    /// only the unfollowed tail.
     pub(super) fn adopt(&mut self, lend: &proto::request::Lend) -> Option<PendingImport> {
-        if !self.lent_here(lend) {
-            return None;
-        }
-        let owner = self.handoff.holder_owner_for(lend.session, lend.owner)?;
+        let endpoint = self.normalized_endpoint(lend.endpoint.as_deref());
+        self.handoff
+            .abandoned_follows
+            .remove(&(endpoint.clone(), lend.session, lend.owner));
+        let owner =
+            self.handoff
+                .follower_owner_for(endpoint.as_deref(), lend.session, lend.owner)?;
         self.handoff.imports.remove(&owner)
     }
 

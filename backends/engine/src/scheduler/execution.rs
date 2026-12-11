@@ -13,8 +13,20 @@ use super::serving;
 
 /// Mask of the low 48 sequence bits carried inside every scheduler-allocated [`OwnerId`].
 const OWNER_SEQ_MASK: u64 = (1u64 << 48) - 1;
+/// Bit 47 distinguishes deterministic initial request owners ([`request_initial_owner`]) from
+/// sequential [`ExecutionState::alloc_owner`] allocations (which keep bit 47 clear).
+const OWNER_REQUEST_BIT: u64 = 1u64 << 47;
+/// Mask of the low 47 sequence bits shared by both namespaces.
+const OWNER_SEQ_LIMIT: u64 = OWNER_REQUEST_BIT - 1;
 /// Mask of the low 40 sequence bits carried inside every scheduler-allocated [`BatchId`].
 const BATCH_SEQ_MASK: u64 = (1u64 << 40) - 1;
+
+/// Deterministic initial [`OwnerId`] for an incoming prefill request `engine_request` admitted on
+/// `scheduler` without adopting a pre-existing holder, so `Accepted` can report the lender owner
+/// immediately without waiting for admission to run on the scheduler thread.
+pub(crate) const fn request_initial_owner(scheduler: u64, engine_request: RequestId) -> OwnerId {
+    OwnerId((scheduler << 48) | OWNER_REQUEST_BIT | (engine_request.0 & OWNER_SEQ_LIMIT))
+}
 
 /// A group's launched step: the machine's token, the outcome of each row as its part's output
 /// returns, and the parts still running.
@@ -179,7 +191,7 @@ impl ExecutionState {
     pub(super) fn alloc_owner(&mut self) -> OwnerId {
         let owner = OwnerId(self.next_owner);
         assert!(
-            (self.next_owner & OWNER_SEQ_MASK) < OWNER_SEQ_MASK,
+            (self.next_owner & OWNER_SEQ_MASK) < OWNER_SEQ_LIMIT,
             "scheduler owner ID sequence exhausted"
         );
         self.next_owner += 1;

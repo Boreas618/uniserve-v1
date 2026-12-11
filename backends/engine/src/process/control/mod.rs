@@ -750,6 +750,10 @@ impl EpochLoop {
                 Some(wire::to_engine::Kind::Engine(command)) => {
                     self.engine_command(front, command);
                 }
+                Some(wire::to_engine::Kind::Follow(follow)) => self.follow_request(follow),
+                Some(wire::to_engine::Kind::CancelFollow(cancel)) => {
+                    self.cancel_follow_request(cancel);
+                }
                 // A condition's parts are the front's reader's, which hands the medium on with
                 // the `Submit` that follows them.
                 Some(wire::to_engine::Kind::ConditionPart(_)) | None => {}
@@ -1653,6 +1657,8 @@ mod tests {
                 max_running_requests: config.scheduler.max_batch.get(),
                 served: Arc::new(crate::batch::Generations::new(0, 0)),
                 numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                session: 0,
+                storage_endpoint: None,
             },
             execution: ExecutionPlane {
                 workers: Vec::new(),

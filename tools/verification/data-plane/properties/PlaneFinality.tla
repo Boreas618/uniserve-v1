@@ -13,9 +13,9 @@
 EXTENDS PlaneSafety
 
 Steps(q) ==
-    \/ Compute(q) \/ Reserve(q) \/ Choose(q) \/ Decode(q) \/ Finish(q) \/ Release(q)
-    \/ \E i \in ItemsOf(q) : StartPush(q, i) \/ StartRead(q, i) \/ StartGet(q, i) \/ Recompute(q, i)
-    \/ \E t \in xfers : t.q = q /\ (FinishPush(t) \/ Ack(t) \/ FinishGet(t) \/ \E j \in Ranks : Span(t, j))
+    \/ Compute(q) \/ Abandon(q) \/ Reserve(q) \/ Choose(q) \/ Decode(q) \/ Finish(q) \/ Release(q)
+    \/ \E i \in ItemsOf(q) : StartRead(q, i) \/ StartGet(q, i) \/ Recompute(q, i)
+    \/ \E t \in xfers : t.q = q /\ (Ack(t) \/ FinishGet(t) \/ \E j \in Ranks : Span(t, j))
     \/ \E f \in Frames : Expire(q, f)
 
 (* Moves in flight end, so the pages they hold are given back.              *)

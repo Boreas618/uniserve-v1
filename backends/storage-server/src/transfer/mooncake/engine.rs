@@ -257,17 +257,6 @@ impl Engine {
         self.post(segment, spans, capi::OPCODE_READ)
     }
 
-    /// Posts one WRITE of every span's local range into its remote range: [`Engine::read`] the
-    /// other way, which a handoff's push takes. The caller keeps every source unchanged until
-    /// the batch ended, and the other process reads no destination before then.
-    ///
-    /// # Errors
-    ///
-    /// As [`Engine::read`].
-    pub(crate) fn write(&self, segment: SegmentId, spans: &[CopyDesc]) -> Result<Batch> {
-        self.post(segment, spans, capi::OPCODE_WRITE)
-    }
-
     fn post(&self, segment: SegmentId, spans: &[CopyDesc], opcode: c_int) -> Result<Batch> {
         if spans.is_empty() || spans.iter().any(|span| span.len == 0) {
             return Err(Error::TransferEngineArgument(

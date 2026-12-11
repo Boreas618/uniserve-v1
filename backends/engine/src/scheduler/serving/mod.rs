@@ -1437,6 +1437,9 @@ impl Scheduler {
         // Committing stages).
         let (dropped_handoff, dropped_transfer) =
             self.cleanup_request_import(id, entry.owner.map(|(owner, _)| owner));
+        if let Some((owner, _)) = entry.owner {
+            self.cancel_intra_group_follow(owner);
+        }
         // An owner a lend took is the lend's: the pool releases it once its importer returns
         // it or its lease passes.
         match entry.owner {
@@ -1651,6 +1654,9 @@ impl Scheduler {
                     let (_, top) = grow.positions();
                     let index = grow.group() as usize;
                     let id = RequestId(grow.request());
+                    // Abandon speculative streaming followers on this group first so follow
+                    // holders never starve active serving requests.
+                    self.abandon_followers_on_group(index);
                     self.take(grow.short());
                     self.perform();
                     self.relieve(id, index, top, credited, "shortage");
@@ -1874,8 +1880,8 @@ impl Scheduler {
             // table.
             (runtime::Request::Import { owner, tables, .. }, completion) => {
                 match self.handoff.imports.get(owner).map(|entry| &entry.phase) {
-                    Some(ImportPhase::Precopy { importing, .. }) if !importing.is_empty() => {
-                        self.holder_imported(*owner, &completion);
+                    Some(ImportPhase::Following { .. }) => {
+                        self.holder_followed(*owner, &completion);
                     }
                     Some(ImportPhase::Handoff { .. }) => match completion {
                         Completion::Imported { .. } => {
@@ -1931,12 +1937,7 @@ impl Scheduler {
                         }
                         _ => {}
                     },
-                    Some(
-                        ImportPhase::Precopy { .. }
-                        | ImportPhase::Seed { .. }
-                        | ImportPhase::Adopting { .. },
-                    )
-                    | None => {
+                    Some(ImportPhase::Seed { .. } | ImportPhase::Adopting { .. }) | None => {
                         if matches!(completion, Completion::Refused { .. }) {
                             tracing::warn!(
                                 ?request,

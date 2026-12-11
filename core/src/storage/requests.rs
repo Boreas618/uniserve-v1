@@ -59,7 +59,7 @@ pub(super) enum DecodedRequest {
         endpoint: Option<Vec<u8>>,
         session: u32,
         lender_owner: OwnerId,
-        push: bool,
+        follow: bool,
         transport: TransportCode,
         trace: u64,
     },
@@ -89,7 +89,7 @@ impl DecodedRequest {
                 endpoint,
                 session,
                 lender_owner,
-                push,
+                follow,
                 transport,
                 trace,
             } => {
@@ -104,7 +104,7 @@ impl DecodedRequest {
                     + spec_encode_opt_bytes(ep)
                     + spec_u32_to_le_bytes(session)
                     + spec_u64_to_le_bytes(lender_owner.0)
-                    + seq![if push { 1u8 } else { 0u8 }]
+                    + seq![if follow { 1u8 } else { 0u8 }]
                     + seq![transport.0]
                     + spec_u64_to_le_bytes(trace)
             }
@@ -251,7 +251,7 @@ impl Request {
             owner,
             tables,
             lender,
-            push,
+            follow,
             transport,
             trace,
         } = self
@@ -299,13 +299,13 @@ impl Request {
                 lemma_seq_append(base, hdr + b4, spec_u64_to_le_bytes(lender.owner.0));
                 lemma_seq_append(hdr, b4, spec_u64_to_le_bytes(lender.owner.0));
             }
-            let push_b = if *push { 1u8 } else { 0u8 };
-            let ghost b6 = b5 + seq![push_b];
-            record.push(push_b);
+            let follow_b = if *follow { 1u8 } else { 0u8 };
+            let ghost b6 = b5 + seq![follow_b];
+            record.push(follow_b);
             proof {
-                assert(record@ == (base + (hdr + b5)) + seq![push_b]);
-                lemma_seq_append(base, hdr + b5, seq![push_b]);
-                lemma_seq_append(hdr, b5, seq![push_b]);
+                assert(record@ == (base + (hdr + b5)) + seq![follow_b]);
+                lemma_seq_append(base, hdr + b5, seq![follow_b]);
+                lemma_seq_append(hdr, b5, seq![follow_b]);
             }
             assert!(transport.0 <= MAX_TRANSPORT_CODE, "transport code out of range");
             let ghost b7 = b6 + seq![transport.0];
@@ -1014,11 +1014,11 @@ impl Request {
         proof {
             lemma_seq_step(b4, spec_u64_to_le_bytes(lender_owner.0), r5, r4);
         }
-        let push = reader.flag()?;
+        let follow = reader.flag()?;
         let ghost r6 = reader.rem();
-        let ghost b6 = b5 + seq![if push { 1u8 } else { 0u8 }];
+        let ghost b6 = b5 + seq![if follow { 1u8 } else { 0u8 }];
         proof {
-            lemma_seq_step(b5, seq![if push { 1u8 } else { 0u8 }], r6, r5);
+            lemma_seq_step(b5, seq![if follow { 1u8 } else { 0u8 }], r6, r5);
         }
         let code = reader.byte()?;
         if code > MAX_TRANSPORT_CODE {
@@ -1038,7 +1038,7 @@ impl Request {
             endpoint,
             session,
             lender_owner,
-            push,
+            follow,
             transport: TransportCode(code),
             trace,
         };
@@ -1408,7 +1408,7 @@ impl Request {
             return Err(wire_err_u8(
                 "request variant ",
                 tag,
-                " is of no version this build speaks (16 to 20)",
+                " is of no version this build speaks (21)",
             ));
         };
         reader.end()?;

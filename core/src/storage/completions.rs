@@ -749,6 +749,32 @@ impl Completion {
                 record.push(31);
                 push_blocks(record, blocks.as_slice());
             }
+            Self::Followed {.. } => self.encode_followed(id, record),
+        }
+    }
+
+    /// Appends the record of a `Followed`: its landed `(class, position)` blocks, its pages, then
+    /// whether the follow ended.
+    pub(super) fn encode_followed(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            spec_completion_wire_valid(*self),
+            matches!(*self, Self::Followed {.. }),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
+    {
+        if let Self::Followed { blocks, pages, done } = self {
+            push_u64_le(record, id.0);
+            let ghost base = record@;
+            record.push(33);
+            push_reaches(record, blocks.as_slice());
+            push_pages(record, pages.as_slice());
+            record.push(if *done { 1 } else { 0 });
+            proof {
+                assert(record@ =~= base + seq![33u8]
+                    + spec_encode_reaches(blocks@)
+                    + spec_encode_pages(pages@)
+                    + seq![if *done { 1u8 } else { 0u8 }]);
+            }
         }
     }
 
@@ -1319,6 +1345,52 @@ impl Completion {
         Ok(comp)
     }
 
+    /// Decodes a `Followed` (variant 33) after the record's identity and tag: its landed pages,
+    /// then whether the follow ended.
+    pub(super) fn decode_followed(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_completion_wire_valid(comp)
+                    && spec_u64_to_le_bytes(id.0) + seq![33u8] + old(reader).rem()
+                        =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost b0 = seq![33u8];
+        let ghost r0 = reader.rem();
+        let blocks = reader.reaches()?;
+        let ghost r1 = reader.rem();
+        let ghost b1 = b0 + spec_encode_reaches(blocks@);
+        proof {
+            lemma_seq_step(b0, spec_encode_reaches(blocks@), r1, r0);
+        }
+        let pages = reader.pages()?;
+        let ghost r2 = reader.rem();
+        let ghost b2 = b1 + spec_encode_pages(pages@);
+        proof {
+            lemma_seq_step(b1, spec_encode_pages(pages@), r2, r1);
+        }
+        let done = reader.flag()?;
+        let ghost r3 = reader.rem();
+        let ghost b3 = b2 + seq![if done { 1u8 } else { 0u8 }];
+        let comp = Self::Followed { blocks, pages, done };
+        proof {
+            lemma_seq_step(b2, seq![if done { 1u8 } else { 0u8 }], r3, r2);
+            assert(b0 + r0 == b3 + r3);
+            assert(spec_encode_completion(id, comp) == spec_u64_to_le_bytes(id.0) + b3);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b3, r3, b3 + r3);
+        }
+        Ok(comp)
+    }
+
     /// Reads a completion and the number of the request it responds to from a wire record.
     ///
     /// # Errors
@@ -1367,11 +1439,13 @@ impl Completion {
             Self::Taken { blocks }
         } else if tag == 32 {
             Self::decode_upcall_arena(Ghost(id), &mut reader)?
+        } else if tag == 33 {
+            Self::decode_followed(Ghost(id), &mut reader)?
         } else {
             return Err(wire_err_u8(
                 "completion variant ",
                 tag,
-                " is of no version this build speaks (16 to 20)",
+                " is of no version this build speaks (21)",
             ));
         };
         reader.end()?;

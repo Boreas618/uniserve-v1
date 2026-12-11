@@ -108,8 +108,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use storage::ServerSettings;
 use storage::protocol::{
-    BufferPoolListing, ErrorKind, Holding, Key, PageShape, Response, RetainedWeights, Segment,
-    Span, UnitLayout, UnitRun,
+    BufferPoolListing, ErrorKind, Event, Holding, Key, PageShape, Priority, Response,
+    RetainedWeights, Segment, Span, UnitLayout, UnitRun,
 };
 use storage::runtime::{Medium, Open, RequestId};
 
@@ -223,6 +223,7 @@ pub(super) enum Dispatch {
     Transfer {
         session: Session,
         number: u64,
+        priority: Priority,
         local: Option<Vec<Span>>,
         remote: RemoteTransfers,
         /// `(destination_head_client, lender_head_client)` for local buffer-pool imports whose
@@ -242,6 +243,12 @@ pub(super) enum Dispatch {
     /// The buffer pool lifted an active-writer peer cap for the open engine session `engine`.
     RegionCapLifted {
         engine: Engine,
+    },
+    /// An unsolicited event pushed to a connected peer Storage Server (`Event::FollowBatch` /
+    /// `Event::FollowEnded`).
+    PeerEvent {
+        peer: ClientId,
+        event: Event,
     },
 }
 
@@ -341,6 +348,13 @@ pub(crate) struct Sessions {
     /// In-flight helper threads reading another host's retained weights (`Request::PeerWeights`)
     /// that will deliver `Notice::PeerWeights` via [`Self::notifier`].
     peer_weights: usize,
+    /// Active receiver-side cross-host streaming follow streams (`Output::FollowRemote`).
+    remote_follows: BTreeMap<(String, PoolTask), imports::RemoteFollowState>,
+    /// Stop handles of quarantined cross-host follow tasks kept alive until process exit (A5/R9).
+    quarantined_follows: Vec<hosts::Stop>,
+    /// Lender-side borrows opened via `Request::Follow` (as opposed to `Request::Borrow`), so
+    /// `Request::Return` releases only the borrow without calling `give_back` on any final lend.
+    peer_follow_borrows: BTreeSet<(ClientId, String, u32, u64)>,
 }
 
 /// One rank's part of a host region: the storage that holds it, its bytes
@@ -524,7 +538,9 @@ impl Sessions {
     /// A peer connection closed: its borrows in every deployment's pool are held from now on by
     /// their revocations, which the returned [`Revoke`]s ask for, by deployment. A closed
     /// connection is no end of the reads its host may still run, so no borrow ends here.
-    pub(super) fn peer_gone(&self, peer: ClientId) -> Vec<(String, Revoke)> {
+    pub(super) fn peer_gone(&mut self, peer: ClientId) -> Vec<(String, Revoke)> {
+        self.peer_follow_borrows
+            .retain(|(client, ..)| *client != peer);
         match self.thread.call(move |pools| pools.peer_gone(peer)) {
             Ok(asked) => asked,
             Err(error) => {
@@ -657,6 +673,9 @@ impl Sessions {
             secrets: Secrets::default(),
             import_templates: arena::TemplateCache::new(),
             peer_weights: 0,
+            remote_follows: BTreeMap::new(),
+            quarantined_follows: Vec::new(),
+            peer_follow_borrows: BTreeSet::new(),
         })
     }
 
@@ -1626,6 +1645,67 @@ impl Sessions {
                     .map(|(engine, _)| engine.clone())?;
                 Some(Dispatch::RegionCapLifted { engine })
             }
+            Notice::FollowRemote {
+                deployment,
+                task,
+                lender,
+            } => {
+                self.start_follow_remote(deployment, task, lender);
+                None
+            }
+            Notice::StopFollowRemote { deployment, task } => {
+                self.stop_follow_remote(deployment, task);
+                None
+            }
+            Notice::FollowBatch {
+                deployment,
+                peer,
+                session,
+                owner,
+                blocks,
+            } => Some(Dispatch::PeerEvent {
+                peer,
+                event: Event::FollowBatch {
+                    deployment,
+                    session,
+                    owner: owner.0,
+                    pages: blocks,
+                },
+            }),
+            Notice::FollowEnded {
+                deployment,
+                peer,
+                session,
+                owner,
+            } => Some(Dispatch::PeerEvent {
+                peer,
+                event: Event::FollowEnded {
+                    deployment,
+                    session,
+                    owner: owner.0,
+                },
+            }),
+            Notice::FollowRemoteStarted {
+                deployment,
+                task,
+                endpoint,
+                lent,
+            } => {
+                self.follow_remote_started(deployment, task, endpoint, lent);
+                None
+            }
+            Notice::FollowRemoteBatch {
+                deployment,
+                task,
+                pages,
+            } => {
+                self.follow_remote_batch(deployment, task, pages);
+                None
+            }
+            Notice::FollowRemoteEnded { deployment, task } => {
+                self.follow_remote_ended(deployment, task);
+                None
+            }
         }
     }
 
@@ -1636,6 +1716,7 @@ impl Sessions {
         &mut self,
         session: Session,
         number: u64,
+        priority: Priority,
         local_ok: Result<(), String>,
         RemoteTransfers(remote): RemoteTransfers,
         port: Option<u16>,
@@ -1658,7 +1739,7 @@ impl Sessions {
                     number,
                     endpoint,
                     session.clone(),
-                    spans,
+                    (spans, priority),
                     port,
                     (cancelled, self.transfer_deadline),
                 )
@@ -1775,6 +1856,19 @@ impl Sessions {
         }
         let ((deployment, _), task, ok) = (running.session, running.task, running.ok);
         let lend = running.lend;
+        let follow_key = (deployment.clone(), task);
+        if self
+            .remote_follows
+            .get(&follow_key)
+            .is_some_and(|state| state.stop_requested)
+            && !self
+                .running
+                .values()
+                .any(|other| other.session.0 == deployment && other.task == task)
+            && let Some(state) = self.remote_follows.remove(&follow_key)
+        {
+            state.stop();
+        }
         self.thread.send(move |pools| {
             pools.ended(&deployment, task, ok);
             // An import's lend of this host ends once the pool took the task's end.
@@ -1899,6 +1993,11 @@ impl Sessions {
             let named = deployment.clone();
             self.thread
                 .send(move |pools| pools.give_back(&named, session, owner));
+        }
+        if let Some(state) = self.remote_follows.remove(&(deployment.clone(), task)) {
+            // Keep the follow helper's stop pipe alive without signaling it so the lender's
+            // borrow stays held until this process exits (A5/R9).
+            self.quarantined_follows.push(state.into_stop());
         }
         self.quarantined.insert((deployment, task), running.release);
     }
@@ -2038,6 +2137,16 @@ impl Sessions {
         placement::ranks(&self.places, deployment, epoch, region, memory)
     }
 
+    /// All placed ranks across every region of `(deployment, epoch, memory)`.
+    fn memory_ranks(
+        &self,
+        deployment: &str,
+        epoch: Option<u64>,
+        memory: &str,
+    ) -> Vec<(String, u32, &placement::Rank)> {
+        placement::memory_ranks(&self.places, deployment, epoch, memory)
+    }
+
     /// A pool's task starts: a transfer goes to the Transfer Servers of the
     /// hosts its destinations lie on, a prefetch from the remote store and
     /// a put to the connector; whatever cannot run ends at once as failed.
@@ -2065,7 +2174,7 @@ impl Sessions {
                 session.1,
                 &copies,
             )
-            .map(|tasks| self.prepare_transfer(&session, number, tasks))
+            .map(|tasks| self.prepare_transfer(&session, number, tasks, Priority::Request))
         } else if copies.iter().all(|copy| copy.reads.is_empty()) {
             // Copies that read nothing are a prefetch's from the remote store.
             self.move_pages(&session, number, &copies, false, connector_connected)
@@ -2094,8 +2203,9 @@ impl Sessions {
         session: &Session,
         number: u64,
         tasks: BTreeMap<Option<String>, Vec<(Span, Here)>>,
+        priority: Priority,
     ) -> Option<Dispatch> {
-        self.prepare_transfer_with_heads(session, number, tasks, None)
+        self.prepare_transfer_with_heads(session, number, tasks, priority, None)
     }
 
     /// Like [`Self::prepare_transfer`], attaching `(dst_head, lender_head)` for same-host imports
@@ -2105,6 +2215,7 @@ impl Sessions {
         session: &Session,
         number: u64,
         mut tasks: BTreeMap<Option<String>, Vec<(Span, Here)>>,
+        priority: Priority,
         local_heads: Option<(ClientId, ClientId)>,
     ) -> Option<Dispatch> {
         if tasks.is_empty() {
@@ -2124,6 +2235,7 @@ impl Sessions {
         Some(Dispatch::Transfer {
             session: session.clone(),
             number,
+            priority,
             local,
             remote: RemoteTransfers(remote),
             local_heads,

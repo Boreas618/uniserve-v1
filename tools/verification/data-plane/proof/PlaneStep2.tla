@@ -16,17 +16,17 @@ THEOREM StepChoose ==
     BY DEF IndInv
   <1> USE <1>0 DEF TypeInv
   <1>1. /\ phase[q] = "routed" /\ pstate[q] \in {"computed", "released"}
-        /\ \E i \in Items : fill[q][i] # NONE
+        /\ ReservedPages(q)
         /\ phase' = [phase EXCEPT ![q] = "handoff"]
         /\ UNCHANGED <<content, fkey, owner, pins, hkey, hcontent, store, dir, seen, role, seed, switches>>
-        /\ UNCHANGED <<rp, rd, ps, ds, pstate, pf, df, xfers, moves, nmoves, misread>>
+        /\ UNCHANGED <<rp, rd, ps, ds, pstate, pf, df, noFollow, xfers, moves, nmoves, misread>>
     BY DEF Choose, tiers, known, env, flight
   <1>2. PICK full \in Paths, tail \in TailPaths :
           /\ Found(q, full)
           /\ LET refused == (ps[q] # ds[q] /\ "SeedBlind" \notin Hazards) \/ pstate[q] = "released"
                  path(i) == IF i \in Full[q] THEN full ELSE tail
                  way(i) == IF fill[q][i] # "wait" THEN via[q][i]
-                           ELSE IF refused /\ path(i) \in {"push", "read"} THEN "compute"
+                           ELSE IF refused /\ path(i) = "read" THEN "compute"
                            ELSE path(i)
                  leased == {pf[q][i] : i \in {j \in ItemsOf(q) : fill[q][j] = "wait" /\ way(j) = "read"}}
              IN /\ via' = [via EXCEPT ![q] = [i \in Items |-> IF i \in ItemsOf(q) THEN way(i) ELSE NONE]]
@@ -38,7 +38,7 @@ THEOREM StepChoose ==
   <1> DEFINE refused == (ps[q] # ds[q] /\ "SeedBlind" \notin Hazards) \/ pstate[q] = "released"
              path(i) == IF i \in Full[q] THEN full ELSE tail
              way(i) == IF fill[q][i] # "wait" THEN via[q][i]
-                       ELSE IF refused /\ path(i) \in {"push", "read"} THEN "compute"
+                       ELSE IF refused /\ path(i) = "read" THEN "compute"
                        ELSE path(i)
              leased == {pf[q][i] : i \in {j \in ItemsOf(q) : fill[q][j] = "wait" /\ way(j) = "read"}}
   <1>3. /\ via' = [via EXCEPT ![q] = [i \in Items |-> IF i \in ItemsOf(q) THEN way(i) ELSE NONE]]
@@ -49,41 +49,46 @@ THEOREM StepChoose ==
     BY <1>2 DEF refused, path, way, leased
   <1>4. ItemsOf(q) \subseteq Items /\ ItemsOf(q) = Full[q] \cup Unkeyed /\ Full[q] \cap Unkeyed = {}
     BY DEF ItemsOf, Items, FullNames
-  <1>5. DecodeOf(q) /\ HasPages(q) /\ RouteOf(q)
-    BY <1>1 DEF IndInv, DecodeInv, RouteInv, HasPages
-  (* Each item of q is a hit or waits; one that waits has no way yet.       *)
+  <1>5. DecodeOf(q) /\ ReservedPages(q) /\ RouteOf(q)
+    BY <1>1 DEF IndInv, DecodeInv, RouteInv
+  (* Each item of q is already delivered (hit or follow) or waits with no way yet. *)
   <1>6. \A i \in ItemsOf(q) :
           /\ fill[q][i] \in {"ok", "wait"}
-          /\ fill[q][i] = "ok" <=> via[q][i] = "hit"
+          /\ fill[q][i] = "ok" <=> via[q][i] \in {"hit", "follow"}
           /\ fill[q][i] = "wait" => via[q][i] = NONE
-    BY <1>1, <1>4, <1>5 DEF DecodeOf, NONE
-  (* A push or a read is chosen only from a prefill that holds its pages:   *)
-  (* one whose lease passed is refused, as one of another seed is.          *)
+          /\ df[q][i] \in Frames
+    BY <1>1, <1>4, <1>5 DEF DecodeOf, ReservedPages, NONE
+  (* A read is chosen only from a prefill that holds its pages under the    *)
+  (* same seed; a follow keeps its existing via and satisfies the same.     *)
   <1>7. \A i \in ItemsOf(q) :
           /\ way(i) \in Ways
-          /\ way(i) = "hit" <=> fill[q][i] = "ok"
-          /\ way(i) \in {"push", "read"} => ps[q] = ds[q]
-          /\ way(i) \in {"push", "read"} => pstate[q] = "computed"
-          /\ way(i) \in {"pull_host", "pull_store"} => i \in Full[q]
+          /\ way(i) = "hit" <=> via[q][i] = "hit"
+          /\ way(i) \in {"read", "follow"} => ps[q] = ds[q]
+          /\ way(i) = "read" => pstate[q] = "computed"
+          /\ way(i) \in {"pull_host", "pull_store", "follow"} => i \in Full[q]
     <2> SUFFICES ASSUME NEW i \in ItemsOf(q)
                  PROVE  /\ way(i) \in Ways
-                        /\ way(i) = "hit" <=> fill[q][i] = "ok"
-                        /\ way(i) \in {"push", "read"} => ps[q] = ds[q]
-                        /\ way(i) \in {"push", "read"} => pstate[q] = "computed"
-                        /\ way(i) \in {"pull_host", "pull_store"} => i \in Full[q]
+                        /\ way(i) = "hit" <=> via[q][i] = "hit"
+                        /\ way(i) \in {"read", "follow"} => ps[q] = ds[q]
+                        /\ way(i) = "read" => pstate[q] = "computed"
+                        /\ way(i) \in {"pull_host", "pull_store", "follow"} => i \in Full[q]
       OBVIOUS
-    <2>1. TailPaths = {"push", "read", "compute"}
+    <2>1. TailPaths = {"read", "compute"}
       BY DEF TailPaths
-    <2>2. path(i) \in Paths \cup {"push", "read", "compute"}
+    <2>2. path(i) \in Paths \cup {"read", "compute"}
       BY <2>1 DEF path
-    <2>3. i \in Unkeyed => path(i) \in {"push", "read", "compute"}
+    <2>3. i \in Unkeyed => path(i) \in {"read", "compute"}
       BY <2>1, <1>4 DEF path
-    <2>4. way(i) \in {"push", "read"} => fill[q][i] = "wait" /\ ~refused
+    <2>4. way(i) = "read" => fill[q][i] = "wait" /\ ~refused
       BY <1>6 DEF way, NONE
-    <2>5. way(i) \in {"push", "read"} => pstate[q] = "computed"
+    <2>5. way(i) = "read" => pstate[q] = "computed"
       BY <2>4, <1>1 DEF refused
+    <2>6. way(i) = "follow" => via[q][i] = "follow"
+      BY <1>6, <2>2 DEF way, Paths
+    <2>7. via[q][i] = "follow" => ps[q] = ds[q] /\ i \in Full[q]
+      BY <1>5 DEF DecodeOf
     <2> QED
-      BY <1>6, <2>2, <2>3, <2>5, <1>4 DEF way, refused, Paths, Ways, NONE
+      BY <1>6, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <1>4 DEF way, refused, Paths, Ways, NONE
   <1>8. /\ \A i \in Items : via'[q][i] = IF i \in ItemsOf(q) THEN way(i) ELSE NONE
         /\ \A i \in Items : fill'[q][i] = IF i \in ItemsOf(q) /\ fill[q][i] = "wait" /\ way(i) = "compute"
                                           THEN "miss" ELSE fill[q][i]
@@ -134,15 +139,12 @@ THEOREM StepChoose ==
       <3> QED
         BY <2>1, <3>1, <1>8, <1>1, DecodeKept
     <2>2. CASE x = q
-      <3>1. HasPages(q)'
-        <4>1. PICK i \in ItemsOf(q) : TRUE
-          BY <1>5, <1>4 DEF DecodeOf, HasPages
-        <4> QED
-          BY <4>1, <1>6, <1>8, <1>4 DEF HasPages, NONE
-      <3>2. \A i \in Items : i \notin ItemsOf(q) => fill'[q][i] = NONE /\ via'[q][i] = NONE
-        BY <1>8, <1>5 DEF DecodeOf
-      <3>3. \A i \in ItemsOf(q) : fill'[q][i] # NONE /\ df[q][i] \in Frames
-        BY <1>8, <1>6, <1>5, <1>4 DEF DecodeOf, NONE
+      <3>1. ReservedPages(q)'
+        BY <1>6, <1>8, <1>4 DEF ReservedPages, NONE
+      <3>2. \A i \in Items : i \notin ItemsOf(q) => fill'[q][i] = NONE /\ via'[q][i] = NONE /\ df'[q][i] = NONE
+        BY <1>8, <1>5, <1>1 DEF DecodeOf
+      <3>3. \A i \in ItemsOf(q) : fill'[q][i] # NONE /\ df'[q][i] \in Frames /\ df'[q][i] # NONE
+        BY <1>8, <1>6, <1>5, <1>4, <1>1 DEF DecodeOf, NONE
       <3>4. \A i \in ItemsOf(q) :
               /\ FrameReplica[df[q][i]] = rd[q]
               /\ via'[q][i] = "hit" =>
@@ -156,27 +158,26 @@ THEOREM StepChoose ==
                                   /\ fkey[df[q][i]] = ItemKey(q, i) /\ q \in pins[df[q][i]]
                             /\ via'[q][i] # "hit" => owner[df[q][i]] = q
           OBVIOUS
-        <4>1. via'[q][i] = way(i)
-          BY <1>8, <1>4
+        <4>1. via'[q][i] = way(i) /\ df[q][i] # NONE
+          BY <1>8, <1>4, <1>6 DEF NONE
         <4>2. way(i) = "hit" => via[q][i] = "hit" /\ fill'[q][i] = fill[q][i]
           BY <1>7, <1>6, <1>8, <1>4
         <4>3. way(i) # "hit" => via[q][i] # "hit"
-          BY <1>7, <1>6
+          BY <1>7
         <4> QED
           BY <4>1, <4>2, <4>3, <1>5, <1>1 DEF DecodeOf, Active
       <3>5. \A i \in ItemsOf(q) :
-              /\ via'[q][i] \in {"push", "read"} => ps[q] = ds[q]
-              /\ via'[q][i] \in {"pull_host", "pull_store"} => i \in Full[q]
-              /\ via'[q][i] = "push" /\ fill'[q][i] = "wait" => pstate[q] = "computed"
+              /\ via'[q][i] \in {"read", "follow"} => ps[q] = ds[q]
+              /\ via'[q][i] \in {"pull_host", "pull_store", "follow"} => i \in Full[q]
         BY <1>7, <1>8, <1>4, <1>1
       <3>6. \A i \in ItemsOf(q) : \A j \in ItemsOf(q) : i # j => df[q][i] # df[q][j]
-        BY <1>5, <1>1 DEF DecodeOf, Active
+        BY <1>5, <1>6, <1>1 DEF DecodeOf, Active, NONE
       <3>7. Active(q)' /\ phase'[q] = "handoff" /\ \A i : ItemKey(q, i)' = ItemKey(q, i)
         BY <1>8, <1>1 DEF Active, ItemKey
       <3>8. DA(q)'
-        BY <3>1, <3>2, <3>3, <3>7, <1>1 DEF DA
-      <3>9. DB(q)' /\ DC(q)'
-        BY <3>1, <3>4, <3>6, <3>7, <1>1 DEF DB, DC
+        BY <3>2, <3>3, <3>7, <1>1 DEF DA, NONE
+      <3>9. DC(q)'
+        BY <3>4, <3>6, <3>7, <1>1 DEF DC
       <3>10. DD(q)' /\ DE(q)'
         BY <3>1, <3>5, <3>7, <1>1 DEF DD, DE
       <3> QED
@@ -209,27 +210,23 @@ THEOREM StepChoose ==
     <2> SUFFICES ASSUME NEW f \in Frames, owner[f] # NONE
                  PROVE  \E i \in ItemsOf(owner[f]) :
                           \/ pstate[owner[f]] = "computed" /\ i \in Unkeyed /\ pf[owner[f]][i] = f
-                          \/ HasPages(owner[f])' /\ Active(owner[f])' /\ df[owner[f]][i] = f
+                          \/ Active(owner[f])' /\ df[owner[f]][i] = f
                              /\ via'[owner[f]][i] # "hit"
       BY <1>1 DEF OwnInv, IndInv
     <2>1. owner[f] \in Requests /\ \E i \in ItemsOf(owner[f]) :
             \/ pstate[owner[f]] = "computed" /\ i \in Unkeyed /\ pf[owner[f]][i] = f
-            \/ HasPages(owner[f]) /\ Active(owner[f]) /\ df[owner[f]][i] = f /\ via[owner[f]][i] # "hit"
+            \/ Active(owner[f]) /\ df[owner[f]][i] = f /\ via[owner[f]][i] # "hit"
       BY DEF IndInv, OwnInv
     <2>2. CASE owner[f] = q
-      <3>1. HasPages(q)' /\ Active(q)'
-        <4>1. PICK i \in ItemsOf(q) : TRUE
-          BY <1>5, <1>4 DEF DecodeOf, HasPages
-        <4> QED
-          BY <4>1, <1>6, <1>8, <1>4 DEF HasPages, Active, NONE
+      <3>1. Active(q)'
+        BY <1>8 DEF Active
       <3>2. \A i \in ItemsOf(q) : via[q][i] # "hit" => via'[q][i] # "hit"
-        BY <1>7, <1>6, <1>8, <1>4
+        BY <1>7, <1>8, <1>4
       <3> QED
         BY <2>1, <2>2, <3>1, <3>2, <1>1
     <2>3. CASE owner[f] # q
-      <3>1. HasPages(owner[f])' = HasPages(owner[f]) /\ Active(owner[f])' = Active(owner[f])
-            /\ via'[owner[f]] = via[owner[f]]
-        BY <2>3, <2>1, <1>8, <1>1 DEF HasPages, Active
+      <3>1. Active(owner[f])' = Active(owner[f]) /\ via'[owner[f]] = via[owner[f]]
+        BY <2>3, <2>1, <1>8, <1>1 DEF Active
       <3> QED
         BY <2>1, <3>1
     <2> QED
@@ -263,8 +260,8 @@ THEOREM StepChoose ==
     <2> QED
       BY <2>1 DEF IndInv, Filled
   <1>21. Resharded'
-    <2> SUFFICES ASSUME NEW t \in xfers, t.kind \in {"push", "read"},
-                        t.kind = "push" \/ t.q \in lease'[t.src], NEW j \in Ranks \ t.left
+    <2> SUFFICES ASSUME NEW t \in xfers, t.kind = "read",
+                        t.q \in lease'[t.src], NEW j \in Ranks \ t.left
                  PROVE  content[t.dst][j] = Slice(Want(t.q, t.i, ps[t.q]), Part[Lay(t.dst)][j])
       BY <1>1 DEF Resharded
     <2>1. t.q # q /\ t.src \in Frames
@@ -290,12 +287,12 @@ THEOREM StepDecode ==
                       {[q |-> q, i |-> i, at |-> "decode"] :
                           i \in {j \in ItemsOf(q) : ~Holds(df[q][j], Want(q, j, ds[q]))}}
         /\ UNCHANGED <<content, fkey, owner, pins, lease, hkey, hcontent, store, dir, seen>>
-        /\ UNCHANGED <<role, seed, switches, rp, rd, ps, ds, pstate, pf, df, via, fill, xfers, moves, nmoves>>
+        /\ UNCHANGED <<role, seed, switches, rp, rd, ps, ds, pstate, pf, df, via, fill, noFollow, xfers, moves, nmoves>>
     BY DEF Decode, device, tiers, known, env, flight
   <1>2. \A x \in Requests : x # q => phase'[x] = phase[x]
     BY <1>1
-  <1>3. \A x \in Requests : Active(x)' = Active(x) /\ HasPages(x)' = HasPages(x)
-    BY <1>1 DEF Active, HasPages
+  <1>3. \A x \in Requests : Active(x)' = Active(x) /\ ReservedPages(x)' = ReservedPages(x)
+    BY <1>1 DEF Active, ReservedPages
   <1>4. {j \in ItemsOf(q) : ~Holds(df[q][j], Want(q, j, ds[q]))} = {}
     BY <1>1 DEF IndInv, Filled, Active
   <1>5. TypeInv'
@@ -315,14 +312,14 @@ THEOREM StepDecode ==
     <2>2. CASE x # q
       BY <2>1, <2>2, <1>1, <1>2, DecodeKept
     <2>3. CASE x = q
-      <3>1. DA(q) /\ DB(q) /\ DC(q) /\ DD(q) /\ DE(q)
+      <3>1. DA(q) /\ DC(q) /\ DD(q) /\ DE(q)
         BY <2>1, <2>3, DecodeSplit
-      <3>2. HasPages(q) /\ HasPages(q)' /\ Active(q)' /\ Active(q)
+      <3>2. ReservedPages(q) /\ ReservedPages(q)' /\ Active(q)' /\ Active(q)
         BY <3>1, <1>1, <1>3 DEF DD, Active
       <3>3. \A i : ItemKey(q, i)' = ItemKey(q, i) /\ Delivered(q, i)' = Delivered(q, i)
         BY <1>1 DEF ItemKey, Delivered
-      <3>4. DA(q)' /\ DB(q)' /\ DC(q)'
-        BY <3>1, <3>2, <3>3, <1>1 DEF DA, DB, DC
+      <3>4. DA(q)' /\ DC(q)'
+        BY <3>1, <3>2, <3>3, <1>1 DEF DA, DC
       <3>5. DD(q)' /\ DE(q)'
         BY <3>1, <3>2, <3>3, <1>1 DEF DD, DE
       <3> QED
@@ -356,7 +353,7 @@ THEOREM StepExpire ==
   <1> USE <1>0 DEF TypeInv
   <1>1. /\ lease' = [lease EXCEPT ![g] = @ \ {q}]
         /\ UNCHANGED <<content, fkey, owner, pins, hkey, hcontent, store, dir, seen, role, seed, switches>>
-        /\ UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, fill, xfers, moves, nmoves, misread>>
+        /\ UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, fill, noFollow, xfers, moves, nmoves, misread>>
     BY DEF Expire, tiers, known, env, reqs, flight
   <1>2. \A f \in Frames : lease'[f] \subseteq lease[f]
     BY <1>1
@@ -364,19 +361,19 @@ THEOREM StepExpire ==
     BY <1>1
   <1>4. RouteInv' /\ PrefillInv' /\ DecodeInv' /\ CopyInv' /\ OwnInv'
     BY <1>1 DEF IndInv, RouteInv, RouteOf, PrefillInv, PrefillOf, DecodeInv, DecodeOf, CopyInv,
-                CopyOk, OwnInv, Holds, HasPages, Active, ItemKey, Delivered, Lay
+                CopyOk, OwnInv, Holds, ReservedPages, Active, ItemKey, Delivered, Lay
   <1>5. LeaseInv'
     BY <1>1, <1>2 DEF IndInv, LeaseInv
   <1>6. MoveInv' /\ KeyInv' /\ Faithful' /\ Filled'
     BY <1>1 DEF IndInv, MoveInv, KeyInv, Faithful, Filled, Hosted, Holds, Active, Delivered
   <1>7. Resharded'
-    <2> SUFFICES ASSUME NEW t \in xfers, t.kind \in {"push", "read"},
-                        t.kind = "push" \/ t.q \in lease'[t.src], NEW j \in Ranks \ t.left
+    <2> SUFFICES ASSUME NEW t \in xfers, t.kind = "read",
+                        t.q \in lease'[t.src], NEW j \in Ranks \ t.left
                  PROVE  content[t.dst][j] = Slice(Want(t.q, t.i, ps[t.q]), Part[Lay(t.dst)][j])
       BY <1>1 DEF Resharded
     <2>1. t.src \in Frames => lease'[t.src] \subseteq lease[t.src]
       BY <1>2
-    <2>2. t.kind = "read" => t.src \in Frames
+    <2>2. t.src \in Frames
       BY DEF IndInv, CopyInv, CopyOk, RouteInv, RouteOf
     <2> QED
       BY <2>1, <2>2 DEF IndInv, Resharded

@@ -119,6 +119,20 @@ pub(crate) struct Inputs {
     hits: HashMap<(u32, u64), u32>,
 }
 
+impl Inputs {
+    /// Marks request `id` as a hypothetical decode-ready view (`computed = prompt_len`,
+    /// `generated = 1`, `pending = 1`, `in_flight = 0`) for intra-engine multi-group decode
+    /// prediction.
+    pub(super) fn set_decode_probe(&mut self, id: u64, prompt_len: u32) {
+        if let Some(fields) = self.fields.get_mut(&id) {
+            fields.computed = prompt_len;
+            fields.generated = 1;
+            fields.pending = 1;
+            fields.in_flight = 0;
+        }
+    }
+}
+
 /// The registry's host on a scheduler's thread: [`Inputs`], shared by the built-in packages'
 /// side and the module's, which the scheduler fills before each call.
 #[derive(Clone, Debug, Default)]
