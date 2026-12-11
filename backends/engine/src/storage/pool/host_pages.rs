@@ -210,27 +210,30 @@ impl<T> HostPartCache<T> {
         Ok(held)
     }
 
-    /// Removes `key` from the map only if its slot is uncontended and holds no live strong
-    /// references (`strong_count() == 0`), so a sibling co-resident epoch still using the same
-    /// part is never evicted.
+    /// Removes `key` from the map only if the map holds the sole [`Arc`] handle to the slot
+    /// (`Arc::strong_count(slot) == 1`, guaranteeing zero in-flight `get_or_map` callers hold a
+    /// clone about to lock it) and its weak reference has no live strong owners
+    /// (`weak.strong_count() == 0`).
     fn prune_key(&self, key: &PartKey) {
         let mut parts = service::lock(&self.parts);
-        let dead = parts
-            .get(key)
-            .is_some_and(|slot| slot.try_lock().is_ok_and(|weak| weak.strong_count() == 0));
+        let dead = parts.get(key).is_some_and(|slot| {
+            Arc::strong_count(slot) == 1
+                && slot.try_lock().is_ok_and(|weak| weak.strong_count() == 0)
+        });
         if dead {
             parts.remove(key);
         }
     }
 
-    /// Removes every dead uncontended slot belonging to `(deployment, region)` across all parts.
+    /// Removes every dead unshared slot belonging to `(deployment, region)` across all parts.
     fn prune_region(&self, deployment: Option<&str>, region: &str) {
         let mut parts = service::lock(&self.parts);
         parts.retain(|(dep, name, _), slot| {
             if dep.as_deref() != deployment || name != region {
                 return true;
             }
-            !slot.try_lock().is_ok_and(|weak| weak.strong_count() == 0)
+            !(Arc::strong_count(slot) == 1
+                && slot.try_lock().is_ok_and(|weak| weak.strong_count() == 0))
         });
     }
 }
@@ -283,9 +286,7 @@ impl HostParts {
                         held.bytes
                     )));
                 }
-                if let Some(active) = active_units {
-                    held.ensure_registered_units(active)?;
-                }
+                held.ensure_registered_units(active_units.unwrap_or(held.units))?;
                 Ok(())
             },
             || HostPart::map(client, device, region, part, bytes, active_units, numa_node),
@@ -441,5 +442,164 @@ mod tests {
         let standalone_1 = EpochContext::default().shared_host_parts();
         let standalone_2 = EpochContext::default().shared_host_parts();
         assert!(!Arc::ptr_eq(&standalone_1, &standalone_2));
+    }
+
+    /// Regression for `#2311` P1: `prune_key` and `prune_region` must never evict a slot while an
+    /// in-flight `get_or_map` caller already holds a cloned `Arc<Mutex<Weak<T>>>` before acquiring
+    /// the slot mutex (`Arc::strong_count(slot) > 1`), preventing detached orphan slots and
+    /// duplicate concurrent host mappings across sibling DP ranks or co-resident epochs.
+    #[test]
+    fn host_part_cache_prune_never_detaches_in_flight_slot_under_concurrent_get_or_map() {
+        let cache = Arc::new(HostPartCache::<FakePart>::default());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let key = (Some("dep-race".to_owned()), "host kv 1 race".to_owned(), 0);
+
+        // 1. Deterministic TOCTOU window: old epoch drops its last `Arc<FakePart>` leaving an
+        //    unlocked dead slot (`weak.strong_count() == 0`), a new caller clones the slot `Arc`
+        //    from `self.parts` before locking it (`Arc::strong_count == 2`), and the old epoch
+        //    invokes `prune_key` + `prune_region`.
+        let initial = cache
+            .get_or_map(
+                key.clone(),
+                |_| panic!("first call must miss"),
+                || {
+                    Ok(FakePart {
+                        bytes: 4096,
+                        registered_units: AtomicU32::new(8),
+                        drops: Arc::clone(&drops),
+                    })
+                },
+            )
+            .expect("initial map");
+        drop(initial);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+
+        let in_flight_slot = Arc::clone(
+            service::lock(&cache.parts)
+                .get(&key)
+                .expect("slot present before prune"),
+        );
+        assert_eq!(Arc::strong_count(&in_flight_slot), 2);
+        cache.prune_key(&key);
+        cache.prune_region(Some("dep-race"), "host kv 1 race");
+        let retained_slot = Arc::clone(
+            service::lock(&cache.parts)
+                .get(&key)
+                .expect("prune must not detach slot held by an in-flight get_or_map caller"),
+        );
+        assert!(Arc::ptr_eq(&in_flight_slot, &retained_slot));
+        drop(retained_slot);
+
+        // Completing the in-flight caller's miss inside `in_flight_slot` publishes into the live
+        // table entry so a sibling rank hits the exact same `Arc<FakePart>`.
+        let remapped = {
+            let mut guard = service::lock(&in_flight_slot);
+            assert!(guard.upgrade().is_none());
+            let fresh = Arc::new(FakePart {
+                bytes: 4096,
+                registered_units: AtomicU32::new(16),
+                drops: Arc::clone(&drops),
+            });
+            *guard = Arc::downgrade(&fresh);
+            fresh
+        };
+        drop(in_flight_slot);
+
+        let sibling = cache
+            .get_or_map(
+                key.clone(),
+                |held| {
+                    assert_eq!(held.registered_units.load(Ordering::Acquire), 16);
+                    Ok(())
+                },
+                || panic!("sibling rank must reuse non-detached slot without duplicate map"),
+            )
+            .expect("sibling reuses remapped part");
+        assert!(Arc::ptr_eq(&remapped, &sibling));
+
+        // Dropping both strong handles and pruning now removes the unshared dead slot cleanly.
+        drop(remapped);
+        drop(sibling);
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+        cache.prune_region(Some("dep-race"), "host kv 1 race");
+        assert!(service::lock(&cache.parts).is_empty());
+
+        // 2. Multi-threaded contention: 4 sibling mapper threads race against 2 pruner threads
+        //    across 100 rounds; every mapper in a round must observe the exact same live `Arc`
+        //    instance (single active mapping per key at all times).
+        let live_instances = Arc::new(AtomicUsize::new(0));
+        let max_concurrent_live = Arc::new(AtomicUsize::new(0));
+        struct TrackedPart {
+            live: Arc<AtomicUsize>,
+        }
+        impl Drop for TrackedPart {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let race_cache = Arc::new(HostPartCache::<TrackedPart>::default());
+        for _ in 0..100 {
+            let barrier = Arc::new(std::sync::Barrier::new(6));
+            let results: Vec<Arc<TrackedPart>> = std::thread::scope(|scope| {
+                let mut mappers = Vec::new();
+                for _ in 0..4 {
+                    let cache = Arc::clone(&race_cache);
+                    let key = key.clone();
+                    let barrier = Arc::clone(&barrier);
+                    let live = Arc::clone(&live_instances);
+                    let max_live = Arc::clone(&max_concurrent_live);
+                    mappers.push(scope.spawn(move || {
+                        barrier.wait();
+                        cache
+                            .get_or_map(
+                                key,
+                                |_| Ok(()),
+                                || {
+                                    let now = live.fetch_add(1, Ordering::AcqRel) + 1;
+                                    max_live.fetch_max(now, Ordering::AcqRel);
+                                    Ok(TrackedPart { live })
+                                },
+                            )
+                            .expect("concurrent get_or_map succeeds")
+                    }));
+                }
+                let mut pruners = Vec::new();
+                for idx in 0..2 {
+                    let cache = Arc::clone(&race_cache);
+                    let key = key.clone();
+                    let barrier = Arc::clone(&barrier);
+                    pruners.push(scope.spawn(move || {
+                        barrier.wait();
+                        if idx == 0 {
+                            cache.prune_key(&key);
+                        } else {
+                            cache.prune_region(Some("dep-race"), "host kv 1 race");
+                        }
+                    }));
+                }
+                for handle in pruners {
+                    handle.join().expect("pruner thread succeeds");
+                }
+                mappers
+                    .into_iter()
+                    .map(|handle| handle.join().expect("mapper thread succeeds"))
+                    .collect()
+            });
+            for other in &results[1..] {
+                assert!(
+                    Arc::ptr_eq(&results[0], other),
+                    "all concurrent sibling mappers must share one live mapping instance"
+                );
+            }
+            drop(results);
+            race_cache.prune_key(&key);
+        }
+        assert_eq!(live_instances.load(Ordering::Acquire), 0);
+        assert_eq!(
+            max_concurrent_live.load(Ordering::Acquire),
+            1,
+            "at most one live mapping may ever coexist per key"
+        );
+        assert!(service::lock(&race_cache.parts).is_empty());
     }
 }
