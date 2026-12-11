@@ -1929,12 +1929,12 @@ pub proof fn lemma_spec_next_preserves_inv_and_safety(
     } else if exists|ps: Set<ProcId>, hs: Set<HeadId>| spec_prune(pre, post, ps, hs) {
         let (ps, hs) = choose|ps: Set<ProcId>, hs: Set<HeadId>| spec_prune(pre, post, ps, hs);
         lemma_step_prune_preserves(pre, post, ps, hs);
-    } else if exists|p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, srcs: Set<TensorId>|
-        spec_derive(pre, post, p, sto, k, loc, b, srcs)
+    } else if exists|p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, len: nat, srcs: Set<TensorId>|
+        spec_derive(pre, post, p, sto, k, loc, b, len, srcs)
     {
-        let (p, sto, k, loc, b, srcs) = choose|p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, srcs: Set<TensorId>|
-            spec_derive(pre, post, p, sto, k, loc, b, srcs);
-        lemma_step_derive_preserves(pre, post, p, sto, k, loc, b, srcs);
+        let (p, sto, k, loc, b, len, srcs) = choose|p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, len: nat, srcs: Set<TensorId>|
+            spec_derive(pre, post, p, sto, k, loc, b, len, srcs);
+        lemma_step_derive_preserves(pre, post, p, sto, k, loc, b, len, srcs);
     } else if exists|sto: StorageId, b: Option<nat>| spec_derived(pre, post, sto, b) {
         let (sto, b) = choose|sto: StorageId, b: Option<nat>| spec_derived(pre, post, sto, b);
         lemma_step_derived_preserves(pre, post, sto, b);

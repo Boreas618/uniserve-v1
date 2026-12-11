@@ -20,7 +20,6 @@ mod tensors;
 mod trace;
 mod transfers;
 
-use std::collections::VecDeque;
 use std::io;
 use std::net::TcpListener;
 use std::os::fd::{BorrowedFd, OwnedFd};
@@ -106,10 +105,6 @@ pub struct Server {
     /// this host's name for a deployment of one node): the cluster directory knows the node's
     /// reports by it, and the node's buffer-pool traces are recorded under it.
     node: String,
-    /// FIFO queue of deferred heavy copy-manifest planning notices (`StartImport`, `StartTask`,
-    /// `Borrowed`) sliced across [`Self::turn`] iterations so switchover bursts never stall the
-    /// main event loop.
-    pending_plan_notices: VecDeque<sessions::Pending>,
     /// Lazy background thread for closing retired host `memfd` descriptors off the main loop so
     /// kernel `shmem_evict_inode` page reclamation never stalls `Server::turn`.
     host_fd_closer: Option<HostFdCloser>,
@@ -190,7 +185,6 @@ impl Server {
             trace: trace::Trace::open(settings.server.server_trace.as_deref()),
             settings,
             node,
-            pending_plan_notices: VecDeque::new(),
             host_fd_closer: None,
         };
         server.count_all();
@@ -446,9 +440,8 @@ impl Server {
             fds.push(PollFd::from_borrowed_fd(switching.link_fd(), PollFlags::IN));
         }
         // Every wait is descriptor-driven: run a zero-wait poll only when deferred low-priority
-        // requests or copy-plan notices remain queued, or sleep until the switchover deadline.
-        let pending_work = poll_now || !self.pending_plan_notices.is_empty();
-        let step = if pending_work {
+        // requests remain queued, or sleep until the switchover deadline.
+        let step = if poll_now {
             Some(rustix::time::Timespec {
                 tv_sec: 0,
                 tv_nsec: 0,

@@ -88,6 +88,16 @@ pub(crate) proof fn lemma_step_allocated_preserves(
     assert forall|id: (TensorKey, LocationId)| #[trigger] pre.tensors.contains_key(id) implies
         pre.tensors[id].storage != storage
     by {};
+    assert forall|s: StorageId| #[trigger] post.storages.contains_key(s) implies match post.storages[s].derive {
+        Some((_, len, _)) => len <= post.storages[s].size
+            && match post.storages[s].state {
+                StorageState::Allocating(StorageHolder::Derive(_)) => true,
+                _ => false,
+            },
+        None => true,
+    } by {
+        assert(pre.storages.contains_key(s));
+    };
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
@@ -328,11 +338,12 @@ pub(crate) proof fn lemma_step_derive_preserves(
     key: TensorKey,
     location: LocationId,
     bytes: nat,
+    len: nat,
     sources: Set<TensorId>,
 )
     requires
         pre.spec_inv(),
-        spec_derive(pre, post, proc_id, storage, key, location, bytes, sources),
+        spec_derive(pre, post, proc_id, storage, key, location, bytes, len, sources),
     ensures
         post.spec_inv(),
         spec_scoped_step(pre, post),
@@ -389,9 +400,9 @@ pub(crate) proof fn lemma_step_derived_preserves(
         StorageState::Allocating(StorageHolder::Derive(q)) => q,
         _ => 0,
     };
-    let key = match st.derive {
-        Some((k, _)) => k,
-        None => arbitrary(),
+    let (key, len) = match st.derive {
+        Some((k, l, _)) => (k, l),
+        None => (arbitrary(), 0nat),
     };
     let x = (key, st.location);
     // No copy lies in a pending storage.
@@ -424,7 +435,7 @@ pub(crate) proof fn lemma_step_derived_preserves(
             Some(b) => b,
             None => 0,
         };
-        let t = spec_derived_tensor(pre, storage, p);
+        let t = spec_derived_tensor(pre, storage, p, len);
         assert(spec_derive_ok(pre, storage, b));
         assert(post.tensors == pre.tensors.insert(x, t));
         assert(!pre.tensors.contains_key(x));
@@ -931,6 +942,16 @@ pub(crate) proof fn lemma_step_relocate_preserves(
         }
     };
 
+    assert forall|s: StorageId| #[trigger] post.storages.contains_key(s) implies match post.storages[s].derive {
+        Some((_, len, _)) => len <= post.storages[s].size
+            && match post.storages[s].state {
+                StorageState::Allocating(StorageHolder::Derive(_)) => true,
+                _ => false,
+            },
+        None => true,
+    } by {
+        assert(pre.storages.contains_key(s));
+    };
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());

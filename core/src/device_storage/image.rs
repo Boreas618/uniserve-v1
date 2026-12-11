@@ -291,6 +291,7 @@ pub(crate) fn clone_derivation(src: &Option<Derivation>) -> (res: Option<Derivat
     match src {
         Some(d) => Some(Derivation {
             key: d.key,
+            len: d.len,
             sources: copy_vec(&d.sources),
             meta: copy_vec(&d.meta),
             tag: d.tag,
@@ -640,8 +641,16 @@ impl DeviceStorage {
                 0 <= k <= self.storages.keys_spec().len(),
                 forall|j: int| 0 <= j < k ==> {
                     let s = #[trigger] self.storages.keys_spec()[j];
-                    sv.storages[s].state == StorageState::Retained ==>
-                        exists|x: TensorId| #[trigger] sv.tensors.contains_key(x) && sv.tensors[x].storage == s
+                    &&& (sv.storages[s].state == StorageState::Retained ==>
+                        exists|x: TensorId| #[trigger] sv.tensors.contains_key(x) && sv.tensors[x].storage == s)
+                    &&& match sv.storages[s].derive {
+                        Some((_, len, _)) => len <= sv.storages[s].size
+                            && match sv.storages[s].state {
+                                StorageState::Allocating(StorageHolder::Derive(_)) => true,
+                                _ => false,
+                            },
+                        None => true,
+                    }
                 },
             decreases self.storages.keys_spec().len() - k,
         {
@@ -651,6 +660,13 @@ impl DeviceStorage {
             let rec = self.storages.val_at(k);
             if matches!(rec.state, StorageState::Retained) && rec.members.is_empty() {
                 return false;
+            }
+            if let Some(d) = &rec.derivation {
+                if d.len > rec.size
+                    || !matches!(rec.state, StorageState::Allocating(StorageHolder::Derive(_)))
+                {
+                    return false;
+                }
             }
             proof {
                 let s = self.storages.keys_spec()[k as int];
@@ -673,6 +689,17 @@ impl DeviceStorage {
             };
             assert forall|s: StorageId| #[trigger] sv.storages.contains_key(s) && sv.storages[s].state == StorageState::Retained
                 implies exists|x: TensorId| #[trigger] sv.tensors.contains_key(x) && sv.tensors[x].storage == s by {
+                assert(self.storages.keys_spec().contains(s));
+                let j = choose|j: int| 0 <= j < self.storages.keys_spec().len() && self.storages.keys_spec()[j] == s;
+            };
+            assert forall|s: StorageId| #[trigger] sv.storages.contains_key(s) implies match sv.storages[s].derive {
+                Some((_, len, _)) => len <= sv.storages[s].size
+                    && match sv.storages[s].state {
+                        StorageState::Allocating(StorageHolder::Derive(_)) => true,
+                        _ => false,
+                    },
+                None => true,
+            } by {
                 assert(self.storages.keys_spec().contains(s));
                 let j = choose|j: int| 0 <= j < self.storages.keys_spec().len() && self.storages.keys_spec()[j] == s;
             };

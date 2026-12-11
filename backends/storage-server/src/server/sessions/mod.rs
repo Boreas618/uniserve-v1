@@ -141,6 +141,86 @@ pub(crate) struct Calibration<'a> {
     pub(crate) task_ns: u64,
 }
 
+/// Owned copy of [`Calibration`] that travels across threads (to the buffer-pool thread for
+/// off-main-loop copy-manifest planning) and merges real peer Transfer Server calibrations.
+#[derive(Clone, Debug, Default)]
+pub(in crate::server::sessions) struct OwnedCalibration {
+    pub(in crate::server::sessions) links: Vec<storage::protocol::LinkBandwidth>,
+    pub(in crate::server::sessions) ends: Vec<storage::protocol::EndBandwidth>,
+    pub(in crate::server::sessions) reads: Vec<storage::protocol::ReadBandwidth>,
+    pub(in crate::server::sessions) pools: Vec<storage::protocol::PoolBandwidth>,
+    pub(in crate::server::sessions) rows: Vec<storage::protocol::RowBandwidth>,
+    pub(in crate::server::sessions) task_ns: u64,
+}
+
+impl OwnedCalibration {
+    pub(in crate::server::sessions) fn from_local(local: Calibration<'_>) -> Self {
+        Self {
+            links: local.links.to_vec(),
+            ends: local.ends.to_vec(),
+            reads: local.reads.to_vec(),
+            pools: local.pools.to_vec(),
+            rows: local.rows.to_vec(),
+            task_ns: local.task_ns,
+        }
+    }
+
+    pub(in crate::server::sessions) fn as_borrowed(&self) -> Calibration<'_> {
+        Calibration {
+            links: &self.links,
+            ends: &self.ends,
+            reads: &self.reads,
+            pools: &self.pools,
+            rows: &self.rows,
+            task_ns: self.task_ns,
+        }
+    }
+
+    /// Merges real measured link/end/read/pool/row calibration fetched from a peer Storage
+    /// Server's `TransferListing`, preserving existing local measurements on any duplicate entry.
+    pub(in crate::server::sessions) fn merge_peer(&mut self, peer: &PeerCalibration) {
+        for link in &peer.links {
+            if !self.links.iter().any(|existing| existing.link == link.link) {
+                self.links.push(link.clone());
+            }
+        }
+        for end in &peer.ends {
+            if !self.ends.iter().any(|existing| existing.end == end.end) {
+                self.ends.push(end.clone());
+            }
+        }
+        for read in &peer.reads {
+            if !self
+                .reads
+                .iter()
+                .any(|existing| existing.destination == read.destination)
+            {
+                self.reads.push(read.clone());
+            }
+        }
+        for pool in &peer.pools {
+            if !self.pools.iter().any(|existing| existing.pool == pool.pool) {
+                self.pools.push(pool.clone());
+            }
+        }
+        for row in &peer.rows {
+            if !self.rows.iter().any(|existing| existing.class == row.class) {
+                self.rows.push(row.clone());
+            }
+        }
+    }
+}
+
+/// Real Transfer Server calibration queried from a peer Storage Server via `Request::List`.
+#[derive(Clone, Debug, Default)]
+pub(in crate::server::sessions) struct PeerCalibration {
+    pub(in crate::server::sessions) links: Vec<storage::protocol::LinkBandwidth>,
+    pub(in crate::server::sessions) ends: Vec<storage::protocol::EndBandwidth>,
+    pub(in crate::server::sessions) reads: Vec<storage::protocol::ReadBandwidth>,
+    pub(in crate::server::sessions) pools: Vec<storage::protocol::PoolBandwidth>,
+    pub(in crate::server::sessions) rows: Vec<storage::protocol::RowBandwidth>,
+}
+
 /// A task of a pool: the session's queue pair and the request that started it.
 pub(super) type PoolTask = (QueueId, RequestId);
 
@@ -169,36 +249,6 @@ type PartHosts = (u32, Vec<PartHost>);
 
 /// An opaque pending notice taken from the buffer pool's thread for [`Sessions::prepare_notice`].
 pub(super) struct Pending(Notice);
-
-impl Pending {
-    /// Whether preparing this notice runs copy-manifest planning (`StartImport`, `StartTask`,
-    /// `Borrowed`) and should be sliced across `Server::turn` iterations during switchover bursts
-    /// while lightweight notices (`StopTask`, `TaskEnded`, `PeerWeights`, `RegionCapLifted`,
-    /// `Release`, etc.) always drain immediately.
-    pub(super) fn is_heavy_plan(&self) -> bool {
-        matches!(
-            self.0,
-            Notice::StartImport { .. } | Notice::StartTask { .. } | Notice::Borrowed { .. }
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn test_heavy_plan(task: u64) -> Self {
-        Self(Notice::StartTask {
-            session: ("missing-dep".to_owned(), 1),
-            task: ((1, 0), RequestId(task)),
-            copies: Vec::new(),
-        })
-    }
-
-    #[cfg(test)]
-    pub(super) fn test_lightweight(task: u64) -> Self {
-        Self(Notice::StopTask {
-            deployment: "missing-dep".to_owned(),
-            task: ((1, 0), RequestId(task)),
-        })
-    }
-}
 
 /// Opaque remote transfer spans carried back into [`Sessions::finish_transfer_start`].
 pub(super) struct RemoteTransfers(Vec<(String, Vec<(Span, Here)>)>);
@@ -262,7 +312,7 @@ pub(crate) struct Sessions {
     /// The sessions whose opener's connection closed, each with its number in the pool: each
     /// closes once the server's follow of the engine's processes ends, when all of them have
     /// exited and no GPU lists them ([`Self::close_engine`]).
-    gone: BTreeMap<Engine, PoolSession>,
+    pub(in crate::server) gone: BTreeMap<Engine, PoolSession>,
     /// The host regions the sessions stated, by deployment and name.
     pub(in crate::server) hosts: BTreeMap<(String, String), HostRegion>,
     /// The bytes of one rank's part of a unit of every region the sessions stated, by deployment
@@ -342,9 +392,14 @@ pub(crate) struct Sessions {
     /// The deployments' peer secrets, which the server's admission checks, and which every
     /// helper that talks to another host proves there ([`super::peers`]).
     pub(in crate::server) secrets: Secrets,
-    /// Bounded cache of verified 1-block handoff copy templates avoiding repeated full
-    /// `Manifest::compute` solves across concurrent imports of the same layout pair.
-    import_templates: arena::TemplateCache,
+    /// Active imports awaiting peer calibration measurement or off-main-loop copy-manifest
+    /// planning on the buffer-pool thread, keyed by task number.
+    pending_plans: BTreeMap<u64, imports::PendingImportPlan>,
+    /// Real Transfer Server calibrations fetched from peer Storage Servers via `Request::List`,
+    /// keyed by peer endpoint.
+    peer_calibrations: BTreeMap<String, PeerCalibration>,
+    /// Peer endpoints currently being queried by a `peer-calibration` helper thread.
+    measuring_peers: BTreeSet<String>,
     /// In-flight helper threads reading another host's retained weights (`Request::PeerWeights`)
     /// that will deliver `Notice::PeerWeights` via [`Self::notifier`].
     peer_weights: usize,
@@ -675,7 +730,9 @@ impl Sessions {
             transfer_deadline: settings.transfer_deadline(),
             transports: settings.handoff_transports.clone(),
             secrets: Secrets::default(),
-            import_templates: arena::TemplateCache::new(),
+            pending_plans: BTreeMap::new(),
+            peer_calibrations: BTreeMap::new(),
+            measuring_peers: BTreeSet::new(),
             peer_weights: 0,
             remote_follows: BTreeMap::new(),
             draining_remote_follows: false,
@@ -694,9 +751,10 @@ impl Sessions {
         self.peer_weights = self.peer_weights.saturating_sub(1);
     }
 
-    /// Whether no `peer-weights` helper threads are currently in flight.
+    /// Whether no off-main-loop peer helper threads or import planning jobs are currently in
+    /// flight.
     pub(super) fn peer_weights_idle(&self) -> bool {
-        self.peer_weights == 0
+        self.peer_weights == 0 && self.measuring_peers.is_empty() && self.pending_plans.is_empty()
     }
 
     /// The current mutation version of `places`, tracked by a handover's pre-copy phase.
@@ -731,6 +789,8 @@ impl Sessions {
             || !self.lost_here.is_empty()
             || !self.running.is_empty()
             || !self.remote_follows.is_empty()
+            || !self.pending_plans.is_empty()
+            || !self.measuring_peers.is_empty()
     }
 
     /// Gracefully drains all receiver-side cross-host follow helpers during switchover convergence
@@ -1730,6 +1790,15 @@ impl Sessions {
                 self.follow_remote_ended(deployment, task);
                 None
             }
+            Notice::PeerCalibration { endpoint, result } => {
+                self.peer_calibrated(endpoint, result);
+                None
+            }
+            Notice::ImportPlanned {
+                number,
+                elapsed,
+                result,
+            } => self.import_planned(number, elapsed, result),
         }
     }
 
@@ -2382,14 +2451,25 @@ impl Sessions {
     /// A pool's task is past its deadline or its session closed: cancels remote helpers and
     /// returns the task number so the caller can cancel any local transfer task.
     fn stop_pool_task(&mut self, deployment: &str, task: PoolTask) -> Option<u64> {
-        let (number, running) = self
-            .running
-            .iter_mut()
-            .find(|(_, running)| running.session.0 == deployment && running.task == task)?;
-        running.stopped = true;
-        for cancel in &running.cancels {
-            cancel.stop();
+        let number = {
+            let (number, running) = self
+                .running
+                .iter_mut()
+                .find(|(_, running)| running.session.0 == deployment && running.task == task)?;
+            running.stopped = true;
+            for cancel in &running.cancels {
+                cancel.stop();
+            }
+            *number
+        };
+        if self
+            .pending_plans
+            .get(&number)
+            .is_some_and(imports::PendingImportPlan::is_waiting_calibration)
+        {
+            self.pending_plans.remove(&number);
+            self.end_pool_task(number, false);
         }
-        Some(*number)
+        Some(number)
     }
 }
