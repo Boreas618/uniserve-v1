@@ -134,6 +134,10 @@ impl Scheduler {
         let group = self.groups[home].id();
         self.groups[home].held += 1;
         self.pair.submit(runtime::Request::Attach { owner, group });
+        let mut covered_by_follow = BlockRanges::default();
+        for &(class, at, count) in &tables {
+            covered_by_follow.insert_range(class, at, count);
+        }
         self.handoff.imports.insert(
             owner,
             PendingImport {
@@ -145,6 +149,7 @@ impl Scheduler {
                     origin: FollowOrigin::CrossReplica,
                     endpoint: endpoint.clone(),
                     follow_active: true,
+                    covered_by_follow,
                     pinning_pending: 0,
                     precopy_target: BlockRanges::default(),
                     pending_follow: Vec::new(),
@@ -175,7 +180,9 @@ impl Scheduler {
         prompt_tokens: usize,
         trace: u64,
     ) {
-        if dest_home >= self.groups.len() || self.groups[dest_home].held >= self.slots(dest_home) {
+        if dest_home >= self.groups.len()
+            || self.group_slot_demand(dest_home) >= self.slots(dest_home)
+        {
             return;
         }
         let session = self.handoff.session;
@@ -204,6 +211,10 @@ impl Scheduler {
         let group = self.groups[dest_home].id();
         self.groups[dest_home].held += 1;
         self.pair.submit(runtime::Request::Attach { owner, group });
+        let mut covered_by_follow = BlockRanges::default();
+        for &(class, at, count) in &tables {
+            covered_by_follow.insert_range(class, at, count);
+        }
         self.handoff.imports.insert(
             owner,
             PendingImport {
@@ -215,6 +226,7 @@ impl Scheduler {
                     origin: FollowOrigin::IntraGroup,
                     endpoint: None,
                     follow_active: true,
+                    covered_by_follow,
                     pinning_pending: 0,
                     precopy_target: BlockRanges::default(),
                     pending_follow: Vec::new(),
@@ -313,22 +325,15 @@ impl Scheduler {
         count
     }
 
-    /// Releases every active `CrossReplica` and `IntraGroup` follower holder (used on drain,
-    /// fault, or shutdown).
+    /// Releases every active streaming follower holder (`CrossReplica`, `IntraGroup`, and
+    /// `Precopy`), used on numerics `renumber`, drain, fault, or shutdown so no stale-numerics
+    /// followed blocks can ever be adopted.
     pub(in crate::scheduler) fn release_all_followers(&mut self) {
         let followers: Vec<OwnerId> = self
             .handoff
             .imports
             .values()
-            .filter(|entry| {
-                matches!(
-                    entry.phase,
-                    ImportPhase::Following {
-                        origin: FollowOrigin::CrossReplica | FollowOrigin::IntraGroup,
-                        ..
-                    }
-                )
-            })
+            .filter(|entry| entry.is_following())
             .map(|entry| entry.owner)
             .collect();
         for owner in followers {
@@ -502,6 +507,27 @@ impl Scheduler {
         }
         for ((session, lent), runs) in ordered {
             let existing = self.handoff.holder_owner_for(session, lent);
+            // If a holder already has an open `Request::Import { follow: true }` in flight (for
+            // example on a second `Message::Precopy` call), do not queue `Pin` or `pending_follow`
+            // behind an open-ended follow that will not close until `Lend`; instead extend
+            // `precopy_target` with every missing position already covered by the active follow.
+            if let Some(owner) = existing
+                && let Some(entry) = self.handoff.imports.get_mut(&owner)
+                && let ImportPhase::Following {
+                    follow_active: true,
+                    covered_by_follow,
+                    precopy_target,
+                    ..
+                } = &mut entry.phase
+            {
+                for &(class, at, count) in &runs {
+                    let end = at.saturating_add(count);
+                    if covered_by_follow.lacking(class, at, end).is_empty() {
+                        precopy_target.insert_range(class, at, count);
+                    }
+                }
+                continue;
+            }
             let home = match existing.and_then(|owner| self.handoff.imports.get(&owner)) {
                 Some(entry) => entry.home,
                 None => match self.holder_home() {
@@ -543,14 +569,19 @@ impl Scheduler {
             }
             if fits {
                 // Build open-ended follow ranges covering every initially unseeded run plus any
-                // future commits past each class's listed frontier (`class_end..u32::MAX`) so the
-                // single `Request::Import { follow: true }` stays open until `Lend` while
-                // `precopy_target` stays bounded to the initially listed runs.
+                // future commits past each appended class's listed frontier (`class_end..u32::MAX`)
+                // across ALL appended context classes so one open follow covers future rounds too,
+                // while `precopy_target` stays bounded to the initially listed runs.
                 let mut follow_ranges = BlockRanges::default();
                 for &(class, at, count) in &import_runs {
                     follow_ranges.insert_range(class, at, count);
                 }
                 let mut class_ends: BTreeMap<u8, u32> = BTreeMap::new();
+                for &class in &self.arenas.contexts {
+                    if !self.arenas.overwritten.contains(&class) {
+                        class_ends.insert(class, 0);
+                    }
+                }
                 for &(class, at, count) in &runs {
                     let end = at.saturating_add(count);
                     class_ends
@@ -591,6 +622,7 @@ impl Scheduler {
                                 origin: FollowOrigin::Precopy,
                                 endpoint: None,
                                 follow_active: false,
+                                covered_by_follow: BlockRanges::default(),
                                 pinning_pending: 0,
                                 precopy_target: BlockRanges::default(),
                                 pending_follow: Vec::new(),
@@ -648,8 +680,8 @@ impl Scheduler {
     /// The group a new holder is attached to: the one with the most slots free, if any is.
     pub(super) fn holder_home(&self) -> Option<usize> {
         (0..self.groups.len())
-            .filter(|&index| self.groups[index].held < self.slots(index))
-            .max_by_key(|&index| self.slots(index) - self.groups[index].held)
+            .filter(|&index| self.group_slot_demand(index) < self.slots(index))
+            .max_by_key(|&index| self.slots(index) - self.group_slot_demand(index))
     }
 
     /// Detaches follower/pre-copy holder `owner`: its group takes another owner once the pool
@@ -809,6 +841,7 @@ impl Scheduler {
             let (session, lent) = entry.lender?;
             let ImportPhase::Following {
                 follow_active,
+                covered_by_follow,
                 pinning_pending,
                 pending_follow,
                 ..
@@ -828,6 +861,7 @@ impl Scheduler {
                 return None;
             }
             *follow_active = true;
+            *covered_by_follow = coalesced;
             Some((session, lent, tables))
         });
         if let Some((session, lent, tables)) = to_launch {
@@ -922,7 +956,12 @@ impl Scheduler {
                 let Some(entry) = self.handoff.imports.get_mut(&owner) else {
                     return;
                 };
-                let ImportPhase::Following { follow_active, .. } = &mut entry.phase else {
+                let ImportPhase::Following {
+                    follow_active,
+                    covered_by_follow,
+                    ..
+                } = &mut entry.phase
+                else {
                     return;
                 };
                 for &(class, pos) in blocks {
@@ -930,9 +969,28 @@ impl Scheduler {
                 }
                 if *done {
                     *follow_active = false;
+                    covered_by_follow.clear();
                 }
                 if *done {
                     self.launch_pending_follow(owner);
+                }
+                // If the follow ended with zero blocks held and nothing else queued on this
+                // holder, detach it immediately so it does not leak a `groups[home].held` slot.
+                let drop_empty = *done
+                    && self.handoff.imports.get(&owner).is_some_and(|entry| {
+                        entry.held.is_empty()
+                            && matches!(
+                                &entry.phase,
+                                ImportPhase::Following {
+                                    follow_active: false,
+                                    pinning_pending: 0,
+                                    pending_follow,
+                                    ..
+                                } if pending_follow.is_empty()
+                            )
+                    });
+                if drop_empty {
+                    self.release_holder(owner);
                 }
                 self.finish_precopy_if_ready();
                 if *done {
@@ -946,11 +1004,13 @@ impl Scheduler {
                 let drop_empty = self.handoff.imports.get_mut(&owner).is_some_and(|entry| {
                     if let ImportPhase::Following {
                         follow_active,
+                        covered_by_follow,
                         pending_follow,
                         ..
                     } = &mut entry.phase
                     {
                         *follow_active = false;
+                        covered_by_follow.clear();
                         pending_follow.clear();
                     }
                     entry.held.is_empty()

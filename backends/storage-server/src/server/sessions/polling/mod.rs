@@ -723,6 +723,14 @@ impl Pools {
         }
     }
 
+    /// Gracefully ends all active cross-host receiver-side follows across every deployment so
+    /// a live switchover converges cleanly without orphaned remote follows.
+    pub(super) fn close_remote_follows(&mut self) {
+        for (deployment, hosted) in &mut self.deployments {
+            hosted.close_remote_follows(deployment);
+        }
+    }
+
     /// `peer` returned its borrow of `lend` in `deployment`'s pool on its connection
     /// ([`BufferPool::release_borrows`]).
     pub(super) fn release_borrows(

@@ -507,21 +507,6 @@ impl EpochLoop {
         if trace != 0 {
             service::span::begin(service::span::Stage::Enqueue, trace);
         }
-        let (session, owner, endpoint) = match (&input, self.engine.as_ref()) {
-            (proto::request::Request::Generation(generation), Some(engine_state))
-                if generation.transfer
-                    && generation.lend.is_none()
-                    && engine_state.schedulers.session != 0 =>
-            {
-                let owner = crate::scheduler::request_initial_owner(scheduler as u64, engine);
-                (
-                    Some(engine_state.schedulers.session),
-                    Some(owner.0),
-                    engine_state.schedulers.storage_endpoint.clone(),
-                )
-            }
-            _ => (None, None, None),
-        };
         if inbox
             .send(Message::AddRequest(input, window, media))
             .is_err()
@@ -536,11 +521,40 @@ impl EpochLoop {
             request: id,
             scheduler: u32::try_from(scheduler).unwrap_or(u32::MAX),
             engine_request: engine.0,
-            session,
-            owner,
-            endpoint,
+            session: None,
+            owner: None,
+            endpoint: None,
         };
         self.send(front, from_engine::Kind::Accepted(accepted), None);
+    }
+
+    /// Notifies the daemon that prefill request `request` has attached its owner in the Storage
+    /// Server's BufferPool (`Completion::Attached`), so streaming KV follow can start without
+    /// racing `Attach`.
+    pub(in crate::process) fn follow_ready(
+        &mut self,
+        request: RequestId,
+        session: u32,
+        owner: storage::runtime::OwnerId,
+    ) {
+        let Some(stream) = self.requests.streams.get(&request) else {
+            return;
+        };
+        let (front, local) = (stream.front(), stream.local());
+        let endpoint = self
+            .engine
+            .as_ref()
+            .and_then(|engine_state| engine_state.schedulers.storage_endpoint.clone());
+        self.send(
+            front,
+            from_engine::Kind::FollowReady(wire::FollowReady {
+                request: local.0,
+                session,
+                owner: owner.0,
+                endpoint,
+            }),
+            None,
+        );
     }
 
     /// Routes a daemon `ToEngine::Follow` streaming KV follow request to the target scheduler.
@@ -1164,7 +1178,6 @@ mod tests {
                 max_running_requests: config.max_running_requests.get(),
                 served: Arc::new(crate::batch::Generations::new(1, 1)),
                 numerics: crate::scheduler::tests::numerics(),
-                session: 0,
                 storage_endpoint: None,
             },
             execution: crate::process::topology::start::ExecutionPlane {

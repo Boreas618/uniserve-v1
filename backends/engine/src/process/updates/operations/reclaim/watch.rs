@@ -23,6 +23,7 @@ pub(crate) enum ReclaimSignal {
 /// polling or lock contention against concurrent RPCs.
 pub(crate) struct ReclaimWatch {
     head: StorageClient,
+    local_copy_registered: bool,
     thread: Option<JoinHandle<()>>,
     local_copy_tx: Option<Sender<(u64, Vec<storage::protocol::Span>)>>,
     local_copy_thread: Option<JoinHandle<()>>,
@@ -314,17 +315,34 @@ impl ReclaimWatch {
             })
             .context("spawning head reclaim watcher thread")?;
 
-        Ok(Self {
+        let mut watch = Self {
             head: head.clone(),
+            local_copy_registered: false,
             thread: Some(thread),
             local_copy_tx: Some(local_copy_tx),
             local_copy_thread: Some(local_copy_thread),
-        })
+        };
+        // Opt in ONLY after both `head-reclaim-watch` and `head-local-copy` are running so the
+        // Storage Server never dispatches `Event::LocalCopy` before a live handler exists. If
+        // opt-in fails, dropping `watch` cleanly stops and joins both threads.
+        watch
+            .head
+            .set_local_copy(true)
+            .context("enabling same-PID LocalCopy delegation on Storage Server")?;
+        watch.local_copy_registered = true;
+        Ok(watch)
     }
 }
 
 impl Drop for ReclaimWatch {
     fn drop(&mut self) {
+        // Opt out first via synchronous RPC so the Storage Server stops delegating new
+        // `Event::LocalCopy` tasks before we stop the event queue; because the head socket is FIFO,
+        // every `Event::LocalCopy` dispatched before `Response::LocalCopyNoted` is already queued
+        // in `EventQueue` and drains through `local_copy_thread` before `join()` returns.
+        if self.local_copy_registered {
+            let _ = self.head.set_local_copy(false);
+        }
         self.head.stop_events();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

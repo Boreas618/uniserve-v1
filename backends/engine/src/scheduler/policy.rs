@@ -150,6 +150,11 @@ impl Scheduler {
             return;
         }
         self.policy.numerics = numerics;
+        // Release every streaming follower holder (CrossReplica, IntraGroup, and Precopy) whose
+        // blocks were computed under the prior numerics/seeds so no stale-numerics KV can be
+        // adopted after `Input::Replace` (preserving `KvPlane.tla`'s `ps[q] = ds[q]` invariant).
+        self.abort_precopy();
+        self.release_all_followers();
         let placed = std::mem::take(&mut self.exec.deferred_places);
         if self.serving.deciding() || !self.serving.aside().is_empty() {
             self.take(Input::Withdraw);

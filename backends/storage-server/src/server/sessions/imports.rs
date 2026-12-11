@@ -262,6 +262,20 @@ impl Sessions {
                 }
             },
             Some(endpoint) => {
+                if !work.follow && work.pages.is_empty() {
+                    // Every prompt block was already streamed locally; return the remote lender's
+                    // standing lend over the peer control connection without copying any bytes.
+                    if let Err(reason) = self.return_remote_lend(&session, number, endpoint, work) {
+                        tracing::warn!(
+                            deployment = session.0,
+                            endpoint,
+                            %reason,
+                            "cannot start helper to return zero-copy remote lend"
+                        );
+                        self.end_pool_task(number, true);
+                    }
+                    return None;
+                }
                 let transport = storage::runtime::transport_from_code(work.transport);
                 if !self.transports.contains(&transport) {
                     let reason = format!(
@@ -427,6 +441,24 @@ impl Sessions {
             dst_head.zip(lender_head)
         };
         Ok(self.prepare_transfer_with_heads(session, number, tasks, priority, local_heads))
+    }
+
+    /// Returns a remote host's standing lend after a zero-page final import (every block of the
+    /// prompt was already streamed by cross-host follow).
+    fn return_remote_lend(
+        &self,
+        session: &Session,
+        number: u64,
+        endpoint: &str,
+        work: ImportWork,
+    ) -> std::result::Result<(), String> {
+        return_at(
+            (self.thread.notifier(), self.secrets.clone()),
+            number,
+            (endpoint.to_owned(), session.0.clone()),
+            (work.lender.session, work.lender.owner.0),
+        )
+        .map_err(|error| format!("returning a zero-copy remote lend cannot start: {error}"))
     }
 
     /// The import from a lender of another host: a helper borrows the lend there
@@ -730,6 +762,11 @@ impl Sessions {
         task: PoolTask,
         lender: Lender,
     ) {
+        if self.draining_remote_follows {
+            self.thread
+                .send(move |pools| pools.follow_remote_ended(&deployment, task));
+            return;
+        }
         let Some(endpoint) = lender.endpoint else {
             self.thread
                 .send(move |pools| pools.follow_remote_ended(&deployment, task));
@@ -1067,6 +1104,46 @@ fn borrow_at(
                 None => false,
             };
             notifier.send(Notice::Returned { number, returned });
+        })?;
+    Ok(())
+}
+
+/// Helper thread returning a remote host's standing lend (`Request::Return`) for a zero-page
+/// final import after streaming follow already copied every prompt block locally.
+fn return_at(
+    (notifier, secrets): (Notifier, Secrets),
+    number: u64,
+    (endpoint, deployment): (String, String),
+    (session, owner): (u32, u64),
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("lend-return".into())
+        .spawn(move || {
+            let result = secrets
+                .get(&deployment)
+                .ok_or_else(|| {
+                    storage::Error::Protocol(format!(
+                        "no peer secret of {deployment} was stated, which the lender's server \
+                         asks this host to prove"
+                    ))
+                })
+                .and_then(|secret| Client::connect_peer(&endpoint, &deployment, &secret))
+                .and_then(|mut client| client.give_back(deployment, session, owner));
+            if let Err(error) = result {
+                tracing::warn!(
+                    endpoint,
+                    session,
+                    owner,
+                    %error,
+                    "returning a zero-copy remote lend failed; decode already holds every block"
+                );
+            }
+            // Decode already holds every prompt block locally from streaming follow, so the
+            // zero-page final import still completes even if the remote lender already exited.
+            notifier.send(Notice::Returned {
+                number,
+                returned: true,
+            });
         })?;
     Ok(())
 }

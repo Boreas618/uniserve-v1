@@ -78,7 +78,6 @@ use crate::batch::{BatchId, BatchOutput, Capacity, Generations, Numerics, Schedu
 use arenas::{ArenaState, ContextDecls};
 use block_tracker::BlockTracker;
 use execution::ExecutionState;
-pub(crate) use execution::request_initial_owner;
 pub(crate) use group::WorkerGroup;
 use group::{declarations, resolved};
 use handoff::{HandoffState, PendingImport};

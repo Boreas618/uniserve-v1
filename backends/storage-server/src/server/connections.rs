@@ -55,6 +55,9 @@ pub(super) struct Client {
     /// For a connection from another host that said hello and has not proved its deployment's
     /// peer secret yet, the challenge its proof answers ([`peers`]).
     pub(super) challenge: Option<peers::Challenge>,
+    /// Whether this local engine head explicitly opted into executing same-PID delegated
+    /// [`Event::LocalCopy`] spans via [`Request::SetLocalCopy`].
+    pub(super) local_copy_enabled: bool,
 }
 
 impl Client {
@@ -75,6 +78,7 @@ impl Client {
             low: VecDeque::new(),
             held: false,
             challenge: None,
+            local_copy_enabled: false,
         }
     }
 
@@ -110,6 +114,7 @@ pub(super) fn is_high_priority(request: &Request) -> bool {
         // Serving hot path, delegated copy/transfer/connector completions, reclaim progress,
         // resource releases, measurement windows, and live KV session/migration operations.
         Request::LocalCopyDone { .. }
+        | Request::SetLocalCopy { .. }
         | Request::Reclaimed { .. }
         | Request::WindowBegin { .. }
         | Request::WindowEnd { .. }

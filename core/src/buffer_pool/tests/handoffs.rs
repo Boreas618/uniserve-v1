@@ -3933,3 +3933,150 @@ fn streaming_follow_open_ended_range_streams_initial_and_subsequent_commits_unti
     );
     fx.checked();
 }
+
+/// Zero-page same-host `Request::Import { tables: [], follow: false }` (for example after
+/// streaming follow already copied every block of a block-aligned prompt) must immediately return
+/// the standing lend (`give_back`), emit `Completion::Returned` to the lender, and reclaim the
+/// lender owner even with an infinite lease (`u64::MAX`).
+#[test]
+fn zero_page_same_host_import_immediately_returns_standing_lend() {
+    let mut fx = Fixture::new();
+    fx.attach(1, PREFILL);
+    fx.attach(2, DECODE);
+    assert!(matches!(
+        fx.ask(Request::Grow {
+            group: PREFILL,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 2)])],
+        }),
+        Some(Completion::Place { .. })
+    ));
+    for (at, k) in [(0, 241), (1, 242)] {
+        assert_eq!(
+            fx.ask(Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at,
+                key: key(k),
+                tokens: 16,
+                after: Vec::new(),
+            }),
+            Some(Completion::Committed)
+        );
+    }
+    let follow_id = fx.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, 0, 2)],
+            lender: lender(SERVING, 1),
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(drain_started(&mut fx.pool), [(QUEUE, follow_id)]);
+    fx.pool.ended((QUEUE, follow_id), true);
+    assert!(matches!(
+        fx.response(follow_id),
+        Some(Completion::Followed { blocks, done: true, .. }) if blocks == vec![(KV, 0), (KV, 1)]
+    ));
+
+    // Prefill lends with infinite lease (`u64::MAX`).
+    assert_eq!(
+        fx.ask(Request::Lend {
+            owner: OwnerId(1),
+            lease: u64::MAX,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+
+    // Zero-page final import must return `Imported { pages: [] }` and release the standing lend
+    // immediately (`Completion::Returned { owner: OwnerId(1) }`).
+    let final_id = fx.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: Vec::new(),
+            lender: lender(SERVING, 1),
+            follow: false,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(drain_started(&mut fx.pool).is_empty());
+    let mut saw_returned = false;
+    let mut saw_imported = false;
+    while let Some((_, id, comp)) = fx.pool.next_completion() {
+        match (id, comp) {
+            (RequestId(0), Completion::Returned { owner: OwnerId(1) }) => {
+                saw_returned = true;
+            }
+            (id, Completion::Imported { pages }) if id == final_id && pages.is_empty() => {
+                saw_imported = true;
+            }
+            other => panic!("unexpected completion: {other:?}"),
+        }
+    }
+    assert!(
+        saw_returned,
+        "zero-page same-host Import must immediately give_back the standing lend"
+    );
+    assert!(saw_imported, "zero-page same-host Import must succeed");
+    assert!(
+        !fx.pool.give_back(SERVING, OwnerId(1)),
+        "standing lend must already be cleared after zero-page Import"
+    );
+    fx.checked();
+}
+
+/// Zero-page cross-host `Request::Import { tables: [], follow: false }` must emit a remote
+/// `ImportWork` task (with `pages: []`, `lent: true`, `follow: false`), keep `pool.tasks()` active
+/// until the remote return finishes, and complete with `Completion::Imported { pages: [] }`.
+#[test]
+fn zero_page_cross_host_import_emits_return_task_and_completes_cleanly() {
+    let mut fx = Fixture::new();
+    fx.attach(2, DECODE);
+    let final_id = fx.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: Vec::new(),
+            lender: Lender {
+                endpoint: Some("10.0.0.9:9000".to_owned()),
+                session: 42,
+                owner: OwnerId(7),
+            },
+            follow: false,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(drain_started(&mut fx.pool), [(QUEUE, final_id)]);
+    assert!(
+        fx.pool.tasks(&[]),
+        "in-flight zero-page cross-host lend return must block quiescence until ended"
+    );
+    let work = fx
+        .pool
+        .import_work((QUEUE, final_id))
+        .expect("import_work must exist for zero-page remote return");
+    assert!(!work.follow);
+    assert!(work.lent);
+    assert!(work.pages.is_empty());
+    assert_eq!(work.lender.endpoint.as_deref(), Some("10.0.0.9:9000"));
+    assert_eq!(work.lender.session, 42);
+    assert_eq!(work.lender.owner, OwnerId(7));
+
+    fx.pool.ended((QUEUE, final_id), true);
+    assert_eq!(
+        fx.response(final_id),
+        Some(Completion::Imported { pages: Vec::new() })
+    );
+    assert!(
+        !fx.pool.tasks(&[]),
+        "pool must be quiescent once zero-page remote return ends"
+    );
+    fx.checked();
+}

@@ -231,10 +231,36 @@ fn local_copy_delegation_requires_same_pid_v57_and_device_spans() {
         destination_pitch: 0,
     };
 
-    // Same PID + version 57 + device-to-device spans => eligible for in-process delegation.
+    // Same PID + version >= 57 WITHOUT explicit `SetLocalCopy { enabled: true }` opt-in MUST NOT
+    // delegate (regression for `#2024`/`#2102`: plain `Role::Head` clients without an active
+    // `Event::LocalCopy` reader loop must route through Transfer Server rather than hanging).
+    assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
+
+    // Once `dst_head` opts in (`local_copy_enabled = true`), device-to-device spans delegate.
+    server
+        .connections
+        .clients
+        .get_mut(&2)
+        .unwrap()
+        .local_copy_enabled = true;
     assert!(server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
     assert!(!server.can_delegate_local_copy(2, 1, &[]));
     assert!(!server.can_delegate_local_copy(2, 1, &[dev_span.clone(), host_span]));
+
+    // Opting back out (`local_copy_enabled = false`) immediately stops delegation again.
+    server
+        .connections
+        .clients
+        .get_mut(&2)
+        .unwrap()
+        .local_copy_enabled = false;
+    assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
+    server
+        .connections
+        .clients
+        .get_mut(&2)
+        .unwrap()
+        .local_copy_enabled = true;
 
     // Cross-binary / separate process PID => stays on Transfer Server.
     server.connections.clients.get_mut(&1).unwrap().pid = 9999;
@@ -260,6 +286,54 @@ fn local_copy_delegation_requires_same_pid_v57_and_device_spans() {
     assert!(server.local_copy_done(2, 77, true, false).is_ok());
     assert!(server.transfers.local_copies.is_empty());
     assert!(server.local_copy_done(2, 77, true, false).is_err());
+}
+
+/// Regression for `#2024`/`#2102`: `Request::SetLocalCopy` is accepted only from a local engine
+/// head (`epoch > 0`), rejected for a daemon claim head (`epoch == 0`), and toggles
+/// `local_copy_enabled` deterministically over the real Unix socket protocol.
+#[test]
+fn set_local_copy_rpc_enforces_engine_head_and_toggles_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("storage.sock");
+    let (listener, lock) = bound(&path);
+    let control = Arc::new(super::Control::new().unwrap());
+    let thread = running(server_on(listener), Arc::clone(&control), lock);
+
+    let mut daemon = ::storage::Client::connect(
+        &path,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        daemon.set_local_copy(true).is_err(),
+        "daemon head (epoch == 0) must not opt into LocalCopy delegation"
+    );
+    let claim = daemon
+        .claim(::storage::Claimant::Head, 1, Vec::new(), Vec::new())
+        .unwrap();
+
+    let mut engine = ::storage::Client::connect(
+        &path,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    engine.set_local_copy(true).unwrap();
+    engine.set_local_copy(false).unwrap();
+    engine.close().unwrap();
+    daemon.close().unwrap();
+
+    control.stop();
+    assert!(!thread.join().unwrap().0);
 }
 
 #[test]

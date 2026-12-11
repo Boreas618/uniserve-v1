@@ -173,6 +173,11 @@ impl BlockRanges {
         self.by_class.is_empty()
     }
 
+    /// Removes all stored ranges.
+    pub(in crate::scheduler) fn clear(&mut self) {
+        self.by_class.clear();
+    }
+
     /// Whether `self` covers every block position contained in `target`.
     pub(in crate::scheduler) fn covers(&self, target: &Self) -> bool {
         target.by_class.iter().all(|(&class, ranges)| {
@@ -246,6 +251,10 @@ pub(in crate::scheduler) enum ImportPhase {
         endpoint: Option<String>,
         /// Whether a `Request::Import { follow: true }` is currently open on the pool.
         follow_active: bool,
+        /// Ranges already covered by the currently open `Request::Import { follow: true }`
+        /// (cleared when `follow_active` becomes `false`), so a second `Message::Precopy` reuses
+        /// the live open follow instead of deadlocking on `pending_follow`.
+        covered_by_follow: BlockRanges,
         /// Number of in-flight zero-copy `Request::Pin` chunks for seeded prefix blocks
         /// (`FollowOrigin::Precopy` only).
         pinning_pending: usize,
@@ -679,6 +688,35 @@ impl HandoffState {
 }
 
 impl Scheduler {
+    /// Total slot rows currently held (`groups[index].held`) plus any in-flight intra-engine
+    /// migrations (`MoveStage::Lending`) committed to attach onto `index` once their
+    /// `Request::Lend` completes (excluding migrations that already have an attached intra-group
+    /// follower holder on `index` counted in `groups[index].held`).
+    pub(in crate::scheduler) fn group_slot_demand(&self, index: usize) -> u32 {
+        let held = self.groups[index].held;
+        let lending_unfollowed = self
+            .handoff
+            .imports
+            .values()
+            .filter(|entry| {
+                entry.home == index
+                    && matches!(
+                        entry.phase,
+                        ImportPhase::Moving {
+                            stage: MoveStage::Lending,
+                            ..
+                        }
+                    )
+                    && entry.lender.is_none_or(|(session, from)| {
+                        !self.handoff.imports.values().any(|f| {
+                            f.home == index && f.is_following() && f.lender == Some((session, from))
+                        })
+                    })
+            })
+            .count();
+        held.saturating_add(u32::try_from(lending_unfollowed).unwrap_or(u32::MAX))
+    }
+
     /// Combined holder count of `key` on `group`, summing `core::contexts` (`Cell::Shared`) and
     /// active in-place adopted continuations (`Request::Take` -> `Cell::Own` duplicates).
     pub(in crate::scheduler) fn effective_holder_count(&self, group: usize, key: &Key) -> usize {

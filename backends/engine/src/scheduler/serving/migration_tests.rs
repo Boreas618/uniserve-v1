@@ -91,6 +91,14 @@ struct TwoGroupFixture {
 
 impl TwoGroupFixture {
     fn new(lease: Option<Duration>) -> Self {
+        Self::build(lease, true)
+    }
+
+    fn new_attention_only(lease: Option<Duration>) -> Self {
+        Self::build(lease, false)
+    }
+
+    fn build(lease: Option<Duration>, hybrid: bool) -> Self {
         let mut pool_pair = QueuePair::create(1 << 20, 1).expect("QueuePair::create");
         let sched_pair =
             QueuePair::open(pool_pair.duplicate().expect("QueuePair::duplicate"), true)
@@ -99,34 +107,35 @@ impl TwoGroupFixture {
         while pool_pair.next_request(&mut scratch).expect("drain init") {}
 
         let block_size = 16u32;
-        let classes = vec![
-            Class {
-                units: 1,
-                host: None,
-                tensors: [1; 32],
-                encoding: [0x11; 32],
-                context: Some(Context::Appended {
-                    positions: block_size,
-                }),
-                pages: vec![(64, 64)],
-            },
-            Class {
+        let mut classes = vec![Class {
+            units: 1,
+            host: None,
+            tensors: [1; 32],
+            encoding: [0x11; 32],
+            context: Some(Context::Appended {
+                positions: block_size,
+            }),
+            pages: vec![(64, 64)],
+        }];
+        if hybrid {
+            classes.push(Class {
                 units: 1,
                 host: None,
                 tensors: [2; 32],
                 encoding: [0x22; 32],
                 context: Some(Context::Overwritten),
                 pages: vec![(64, 64)],
-            },
-            Class {
-                units: 0,
-                host: None,
-                tensors: [0; 32],
-                encoding: [0; 32],
-                context: None,
-                pages: Vec::new(),
-            },
-        ];
+            });
+        }
+        let trajectory = classes.len() as u8;
+        classes.push(Class {
+            units: 0,
+            host: None,
+            tensors: [0; 32],
+            encoding: [0; 32],
+            context: None,
+            pages: Vec::new(),
+        });
         let regions = vec![
             Region {
                 name: "kv-g0".to_owned(),
@@ -153,6 +162,16 @@ impl TwoGroupFixture {
                 memory: String::new(),
             },
         ];
+        let g0_regions = if hybrid {
+            vec![vec![0], vec![0], Vec::new()]
+        } else {
+            vec![vec![0], Vec::new()]
+        };
+        let g1_regions = if hybrid {
+            vec![vec![1], vec![1], Vec::new()]
+        } else {
+            vec![vec![1], Vec::new()]
+        };
         let open = Open {
             oldest: VERSIONS.oldest(),
             newest: Some(VERSIONS.newest()),
@@ -160,13 +179,13 @@ impl TwoGroupFixture {
             trial: false,
             regions,
             classes,
-            trajectory: 2,
+            trajectory,
             groups: vec![
                 Group {
                     id: GroupId(0),
                     memory: "mem-g0".to_owned(),
                     slots: 8,
-                    regions: vec![vec![0], vec![0], Vec::new()],
+                    regions: g0_regions,
                     receives: Vec::new(),
                     parts: Vec::new(),
                 },
@@ -174,7 +193,7 @@ impl TwoGroupFixture {
                     id: GroupId(1),
                     memory: "mem-g1".to_owned(),
                     slots: 8,
-                    regions: vec![vec![1], vec![1], Vec::new()],
+                    regions: g1_regions,
                     receives: Vec::new(),
                     parts: Vec::new(),
                 },
@@ -211,11 +230,19 @@ impl TwoGroupFixture {
                 Shape::decode(8, true),
                 Shape::decode(8, false),
             ]);
-            cap.cache_groups = vec![
-                (ContextPolicy::append(), 16),
-                (ContextPolicy::overwrite(), 16),
-            ];
-            cap.seeds = vec![Key([0x11; 32]), Key([0x22; 32])];
+            cap.cache_groups = if hybrid {
+                vec![
+                    (ContextPolicy::append(), 16),
+                    (ContextPolicy::overwrite(), 16),
+                ]
+            } else {
+                vec![(ContextPolicy::append(), 16)]
+            };
+            cap.seeds = if hybrid {
+                vec![Key([0x11; 32]), Key([0x22; 32])]
+            } else {
+                vec![Key([0x11; 32])]
+            };
             cap
         };
 
@@ -1443,4 +1470,127 @@ fn intra_group_streaming_follow_adopts_followed_blocks_and_moves_only_tail() {
         Some((follower_owner, vec![(0, 2, 1), (1, 0, 1)], false)),
         "final move Import must adopt follower_owner and copy ONLY unfollowed KV tail (0, 2, 1) plus final overwritten state (1, 0, 1)"
     );
+}
+
+/// Regression for `#2082` Defect 2: on a pure-attention model whose prompt length is an exact
+/// multiple of `block_size` (32 tokens = 2 blocks), when an intra-group follower already streamed
+/// every block (`move_tables.is_empty()`), `move_lent` must advance into `MoveStage::Importing`
+/// and submit a zero-page `Request::Import { tables: [], lender: from, follow: false }` (returning
+/// `from`'s lend rather than issuing `Request::Detach` or stalling in `MoveStage::Lending`), and
+/// complete the migration cleanly when `Completion::Imported { pages: [] }` lands.
+#[test]
+fn intra_group_streaming_follow_all_blocks_followed_completes_move_and_returns_lend() {
+    let mut fix = TwoGroupFixture::new_attention_only(None);
+    let (from_owner, _) = fix.land_prefill_on_group0(1, (1..33).collect());
+
+    // 1. Follow all 2 blocks (32 tokens / 16) onto Group 1.
+    fix.sched.start_intra_group_follow(from_owner, 1, 32, 0);
+    fix.sched.step();
+    let reqs = fix.flush_stamped_for(GroupId(1));
+    let mut follower_owner = None;
+    let mut follow_id = None;
+    for (pid, req) in reqs {
+        match req {
+            PoolRequest::Attach { owner, group } => {
+                assert_eq!(group, GroupId(1));
+                follower_owner = Some(owner);
+                fix.push_completion(pid, Completion::Attached { slot: 0 });
+            }
+            PoolRequest::Import {
+                owner,
+                tables,
+                follow: true,
+                ..
+            } => {
+                assert_eq!(tables, vec![(0, 0, 2)]);
+                follower_owner = Some(owner);
+                follow_id = Some(pid);
+            }
+            other => panic!("unexpected follow request: {other:?}"),
+        }
+    }
+    let follower_owner = follower_owner.expect("follower attached");
+    let follow_id = follow_id.expect("follow Import submitted");
+
+    // 2. All 2 blocks arrive before migration starts.
+    fix.push_completion(
+        follow_id,
+        Completion::Followed {
+            blocks: vec![(0, 0), (0, 1)],
+            pages: Vec::new(),
+            done: true,
+        },
+    );
+    fix.sched.step();
+    assert_eq!(fix.sched.handoff.imports[&follower_owner].held.len(), 2);
+
+    // 3. Migrate from Group 0 -> Group 1: `move_tables` is empty, so `move_lent` must enter
+    //    `MoveStage::Importing` and submit a zero-page `Request::Import` referencing `from_owner`
+    //    (NOT `Request::Detach`).
+    fix.start_move_to_group(1, 1);
+    let move_reqs = fix.flush_stamped_for(GroupId(0));
+    let lend_id = move_reqs
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Lend { owner, .. } if *owner == from_owner => Some(*pid),
+            _ => None,
+        })
+        .expect("group migration submits Request::Lend");
+    fix.push_completion(lend_id, Completion::Done);
+    fix.sched.step();
+
+    let after_lend = fix.flush_stamped_for(GroupId(1));
+    assert!(
+        !after_lend.iter().any(
+            |(_, req)| matches!(req, PoolRequest::Detach { owner, .. } if *owner == from_owner)
+        ),
+        "zero-page move must return lend via Request::Import, never Detach a lent owner"
+    );
+    let (import_id, import_owner, import_tables, import_lender) = after_lend
+        .iter()
+        .find_map(|(pid, req)| match req {
+            PoolRequest::Import {
+                owner,
+                tables,
+                lender,
+                follow: false,
+                ..
+            } => Some((*pid, *owner, tables.clone(), lender.owner)),
+            _ => None,
+        })
+        .expect("zero-page move must submit Request::Import { tables: [], follow: false }");
+    assert_eq!(import_owner, follower_owner);
+    assert!(import_tables.is_empty());
+    assert_eq!(import_lender, from_owner);
+
+    // 4. Answer `Completion::Imported { pages: [] }` -> `move_imported` must advance past
+    //    `MoveStage::Importing`, commit copied shared blocks, release Group 0 slot, and complete
+    //    the migration without hanging!
+    fix.push_completion(import_id, Completion::Imported { pages: Vec::new() });
+    fix.sched.step();
+    assert_eq!(
+        fix.sched.groups[0].held, 0,
+        "Group 0 source slot must be released after zero-page move lands"
+    );
+    let commits = fix.flush_stamped_for(GroupId(1));
+    for (pid, req) in commits {
+        if matches!(req, PoolRequest::Commit { .. }) {
+            fix.push_completion(pid, Completion::Committed);
+        }
+    }
+    fix.sched.step();
+    assert!(
+        !fix.sched.handoff.imports.contains_key(&follower_owner),
+        "Moving entry must complete and leave HandoffState::imports"
+    );
+    assert!(
+        !fix.sched
+            .requests
+            .get(&RequestId(1))
+            .unwrap()
+            .handoff
+            .moving,
+        "request must no longer be marked moving after zero-page intra-group migration completes"
+    );
+    assert_eq!(fix.sched.requests.homes.get(&RequestId(1)), Some(&1));
 }

@@ -179,7 +179,7 @@ impl Scheduler {
             if self
                 .groups
                 .get(home)
-                .is_none_or(|g| g.held >= g.capacity.slots)
+                .is_none_or(|g| self.group_slot_demand(home) >= g.capacity.slots)
             {
                 tracing::info!(
                     scheduler = self.policy.index,
