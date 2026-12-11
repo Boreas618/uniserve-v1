@@ -975,6 +975,34 @@ impl SelectionRoots {
     }
 }
 
+/// Exchanges local step success/failure across `host` BEFORE the next collective so a single-rank
+/// local error aborts every rank together instead of stranding sibling ranks in a subsequent
+/// `broadcast` / `all_gather` / NCCL collective.
+pub(super) fn agree_host_step<T>(host: &HostGroup, local: Result<T>, what: &str) -> Result<T> {
+    let members = host.size();
+    if members <= 1 {
+        return local;
+    }
+    let ok_byte = [u8::from(local.is_ok())];
+    let mut statuses = vec![0u8; members];
+    host.all_gather_fixed(&ok_byte, &mut statuses)
+        .with_context(|| format!("exchanging consensus for {what}"))?;
+    if statuses.contains(&0) {
+        return match local {
+            Err(err) => Err(err),
+            Ok(_) => {
+                let failed: Vec<usize> = statuses
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(rank, &ok)| (ok == 0).then_some(rank))
+                    .collect();
+                bail!("{what} failed on peer rank(s) {failed:?}")
+            }
+        };
+    }
+    local
+}
+
 /// Checks that every process holding a member of `host` reads and records kernel selections in
 /// the same roots, `own` being this member's statement ([`SelectionRoots::of_process`]), so that the group's ranks run one choice for a problem (`ops::selection`).
 ///
@@ -1011,7 +1039,10 @@ pub(super) fn share_selections(host: &HostGroup, own: SelectionRoots) -> Result<
     }
 
     // Member 0's mark: a file named by its host, its process and the time, so no earlier start's
-    // file can stand in for it. A member 0 with no writable root broadcasts no name.
+    // file can stand in for it. Broadcast a status-prefixed payload (`0` = member 0 create error,
+    // `1` = member 0 has no writable root, `2` + name bytes = mark created) so a create error on
+    // member 0 aborts every rank together instead of stranding peers inside `broadcast_bytes`.
+    let mut mark_error: Option<anyhow::Error> = None;
     let mark = match (&own.roots, host.rank()) {
         (Some((_, writable)), 0) => {
             let nanos = std::time::SystemTime::now()
@@ -1019,16 +1050,42 @@ pub(super) fn share_selections(host: &HostGroup, own: SelectionRoots) -> Result<
                 .map_or(0, |since| since.as_nanos());
             let name = format!(".shared-{}-{}-{nanos}", own.host, own.process);
             let path = writable.join(&name);
-            std::fs::File::create_new(&path).with_context(|| {
-                format!("creating the selection root's mark {}", path.display())
-            })?;
-            Some((name, path))
+            match std::fs::File::create_new(&path)
+                .with_context(|| format!("creating the selection root's mark {}", path.display()))
+            {
+                Ok(_) => Some((name, path)),
+                Err(err) => {
+                    mark_error = Some(err);
+                    None
+                }
+            }
         }
         _ => None,
     };
-    let broadcast =
-        (host.rank() == 0).then(|| mark.as_ref().map_or(&[][..], |(name, _)| name.as_bytes()));
-    let name = host.broadcast_bytes(broadcast, 0)?;
+    let payload: Option<Vec<u8>> = (host.rank() == 0).then(|| {
+        if mark_error.is_some() {
+            vec![0u8]
+        } else if let Some((ref name, _)) = mark {
+            let mut buf = Vec::with_capacity(1 + name.len());
+            buf.push(2u8);
+            buf.extend_from_slice(name.as_bytes());
+            buf
+        } else {
+            vec![1u8]
+        }
+    });
+    let broadcasted = host.broadcast_bytes(payload.as_deref(), 0)?;
+    let name: Vec<u8> = match broadcasted.split_first() {
+        Some((&0, _)) => {
+            return match mark_error {
+                Some(err) => Err(err),
+                None => bail!("member 0 failed to create the selection root's mark"),
+            };
+        }
+        Some((&1, _)) => Vec::new(),
+        Some((&2, rest)) => rest.to_vec(),
+        _ => bail!("invalid selection-root mark broadcast payload"),
+    };
     let sees = match &own.roots {
         Some((_, writable)) if !name.is_empty() => {
             let name = String::from_utf8(name).context("reading member 0's mark")?;
@@ -1175,80 +1232,99 @@ fn load_rank(
     // the choices; nothing has been chosen yet, so a group that cannot share fails here. Meta
     // starts resolve and compile no device kernels (`start::start` sets no selection roots).
     if !matches!(backing, Backing::Meta { .. }) {
-        SelectionRoots::of_process()
-            .and_then(|own| share_selections(&host, own))
+        let own = agree_host_step(
+            &host,
+            SelectionRoots::of_process(),
+            "reading kernel selection roots",
+        )
+        .context("checking that the group's processes share kernel selections")?;
+        share_selections(&host, own)
             .context("checking that the group's processes share kernel selections")?;
     }
 
     // Step 1: the rank's Storage Server client, the epoch's limit of its GPU, and registration of
     // this device's private VMM ledger (`Item::Private` / `Item::Shadow`) and exclusive
     // measurement window hook BEFORE any CUDA context, NCCL communicator, or private allocation.
-    let (client, private, _context, replaces_local) = match backing {
-        Backing::Serving { storage, .. } => {
-            let client = StorageClient::connect_rank(
+    // Exchange Step 1 readiness across `host` before entering Step 3 (`communicator_over`) so a
+    // single-rank storage/context failure never strands peer ranks inside the first collective.
+    let step1_local = (|| -> Result<_> {
+        let state = match backing {
+            Backing::Serving { storage, .. } => {
+                let client = StorageClient::connect_rank(
+                    storage,
+                    model_runner.group(),
+                    model_runner.rank(),
+                    model_runner.engine_id(),
+                )
+                .context("connecting to the Storage Server")?;
+                let (_, fraction) = model_runner.fractions()?;
+                let replaces_local = client
+                    .state_quota(device, fraction)
+                    .context("stating this rank's quota of its device")?;
+                let private = client
+                    .register_private_device(device, ::storage::StorageTag::Private)
+                    .context("registering the serving rank's private VMM and window hooks")?
+                    .map(Arc::new);
+                let initial = platform::private::settle_initial_driver_bytes(
+                    device,
+                    platform::private::StorageTag::Process,
+                )
+                .context("settling initial driver process bytes on device")?;
+                // If startup context preload did not retain the primary context yet, retain it
+                // inside an exclusive measured window before NCCL or weights.
+                let context = if initial == 0 {
+                    let (ctx, _) = platform::private::measure_process(device, || {
+                        platform::PrimaryContext::retain(device)
+                    })
+                    .context("retaining CUDA primary context inside measured window")?;
+                    Some(ctx)
+                } else {
+                    None
+                };
+                (Some(client), private, context, replaces_local)
+            }
+            // A sanitizer rank reads what the serving epoch retains and books all its device
+            // storage inside its isolated `PrivateScope` under `StorageTag::Sanitizer` (outside
+            // the deployment quota, bounded by `memory_limit` and whole-GPU room), never colliding
+            // with live serving's `DeviceAccounting` or sampling live serving's driver footprint.
+            Backing::Sanitizer {
                 storage,
-                model_runner.group(),
-                model_runner.rank(),
-                model_runner.engine_id(),
-            )
-            .context("connecting to the Storage Server")?;
-            let (_, fraction) = model_runner.fractions()?;
-            let replaces_local = client
-                .state_quota(device, fraction)
-                .context("stating this rank's quota of its device")?;
-            let private = client
-                .register_private_device(device, ::storage::StorageTag::Private)
-                .context("registering the serving rank's private VMM and window hooks")?
-                .map(Arc::new);
-            let initial = platform::private::settle_initial_driver_bytes(
-                device,
-                platform::private::StorageTag::Process,
-            )
-            .context("settling initial driver process bytes on device")?;
-            // If startup context preload did not retain the primary context yet, retain it inside
-            // an exclusive measured window before NCCL or weights.
-            let context = if initial == 0 {
-                let (ctx, _) = platform::private::measure_process(device, || {
-                    platform::PrimaryContext::retain(device)
-                })
-                .context("retaining CUDA primary context inside measured window")?;
-                Some(ctx)
-            } else {
-                None
-            };
-            (Some(client), private, context, replaces_local)
-        }
-        // A sanitizer rank reads what the serving epoch retains and books all its device storage
-        // inside its isolated `PrivateScope` under `StorageTag::Sanitizer` (outside the deployment
-        // quota, bounded by `memory_limit` and whole-GPU room), never colliding with live
-        // serving's `DeviceAccounting` or sampling live serving's driver footprint.
-        Backing::Sanitizer {
-            storage,
-            engine_id,
-            memory_limit,
-            ..
-        } => {
-            let client = StorageClient::connect_rank(
-                storage,
-                model_runner.group(),
-                model_runner.rank(),
                 engine_id,
-            )
-            .context("connecting the sanitizer rank to the Storage Server")?;
-            let private = client
-                .register_sanitizer_device(device, memory_limit)
-                .context("registering the sanitizer rank's isolated VMM and window hooks")?
-                .map(Arc::new);
-            (Some(client), private, None, false)
-        }
-        Backing::Meta { .. } => (None, None, None, false),
+                memory_limit,
+                ..
+            } => {
+                let client = StorageClient::connect_rank(
+                    storage,
+                    model_runner.group(),
+                    model_runner.rank(),
+                    engine_id,
+                )
+                .context("connecting the sanitizer rank to the Storage Server")?;
+                let private = client
+                    .register_sanitizer_device(device, memory_limit)
+                    .context("registering the sanitizer rank's isolated VMM and window hooks")?
+                    .map(Arc::new);
+                (Some(client), private, None, false)
+            }
+            Backing::Meta { .. } => (None, None, None, false),
+        };
+        check_slot_alive()?;
+        Ok(state)
+    })();
+    let (client, private, _context, replaces_local) = if matches!(backing, Backing::Meta { .. }) {
+        step1_local?
+    } else {
+        agree_host_step(
+            &host,
+            step1_local,
+            "initializing rank storage and device context",
+        )?
     };
     tracing::info!(
         rank = model_runner.rank(),
         elapsed_ms = elapsed_ms(),
         "the rank's storage client is open"
     );
-    check_slot_alive()?;
 
     // Step 3 + 4 overlapped: open the worker group's communicator (primary context + NCCL +
     // multicast) concurrently with loading the rank's meta model from checkpoint headers.
@@ -2915,50 +2991,195 @@ fn meeting_groups(model_runner: &ModelRunner) -> Result<Vec<Option<usize>>> {
 /// group's id and the host group carries it, one broadcast per group of more than one member,
 /// which every member of the host group takes part in, in the order the groups are stated;
 /// `Communicator::init` then blocks until every member of the rank's own group joined.
+///
+/// Every single-rank local check (`collective` validation, liveness, root `UniqueId` creation,
+/// init, and OOM reclaim) is folded into host consensus before the next collective so a local
+/// failure on one rank never strands peer ranks in a collective wait.
 fn communicator_over(
     host: &HostGroup,
     device: DeviceId,
     collective: &Collective,
     communicates: bool,
 ) -> Result<Option<platform::Communicator>> {
-    let members = host.size();
-    for group in &collective.groups {
-        if group.len() > 1 && group.iter().any(|member| *member >= members) {
-            bail!(
-                "a parallel group of members {group:?} in a host group of {members}: a group's \
-                 ranks are members of the host group"
-            );
-        }
+    let comm = communicator_over_with(
+        host,
+        collective,
+        communicates,
+        process_token(),
+        CommunicatorOps {
+            check_alive: &check_slot_alive,
+            new_unique_id: &platform::UniqueId::new,
+            init_comm: &|group, rank, all_local, id| {
+                let size = i32::try_from(group.len())
+                    .map_err(|_| platform::Error::InvalidArgument("group wider than i32".into()))?;
+                let member = i32::try_from(rank)
+                    .map_err(|_| platform::Error::InvalidArgument("rank past i32".into()))?;
+                if all_local {
+                    platform::Communicator::init_local(device, size, member, id)
+                } else {
+                    let exchange = |send: &[u8]| -> platform::Result<Vec<u8>> {
+                        let total = send.len().checked_mul(group.len()).ok_or_else(|| {
+                            platform::Error::InvalidArgument(
+                                "host exchange buffer length overflow".to_owned(),
+                            )
+                        })?;
+                        let mut records = vec![0u8; total];
+                        host.all_gather_subgroup(group, send, &mut records)
+                            .map_err(|err| platform::Error::InvalidArgument(err.to_string()))?;
+                        Ok(records)
+                    };
+                    platform::Communicator::init_with_exchange(
+                        device, size, member, &exchange, None, id,
+                    )
+                }
+            },
+            abort_comm: &|comm: platform::Communicator| {
+                let _ = comm.abort();
+            },
+            request_reclaim: &|attempt, reclaim_bytes| {
+                tracing::warn!(
+                    device = device.0,
+                    attempt,
+                    reclaim_bytes,
+                    "NCCL communicator initialization hit GPU OOM; requesting reclaim before \
+                     collective retry"
+                );
+                let freed = platform::private::request_reclaim(device, reclaim_bytes)
+                    .context("requesting GPU reclaim after NCCL communicator OOM")?;
+                let _ = platform::reclaim::flush();
+                Ok(freed)
+            },
+            flush_reclaim: &|| {
+                let _ = platform::reclaim::flush();
+            },
+        },
+    )?;
+
+    if let Some((ref communicator, all_local, group_len, rank)) = comm {
+        let timing = communicator.init_timing();
+        tracing::info!(
+            device = device.0,
+            rank,
+            size = group_len,
+            all_local,
+            symmetric = communicator.symmetric().is_some(),
+            primary_ctx_ms = timing.primary_ctx_ms,
+            nccl_init_ms = timing.nccl_init_ms,
+            multicast_ms = timing.multicast_ms,
+            "communicator initialized"
+        );
     }
+    Ok(comm.map(|(communicator, _, _, _)| communicator))
+}
+
+/// Communicator initializer callback for [`CommunicatorOps`].
+pub(super) type CommInitFn<'a, C> =
+    &'a dyn Fn(&[usize], usize, bool, &platform::UniqueId) -> platform::Result<C>;
+
+/// Injectable operations for [`communicator_over_with`], allowing pure-CPU multi-rank consensus
+/// verification without real NCCL or CUDA contexts.
+pub(super) struct CommunicatorOps<'a, C> {
+    pub(super) check_alive: &'a dyn Fn() -> Result<()>,
+    pub(super) new_unique_id: &'a dyn Fn() -> platform::Result<platform::UniqueId>,
+    pub(super) init_comm: CommInitFn<'a, C>,
+    pub(super) abort_comm: &'a dyn Fn(C),
+    pub(super) request_reclaim: &'a dyn Fn(usize, u64) -> Result<bool>,
+    pub(super) flush_reclaim: &'a dyn Fn(),
+}
+
+/// Collective consensus protocol backing [`communicator_over`].
+///
+/// Guarantees that every single-rank local error (invalid `collective` membership, shutdown
+/// liveness, root `UniqueId` creation, communicator init, or OOM reclaim failure) is exchanged
+/// through `host` before the next collective so every rank aborts cleanly together.
+pub(super) fn communicator_over_with<C>(
+    host: &HostGroup,
+    collective: &Collective,
+    communicates: bool,
+    token: [u8; 16],
+    ops: CommunicatorOps<'_, C>,
+) -> Result<Option<(C, bool, usize, usize)>> {
+    let members = host.size();
+    let local_valid = (|| -> Result<()> {
+        for group in &collective.groups {
+            if group.len() > 1 && group.iter().any(|member| *member >= members) {
+                bail!(
+                    "a parallel group of members {group:?} in a host group of {members}: a \
+                     group's ranks are members of the host group"
+                );
+            }
+            if group.len() > 1 && i32::try_from(group.len()).is_err() {
+                bail!("a group wider than NCCL addresses");
+            }
+        }
+        if let Some((_, rank)) = collective.member
+            && i32::try_from(rank).is_err()
+        {
+            bail!("a rank past what NCCL addresses");
+        }
+        Ok(())
+    })();
+    if !communicates {
+        local_valid?;
+        return Ok(None);
+    }
+
+    // Fold local pre-validation and liveness into the very first host collective alongside the
+    // process identity token so a single-rank local failure never strands peers in subsequent
+    // broadcasts or NCCL init.
+    let pre_check = local_valid.and_then(|()| (ops.check_alive)());
+    const ENTRY_LEN: usize = 1 + 16;
+    let mut entry = [0u8; ENTRY_LEN];
+    entry[0] = u8::from(pre_check.is_ok());
+    entry[1..].copy_from_slice(&token);
+    let mut entries = vec![0u8; members * ENTRY_LEN];
+    host.all_gather_fixed(&entry, &mut entries)?;
+    if (0..members).any(|r| entries[r * ENTRY_LEN] == 0) {
+        return match pre_check {
+            Err(err) => Err(err),
+            Ok(()) => bail!("communicator pre-check failed on a peer rank"),
+        };
+    }
+
     let mine = collective.member.filter(|(index, _)| {
         collective
             .groups
             .get(*index)
             .is_some_and(|group| group.len() > 1)
     });
-    if !communicates {
-        return Ok(None);
-    }
-
-    let token = process_token();
-    let mut processes = vec![0u8; members * token.len()];
-    host.all_gather_fixed(&token, &mut processes)?;
 
     const MAX_NCCL_OOM_ATTEMPTS: usize = 6;
     let mut reclaim_bytes: u64 = 256 << 20;
     for attempt in 0..MAX_NCCL_OOM_ATTEMPTS {
-        check_slot_alive()?;
+        if attempt > 0 {
+            agree_host_step(
+                host,
+                (ops.check_alive)(),
+                "communicator retry liveness check",
+            )?;
+        }
         let mut own = None;
         for (index, group) in collective.groups.iter().enumerate() {
             let Some(&root) = group.first().filter(|_| group.len() > 1) else {
                 continue;
             };
-            let id = if host.rank() == root {
-                Some(platform::UniqueId::new()?)
+            // Never short-circuit on `root` before `broadcast_bytes`: broadcast an empty payload
+            // on local `UniqueId` error so every non-root rank exits cleanly instead of hanging.
+            let (id_bytes, root_error) = if host.rank() == root {
+                match (ops.new_unique_id)() {
+                    Ok(id) => (Some(id.0.to_vec()), None),
+                    Err(err) => (Some(Vec::new()), Some(err)),
+                }
             } else {
-                None
+                (None, None)
             };
-            let bytes = host.broadcast_bytes(id.as_ref().map(|id| &id.0[..]), root)?;
+            let bytes = host.broadcast_bytes(id_bytes.as_deref(), root)?;
+            if bytes.is_empty() {
+                return match root_error {
+                    Some(err) => Err(err).context("creating communicator unique id"),
+                    None => bail!("root rank {root} failed to create communicator unique id"),
+                };
+            }
             if mine.is_some_and(|(held, _)| held == index) {
                 own = Some(platform::UniqueId(bytes.try_into().map_err(
                     |bytes: Vec<u8>| {
@@ -2968,37 +3189,19 @@ fn communicator_over(
             }
         }
 
-        let mut outcome: Result<Option<platform::Communicator>, platform::Error> = Ok(None);
+        let mut outcome: Result<Option<(C, bool, usize, usize)>, platform::Error> = Ok(None);
         if let (Some((index, rank)), Some(id)) = (mine, own) {
             let group = &collective.groups[index];
             let local_count = group
                 .iter()
                 .filter(|&&m| {
-                    &processes[m * token.len()..(m + 1) * token.len()] == token.as_slice()
+                    let base = m * ENTRY_LEN + 1;
+                    &entries[base..base + token.len()] == token.as_slice()
                 })
                 .count();
             let all_local = local_count == group.len();
-            let size = i32::try_from(group.len()).context("a group wider than NCCL addresses")?;
-            let member = i32::try_from(rank).context("a rank past what NCCL addresses")?;
-            let initialized = if all_local {
-                platform::Communicator::init_local(device, size, member, &id)
-            } else {
-                let exchange = |send: &[u8]| -> platform::Result<Vec<u8>> {
-                    let total = send.len().checked_mul(group.len()).ok_or_else(|| {
-                        platform::Error::InvalidArgument(
-                            "host exchange buffer length overflow".to_owned(),
-                        )
-                    })?;
-                    let mut records = vec![0u8; total];
-                    host.all_gather_subgroup(group, send, &mut records)
-                        .map_err(|err| platform::Error::InvalidArgument(err.to_string()))?;
-                    Ok(records)
-                };
-                platform::Communicator::init_with_exchange(
-                    device, size, member, &exchange, None, &id,
-                )
-            };
-            outcome = initialized.map(Some);
+            outcome = (ops.init_comm)(group, rank, all_local, &id)
+                .map(|c| Some((c, all_local, group.len(), rank)));
         }
 
         // All-gather per-rank init status across the host group so an OOM on any rank aborts
@@ -3015,40 +3218,19 @@ fn communicator_over(
         let any_non_oom = statuses.contains(&2);
         let any_oom = statuses.contains(&1);
         if !any_non_oom && !any_oom {
-            let comm = outcome.context("joining a communicator")?;
-            if let Some(ref communicator) = comm
-                && let Some((index, rank)) = mine
-            {
-                let group = &collective.groups[index];
-                let all_local = group.iter().all(|&m| {
-                    &processes[m * token.len()..(m + 1) * token.len()] == token.as_slice()
-                });
-                let timing = communicator.init_timing();
-                tracing::info!(
-                    device = device.0,
-                    rank,
-                    size = group.len(),
-                    all_local,
-                    symmetric = communicator.symmetric().is_some(),
-                    primary_ctx_ms = timing.primary_ctx_ms,
-                    nccl_init_ms = timing.nccl_init_ms,
-                    multicast_ms = timing.multicast_ms,
-                    "communicator initialized"
-                );
-            }
-            return Ok(comm);
+            return outcome.context("joining a communicator");
         }
 
         // Tear down any communicator that succeeded locally before retrying or failing.
         let init_error = match outcome {
-            Ok(Some(comm)) => {
-                let _ = comm.abort();
+            Ok(Some((comm, _, _, _))) => {
+                (ops.abort_comm)(comm);
                 None
             }
             Ok(None) => None,
             Err(err) => Some(err),
         };
-        let _ = platform::reclaim::flush();
+        (ops.flush_reclaim)();
 
         if any_non_oom || attempt + 1 >= MAX_NCCL_OOM_ATTEMPTS {
             match init_error {
@@ -3060,29 +3242,37 @@ fn communicator_over(
             }
         }
 
+        // Never short-circuit on a local `request_reclaim` error before the host all-gather:
+        // encode `0 = exhausted`, `1 = freed`, `2 = error` so every peer observes the failure
+        // together instead of hanging inside `all_gather_fixed`.
         let mut reclaimed_local: u8 = 1;
+        let mut reclaim_error: Option<anyhow::Error> = None;
         if status_byte[0] == 1 {
-            tracing::warn!(
-                device = device.0,
-                attempt = attempt + 1,
-                reclaim_bytes,
-                "NCCL communicator initialization hit GPU OOM; requesting reclaim before collective retry"
-            );
-            let freed = platform::private::request_reclaim(device, reclaim_bytes)
-                .context("requesting GPU reclaim after NCCL communicator OOM")?;
-            let _ = platform::reclaim::flush();
-            reclaimed_local = u8::from(freed);
-            reclaim_bytes = reclaim_bytes.saturating_mul(2);
+            match (ops.request_reclaim)(attempt + 1, reclaim_bytes) {
+                Ok(freed) => {
+                    reclaimed_local = u8::from(freed);
+                    reclaim_bytes = reclaim_bytes.saturating_mul(2);
+                }
+                Err(err) => {
+                    reclaimed_local = 2;
+                    reclaim_error = Some(err);
+                }
+            }
         }
         let mut reclaim_outcomes = vec![0u8; members];
         host.all_gather_fixed(&[reclaimed_local], &mut reclaim_outcomes)?;
-        if reclaim_outcomes.contains(&0) {
+        if reclaim_outcomes.contains(&2) || reclaim_outcomes.contains(&0) {
+            if let Some(err) = reclaim_error {
+                return Err(err);
+            }
             match init_error {
                 Some(err) => {
-                    return Err(err).context("joining a communicator after reclaim exhausted");
+                    return Err(err).context("joining a communicator after reclaim failed");
                 }
                 None => {
-                    bail!("joining a communicator failed: peer GPU exhausted reclaim after OOM")
+                    bail!(
+                        "joining a communicator failed: peer GPU reclaim failed or exhausted after OOM"
+                    )
                 }
             }
         }

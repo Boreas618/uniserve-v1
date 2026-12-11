@@ -1514,3 +1514,243 @@ fn sanitizer_apply_delta_after_driver_rise_never_commits_over_limit_and_stays_re
 
     accounting.clear_reservations();
 }
+
+/// Verifies RAII `SegmentAllocationTxn` releases every allocated storage ID on uncommitted drop
+/// and on failed `commit()`, while never issuing a rollback `Put` after a committed `put()`.
+#[test]
+fn segment_allocation_txn_rolls_back_allocated_ids_on_drop_and_put_error_only() {
+    use std::os::unix::net::UnixListener;
+    use storage::protocol::{ClientMessage, ErrorKind, Request, Response, ServerMessage, Welcome};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("mock-seg-txn.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server_thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut conn = Connection::new(stream).unwrap();
+        let (ClientMessage::Hello(hello), _) = conn.recv_next_with::<ClientMessage>().unwrap()
+        else {
+            panic!("expected Hello");
+        };
+        conn.deliver(&ServerMessage::Welcome(Welcome::of_version(
+            &hello,
+            storage::protocol::VERSIONS.newest(),
+        )))
+        .unwrap();
+
+        let mut seen_puts: Vec<(Vec<u64>, usize)> = Vec::new();
+        while let Ok((ClientMessage::Request { id, request }, _)) =
+            conn.recv_next_with::<ClientMessage>()
+        {
+            match request {
+                Request::Put { storages, tensors } => {
+                    let tensor_count = tensors.len();
+                    seen_puts.push((storages.clone(), tensor_count));
+                    // Fail the second Put (simulating a Storage Server error during commit) so
+                    // `SegmentAllocationTxn::commit` must issue a rollback Put with empty tensors.
+                    if seen_puts.len() == 2 {
+                        conn.deliver(&ServerMessage::Response {
+                            id,
+                            response: Response::Error {
+                                kind: ErrorKind::Quota,
+                                message: "simulated put failure".into(),
+                            },
+                        })
+                        .unwrap();
+                    } else {
+                        conn.deliver(&ServerMessage::Response {
+                            id,
+                            response: Response::Put,
+                        })
+                        .unwrap();
+                    }
+                }
+                Request::List => {
+                    conn.deliver(&ServerMessage::Response {
+                        id,
+                        response: Response::Listing(Box::new(storage::Listing {
+                            tensors: Vec::new(),
+                            device_bytes: Vec::new(),
+                            host_bytes: Vec::new(),
+                            deployments: Vec::new(),
+                            connector: false,
+                            children: Vec::new(),
+                            transfer: None,
+                            quotas: Vec::new(),
+                            buffer_pools: Vec::new(),
+                        })),
+                    })
+                    .unwrap();
+                    break;
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+        seen_puts
+    });
+
+    let client = StorageClient::connect_head(&sock, "dep", 1, 1, [3_u8; 16]).unwrap();
+
+    // Case 1: uncommitted Drop releases allocated storage IDs `[101, 102]`.
+    {
+        let mut txn = super::rpc::SegmentAllocationTxn::new(&client, &[], 2);
+        txn.push_allocated_ids(&[101, 102]);
+    }
+
+    // Case 2: failed commit sends publish Put (`[201]`, 1 tensor) -> Quota error -> automatic
+    // rollback Put (`[201]`, 0 tensors), and Drop does not double-free.
+    {
+        let mut txn = super::rpc::SegmentAllocationTxn::new(&client, &[], 1);
+        txn.push_allocated_id(201);
+        txn.push_tensor(super::byte_tensor(
+            storage::Key([7_u8; 32]),
+            "seg-201".into(),
+            0,
+            4096,
+            storage::protocol::Sharing::Private,
+        ));
+        let err = txn.commit().expect_err("simulated quota error must fail");
+        let chain = error_chain(&err);
+        assert!(
+            chain.contains("simulated put failure"),
+            "unexpected error chain: {chain}"
+        );
+    }
+
+    // Case 3: successful commit sends only the publish Put (`[301]`, 1 tensor) and Drop sends no
+    // rollback Put.
+    {
+        let mut txn = super::rpc::SegmentAllocationTxn::new(&client, &[], 1);
+        txn.push_allocated_id(301);
+        txn.push_tensor(super::byte_tensor(
+            storage::Key([8_u8; 32]),
+            "seg-301".into(),
+            0,
+            4096,
+            storage::protocol::Sharing::Private,
+        ));
+        txn.commit().expect("publish put succeeds");
+    }
+
+    // Sentinel RPC so the server exits cleanly after all Put RPCs are ordered.
+    client.list("sentinel").unwrap();
+    let seen_puts = server_thread.join().unwrap();
+    assert_eq!(
+        seen_puts,
+        vec![
+            (vec![101, 102], 0),
+            (vec![201], 1),
+            (vec![201], 0),
+            (vec![301], 1),
+        ]
+    );
+}
+
+/// Verifies `release_keys` keeps `local.retained` intact when Storage Server rejects `Unretain`,
+/// and clears it only once `Unretain` succeeds.
+#[test]
+fn release_keys_error_preserves_local_ledger_until_unretain_succeeds() {
+    use std::collections::BTreeSet;
+    use std::os::unix::net::UnixListener;
+    use storage::protocol::{ClientMessage, ErrorKind, Request, Response, ServerMessage, Welcome};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("mock-unretain.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server_thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut conn = Connection::new(stream).unwrap();
+        let (ClientMessage::Hello(hello), _) = conn.recv_next_with::<ClientMessage>().unwrap()
+        else {
+            panic!("expected Hello");
+        };
+        conn.deliver(&ServerMessage::Welcome(Welcome::of_version(
+            &hello,
+            storage::protocol::VERSIONS.newest(),
+        )))
+        .unwrap();
+
+        // First Unretain fails; second succeeds.
+        for attempt in 0..2 {
+            let (
+                ClientMessage::Request {
+                    id,
+                    request: Request::Unretain { .. },
+                },
+                _,
+            ) = conn.recv_next_with::<ClientMessage>().unwrap()
+            else {
+                panic!("expected Request::Unretain");
+            };
+            if attempt == 0 {
+                conn.deliver(&ServerMessage::Response {
+                    id,
+                    response: Response::Error {
+                        kind: ErrorKind::Resource,
+                        message: "simulated unretain failure".into(),
+                    },
+                })
+                .unwrap();
+            } else {
+                conn.deliver(&ServerMessage::Response {
+                    id,
+                    response: Response::Retained { released: 1 },
+                })
+                .unwrap();
+            }
+        }
+    });
+
+    let client = StorageClient::connect_head(&sock, "dep", 1, 1, [4_u8; 16]).unwrap();
+    let key = storage::Key([9_u8; 32]);
+    {
+        let mut local = service::lock(&client.inner.local);
+        local.retained.insert(key);
+        local.taken.insert(key);
+        local.retained_synced = true;
+    }
+    let keys = BTreeSet::from([key]);
+
+    let err = client
+        .release_keys(&keys, "first attempt")
+        .expect_err("first unretain must fail");
+    let chain = error_chain(&err);
+    assert!(
+        chain.contains("simulated unretain failure"),
+        "unexpected error chain: {chain}"
+    );
+    {
+        let local = service::lock(&client.inner.local);
+        assert!(
+            local.retained.contains(&key) && local.taken.contains(&key),
+            "failed Unretain must not forget retained/taken keys in local ledger"
+        );
+    }
+
+    client
+        .release_keys(&keys, "second attempt")
+        .expect("second unretain must succeed");
+    {
+        let local = service::lock(&client.inner.local);
+        assert!(
+            !local.retained.contains(&key),
+            "successful Unretain clears retained key"
+        );
+    }
+    server_thread.join().unwrap();
+}
+
+/// Renders `error` followed by every `source()` cause, since [`Error::Transport`] displays only
+/// what the worker was doing and keeps the Storage Server's message in its source.
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut rendered = error.to_string();
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        rendered.push_str(": ");
+        rendered.push_str(&source.to_string());
+        cause = source.source();
+    }
+    rendered
+}

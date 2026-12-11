@@ -101,7 +101,7 @@ use crate::storage::allocation::Storage;
 use crate::storage::client::{StorageClient, byte_tensor};
 use crate::storage::manifest;
 use crate::storage::offload::{HostLayers, Plan, Scope};
-use crate::storage::pool::local_copy::{BufferRegistration, COPY_DRAIN_BOUND};
+use crate::storage::pool::local_copy::BufferRegistration;
 pub(crate) use crate::storage::storage_key;
 
 /// One granted storage in a batch allocation: `(storage_id, record, descriptor)`.
@@ -880,13 +880,12 @@ impl WeightStore {
             // Unregister `serving_key` from `DeviceBufferRegistry` and drain any active local
             // copy/derivation lease BEFORE `Storage::rebind` unmaps `target.storage`'s VA.
             if let Some(reg) = target.registration.take() {
-                reg.unregister_and_drain(COPY_DRAIN_BOUND)
-                    .map_err(|active| {
-                        Error::Invalid(format!(
-                            "{active} active in-process copies still lease weight {serving_key:?} \
+                reg.unregister_and_drain().map_err(|active| {
+                    Error::Invalid(format!(
+                        "{active} active in-process copies still lease weight {serving_key:?} \
                          being rebound"
-                        ))
-                    })?;
+                    ))
+                })?;
             }
             target.storage.rebind(&source.storage, quiet)?;
             // The mapping the replacement was published through ends with `source`: its address

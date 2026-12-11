@@ -11,7 +11,7 @@ use hlse_core::dual_pool::{
 use hlse_core::machine::Machine;
 
 use super::extent::Extent;
-use super::split::balanced_dual_rw;
+use super::split::max_dual_rw_segments;
 use super::{Arena, first_unit_of};
 use crate::error::{Error, Result};
 use crate::storage::allocation::Storage;
@@ -32,17 +32,20 @@ pub(super) struct DualShell {
     /// Monotonic handle identifier generator for newly seeded/restored physical handles.
     pub(super) next_handle_id: u64,
     /// Layout-derived steady working-set target (in segments) for `MutableArena` (`kv_rw`),
-    /// capped at `balanced_dual_rw(capacity)`. Steady growth funds `kv_rw` up to
+    /// bounded only by [`max_dual_rw_segments`] (leaving segment 0 for `ImmutableArena`'s
+    /// padding-gather page). Steady growth funds `kv_rw` up to
     /// `rw_warm_segments.max(rw_demand_segments)` first and directs remaining GPU capacity into
-    /// zero-copy shareable `ImmutableArena` (`kv_ro`) instead of hoarding 50% in idle `kv_rw`.
+    /// zero-copy shareable `ImmutableArena` (`kv_ro`).
     pub(super) rw_warm_segments: u32,
     /// Live demand floor (in segments) observed by the scheduler for `MutableArena` (`kv_rw`),
     /// allowing demand-driven `epoch::grow` to fund active `kv_rw` demand directly before filling
     /// `ImmutableArena` (`kv_ro`) without hard-coding a larger cold-start `kv_rw` budget.
     pub(super) rw_demand_segments: u32,
-    /// Whole cloned [`DualPool`] and metadata saved right before `detach_release_subregion`, used
-    /// only if its [`SplitRelease::run`] fails mid-way and triggers [`Arena::reconcile_released`].
-    pub(super) pre_detach: Option<(DualPool, HashMap<u64, HandleMeta>)>,
+    /// Snapshot `(pre_pool, post_pool, pre_meta)` captured right before out-of-lock physical VMM
+    /// detach execution so [`Self::reconcile_from_observed`] can reconstruct exact surviving
+    /// mapped/parked handles and metadata if VMM teardown or Storage Server key release fails
+    /// mid-way.
+    pub(super) pre_detach: Option<(DualPool, DualPool, HashMap<u64, HandleMeta>)>,
 }
 
 impl DualShell {
@@ -162,7 +165,7 @@ impl DualShell {
         let rw_owned = self.pool.owned_count(Subregion::Mutable) as u32;
         let warm_floor = self
             .rw_warm_segments
-            .min(balanced_dual_rw(total))
+            .min(max_dual_rw_segments(total))
             .max(u32::from(total > 0));
         let rw_target = warm_floor
             .max(self.rw_demand_segments)
@@ -236,10 +239,9 @@ impl DualShell {
         }
     }
 
-    /// Reconciles `self.pool` and `self.meta` with the actual surviving `(ro_held, rw_held,
-    /// parked_count)` mapped in `DualMapping` after a failed [`SplitRelease::run`], preserving
-    /// every surviving handle's exact `handle_id`, `owner`, `part_index`, `segment`, and `run`
-    /// across `ro_slots`, `rw_slots`, and `free_slots`.
+    /// Rebuilds `self.pool` and `self.meta` from the ACTUAL observed physical `DualMapping`
+    /// segment counts `(ro_held, rw_held, parked_count)` after a partial out-of-lock VMM/RPC
+    /// detach failure, preserving exact surviving handle ownership and Storage Server metadata.
     pub(super) fn reconcile_from_observed(
         &mut self,
         ro_held: usize,
@@ -248,8 +250,8 @@ impl DualShell {
     ) {
         let cap = self.pool.capacity();
         let (surviving_ro, surviving_rw, surviving_free, source_meta) =
-            if let Some((pre_pool, pre_meta)) = self.pre_detach.take() {
-                let post_step2_free = self.pool.free_slots().to_vec();
+            if let Some((pre_pool, post_pool, pre_meta)) = self.pre_detach.take() {
+                let post_step2_free = post_pool.free_slots().to_vec();
                 let post_step2_ids: HashSet<u64> =
                     post_step2_free.iter().map(|h| h.handle_id).collect();
                 // Handles that remained in `free_slots` after Step 1 (parked release) and before
@@ -266,7 +268,7 @@ impl DualShell {
                     .len()
                     .saturating_sub(post_step1_free.len());
                 let park_tail_count = post_step2_free.len().saturating_sub(post_step1_free.len());
-                let (sub_held, pre_sub_len) = if self.pool.ro_held() < pre_pool.ro_held() {
+                let (sub_held, pre_sub_len) = if post_pool.ro_held() < pre_pool.ro_held() {
                     (ro_held, pre_pool.ro_held())
                 } else {
                     (rw_held, pre_pool.rw_held())
@@ -345,6 +347,114 @@ impl DualShell {
         }
         self.pool = pool;
         self.meta = meta;
+    }
+
+    /// Previews the exact inverse of `ParkRange(target, count)` without owner-first reselection:
+    /// selects the exact `count` handles just pushed to the front (`Immutable`) or back
+    /// (`Mutable`, reversed) of `free_slots` so rollback restores bit-for-bit identical handle
+    /// ownership and `peer_borrowed` counts across all hosts.
+    pub(super) fn plan_unpark(
+        &mut self,
+        target: Subregion,
+        count: u32,
+    ) -> Result<Option<(Vec<usize>, DualPoolOutput)>> {
+        let req = count as usize;
+        if req == 0 {
+            return Ok(None);
+        }
+        let free_len = self.pool.free_held();
+        if free_len < req {
+            return Err(Error::Invalid(format!(
+                "DualPool cannot unpark {req} handles into {target:?}: only {free_len} parked"
+            )));
+        }
+        let parked_indices: Vec<usize> = match target {
+            // `Park(Immutable)` pops tail `ro_slots` and inserts at front with `reverse=true`,
+            // placing `[ro[n-req], ..., ro[n-1]]` at `free_slots[0..req]` in forward order.
+            Subregion::Immutable => (0..req).collect(),
+            // `Park(Mutable)` pops tail `rw_slots` and appends to back with `reverse=true`,
+            // placing `[rw[n-1], ..., rw[n-req]]` at `free_slots[free_len-req..free_len]`.
+            Subregion::Mutable => ((free_len - req)..free_len).rev().collect(),
+        };
+        let dst_start = match target {
+            Subregion::Immutable => self.pool.ro_held(),
+            Subregion::Mutable => self.pool.rw_start_index() + self.pool.rw_held(),
+        };
+        Ok(Some((
+            parked_indices.clone(),
+            DualPoolOutput::MapFree {
+                target,
+                dst_start,
+                count: req,
+                parked_indices,
+            },
+        )))
+    }
+
+    /// Commits a completed [`Self::plan_unpark`] physical VMM remap onto `self.pool`, moving the
+    /// exact `parked_indices` handles back onto `target`'s mapped tail while keeping all remaining
+    /// `free_slots` and `meta` entries unchanged.
+    pub(super) fn commit_unpark(
+        &mut self,
+        target: Subregion,
+        parked_indices: &[usize],
+    ) -> Result<u32> {
+        let free = self.pool.free_slots();
+        let mut selected = Vec::with_capacity(parked_indices.len());
+        let mut taken = vec![false; free.len()];
+        for &idx in parked_indices {
+            let Some(&handle) = free.get(idx) else {
+                return Err(Error::Invariant(format!(
+                    "unpark index {idx} out of bounds for {} parked handles",
+                    free.len()
+                )));
+            };
+            if taken[idx] {
+                return Err(Error::Invariant(format!(
+                    "duplicate unpark parked index {idx}"
+                )));
+            }
+            taken[idx] = true;
+            selected.push(handle);
+        }
+
+        let mut ro_slots = self.pool.ro_slots().to_vec();
+        let mut rw_slots = self.pool.rw_slots().to_vec();
+        match target {
+            Subregion::Immutable => ro_slots.extend(selected),
+            Subregion::Mutable => rw_slots.extend(selected),
+        }
+        let remaining_free: Vec<SlotHandle> = free
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &h)| (!taken[i]).then_some(h))
+            .collect();
+
+        let cap = self.pool.capacity();
+        let mut pool = DualPool::new(cap);
+        for handle in ro_slots {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Immutable,
+                handle,
+            });
+            let _ = pool.next();
+        }
+        for handle in rw_slots {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Mutable,
+                handle,
+            });
+            let _ = pool.next();
+        }
+        for handle in remaining_free {
+            pool.take(DualPoolInput::AllocateParked {
+                handle,
+                front: false,
+            });
+            let _ = pool.next();
+        }
+        self.pool = pool;
+        Ok(parked_indices.len() as u32)
     }
 
     /// Previews a `DualPoolInput::MapFree` transition on a cloned [`DualPool`] without advancing
@@ -455,7 +565,6 @@ impl DualShell {
                 )));
             }
         }
-        self.pre_detach = None;
         Ok((self.pool.ro_held() as u32, self.pool.rw_held() as u32))
     }
 }
@@ -530,7 +639,7 @@ impl Arena {
         let rw_parked_owned = dual.pool.parked_owned(Subregion::Mutable) as u32;
         let warm_target = dual
             .rw_warm_segments
-            .min(balanced_dual_rw(total))
+            .min(max_dual_rw_segments(total))
             .max(u32::from(total > 0));
         let warm_rw_need = warm_target.saturating_sub(rw_held).min(rw_parked_owned);
         let demand_rw_need = u32::from(total > 0)
@@ -604,6 +713,54 @@ impl Arena {
         Ok(mapped)
     }
 
+    /// Phase 1 (under brief `Mutex<KvStorage>`): prepares exact-handle unpark rollback of `count`
+    /// just-parked tail segments back into `target` for out-of-lock `Storage::apply_dual_pool_output`.
+    pub(crate) fn prepare_unpark(
+        &mut self,
+        target: Subregion,
+        count: u32,
+    ) -> Result<Option<crate::storage::pool::reclaim::DualUnparkPlan>> {
+        let device = self.device.as_mut().ok_or(Error::State(
+            "the arena holds no device: it has no parked handles to unpark",
+        ))?;
+        let segments = device
+            .segments
+            .as_mut()
+            .ok_or(Error::State("dual arena must be segmented"))?;
+        let dual = segments
+            .dual
+            .as_mut()
+            .ok_or(Error::State("dual pool missing"))?;
+        let Some((indices, output)) = dual.plan_unpark(target, count)? else {
+            return Ok(None);
+        };
+        Ok(Some((Arc::clone(&device.storage), target, indices, output)))
+    }
+
+    /// Phase 2 (under brief `Mutex<KvStorage>`): commits a completed exact-handle unpark
+    /// transition into [`DualPool`] and refreshes arena extents.
+    pub(crate) fn commit_unpark(
+        &mut self,
+        target: Subregion,
+        parked_indices: &[usize],
+    ) -> Result<u32> {
+        let unparked = {
+            let device = self.device.as_mut().ok_or(Error::State(
+                "the arena holds no device: it has no parked handles to commit",
+            ))?;
+            let segments = device
+                .segments
+                .as_mut()
+                .ok_or(Error::State("dual arena must be segmented"))?;
+            let dual = segments
+                .dual
+                .as_mut()
+                .ok_or(Error::State("dual pool missing"))?;
+            dual.commit_unpark(target, parked_indices)?
+        };
+        self.sync_extents();
+        Ok(unparked)
+    }
     /// Atomically transfers ownership of every peer-owned handle currently mapped inside
     /// `target` to `target` via [`DualPoolInput::Rehome`], driving `peer_borrowed(peer)` to
     /// `0` without moving any slot or VMM mapping. Returns the number of handles rehomed.

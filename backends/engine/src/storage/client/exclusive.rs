@@ -406,6 +406,18 @@ impl ExclusiveStorage for StorageClient {
         if segments.is_empty() && key_parts.is_empty() {
             return Ok(());
         }
+        let gpu = self.gpu(config.device)?;
+        let mut given = BTreeSet::new();
+        for &index in key_parts {
+            let Some(part) = config.parts.get(index) else {
+                continue;
+            };
+            if !part.is_retained() {
+                continue;
+            }
+            given.insert(self.part_key(config.name, part, &gpu)?);
+        }
+
         let unmapped = std::time::Instant::now();
         if !segments.is_empty() {
             // `Storage::release_segments` detaches every retiring segment from
@@ -415,37 +427,31 @@ impl ExclusiveStorage for StorageClient {
         }
         let unmapping = unmapped.elapsed();
 
-        let gpu = self.gpu(config.device)?;
+        let retaining = std::time::Instant::now();
+        // Release Storage Server retentions BEFORE forgetting keys in `local.taken` so a failed
+        // unretain RPC never orphans retained segments in the local ledger.
+        self.release_keys(&given, "giving back segments")?;
+        let retain_ms = retaining.elapsed().as_millis() as u64;
+
         let began = std::time::Instant::now();
-        let mut given = BTreeSet::new();
         {
             let mut local = lock(&self.inner.local);
-            for &index in key_parts {
-                let Some(part) = config.parts.get(index) else {
-                    continue;
-                };
-                if !part.is_retained() {
-                    continue;
-                }
-                let key = self.part_key(config.name, part, &gpu)?;
-                local.taken.remove(&key);
-                given.insert(key);
+            for key in &given {
+                local.taken.remove(key);
             }
         }
         let locked = began.elapsed();
 
-        let retaining = std::time::Instant::now();
-        let released = self.release_keys(&given, "giving back segments");
         tracing::info!(
             segments = segments.len(),
             parked_keys = key_parts.len(),
             planes = 1usize,
             lock_ms = locked.as_millis() as u64,
             unmap_ms = unmapping.as_millis() as u64,
-            retain_ms = retaining.elapsed().as_millis() as u64,
+            retain_ms,
             "the stages of a give-back of segments"
         );
-        released
+        Ok(())
     }
 
     fn release_many(
@@ -456,6 +462,21 @@ impl ExclusiveStorage for StorageClient {
         if releases.is_empty() || segments.is_empty() {
             return Ok(());
         }
+        let mut gpus = Vec::with_capacity(releases.len());
+        for &(config, _) in releases {
+            gpus.push(self.gpu(config.device)?);
+        }
+        let mut given = BTreeSet::new();
+        for (&(config, _), gpu) in releases.iter().zip(&gpus) {
+            for &index in segments {
+                let part = &config.parts[index];
+                if !part.is_retained() {
+                    continue;
+                }
+                given.insert(self.part_key(config.name, part, gpu)?);
+            }
+        }
+
         let mut unmapping = std::time::Duration::ZERO;
         for &(_, storage) in releases {
             let unmapped = std::time::Instant::now();
@@ -464,40 +485,28 @@ impl ExclusiveStorage for StorageClient {
             unmapping += unmapped.elapsed();
         }
 
-        let mut gpus = Vec::with_capacity(releases.len());
-        for &(config, _) in releases {
-            gpus.push(self.gpu(config.device)?);
-        }
+        let retaining = std::time::Instant::now();
+        self.release_keys(&given, "giving back segments")?;
+        let retain_ms = retaining.elapsed().as_millis() as u64;
 
         let began = std::time::Instant::now();
-        let mut given = BTreeSet::new();
         {
             let mut local = lock(&self.inner.local);
-            for (&(config, _), gpu) in releases.iter().zip(gpus) {
-                for &index in segments {
-                    let part = &config.parts[index];
-                    if !part.is_retained() {
-                        continue;
-                    }
-                    let key = self.part_key(config.name, part, &gpu)?;
-                    local.taken.remove(&key);
-                    given.insert(key);
-                }
+            for key in &given {
+                local.taken.remove(key);
             }
         }
         let locked = began.elapsed();
 
-        let retaining = std::time::Instant::now();
-        let released = self.release_keys(&given, "giving back segments");
         tracing::info!(
             segments = segments.len(),
             planes = releases.len(),
             lock_ms = locked.as_millis() as u64,
             unmap_ms = unmapping.as_millis() as u64,
-            retain_ms = retaining.elapsed().as_millis() as u64,
+            retain_ms,
             "the stages of a give-back of segments"
         );
-        released
+        Ok(())
     }
 
     fn restore_segments(
@@ -517,78 +526,57 @@ impl ExclusiveStorage for StorageClient {
         if restores.is_empty() || segments.is_empty() {
             return Ok(());
         }
-        let mut created_local: Vec<(&Storage, Vec<usize>)> = Vec::new();
-        let local_result: Result<()> = (|| {
-            for &(config, storage) in restores {
-                let mut local_parts = Vec::new();
-                for &part_idx in segments {
-                    let part = &config.parts[part_idx];
-                    if part.kind == platform::SegmentKind::Guard || part.is_retained() {
-                        continue;
-                    }
-                    storage.create_segment_local_pooled(part_idx, self.inner.epoch, part.length)?;
-                    local_parts.push(part_idx);
-                }
-                if !local_parts.is_empty() {
-                    created_local.push((storage, local_parts));
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = local_result {
-            for (storage, parts) in created_local {
+
+        let mut local_txn = restore_local_segments_with(
+            restores,
+            segments,
+            |storage, part_idx, length| {
+                storage.create_segment_local_pooled(part_idx, self.inner.epoch, length)
+            },
+            |storage, parts| {
                 let _ = storage.release_segments(&parts);
+            },
+        )?;
+
+        let mut gpus = Vec::with_capacity(restores.len());
+        let mut requests = Vec::with_capacity(restores.len() * segments.len());
+        let mut keys = Vec::with_capacity(restores.len() * segments.len());
+        for (plane_idx, &(config, _)) in restores.iter().enumerate() {
+            let gpu = self.gpu(config.device)?;
+            gpus.push(gpu);
+            for &part_idx in segments {
+                let part = &config.parts[part_idx];
+                if part.kind == platform::SegmentKind::Guard || !part.is_retained() {
+                    continue;
+                }
+                let key = self.part_key(config.name, part, &gpu)?;
+                requests.push((plane_idx, part_idx, key));
+                keys.push(key);
             }
-            return Err(error);
         }
+        self.create_and_publish_segments(restores, &requests)?;
 
-        let retained_result: Result<()> = (|| {
-            let mut gpus = Vec::with_capacity(restores.len());
-            let mut requests = Vec::with_capacity(restores.len() * segments.len());
-            let mut keys = Vec::with_capacity(restores.len() * segments.len());
-            for (plane_idx, &(config, _)) in restores.iter().enumerate() {
-                let gpu = self.gpu(config.device)?;
-                gpus.push(gpu);
-                for &part_idx in segments {
-                    let part = &config.parts[part_idx];
-                    if part.kind == platform::SegmentKind::Guard || !part.is_retained() {
-                        continue;
-                    }
-                    let key = self.part_key(config.name, part, &gpu)?;
-                    requests.push((plane_idx, part_idx, key));
-                    keys.push(key);
+        let mut registrations = Vec::with_capacity(requests.len());
+        {
+            let mut local = lock(&self.inner.local);
+            for &(plane_idx, part_idx, key) in &requests {
+                let (config, storage) = restores[plane_idx];
+                let gpu = gpus[plane_idx];
+                if let Some(arc_storage) = local
+                    .storages
+                    .get(&storage.address())
+                    .and_then(Weak::upgrade)
+                {
+                    let part_len = config.parts[part_idx].length as u64;
+                    registrations.push((arc_storage, part_idx, key, gpu, part_len));
                 }
             }
-            self.create_and_publish_segments(restores, &requests)?;
-
-            let mut registrations = Vec::with_capacity(requests.len());
-            {
-                let mut local = lock(&self.inner.local);
-                for &(plane_idx, part_idx, key) in &requests {
-                    let (config, storage) = restores[plane_idx];
-                    let gpu = gpus[plane_idx];
-                    if let Some(arc_storage) = local
-                        .storages
-                        .get(&storage.address())
-                        .and_then(Weak::upgrade)
-                    {
-                        let part_len = config.parts[part_idx].length as u64;
-                        registrations.push((arc_storage, part_idx, key, gpu, part_len));
-                    }
-                }
-                local.taken.extend(keys.iter().copied());
-                local.retained.extend(keys);
-            }
-            for (storage, index, key, gpu, bytes) in registrations {
-                storage.register_segment_buffer(&self.inner.buffers, index, key, gpu, bytes);
-            }
-            Ok(())
-        })();
-        if let Err(error) = retained_result {
-            for (storage, parts) in created_local {
-                let _ = storage.release_segments(&parts);
-            }
-            return Err(error);
+            local.taken.extend(keys.iter().copied());
+            local.retained.extend(keys);
+        }
+        local_txn.committed = true;
+        for (storage, index, key, gpu, bytes) in registrations {
+            storage.register_segment_buffer(&self.inner.buffers, index, key, gpu, bytes);
         }
         Ok(())
     }
@@ -748,6 +736,61 @@ fn import_found(
     Ok(imported)
 }
 
+/// RAII transaction tracking non-retained local device segments created across one or more planes
+/// in `restore_many`; dropping uncommitted rolls back every segment created so far, including
+/// prefix segments `0..k` created before a mid-plane failure on segment `k`.
+struct LocalSegmentsTxn<'a, S, FRelease: FnMut(&'a S, Vec<usize>)> {
+    created: Vec<(&'a S, Vec<usize>)>,
+    release: FRelease,
+    committed: bool,
+}
+
+impl<'a, S, FRelease: FnMut(&'a S, Vec<usize>)> Drop for LocalSegmentsTxn<'a, S, FRelease> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for (storage, parts) in self.created.drain(..) {
+            if !parts.is_empty() {
+                (self.release)(storage, parts);
+            }
+        }
+    }
+}
+
+/// Allocates non-retained local segments for `restores` at `segments`, recording each created
+/// segment index into [`LocalSegmentsTxn`] immediately so any mid-plane failure rolls back every
+/// already-created segment in `0..k`.
+fn restore_local_segments_with<'a, S, FCreate, FRelease>(
+    restores: &[(&SegmentedConfig<'_>, &'a S)],
+    segments: &[usize],
+    mut create: FCreate,
+    release: FRelease,
+) -> Result<LocalSegmentsTxn<'a, S, FRelease>>
+where
+    FCreate: FnMut(&'a S, usize, usize) -> Result<()>,
+    FRelease: FnMut(&'a S, Vec<usize>),
+{
+    let mut local_txn = LocalSegmentsTxn {
+        created: Vec::with_capacity(restores.len()),
+        release,
+        committed: false,
+    };
+    for &(config, storage) in restores {
+        let entry_idx = local_txn.created.len();
+        local_txn.created.push((storage, Vec::new()));
+        for &part_idx in segments {
+            let part = &config.parts[part_idx];
+            if part.kind == platform::SegmentKind::Guard || part.is_retained() {
+                continue;
+            }
+            create(storage, part_idx, part.length)?;
+            local_txn.created[entry_idx].1.push(part_idx);
+        }
+    }
+    Ok(local_txn)
+}
+
 /// Bytes of exclusive tensors on `gpu` retained exclusively by `(scope, epoch)` that this rank
 /// has not yet taken.
 ///
@@ -790,4 +833,111 @@ pub(super) fn untaken_device_bytes(
             }
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use platform::{DeviceId, SegmentKind};
+
+    use super::restore_local_segments_with;
+    use crate::error::Error;
+    use crate::storage::exclusive::{CacheSegment, SegmentPart, SegmentedConfig};
+
+    fn local_parts(count: usize) -> Vec<SegmentPart> {
+        (0..count)
+            .map(|i| SegmentPart {
+                length: 2 << 20,
+                column: 3,
+                segment: CacheSegment {
+                    epoch: 1,
+                    ordinal: i as u32,
+                    units: 16,
+                },
+                create: true,
+                kind: SegmentKind::ReadWrite,
+                local: true,
+            })
+            .collect()
+    }
+
+    /// Verifies `#2212` P0-4: when `restore_local_segments_with` fails mid-plane at segment
+    /// `k > 0` (e.g. `Quota` during `try_grow_private_rw`), RAII `LocalSegmentsTxn::drop`
+    /// immediately releases prefix segments `0..k` (and every earlier plane's created segments) so
+    /// subsequent single-segment retry never hits `"segment N is mapped already"`.
+    #[test]
+    fn local_segments_txn_rolls_back_mid_plane_prefix_on_failure() {
+        let parts0 = local_parts(4);
+        let parts1 = local_parts(4);
+        let cfg0 = SegmentedConfig {
+            name: "plane0",
+            device: DeviceId(0),
+            parts: &parts0,
+            access: &[],
+            spares: &[],
+        };
+        let cfg1 = SegmentedConfig {
+            name: "plane1",
+            device: DeviceId(0),
+            parts: &parts1,
+            access: &[],
+            spares: &[],
+        };
+        let plane0 = 0usize;
+        let plane1 = 1usize;
+
+        // Case 1: single-plane mid-loop failure at index 2 rolls back [0, 1].
+        let released: RefCell<Vec<(usize, Vec<usize>)>> = RefCell::new(Vec::new());
+        let err = restore_local_segments_with(
+            &[(&cfg0, &plane0)],
+            &[0, 1, 2, 3],
+            |_, idx, _| {
+                if idx == 2 {
+                    Err(Error::State("simulated quota exhausted at seg 2"))
+                } else {
+                    Ok(())
+                }
+            },
+            |&plane, parts| released.borrow_mut().push((plane, parts)),
+        )
+        .err()
+        .expect("segment 2 failure must abort restore");
+        assert!(err.to_string().contains("simulated quota exhausted"));
+        assert_eq!(*released.borrow(), vec![(0, vec![0, 1])]);
+
+        // Case 2: two-plane mid-loop failure on plane 1 index 1 rolls back plane 0 [0, 1, 2]
+        // AND plane 1 [0].
+        let released: RefCell<Vec<(usize, Vec<usize>)>> = RefCell::new(Vec::new());
+        let err = restore_local_segments_with(
+            &[(&cfg0, &plane0), (&cfg1, &plane1)],
+            &[0, 1, 2],
+            |&plane, idx, _| {
+                if plane == 1 && idx == 1 {
+                    Err(Error::State("simulated quota exhausted on plane 1 seg 1"))
+                } else {
+                    Ok(())
+                }
+            },
+            |&plane, parts| released.borrow_mut().push((plane, parts)),
+        )
+        .err()
+        .expect("plane 1 seg 1 failure must abort restore");
+        assert!(err.to_string().contains("plane 1 seg 1"));
+        assert_eq!(*released.borrow(), vec![(0, vec![0, 1, 2]), (1, vec![0])]);
+
+        // Case 3: committed transaction releases nothing on drop.
+        let released: RefCell<Vec<(usize, Vec<usize>)>> = RefCell::new(Vec::new());
+        {
+            let mut txn = restore_local_segments_with(
+                &[(&cfg0, &plane0)],
+                &[0, 1],
+                |_, _, _| Ok(()),
+                |&plane, parts| released.borrow_mut().push((plane, parts)),
+            )
+            .expect("all segments succeed");
+            txn.committed = true;
+        }
+        assert!(released.borrow().is_empty());
+    }
 }
