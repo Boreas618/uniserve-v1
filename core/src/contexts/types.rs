@@ -75,7 +75,7 @@ pub enum KeyForm {
 /// digest equals the digest of the request's own key for it (C1), and H1 turns that equality of
 /// digests into equality of the token preimages, hence of contents.
 pub struct BlockKey {
-    pub ver: usize,
+    pub computation: Key,
     pub ctx: usize,
     pub form: KeyForm,
     pub digest: Key,
@@ -84,7 +84,7 @@ pub struct BlockKey {
 
 /// Specification view of a [`BlockKey`]'s preimage.
 pub ghost struct SpecKey {
-    pub ver: nat,
+    pub computation: Key,
     pub ctx: nat,
     pub form: KeyForm,
     pub tokens: Seq<Token>,
@@ -92,18 +92,18 @@ pub ghost struct SpecKey {
 
 /// Specification model of one context position's content.
 pub ghost struct SpecContent {
-    pub ver: nat,
+    pub computation: Key,
     pub ctx: nat,
     pub tokens: Seq<Token>,
 }
 
 /// The preimage of a key the buffer pool states without one (`BlockKey::stated`): no
 /// property is assumed of it.
-pub uninterp spec fn stated_tokens(ver: nat, ctx: nat, form: KeyForm, digest: Seq<u8>) -> Seq<Token>;
+pub uninterp spec fn stated_tokens(computation: Key, ctx: nat, form: KeyForm, digest: Seq<u8>) -> Seq<Token>;
 
 impl BlockKey {
     pub open(crate) spec fn spec_view(&self) -> SpecKey {
-        SpecKey { ver: self.ver as nat, ctx: self.ctx as nat, form: self.form, tokens: self.tokens@ }
+        SpecKey { computation: self.computation, ctx: self.ctx as nat, form: self.form, tokens: self.tokens@ }
     }
 
     pub open(crate) spec fn spec_digest(&self) -> Key {
@@ -112,22 +112,22 @@ impl BlockKey {
 
     /// The key of a shared block the buffer pool names by its digest alone (a block another
     /// scheduler published, or one restored from a tier).
-    pub fn stated(ver: usize, ctx: usize, form: KeyForm, digest: Key) -> (res: BlockKey)
+    pub fn stated(computation: Key, ctx: usize, form: KeyForm, digest: Key) -> (res: BlockKey)
         ensures
             res.spec_view() == (SpecKey {
-                ver: ver as nat,
+                computation,
                 ctx: ctx as nat,
                 form,
-                tokens: stated_tokens(ver as nat, ctx as nat, form, digest.0@),
+                tokens: stated_tokens(computation, ctx as nat, form, digest.0@),
             }),
             res.spec_digest() == digest,
     {
         BlockKey {
-            ver,
+            computation,
             ctx,
             form,
             digest,
-            tokens: Ghost(stated_tokens(ver as nat, ctx as nat, form, digest.0@)),
+            tokens: Ghost(stated_tokens(computation, ctx as nat, form, digest.0@)),
         }
     }
 
@@ -136,7 +136,13 @@ impl BlockKey {
             res.spec_view() == self.spec_view(),
             res.spec_digest() == self.spec_digest(),
     {
-        BlockKey { ver: self.ver, ctx: self.ctx, form: self.form, digest: self.digest, tokens: self.tokens }
+        BlockKey {
+            computation: self.computation,
+            ctx: self.ctx,
+            form: self.form,
+            digest: self.digest,
+            tokens: self.tokens,
+        }
     }
 }
 
@@ -153,7 +159,7 @@ pub enum Cell {
 
 /// A shared block the layer knows in one group, by its digest (`Contexts.tla` `shared`).
 pub struct Shared {
-    pub ver: usize,
+    pub computation: Key,
     pub ctx: usize,
     pub form: KeyForm,
     /// The opaque page-set identity the buffer pool named for it (`Input::Learned`), if stated.
@@ -165,7 +171,7 @@ pub struct Shared {
 
 impl Shared {
     pub open(crate) spec fn spec_key(&self) -> SpecKey {
-        SpecKey { ver: self.ver as nat, ctx: self.ctx as nat, form: self.form, tokens: self.tokens@ }
+        SpecKey { computation: self.computation, ctx: self.ctx as nat, form: self.form, tokens: self.tokens@ }
     }
 }
 
@@ -338,11 +344,19 @@ pub enum Input {
     /// committed positions unless a forwarded step overwrote an `Overwrite` context. Requests of
     /// other groups are untouched.
     Fault { group: usize },
-    /// Replace the package declaration version at a step boundary, dropping all running contexts.
+    /// Replace the package computation digest (and optionally declarations) at a step boundary,
+    /// dropping all running contexts. Returning to a prior computation digest maps blocks
+    /// previously published under that digest again.
     Replace {
-        /// Optional updated context declarations; `None` keeps existing declarations under `ver + 1`.
+        /// Digest identifying the computation (weights, layout, and numerics) from this boundary on.
+        computation: Key,
+        /// Optional updated context declarations; `None` keeps existing declarations.
         decls: Option<Vec<ContextDecl>>,
     },
+    /// Enable or suspend shared-cache publication (`Commit`, snapshots, and `KeepTail`): while
+    /// suspended (an uncommitted generation trial), filled blocks stay private to their requests
+    /// and never enter any group's shared catalogue.
+    SetPublishing { publishing: bool },
     /// Move `request` to `group`, mapping shared blocks the group holds and copying the others.
     MoveGroup { request: usize, group: usize },
     /// A `Done` request's slot becomes reusable.
@@ -360,8 +374,8 @@ pub enum Input {
     /// The buffer pool states that its host tier holds a block under `key` (`Contexts.tla`
     /// `TierLearned`): a copy another scheduler stored, with no identity in any group. The tier
     /// holds it from now on, as it holds a block this layer stored, until a `Load` states it in
-    /// a group. Refused when the tier holds the digest, when the key is of another declaration
-    /// (a version outside `1..=ver`, an undeclared context), or when it names a tail.
+    /// a group. Refused when the tier holds the digest, when the key names an undeclared context,
+    /// or when it names a tail.
     TierLearned { key: BlockKey },
     /// The buffer pool's host tier no longer holds the block under `digest` (for example, a
     /// temporary switch-time host region was detached or a host block was evicted). The tier
@@ -475,8 +489,9 @@ pub enum Output {
         kept: Vec<usize>,
         released: Vec<(usize, usize, usize)>,
     },
-    /// Declaration version advanced to `ver`; the running requests `reset` returned to waiting.
-    Replaced { ver: usize, reset: Vec<usize> },
+    /// Computation digest switched to `computation`; the running requests `reset` returned to
+    /// waiting.
+    Replaced { computation: Key, reset: Vec<usize> },
     /// Request `request` moved from `from` to `to`; the shared blocks `copied` were copied to
     /// `to` and the others it holds mapped there.
     MovedGroup {
@@ -507,7 +522,7 @@ pub(crate) type GroupHolders = Map<Key, Set<(int, int, int)>>;
 /// Swapped-out per-group reference-count tables and ghost holder witness mutated together.
 pub(crate) struct GroupHeld {
     pub(crate) held: DenseMap<Key, u128>,
-    pub(crate) unheld: DenseMap<(usize, usize), usize>,
+    pub(crate) unheld: DenseMap<(Key, usize), usize>,
     pub(crate) holders: Ghost<GroupHolders>,
 }
 
@@ -542,8 +557,8 @@ pub struct Contexts {
     /// `cells_fit`).
     pub(crate) held: Vec<DenseMap<Key, u128>>,
     /// Per group, exact count of named (`id.is_some()`) shared blocks with zero holders, keyed by
-    /// `(Shared::ver, Shared::ctx)` (O(1) version-isolated unheld-block accounting).
-    pub(crate) unheld_named: Vec<DenseMap<(usize, usize), usize>>,
+    /// `(Shared::computation, Shared::ctx)` (O(1) computation-isolated unheld-block accounting).
+    pub(crate) unheld_named: Vec<DenseMap<(Key, usize), usize>>,
     /// Per group, exact count of `KeyForm::Tail` shared blocks (O(1) zero-tail fast path in
     /// `tail_end`).
     pub(crate) tail_count: Vec<usize>,
@@ -558,14 +573,23 @@ pub struct Contexts {
     pub(crate) reqs: Vec<Request>,
     /// Lower bound on the lowest `RequestState::Free` slot in `reqs` (O(1) amortized `first_free`).
     pub(crate) free_hint: usize,
-    pub(crate) ver: usize,
+    /// Computation digest identifying the weights, layout, and numerics the serving declaration
+    /// computes with.
+    pub(crate) computation: Key,
+    /// Whether commits and `KeepTail` publish filled blocks into the shared catalogue (`false`
+    /// while an uncommitted trial generation executes).
+    pub(crate) publishing: bool,
     /// Ghost history of every token prefix some request committed (`Contexts.tla` `ever`).
     pub(crate) ever: Ghost<Set<Seq<Token>>>,
     /// Ghost history of the digest of every key this layer handed the buffer pool to publish
     /// under (`Contexts.tla` `pubs`): each block and snapshot a commit took, duplicates
     /// included, and each tail `KeepTail` published. A private block a running request that
-    /// writes holds within its committed positions is a duplicate whose digest is here (C13).
+    /// writes holds within its committed positions is a duplicate whose digest is here, or one
+    /// filled while publication was suspended (`skipped`) (C13).
     pub(crate) pubs: Ghost<Set<Seq<u8>>>,
+    /// Ghost history of the digest of every filled block kept private because publication was
+    /// suspended (`!publishing`). Never enters `shared` or `pubs`.
+    pub(crate) skipped: Ghost<Set<Seq<u8>>>,
     pub(crate) outputs: FifoQueue<Output>,
 }
 
@@ -648,7 +672,7 @@ impl ContextDecl {
 impl Clone for BlockKey {
     fn clone(&self) -> Self {
         Self {
-            ver: self.ver,
+            computation: self.computation,
             ctx: self.ctx,
             form: self.form,
             digest: self.digest,
@@ -660,7 +684,7 @@ impl Clone for BlockKey {
 impl core::fmt::Debug for BlockKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("BlockKey")
-            .field("ver", &self.ver)
+            .field("computation", &self.computation)
             .field("ctx", &self.ctx)
             .field("form", &self.form)
             .field("digest", &self.digest)
@@ -671,7 +695,7 @@ impl core::fmt::Debug for BlockKey {
 /// Keys are equal when their executable identities are: under H1 their preimages are too.
 impl PartialEq for BlockKey {
     fn eq(&self, other: &Self) -> bool {
-        self.ver == other.ver
+        self.computation == other.computation
             && self.ctx == other.ctx
             && self.form == other.form
             && self.digest == other.digest
@@ -735,7 +759,7 @@ impl Ord for KeyForm {
 impl Clone for Shared {
     fn clone(&self) -> Self {
         Self {
-            ver: self.ver,
+            computation: self.computation,
             ctx: self.ctx,
             form: self.form,
             id: self.id,
@@ -748,7 +772,7 @@ impl Clone for Shared {
 impl core::fmt::Debug for Shared {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Shared")
-            .field("ver", &self.ver)
+            .field("computation", &self.computation)
             .field("ctx", &self.ctx)
             .field("form", &self.form)
             .field("id", &self.id)
@@ -758,7 +782,7 @@ impl core::fmt::Debug for Shared {
 
 impl PartialEq for Shared {
     fn eq(&self, other: &Self) -> bool {
-        self.ver == other.ver
+        self.computation == other.computation
             && self.ctx == other.ctx
             && self.form == other.form
             && self.id == other.id
@@ -928,8 +952,12 @@ impl Clone for Input {
                 key: key.clone(),
             },
             Self::Fault { group } => Self::Fault { group: *group },
-            Self::Replace { decls } => Self::Replace {
+            Self::Replace { computation, decls } => Self::Replace {
+                computation: *computation,
                 decls: decls.clone(),
+            },
+            Self::SetPublishing { publishing } => Self::SetPublishing {
+                publishing: *publishing,
             },
             Self::MoveGroup { request, group } => Self::MoveGroup {
                 request: *request,
@@ -975,9 +1003,11 @@ impl Clone for Contexts {
             tier: self.tier.clone(),
             reqs: self.reqs.clone(),
             free_hint: self.free_hint,
-            ver: self.ver,
+            computation: self.computation,
+            publishing: self.publishing,
             ever: self.ever,
             pubs: self.pubs,
+            skipped: self.skipped,
             outputs: self.outputs.clone(),
         }
     }
@@ -996,7 +1026,8 @@ impl core::fmt::Debug for Contexts {
             .field("shared", &self.shared)
             .field("tier", &self.tier)
             .field("reqs", &self.reqs)
-            .field("ver", &self.ver)
+            .field("computation", &self.computation)
+            .field("publishing", &self.publishing)
             .field("outputs", &self.outputs)
             .finish()
     }
@@ -1014,7 +1045,8 @@ impl PartialEq for Contexts {
             && self.shared == other.shared
             && self.tier == other.tier
             && self.reqs == other.reqs
-            && self.ver == other.ver
+            && self.computation == other.computation
+            && self.publishing == other.publishing
             && self.outputs == other.outputs
     }
 }
@@ -1133,8 +1165,8 @@ impl Clone for Output {
                 kept: kept.clone(),
                 released: released.clone(),
             },
-            Self::Replaced { ver, reset } => Self::Replaced {
-                ver: *ver,
+            Self::Replaced { computation, reset } => Self::Replaced {
+                computation: *computation,
                 reset: reset.clone(),
             },
             Self::MovedGroup {

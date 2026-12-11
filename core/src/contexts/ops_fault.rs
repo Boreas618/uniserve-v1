@@ -107,8 +107,8 @@ pub(super) open spec fn step_body(decls: Seq<ContextDecl>, ni: usize, b: usize, 
 }
 
 /// `Contexts::content_inv` for one running request `req`, under the declarations `decls` of
-/// version `ver` and `ni` block indices of `b` positions.
-pub(super) open spec fn content_body(decls: Seq<ContextDecl>, ni: usize, b: usize, ver: usize, req: Request) -> bool {
+/// computation `computation` and `ni` block indices of `b` positions.
+pub(super) open spec fn content_body(decls: Seq<ContextDecl>, ni: usize, b: usize, computation: Key, req: Request) -> bool {
     let dn = spec_dev_n(req);
     let drec = spec_dev_rec(req);
     &&& forall|c: int, i: int|
@@ -117,7 +117,7 @@ pub(super) open spec fn content_body(decls: Seq<ContextDecl>, ni: usize, b: usiz
         && 0 <= i < dn
         && #[trigger] req.tab@[c]@[block_of(i, b as int)] == Cell::Own ==>
         req.pval@[c][block_of(i, b as int)][slot_of(i, b as int)] == Some(pos_content(
-            ver as nat,
+            computation,
             c as nat,
             decls[c].by_content,
             decls[c].after as nat,
@@ -130,7 +130,7 @@ pub(super) open spec fn content_body(decls: Seq<ContextDecl>, ni: usize, b: usiz
         && 0 <= k < ni as int ==>
         match #[trigger] req.tab@[c]@[k] {
             Cell::Shared(d) => d.0@ == spec_block_digest(
-                ver as nat,
+                computation,
                 c as nat,
                 decls[c].by_content,
                 decls[c].after as nat,
@@ -143,7 +143,7 @@ pub(super) open spec fn content_body(decls: Seq<ContextDecl>, ni: usize, b: usiz
         }
     &&& forall|c: int|
         0 <= c < decls.len() && decls[c].kind == Kind::Overwrite ==>
-        #[trigger] req.lval@[c] == Some(state_at(ver as nat, c as nat, drec, dn))
+        #[trigger] req.lval@[c] == Some(state_at(computation, c as nat, drec, dn))
 }
 
 /// `Contexts::retained_inv` for one running request `req`, under the declarations `decls` and
@@ -176,7 +176,7 @@ pub(super) proof fn lemma_content_inv(s: Contexts)
     ensures
         s.content_inv() <==> forall|r: int|
             0 <= r < s.reqs@.len() && (#[trigger] s.reqs@[r]).state == RequestState::Running ==>
-            content_body(s.decls@, s.num_indices, s.block_size, s.ver, s.reqs@[r]),
+            content_body(s.decls@, s.num_indices, s.block_size, s.computation, s.reqs@[r]),
 {
     reveal(Contexts::content_inv);
 }
@@ -206,7 +206,7 @@ pub(super) proof fn lemma_config_wf(pre: Contexts, post: Contexts)
     requires
         pre.config_wf(),
         spec_same_config(pre, post),
-        post.ver == pre.ver,
+        post.computation == pre.computation,
         forall|r: int| 0 <= r < post.reqs@.len() ==> config_body(post, #[trigger] post.reqs@[r]),
     ensures
         post.config_wf(),
@@ -361,15 +361,16 @@ spec fn fault_req(pre: Contexts, p: Request, q: Request, group: usize) -> bool {
 /// `spec_fault` of `group` without its enabling condition.
 spec fn fault_post(pre: Contexts, post: Contexts, group: usize) -> bool {
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& post.ever@ == pre.ever@
     &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
     &&& spec_shared_same(pre, post)
     &&& post.reqs@.len() == pre.reqs@.len()
     &&& forall|r: int| 0 <= r < pre.reqs@.len() ==> fault_req(pre, #[trigger] pre.reqs@[r], post.reqs@[r], group)
 }
 
-/// `cur` keeps `pre`'s configuration, catalogue, version, history, outputs and slot count.
+/// `cur` keeps `pre`'s configuration, catalogue, computation, publishing flag, history, outputs and slot count.
 spec fn fault_frame(pre: Contexts, cur: Contexts) -> bool {
     &&& cur.block_size == pre.block_size
     &&& cur.max_len == pre.max_len
@@ -385,9 +386,11 @@ spec fn fault_frame(pre: Contexts, cur: Contexts) -> bool {
     &&& cur.held_inv()
     &&& cur.snap_slot_inv()
     &&& cur.tier == pre.tier
-    &&& cur.ver == pre.ver
+    &&& cur.computation == pre.computation
+    &&& cur.publishing == pre.publishing
     &&& cur.ever@ == pre.ever@
     &&& cur.pubs@ == pre.pubs@
+    &&& cur.skipped@ == pre.skipped@
     &&& cur.outputs == pre.outputs
     &&& cur.reqs@.len() == pre.reqs@.len()
 }
@@ -503,7 +506,7 @@ proof fn lemma_dev_prefix_at(
 /// The content of a position computed over a record extending `rec` is the content computed
 /// over `rec`, while the position and the tokens past it it depends on lie in `rec`.
 proof fn lemma_pos_content_prefix(
-    ver: nat,
+    computation: Key,
     c: nat,
     by_content: bool,
     after: nat,
@@ -517,7 +520,7 @@ proof fn lemma_pos_content_prefix(
         rec.len() <= drec.len(),
         drec.subrange(0, rec.len() as int) =~= rec,
     ensures
-        pos_content(ver, c, by_content, after, drec, i) == pos_content(ver, c, by_content, after, rec, i),
+        pos_content(computation, c, by_content, after, drec, i) == pos_content(computation, c, by_content, after, rec, i),
 {
     assert(drec[i] == drec.subrange(0, rec.len() as int)[i]);
     assert(drec.subrange(0, i + 1 + after) =~= rec.subrange(0, i + 1 + after)) by {
@@ -534,8 +537,9 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
     requires
         pre.state_wf(),
         spec_same_config(pre, post),
-        post.ver == pre.ver,
+        post.computation == pre.computation,
         post.pubs@ == pre.pubs@,
+        post.skipped@ == pre.skipped@,
         forall|g: int, d: Key| #[trigger] post.has(g, d) == pre.has(g, d),
         0 <= r < pre.reqs@.len(),
         r < post.reqs@.len(),
@@ -545,7 +549,7 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
     ensures
         req_body(post, post.reqs@[r]),
         step_body(post.decls@, post.num_indices, post.block_size, post.max_len, post.reqs@[r]),
-        content_body(post.decls@, post.num_indices, post.block_size, post.ver, post.reqs@[r]),
+        content_body(post.decls@, post.num_indices, post.block_size, post.computation, post.reqs@[r]),
         retained_body(post.decls@, post.block_size, post.reqs@[r]),
 {
     let p = pre.reqs@[r];
@@ -561,7 +565,7 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
     lemma_retained_inv(pre);
     assert(req_body(pre, p));
     assert(step_body(pre.decls@, pre.num_indices, pre.block_size, pre.max_len, p));
-    assert(content_body(pre.decls@, pre.num_indices, pre.block_size, pre.ver, p));
+    assert(content_body(pre.decls@, pre.num_indices, pre.block_size, pre.computation, p));
     assert(retained_body(pre.decls@, pre.block_size, p));
 
     // `q` holds no step: its reservation and the device's progress are its own positions.
@@ -635,7 +639,7 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
         && 0 <= i < spec_dev_n(q)
         && #[trigger] q.tab@[c]@[block_of(i, b)] == Cell::Own implies
         q.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
-            post.ver as nat,
+            post.computation,
             c as nat,
             post.decls@[c].by_content,
             post.decls@[c].after as nat,
@@ -652,7 +656,7 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
         assert(p.tab@[c]@[block_of(i, b)] == Cell::Own);
         assert(pre.decl_ok(pre.decls@[c]));
         lemma_pos_content_prefix(
-            pre.ver as nat,
+            pre.computation,
             c as nat,
             pre.decls@[c].by_content,
             pre.decls@[c].after as nat,
@@ -665,7 +669,7 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
         0 <= c < nc && post.decls@[c].kind == Kind::Append && 0 <= k < ni implies
         match #[trigger] q.tab@[c]@[k] {
             Cell::Shared(d) => d.0@ == spec_block_digest(
-                post.ver as nat,
+                post.computation,
                 c as nat,
                 post.decls@[c].by_content,
                 post.decls@[c].after as nat,
@@ -681,14 +685,14 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
         let _ = p.tab@[c]@[k];
     };
     assert forall|c: int| 0 <= c < nc && post.decls@[c].kind == Kind::Overwrite implies
-        #[trigger] q.lval@[c] == Some(state_at(post.ver as nat, c as nat, spec_dev_rec(q), spec_dev_n(q)))
+        #[trigger] q.lval@[c] == Some(state_at(post.computation, c as nat, spec_dev_rec(q), spec_dev_n(q)))
     by {
         // A kept request with an overwritten context has no step that ran.
         assert(pre.has_overwritten_spec());
         assert(spec_ran_count(p.steps@) == 0);
-        assert(p.lval@[c] == Some(state_at(pre.ver as nat, c as nat, spec_dev_rec(p), spec_dev_n(p))));
+        assert(p.lval@[c] == Some(state_at(pre.computation, c as nat, spec_dev_rec(p), spec_dev_n(p))));
     };
-    assert(content_body(post.decls@, post.num_indices, post.block_size, post.ver, q));
+    assert(content_body(post.decls@, post.num_indices, post.block_size, post.computation, q));
 
     // `retained_inv`: the blocks of the committed positions are kept.
     assert forall|c: int, i: int|
@@ -749,7 +753,7 @@ proof fn lemma_fault_preserves(pre: Contexts, post: Contexts, group: usize)
         &&& req_body(post, post.reqs@[r])
         &&& post.reqs@[r].state == RequestState::Running ==> {
             &&& step_body(post.decls@, post.num_indices, post.block_size, post.max_len, post.reqs@[r])
-            &&& content_body(post.decls@, post.num_indices, post.block_size, post.ver, post.reqs@[r])
+            &&& content_body(post.decls@, post.num_indices, post.block_size, post.computation, post.reqs@[r])
             &&& retained_body(post.decls@, post.block_size, post.reqs@[r])
         }
     } by {

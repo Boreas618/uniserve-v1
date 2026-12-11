@@ -7,6 +7,7 @@ mod support;
 use hlse_core::Fault;
 use hlse_core::contexts::{Input, Output};
 use hlse_core::handles::{Access, Extent, Handles};
+use hlse_core::key::Key;
 use hlse_core::ledger::Term;
 use hlse_core::serving::{Output as ServingOutput, RequestView};
 use support::{
@@ -180,10 +181,19 @@ fn u02_a_replaced_version_s_blocks_are_never_mapped_again() {
         "{admitted:?}"
     );
 
-    let version = machine.version();
-    let replaced = step(&mut machine, Input::Replace { decls: None });
+    let next_computation = Key([2; 32]);
+    let replaced = step(
+        &mut machine,
+        Input::Replace {
+            computation: next_computation,
+            decls: None,
+        },
+    );
     assert!(
-        matches!(replaced.as_slice(), [Output::Replaced { ver, .. }] if *ver == version + 1),
+        matches!(
+            replaced.as_slice(),
+            [Output::Replaced { computation, .. }] if *computation == next_computation
+        ),
         "{replaced:?}"
     );
 

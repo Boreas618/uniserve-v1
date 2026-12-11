@@ -9,6 +9,9 @@
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use crate::key::Key;
+
+#[cfg(verus_keep_ghost)]
 use super::keys::*;
 use super::ops_basic::vacant_request;
 #[cfg(verus_keep_ghost)]
@@ -63,7 +66,7 @@ spec fn forward_pval(
                                     if x < top {
                                         Some(
                                             pos_content(
-                                                s.ver as nat,
+                                                s.computation,
                                                 c as nat,
                                                 decl.by_content,
                                                 decl.after as nat,
@@ -72,7 +75,7 @@ spec fn forward_pval(
                                             ),
                                         )
                                     } else {
-                                        Some(draft_content(s.ver as nat, c as nat))
+                                        Some(draft_content(s.computation, c as nat))
                                     }
                                 } else {
                                     p.pval@[c][k][j]
@@ -90,7 +93,7 @@ spec fn forward_lval(s: Contexts, p: Request, m: int, inputs: Seq<Token>) -> Seq
         s.decls@.len(),
         |c: int|
             if s.decls@[c].kind == Kind::Overwrite {
-                Some(state_at(s.ver as nat, c as nat, inputs, m))
+                Some(state_at(s.computation, c as nat, inputs, m))
             } else {
                 p.lval@[c]
             },
@@ -284,7 +287,7 @@ proof fn lemma_forward_step_facts(s: Contexts, r: int)
 /// A position's content over a record is its content over any extension of the record, when the
 /// record holds the tokens the content reads (`x + 1 + after`).
 proof fn lemma_pos_content_extend(
-    ver: nat,
+    computation: Key,
     c: nat,
     by_content: bool,
     after: nat,
@@ -296,7 +299,7 @@ proof fn lemma_pos_content_extend(
         0 <= x,
         x + 1 + after <= s.len(),
     ensures
-        pos_content(ver, c, by_content, after, s, x) == pos_content(ver, c, by_content, after, s + d, x),
+        pos_content(computation, c, by_content, after, s, x) == pos_content(computation, c, by_content, after, s + d, x),
 {
     if by_content {
         assert((s + d)[x] == s[x]);
@@ -689,7 +692,7 @@ proof fn lemma_forward_content(pre: Contexts, post: Contexts, r: usize, tokens: 
             && 0 <= x < dn
             && #[trigger] req.tab@[c]@[block_of(x, b)] == Cell::Own ==>
             req.pval@[c][block_of(x, b)][slot_of(x, b)] == Some(pos_content(
-                post.ver as nat,
+                post.computation,
                 c as nat,
                 post.decls@[c].by_content,
                 post.decls@[c].after as nat,
@@ -702,7 +705,7 @@ proof fn lemma_forward_content(pre: Contexts, post: Contexts, r: usize, tokens: 
             && 0 <= k < post.num_indices as int ==>
             match #[trigger] req.tab@[c]@[k] {
                 Cell::Shared(d) => d.0@ == spec_block_digest(
-                    post.ver as nat,
+                    post.computation,
                     c as nat,
                     post.decls@[c].by_content,
                     post.decls@[c].after as nat,
@@ -715,7 +718,7 @@ proof fn lemma_forward_content(pre: Contexts, post: Contexts, r: usize, tokens: 
             }
         &&& forall|c: int|
             0 <= c < post.decls@.len() && post.decls@[c].kind == Kind::Overwrite ==>
-            #[trigger] req.lval@[c] == Some(state_at(post.ver as nat, c as nat, drec, dn))
+            #[trigger] req.lval@[c] == Some(state_at(post.computation, c as nat, drec, dn))
     } by {
         assert(pre.reqs@[rr] == pre.reqs@[rr]);
         if rr != r as int {
@@ -727,7 +730,7 @@ proof fn lemma_forward_content(pre: Contexts, post: Contexts, r: usize, tokens: 
                 && 0 <= x < m
                 && #[trigger] q.tab@[c]@[block_of(x, b)] == Cell::Own implies
                 q.pval@[c][block_of(x, b)][slot_of(x, b)] == Some(pos_content(
-                    post.ver as nat,
+                    post.computation,
                     c as nat,
                     post.decls@[c].by_content,
                     post.decls@[c].after as nat,
@@ -744,7 +747,7 @@ proof fn lemma_forward_content(pre: Contexts, post: Contexts, r: usize, tokens: 
                 {
                     if k * b + j < top {
                         Some(pos_content(
-                            pre.ver as nat,
+                            pre.computation,
                             c as nat,
                             decl.by_content,
                             decl.after as nat,
@@ -752,7 +755,7 @@ proof fn lemma_forward_content(pre: Contexts, post: Contexts, r: usize, tokens: 
                             k * b + j,
                         ))
                     } else {
-                        Some(draft_content(pre.ver as nat, c as nat))
+                        Some(draft_content(pre.computation, c as nat))
                     }
                 } else {
                     p.pval@[c][k][j]
@@ -761,7 +764,7 @@ proof fn lemma_forward_content(pre: Contexts, post: Contexts, r: usize, tokens: 
                     // Written by a step that ran before: the record extends past its tokens.
                     assert(p.tab@[c]@[block_of(x, b)] == Cell::Own);
                     assert(p.pval@[c][k][j] == Some(pos_content(
-                        pre.ver as nat,
+                        pre.computation,
                         c as nat,
                         decl.by_content,
                         decl.after as nat,
@@ -770,7 +773,7 @@ proof fn lemma_forward_content(pre: Contexts, post: Contexts, r: usize, tokens: 
                     )));
                     assert(pre.decl_ok(decl));
                     lemma_pos_content_extend(
-                        pre.ver as nat,
+                        pre.computation,
                         c as nat,
                         decl.by_content,
                         decl.after as nat,
@@ -786,7 +789,7 @@ proof fn lemma_forward_content(pre: Contexts, post: Contexts, r: usize, tokens: 
                 && 0 <= k < post.num_indices as int implies
                 match #[trigger] q.tab@[c]@[k] {
                     Cell::Shared(d) => d.0@ == spec_block_digest(
-                        post.ver as nat,
+                        post.computation,
                         c as nat,
                         post.decls@[c].by_content,
                         post.decls@[c].after as nat,
@@ -802,10 +805,10 @@ proof fn lemma_forward_content(pre: Contexts, post: Contexts, r: usize, tokens: 
             };
             assert forall|c: int|
                 0 <= c < post.decls@.len() && post.decls@[c].kind == Kind::Overwrite implies
-                #[trigger] q.lval@[c] == Some(state_at(post.ver as nat, c as nat, t.record@, m))
+                #[trigger] q.lval@[c] == Some(state_at(post.computation, c as nat, t.record@, m))
             by {
-                assert(state_at(pre.ver as nat, c as nat, t.inputs@, m)
-                    == state_at(pre.ver as nat, c as nat, t.record@, m));
+                assert(state_at(pre.computation, c as nat, t.inputs@, m)
+                    == state_at(pre.computation, c as nat, t.record@, m));
             };
         }
     };
@@ -932,9 +935,11 @@ proof fn lemma_forward_wf(pre: Contexts, post: Contexts, request: usize, delta: 
         post.max_in_flight == pre.max_in_flight,
         post.max_ahead == pre.max_ahead,
         post.num_indices == pre.num_indices,
-        post.ver == pre.ver,
+        post.computation == pre.computation,
+        post.publishing == pre.publishing,
         post.ever@ == pre.ever@,
         post.pubs@ == pre.pubs@,
+        post.skipped@ == pre.skipped@,
         post.tier == pre.tier,
         post.outputs == pre.outputs,
         post.reqs@.len() == pre.reqs@.len(),

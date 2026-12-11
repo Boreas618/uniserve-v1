@@ -120,7 +120,9 @@ impl EpochLoop {
                     return self.report(report);
                 }
                 match lifecycle::rollback(self.lifecycle, &mut self.generations.update, &reason) {
-                    Ok((generation, executed)) => self.roll_back(generation, executed, reason),
+                    Ok((generation, executed)) => {
+                        self.roll_back(generation, executed, rollback.untrusted, reason);
+                    }
                     // A refusal answers the command's own update.
                     Err(report) => self.report(lifecycle::tagged(report, rollback.update)),
                 }
@@ -846,6 +848,7 @@ impl EpochLoop {
                         &served,
                         ((generation, kept), kept_numerics),
                         limits.as_ref(),
+                        true,
                     );
                     return CommitOutcome::RolledBack {
                         update: updating,
@@ -890,7 +893,7 @@ impl EpochLoop {
             lifecycle::fault_on_trial(self.lifecycle, &mut self.generations.update)
         {
             let reason = format!("generation {generation}'s buckets did not switch: {reason}");
-            self.roll_back(generation, true, reason);
+            self.roll_back(generation, true, true, reason);
         }
     }
 
@@ -957,11 +960,14 @@ impl EpochLoop {
     }
 
     /// Leaves `generation` for `reason`: switched back at a batch boundary when it `executed`,
-    /// discarded otherwise; acknowledged with `RolledBack` either way.
+    /// discarded otherwise; acknowledged with `RolledBack` either way. When `untrusted` is set,
+    /// running requests are preempted and resumed from pre-trial trusted blocks even if the kept
+    /// generation shares the trial's numerics.
     pub(in crate::process) fn roll_back(
         &mut self,
         generation: u64,
         executed: bool,
+        untrusted: bool,
         reason: String,
     ) {
         if !executed {
@@ -1017,6 +1023,7 @@ impl EpochLoop {
                     &served,
                     ((generation, kept), kept_numerics),
                     limits.as_ref(),
+                    untrusted,
                 );
                 if let Some(Err(error)) = switching.map(generation::Switching::finish) {
                     tracing::info!(

@@ -3,10 +3,11 @@
 //!
 //! - A batch the device failed fails each request it carried, with an error naming the batch and
 //!   what the device said; the scheduler serves on.
-//! - A call that failed fails its request alone: an input the rank refused rejects it as invalid,
-//!   non-finite logits fail it and are reported with the batch (`Output::NumericalFault`), and a
-//!   rank that can no longer serve stops the scheduler: every request it holds leaves as
-//!   `Migratable { Loss }`, which the daemon resubmits, and the engine is told the failure.
+//! - A call that failed ends its request alone: an input the rank refused rejects it as invalid,
+//!   non-finite logits end it as `Migratable { Loss }` and are reported with the batch
+//!   (`Output::NumericalFault`), and a rank that can no longer serve stops the scheduler: every
+//!   request it holds leaves as `Migratable { Loss }`, which the daemon resubmits, and the engine
+//!   is told the failure.
 
 use engine::batch::ErrorCode;
 use engine::scheduler::Output;
@@ -123,11 +124,11 @@ fn an_input_error_rejects_its_request_alone() {
     assert_eq!(harness.failure(), None);
 }
 
-/// A call that computed non-finite logits fails its request alone (an `Error` naming the call, then
-/// `Finished { Error }`) and is reported once, with the batch that carried it and that request
-/// alone; the other request of the batch runs to its end.
+/// A call that computed non-finite logits ends its request alone as `Migratable { Loss }` (so
+/// the daemon retries it along the ordinary migration path) and is reported once with the batch
+/// that carried it and that request alone; the other request of the batch runs to its end.
 #[test]
-fn a_numerical_fault_fails_its_request_alone_and_is_reported_with_its_batch() {
+fn a_numerical_fault_ends_its_request_as_migratable_loss_and_is_reported_with_its_batch() {
     let mut harness = Deployment::tokens().build();
     let faulted = harness.submit(token(1, 10, 20));
     let other = harness.submit(token(2, 10, 8));
@@ -151,23 +152,11 @@ fn a_numerical_fault_fails_its_request_alone_and_is_reported_with_its_batch() {
     let carried = carried.unwrap();
     assert!(carried.requests.contains(&faulted));
 
-    let events = harness.events(faulted);
-    let [.., Event::Error { message }, Event::Finished { reason, .. }] = &events[..] else {
-        panic!("{events:?}");
-    };
-    assert_eq!(*reason, FinishReason::Error);
-    let row = carried
-        .requests
-        .iter()
-        .position(|id| *id == faulted)
-        .unwrap();
-    for named in [
-        format!("call {row} "),
-        format!("batch {} ", batch.0),
-        "(decode)".to_owned(),
-    ] {
-        assert!(message.contains(&named), "{message} names no {named:?}");
-    }
+    assert!(
+        lost(&harness, faulted),
+        "expected Migratable(Loss) for numerical fault, got {:?}",
+        harness.events(faulted)
+    );
     assert_eq!(harness.tokens(other).len(), 8);
     assert_eq!(harness.failure(), None);
 }

@@ -52,6 +52,7 @@ View ==
      shared |-> {<<s[1], s[2]>> : s \in shared},
      tier |-> {t[1] : t \in tier},
      ver |-> ver,
+     publishing |-> publishing,
      faults |-> faults,
      moves |-> moves,
      preempts |-> preempts,
@@ -75,8 +76,9 @@ Fits(r, t) ==
     IN IF top < L THEN t = 0 ELSE 1 <= t /\ t <= top + 1 - L
 
 \* The base lists overwritten contexts only, and none for a request of
-\* `NoWrite`; a commit that crosses no boundary takes none of them.
-SnapsFit(r, snaps) == snaps \subseteq Overwritten /\ (r \notin NoWrite \/ snaps = {})
+\* `NoWrite` or while publication is paused; a commit that crosses no boundary
+\* takes none of them.
+SnapsFit(r, snaps) == snaps \subseteq Overwritten /\ ((r \notin NoWrite /\ publishing) \/ snaps = {})
 
 \* Whether the model could not take the refused input `m`.
 Refused(m) ==
@@ -98,7 +100,8 @@ Refused(m) ==
       [] m.input = "Reclaim" -> ~m.known \/ ~ENABLED Reclaim(m.g, m.key)
       [] m.input = "Learned" -> m.named
       [] m.input = "Fault" -> m.g \notin Groups \/ ~ENABLED Fault(m.g)
-      [] m.input = "Replace" -> ~ENABLED Replace
+      [] m.input = "Replace" -> ~ENABLED Replace(m.ver)
+      [] m.input = "SetPublishing" -> ~ENABLED SetPublishing(m.publishing)
       [] m.input = "Move" -> m.g \notin Groups \/ m.g = grp[m.r] \/ ~ENABLED Move(m.r, m.g)
       [] m.input = "Forget" -> ~ENABLED Forget(m.r)
       [] m.input = "Store" -> ~m.known \/ ~ENABLED Store(m.g, m.key)
@@ -125,7 +128,8 @@ Act(m) ==
       [] m.act = "Learned" -> Learned(m.g, m.key)
       [] m.act = "Named" -> Found(m.g, m.key) /\ Same
       [] m.act = "Fault" -> Fault(m.g)
-      [] m.act = "Replace" -> Replace
+      [] m.act = "Replace" -> Replace(m.ver)
+      [] m.act = "SetPublishing" -> IF m.publishing = publishing THEN Same ELSE SetPublishing(m.publishing)
       [] m.act = "Move" -> Move(m.r, m.g)
       [] m.act = "Forget" -> Forget(m.r)
       [] m.act = "AddRequest" -> AddRequest(m.r)

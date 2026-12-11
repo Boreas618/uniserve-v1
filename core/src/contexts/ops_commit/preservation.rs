@@ -13,7 +13,7 @@ pub(crate) proof fn lemma_commit_refines(pre: Contexts, post: Contexts, r: int, 
         0 <= r <= usize::MAX,
         commit_landing(pre, r),
         commit_landed(pre, post, r, snaps),
-        pre.reqs@[r].no_write ==> snaps.len() == 0,
+        (pre.reqs@[r].no_write || !pre.publishing) ==> snaps.len() == 0,
     ensures
         spec_commit(pre, post, r as usize, snaps),
 {
@@ -26,15 +26,15 @@ pub(crate) proof fn lemma_commit_refines(pre: Contexts, post: Contexts, r: int, 
     assert forall|x: Key| #[trigger] post.has(g, x) == post.shared@[g].map_view().contains_key(x) by {};
 }
 
-/// C17 WriteAround: a commit of a request that writes nothing publishes nothing. No block it
-/// fills is published (`commit_full` excludes it) and it lists no snapshot, so every group's
-/// catalogue is the one before the commit.
+/// C17 WriteAround: a commit of a request that writes nothing, or while publication is suspended,
+/// publishes nothing. No block it fills is published (`commit_full` excludes it) and it lists no
+/// snapshot, so every group's catalogue is the one before the commit.
 pub(crate) proof fn lemma_commit_writes_around(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
         spec_commit(pre, post, r as usize, snaps),
-        pre.reqs@[r].no_write,
+        pre.reqs@[r].no_write || !pre.publishing,
     ensures
         forall|g: int, x: Key| #[trigger] post.has(g, x) <==> pre.has(g, x),
 {
@@ -139,7 +139,7 @@ pub(super) proof fn lemma_commit_snap_inv(pre: Contexts, post: Contexts, r: int,
                 Cell::Shared(x) => {
                     &&& (k + 1) * (post.block_size as int) <= req.n as int
                     &&& x.0@ == spec_snap_digest(
-                        post.ver as nat,
+                        post.computation,
                         c as nat,
                         req.salt@,
                         req.rec@,
@@ -163,7 +163,7 @@ pub(super) proof fn lemma_commit_snap_inv(pre: Contexts, post: Contexts, r: int,
                 match #[trigger] q.tab@[c]@[k] {
                     Cell::Shared(x) => {
                         &&& (k + 1) * b <= m
-                        &&& x.0@ == spec_snap_digest(pre.ver as nat, c as nat, q.salt@, r2, q.inputs@, (k + 1) * b, b as nat)
+                        &&& x.0@ == spec_snap_digest(pre.computation, c as nat, q.salt@, r2, q.inputs@, (k + 1) * b, b as nat)
                     },
                     _ => true,
                 }
@@ -180,7 +180,7 @@ pub(super) proof fn lemma_commit_snap_inv(pre: Contexts, post: Contexts, r: int,
                         Cell::Shared(x) => {
                             assert((k + 1) * b <= p.n as int);
                             assert(0 <= (k + 1) * b) by (nonlinear_arith) requires k >= 0, b >= 1;
-                            lemma_snap_digest_extend(pre.ver as nat, c as nat, p.salt@, p.rec@, r2, p.inputs@, (k + 1) * b, b as nat);
+                            lemma_snap_digest_extend(pre.computation, c as nat, p.salt@, p.rec@, r2, p.inputs@, (k + 1) * b, b as nat);
                         },
                         _ => {},
                     }
@@ -229,7 +229,7 @@ pub(super) proof fn lemma_commit_fresh_val(pre: Contexts, r: int, c: int, k: int
             let p = pre.reqs@[r];
             let decl = pre.decls@[c];
             let r2 = p.steps@[0].record@;
-            let key = block_key_spec(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, r2, k, pre.block_size as int);
+            let key = block_key_spec(pre.computation, c as nat, decl.by_content, decl.after as nat, r2, k, pre.block_size as int);
             &&& p.pval@[c][k] =~= key_content(key, pre.block_size as nat)
             &&& (key.form == KeyForm::Prefix ==> {
                 &&& 1 <= key.tokens.len() <= p.steps@[0].committed_pos as int + 1
@@ -252,15 +252,15 @@ pub(super) proof fn lemma_commit_fresh_val(pre: Contexts, r: int, c: int, k: int
     assert((k + 1) * b <= m);
     assert(k * b >= 0 && k * b + b == (k + 1) * b) by (nonlinear_arith)
         requires k >= 0, b >= 1;
-    lemma_block_key_content_match(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, r2, k, b);
-    let key = block_key_spec(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, r2, k, b);
+    lemma_block_key_content_match(pre.computation, c as nat, decl.by_content, decl.after as nat, r2, k, b);
+    let key = block_key_spec(pre.computation, c as nat, decl.by_content, decl.after as nat, r2, k, b);
     assert forall|j: int| 0 <= j < b implies p.pval@[c][k][j] == key_content(key, b as nat)[j] by {
         let i = k * b + j;
         lemma_block_slot_roundtrip(k, j, b);
         assert(p.tab@[c]@[block_of(i, b)] == Cell::Own);
         assert(i < spec_dev_n(p));
         assert(p.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
-            pre.ver as nat, c as nat, decl.by_content, decl.after as nat, drec, i)));
+            pre.computation, c as nat, decl.by_content, decl.after as nat, drec, i)));
         // The device's record extends `r2` past the position and the `after` after it.
         assert(i + 1 + (decl.after as int) <= r2.len());
         if decl.by_content {
@@ -273,8 +273,8 @@ pub(super) proof fn lemma_commit_fresh_val(pre: Contexts, r: int, c: int, k: int
                 };
             };
         }
-        assert(pos_content(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, drec, i)
-            == pos_content(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, r2, i));
+        assert(pos_content(pre.computation, c as nat, decl.by_content, decl.after as nat, drec, i)
+            == pos_content(pre.computation, c as nat, decl.by_content, decl.after as nat, r2, i));
     };
     assert(p.pval@[c][k].len() == b);
 }
@@ -358,7 +358,7 @@ pub(super) proof fn lemma_commit_shared_inv(pre: Contexts, post: Contexts, r: in
                     && commit_fresh_entry(pre, p, c, k, #[trigger] post.entry(g, x));
                 lemma_commit_fresh_val(pre, r, c, k);
                 let decl = pre.decls@[c];
-                let key = block_key_spec(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, r2, k, b);
+                let key = block_key_spec(pre.computation, c as nat, decl.by_content, decl.after as nat, r2, k, b);
                 assert(e.spec_key() == key);
                 if e.form == KeyForm::Prefix {
                     assert(post.ever@.contains(r2.subrange(0, key.tokens.len() as int)));
@@ -414,7 +414,7 @@ pub(super) proof fn lemma_commit_cell(pre: Contexts, post: Contexts, r: int, sna
                     &&& old_cell == Cell::Own
                     &&& k * b < commit_reserved(pre, p, c)
                     &&& !commit_passed(pre, p, c, k)
-                    &&& ((k + 1) * b > m || p.no_write || (k + 1) * b <= p.n as int || commit_dup(pre, p, c, k))
+                    &&& ((k + 1) * b > m || p.no_write || !pre.publishing || (k + 1) * b <= p.n as int || commit_dup(pre, p, c, k))
                 }
                 &&& (old_cell == Cell::Own && k * b < commit_reserved(pre, p, c) && (k + 1) * b > m) ==> cell == Cell::Own
                 &&& cell is Shared ==> {
@@ -492,6 +492,7 @@ pub(super) proof fn lemma_commit_filled(pre: Contexts, post: Contexts, r: int, s
     lemma_landing(pre, r);
     lemma_commit_cell(pre, post, r, snaps, c, k);
     lemma_commit_pubs(pre, p, snaps);
+    lemma_commit_skipped(pre, p);
     let b = pre.block_size as int;
     let m = p.steps@[0].committed_pos as int;
     let w = pre.decls@[c].window as int;
@@ -503,17 +504,25 @@ pub(super) proof fn lemma_commit_filled(pre: Contexts, post: Contexts, r: int, s
     assert(w == 0 || (k + 1) * b + w > m);
     if (k + 1) * b > m || p.no_write {
     } else if (k + 1) * b <= p.n as int {
-        // A duplicate an earlier commit kept: its key over the record then is published, and
-        // the step's record extends that record.
+        // A duplicate an earlier commit kept, or a block kept private while publication was
+        // suspended: its key over the record then is in `pubs` or `skipped`, and the step's
+        // record extends that record.
         assert(p.tab@[c]@[k] == Cell::Own);
         assert(spec_filled_cell(pre, p, c, k));
         assert(pre.decl_ok(decl));
         assert((k + 1) * b + decl.after as int <= p.rec@.len());
         assert(r2.subrange(0, p.rec@.len() as int) =~= p.rec@);
-        lemma_block_digest_extend(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, r2, p.inputs@, k, b as nat);
+        lemma_block_digest_extend(pre.computation, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, r2, p.inputs@, k, b as nat);
         assert(spec_own_digest(pre, p, c, k) == spec_own_digest(post, q, c, k));
-        assert(pre.pubs@.contains(spec_own_digest(pre, p, c, k)));
-        assert(post.pubs@.contains(spec_own_digest(post, q, c, k)));
+        assert(pre.pubs@.contains(spec_own_digest(pre, p, c, k))
+            || pre.skipped@.contains(spec_own_digest(pre, p, c, k)));
+        assert(post.pubs@.contains(spec_own_digest(post, q, c, k))
+            || post.skipped@.contains(spec_own_digest(post, q, c, k)));
+    } else if !pre.publishing {
+        // Filled while publication was suspended: kept private and recorded in `skipped`.
+        assert(commit_skipped_cell(pre, p, c, k));
+        assert(commit_pub_bytes(pre, p, c, k) == spec_own_digest(post, q, c, k));
+        assert(post.skipped@.contains(commit_pub_bytes(pre, p, c, k)));
     } else {
         // A duplicate this commit handed the pool under its key.
         assert(commit_dup(pre, p, c, k));
@@ -537,6 +546,7 @@ pub(super) proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, 
     let g = p.group as int;
     lemma_landing(pre, r);
     lemma_commit_pubs(pre, p, snaps);
+    lemma_commit_skipped(pre, p);
     assert(pre.reqs@[r] == p);
 
     // The group's catalogue only grows.
@@ -605,11 +615,13 @@ pub(super) proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, 
                         assert(pre.has(req.group as int, d));
                     }
                     if req.tab@[c]@[k] == Cell::Own {
-                        // The published keys only grow.
+                        // The published and skipped keys only grow.
                         assert(spec_filled_cell(pre, req, c, k));
                         assert(spec_own_digest(pre, req, c, k) == spec_own_digest(post, req, c, k));
                         assert(pre.pubs@.contains(spec_own_digest(pre, req, c, k))
                             ==> post.pubs@.contains(spec_own_digest(post, req, c, k)));
+                        assert(pre.skipped@.contains(spec_own_digest(pre, req, c, k))
+                            ==> post.skipped@.contains(spec_own_digest(post, req, c, k)));
                     }
                 };
             }
@@ -775,7 +787,7 @@ proof fn lemma_commit_content_own(pre: Contexts, post: Contexts, r: int, snaps: 
                 && 0 <= i < dn
                 && #[trigger] q.tab@[c]@[block_of(i, b)] == Cell::Own ==>
                 q.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
-                    post.ver as nat,
+                    post.computation,
                     c as nat,
                     post.decls@[c].by_content,
                     post.decls@[c].after as nat,
@@ -804,7 +816,7 @@ proof fn lemma_commit_content_own(pre: Contexts, post: Contexts, r: int, snaps: 
         && 0 <= i < dn
         && #[trigger] q.tab@[c]@[block_of(i, b)] == Cell::Own implies
         q.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
-            pre.ver as nat,
+            pre.computation,
             c as nat,
             pre.decls@[c].by_content,
             pre.decls@[c].after as nat,
@@ -845,7 +857,7 @@ proof fn lemma_commit_content_shared(pre: Contexts, post: Contexts, r: int, snap
                 && 0 <= k < post.num_indices as int ==>
                 match #[trigger] q.tab@[c]@[k] {
                     Cell::Shared(d) => d.0@ == spec_block_digest(
-                        post.ver as nat,
+                        post.computation,
                         c as nat,
                         post.decls@[c].by_content,
                         post.decls@[c].after as nat,
@@ -873,7 +885,7 @@ proof fn lemma_commit_content_shared(pre: Contexts, post: Contexts, r: int, snap
         && 0 <= k < post.num_indices as int implies
         match #[trigger] q.tab@[c]@[k] {
             Cell::Shared(d) => d.0@ == spec_block_digest(
-                pre.ver as nat,
+                pre.computation,
                 c as nat,
                 pre.decls@[c].by_content,
                 pre.decls@[c].after as nat,
@@ -896,7 +908,7 @@ proof fn lemma_commit_content_shared(pre: Contexts, post: Contexts, r: int, snap
                 assert(k >= 0);
                 assert(r2.subrange(0, p.rec@.len() as int) =~= p.rec@);
                 lemma_block_digest_extend(
-                    pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, r2, p.inputs@, k, b as nat);
+                    pre.computation, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, r2, p.inputs@, k, b as nat);
             }
         }
     };
@@ -929,7 +941,7 @@ pub(super) proof fn lemma_commit_content_inv(pre: Contexts, post: Contexts, r: i
             && 0 <= i < dn
             && #[trigger] req.tab@[c]@[block_of(i, b)] == Cell::Own ==>
             req.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
-                post.ver as nat,
+                post.computation,
                 c as nat,
                 post.decls@[c].by_content,
                 post.decls@[c].after as nat,
@@ -942,7 +954,7 @@ pub(super) proof fn lemma_commit_content_inv(pre: Contexts, post: Contexts, r: i
             && 0 <= k < post.num_indices as int ==>
             match #[trigger] req.tab@[c]@[k] {
                 Cell::Shared(d) => d.0@ == spec_block_digest(
-                    post.ver as nat,
+                    post.computation,
                     c as nat,
                     post.decls@[c].by_content,
                     post.decls@[c].after as nat,
@@ -955,7 +967,7 @@ pub(super) proof fn lemma_commit_content_inv(pre: Contexts, post: Contexts, r: i
             }
         &&& forall|c: int|
             0 <= c < post.decls@.len() && post.decls@[c].kind == Kind::Overwrite ==>
-            #[trigger] req.lval@[c] == Some(state_at(post.ver as nat, c as nat, drec, dn))
+            #[trigger] req.lval@[c] == Some(state_at(post.computation, c as nat, drec, dn))
     } by {
         if rr != r {
             assert(post.reqs@[rr] == pre.reqs@[rr]);

@@ -18,6 +18,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
 use hlse_core::contexts::{Chained, ContextDecl};
+use hlse_core::key::Key;
 use proto::request::RequestId;
 
 /// A prompt to hash, the declaration its digests are keyed by, and where its chain goes.
@@ -25,8 +26,8 @@ struct Job {
     salt: Vec<u8>,
     prompt: Vec<u32>,
     block_size: usize,
-    /// The machine's declaration version and its contexts.
-    version: usize,
+    /// The machine's computation identity and its contexts.
+    computation: Key,
     decls: Arc<[ContextDecl]>,
     cancelled: Arc<AtomicBool>,
     done: mpsc::SyncSender<Option<Chained>>,
@@ -46,7 +47,7 @@ pub(super) struct HashJob {
     pub(super) salt: Vec<u8>,
     pub(super) prompt: Vec<u32>,
     pub(super) block_size: usize,
-    pub(super) version: usize,
+    pub(super) computation: Key,
     pub(super) decls: Arc<[ContextDecl]>,
 }
 
@@ -124,7 +125,7 @@ impl Chains {
                                     job.prompt,
                                     Vec::new(),
                                     job.block_size,
-                                    job.version,
+                                    job.computation,
                                     &job.decls,
                                 );
                                 // A request that ended before its admission left no receiver.
@@ -160,7 +161,7 @@ impl Chains {
             salt,
             prompt,
             block_size,
-            version,
+            computation,
             decls,
         } = request;
         self.pending.retain(|existing, entry| {
@@ -182,7 +183,7 @@ impl Chains {
             salt,
             prompt,
             block_size,
-            version,
+            computation,
             decls,
             cancelled: Arc::clone(&cancelled),
             done,
@@ -309,7 +310,7 @@ mod tests {
                 salt: vec![1, 2, 3],
                 prompt: vec![10, 20, 30, 40],
                 block_size: 2,
-                version: 1,
+                computation: super::Key([1; 32]),
                 decls: Arc::clone(&decls),
             },
             |_| true,
@@ -333,7 +334,7 @@ mod tests {
                 salt: vec![4, 5, 6],
                 prompt: vec![1; 64],
                 block_size: 2,
-                version: 1,
+                computation: super::Key([1; 32]),
                 decls,
             },
             |_| true,

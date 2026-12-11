@@ -136,17 +136,18 @@ impl Scheduler {
     }
 
     /// A generation's switch, commit or rollback at a boundary of the scheduler: the batches
-    /// compute with `numerics` from the next on. When they differ from the scheduler's, the
-    /// machine's declarations are replaced (`Input::Replace`), which renames every key it states
-    /// so that no block computed under the earlier numerics is mapped again: the answer whose
-    /// placements a pause held back is withdrawn whole first (none of its steps launched), and
-    /// so are the rows set aside from earlier answers; every running request is preempted by the
-    /// replacement, and each is resumed at once, while its group has room for its record
-    /// ([`Scheduler::readmit`]), and computes its record again; one without room waits to be
-    /// admitted again by a decision, as a request preempted for room does. A refused replacement
-    /// would leave blocks of other numerics mappable, so it fails the scheduler.
-    pub(super) fn renumber(&mut self, numerics: Numerics) {
-        if self.policy.numerics == numerics {
+    /// compute with `numerics` from the next on. When `numerics` differs from the scheduler's, or
+    /// when `force_preempt` is set (an untrusted rollback of a trial whose numerics matched the
+    /// kept generation), the machine's computation identity is replaced (`Input::Replace`): the
+    /// answer whose placements a pause held back is withdrawn whole first (none of its steps
+    /// launched), and so are the rows set aside from earlier answers; every running request is
+    /// preempted by the replacement, and each is resumed at once, while its group has room for
+    /// its record ([`Scheduler::readmit`]), re-hitting any blocks cached for the resulting
+    /// computation identity; one without room waits to be admitted again by a decision, as a
+    /// request preempted for room does. A refused replacement would leave blocks of other
+    /// numerics or untrusted trial state active, so it fails the scheduler.
+    pub(super) fn renumber(&mut self, numerics: Numerics, force_preempt: bool) {
+        if self.policy.numerics == numerics && !force_preempt {
             return;
         }
         self.policy.numerics = numerics;
@@ -162,6 +163,7 @@ impl Scheduler {
         let waiting: HashSet<u64> = self.serving.preempted().into_iter().collect();
         let refused = self.serving.refusals();
         self.take(Input::Replace {
+            computation: self.computation_key(),
             decls: None,
             snapshots: None,
         });

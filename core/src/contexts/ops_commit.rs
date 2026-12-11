@@ -186,12 +186,13 @@ pub open(crate) spec fn commit_landed(pre: Contexts, post: Contexts, r: int, sna
     let nc = pre.decls@.len() as int;
     let ni = pre.num_indices as int;
     &&& spec_same_config(pre, post)
-    &&& post.ver == pre.ver
+    &&& post.computation == pre.computation
     &&& spec_others_same(pre, post, r)
     &&& spec_shared_same_except(pre, post, p.group as int)
     &&& commit_map_at(pre, p, snaps, post.shared@[p.group as int].map_view(), nc, 0)
     &&& post.ever@ == add_prefixes(pre.ever@, r2, (m + 1) as nat)
     &&& post.pubs@ == commit_pubs(pre, p, snaps)
+    &&& post.skipped@ == commit_skipped(pre, p)
     &&& q.rec@ == r2
     &&& q.inputs@ == p.inputs@
     &&& q.salt@ == p.salt@
@@ -667,7 +668,7 @@ spec fn commit_memo_ok(pre: Contexts, r: int, c: int, memo: Seq<Key>) -> bool {
     let b = pre.block_size as int;
     &&& (memo.len() == 0 || memo.len() * b + (decl.after as int) <= p.rec@.len())
     &&& forall|i: int| 0 <= i < memo.len() ==> (#[trigger] memo[i]).0@ == spec_block_digest(
-        pre.ver as nat,
+        pre.computation,
         c as nat,
         decl.by_content,
         decl.after as nat,
@@ -724,11 +725,11 @@ struct CommitEnv<'a> {
     inputs: &'a Vec<Placeholder>,
     chain: &'a Vec<Key>,
     memo: &'a [Key],
-    ver: usize,
+    computation: Key,
     b: usize,
     n: usize,
     kept: usize,
-    no_write: bool,
+    suppress_publish: bool,
     _pre: Ghost<Contexts>,
     _r: Ghost<int>,
     _snaps: Ghost<Seq<usize>>,
@@ -808,9 +809,9 @@ impl Contexts {
         let crossed = (kept / b) * b;
         let boundary = if crossed > base { crossed } else { 0 };
 
-        // A request that writes nothing takes no snapshot.
-        if self.reqs[request].no_write && snapshots.len() > 0 {
-            self.emit(Output::Rejected { reason: "commit: a request that writes nothing takes no snapshot" });
+        // A request that writes nothing, or a commit while publication is suspended, takes no snapshot.
+        if (self.reqs[request].no_write || !self.publishing) && snapshots.len() > 0 {
+            self.emit(Output::Rejected { reason: "commit: snapshots disabled while not publishing" });
             return;
         }
 
@@ -936,7 +937,7 @@ impl Contexts {
             old(self).wf(),
             unplaced_marked(*old(self), old(self).reqs@[r as int], marks@),
             commit_landing(*old(self), r as int),
-            old(self).reqs@[r as int].no_write ==> snaps@.len() == 0,
+            (old(self).reqs@[r as int].no_write || !old(self).publishing) ==> snaps@.len() == 0,
             boundary as int == commit_boundary(*old(self), old(self).reqs@[r as int]),
             mask@.len() == old(self).decls@.len(),
             forall|c: int| 0 <= c < mask@.len() ==>
@@ -955,7 +956,7 @@ impl Contexts {
             lemma_landing(pre, r as int);
         }
         let b = self.block_size;
-        let ver = self.ver;
+        let computation = self.computation;
         let nc = self.decls.len();
         let ghost ni = self.num_indices;
 
@@ -977,7 +978,7 @@ impl Contexts {
                     assert(pre.reqs@[r as int].digests == Some(d));
                 }
                 d.into_memos(
-                    ver,
+                    computation,
                     &self.decls,
                     Ghost(p.salt@),
                     Ghost(p.rec@),
@@ -1011,7 +1012,7 @@ impl Contexts {
         let ghost r2 = landed.record@;
         let kept = landed.committed_pos;
         let n = req.n;
-        let no_write = req.no_write;
+        let suppress_publish = req.no_write || !self.publishing;
         req.rec.append(&mut landed.out);
         proof {
             assert(p.steps@.remove(0) =~= commit_rest(p));
@@ -1144,10 +1145,10 @@ impl Contexts {
                 nc == pre.decls@.len(),
                 ni == pre.num_indices,
                 b == pre.block_size,
-                ver == pre.ver,
+                computation == pre.computation,
                 kept == p.steps@[0].committed_pos,
                 n == p.n,
-                no_write == p.no_write,
+                suppress_publish == (p.no_write || !pre.publishing),
                 upper as int == spec_upper(p),
                 rest_bound as int == spec_sum_bounds(commit_rest(p)),
                 rest_len as int == commit_rest(p).len(),
@@ -1229,11 +1230,11 @@ impl Contexts {
                     inputs: &req.inputs,
                     chain: &req.chain,
                     memo,
-                    ver,
+                    computation,
                     b,
                     n,
                     kept,
-                    no_write,
+                    suppress_publish,
                     _pre: Ghost(pre),
                     _r: Ghost(r as int),
                     _snaps: snaps,
@@ -1256,11 +1257,11 @@ impl Contexts {
                     inputs: &req.inputs,
                     chain: &req.chain,
                     memo: empty_memo.as_slice(),
-                    ver,
+                    computation,
                     b,
                     n,
                     kept,
-                    no_write,
+                    suppress_publish,
                     _pre: Ghost(pre),
                     _r: Ghost(r as int),
                     _snaps: snaps,
@@ -1527,6 +1528,8 @@ impl Contexts {
         self.ever = Ghost(add_prefixes(pre.ever@, r2, (kept + 1) as nat));
         // Every block and snapshot the commit took goes to the pool under its key.
         self.pubs = Ghost(commit_pubs(pre, p, snaps@));
+        // Any filled block kept private while publication was suspended enters ghost `skipped`.
+        self.skipped = Ghost(commit_skipped(pre, p));
         // The pool carries the output in its order: it commits `published`, then releases
         // `released`; `dropped` waits for the pool's answer to the unplaced reservation.
         self.outputs.push_back(Output::Committed {
@@ -1638,12 +1641,12 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             0 <= bounds.c < env._pre@.decls@.len(),
             *decl == env._pre@.decls@[bounds.c as int],
             decl.kind == Kind::Append,
-            env.ver == env._pre@.ver,
+            env.computation == env._pre@.computation,
             env.b == env._pre@.block_size,
             env.n == env._pre@.reqs@[env._r@].n,
             bounds.upper as int == spec_upper(env._pre@.reqs@[env._r@]),
             env.kept == env._pre@.reqs@[env._r@].steps@[0].committed_pos,
-            env.no_write == env._pre@.reqs@[env._r@].no_write,
+            env.suppress_publish == (env._pre@.reqs@[env._r@].no_write || !env._pre@.publishing),
             bounds.rest_bound as int == spec_sum_bounds(commit_rest(env._pre@.reqs@[env._r@])),
             bounds.rest_len as int == commit_rest(env._pre@.reqs@[env._r@]).len(),
             old(row)@ == env._pre@.reqs@[env._r@].tab@[bounds.c as int]@,
@@ -1834,11 +1837,11 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             0 <= span.c < env._pre@.decls@.len(),
             *decl == env._pre@.decls@[span.c as int],
             decl.kind == Kind::Append,
-            env.ver == env._pre@.ver,
+            env.computation == env._pre@.computation,
             env.b == env._pre@.block_size,
             env.n == env._pre@.reqs@[env._r@].n,
             env.kept == env._pre@.reqs@[env._r@].steps@[0].committed_pos,
-            env.no_write == env._pre@.reqs@[env._r@].no_write,
+            env.suppress_publish == (env._pre@.reqs@[env._r@].no_write || !env._pre@.publishing),
             (env.kept as int) < env.rec@.len(),
             span.reserved as int == commit_reserved(env._pre@, env._pre@.reqs@[env._r@], span.c as int),
             env.kept <= span.reserved,
@@ -1924,12 +1927,12 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
                 0 <= c < pre.decls@.len(),
                 *decl == pre.decls@[c as int],
                 decl.kind == Kind::Append,
-                env.ver == pre.ver,
+                env.computation == pre.computation,
                 env.b == pre.block_size,
                 ni == pre.num_indices as int,
                 env.kept == p.steps@[0].committed_pos,
                 env.n == p.n,
-                env.no_write == p.no_write,
+                env.suppress_publish == (p.no_write || !pre.publishing),
                 (env.kept as int) < env.rec@.len(),
                 reserved as int == commit_reserved(pre, p, c as int),
                 env.kept <= reserved,
@@ -1998,11 +2001,11 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             0 <= pos.c < env._pre@.decls@.len(),
             *decl == env._pre@.decls@[pos.c as int],
             decl.kind == Kind::Append,
-            env.ver == env._pre@.ver,
+            env.computation == env._pre@.computation,
             env.b == env._pre@.block_size,
             env.n == env._pre@.reqs@[env._r@].n,
             env.kept == env._pre@.reqs@[env._r@].steps@[0].committed_pos,
-            env.no_write == env._pre@.reqs@[env._r@].no_write,
+            env.suppress_publish == (env._pre@.reqs@[env._r@].no_write || !env._pre@.publishing),
             (env.kept as int) < env.rec@.len(),
             pos.reserved as int == commit_reserved(env._pre@, env._pre@.reqs@[env._r@], pos.c as int),
             env.kept <= pos.reserved,
@@ -2063,7 +2066,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         let b = env.b;
         let n = env.n;
         let kept = env.kept;
-        let no_write = env.no_write;
+        let suppress_publish = env.suppress_publish;
         let ghost pre = env._pre@;
         let ghost r = env._r@;
         let ghost snaps = env._snaps@;
@@ -2097,7 +2100,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
                         assert(!commit_full(pre, p, c as int, k as int));
                         lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
                     }
-                } else if !no_write && (k + 1) * b > n && (k + 1) * b <= kept {
+                } else if !suppress_publish && (k + 1) * b > n && (k + 1) * b <= kept {
                     // Newly filled by the kept positions: handed the pool under its key over
                     // `r2` (`land_filled`). A block an earlier commit filled is a duplicate it
                     // handed the pool already, and a request that writes nothing keeps its
@@ -2185,7 +2188,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             *decl == env._pre@.decls@[c as int],
             decl.kind == Kind::Append,
             commit_full(env._pre@, env._pre@.reqs@[env._r@], c as int, k as int),
-            env.ver == env._pre@.ver,
+            env.computation == env._pre@.computation,
             env.b == env._pre@.block_size,
             (k + 1) * env.b + decl.after <= env.rec@.len(),
             env.rec@ == env._pre@.reqs@[env._r@].steps@[0].record@,
@@ -2209,7 +2212,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         // The invariant's request and catalogue clauses are carried to the lemmas, not read here.
         hide(Contexts::req_inv);
         hide(Contexts::shared_inv);
-        let ver = env.ver;
+        let computation = env.computation;
         let b = env.b;
         let ghost pre = env._pre@;
         let ghost r = env._r@;
@@ -2240,7 +2243,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
                         env.memo@.len() * (b as int) + (decl.after as int) <= p.rec@.len();
                 assert(env.rec@.subrange(0, p.rec@.len() as int) =~= p.rec@);
                 lemma_block_digest_extend(
-                    ver as nat,
+                    computation,
                     c as nat,
                     decl.by_content,
                     decl.after as nat,
@@ -2261,16 +2264,16 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
                 _salt: Ghost(p.salt@),
             };
             keys::block_digest(
-                keys::DigestScope { ver, ctx: c, block_size: b },
+                keys::DigestScope { computation, ctx: c, block_size: b },
                 decl.by_content,
                 decl.after,
                 &rec_chain,
                 k,
             )
         };
-        let ghost key = block_key_spec(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, env.rec@, k as int, b as int);
+        let ghost key = block_key_spec(pre.computation, c as nat, decl.by_content, decl.after as nat, env.rec@, k as int, b as int);
         let form = if decl.by_content { KeyForm::Content } else { KeyForm::Prefix };
-        let block_key = BlockKey { ver, ctx: c, form, digest: d, tokens: Ghost(key.tokens) };
+        let block_key = BlockKey { computation, ctx: c, form, digest: d, tokens: Ghost(key.tokens) };
         let known = out.map.contains_key(&d);
         if known && !out.inserted.contains_key(&d) {
             // A duplicate: the group held the key before the commit.
@@ -2298,7 +2301,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             Cell::Shared(d)
         } else {
             let entry = Shared {
-                ver,
+                computation,
                 ctx: c,
                 form,
                 id: None,
@@ -2347,7 +2350,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             commit_landing(env._pre@, env._r@),
             0 <= c < env._pre@.decls@.len(),
             commit_snap(env._pre@, env._pre@.reqs@[env._r@], env._snaps@, c as int),
-            env.ver == env._pre@.ver,
+            env.computation == env._pre@.computation,
             env.b == env._pre@.block_size,
             boundary as int == commit_boundary(env._pre@, env._pre@.reqs@[env._r@]),
             old(row)@ == env._pre@.reqs@[env._r@].tab@[c as int]@,
@@ -2396,7 +2399,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
     {
         hide(crate::collections::seqs_to_map);
         hide(spec_chain);
-        let ver = env.ver;
+        let computation = env.computation;
         let b = env.b;
         let ghost pre = env._pre@;
         let ghost r = env._r@;
@@ -2431,7 +2434,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         }
 
         let d = keys::snap_digest(
-            keys::DigestScope { ver, ctx: c, block_size: b },
+            keys::DigestScope { computation, ctx: c, block_size: b },
             env.chain,
             boundary,
             Ghost((pre.reqs@[r].salt@, rec, inputs)),
@@ -2447,7 +2450,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             // The group holds the snapshot's key: the cell names the group's block, and the
             // request's own checkpoint there goes to the pool under the key all the same, which
             // keeps whichever copy it still holds.
-            let snap_key = BlockKey { ver, ctx: c, form: KeyForm::Snapshot, digest: d, tokens: Ghost(tokens) };
+            let snap_key = BlockKey { computation, ctx: c, form: KeyForm::Snapshot, digest: d, tokens: Ghost(tokens) };
             out.published.push((c, idx, snap_key));
             proof {
                 assert(m0.contains_key(d));
@@ -2455,12 +2458,12 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             }
         } else {
             let entry = Shared {
-                ver,
+                computation,
                 ctx: c,
                 form: KeyForm::Snapshot,
                 id: None,
                 tokens: Ghost(tokens),
-                val: Ghost(live_val_seq(b as nat, state_at(ver as nat, c as nat, rec, boundary as int))),
+                val: Ghost(live_val_seq(b as nat, state_at(computation, c as nat, rec, boundary as int))),
             };
             proof {
                 lemma_map_at_absent(pre, p, snaps, m0, c as int, 0, d);
@@ -2485,7 +2488,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
                     entry,
                 );
             }
-            let snap_key = BlockKey { ver, ctx: c, form: KeyForm::Snapshot, digest: d, tokens: Ghost(tokens) };
+            let snap_key = BlockKey { computation, ctx: c, form: KeyForm::Snapshot, digest: d, tokens: Ghost(tokens) };
             out.published.push((c, idx, snap_key));
         }
 

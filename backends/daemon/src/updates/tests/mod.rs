@@ -828,6 +828,7 @@ fn a_rollback_by_decision_returns_to_the_kept_generation() {
         Some(&command::Kind::Rollback(process::Rollback {
             reason: "the responses got worse".to_owned(),
             update: 1,
+            untrusted: false,
         }))
     );
     assert_eq!(deployment.engines.engine(PREVIOUS).generation(), 1);

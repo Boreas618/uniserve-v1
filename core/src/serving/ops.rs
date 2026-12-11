@@ -30,9 +30,9 @@ use crate::contexts::{
     spec_forget_enabled, spec_forward, spec_import, spec_import_enabled, spec_keep_tail,
     spec_learned, spec_load, spec_move, spec_pick, spec_pick_enabled, spec_placed,
     spec_placed_count, spec_preempt, spec_ran_count, spec_reclaim, spec_replace,
-    spec_replace_enabled, spec_reserve, spec_same_record, spec_short, spec_store, spec_stutter,
-    spec_tier_evict, spec_tier_learned, spec_trim, spec_upper, spec_withdraw,
-    spec_withdraw_enabled,
+    spec_replace_enabled, spec_reserve, spec_same_record, spec_set_publishing, spec_short,
+    spec_store, spec_stutter, spec_tier_evict, spec_tier_learned, spec_trim, spec_upper,
+    spec_withdraw, spec_withdraw_enabled,
 };
 use crate::decision::{Candidates, Pick};
 #[cfg(verus_keep_ghost)]
@@ -301,7 +301,7 @@ impl Serving {
             final(self).contexts.max_bound == old(self).contexts.max_bound,
             final(self).contexts.max_in_flight == old(self).contexts.max_in_flight,
             final(self).contexts.max_ahead == old(self).contexts.max_ahead,
-            final(self).contexts.ver == old(self).contexts.ver,
+            final(self).contexts.computation == old(self).contexts.computation,
             final(self).requests == old(self).requests,
             final(self).scheduler == old(self).scheduler,
             final(self).pending == old(self).pending,
@@ -320,7 +320,7 @@ impl Serving {
                 self.contexts.max_bound == old(self).contexts.max_bound,
                 self.contexts.max_in_flight == old(self).contexts.max_in_flight,
                 self.contexts.max_ahead == old(self).contexts.max_ahead,
-                self.contexts.ver == old(self).contexts.ver,
+                self.contexts.computation == old(self).contexts.computation,
                 self.requests == old(self).requests,
                 self.scheduler == old(self).scheduler,
                 self.pending == old(self).pending,
@@ -708,7 +708,8 @@ impl Serving {
             Input::Cancelled { request } => self.cancelled(request),
             Input::Preempt { request } => self.preempt(request),
             Input::Resume { request } => self.resume(request),
-            Input::Replace { decls, snapshots } => self.replace(decls, snapshots),
+            Input::Replace { computation, decls, snapshots } => self.replace(computation, decls, snapshots),
+            Input::SetPublishing { publishing } => self.set_publishing(publishing),
             Input::MoveGroup { request, group } => self.move_group(request, group),
             Input::Drain { deadline, lend, fallback, wave_limit } => {
                 self.drain(deadline, lend, fallback, wave_limit)

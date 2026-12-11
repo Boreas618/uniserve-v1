@@ -329,8 +329,8 @@ fn cross_layout_prefix_seed_pins_imports_commits_and_learns_catalogue_including_
     // Pre-populate predecessor's catalogue: appended classes 0 & 2 on device (held=1, host=0),
     // overwritten class 1 boundary snapshot at k=3 in host tier (held=0, host=1).
     let pred_root = pred.key_root(0);
-    let pred_salt = isolation_salt(&pred_root, Some(42), 0);
-    let pred_ver = pred.serving.contexts().version();
+    let pred_salt = isolation_salt(Some(42), 0);
+    let pred_ver = pred.serving.contexts().computation();
     let pred_decls = pred.serving.contexts().decls().to_vec();
     let pred_chain = Chained::new(
         pred_salt,
@@ -518,8 +518,8 @@ fn cross_layout_prefix_seed_pins_imports_commits_and_learns_catalogue_including_
     // (3 class-0 + 1 class-1 snapshot + 3 class-2 MTP).
     let target_root = target.key_root(0);
     assert_ne!(target_root, pred_root);
-    let target_salt = isolation_salt(&target_root, Some(42), 0);
-    let target_ver = target.serving.contexts().version();
+    let target_salt = isolation_salt(Some(42), 0);
+    let target_ver = target.serving.contexts().computation();
     let target_decls = target.serving.contexts().decls().to_vec();
     let target_chain = Chained::new(
         target_salt,
@@ -920,9 +920,8 @@ fn cross_tp_multi_lane_deeper_cached_private_suffix_seeds_shared_boundary_snapsh
     let mut lane2 = shared.clone();
     lane2.extend(3000..3008);
 
-    let pred_root = pred.key_root(0);
-    let pred_salt = isolation_salt(&pred_root, None, 0);
-    let pred_ver = pred.serving.contexts().version();
+    let pred_salt = isolation_salt(None, 0);
+    let pred_ver = pred.serving.contexts().computation();
     let pred_decls = pred.serving.contexts().decls().to_vec();
     let lane0_chain = Chained::new(
         pred_salt,
@@ -1108,19 +1107,19 @@ fn cross_tp_multi_lane_deeper_cached_private_suffix_seeds_shared_boundary_snapsh
     // Verify target's serving contexts learned BOTH the shared snapshot at k=2 (for lanes 1 & 2)
     // AND lane0's deeper suffix snapshot at k=4.
     let target_chain = Chained::new(
-        isolation_salt(&target.key_root(0), None, 0),
+        isolation_salt(None, 0),
         lane0[..17].to_vec(),
         Vec::new(),
         4,
-        target.serving.contexts().version(),
+        target.serving.contexts().computation(),
         target.serving.contexts().decls(),
     )
     .expect("target Chained");
     let target_snap_k2 = target_chain
-        .snapshot_digest(target.serving.contexts().version(), 1, 2)
+        .snapshot_digest(target.serving.contexts().computation(), 1, 2)
         .expect("target snapshot k=2");
     let target_snap_k4 = target_chain
-        .snapshot_digest(target.serving.contexts().version(), 1, 4)
+        .snapshot_digest(target.serving.contexts().computation(), 1, 4)
         .expect("target snapshot k=4");
     let learned: HashMap<hlse_core::key::Key, KeyForm> = target
         .serving
@@ -1161,9 +1160,8 @@ fn multi_group_hierarchical_shared_prefixes_seed_both_branches_with_deduped_comm
     let mut req_b2 = doc_b.clone();
     req_b2.extend([2011, 2012, 2013, 2014]);
 
-    let pred_root = pred.key_root(0);
-    let pred_salt = isolation_salt(&pred_root, None, 0);
-    let pred_ver = pred.serving.contexts().version();
+    let pred_salt = isolation_salt(None, 0);
+    let pred_ver = pred.serving.contexts().computation();
     let pred_decls = pred.serving.contexts().decls().to_vec();
 
     let mut pred_catalogue = Vec::new();
@@ -1363,9 +1361,8 @@ fn pin_shared_prefixes_detaches_owners_when_reply_dropped() {
     let mut prompt2 = shared.clone();
     prompt2.extend([301, 302, 303, 304]);
 
-    let pred_root = pred.key_root(0);
-    let pred_salt = isolation_salt(&pred_root, None, 0);
-    let pred_ver = pred.serving.contexts().version();
+    let pred_salt = isolation_salt(None, 0);
+    let pred_ver = pred.serving.contexts().computation();
     let pred_decls = pred.serving.contexts().decls().to_vec();
     let pred_chain = Chained::new(pred_salt, shared, Vec::new(), 4, pred_ver, &pred_decls)
         .expect("pred Chained");
@@ -1477,9 +1474,8 @@ fn prefix_seed_ignores_unrelated_catalogue_list_while_awaiting_seed_list() {
     finish_initial_list(&mut target, &mut target_pool, Vec::new());
 
     let shared: Vec<u32> = (100..113).collect();
-    let target_root = target.key_root(0);
-    let target_salt = isolation_salt(&target_root, None, 0);
-    let ver = target.serving.contexts().version();
+    let target_salt = isolation_salt(None, 0);
+    let ver = target.serving.contexts().computation();
     let decls = target.serving.contexts().decls().to_vec();
     let target_chain = Chained::new(target_salt, shared.clone(), Vec::new(), 4, ver, &decls)
         .expect("target Chained");
@@ -1626,9 +1622,8 @@ fn cross_layout_16_lane_trie_seeds_shared_trunk_and_all_unique_suffixes_with_del
     target.groups[0].capacity.slots = 64;
 
     let shared: Vec<u32> = (100..109).collect(); // 9 tokens = 2 blocks + 1 lookahead (`after = 1`)
-    let pred_root = pred.key_root(0);
-    let pred_salt = isolation_salt(&pred_root, None, 0);
-    let pred_ver = pred.serving.contexts().version();
+    let pred_salt = isolation_salt(None, 0);
+    let pred_ver = pred.serving.contexts().computation();
     let pred_decls = pred.serving.contexts().decls().to_vec();
 
     let mut pred_catalogue = Vec::new();
@@ -1849,9 +1844,9 @@ fn cross_layout_16_lane_trie_seeds_shared_trunk_and_all_unique_suffixes_with_del
         .shared_blocks(0)
         .map(|(k, s)| (k, s.form))
         .collect();
-    let target_ver = target.serving.contexts().version();
+    let target_ver = target.serving.contexts().computation();
     let target_decls = target.serving.contexts().decls();
-    let target_salt = isolation_salt(&target.key_root(0), None, 0);
+    let target_salt = isolation_salt(None, 0);
     for (lane, prompt) in lane_prompts.iter().enumerate() {
         let chain = Chained::new(
             target_salt.clone(),
@@ -1903,9 +1898,9 @@ fn prefix_seed_off_thread_trie_hashing_overlaps_and_matches_direct_chained() {
         })
         .collect();
 
-    let source_ver = source.serving.contexts().version();
+    let source_ver = source.serving.contexts().computation();
     let source_decls = source.serving.contexts().decls();
-    let source_salt = isolation_salt(&source.key_root(0), None, 0);
+    let source_salt = isolation_salt(None, 0);
     let mut listing_map = BTreeMap::new();
     for prompt in &lane_prompts {
         let chain = Chained::new(
@@ -2055,9 +2050,9 @@ fn prefix_seed_off_thread_trie_hashing_overlaps_and_matches_direct_chained() {
     assert_eq!(summary.imported_blocks, 25);
     assert_eq!(summary.committed_blocks, 25);
 
-    let target_ver = target.serving.contexts().version();
+    let target_ver = target.serving.contexts().computation();
     let target_decls = target.serving.contexts().decls();
-    let target_salt = isolation_salt(&target.key_root(0), None, 0);
+    let target_salt = isolation_salt(None, 0);
     for (lane, prompt) in lane_prompts.iter().enumerate() {
         let chain = Chained::new(
             target_salt.clone(),
@@ -2090,9 +2085,8 @@ fn pin_shared_prefixes_skips_unshared_zero_hit_prompts_but_keeps_reused_leaves()
     let (mut pred, mut pred_pool, _) = hybrid_scheduler(1, 10, 0x33, 0xBB, 1, false, true);
     pred.groups[0].capacity.slots = 64;
 
-    let pred_root = pred.key_root(0);
-    let pred_salt = isolation_salt(&pred_root, None, 0);
-    let pred_ver = pred.serving.contexts().version();
+    let pred_salt = isolation_salt(None, 0);
+    let pred_ver = pred.serving.contexts().computation();
     let pred_decls = pred.serving.contexts().decls().to_vec();
 
     let mut pred_catalogue = Vec::new();
@@ -2354,10 +2348,9 @@ fn prefix_seed_deducts_precopy_demand_zero_copy_pins_and_falls_back_on_short_pin
     // Build a 17-token (`4 * 4 + 1 = 17`, covering `blocks = 4` for both `after = 0` KV and
     // `after = 1` MTP) shared prompt prefix resident in `pred`'s catalogue.
     let prompt: Vec<u32> = (100..117).collect();
-    let pred_root = pred.key_root(0);
-    let pred_salt = isolation_salt(&pred_root, None, 0);
+    let pred_salt = isolation_salt(None, 0);
     let pred_decls = pred.serving.contexts().decls().to_vec();
-    let pred_ver = pred.serving.contexts().version();
+    let pred_ver = pred.serving.contexts().computation();
     let chain = Chained::new(
         pred_salt,
         prompt.clone(),

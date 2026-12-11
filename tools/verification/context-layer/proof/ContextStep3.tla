@@ -37,7 +37,7 @@ LEMMA RunIFrame ==
   ASSUME NEW x \in Requests, RunI(x),
          rec'[x] = rec[x], n'[x] = n[x], tab'[x] = tab[x], live'[x] = live[x],
          pval'[x] = pval[x], lval'[x] = lval[x], steps'[x] = steps[x], ver' = ver,
-         pubs \subseteq pubs'
+         pubs \subseteq pubs', skipped \subseteq skipped'
   PROVE  RunI(x)'
   <1>1. Upper(x)' = Upper(x) /\ \A c \in Contexts : UpperC(x, c)' = UpperC(x, c)
     BY DEF Upper, UpperC
@@ -71,7 +71,7 @@ LEMMA RunIFrame ==
 LEMMA AllFrame ==
   ASSUME IndInv,
          UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver>>,
-         pubs \subseteq pubs',
+         pubs \subseteq pubs', skipped \subseteq skipped',
          \A x \in Requests, c \in Contexts, k \in Indices :
              IsRef(tab[x][c][k]) => Known(shared', grp[x], KeyOf(tab[x][c][k]))
   PROVE  \A x \in Requests : RInv(x)'
@@ -94,8 +94,8 @@ THEOREM StepForget ==
     BY IndInvRInv
   <1>1. /\ phase[r] = "done" /\ forgets < MaxForgets
         /\ phase' = [phase EXCEPT ![r] = "free"] /\ forgets' = forgets + 1
-        /\ UNCHANGED <<rec, n, grp, tab, live, pval, lval, steps, shared, ver,
-                       faults, moves, preempts, ever, pubs>>
+        /\ UNCHANGED <<rec, n, grp, tab, live, pval, lval, steps, shared, ver, publishing,
+                       replaces, faults, moves, preempts, ever, pubs, skipped>>
     BY DEF Forget
   <1>2. phase'[r] = "free" /\ \A x \in Requests \ {r} : phase'[x] = phase[x]
     BY <1>0, <1>1 DEF TypeInv
@@ -139,8 +139,8 @@ THEOREM StepAddRequest ==
         /\ rec' = [rec EXCEPT ![r] = Prompt[r]]
         /\ grp' = [grp EXCEPT ![r] = Home[r]]
         /\ n' = [n EXCEPT ![r] = 0]
-        /\ UNCHANGED <<tab, live, pval, lval, steps, shared, ver, faults, moves, preempts,
-                       forgets, ever, pubs>>
+        /\ UNCHANGED <<tab, live, pval, lval, steps, shared, ver, publishing, replaces,
+                       faults, moves, preempts, forgets, ever, pubs, skipped>>
     BY DEF AddRequest
   <1>2. /\ phase'[r] = "waiting" /\ rec'[r] = Prompt[r] /\ grp'[r] = Home[r] /\ n'[r] = 0
         /\ \A x \in Requests \ {r} :
@@ -184,8 +184,8 @@ THEOREM StepLearned ==
     BY DEF IndInv
   <1>1. /\ key \in pubs
         /\ shared' = shared \cup {<<g, key, KeyContent(key)>>}
-        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver,
-                       faults, moves, preempts, forgets, ever, pubs>>
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, publishing,
+                       replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
     BY DEF Learned
   <1>2. TypeInv'
     BY <1>0, <1>1 DEF TypeInv
@@ -240,8 +240,8 @@ LEMMA KeepTailAction ==
          /\ n[r] % B # 0
          /\ shared' = shared \cup {<<grp[r], KtKey(r, c), KtVal(r, c)>> : c \in KtNew(r)}
          /\ pubs' = pubs \cup {KtKey(r, c) : c \in KtNew(r)}
-         /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver,
-                        faults, moves, preempts, forgets, ever, tier>>
+         /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, publishing,
+                        replaces, faults, moves, preempts, forgets, ever, skipped, tier>>
   <1>1. "TailAhead" \notin Hazards
     BY Assumptions DEF Design
   <1> QED
@@ -341,8 +341,8 @@ THEOREM StepKeepTail ==
         /\ n[r] % B # 0
         /\ shared' = shared \cup {<<grp[r], KtKey(r, c), KtVal(r, c)>> : c \in KtNew(r)}
         /\ pubs' = pubs \cup {KtKey(r, c) : c \in KtNew(r)}
-        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver,
-                       faults, moves, preempts, forgets, ever, tier>>
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, publishing,
+                       replaces, faults, moves, preempts, forgets, ever, skipped, tier>>
     BY KeepTailAction
   (* Each new key names the request's committed tokens, and its block what *)
   (* the key names.                                                        *)
@@ -446,8 +446,8 @@ THEOREM StepReclaim ==
     BY DEF IndInv
   <1>1. /\ Found(g, key) /\ HoldersOf(g, key) = {}
         /\ shared' = shared \ Lookup(g, key)
-        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver,
-                       faults, moves, preempts, forgets, ever, pubs>>
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, publishing,
+                       replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
     BY DEF Reclaim
   <1>2. TypeInv'
     BY <1>0, <1>1 DEF TypeInv
@@ -509,7 +509,8 @@ THEOREM StepDiscard ==
         /\ phase' = [phase EXCEPT ![r] = "done"]
         /\ n' = [n EXCEPT ![r] = 0]
         /\ steps' = [steps EXCEPT ![r] = <<>>]
-        /\ UNCHANGED <<rec, grp, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
+        /\ UNCHANGED <<rec, grp, shared, ver, publishing, replaces, faults, moves, preempts,
+                       forgets, ever, pubs, skipped>>
     BY DEF Discard, ReleaseAll
   <1>2. /\ phase'[r] = "done" /\ n'[r] = 0 /\ steps'[r] = <<>>
         /\ tab'[r] = Empty /\ live'[r] = NoLive /\ pval'[r] = BlankTab /\ lval'[r] = NoVal
@@ -572,7 +573,8 @@ THEOREM StepPreempt ==
         /\ phase' = [phase EXCEPT ![r] = "waiting"]
         /\ n' = [n EXCEPT ![r] = 0]
         /\ preempts' = preempts + 1
-        /\ UNCHANGED <<rec, grp, steps, shared, ver, faults, moves, forgets, ever, pubs>>
+        /\ UNCHANGED <<rec, grp, steps, shared, ver, publishing, replaces, faults, moves,
+                       forgets, ever, pubs, skipped>>
     BY DEF Preempt, ReleaseAll
   <1>2. /\ phase'[r] = "waiting" /\ n'[r] = 0 /\ steps'[r] = <<>>
         /\ tab'[r] = Empty /\ live'[r] = NoLive /\ pval'[r] = BlankTab /\ lval'[r] = NoVal
@@ -610,19 +612,21 @@ THEOREM StepPreempt ==
 
 
 -----------------------------------------------------------------------------
-(* Replace: the declaration changes; every running request is released.    *)
+(* Replace: the computation identity changes; every running request is     *)
+(* released.                                                               *)
 
 THEOREM StepReplace ==
-  ASSUME IndInv, Replace
+  ASSUME IndInv, NEW v \in 1 .. MaxVersions, Replace(v)
   PROVE  IndInv'
   <1>0. TypeInv /\ CatalogInv
     BY DEF IndInv
   <1> DEFINE running == {x \in Requests : phase[x] = "running"}
   <1>h. "ReplaceInFlight" \notin Hazards
     BY Assumptions DEF Design
-  <1>1. /\ ver < MaxVersions /\ ver' = ver + 1
+  <1>1. /\ replaces < MaxReplaces /\ replaces' = replaces + 1 /\ ver' = v
         /\ \A x \in Requests : steps[x] = <<>>
-        /\ UNCHANGED <<rec, grp, steps, shared, faults, moves, preempts, forgets, ever, pubs>>
+        /\ UNCHANGED <<rec, grp, steps, shared, publishing, faults, moves, preempts,
+                       forgets, ever, pubs, skipped>>
     BY <1>h DEF Replace
   <1>2. /\ tab' = [x \in Requests |-> IF x \in running THEN Empty ELSE tab[x]]
         /\ live' = [x \in Requests |-> IF x \in running THEN NoLive ELSE live[x]]
@@ -677,8 +681,8 @@ THEOREM StepReplace ==
         BY <1>0 DEF TypeInv
       <3> QED
         BY <1>3, <3>1
-    <2>4. ver' \in 1 .. MaxVersions
-      <3>1. ver \in 1 .. MaxVersions
+    <2>4. ver' \in 1 .. MaxVersions /\ replaces' \in 0 .. MaxReplaces
+      <3>1. replaces \in 0 .. MaxReplaces
         BY <1>0 DEF TypeInv
       <3> QED
         BY <1>1, <3>1
@@ -697,6 +701,37 @@ THEOREM StepReplace ==
     BY <1>6, <1>7, <1>8, RInvIndInvPrime
 
 -----------------------------------------------------------------------------
+(* SetPublishing: publication is paused or resumed; nothing else changes.  *)
+
+THEOREM StepSetPublishing ==
+  ASSUME IndInv, NEW p \in BOOLEAN, SetPublishing(p)
+  PROVE  IndInv'
+  <1>0. TypeInv /\ CatalogInv
+    BY DEF IndInv
+  <1>1. /\ publishing' = p
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver,
+                       replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
+    BY DEF SetPublishing
+  <1>2. TypeInv'
+    BY <1>0, <1>1 DEF TypeInv
+  <1>3. CatalogInv'
+    BY <1>0, <1>1 DEF CatalogInv, Keyed, Published
+  <1>4. \A x \in Requests, c \in Contexts, k \in Indices :
+          IsRef(tab[x][c][k]) => Known(shared', grp[x], KeyOf(tab[x][c][k]))
+    <2> SUFFICES ASSUME NEW x \in Requests, NEW c \in Contexts, NEW k \in Indices,
+                        IsRef(tab[x][c][k])
+                 PROVE  Known(shared', grp[x], KeyOf(tab[x][c][k]))
+      OBVIOUS
+    <2>1. RInv(x)
+      BY IndInvRInv
+    <2> QED
+      BY <1>1, <2>1 DEF RInv, IsoI, Found, Lookup, Known
+  <1>5. \A x \in Requests : RInv(x)'
+    BY <1>1, <1>4, AllFrame
+  <1> QED
+    BY <1>2, <1>3, <1>5, RInvIndInvPrime
+
+-----------------------------------------------------------------------------
 (* Trim: the steps of a prefix stay in flight, and the private positions   *)
 (* past their reservation are released. Every step that ran stays, so the  *)
 (* device's progress is kept.                                              *)
@@ -705,8 +740,8 @@ LEMMA TrimStep ==
   ASSUME IndInv, NEW r \in Requests, phase[r] = "running",
          NEW q \in Nat, q <= Len(steps[r]), LastRan(r) <= q,
          Trim(r, SubSeq(steps[r], 1, q)),
-         UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, faults, moves, preempts,
-                     forgets, ever, pubs>>
+         UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, publishing, replaces,
+                     faults, moves, preempts, forgets, ever, pubs, skipped>>
   PROVE  IndInv'
   <1>0. TypeInv /\ CatalogInv /\ ReqInv /\ StepInv
     BY DEF IndInv
@@ -992,7 +1027,7 @@ LEMMA TrimStep ==
     <2> SUFFICES ASSUME r \notin NoWrite,
                         NEW c \in Appended, NEW k \in Indices, t[c][k] = Own
                  PROVE  \/ k * B > n[r]
-                        \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs
+                        \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs \cup skipped
       BY <1>8 DEF FillI
     <2>1. c \in Contexts
       BY DEF Appended
@@ -1030,8 +1065,8 @@ THEOREM StepWithdraw ==
   <1>1. /\ phase[r] = "running" /\ steps[r] # <<>>
         /\ ~steps[r][Len(steps[r])].fwd
         /\ Trim(r, SubSeq(steps[r], 1, Len(steps[r]) - 1))
-        /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, faults, moves, preempts,
-                       forgets, ever, pubs>>
+        /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, publishing, replaces,
+                       faults, moves, preempts, forgets, ever, pubs, skipped>>
     BY DEF Withdraw
   <1>2. steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat /\ Len(steps[r]) >= 1
     BY <1>0, <1>1, ReqTypes, EmptySeq
@@ -1054,8 +1089,8 @@ THEOREM StepShort ==
   <1> DEFINE l == Least(Placing(r))
   <1>1. /\ phase[r] = "running" /\ Placing(r) # {}
         /\ Trim(r, SubSeq(steps[r], 1, l - 1))
-        /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, faults, moves, preempts,
-                       forgets, ever, pubs>>
+        /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, publishing, replaces,
+                       faults, moves, preempts, forgets, ever, pubs, skipped>>
     BY DEF Short
   <1>2. steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat
     BY <1>0, ReqTypes
@@ -1095,8 +1130,8 @@ THEOREM StepMove ==
              missing == {key \in held : ~Found(g, key)}
   <1>1. /\ steps[r] = <<>> /\ phase[r] \in {"waiting", "running"} /\ moves < MaxMoves
         /\ grp' = [grp EXCEPT ![r] = g] /\ moves' = moves + 1
-        /\ UNCHANGED <<phase, rec, n, tab, live, pval, lval, steps, ver, faults, preempts,
-                       forgets, ever, pubs>>
+        /\ UNCHANGED <<phase, rec, n, tab, live, pval, lval, steps, ver, publishing,
+                       replaces, faults, preempts, forgets, ever, pubs, skipped>>
         /\ phase[r] = "waiting" => shared' = shared
         /\ phase[r] = "running" =>
               shared' = shared \cup {<<g, key, ValOf(grp[r], key)>> : key \in missing}
@@ -1258,7 +1293,7 @@ LEMMA FaultKept ==
          Ran(r) = {} \/ Overwritten = {},
          phase'[r] = "running", n'[r] = n[r], steps'[r] = <<>>, rec'[r] = rec[r],
          grp'[r] = grp[r], live'[r] = live[r], lval'[r] = lval[r], ver' = ver,
-         pubs' = pubs, shared' = shared, FaultTabOK(r), FaultPvalOK(r)
+         pubs' = pubs, skipped' = skipped, shared' = shared, FaultTabOK(r), FaultPvalOK(r)
   PROVE  RInv(r)'
   <1>0. TypeInv /\ ReqInv /\ StepInv
     BY DEF IndInv
@@ -1394,7 +1429,20 @@ LEMMA FaultKept ==
       <3> QED
         BY <3>1, BlockSlotProps DEF Indices
     <2>2. c \in Contexts /\ ~past(c, k)
-      BY <1>1, <2>1 DEF Appended
+      <3>1. c \in Contexts
+        BY ONLY DEF Appended
+      <3>2. n[r] \in Nat
+        BY ONLY <1>1, Zenon
+      <3>3. B \in Nat
+        BY Assumptions DEF Sizes
+      <3>4. (k - 1) * B < i /\ k \in Nat /\ i \in Nat
+        BY ONLY <2>1, Zenon
+      <3>5. (k - 1) * B \in Int /\ i <= n[r]
+        BY ONLY <3>2, <3>3, <3>4
+      <3>6. ~((k - 1) * B >= n[r])
+        BY ONLY <3>2, <3>4, <3>5
+      <3> QED
+        BY ONLY <3>1, <3>6, Zenon DEF past
     <2>3. tab[r][c][k] = Own
       BY <1>T, <2>1, <2>2
     <2>4. pval'[r][c][k][j] = pval[r][c][k][j]
@@ -1447,7 +1495,7 @@ LEMMA FaultKept ==
     <2> SUFFICES ASSUME r \notin NoWrite,
                         NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] = Own
                  PROVE  \/ k * B > n[r]
-                        \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs
+                        \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs \cup skipped
       BY DEF FillI
     <2>1. c \in Contexts /\ tab[r][c][k] = Own
       <3>1. c \in Contexts
@@ -1494,7 +1542,8 @@ THEOREM StepFault ==
           = invalid
     OBVIOUS
   <1>1. /\ faults < MaxFaults /\ faults' = faults + 1
-        /\ UNCHANGED <<rec, grp, shared, ver, moves, preempts, forgets, ever, pubs>>
+        /\ UNCHANGED <<rec, grp, shared, ver, publishing, replaces, moves, preempts,
+                       forgets, ever, pubs, skipped>>
     BY DEF Fault
   <1>2. /\ tab' = [x \in Requests |-> IF x \in invalid THEN Empty ELSE tnew(x)]
         /\ pval' = [x \in Requests |-> IF x \in invalid THEN BlankTab ELSE pnew(x)]
@@ -1712,8 +1761,8 @@ LEMMA FoundKeyed ==
 (* the version, the counters or the histories keeps IndInv.                *)
 LEMMA CatalogKept ==
   ASSUME IndInv,
-         UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver,
-                     faults, moves, preempts, forgets, ever, pubs>>
+         UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver, publishing,
+                     replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
   PROVE  IndInv'
   <1>1. TypeInv' /\ CatalogInv'
     BY DEF IndInv, TypeInv, CatalogInv, Keyed, Published
@@ -1738,8 +1787,8 @@ THEOREM StepStore ==
   PROVE  IndInv' /\ TierKeyed'
   <1>1. /\ Found(g, key)
         /\ tier' = tier \cup {<<key, ValOf(g, key)>>}
-        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver,
-                       faults, moves, preempts, forgets, ever, pubs>>
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver, publishing,
+                       replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
     BY DEF Store
   <1>2. IndInv'
     BY <1>1, CatalogKept
@@ -1758,8 +1807,8 @@ THEOREM StepLoad ==
     BY DEF IndInv
   <1>1. /\ InTier(key)
         /\ shared' = shared \cup {<<g, key, TierVal(key)>>}
-        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver,
-                       faults, moves, preempts, forgets, ever, pubs, tier>>
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, publishing,
+                       replaces, faults, moves, preempts, forgets, ever, pubs, skipped, tier>>
     BY DEF Load
   <1>T. TierVal(key) = KeyContent(key) /\ (key[3] \in {"prefix", "snapshot", "tail"} => key[4] \in ever)
     BY <1>1, TierValKeyed
@@ -1803,8 +1852,8 @@ THEOREM StepDemote ==
   <1>1. /\ Found(g, key) /\ HoldersOf(g, key) = {}
         /\ shared' = shared \ Lookup(g, key)
         /\ tier' = IF InTier(key) THEN tier ELSE tier \cup {<<key, ValOf(g, key)>>}
-        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver,
-                       faults, moves, preempts, forgets, ever, pubs>>
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, publishing,
+                       replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
     BY DEF Demote
   <1>2. TypeInv'
     BY <1>0, <1>1 DEF TypeInv
@@ -1862,8 +1911,8 @@ THEOREM StepTierLearned ==
   PROVE  IndInv' /\ TierKeyed'
   <1>1. /\ key \in pubs
         /\ tier' = tier \cup {<<key, KeyContent(key)>>}
-        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver,
-                       faults, moves, preempts, forgets, ever, pubs>>
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver, publishing,
+                       replaces, faults, moves, preempts, forgets, ever, pubs, skipped>>
     BY DEF TierLearned
   <1>2. IndInv'
     BY <1>1, CatalogKept

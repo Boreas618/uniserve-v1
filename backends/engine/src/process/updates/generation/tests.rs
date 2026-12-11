@@ -159,6 +159,7 @@ fn a_rollback_leaves_the_kept_generation_alone() {
         &node.served,
         ((2, 1), numerics(1)),
         None,
+        true,
     )
     .unwrap();
     assert_eq!(node.served.kernels(), 1);

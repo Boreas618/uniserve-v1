@@ -24,6 +24,7 @@ fn multimodal() -> Serving {
             ContextDecl::new("rows", Kind::Append, 0, true),
         ],
         snapshots: Vec::new(),
+        computation: Key([1; 32]),
     })
     .expect("valid parameters")
 }

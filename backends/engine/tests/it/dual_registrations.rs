@@ -23,6 +23,7 @@ use hlse_core::device_storage::{
     DeviceStorage, Done as DsDone, Input as DsInput, Output as DsOutput,
 };
 use hlse_core::executor::Sequencer;
+use hlse_core::key::Key;
 use hlse_core::registry::Registry as CoreRegistry;
 use hlse_core::requests::{Input as ReqInput, Requests, Stop};
 use hlse_core::scheduler::{Budget, Input as SchedInput, Output as SchedOutput, Scheduler};
@@ -166,7 +167,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         ahead: 0,
         after: 0,
     }];
-    let mut ctxs = Contexts::new(4, 64, 8, 2, decls, 1);
+    let mut ctxs = Contexts::new(4, 64, 8, 2, decls, 1, Key([1; 32]));
     let mut reqs = Requests::new([0, 1], 2);
     let mut sched = Scheduler::new(
         1,
