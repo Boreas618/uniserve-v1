@@ -20,11 +20,12 @@ use std::time::Instant;
 
 use crate::batch::{Capacity, Shape, StepMode};
 use crate::executor::peers::Liveness;
+use hlse_core::updater::FIRST_GENERATION;
 use proto::config::EngineArgs;
 use proto::request::GenerationLimits;
 use storage::runtime::{GroupId, Open};
 
-use super::{Engine, FIRST_GENERATION, lowered, start};
+use super::{Engine, lowered, start};
 use crate::process::topology::ranks::layout;
 use crate::process::topology::ranks::tests::loaded;
 use crate::process::updates::epoch::{drain, kv_regions, promote};

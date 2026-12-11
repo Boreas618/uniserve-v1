@@ -421,31 +421,18 @@ impl ModelStore {
     }
 }
 
-/// Graph pool suspend/restore lifecycle state owned by [`WeightBinding`].
-struct GraphLifecycle {
-    /// Whether the graph pools are suspended, which only a restore reverses.
-    suspended: AtomicBool,
-    /// The weights changed while the graph pools were suspended: what the runners derive from
-    /// them is computed in the pools, so the restore recomputes it.
-    derived_stale: AtomicBool,
-}
-
-impl GraphLifecycle {
-    fn new() -> Self {
-        Self {
-            suspended: AtomicBool::new(false),
-            derived_stale: AtomicBool::new(false),
-        }
-    }
-}
-
 /// The weight binding of one process: composes per-rank state with orthogonal sub-domains
-/// (`PeerMesh`, `ModelStore`, `GraphLifecycle`, `QuotaLedger`) so each lock domain stays isolated.
+/// (`PeerMesh`, `ModelStore`, `QuotaLedger`) and graph-pool suspend/restore flags so each lock
+/// domain stays isolated.
 pub(crate) struct WeightBinding {
     ranks: Vec<BoundRank>,
     mesh: PeerMesh,
     models: ModelStore,
-    graphs: GraphLifecycle,
+    /// Whether the graph pools are suspended, which only a restore reverses.
+    graphs_suspended: AtomicBool,
+    /// The weights changed while the graph pools were suspended: what the runners derive from
+    /// them is computed in the pools, so the restore recomputes it.
+    derived_stale: AtomicBool,
     ledger: QuotaLedger,
     /// Shared per-process registry of temporary switch-time host parts mapped on demand when
     /// `host_tier = false`, evicted cleanly on [`Self::detach_temporary_host_parts`].
@@ -640,7 +627,8 @@ impl WeightBinding {
             ranks: ranks.into_iter().map(BoundRank::from_rank).collect(),
             mesh: PeerMesh::new(remotes),
             models: ModelStore::new(target),
-            graphs: GraphLifecycle::new(),
+            graphs_suspended: AtomicBool::new(false),
+            derived_stale: AtomicBool::new(false),
             ledger,
             switch_host_parts: crate::storage::pool::host_pages::HostParts::default(),
         }
@@ -1078,7 +1066,7 @@ impl WeightBinding {
 
     /// [`Self::suspend_graphs`] on this process's ranks.
     fn suspend_here(&self) -> Result<()> {
-        if self.graphs.suspended.swap(true, Ordering::AcqRel) {
+        if self.graphs_suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
 
@@ -1107,11 +1095,11 @@ impl WeightBinding {
 
     /// [`Self::restore_graphs`] on this process's ranks.
     fn restore_here(&self) -> Result<()> {
-        if !self.graphs.suspended.load(Ordering::Acquire) {
+        if !self.graphs_suspended.load(Ordering::Acquire) {
             return Ok(());
         }
 
-        let stale = self.graphs.derived_stale.load(Ordering::Acquire);
+        let stale = self.derived_stale.load(Ordering::Acquire);
         self.each("restoring the graph pools", |_, rank| {
             let graphs = Arc::clone(&rank.graphs);
             Box::new(move |runners: &mut [Box<dyn Runner>]| {
@@ -1131,8 +1119,8 @@ impl WeightBinding {
             })
         })?;
 
-        self.graphs.derived_stale.store(false, Ordering::Release);
-        self.graphs.suspended.store(false, Ordering::Release);
+        self.derived_stale.store(false, Ordering::Release);
+        self.graphs_suspended.store(false, Ordering::Release);
         tracing::info!("the graph pools took their storage back at the addresses the graphs hold");
         Ok(())
     }

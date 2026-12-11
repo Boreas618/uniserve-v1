@@ -933,9 +933,9 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
     // 1. Cold open: 3 derived groups (`single_out`, `{a,b,c}`, `padded`), 0 writable tables.
     let (first, launches_1) = run_open(&store, "tc-sysroot-1", "void pack_v1() {}");
     assert_eq!(launches_1.len(), 1, "meta open must record open_keys call");
-    let keys_1: crate::modules::kernels::Keys = launches_1
+    let keys_1: std::collections::BTreeSet<ops::LaunchRecord> = launches_1
         .into_iter()
-        .map(|(op, key, ..)| (op, key))
+        .map(|record| record.key_only())
         .collect();
     let modules_1 = crate::modules::kernels::module_keys(&keys_1).unwrap();
     assert_eq!(

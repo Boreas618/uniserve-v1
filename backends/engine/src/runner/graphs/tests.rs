@@ -332,13 +332,13 @@ fn tables() -> PageTable {
 /// loaded as `kernel`: an entry is the path its call resolved to, its kernel's identity and the
 /// key of every module its launch reached (`ops::call`).
 pub(crate) fn modules(
-    keys: &std::collections::BTreeSet<(std::borrow::Cow<'static, str>, String)>,
+    keys: &std::collections::BTreeSet<ops::LaunchRecord>,
     operator: Option<&str>,
     kernel: &Arc<Image>,
 ) -> Vec<(builder::Key, Arc<Image>)> {
     keys.iter()
-        .filter(|(launched, _)| operator.is_none_or(|operator| launched.as_ref() == operator))
-        .flat_map(|(_, entry)| entry.split(' ').skip(2))
+        .filter(|record| operator.is_none_or(|operator| record.operator.as_ref() == operator))
+        .flat_map(|record| record.key.split(' ').skip(2))
         .map(|word| (builder::Key::parse(word).unwrap(), Arc::clone(kernel)))
         .collect()
 }
@@ -480,10 +480,10 @@ fn prepared_values(graphs: &Graphs, bytes: usize) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(base, bytes) }.to_vec()
 }
 
-fn operators<'a>(table: &'a [(std::borrow::Cow<'static, str>, String, String)]) -> Vec<&'a str> {
+fn operators(table: &[ops::LaunchRecord]) -> Vec<&str> {
     table
         .iter()
-        .map(|(operator, _, _)| operator.as_ref())
+        .map(|record| record.operator.as_ref())
         .collect()
 }
 
@@ -518,9 +518,9 @@ fn a_profile_run_states_keys_the_region_and_the_input_copy_bytes() {
     let keys = runner.graphs.keys();
     assert!(
         keys.iter()
-            .any(|(operator, _)| *operator == "elementwise_binary")
+            .any(|record| record.operator == "elementwise_binary")
     );
-    assert!(keys.iter().all(|(_, key)| !key.is_empty()));
+    assert!(keys.iter().all(|record| !record.key.is_empty()));
 
     // The region holds the input tensors and what the largest forward allocates: at least the
     // embedding's rows and the logits.
@@ -1532,10 +1532,10 @@ fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
         .get_mut(&unused)
         .and_then(|profile| profile.table.as_mut().map(Arc::make_mut))
         .unwrap()
-        .push((
-            std::borrow::Cow::Borrowed("all_reduce_add_rms_norm"),
+        .push(ops::LaunchRecord::new(
+            "all_reduce_add_rms_norm",
             stale_key.clone(),
-            String::new(),
+            "",
         ));
 
     let next = Arc::new(serving.next(serving.number() + 1));
@@ -1563,7 +1563,7 @@ fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
             .graphs
             .keys()
             .iter()
-            .any(|(_, key)| key == &stale_key)
+            .any(|record| record.key == stale_key)
     );
 
     // On-demand capture of `unused` under `next` refreshes its profile and succeeds.

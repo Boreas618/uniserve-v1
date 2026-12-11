@@ -20,7 +20,7 @@
 //! states the encode's kernels and the staging's bytes. The tower is whole on every rank of a
 //! tensor group, so each rank encodes the whole output into its own staging.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use crate::runner::graphs::{Graphs, Profiles};
@@ -36,10 +36,6 @@ use proto::config::WorkerGroupRole;
 use super::model::{ModelRunner, member};
 use crate::batch::Capacity;
 use crate::storage::capacity::CapacityPlanner;
-
-/// The kernels a rank's runner and owners launch, as `(operator, key)`: what the engine resolves
-/// the rank's serving generation for.
-pub(crate) use crate::modules::kernels::Keys;
 
 impl ModelRunner {
     /// The runner of `model` under `config`, over the rank's `cache` and computing
@@ -255,7 +251,7 @@ pub(crate) fn profile(
 }
 
 /// Every kernel `runner` launches: its graphs' profiled launches.
-pub(crate) fn keys(runner: &step::ModelRunner) -> Keys {
+pub(crate) fn keys(runner: &step::ModelRunner) -> BTreeSet<ops::LaunchRecord> {
     crate::runner::Forward::graphs(runner).keys()
 }
 

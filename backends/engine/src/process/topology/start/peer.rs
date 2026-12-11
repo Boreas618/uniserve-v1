@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, bail};
 use arc_swap::ArcSwap;
+use hlse_core::updater::FIRST_GENERATION;
 use proto::config::{DeviceKind, EngineArgs, SchedulerConfig, Tuning, WorkerGroupConfig};
 use storage::runtime::GroupId;
 
@@ -21,8 +22,8 @@ use crate::process::control::StartProgress;
 use crate::process::sanitizer::SanitizerMember;
 use crate::process::topology::binding::{Target as LoadTarget, WeightBinding};
 use crate::process::topology::ranks::{
-    FIRST_GENERATION, LoadedRank, Meeting, ModelRunner, Placing, bind, capacities, open_ranks_with,
-    served, spawn_with,
+    LoadedRank, Meeting, ModelRunner, Placing, bind, capacities, open_ranks_with, served,
+    spawn_with,
 };
 use crate::process::topology::shapes::{Bounds, step_budget};
 use crate::process::updates::generation::PeerModules;

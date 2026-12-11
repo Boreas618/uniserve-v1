@@ -948,14 +948,13 @@ pub fn spans(extents: &dyn Extents, stream: &Stream) -> Result<Vec<Vec<Span>>> {
 }
 
 /// Profiles `difference` (and its inner `fill`) under a meta context for every `(dtype, rank)`
-/// layout observed during a runner's profile run, returning `(operator, launch_entry)` keys so
-/// the shadow sandbox compiles and loads the exact comparison kernels its diagnostic forwards
-/// invoke.
+/// layout observed during a runner's profile run, returning the recorded launches so the shadow
+/// sandbox compiles and loads the exact comparison kernels its diagnostic forwards invoke.
 pub fn profile_difference(
     generation: Arc<crate::Generation>,
     packages: Arc<dyn Packages>,
     layouts: &std::collections::HashSet<(DType, usize)>,
-) -> Vec<(std::borrow::Cow<'static, str>, String)> {
+) -> Vec<crate::LaunchRecord> {
     if layouts.is_empty() {
         return Vec::new();
     }
@@ -987,11 +986,7 @@ pub fn profile_difference(
             out: out.clone(),
         });
     }
-    context
-        .take_launches()
-        .into_iter()
-        .map(|(operator, key, ..)| (operator, key))
-        .collect()
+    context.take_launches()
 }
 
 impl std::fmt::Debug for Comparison {

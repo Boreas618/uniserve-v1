@@ -66,10 +66,10 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use crossbeam_channel::Sender;
 use service::lock;
 
-use crate::modules::kernels::Keys;
 use crate::runner::model::Model;
 use crate::runner::{GraphOptions, RunnerId};
 use crate::worker::{Change, Measured, Profiled, Replacement, Reshape, Worker};
+use ops::LaunchRecord;
 
 use crate::executor::Route;
 use crate::process::topology::binding::WeightBinding;
@@ -773,16 +773,15 @@ fn sourced(
         return Ok(None);
     }
 
-    let keys = crate::modules::kernels::module_keys(
-        &entries
-            .iter()
-            .flat_map(|(operator, entries)| {
-                entries
-                    .iter()
-                    .map(move |entry| (std::borrow::Cow::Owned(operator.clone()), entry.clone()))
-            })
-            .collect(),
-    )?;
+    let records: Vec<ops::LaunchRecord> = entries
+        .iter()
+        .flat_map(|(operator, entries)| {
+            entries
+                .iter()
+                .map(move |entry| ops::LaunchRecord::new(operator.clone(), entry.clone(), ""))
+        })
+        .collect();
+    let keys = crate::modules::kernels::module_keys(&records)?;
     let next = serving.next(generation).with_sources(Arc::clone(sources));
     let replaced = next.replaced(&keys)?;
     tracing::info!(
@@ -934,10 +933,10 @@ fn stage_modules(
         Plan::Model(_, profiles) => {
             let mut keys = serving_keys.clone();
             for profiled in profiles.iter().flatten().flatten() {
-                for (operator, key) in &profiled.keys {
-                    keys.entry(operator.as_ref().to_owned())
+                for record in &profiled.keys {
+                    keys.entry(record.operator.as_ref().to_owned())
                         .or_default()
-                        .insert(key.clone());
+                        .insert(record.key.clone());
                 }
             }
             keys
@@ -1143,7 +1142,7 @@ fn measure_one(
         .flatten();
     let (model, open_keys) = match model {
         Some((model, _weights, open_keys)) => (Some(model), open_keys),
-        None => (None, crate::modules::kernels::Keys::new()),
+        None => (None, BTreeSet::new()),
     };
     let mut shapes = worker.measure(options, model, sources.cloned())?;
     if let Some(first) = shapes.iter_mut().flatten().next() {
@@ -1159,10 +1158,10 @@ fn shaped_keys(
 ) -> BTreeMap<String, BTreeSet<String>> {
     let mut keys = serving.clone();
     for measured in shapes.iter().flatten().flatten() {
-        for (operator, key) in &measured.keys {
-            keys.entry(operator.as_ref().to_owned())
+        for record in &measured.keys {
+            keys.entry(record.operator.as_ref().to_owned())
                 .or_default()
-                .insert(key.clone());
+                .insert(record.key.clone());
         }
     }
     keys
@@ -1244,7 +1243,7 @@ fn regions(
 /// # Errors
 ///
 /// A worker that closed.
-fn launched(workers: &[Arc<Worker>]) -> Result<Vec<Vec<Keys>>> {
+fn launched(workers: &[Arc<Worker>]) -> Result<Vec<Vec<BTreeSet<LaunchRecord>>>> {
     workers
         .iter()
         .map(|worker| {
@@ -1262,12 +1261,12 @@ fn launched(workers: &[Arc<Worker>]) -> Result<Vec<Vec<Keys>>> {
 /// Every launch entry of `launched` ([`launched`]), by operator: what every device's forwards
 /// launch. A generation of other graph options adds its shapes' entries ([`shaped_keys`]), and
 /// one of another model its profiles'.
-fn by_operator(launched: &[Vec<Keys>]) -> BTreeMap<String, BTreeSet<String>> {
+fn by_operator(launched: &[Vec<BTreeSet<LaunchRecord>>]) -> BTreeMap<String, BTreeSet<String>> {
     let mut keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (operator, key) in launched.iter().flatten().flatten() {
-        keys.entry(operator.clone().into_owned())
+    for record in launched.iter().flatten().flatten() {
+        keys.entry(record.operator.clone().into_owned())
             .or_default()
-            .insert(key.clone());
+            .insert(record.key.clone());
     }
     keys
 }
@@ -1285,7 +1284,10 @@ fn by_operator(launched: &[Vec<Keys>]) -> BTreeMap<String, BTreeSet<String>> {
 /// # Errors
 ///
 /// A launch entry whose module key does not read.
-fn superseded(launched: &[Vec<Keys>], plan: &Plan) -> Result<Vec<BTreeSet<builder::Key>>> {
+fn superseded(
+    launched: &[Vec<BTreeSet<LaunchRecord>>],
+    plan: &Plan,
+) -> Result<Vec<BTreeSet<builder::Key>>> {
     launched
         .iter()
         .enumerate()
@@ -1338,7 +1340,7 @@ pub(crate) fn sourced_modules(
 fn relaunched<T>(
     serving: &[BTreeSet<builder::Key>],
     runners: Option<&Vec<Option<T>>>,
-    keys: impl Fn(&T) -> &Keys,
+    keys: impl Fn(&T) -> &BTreeSet<LaunchRecord>,
 ) -> Result<Vec<BTreeSet<builder::Key>>> {
     serving
         .iter()

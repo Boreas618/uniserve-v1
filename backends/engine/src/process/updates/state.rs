@@ -13,7 +13,6 @@ use crate::batch::Numerics;
 use crate::process::control::lifecycle::Update;
 use crate::process::control::reports;
 use crate::process::sanitizer;
-use crate::process::topology::ranks;
 use crate::storage::client::StorageLaunch;
 
 /// Generation-update and host-program hot-swap state tracked on the control thread.
@@ -48,13 +47,14 @@ pub(in crate::process) struct GenerationState {
 }
 
 impl GenerationState {
-    /// Initializes generation state at [`ranks::FIRST_GENERATION`] with nothing prepared or kept.
+    /// Initializes generation state at [`hlse_core::updater::FIRST_GENERATION`] with nothing
+    /// prepared or kept.
     pub(in crate::process) fn initial(options: proto::config::GraphOptions) -> Self {
         Self {
             update: Update::Steady,
             updating: 0,
-            generation: ranks::FIRST_GENERATION,
-            numbered: ranks::FIRST_GENERATION,
+            generation: hlse_core::updater::FIRST_GENERATION,
+            numbered: hlse_core::updater::FIRST_GENERATION,
             kept: None,
             prepared: None,
             waiting_prepare: None,
@@ -83,19 +83,51 @@ impl GenerationState {
     }
 }
 
+/// Single control-thread state machine coordinating all KV region growth triggers
+/// (`Command::Grow`, `Promote { grow }`, `Event::LiftReclaim`, and `ResizeCache { Grow }`),
+/// preventing concurrent grow chains from interleaving across `Lane::Serial`.
+pub(in crate::process) struct Growth {
+    /// Deferred grow requested while the engine was starting, parked, draining, updating, or
+    /// actively reclaiming.
+    pub(in crate::process) pending: bool,
+    /// Whether an incremental grow-round chain is currently running on `Lane::Serial`.
+    pub(in crate::process) in_flight: bool,
+    /// Shared retrigger flag observed by the active grow-round chain.
+    pub(in crate::process) retrigger: Arc<AtomicBool>,
+    /// Admin `ResizeCache { Grow }` callers (`(front, id)`) waiting on the active grow chain.
+    pub(in crate::process) waiters: Vec<(usize, u64)>,
+    /// Admin `ResizeCache { Grow }` callers queued for a retriggered follow-up pass.
+    pub(in crate::process) next_waiters: Vec<(usize, u64)>,
+}
+
+impl Growth {
+    pub(in crate::process) fn new() -> Self {
+        Self {
+            pending: false,
+            in_flight: false,
+            retrigger: Arc::new(AtomicBool::new(false)),
+            waiters: Vec::new(),
+            next_waiters: Vec::new(),
+        }
+    }
+
+    /// Drains all admin waiters awaiting the current and queued grow passes.
+    pub(in crate::process) fn take_all_waiters(&mut self) -> Vec<(usize, u64)> {
+        let mut all = std::mem::take(&mut self.waiters);
+        all.extend(std::mem::take(&mut self.next_waiters));
+        all
+    }
+}
+
 /// Storage growth, epoch promotion/parking readiness, expert allocation room, and GPU reclaim
 /// watcher state owned by the control thread.
 pub(in crate::process) struct EpochStorage {
     /// Storage Server launch info used by ranks and the colocated sanitizer.
     pub(in crate::process) launch: Option<StorageLaunch>,
-    /// Deferred grow requested while the engine was starting, parked, or draining.
-    pub(in crate::process) grow: bool,
-    /// Whether an incremental grow-round chain is currently running on `Lane::Serial`.
-    pub(in crate::process) grow_in_flight: bool,
-    /// Shared retrigger flag observed by the active grow-round chain.
-    pub(in crate::process) grow_retrigger: Arc<AtomicBool>,
+    /// Single KV region growth state machine coordinating all growth triggers.
+    pub(in crate::process) growth: Growth,
     /// Predecessor epoch whose retirement triggers `Message::Relist` on schedulers.
-    pub(in crate::process) relist_predecessor: Arc<Mutex<Option<u64>>>,
+    pub(in crate::process) relist_predecessor: Option<u64>,
     /// Timestamp when the last promotion opened admission, cleared once opening completes.
     pub(in crate::process) promoted: Option<Instant>,
     /// Pre-computed opening state from `epoch::ready_promotion` while parked.
@@ -116,10 +148,8 @@ impl EpochStorage {
     pub(in crate::process) fn new() -> Self {
         Self {
             launch: None,
-            grow: false,
-            grow_in_flight: false,
-            grow_retrigger: Arc::new(AtomicBool::new(false)),
-            relist_predecessor: Arc::new(Mutex::new(None)),
+            growth: Growth::new(),
+            relist_predecessor: None,
             promoted: None,
             readied: None,
             prepared_experts: BTreeMap::new(),
@@ -169,5 +199,23 @@ impl SanitizerState {
         if let Some(sanitizer) = &self.handle {
             sanitizer.set_settings(sanitizer::SanitizerSettings::from_config(config));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Growth;
+
+    #[test]
+    fn growth_take_all_waiters_drains_active_then_queued_waiters_once() {
+        let mut growth = Growth::new();
+        growth.waiters.push((0, 10));
+        growth.waiters.push((1, 11));
+        growth.next_waiters.push((0, 12));
+
+        assert_eq!(growth.take_all_waiters(), [(0, 10), (1, 11), (0, 12)]);
+        assert!(growth.waiters.is_empty());
+        assert!(growth.next_waiters.is_empty());
+        assert!(growth.take_all_waiters().is_empty());
     }
 }

@@ -1,6 +1,6 @@
 //! Rank loading, collective setup, and `ModelRunner` construction.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, OnceLock, Weak};
@@ -15,7 +15,7 @@ use weights::WeightKey;
 
 use super::memory::{Peaks, fewest_units};
 use super::model::{Collective, Member, ModelRunner, graph_buckets_with_modules, members};
-use super::text::{Keys, keys, profile};
+use super::text::{keys, profile};
 use crate::batch::ScheduleOutput;
 use crate::parallel::{HostGroup, Rendezvous};
 use crate::runner::graphs::{Graphs, LoadPlan, Profiles};
@@ -221,9 +221,7 @@ impl ModelRunner {
     }
 }
 
-/// The number of the generation a start serves: its kernels on a device, none on the meta device.
-/// A start is not an update: nothing is kept beside it.
-pub(crate) const FIRST_GENERATION: u64 = 1;
+use hlse_core::updater::FIRST_GENERATION;
 
 /// What the ranks of a start load onto.
 #[derive(Clone, Copy)]
@@ -312,7 +310,7 @@ pub(crate) struct LoadedRank {
     pub(crate) streams: Vec<(&'static str, Stream)>,
     /// Every kernel the rank's profile run launches, which its generation resolves: the record a
     /// start resolves from and the meta start's statement of what the rank launches.
-    pub(crate) keys: Keys,
+    pub(crate) keys: BTreeSet<ops::LaunchRecord>,
     /// The generation the rank serves.
     pub(crate) kernels: Arc<Generation>,
     /// RAII guard keeping this rank's device private-VMM budget callback and exclusive
@@ -837,7 +835,7 @@ struct SharedProfile {
     /// host so follower ranks never sample `layout_digest()` while rank 0 is still carving.
     commit_ready: Arc<ProfileShare<()>>,
     profiles: Profiles,
-    keys: Keys,
+    keys: BTreeSet<ops::LaunchRecord>,
     peaks: Peaks,
     has_content: bool,
 }
@@ -2440,7 +2438,10 @@ pub(crate) fn load_model_weights(
     weights: &dyn weights::RetainedWeights,
     experts: &ExpertOrder,
     (device, kernels): (DeviceId, &Arc<Generation>),
-) -> Result<(Arc<crate::package::PackageModel>, Keys)> {
+) -> Result<(
+    Arc<crate::package::PackageModel>,
+    BTreeSet<ops::LaunchRecord>,
+)> {
     let stream = Stream::with_least_priority(device).context("creating weight-load stream")?;
     let context = ops::Context::new(
         device.0 as usize,
@@ -2458,7 +2459,7 @@ pub(crate) fn load_model_weights(
     let launched = context
         .take_launches()
         .into_iter()
-        .map(|(operator, key, ..)| (operator, key))
+        .map(|record| record.key_only())
         .collect();
     stream
         .synchronize()
@@ -2494,7 +2495,7 @@ fn profile_media(
     records: &[Arc<hlse::request::Media>],
     profilers: usize,
 ) -> Result<(
-    crate::modules::kernels::Keys,
+    BTreeSet<ops::LaunchRecord>,
     crate::runner::media::Measured,
     Vec<ops::collective::DeferredSymmetric>,
 )> {
@@ -2553,7 +2554,7 @@ fn profile_media(
         Ok(found)
     })?;
 
-    let mut keys = crate::modules::kernels::Keys::new();
+    let mut keys = BTreeSet::new();
     let mut measured = crate::runner::media::Measured::default();
     let mut deferred = Vec::new();
     for (found, each, thread_deferred) in found {
