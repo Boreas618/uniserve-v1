@@ -118,13 +118,17 @@ def parse_verus_log(path: Path | None) -> dict[str, Any]:
     }
 
 
-def parse_sany_log(path: Path | None) -> dict[str, Any]:
+def parse_sany_log(
+    path: Path | None, models: list[str] | None = None
+) -> dict[str, Any]:
+    expected_models = models if models is not None else list_models()
     if path is None or not path.is_file():
         return {
             "status": "not_run",
             "parsed": 0,
             "errors": 0,
             "by_model": {},
+            "missing_models": list(expected_models),
             "log": None,
         }
     by_model: dict[str, dict[str, int]] = {}
@@ -145,10 +149,18 @@ def parse_sany_log(path: Path | None) -> dict[str, Any]:
         else:
             bucket["errors"] += 1
             errors_total += 1
+    missing_models = [
+        m
+        for m in expected_models
+        if m not in by_model
+        or (by_model[m]["parsed"] == 0 and by_model[m]["errors"] == 0)
+    ]
     if parsed_total == 0 and errors_total == 0:
         status = "fail"
     elif errors_total > 0:
         status = "fail"
+    elif missing_models:
+        status = "partial"
     else:
         status = "pass"
     return {
@@ -156,6 +168,7 @@ def parse_sany_log(path: Path | None) -> dict[str, Any]:
         "parsed": parsed_total,
         "errors": errors_total,
         "by_model": by_model,
+        "missing_models": missing_models,
         "log": str(path),
     }
 
@@ -376,7 +389,7 @@ def build_summary(
     models = list_models()
     versions = read_versions_env()
     verus = parse_verus_log(verus_log)
-    sany = parse_sany_log(sany_log)
+    sany = parse_sany_log(sany_log, models)
     tlaps = collect_tlaps(models, tlaps_dir)
     suites = collect_suites(models, suites_dir)
     verus_models = {m: bool(load_manifest(m).get("verus")) for m in models}
@@ -458,11 +471,21 @@ def render_markdown(summary: dict[str, Any]) -> str:
     sany = summary["sany"]
     tlaps = summary["tlaps"]
     suites = summary["suites"]
-    sany_text = (
-        f"**{sany['parsed']} modules parsed, {sany['errors']} errors**"
-        if sany["status"] != "not_run"
-        else "not collected in this run"
-    )
+    if sany["status"] == "pass":
+        sany_text = f"**{sany['parsed']} modules parsed, 0 errors**"
+    elif sany["status"] == "not_run":
+        sany_text = "not collected in this run"
+    elif sany["status"] == "partial":
+        missing_n = len(sany.get("missing_models", []))
+        total_m = len(summary["models"])
+        sany_text = (
+            f"partial ({sany['parsed']} modules parsed, "
+            f"{missing_n}/{total_m} models missing)"
+        )
+    else:
+        sany_text = (
+            f"FAIL ({sany['parsed']} modules parsed, {sany['errors']} errors)"
+        )
     if tlaps["status"] == "pass":
         tlaps_text = (
             f"**{tlaps['proved_modules']}/{tlaps['declared_modules']} modules, "
