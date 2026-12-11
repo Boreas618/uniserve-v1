@@ -19,7 +19,6 @@
 //!      identify the worst-diverging operator for debugging.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -34,81 +33,8 @@ pub(crate) const EPS_MIN_NATS: f64 = 1e-4;
 /// ≈ 0.693 nats). Internal invariant (never exposed in TOML).
 pub(crate) const CATASTROPHIC_JS_CAP: f64 = 0.25;
 
-/// Default tolerance multiplier `alpha` (`sanitizer_config.tolerance`). Never relaxed on failure.
-pub(crate) const DEFAULT_TOLERANCE: f64 = 2.0;
-
-/// Default sanitizer wall-clock timeout (`5m`).
-pub(crate) const DEFAULT_SANITIZER_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// Default sanitizer GPU memory limit (`2 GiB`) enforced through the exact outside-quota ledger.
-pub(crate) const DEFAULT_MEMORY_LIMIT: u64 = 2 << 30;
-
-/// Default maximum total tokens replayed from `ReplayBuffer` (`8192`).
-pub(crate) const DEFAULT_REPLAY_TOKENS: usize = 8192;
-
 /// Number of top-probability tokens recorded per row for `Model::forward` agreement probes.
 const AGREEMENT_TOP: usize = 5;
-
-/// Five-field sanitizer configuration (`sanitizer_config` in Stage 2).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct SanitizerSettings {
-    /// Whether pre-switch sanitization runs before preparing/promoting updates (`true`).
-    pub(crate) enabled: bool,
-    /// Wall-clock timeout covering replay wait, setup, replay, and judgement (`5m`).
-    pub(crate) timeout: Duration,
-    /// Hard byte cap enforced per GPU via the exact outside-quota ledger (`2 GiB`).
-    pub(crate) memory_limit: u64,
-    /// Maximum total tokens selected from `ReplayBuffer` (`8192`).
-    pub(crate) replay_tokens: usize,
-    /// Multiplier `alpha` applied to `max(eps_nat, 1e-4)` (`2.0`, never relaxed on failure).
-    pub(crate) tolerance: f64,
-}
-
-impl Default for SanitizerSettings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            timeout: DEFAULT_SANITIZER_TIMEOUT,
-            memory_limit: DEFAULT_MEMORY_LIMIT,
-            replay_tokens: DEFAULT_REPLAY_TOKENS,
-            tolerance: DEFAULT_TOLERANCE,
-        }
-    }
-}
-
-impl SanitizerSettings {
-    /// Converts the deployment's five-field [`proto::config::SanitizerConfig`] into runtime
-    /// sanitizer settings.
-    pub(crate) fn from_config(config: proto::config::SanitizerConfig) -> Self {
-        Self {
-            enabled: config.enabled,
-            timeout: config.timeout,
-            memory_limit: config.memory_limit,
-            replay_tokens: config.replay_tokens.get(),
-            tolerance: config.tolerance,
-        }
-    }
-
-    /// Validates every field of the sanitizer configuration.
-    pub(crate) fn validate(&self) -> std::result::Result<(), String> {
-        if !self.tolerance.is_finite() || self.tolerance <= 0.0 {
-            return Err(format!(
-                "`sanitizer_config.tolerance` of {}: must be finite and strictly positive",
-                self.tolerance
-            ));
-        }
-        if self.memory_limit == 0 {
-            return Err("`sanitizer_config.memory_limit` must be positive".to_owned());
-        }
-        if self.replay_tokens == 0 {
-            return Err("`sanitizer_config.replay_tokens` must be positive".to_owned());
-        }
-        if self.timeout.is_zero() {
-            return Err("`sanitizer_config.timeout` must be positive".to_owned());
-        }
-        Ok(())
-    }
-}
 
 /// Natural FP / MoE-routing JSD noise baseline measured on pinned Gen 0 `GoldenRef` via
 /// matched-sample `B/2 + B/2` splitting.

@@ -51,14 +51,14 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use hlse_core::Machine as _;
 use hlse_core::sanitizer::{RunKind, SanitizerInput, SanitizerMachine, SanitizerOutput, StartKind};
-use proto::config::{EngineArgs, GraphOptions};
+use proto::config::{EngineArgs, GraphOptions, SanitizerConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::process::control::host::{CancelSignal, EpochContext};
 use crate::storage::client::StorageLaunch;
 
 pub(crate) use self::member::SanitizerMember;
-pub(crate) use self::numeric_gate::{GateMetrics, OperatorCheck, SanitizerSettings, Verdict};
+pub(crate) use self::numeric_gate::{GateMetrics, OperatorCheck, Verdict};
 pub(crate) use self::replay::ReplayBatch;
 
 use self::worker::{WorkerEvent, WorkerHandle};
@@ -210,7 +210,6 @@ pub(crate) struct Sanitizer {
     storage: StorageLaunch,
     /// Pinned Gen 0 `GoldenRef` options for this epoch (immutable across intermediate commits).
     golden: GraphOptions,
-    settings: Mutex<SanitizerSettings>,
     core: Mutex<SanitizerState>,
     changed: Condvar,
     /// Serializes in-process sanitizer sessions so at most one worker runs at a time.
@@ -246,13 +245,11 @@ impl Sanitizer {
         golden: GraphOptions,
         members: Option<Arc<dyn MemberHosts>>,
     ) -> Arc<Self> {
-        let settings = SanitizerSettings::from_config(launch.engine_config.sanitizer);
         Self::with_machine(
             launch,
             storage,
             golden,
             members,
-            settings,
             SanitizerMachine::new_serving(),
         )
     }
@@ -266,13 +263,11 @@ impl Sanitizer {
         members: Option<Arc<dyn MemberHosts>>,
         start_kind: StartKind,
     ) -> Arc<Self> {
-        let settings = SanitizerSettings::from_config(launch.engine_config.sanitizer);
         Self::with_machine(
             launch,
             storage,
             golden,
             members,
-            settings,
             SanitizerMachine::new(start_kind),
         )
     }
@@ -282,7 +277,6 @@ impl Sanitizer {
         storage: StorageLaunch,
         golden: GraphOptions,
         members: Option<Arc<dyn MemberHosts>>,
-        settings: SanitizerSettings,
         machine: SanitizerMachine,
     ) -> Arc<Self> {
         let mut verified_option_digests = BTreeSet::new();
@@ -294,7 +288,6 @@ impl Sanitizer {
             launch: Mutex::new(launch),
             storage,
             golden,
-            settings: Mutex::new(settings),
             core: Mutex::new(SanitizerState {
                 machine,
                 active_kind: None,
@@ -566,21 +559,15 @@ impl Sanitizer {
         let _ = self.step(SanitizerInput::ReleaseHold);
     }
 
-    /// Returns the current sanitizer settings.
-    pub(crate) fn settings(&self) -> SanitizerSettings {
-        service::lock(&self.settings).clone()
-    }
-
-    /// Updates sanitizer settings from step-level [`proto::config::Tuning`] changes.
-    pub(crate) fn set_settings(&self, settings: SanitizerSettings) {
-        *service::lock(&self.settings) = settings;
+    /// Returns the current sanitizer settings from the authoritative [`EngineArgs::engine_config`].
+    pub(crate) fn settings(&self) -> SanitizerConfig {
+        service::lock(&self.launch).engine_config.sanitizer
     }
 
     /// Synchronizes the full tuned [`proto::config::EngineConfig`] from the control thread so
     /// subsequent sanitizer runs never drift back to cold-start config snapshots.
     pub(crate) fn apply_engine_config(&self, config: &proto::config::EngineConfig) {
         service::lock(&self.launch).engine_config = config.clone();
-        *service::lock(&self.settings) = SanitizerSettings::from_config(config.sanitizer);
     }
 
     /// Returns a snapshot of the sanitizer's current [`proto::config::EngineConfig`].
@@ -591,7 +578,7 @@ impl Sanitizer {
 
     /// Builds an in-memory [`SanitizerSpec`] carrying the parent engine's already-loaded module
     /// keys and pre-resolved compiler environment.
-    fn build_spec(&self, settings: &SanitizerSettings, batches: Vec<ReplayBatch>) -> SanitizerSpec {
+    fn build_spec(&self, settings: &SanitizerConfig, batches: Vec<ReplayBatch>) -> SanitizerSpec {
         let mut launch = service::lock(&self.launch).clone();
         merge_loaded_module_keys(&mut launch);
         SanitizerSpec {
@@ -601,7 +588,7 @@ impl Sanitizer {
             role: Role::Alone,
             batches,
             memory_limit: settings.memory_limit,
-            replay_tokens: settings.replay_tokens,
+            replay_tokens: settings.replay_tokens.get(),
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
         }
     }

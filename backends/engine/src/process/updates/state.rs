@@ -202,13 +202,6 @@ impl SanitizerState {
             sanitizer.close();
         }
     }
-
-    /// Pushes updated sanitizer pacing/threshold settings from a live `Tune` snapshot.
-    pub(in crate::process) fn apply_settings(&self, config: proto::config::SanitizerConfig) {
-        if let Some(sanitizer) = &self.handle {
-            sanitizer.set_settings(sanitizer::SanitizerSettings::from_config(config));
-        }
-    }
 }
 
 #[cfg(test)]
