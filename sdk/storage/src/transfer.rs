@@ -1017,11 +1017,24 @@ pub struct Retainer {
     pub epoch: u64,
 }
 
+/// One `(epoch, claimant, scope)` entry currently retained in a deployment's ledger on the Storage
+/// Server, exported in [`DeploymentListing::claimed`] so a node daemon can reconcile its local GPU
+/// retention table against the server's authoritative state.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ClaimedScope {
+    pub epoch: u64,
+    pub claimant: crate::Claimant,
+    pub scope: Scope,
+}
+
 /// One claimed deployment in a [`Listing`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeploymentListing {
     pub deployment: String,
     pub head_connected: bool,
+    /// Authoritative `(epoch, claimant, scope)` claims currently retained by the server's ledger.
+    #[serde(default)]
+    pub claimed: Vec<ClaimedScope>,
 }
 
 /// One weights manifest a host retains, read from its host storage

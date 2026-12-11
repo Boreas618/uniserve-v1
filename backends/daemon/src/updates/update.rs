@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::epoch::{Epoch, EpochId, EpochRecord};
 use crate::package::trace::{config_name, name_of, scopes as trace_scopes};
-use crate::supervision::processes::{Event, scope_from_core};
+use crate::supervision::processes::{Event, scope_from_core, scope_to_core};
 
 /// One engine process the update commands: a serving engine (a scheduler node's main process or a
 /// peer's), or a target the epoch form started.
@@ -390,13 +390,6 @@ pub(crate) fn epoch_state_to_status(state: EpochState) -> core::EpochStatus {
         EpochState::Serving => core::EpochStatus::Serving,
         EpochState::Trial => core::EpochStatus::Trial,
         EpochState::Released => core::EpochStatus::Released,
-    }
-}
-
-pub(crate) fn scope_to_core(scope: &process::Scope) -> core::Scope {
-    core::Scope {
-        group: scope.group.clone(),
-        rank: scope.rank,
     }
 }
 

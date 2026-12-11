@@ -15,8 +15,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ::storage::protocol::{
-    BlockState, BufferPoolListing, DeploymentListing, Listing, Location, Retainer, ScopeBytes,
-    TensorListing, Waiting,
+    BlockState, BufferPoolListing, ClaimedScope, DeploymentListing, Listing, Location, Retainer,
+    ScopeBytes, TensorListing, Waiting,
 };
 use ::storage::{Client, Role};
 use anyhow::Context;
@@ -396,9 +396,33 @@ impl Server {
                 .ledger
                 .list_deployments()
                 .filter(|(_, entry)| entry.claim > 0)
-                .map(|(deployment, entry)| DeploymentListing {
-                    deployment: self.store.names.deployment(*deployment).to_owned(),
-                    head_connected: entry.head.is_some(),
+                .map(|(deployment, entry)| {
+                    let mut claimed = Vec::new();
+                    for (epoch, claimants) in &entry.named {
+                        for (claimant_id, scopes) in claimants {
+                            let Some(claimant) =
+                                self.store.names.claimant(*deployment, *claimant_id)
+                            else {
+                                continue;
+                            };
+                            for scope_id in scopes {
+                                let Some(scope) = self.store.names.scope(*scope_id) else {
+                                    continue;
+                                };
+                                claimed.push(ClaimedScope {
+                                    epoch: *epoch,
+                                    claimant,
+                                    scope: scope.clone(),
+                                });
+                            }
+                        }
+                    }
+                    claimed.sort();
+                    DeploymentListing {
+                        deployment: self.store.names.deployment(*deployment).to_owned(),
+                        head_connected: entry.head.is_some(),
+                        claimed,
+                    }
                 })
                 .collect(),
             connector: self.kv_storage.is_connected(),

@@ -37,6 +37,15 @@ pub(crate) fn scope_from_core(scope: &core::Scope) -> process::Scope {
     }
 }
 
+/// Converts a wire process scope into the core updater process scope (the single conversion site
+/// from `proto::process::Scope` to `hlse_core::updater::Scope` across the daemon).
+pub(crate) fn scope_to_core(scope: &process::Scope) -> core::Scope {
+    core::Scope {
+        group: scope.group.clone(),
+        rank: scope.rank,
+    }
+}
+
 /// The update's ends of the leader service: requests down, and what the
 /// service sees up.
 pub(crate) struct ProcessLink {
@@ -569,7 +578,18 @@ impl Processes {
     /// daemon did not stop failed, as its status and its exit reason state.
     fn exited(&mut self, reaped: Reaped) {
         let exit = reaped.exit();
+        let retire_reason = reaped.retire_reason();
         let generation = exit.generation;
+        tracing::debug!(
+            host = %exit.host,
+            group = %exit.group,
+            rank = exit.rank,
+            generation,
+            ?retire_reason,
+            status = %exit.status,
+            reason = %exit.reason,
+            "recorded supervised process exit"
+        );
         let state = if self.stopping.remove(&generation) {
             ProcessState::Stopped
         } else if exit.reason.is_empty() {

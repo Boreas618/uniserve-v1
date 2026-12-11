@@ -114,12 +114,13 @@ fn supervise(
             draining: None,
             epochs: vec![Epoch {
                 key: Key {
-                    owner: Owner::Head,
+                    owner: storage::Claimant::Head,
                     asker: Asker::Connection(connection),
                     group: "engine".to_owned(),
                     rank: 0,
                     generation,
                 },
+                epoch: generation,
                 gpus: BTreeSet::new(),
                 state: EpochState::Running,
             }],
@@ -211,7 +212,7 @@ fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
     // Epoch 1's engine runs on GPU 0, epoch 2's on GPU 1, each rank 0 of its epoch.
     for (epoch, gpu) in [(1, 0), (2, 1)] {
         supervisor.gpus.claim(&[gpu]).unwrap();
-        let scope = crate::supervision::gpus::Scope {
+        let scope = hlse_core::updater::Scope {
             group: "engine".to_owned(),
             rank: 0,
         };
@@ -237,7 +238,12 @@ fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
         other.claim(&[0]),
         Err(crate::supervision::gpus::Refusal::Held(_))
     ));
-    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(1)), 11);
+    supervisor.stop(
+        storage::Claimant::Head,
+        Asker::Updater,
+        ("engine", Some(1)),
+        11,
+    );
     assert_eq!(
         exits_within(&mut supervisor, Duration::from_secs(30)).len(),
         1
@@ -246,7 +252,12 @@ fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
 
     // Epoch 2's process ends while its storage is retained: its GPU stays the deployment's
     // until a claim retires the epoch.
-    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(2)), 12);
+    supervisor.stop(
+        storage::Claimant::Head,
+        Asker::Updater,
+        ("engine", Some(2)),
+        12,
+    );
     assert_eq!(
         exits_within(&mut supervisor, Duration::from_secs(30)).len(),
         1
@@ -310,7 +321,12 @@ fn a_stop_returns_at_once_and_is_replied_to_once_its_process_ended() {
     written_pid(&marker);
 
     let began = Instant::now();
-    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(5)), 11);
+    supervisor.stop(
+        storage::Claimant::Head,
+        Asker::Updater,
+        ("engine", Some(5)),
+        11,
+    );
     assert!(began.elapsed() < Duration::from_secs(1), "the stop blocked");
     assert!(supervisor.exits().is_empty());
     assert!(
@@ -432,7 +448,12 @@ fn a_session_held_only_by_a_zombie_of_another_parent_ends_with_its_process() {
         std::thread::sleep(Duration::from_millis(10));
     };
 
-    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(5)), 1);
+    supervisor.stop(
+        storage::Claimant::Head,
+        Asker::Updater,
+        ("engine", Some(5)),
+        1,
+    );
     let exits = exits_within(&mut supervisor, Duration::from_secs(30));
     let left = segment.exists();
     let _ = ::service::signal_process(u32::try_from(parent).unwrap(), libc::SIGKILL);
@@ -451,7 +472,12 @@ fn a_session_held_only_by_a_zombie_of_another_parent_ends_with_its_process() {
 fn a_stop_of_no_process_here_names_none_exited() {
     let dir = tempfile::tempdir().unwrap();
     let mut supervisor = supervisor(dir.path());
-    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(9)), 3);
+    supervisor.stop(
+        storage::Claimant::Head,
+        Asker::Updater,
+        ("engine", Some(9)),
+        3,
+    );
     let replies = supervisor.stopped();
     assert_eq!(replies.len(), 1);
     assert_eq!(
@@ -474,7 +500,12 @@ fn a_stop_ends_every_process_of_the_engines_session() {
     supervise(&mut supervisor, "/bin/sh", &["-c", &command], 7, 5);
     let job = written_pid(&marker);
 
-    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(5)), 1);
+    supervisor.stop(
+        storage::Claimant::Head,
+        Asker::Updater,
+        ("engine", Some(5)),
+        1,
+    );
     let exits = exits_within(&mut supervisor, Duration::from_secs(30));
     assert_eq!(exits.len(), 1, "{exits:?}");
     let ran = runs(job);
@@ -561,7 +592,7 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     let mut fds = ::service::FdTable::new();
     let snap = ::service::Checkpointable::checkpoint(supervisor, &mut fds).unwrap();
     let previous = PreviousImage {
-        build: Some(old_build.to_owned()),
+        build: old_build.to_owned(),
         image: OwnedFd::from(image(previous_bin.to_str().unwrap())),
         sysroot: Some(builder::sysroot::Named::Path(PathBuf::from(
             "/srv/old-sysroot",
@@ -575,7 +606,12 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
 
     // 1. Old-epoch launch runs the previous image with the previous sysroot.
     assert!(matches!(
-        supervisor.spawn_or_defer(Owner::Head, Asker::Updater, 10, &build_spawn(10, old_build)),
+        supervisor.spawn_or_defer(
+            storage::Claimant::Head,
+            Asker::Updater,
+            10,
+            &build_spawn(10, old_build),
+        ),
         Ok(SpawnOutcome::Spawned(_))
     ));
     assert_eq!(
@@ -594,7 +630,7 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     // 2. Current-build launch runs the new daemon image.
     assert!(matches!(
         supervisor.spawn_or_defer(
-            Owner::Head,
+            storage::Claimant::Head,
             Asker::Updater,
             11,
             &build_spawn(11, &current_build),
@@ -614,7 +650,7 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     // 3. Unknown build is refused rather than executing either image.
     let refused = supervisor
         .spawn_or_defer(
-            Owner::Head,
+            storage::Claimant::Head,
             Asker::Updater,
             12,
             &build_spawn(12, unknown_build),
@@ -625,20 +661,29 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     // 4. Once commit clears the previous image, old-build launches are refused too.
     supervisor.clear_previous();
     let after_clear = supervisor
-        .spawn_or_defer(Owner::Head, Asker::Updater, 13, &build_spawn(13, old_build))
+        .spawn_or_defer(
+            storage::Claimant::Head,
+            Asker::Updater,
+            13,
+            &build_spawn(13, old_build),
+        )
         .expect_err("old build must be refused once previous image is cleared");
     assert!(after_clear.contains(old_build), "{after_clear}");
 
-    // 5. A pre-fix handoff without a build tag still routes non-current launches to the retained
-    //    previous image and honors Named::Unset.
+    // 5. Retained previous image with `Named::Unset` clears sysroot while still matching build.
     let _ = std::fs::remove_file(&previous_marker);
     supervisor.previous = Some(PreviousImage {
-        build: None,
+        build: old_build.to_owned(),
         image: OwnedFd::from(image(previous_bin.to_str().unwrap())),
         sysroot: Some(builder::sysroot::Named::Unset),
     });
     assert!(matches!(
-        supervisor.spawn_or_defer(Owner::Head, Asker::Updater, 14, &build_spawn(14, old_build)),
+        supervisor.spawn_or_defer(
+            storage::Claimant::Head,
+            Asker::Updater,
+            14,
+            &build_spawn(14, old_build),
+        ),
         Ok(SpawnOutcome::Spawned(_))
     ));
     assert_eq!(
@@ -687,12 +732,13 @@ fn supervise_shared_process(
             draining: None,
             epochs: vec![Epoch {
                 key: Key {
-                    owner: Owner::Head,
+                    owner: storage::Claimant::Head,
                     asker: Asker::Updater,
                     group: "engine".to_owned(),
                     rank: 0,
                     generation,
                 },
+                epoch: generation,
                 gpus,
                 state: EpochState::Running,
             }],
@@ -728,7 +774,12 @@ fn shared_process_checkpoint_and_restore_preserves_channel_and_continues_multipl
     // A same-build spawn after restore multiplexes onto the adopted shared process over the
     // preserved `--host-control` socketpair.
     let outcome = restored
-        .spawn_or_defer(Owner::Head, Asker::Updater, 42, &build_spawn(2, &build))
+        .spawn_or_defer(
+            storage::Claimant::Head,
+            Asker::Updater,
+            42,
+            &build_spawn(2, &build),
+        )
         .unwrap();
     assert_eq!(outcome, SpawnOutcome::Pending);
     assert!(
@@ -792,13 +843,23 @@ fn stopping_a_queued_spawn_cancels_it_without_starting_a_process() {
         supervise_shared_process(&mut supervisor, false, 1, BTreeSet::new());
 
     let outcome = supervisor
-        .spawn_or_defer(Owner::Head, Asker::Updater, 77, &build_spawn(2, &build))
+        .spawn_or_defer(
+            storage::Claimant::Head,
+            Asker::Updater,
+            77,
+            &build_spawn(2, &build),
+        )
         .unwrap();
     assert_eq!(outcome, SpawnOutcome::Pending);
     assert!(!supervisor.can_checkpoint());
     assert_eq!(supervisor.next_look(), None);
 
-    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(2)), 78);
+    supervisor.stop(
+        storage::Claimant::Head,
+        Asker::Updater,
+        ("engine", Some(2)),
+        78,
+    );
     let replies = supervisor.spawned();
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0].1.id, 77);
@@ -841,7 +902,7 @@ fn cross_build_launch_runs_isolated_while_same_build_shared_process_is_ready() {
     let mut supervisor = supervisor(dir.path());
     let old_build = "2.0.0+oldbuild00000000";
     supervisor.previous = Some(PreviousImage {
-        build: Some(old_build.to_owned()),
+        build: old_build.to_owned(),
         image: OwnedFd::from(image(previous_bin.to_str().unwrap())),
         sysroot: Some(builder::sysroot::Named::Path(PathBuf::from(
             "/srv/old-sysroot",
@@ -851,7 +912,12 @@ fn cross_build_launch_runs_isolated_while_same_build_shared_process_is_ready() {
         supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
 
     let outcome = supervisor
-        .spawn_or_defer(Owner::Head, Asker::Updater, 91, &build_spawn(2, old_build))
+        .spawn_or_defer(
+            storage::Claimant::Head,
+            Asker::Updater,
+            91,
+            &build_spawn(2, old_build),
+        )
         .unwrap();
     let SpawnOutcome::Spawned(old_pid) = outcome else {
         panic!("expected cross-build launch to spawn isolated immediately, got {outcome:?}");
@@ -898,7 +964,7 @@ fn standby_launch_runs_isolated_while_same_build_shared_process_is_ready() {
     standby_spawn.launch = serde_json::to_vec(&launch).unwrap();
 
     let outcome = supervisor
-        .spawn_or_defer(Owner::Head, Asker::Updater, 92, &standby_spawn)
+        .spawn_or_defer(storage::Claimant::Head, Asker::Updater, 92, &standby_spawn)
         .unwrap();
     let SpawnOutcome::Spawned(standby_pid) = outcome else {
         panic!("standby launch must start in an isolated OS process, got {outcome:?}");
@@ -937,12 +1003,13 @@ fn epoch_exited_distinguished_from_process_reaped() {
         .epochs
         .push(Epoch {
             key: Key {
-                owner: Owner::Head,
+                owner: storage::Claimant::Head,
                 asker: Asker::Updater,
                 group: "engine".to_owned(),
                 rank: 0,
                 generation: 2,
             },
+            epoch: 2,
             gpus: BTreeSet::new(),
             state: EpochState::Running,
         });
@@ -961,6 +1028,7 @@ fn epoch_exited_distinguished_from_process_reaped() {
     assert_eq!(exits.len(), 1);
     assert_eq!(exits[0].1.exit().generation, 1);
     assert_eq!(exits[0].1.kind(), ExitKind::EpochExited);
+    assert_eq!(exits[0].1.retire_reason(), RetireReason::EpochExited);
     assert_eq!(supervisor.pid_of("engine", 0, 2), Some(pid));
 
     let _ = ::service::signal_process(pid, libc::SIGKILL);
@@ -977,6 +1045,7 @@ fn epoch_exited_distinguished_from_process_reaped() {
     assert_eq!(reaped.len(), 1);
     assert_eq!(reaped[0].1.exit().generation, 2);
     assert_eq!(reaped[0].1.kind(), ExitKind::ProcessReaped);
+    assert_eq!(reaped[0].1.retire_reason(), RetireReason::ProcessExited);
 }
 
 /// If `--host-control` closes unexpectedly while `SpawnEpoch` is in flight and the OS process is
@@ -991,7 +1060,12 @@ fn control_eof_while_spawn_in_flight_refuses_split_brain_duplicate() {
     let (_pid, host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
 
     let outcome = supervisor
-        .spawn_or_defer(Owner::Head, Asker::Updater, 88, &build_spawn(2, &build))
+        .spawn_or_defer(
+            storage::Claimant::Head,
+            Asker::Updater,
+            88,
+            &build_spawn(2, &build),
+        )
         .unwrap();
     assert_eq!(outcome, SpawnOutcome::Pending);
     assert_eq!(supervisor.processes.len(), 1);
@@ -1039,12 +1113,13 @@ fn shared_process_sticky_fault_fans_out_exits_and_releases_all_gpus() {
         .epochs
         .push(Epoch {
             key: Key {
-                owner: Owner::Head,
+                owner: storage::Claimant::Head,
                 asker: Asker::Connection(9),
                 group: "replica-b".to_owned(),
                 rank: 0,
                 generation: 2,
             },
+            epoch: 2,
             gpus: BTreeSet::from([1]),
             state: EpochState::Running,
         });
@@ -1089,6 +1164,11 @@ fn shared_process_sticky_fault_fans_out_exits_and_releases_all_gpus() {
     gens.sort_unstable();
     assert_eq!(gens, vec![1, 2]);
     for (_, exit) in &collected {
+        assert_eq!(
+            exit.retire_reason(),
+            RetireReason::StickyGpuFault,
+            "every epoch on the sticky-faulted process must carry typed StickyGpuFault: {exit:?}"
+        );
         assert!(
             exit.reason.contains("CUDA_ERROR_ILLEGAL_ADDRESS"),
             "every epoch on the sticky-faulted process must surface the sticky CUDA fault reason: {exit:?}"
@@ -1120,7 +1200,12 @@ fn host_hello_arriving_after_cuda_init_delay_transitions_to_ready() {
 
     // Queue a second same-build spawn while awaiting `HostHello`.
     let outcome = supervisor
-        .spawn_or_defer(Owner::Head, Asker::Updater, 55, &build_spawn(2, &build))
+        .spawn_or_defer(
+            storage::Claimant::Head,
+            Asker::Updater,
+            55,
+            &build_spawn(2, &build),
+        )
         .unwrap();
     assert_eq!(outcome, SpawnOutcome::Pending);
 
@@ -1174,13 +1259,23 @@ fn host_control_eof_on_live_process_retains_cancelled_in_flight_spawn_until_os_r
     // Dispatch epoch 2 onto the ready shared process, then cancel it with `stop()` while
     // `SpawnEpoch` is still in flight.
     let outcome = supervisor
-        .spawn_or_defer(Owner::Head, Asker::Updater, 71, &build_spawn(2, &build))
+        .spawn_or_defer(
+            storage::Claimant::Head,
+            Asker::Updater,
+            71,
+            &build_spawn(2, &build),
+        )
         .unwrap();
     assert_eq!(outcome, SpawnOutcome::Pending);
     let (frame, _) = host_peer.recv_next_with::<ToHost>().unwrap();
     assert!(matches!(frame.kind, Some(to_host::Kind::SpawnEpoch(_))));
 
-    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(2)), 99);
+    supervisor.stop(
+        storage::Claimant::Head,
+        Asker::Updater,
+        ("engine", Some(2)),
+        99,
+    );
     assert!(
         supervisor.stopped().is_empty(),
         "stop must wait while SpawnEpoch is in flight on a live OS process"
@@ -1243,12 +1338,13 @@ fn stop_on_multi_epoch_shared_process_with_dead_control_terminates_immediately()
     let process = supervisor.processes.values_mut().next().unwrap();
     process.epochs.push(Epoch {
         key: Key {
-            owner: Owner::Head,
+            owner: storage::Claimant::Head,
             asker: Asker::Updater,
             group: "engine".to_owned(),
             rank: 0,
             generation: 2,
         },
+        epoch: 2,
         gpus: BTreeSet::new(),
         state: EpochState::Running,
     });
@@ -1266,21 +1362,43 @@ fn stop_on_multi_epoch_shared_process_with_dead_control_terminates_immediately()
     );
 
     // Stopping epoch 1 alone cannot be delivered over the dead channel, so the supervisor must
-    // terminate the OS process immediately instead of wedging epoch 1 in Stopping.
-    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(1)), 101);
-    assert!(
+    // terminate the OS process immediately with typed `ControlChannelBroken` (never
+    // `StickyGpuFault`).
+    supervisor.stop(
+        storage::Claimant::Head,
+        Asker::Updater,
+        ("engine", Some(1)),
+        101,
+    );
+    assert_eq!(
         supervisor
             .processes
             .values()
             .next()
             .unwrap()
             .draining
-            .is_some(),
-        "unsent StopEpoch on a multi-epoch process must start draining immediately"
+            .as_ref()
+            .map(|d| d.reason),
+        Some(RetireReason::ControlChannelBroken),
+        "unsent StopEpoch on a broken control channel must drain as ControlChannelBroken, not StickyGpuFault"
     );
 
     let exits = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
     assert_eq!(exits.len(), 2, "both epochs end when the OS process exits");
+    for (_, exit) in &exits {
+        assert_eq!(
+            exit.retire_reason(),
+            RetireReason::ControlChannelBroken,
+            "broken control channel exit must never be misclassified as StickyGpuFault: {exit:?}"
+        );
+        assert!(
+            !exit
+                .reason
+                .to_ascii_lowercase()
+                .contains("sticky gpu fault"),
+            "broken control channel exit must never synthesize sticky GPU fault text: {exit:?}"
+        );
+    }
     let stopped = supervisor.stopped();
     assert!(
         stopped
@@ -1306,7 +1424,12 @@ fn dispatch_spawn_epoch_send_failure_settles_concurrent_in_flight_spawn() {
     // Dispatch epoch 2 onto the shared process (leaves epoch 2 in `EpochState::Spawning` with
     // `host_request = Some(_)`), then drop the peer end so the next send fails immediately.
     let first = supervisor
-        .spawn_or_defer(Owner::Head, Asker::Updater, 201, &build_spawn(2, &build))
+        .spawn_or_defer(
+            storage::Claimant::Head,
+            Asker::Updater,
+            201,
+            &build_spawn(2, &build),
+        )
         .unwrap();
     assert_eq!(first, SpawnOutcome::Pending);
     drop(host_peer);
@@ -1314,7 +1437,12 @@ fn dispatch_spawn_epoch_send_failure_settles_concurrent_in_flight_spawn() {
     // Dispatching epoch 3 triggers send failure on `control`: epoch 2 must immediately fail with
     // `lost: true` and drive the old OS process into `Draining`, while epoch 3 launches fresh.
     let second = supervisor
-        .spawn_or_defer(Owner::Head, Asker::Updater, 202, &build_spawn(3, &build))
+        .spawn_or_defer(
+            storage::Claimant::Head,
+            Asker::Updater,
+            202,
+            &build_spawn(3, &build),
+        )
         .unwrap();
     let SpawnOutcome::Spawned(fresh_pid) = second else {
         panic!("expected fresh OS process after control send failure, got {second:?}");
@@ -1353,7 +1481,7 @@ fn exited_draining_process_next_look_never_spins_at_zero() {
     let (pid, _host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
 
     let process = supervisor.processes.values_mut().next().unwrap();
-    let mut draining = Draining::killed(true, false);
+    let mut draining = Draining::killed(true, RetireReason::Stopped);
     draining.session_retry_at = None;
     process.draining = Some(draining);
     // Purely event-driven (`session_retry_at == None`): `next_look()` returns `None`, not `ZERO`.
@@ -1397,19 +1525,25 @@ fn slow_or_wedged_stop_on_shared_process_never_kills_live_sibling_epoch() {
     let process = supervisor.processes.values_mut().next().unwrap();
     process.epochs.push(Epoch {
         key: Key {
-            owner: Owner::Head,
+            owner: storage::Claimant::Head,
             asker: Asker::Updater,
             group: "engine".to_owned(),
             rank: 0,
             generation: 2,
         },
+        epoch: 2,
         gpus: BTreeSet::new(),
         state: EpochState::Running,
     });
 
     // Stopping epoch 1 sends `StopEpoch` over the open control channel without draining the OS
     // process while sibling epoch 2 is still serving.
-    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(1)), 301);
+    supervisor.stop(
+        storage::Claimant::Head,
+        Asker::Updater,
+        ("engine", Some(1)),
+        301,
+    );
     let (frame, _) = host_peer.recv_next_with::<ToHost>().unwrap();
     assert!(
         matches!(frame.kind, Some(to_host::Kind::StopEpoch(ref stop)) if stop.engine == 1),
@@ -1473,7 +1607,12 @@ fn slow_or_wedged_stop_on_shared_process_never_kills_live_sibling_epoch() {
     // While epoch 1's stop is overdue, new launches avoid multiplexing onto this process so a
     // wedged stop cannot strand future epochs inside it.
     let next = supervisor
-        .spawn_or_defer(Owner::Head, Asker::Updater, 302, &build_spawn(3, &build))
+        .spawn_or_defer(
+            storage::Claimant::Head,
+            Asker::Updater,
+            302,
+            &build_spawn(3, &build),
+        )
         .unwrap();
     let SpawnOutcome::Spawned(fresh_pid) = next else {
         panic!("expected fresh OS process while sibling process has overdue stop, got {next:?}");
@@ -1523,12 +1662,22 @@ fn slow_or_wedged_stop_on_shared_process_never_kills_live_sibling_epoch() {
     // the healthy shared process again (`SpawnOutcome::Pending` + `ToHost::SpawnEpoch`).
     // Ensure fresh_pid (epoch 3) has finished reaping so only `pid` hosts live epochs.
     if !reaped(fresh_pid) {
-        supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(3)), 305);
+        supervisor.stop(
+            storage::Claimant::Head,
+            Asker::Updater,
+            ("engine", Some(3)),
+            305,
+        );
         let _ = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
         assert!(reaped(fresh_pid));
     }
     let reused = supervisor
-        .spawn_or_defer(Owner::Head, Asker::Updater, 306, &build_spawn(5, &build))
+        .spawn_or_defer(
+            storage::Claimant::Head,
+            Asker::Updater,
+            306,
+            &build_spawn(5, &build),
+        )
         .unwrap();
     assert_eq!(
         reused,
@@ -1557,7 +1706,12 @@ fn slow_or_wedged_stop_on_shared_process_never_kills_live_sibling_epoch() {
     // Now test a truly wedged stop: stop epoch 5, let STOP_BOUND pass without EpochExited(5).
     // Stop 303 settles with alive=[5], sibling epoch 2 stays alive, and once sibling epoch 2
     // finally stops (!has_live_work), the OS process drains and reaps both.
-    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(5)), 303);
+    supervisor.stop(
+        storage::Claimant::Head,
+        Asker::Updater,
+        ("engine", Some(5)),
+        303,
+    );
     let (frame, _) = host_peer.recv_next_with::<ToHost>().unwrap();
     assert!(matches!(
         frame.kind,
@@ -1586,26 +1740,106 @@ fn slow_or_wedged_stop_on_shared_process_never_kills_live_sibling_epoch() {
 
     // Stopping the last live epoch (epoch 2) drops `has_live_work()` to false and immediately
     // drives the OS process into `Draining` so both epoch 2 and wedged epoch 5 are reaped.
-    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(2)), 304);
+    supervisor.stop(
+        storage::Claimant::Head,
+        Asker::Updater,
+        ("engine", Some(2)),
+        304,
+    );
     {
         let proc = supervisor
             .processes
             .values()
             .find(|p| p.child.id() == pid)
             .unwrap();
-        assert!(
-            proc.draining.is_some(),
-            "once no live sibling remains, the process must enter draining immediately"
+        assert_eq!(
+            proc.draining.as_ref().map(|d| d.reason),
+            Some(RetireReason::Stopped),
+            "once no live sibling remains, the process must enter draining as Stopped (not StickyGpuFault)"
         );
     }
     let exits = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
     assert!(
-        exits.iter().any(|(_, exit)| exit.generation == 2),
-        "reaped process must report epoch 2: {exits:?}"
+        exits
+            .iter()
+            .any(|(_, exit)| exit.generation == 2 && exit.retire_reason() == RetireReason::Stopped),
+        "reaped process must report epoch 2 as Stopped: {exits:?}"
     );
     assert!(
-        exits.iter().any(|(_, exit)| exit.generation == 5),
-        "reaped process must report wedged epoch 5: {exits:?}"
+        exits
+            .iter()
+            .any(|(_, exit)| exit.generation == 5 && exit.retire_reason() == RetireReason::Stopped),
+        "reaped process must report wedged epoch 5 as Stopped (never StickyGpuFault): {exits:?}"
+    );
+    assert!(reaped(pid));
+}
+
+/// `Stopping` serializes directly in `SupervisorSnapshot` (without a mirror `StoppingSnapshot`),
+/// resetting its `deadline` on deserialize/restore, and `Draining::reason` (`RetireReason`)
+/// crosses MessagePack checkpoint/restore intact without collapsing into booleans or text.
+#[test]
+fn stopping_and_draining_retire_reason_survive_serde_checkpoint_roundtrip() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let (pid, host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+
+    // Break control and request stop so the process enters `ControlChannelBroken` draining and
+    // `supervisor.stopping` holds an active `Stopping` record.
+    drop(host_peer);
+    let _ = supervisor.exits();
+    supervisor.stop(
+        storage::Claimant::Head,
+        Asker::Updater,
+        ("engine", Some(1)),
+        501,
+    );
+    assert_eq!(supervisor.stopping.len(), 1);
+    assert_eq!(
+        supervisor
+            .processes
+            .values()
+            .next()
+            .unwrap()
+            .draining
+            .as_ref()
+            .map(|d| d.reason),
+        Some(RetireReason::ControlChannelBroken)
+    );
+
+    // Round-trip `SupervisorSnapshot` through MessagePack to verify serde skipping `deadline` and
+    // preserving typed `RetireReason`.
+    let mut fds = ::service::FdTable::new();
+    let snap = ::service::Checkpointable::checkpoint(supervisor, &mut fds).unwrap();
+    let encoded = ::service::msgpack::encode(&snap).unwrap();
+    let decoded: SupervisorSnapshot = ::service::msgpack::decode(&encoded).unwrap();
+    assert_eq!(decoded.stopping.len(), 1);
+    assert_eq!(decoded.stopping[0].request, 501);
+    assert_eq!(
+        decoded.processes[0].draining.map(|d| d.reason),
+        Some(RetireReason::ControlChannelBroken)
+    );
+
+    let mut restored =
+        <Supervisor as ::service::Checkpointable>::restore(decoded, &mut fds, &"n0".to_owned())
+            .unwrap();
+    let restored_proc = restored.processes.values().next().unwrap();
+    assert_eq!(
+        restored_proc.draining.as_ref().map(|d| d.reason),
+        Some(RetireReason::ControlChannelBroken)
+    );
+    let exits = exits_within(&mut restored, TERMINATE_GRACE + Duration::from_secs(5));
+    assert_eq!(exits.len(), 1);
+    assert_eq!(
+        exits[0].1.retire_reason(),
+        RetireReason::ControlChannelBroken
+    );
+    let stopped = restored.stopped();
+    assert!(
+        stopped
+            .iter()
+            .any(|(_, reply)| reply.id == 501 && reply.error.is_empty()),
+        "restored Stopping entry must settle request 501 cleanly: {stopped:?}"
     );
     assert!(reaped(pid));
 }

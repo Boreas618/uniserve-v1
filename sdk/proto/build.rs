@@ -201,6 +201,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[derive(serde::Serialize, serde::Deserialize)]",
         );
     }
+    config.type_attribute(
+        ".hlse.process.RetireReason",
+        "#[derive(serde::Serialize, serde::Deserialize)]",
+    );
     // A launch file written before a field was added still reads, the field at its default.
     for field in [
         "lent",

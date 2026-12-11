@@ -773,3 +773,100 @@ fn control_wait_transfer_ready_wakes_on_measured_and_on_stop_without_polling() {
     );
     let _ = handle2.join().unwrap();
 }
+
+/// `Listing::deployments[].claimed` reports the authoritative `(epoch, claimant, scope)` entries
+/// currently retained in the server's ledger so a node daemon can reconcile its local GPU
+/// retention table against the server, dropping retired, unclaimed, and rolled-back trial epochs.
+#[test]
+fn listing_reports_authoritative_claimed_scopes_and_drops_retired_and_unclaimed_ones() {
+    use ::storage::protocol::{ClaimedScope, Role};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("storage.sock");
+    let (listener, lock) = bound(&socket);
+    let server = server_on(listener);
+    let control = Arc::new(Control::new().unwrap());
+    let handle = running(server, Arc::clone(&control), lock);
+
+    let scope0 = ::storage::Scope {
+        deployment: "demo".to_owned(),
+        group: "engine".to_owned(),
+        rank: 0,
+    };
+    let scope1 = ::storage::Scope {
+        deployment: "demo".to_owned(),
+        group: "engine".to_owned(),
+        rank: 1,
+    };
+    let mut head = ::storage::ClaimClient::connect(&socket, "demo").unwrap();
+    let _ = head
+        .claim(
+            Claimant::Head,
+            1,
+            vec![scope0.clone(), scope1.clone()],
+            vec![],
+        )
+        .unwrap();
+    head.publish(vec![1]).unwrap();
+    let _ = head
+        .claim(Claimant::Engine(10), 2, vec![scope0.clone()], vec![])
+        .unwrap();
+
+    let mut operator = Client::connect(&socket, Role::Operator).unwrap();
+    let listing = operator.list().unwrap();
+    let demo = listing
+        .deployments
+        .iter()
+        .find(|d| d.deployment == "demo")
+        .expect("claimed deployment listed");
+    assert_eq!(
+        demo.claimed,
+        vec![
+            ClaimedScope {
+                epoch: 1,
+                claimant: Claimant::Head,
+                scope: scope0.clone(),
+            },
+            ClaimedScope {
+                epoch: 1,
+                claimant: Claimant::Head,
+                scope: scope1.clone(),
+            },
+            ClaimedScope {
+                epoch: 2,
+                claimant: Claimant::Engine(10),
+                scope: scope0.clone(),
+            },
+        ]
+    );
+
+    // Unclaim `scope1` from epoch 1 and roll back uncommitted trial epoch 2 by reconnecting as a
+    // new head claiming epoch 1 alone (without explicitly retiring epoch 2).
+    let _ = head.unclaim(1, vec![scope1]).unwrap();
+    drop(head);
+    let mut next_head = ::storage::ClaimClient::connect(&socket, "demo").unwrap();
+    let _ = next_head
+        .claim(Claimant::Head, 1, vec![scope0.clone()], vec![])
+        .unwrap();
+
+    let after = operator.list().unwrap();
+    let demo_after = after
+        .deployments
+        .iter()
+        .find(|d| d.deployment == "demo")
+        .expect("claimed deployment listed after takeover");
+    assert_eq!(
+        demo_after.claimed,
+        vec![ClaimedScope {
+            epoch: 1,
+            claimant: Claimant::Head,
+            scope: scope0,
+        }],
+        "unclaimed scopes and rolled-back uncommitted trial epochs must vanish from claimed listing"
+    );
+
+    drop(operator);
+    drop(next_head);
+    control.stop();
+    let _ = handle.join().unwrap();
+}
