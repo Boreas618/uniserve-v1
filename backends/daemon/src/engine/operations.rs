@@ -501,19 +501,12 @@ impl EngineClient {
         }
     }
 
-    /// Holds the engine's sanitizer ended, or releases the hold ([`EngineOp::HoldSanitizer`]):
-    /// an engine of a version before `SANITIZER_HOLDS` is not asked.
+    /// Holds the engine's sanitizer ended, or releases the hold ([`EngineOp::HoldSanitizer`]).
     async fn hold_sanitizer(
         &self,
         held: bool,
         replay_batches: Vec<u8>,
     ) -> Result<EngineReply, String> {
-        if self
-            .interface()
-            .is_some_and(|version| version < proto::SANITIZER_HOLDS)
-        {
-            return Ok(EngineReply::Empty);
-        }
         match self
             .ask(|id| {
                 wire::engine_command::Kind::HoldSanitizer(wire::HoldSanitizer {

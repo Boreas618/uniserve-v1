@@ -426,17 +426,6 @@ impl StorageClient {
     /// Reports completion (or Transfer Server fallback) of a same-PID [`Event::LocalCopy`] task
     /// delegated to this engine head (`Request::LocalCopyDone`).
     pub(crate) fn local_copy_done(&self, number: u64, ok: bool, fallback: bool) -> Result<()> {
-        let version = self.inner.transport.version();
-        if version < storage::protocol::LOCAL_COPY_VERSION {
-            return Err(storage_error(
-                "reporting local copy completion",
-                storage::Error::Protocol(format!(
-                    "the server speaks protocol version {version}, which does not serve \
-                     local_copy_done ({} required)",
-                    storage::protocol::LOCAL_COPY_VERSION,
-                )),
-            ));
-        }
         match self
             .inner
             .transport
@@ -459,10 +448,6 @@ impl StorageClient {
     /// Advertises whether this local engine head currently runs an active [`Event::LocalCopy`]
     /// watcher loop (`Request::SetLocalCopy`).
     pub(crate) fn set_local_copy(&self, enabled: bool) -> Result<()> {
-        let version = self.inner.transport.version();
-        if version < storage::protocol::LOCAL_COPY_OPT_IN_VERSION {
-            return Ok(());
-        }
         match self
             .inner
             .transport

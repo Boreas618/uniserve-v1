@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use storage::protocol::{BufferPoolListing, ErrorKind, Key, Lent, RetainedWeights, Segment};
 use storage::queue::Lane;
 use storage::runtime::{
-    ARENA_UPCALL_SINCE, Cause, Completion, Context, FIXED_SINCE, GroupId, Lender, Open, Opened,
-    OwnerId, Registers, Request, RequestId, VERSIONS,
+    Cause, Completion, Context, GroupId, Lender, Open, Opened, OwnerId, Registers, Request,
+    RequestId, VERSIONS,
 };
 use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 
@@ -1127,39 +1127,9 @@ impl Carry<'_> {
             } else {
                 (completion_lane(&completion), id)
             };
-            // A session of a version before `Fixed` (`FIXED_SINCE`) is not told fixity: its
-            // engine cannot read the record, and its allocator has nothing to learn it by. The
-            // pool's ledgers still refuse the moves of fixed places it chooses, as the builds
-            // of that version refused the moves of unmovable blocks, so it is served as they
-            // served it. The trace keeps what the pool produced, written or not.
-            let spoken =
-                served.version >= FIXED_SINCE || !matches!(completion, Completion::Fixed { .. });
-            if spoken {
-                let mut record = Vec::new();
-                // Sessions before `ARENA_UPCALL_SINCE` cannot decode arena-tagged upcalls (tag 32);
-                // strip the arena tag so they receive wire tag 22.
-                if served.version < ARENA_UPCALL_SINCE
-                    && let Completion::Upcall {
-                        question,
-                        migrate,
-                        demands,
-                        held,
-                        arena: Some(_),
-                    } = &completion
-                {
-                    Completion::Upcall {
-                        question: *question,
-                        migrate: *migrate,
-                        demands: demands.clone(),
-                        held: held.clone(),
-                        arena: None,
-                    }
-                    .encode(wire_id, &mut record);
-                } else {
-                    completion.encode(wire_id, &mut record);
-                }
-                served.push_pending(out_lane, record);
-            }
+            let mut record = Vec::new();
+            completion.encode(wire_id, &mut record);
+            served.push_pending(out_lane, record);
         }
         if let Some(arena) = leased_arena {
             self.outstanding.clear_other_lessee_questions(queue, arena);

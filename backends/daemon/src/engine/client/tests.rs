@@ -1401,57 +1401,6 @@ async fn a_frame_of_events_is_one_step_of_its_stream() {
     drop(stepping.join().unwrap());
 }
 
-/// An engine whose link agreed on a version before `STEP_EVENTS` writes every event as a frame of
-/// its own: the stream takes the events already received as the step, as a response formatted
-/// them before steps were stated.
-#[tokio::test]
-async fn an_earlier_engine_s_step_is_the_events_already_received() {
-    let supervision = Supervision::serve(|_| Ok(()));
-    let (client, mut engine) = linked(supervised(7, &supervision));
-    let client = client.speaking(proto::LEADER_EXEC);
-    let token = |id: u32| Event::TextToken { id, logprob: None };
-    let (wrote, written) = std::sync::mpsc::channel();
-    let stepping = std::thread::spawn(move || {
-        let (frame, _) = engine.recv_next_with::<wire::ToEngine>().unwrap();
-        let Some(to_engine::Kind::Submit(submit)) = frame.kind else {
-            panic!("the daemon submits first, not {frame:?}");
-        };
-        let id = submit.requests[0].id;
-        let accepted = from_engine::Kind::Accepted(wire::Accepted {
-            request: id,
-            scheduler: 0,
-            engine_request: id,
-            session: None,
-            owner: None,
-            endpoint: None,
-        });
-        let events = [token(1), token(2), token(3)]
-            .into_iter()
-            .map(|event| from_engine::Kind::Event(event.to_wire(RequestId(id)).0));
-        for kind in std::iter::once(accepted).chain(events) {
-            engine
-                .deliver(&wire::FromEngine { kind: Some(kind) })
-                .unwrap();
-        }
-        wrote.send(()).unwrap();
-        engine
-    });
-
-    let (mut stream, _) = client.submit(request(3), None).await.unwrap();
-    written.recv().unwrap();
-    let first = stream.recv().await.unwrap();
-    assert!(matches!(first, Event::TextToken { id: 1, .. }));
-    // The reader files the frames in order; the third may still be on its way.
-    let second = loop {
-        if let Some(event) = stream.same_step() {
-            break event;
-        }
-        tokio::task::yield_now().await;
-    };
-    assert!(matches!(second, Event::TextToken { id: 2, .. }));
-    drop(stepping.join().unwrap());
-}
-
 /// The deployment fraction an engine receives for `LowerFractions`.
 async fn stated_share(share: f64) -> f64 {
     let supervision = Supervision::serve(|_| Ok(()));

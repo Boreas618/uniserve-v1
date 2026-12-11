@@ -494,7 +494,7 @@ Effect: `step` for `watchdog_timeout`, `join_timeout` (read by the next process 
 
 ### `sanitizer_config`
 
-Pre-switch colocated sanitizer configuration ([admin](admin.md#the-sanitizer)). Spawns on demand as an independent non-MPS child process (`hlse engine --sanitizer`, `0` idle workers at cold start), replaying real captured batches from the leader's in-memory `ReplayBuffer` against the epoch's pinned Gen 0 reference inside a quiet-NaN poisoned KV pool, followed by teacher-forced decode steps and matched-sample self-calibrated Jensen–Shannon gating (`NumericGate`). Effect: `step`.
+Pre-switch in-process full-SM sanitizer configuration ([admin](admin.md#the-sanitizer)). Runs on demand inside `hlse engine` (`0` idle threads at cold start) on the shared `PrimaryContext` with all SMs via hardware least-priority streams and least-priority NCCL collectives (or automatically offloaded with zero-copy read-only P2P weight mapping onto disjoint idle GPUs), replaying real captured batches from the leader's in-memory `ReplayBuffer` (with CUDA graph replay for decode and repeated buckets) against the epoch's pinned Gen 0 reference inside a quiet-NaN poisoned KV pool, followed by teacher-forced decode steps and matched-sample self-calibrated Jensen–Shannon gating (`NumericGate`). Effect: `step`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

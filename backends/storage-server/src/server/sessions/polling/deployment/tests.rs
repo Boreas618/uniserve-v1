@@ -1,6 +1,5 @@
-//! Tests for a deployment's buffer-pool thread: interface-version fixity gating
-//! (`Completion::Fixed` only from version 17 ([`FIXED_SINCE`]) on) and snapshot-plus-log replay
-//! reaching the predecessor's exact pool image at a handover boundary.
+//! Tests for a deployment's buffer-pool thread: `Completion::Fixed` delivery and
+//! snapshot-plus-log replay reaching the predecessor's exact pool image at a handover boundary.
 
 use std::sync::atomic::Ordering;
 
@@ -22,9 +21,10 @@ const DEPLOYMENT: &str = "deployment";
 /// log-replay cases tell it, so no tick passes one.
 const LIMITS: (u64, u64) = (60_000_000_000, 60_000_000_000);
 
-/// The layout of an engine whose interface spans versions 16 to `newest`: one scheduler of two
-/// groups on memories of their own, whose KV class is paged in the arena region `units` of four
-/// units of 64 bytes, with host copies in `host`; and a class of latents in `latents`.
+/// The layout of an engine speaking the buffer pool's interface window up to `newest`: one
+/// scheduler of two groups on memories of their own, whose KV class is paged in the arena region
+/// `units` of four units of 64 bytes, with host copies in `host`; and a class of latents in
+/// `latents`.
 fn layout(newest: u32) -> Open {
     let region = |name: &str, tier, reserved, units| Region {
         name: name.to_owned(),
@@ -48,7 +48,7 @@ fn layout(newest: u32) -> Open {
     };
 
     Open {
-        oldest: 16,
+        oldest: VERSIONS.oldest(),
         newest: Some(newest),
         epoch: 1,
         trial: false,
@@ -158,6 +158,38 @@ fn fixity_reaches_a_current_version_session() {
         Completion::Freed { pages },
     ];
     assert_eq!(written(&hosted, queue), expected);
+}
+
+/// A current-version session preserves the target `arena` tag on `Completion::Upcall` records
+/// without stripping it to an untagged upcall.
+#[test]
+fn upcall_preserves_arena_tag_on_current_version_session() {
+    let (mut hosted, queue) = opened(VERSIONS.newest());
+    carry(
+        &mut hosted,
+        Output::Completion {
+            queue,
+            id: RequestId(0),
+            completion: Completion::Upcall {
+                question: 9,
+                migrate: false,
+                demands: Vec::new(),
+                held: None,
+                arena: Some(1),
+            },
+        },
+    );
+
+    assert_eq!(
+        written(&hosted, queue),
+        vec![Completion::Upcall {
+            question: 9,
+            migrate: false,
+            demands: Vec::new(),
+            held: None,
+            arena: Some(1),
+        }]
+    );
 }
 
 /// Multiple `Completion::Followed { done: false }` updates keep the request's `in_flight`

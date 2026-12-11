@@ -199,7 +199,6 @@ impl TransportShared {
 /// connections: one writer thread + one reader thread over a duplicated socket fd pair, routing
 /// replies by wire request `id` and pushing unsolicited events to [`EventQueue`].
 pub(super) struct FullDuplex {
-    version: u32,
     shared: Arc<TransportShared>,
     write_tx: Option<mpsc::Sender<WriteItem>>,
     /// Duplicated socket descriptor used in `Drop` to issue `shutdown(SHUT_RDWR)` and wake both
@@ -211,7 +210,7 @@ pub(super) struct FullDuplex {
 
 impl FullDuplex {
     pub(super) fn from_client(client: Client, buffer_events: bool) -> storage::Result<Self> {
-        let (connection, version, next_id, buffered_events) = client.into_connection()?;
+        let (connection, _version, next_id, buffered_events) = client.into_connection()?;
         let writer_conn = connection.writer()?;
         let close_fd = rustix::io::dup(connection.as_fd()).map_err(io::Error::from)?;
         let shared = Arc::new(TransportShared {
@@ -240,17 +239,12 @@ impl FullDuplex {
             .spawn(move || run_reader(connection, reader_shared))?;
 
         Ok(Self {
-            version,
             shared,
             write_tx: Some(write_tx),
             close_fd,
             writer: Some(writer),
             reader: Some(reader),
         })
-    }
-
-    pub(super) fn version(&self) -> u32 {
-        self.version
     }
 
     pub(super) fn request(&self, request: &Request) -> storage::Result<(Response, Vec<OwnedFd>)> {

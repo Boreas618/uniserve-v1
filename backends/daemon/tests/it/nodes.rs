@@ -251,7 +251,7 @@ impl Led {
         };
         let hello: proto::process::Hello = connection.recv_next().unwrap();
         let version = proto::agree(hello.oldest, hello.newest, proto::ENGINE_INTERFACE).unwrap();
-        assert!(version >= proto::LEADER_EXEC);
+        assert!(version >= proto::EPOCH_SLOTS);
         connection
             .deliver(&proto::process::Welcome {
                 build: proto::BUILD.to_owned(),

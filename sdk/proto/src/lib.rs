@@ -86,192 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(LEADER_EXEC, LIVE_TRANSFER);
-
-/// The version of the engine interface in which the handler of an admin request reads the
-/// observation store's tables through cursors, a message of rows at a time (`Fetch`,
-/// `FetchResponse`), instead of whole within its `HandleBytes`, which a table larger than a
-/// message cannot cross; and in which a handler's response longer than a message crosses in parts
-/// (`ResponsePart`). On a connection that agreed on an earlier version the request carries the
-/// tables (`HandleBytes::stats_json`, `HandleBytes::events_json`), and a response longer than a
-/// message is refused.
-pub const FETCH: u32 = 20;
-
-/// The version of the engine interface in which `TuneControllers` answers with what every
-/// controller it asked returned (`ControllerDecision::answers`) and when the next is due
-/// (`ControllerDecision::next_ns`), and asks, without a trial, only the controllers whose period
-/// has elapsed. An engine whose connection agreed on an earlier version asks every controller
-/// and answers with the first one, in key order, that returned options
-/// (`ControllerDecision::controller`, `proposed`).
-pub const CONTROLLER_ANSWERS: u32 = 21;
-
-/// The version of the engine interface in which `TuneControllers` lends the controllers the
-/// deployment's lifecycle events recorded since the previous call that lent events
-/// (`TuneControllers::events`, which `controller::events()` returns), and a call that lends events
-/// asks every controller. An engine whose connection agreed on an earlier version is lent no
-/// events.
-pub const CONTROLLER_EVENTS: u32 = 22;
-
-/// The version of the engine interface in which a program's modules are named by their digests
-/// alone on an engine's request link: `ProgramApplied` and `ApplyProgram` carry each module's
-/// device slice and no bytes (`BuiltModule::wasm` empty), and an engine handed a program loads
-/// each module by its digest from its host's sealed module cache, or builds it from its node's
-/// copy of the source, and refuses the program when its node holds neither. A module of several
-/// megabytes then never shares the link that carries the engine's token events. An engine whose
-/// connection agreed on an earlier version answers with the bytes, and an engine of an earlier
-/// version that is handed none builds the module as it builds one it is not handed.
-pub const MODULES_BY_DIGEST: u32 = 23;
-
-/// The version of the engine interface in which the leader daemon hands each engine the buckets
-/// of the deployment's time series its observation store holds (`EngineCommand::series`,
-/// `Series`), which the engine keeps and lends its packages (`hlse::stats`). An engine whose
-/// connection agreed on an earlier version is handed no series, and its packages read none.
-pub const SERIES: u32 = 24;
-
-/// The version of the engine interface in which the leader daemon holds the records of background
-/// requests (video jobs): a handler's response may ask for an operation on them
-/// (`HandledBytes::job`: create, retrieve, list, cancel, content), which the daemon serves from
-/// its records and has the handler respond to through `FormatJob`. An engine whose connection
-/// agreed on an earlier version answers a background request and every operation on a record
-/// `501`.
-pub const JOBS: u32 = 25;
-
-/// The version of the engine interface in which an engine's packages dial outbound connections
-/// through the leader daemon (`process::Report::dial`, `send`, `receive`, `hangup`, answered by
-/// `process::Command::dialed`, `sent`, `received`, `hung_up`), which carries them over its
-/// `Connections` machine to the addresses of `server_config.egress`. An engine whose process link
-/// agreed on an earlier version asks for none, and its packages' dials fail.
-pub const CONNECTIONS: u32 = 26;
-
-/// The version of the engine interface in which every generation command names the update that
-/// sends it (`Prepare`, `Switch`, `Commit`, `Rollback`: `update`) and every report such a command
-/// causes echoes it (`Prepared`, `PrepareFailed`, `Switched`, `RolledBack`: `update`), so that an
-/// update takes no report an earlier update's command caused. An engine whose connection agreed
-/// on an earlier version states no update (0), and its reports are taken as the update's in
-/// flight.
-pub const UPDATE_TAGS: u32 = 27;
-
-/// The version of the engine interface in which a request may be a media generation request
-/// (`Request::media`, `MediaRequest`): the record a model's processor lowered from a video
-/// request, its conditions' containers carried with its `Submit` as descriptors (one host) or
-/// `condition_part`s (another host), in condition order. The leader daemon submits a media
-/// request only to an engine whose connection agreed on this version; an engine of an earlier one
-/// answers every video request `501`.
-pub const MEDIA_REQUESTS: u32 = 28;
-
-/// The version of the engine interface in which the daemon hands a `HandleBytes` no rows of its
-/// observation store and reads none of its request: the handler of every request reads what it
-/// needs through cursors (`Fetch`), over the tables the request's listener admits (`stats` and
-/// `events` on the admin socket, `metrics`, the series the deployment exports at `/metrics`, on
-/// every listener). On a connection that agreed on an earlier version the daemon hands a request
-/// whose target is `/metrics` the exported series (`HandleBytes::stats_json`).
-///
-/// The window's oldest version is now [`LEADER_EXEC`] (`41..=44`): every admitted engine speaks
-/// [`METRICS`] and reads observation tables through cursors, so `HandleBytes::events_json` and
-/// `HandleBytes::stats_json` remain unused legacy wire fields.
-pub const METRICS: u32 = 29;
-
-/// The version of the engine interface in which a member daemon runs the deployment's processes
-/// under a lease the leader grants it (Gray and Cheriton's leases): the leader's welcome states the
-/// lease (`process::Welcome::lease_ms`), the member sends a heartbeat every tenth of it
-/// (`process::Heartbeat`), which the leader renews (`process::Renewal`), and a member a third of
-/// whose lease passed since it sent its last renewed heartbeat ends every process it runs. A
-/// lost member's launches are therefore ended once the whole lease has passed since the leader
-/// last heard it, and a stop of them is replied to as their end then. The launches of a member
-/// whose connection agreed on an earlier version stay in doubt for as long as the leader serves.
-pub const LEASES: u32 = 31;
-
-/// The version of the engine interface in which the leader daemon asks an engine's controllers
-/// what a target engine lost once an epoch update's switch began makes of the update
-/// (`ReadTargetLost`, answered by `TargetLostStated`: `hlse::controller::TargetLost`), as it
-/// applies the update, and the updater starts a lost target again only when they state
-/// `Relaunch`. An engine whose connection agreed on an earlier version is not asked, and a lost
-/// target rolls its update back.
-pub const TARGET_LOST: u32 = 32;
-
-/// The version of the engine interface in which the daemon numbers the generation a `Prepare`
-/// asks for (`process::Prepare::generation`): one past the number of the update that sends it,
-/// the same for every engine of the update. Updates are numbered in increasing order and never
-/// twice, so no generation number is used twice, a rolled-back generation's included, and a
-/// rollback's record of the generations it rolled back names none a later preparation uses. An
-/// engine prepares the number it is given and refuses one not above every number it prepared or
-/// executes. An engine of an earlier version ignores the number and numbers the generation one
-/// past the one it executes, as its reports state; an engine given none, by a daemon of an
-/// earlier version, numbers it one past every number it prepared or executes.
-pub const GENERATIONS: u32 = 33;
-
-/// The version of the engine interface in which an engine's spans may be of the `handler`
-/// process (`service::span::Process::Handler`): the stages its protocol handlers and processors
-/// run for a request (`parse`, `fetch`, `template`, `tokenize`, `preprocess`, `detokenize`,
-/// `assemble`), named by the trace id the daemon hands with the request's bytes
-/// (`HandleBytes::trace`). An engine whose connection agreed on an earlier version leaves them
-/// out of every page of `ReadSpans`, whose reader could not decode them.
-pub const HANDLER_SPANS: u32 = 34;
-
-/// The version of the engine interface in which a video request's handler asks the leader daemon
-/// for the references its request names by URL (`file://` under `media_config.directory`,
-/// `http(s)://`), which the daemon resolves under the deployment's media policy
-/// (`media_config`) while the handler waits: the handler reports `FetchMedia` as the response to
-/// the command it answers, and the daemon answers with `MediaFetched`, whose media ride its frame
-/// as descriptors (one host) or precede it as `condition_part`s (another host). On a connection
-/// that agreed on an earlier version a reference named by URL is refused `501`, and only `data:`
-/// references are read.
-pub const MEDIA_URLS: u32 = 35;
-
-/// The version of the engine interface in which the graph options state block verification
-/// (`GraphOptions::rejection_sample_method` 2) and how the drafter chooses its drafts
-/// (`GraphOptions::draft_sample_method`). An engine of an earlier version refuses a generation
-/// that states block verification, which rolls the update back, and reads no draft sample
-/// method, so its drafter proposes its argmax, whose verification keeps the target's
-/// distribution.
-pub const SAMPLED_DRAFTS: u32 = 36;
-
-/// The version of the engine interface in which the graph options name the drafter released as a
-/// checkpoint of its own (`GraphOptions::drafter`, `speculative_config.model` and `model_dir`),
-/// which a kernel generation's model opens as its checkpoint's `drafter` component. A leader
-/// sends a generation only to engines of its own build, which speak this version; an engine of
-/// an earlier version reads no drafter and drafts with the one its checkpoint carries.
-pub const DRAFTER_CHECKPOINTS: u32 = 38;
-
-/// The version of the engine interface in which a leader hands leadership of a deployment over to
-/// another joined node (`process::ToMember::handover_part`, `process::ToMember::redirect`,
-/// `process::FromMember::handover_reply`, `process::FromMember::handover_done`,
-/// `process::Hello::handover_query`, `process::Welcome::handover_status`) and an engine re-attaches
-/// its process interface alongside its request interface (`request::wire::Attach::process`).
-pub const HANDOVER: u32 = 39;
-
-/// The version of the engine interface in which an engine's packages listen for inbound
-/// connections on the leader's node (`process::Report::listen`, `accept`, `unlisten`, answered by
-/// `process::Command::listened`, `accepted`, `unlistened`): a publisher that binds its socket, as
-/// a ZMQ PUB or ROUTER that subscribers dial does. An engine whose process link agreed on an
-/// earlier version asks for none, and its packages' listens fail.
-pub const LISTENERS: u32 = 40;
-
-/// The version of the engine interface in which a leader daemon states its exec to its members
-/// before it executes its next image (`process::ToMember::leader_exec`, `process::LeaderExec`),
-/// with the exec's deadline: the member holds its lease through the exec, which renews none of
-/// its heartbeats, and still ends its processes once the deadline passes with no renewal from
-/// the next image. A member whose connection agreed on an earlier version is stated nothing, and
-/// its lease runs out a third of the lease after the exec began unless the next image renewed it
-/// by then.
-pub const LEADER_EXEC: u32 = 41;
-
-/// The version of the engine interface in which an engine writes the events one scheduler output
-/// produced for one request as one frame (`request::wire::from_engine::Kind::Events`), which the
-/// daemon hands that request's consumer as one unit: a decode step's tokens, their scores and a
-/// terminal that follows them reach the response together, and the response formats them as one
-/// event. An engine whose request link agreed on an earlier version writes each event as a frame
-/// of its own (`Kind::Event`), which the daemon takes as a unit of one event.
-pub const STEP_EVENTS: u32 = 42;
-
-/// The version of the engine interface in which the leader daemon holds a serving engine's shadow
-/// sanitizer ended while an epoch update prepares (`request::wire::HoldSanitizer`): before any target
-/// of the update starts, every serving engine ends its sandbox and answers once its processes
-/// exited, so the target's sandbox and start take device memory the predecessor's sandbox no
-/// longer holds; an update that ends with the serving engines serving on (abandoned or rolled
-/// back) releases the hold, and each engine starts its sandbox again. An engine whose link agreed
-/// on an earlier version is not asked, and its sandbox stays resident through the update.
-pub const SANITIZER_HOLDS: u32 = 43;
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(EPOCH_SLOTS, LIVE_TRANSFER);
 
 /// The version of the engine interface in which each node's supervisor keeps one resident
 /// `hlse engine` host process per build and multiplexes same-build epochs inside it over a local
@@ -588,3 +403,23 @@ pub const ENGINE_BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("HLS
 /// its sysroot's live source (`builder::sysroot`); an installed executable
 /// never reads it.
 pub const WORKSPACE: &str = env!("HLSE_WORKSPACE");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_interface_window_keeps_only_previous_and_current_versions() {
+        assert_eq!(ENGINE_INTERFACE.oldest(), EPOCH_SLOTS);
+        assert_eq!(ENGINE_INTERFACE.newest(), LIVE_TRANSFER);
+        assert_eq!(
+            agree(EPOCH_SLOTS, EPOCH_SLOTS, ENGINE_INTERFACE),
+            Ok(EPOCH_SLOTS)
+        );
+        assert_eq!(
+            agree(LIVE_TRANSFER, LIVE_TRANSFER, ENGINE_INTERFACE),
+            Ok(LIVE_TRANSFER)
+        );
+        assert!(agree(EPOCH_SLOTS - 1, EPOCH_SLOTS - 1, ENGINE_INTERFACE).is_err());
+    }
+}
