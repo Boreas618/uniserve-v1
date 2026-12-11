@@ -664,7 +664,8 @@ impl Thread {
                 batch,
                 sequence,
                 guard,
-            } => self.execute(batch, sequence, queued, guard),
+                prepare,
+            } => self.execute(batch, sequence, queued, guard, prepare),
             Job::Resume {
                 batch,
                 sequence,
@@ -879,11 +880,28 @@ impl Thread {
         sequence: Option<u64>,
         queued: Duration,
         guard: Option<PassGuard>,
+        mut prepare: Option<super::PrepareTicket>,
     ) -> Result<ControlFlow<Ended, Job>> {
-        let index = self.runner_of(&batch.function)?;
+        let index = match self.runner_of(&batch.function) {
+            Ok(index) => index,
+            Err(error) => {
+                if let Some(ticket) = prepare.take() {
+                    ticket.fail(error.to_string());
+                }
+                return Err(error);
+            }
+        };
         let step = batch.id.0;
         let queued = (queued, Instant::now());
-        let is_alone = alone(&batch)?.is_some();
+        let is_alone = match alone(&batch) {
+            Ok(rank) => rank.is_some(),
+            Err(error) => {
+                if let Some(ticket) = prepare.take() {
+                    ticket.fail(error.to_string());
+                }
+                return Err(error);
+            }
+        };
 
         // Wait for any earlier subset-dispatched local jobs (such as `encode_image` on a sibling
         // TP rank) to finish before entering a collective step, preventing cross-GPU collective
@@ -903,13 +921,56 @@ impl Thread {
         let writing = service::span::now();
         // The table writes and resets every runner issued on its stream end with the batch,
         // whichever runner serves it.
-        let written = self.write_tables()?;
+        let written = match self.write_tables() {
+            Ok(written) => written,
+            Err(error) => {
+                if let Some(ticket) = prepare.take() {
+                    ticket.fail(error.to_string());
+                }
+                return Err(self.failed(error, sequence, Vec::new()));
+            }
+        };
         service::span::interval(
             service::span::Stage::Tables,
             step,
             writing,
             service::span::now(),
         );
+
+        // The step's range markers are launched by the graphs, around the forward itself, which
+        // `start` may issue. Stamp the kernel generation before runner preparation so staged
+        // inputs match the exact generation that executes.
+        if forwards(&batch) {
+            self.runners[index].graphs().mark_step(step);
+        }
+        // Every forward of the batch replays graphs of at most the generation its scheduler
+        // stamped it with.
+        self.runners[index].graphs().stamp(batch.kernels);
+
+        // Cross-host two-phase batch release barrier: complete all fallible runner preparation
+        // (bucket/page-table/input/quota checks) before signalling readiness to the group
+        // coordinator, and enter copies/collectives only after every participating host releases
+        // the batch. Any rank failure aborts the batch on every host before NCCL is entered.
+        if let Some(ticket) = prepare.take() {
+            if let Err(error) = self.runners[index].prepare_batch(&batch, &self.tables) {
+                ticket.fail(error.to_string());
+                let err = self.failed(error, sequence, Vec::new());
+                drop(written);
+                return Err(err);
+            }
+            let gate = ticket.report_prepared();
+            if let super::PrepareOutcome::Abort(reason) = self.queue.wait_prepare(&gate) {
+                self.runners[index].abort_prepared(batch.id);
+                let abort = Error::transport(format!(
+                    "batch {} aborted at cross-host prepare barrier: {reason}",
+                    batch.id.0
+                ));
+                let err = self.failed(abort, sequence, Vec::new());
+                drop(written);
+                return Err(err);
+            }
+        }
+
         let mut copies = if sequence.is_some() && !is_alone {
             self.start_copies(index, batch.copy_budget, written)
         } else {
@@ -921,15 +982,6 @@ impl Thread {
             preparing,
             service::span::now(),
         );
-
-        // The step's range markers are launched by the graphs, around the forward itself, which
-        // `start` may issue.
-        if forwards(&batch) {
-            self.runners[index].graphs().mark_step(step);
-        }
-        // Every forward of the batch replays graphs of at most the generation its scheduler
-        // stamped it with.
-        self.runners[index].graphs().stamp(batch.kernels);
 
         // If a batch hits an uncaptured cold bucket, schedule deduplicated asynchronous background
         // capture + off-thread instantiation and execute this step immediately via non-blocking

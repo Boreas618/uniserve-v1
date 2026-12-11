@@ -173,6 +173,17 @@ impl RequestSlots {
         ))
     }
 
+    /// Looks up the retained condition media containers for `row`'s request on `row.slot`.
+    fn condition_containers(&self, row: &MediaRow) -> Result<&[Arc<MappedMedia>]> {
+        match self.conditions.get(&row.slot) {
+            Some((request, containers)) if *request == row.request => Ok(containers.as_slice()),
+            _ => Err(Error::Invariant(format!(
+                "request {} reached its call on the rank without its conditions' containers",
+                row.request.0
+            ))),
+        }
+    }
+
     /// Writes into each of `held`'s buffers of a condition's decoding the condition decoded from
     /// its container by the base's media decoders (`crate::package::media::condition_decoding`),
     /// copied to the device, for `row`'s request of record `media`; nothing on a runner that
@@ -190,15 +201,7 @@ impl RequestSlots {
         if held.decodings.is_empty() {
             return Ok(());
         }
-        let containers = match self.conditions.get(&row.slot) {
-            Some((request, containers)) if *request == row.request => containers,
-            _ => {
-                return Err(Error::Invariant(format!(
-                    "request {} reached its call on the rank without its conditions' containers",
-                    row.request.0
-                )));
-            }
-        };
+        let containers = self.condition_containers(row)?;
 
         for &(position, decoding) in &held.decodings {
             let (name, buffer) = &held.workspace[position];
@@ -388,5 +391,64 @@ pub(super) fn lent(
         offsets: Some(held.offsets.clone()),
         contexts,
         workspace: held.workspace.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn media_row(slot: u32, request: u64, call: u32, media: Vec<Arc<MappedMedia>>) -> MediaRow {
+        MediaRow {
+            request: RequestId(request),
+            slot,
+            conditioning: Vec::new(),
+            media,
+            step: 0,
+            steps: 1,
+            seed: 0,
+            width: 0,
+            height: 0,
+            frames: 0,
+            rounds: 0,
+            unit: 0,
+            rank: None,
+            results: Vec::new(),
+            reads: 0,
+            record: None,
+            call,
+            calls: 2,
+        }
+    }
+
+    #[test]
+    fn keep_conditions_retains_first_call_containers_for_prepare_and_subsequent_calls() {
+        let mut slots = RequestSlots::new(None, Vec::new());
+        let container = Arc::new(MappedMedia::copy(b"cond-image-bytes").expect("mapped media"));
+        let first_call = media_row(3, 99, 0, vec![Arc::clone(&container)]);
+        let second_call = media_row(3, 99, 1, Vec::new());
+
+        // Before `keep_conditions`, decoding conditions fails with the exact missing-containers
+        // invariant error.
+        let missing = slots
+            .condition_containers(&first_call)
+            .expect_err("missing retained conditions must fail");
+        assert!(matches!(missing, Error::Invariant(_)), "{missing}");
+
+        // Retaining conditions in `prepare_batch` makes containers immediately available on call 0
+        // and preserves them across subsequent calls whose rows carry no containers.
+        slots.keep_conditions(&first_call);
+        let retained_first = slots
+            .condition_containers(&first_call)
+            .expect("call 0 finds retained conditions");
+        assert_eq!(retained_first.len(), 1);
+        assert_eq!(retained_first[0].bytes(), b"cond-image-bytes");
+
+        slots.keep_conditions(&second_call);
+        let retained_second = slots
+            .condition_containers(&second_call)
+            .expect("call 1 preserves call 0 conditions");
+        assert_eq!(retained_second.len(), 1);
+        assert_eq!(retained_second[0].bytes(), b"cond-image-bytes");
     }
 }

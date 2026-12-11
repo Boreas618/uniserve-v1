@@ -399,6 +399,7 @@ fn upstream_link(
     let failure = loop {
         if closing.load(Ordering::Acquire) {
             hooks.disconnect("the peer closed its link to the scheduler node".to_owned());
+            route.abort_all_prepared("the peer link closed in order");
             let sent = channel.send(&FromPeer {
                 id: 0,
                 response: MainProcessResponse::Closing,
@@ -440,8 +441,34 @@ fn upstream_link(
                 MainProcessRequest::Submit {
                     sequence,
                     pass,
+                    coordinated,
                     batch,
-                } => (Some(batch.group), route.run(sequence, *batch, pass)),
+                } => {
+                    let group = batch.group;
+                    let submitted = if coordinated {
+                        let responses = responses.clone();
+                        let wake = wake.clone();
+                        let on_prepared = Box::new(move |ok: bool, reason: Option<String>| {
+                            let response = MainProcessResponse::BatchPrepared { ok, reason };
+                            if responses.send(FromPeer { id, response }).is_ok() {
+                                wake.wake();
+                            }
+                        });
+                        route.run_coordinated(sequence, *batch, pass, on_prepared)
+                    } else {
+                        route.run(sequence, *batch, pass)
+                    };
+                    (Some(group), submitted)
+                }
+                MainProcessRequest::ReleaseBatch {
+                    group,
+                    sequence,
+                    proceed,
+                    reason,
+                } => {
+                    route.release_batch(group, sequence, proceed, reason);
+                    continue;
+                }
                 MainProcessRequest::Map {
                     group,
                     slot,
@@ -586,10 +613,13 @@ fn upstream_link(
                 ),
                 MainProcessRequest::Close => {
                     // Two-phase orderly shutdown (Phase 1): wake any blocked peer prepare waiters
-                    // immediately, acknowledge that this peer stopped accepting new batches and
-                    // initiated orderly teardown, and keep the TCP connection open until Phase 2
-                    // finishes and `Upstream` drops at Step 9.
+                    // and abort any parked cross-host batch barriers immediately, acknowledge that
+                    // this peer stopped accepting new batches and initiated orderly teardown so
+                    // the scheduler node and all peers close their worker queues and enter
+                    // collective transport release concurrently, while keeping the TCP connection
+                    // open until Phase 2 finishes and `Upstream` drops at Step 9.
                     hooks.disconnect("the scheduler node closed the epoch".to_owned());
+                    route.abort_all_prepared("the scheduler node closed the peer link");
                     let sent = channel.send(&FromPeer {
                         id,
                         response: MainProcessResponse::CloseAck,
@@ -638,6 +668,7 @@ fn upstream_link(
     };
 
     hooks.disconnect(failure.clone());
+    route.abort_all_prepared(&failure);
     if !closing.load(Ordering::Acquire) {
         link_lost.store(true, Ordering::Release);
         liveness.lose(failure);

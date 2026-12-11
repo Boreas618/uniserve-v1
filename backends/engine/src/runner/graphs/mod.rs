@@ -1594,6 +1594,11 @@ impl Graphs {
         Ok(())
     }
 
+    /// Clears any staged prepared input slot when a coordinated batch aborts before launch.
+    pub(crate) fn clear_prepared(&self) {
+        self.state.borrow_mut().prepared = None;
+    }
+
     /// Prepares a step of `bucket` as [`Graphs::prepare_inputs_sized`] does, with no bytes of
     /// input tensors, for a forward whose launches its bucket does not fix alone (a media call,
     /// whose bucket stands for the request shapes that map to it): the forward runs under the

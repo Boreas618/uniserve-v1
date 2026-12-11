@@ -82,6 +82,9 @@ struct State {
     parked: Vec<(ParkKey, Entry, InFlight)>,
     /// Keys whose off-thread work ended before their remainder was held aside.
     resumed: Vec<ParkKey>,
+    /// Active cross-host prepare gate currently awaited by the worker thread, aborted immediately
+    /// on [`Queue::begin_close`] so shutdown can never hang behind a remote prepare barrier.
+    waiting_prepare: Option<Arc<super::PrepareGate>>,
 }
 
 /// Atomic snapshot returned by [`Queue::begin_close`] under the queue mutex so multi-rank shutdown
@@ -260,6 +263,7 @@ impl Queue {
                 closed: false,
                 parked: Vec::new(),
                 resumed: Vec::new(),
+                waiting_prepare: None,
             }),
             ready: Condvar::new(),
         })
@@ -528,16 +532,59 @@ impl Queue {
         lock(&self.state).in_flight.as_ref().map(InFlight::describe)
     }
 
+    /// Waits on `gate` for the cross-host batch prepare barrier decision while registering `gate`
+    /// with the queue so [`Self::begin_close`] immediately aborts it instead of deadlocking
+    /// shutdown.
+    pub(super) fn wait_prepare(&self, gate: &Arc<super::PrepareGate>) -> super::PrepareOutcome {
+        {
+            let mut state = lock(&self.state);
+            if state.closing || state.closed {
+                drop(state);
+                gate.abort("the worker's queue is closed");
+                return gate.wait();
+            }
+            state.waiting_prepare = Some(Arc::clone(gate));
+            #[cfg(test)]
+            self.ready.notify_all();
+        }
+        struct ClearOnDrop<'a> {
+            state: &'a Mutex<State>,
+        }
+        impl Drop for ClearOnDrop<'_> {
+            fn drop(&mut self) {
+                lock(self.state).waiting_prepare = None;
+            }
+        }
+        let _clear = ClearOnDrop { state: &self.state };
+        gate.wait()
+    }
+
+    /// Blocks until the worker thread has registered a prepare gate inside [`Self::wait_prepare`]
+    /// or the queue begins closing.
+    #[cfg(test)]
+    pub(crate) fn wait_until_waiting_prepare(&self) {
+        let mut state = lock(&self.state);
+        while state.waiting_prepare.is_none() && !state.closing && !state.closed {
+            state = service::wait(&self.ready, state);
+        }
+    }
+
     /// Phase 1 of queue shutdown: marks the queue closing (refusing further submissions),
     /// atomically records whether work is currently in flight, and drains/cancels all pending and
     /// parked jobs while keeping `closed == false` so idle workers remain parked inside
     /// [`Queue::next`] and cannot race into `Thread::retire()` / `Communicator::try_destroy()`
     /// before the caller runs [`super::Worker::abort_communicators`].
     pub(crate) fn begin_close(&self) -> CloseReport {
-        let (in_flight, cancelled, dropped_work): (bool, Vec<Entry>, Vec<InFlight>) = {
+        let (in_flight, cancelled, dropped_work, waiting_prepare): (
+            bool,
+            Vec<Entry>,
+            Vec<InFlight>,
+            Option<Arc<super::PrepareGate>>,
+        ) = {
             let mut state = lock(&self.state);
             state.closing = true;
             let in_flight = state.in_flight.is_some() || !state.parked.is_empty();
+            let waiting_prepare = state.waiting_prepare.take();
             state.resumed.clear();
 
             let mut parked = Vec::with_capacity(state.parked.len());
@@ -551,9 +598,13 @@ impl Queue {
                 in_flight,
                 state.pending.drain(..).chain(parked).collect(),
                 dropped_work,
+                waiting_prepare,
             )
         };
         drop(dropped_work);
+        if let Some(gate) = waiting_prepare {
+            gate.abort("the worker's queue is closed");
+        }
 
         let mut cancelled_execute = false;
         for entry in cancelled {
@@ -642,6 +693,7 @@ mod tests {
                 new_slots: Vec::new(),
             }),
             guard: None,
+            prepare: None,
         }
     }
 
