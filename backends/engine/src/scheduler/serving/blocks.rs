@@ -1460,6 +1460,23 @@ impl Scheduler {
                         })
                         .map(|(class, at, _)| (*class, *at)),
                 );
+                // When a lending handoff (such as a same-layout `lent_here` drain migration)
+                // bypassed `Map` via `skip_reading_prefix_cache`, `count_admitted` still counted
+                // `prompt.len() - 1` into `prefix_cache_stats.queries`. Credit the preserved
+                // `0..top` tokens into `entry.binding.cached` and `prefix_cache_stats.hits` (only
+                // the delta above any tokens `Map` already credited, so hits stay bounded by
+                // queries and never double-count).
+                let preserved = u32::try_from(top).unwrap_or(u32::MAX);
+                let added_hits = preserved.saturating_sub(entry.binding.cached);
+                if added_hits > 0 {
+                    entry.binding.cached = preserved;
+                    self.obs.stats.prefix_cache_stats.hits = self
+                        .obs
+                        .stats
+                        .prefix_cache_stats
+                        .hits
+                        .saturating_add(u64::from(added_hits));
+                }
             }
             self.handoff.adopted.remove(&owner);
             self.handoff.adoptions_done.remove(&owner);

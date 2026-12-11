@@ -1192,3 +1192,153 @@ fn resume_cancelling_drain_with_no_lease_returns_standing_lend_in_real_buffer_po
         "subsequent shrinking drain did not shrink KV arena to zero"
     );
 }
+
+/// A same-layout successor that continues a lent drain request bypasses prefix-cache `Map`
+/// (`lent_here == true` sets `skip_reading_prefix_cache`) and preserves all `0..lend.tokens`
+/// positions via in-place `Request::Take` plus tail `Request::Import`. `complete_import` must
+/// credit those preserved tokens into `Event::Scheduled::cached_tokens` and
+/// `prefix_cache_stats.hits` so reported `hits == queries > 0` matches zero recomputation.
+#[test]
+fn same_layout_lent_drain_import_credits_prefix_cache_hits_and_cached_tokens() {
+    const PROMPT: u32 = 2 * BLOCK + 3;
+
+    let mut first = Deployment::tokens().lease(Duration::from_secs(600)).build();
+    let req = token(1, PROMPT, BUDGET);
+    let id = first.submit(req.clone());
+    first.run_until(40, |h| h.tokens(id).len() >= 2);
+
+    let _replied = first.drain_lending(first.now());
+    first.run_until(50, |h| h.terminal(id).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Drain,
+        lend: Some(lend),
+        ..
+    }) = first.terminal(id)
+    else {
+        panic!("expected drain lend: {:?}", first.events(id));
+    };
+    let generated = first.tokens(id);
+    assert!(generated.len() >= 2);
+
+    let mut successor = first.beside(Deployment::tokens().lease(Duration::from_secs(600)));
+    let mut continuation = req;
+    continuation.lend = Some(lend.clone());
+    continuation.cache.resume = Some(proto::request::CacheResume {
+        epoch: 1,
+        request_id: id.0,
+        num_computed_tokens: lend.tokens,
+    });
+    let _batches = resubmitted(&mut successor, continuation, generated);
+
+    assert!(
+        successor
+            .taken()
+            .iter()
+            .any(|req| matches!(req, Request::Take { .. })),
+        "same-layout successor must adopt committed blocks in place via Request::Take"
+    );
+
+    let scheduled_cached = successor
+        .events(id)
+        .iter()
+        .find_map(|event| match event {
+            Event::Scheduled { cached_tokens, .. } => Some(*cached_tokens),
+            _ => None,
+        })
+        .expect("successor must emit Event::Scheduled for the migrated request");
+    assert_eq!(
+        scheduled_cached, lend.tokens as usize,
+        "Event::Scheduled must report the lent+adopted tokens as cached"
+    );
+
+    successor.next_report();
+    let (queries, hits, host_hits, recomputed, failed_imports) = successor.reports().iter().fold(
+        (0_u64, 0_u64, 0_u64, 0_u64, 0_u64),
+        |(q, h, hh, r, f), report| {
+            (
+                q + report.prefix_cache_stats.queries,
+                h + report.prefix_cache_stats.hits,
+                hh + report.prefix_cache_stats.host_hits,
+                r + report.recomputed_tokens,
+                f + report.failed_imports,
+            )
+        },
+    );
+    assert_eq!(
+        (hits, queries),
+        (u64::from(lend.tokens), u64::from(lend.tokens)),
+        "same-layout lent drain continuation must report hits == queries == lend.tokens"
+    );
+    assert_eq!(host_hits, 0);
+    assert_eq!(recomputed, 0);
+    assert_eq!(failed_imports, 0);
+}
+
+/// When a lent drain import fails (for example because the predecessor session closed before the
+/// successor imported its lend), `complete_import` does not run and neither
+/// `Event::Scheduled::cached_tokens` nor `prefix_cache_stats.hits` may be falsely credited.
+#[test]
+fn failed_lent_drain_import_does_not_credit_prefix_cache_hits() {
+    const PROMPT: u32 = 2 * BLOCK + 3;
+
+    let mut first = Deployment::tokens().lease(Duration::from_secs(600)).build();
+    let req = token(1, PROMPT, BUDGET);
+    let id = first.submit(req.clone());
+    first.run_until(40, |h| h.tokens(id).len() >= 2);
+
+    let _replied = first.drain_lending(first.now());
+    first.run_until(50, |h| h.terminal(id).is_some());
+    let Some(Event::Migratable {
+        cause: MigrationCause::Drain,
+        lend: Some(lend),
+        ..
+    }) = first.terminal(id)
+    else {
+        panic!("expected drain lend: {:?}", first.events(id));
+    };
+    let generated = first.tokens(id);
+    assert!(generated.len() >= 2);
+
+    // `succeed` closes the predecessor session before the continuation arrives, forcing the
+    // import to fail and the successor to recompute the prompt locally.
+    let mut successor = first.succeed(Deployment::tokens().lease(Duration::from_secs(600)));
+    let mut continuation = req;
+    continuation.lend = Some(lend.clone());
+    continuation.cache.resume = Some(proto::request::CacheResume {
+        epoch: 1,
+        request_id: id.0,
+        num_computed_tokens: lend.tokens,
+    });
+    let _batches = resubmitted(&mut successor, continuation, generated);
+
+    let scheduled_cached = successor
+        .events(id)
+        .iter()
+        .find_map(|event| match event {
+            Event::Scheduled { cached_tokens, .. } => Some(*cached_tokens),
+            _ => None,
+        })
+        .expect("successor must emit Event::Scheduled for the migrated request");
+    assert_eq!(
+        scheduled_cached, 0,
+        "a failed import must not report cached_tokens"
+    );
+
+    successor.next_report();
+    let (queries, hits, recomputed, failed_imports) =
+        successor
+            .reports()
+            .iter()
+            .fold((0_u64, 0_u64, 0_u64, 0_u64), |(q, h, r, f), report| {
+                (
+                    q + report.prefix_cache_stats.queries,
+                    h + report.prefix_cache_stats.hits,
+                    r + report.recomputed_tokens,
+                    f + report.failed_imports,
+                )
+            });
+    assert_eq!(queries, u64::from(lend.tokens));
+    assert_eq!(hits, 0);
+    assert_eq!(recomputed, u64::from(lend.tokens));
+    assert_eq!(failed_imports, 1);
+}
