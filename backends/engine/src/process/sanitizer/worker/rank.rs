@@ -615,8 +615,22 @@ pub(super) fn teardown_ranks(
                 }
             }
         } else {
+            // In-process poisoned teardown cannot rely on child process exit to reclaim CUDA/NCCL
+            // handles: abort every owned communicator locally (non-collective `ncclCommAbort`) so
+            // NCCL buffers, proxy threads, and `/dev/shm/nccl-*` files never leak into the
+            // resident engine process.
             drop(member);
-            drop(groups);
+            for group in groups {
+                if let Some(group) = Arc::into_inner(group)
+                    && let Err(error) = group.abort()
+                {
+                    tracing::warn!(
+                        device = device.0,
+                        %error,
+                        "sanitizer communicator abort failed during poisoned teardown"
+                    );
+                }
+            }
         }
         drop(rank.stream);
         if let Some(scope) = platform::private::current_scope() {

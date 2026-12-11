@@ -198,6 +198,15 @@ struct ScopeEntry {
     region: Mutex<RegionState>,
 }
 
+impl std::fmt::Debug for ScopeEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopeEntry")
+            .field("device", &self.device)
+            .field("isolated", &self.isolated)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ScopeEntry {
     fn new(device: DeviceId, isolated: bool) -> Self {
         Self {
@@ -215,7 +224,6 @@ impl ScopeEntry {
                 segments: Vec::new(),
                 pending_unmaps: Vec::new(),
             }),
-
         }
     }
 
@@ -1302,6 +1310,47 @@ impl MeasuredWindow {
         }
     }
 
+    /// Pure-CPU test helper entering `MeasuredWindow` with an explicit `before_driver` sample so
+    /// synthetic `DeviceId` unit tests never invoke `cuDeviceGet` on hosts with visible GPUs.
+    #[cfg(test)]
+    fn enter_for_test(
+        device: DeviceId,
+        tag: StorageTag,
+        prior_bytes: u64,
+        before_driver: Option<u64>,
+    ) -> Result<Self> {
+        let scope = active_scope_entry(device);
+        let effective_tag = if scope.isolated {
+            StorageTag::Sanitizer
+        } else {
+            tag
+        };
+        let effective_prior = if scope.isolated {
+            scope.driver_bytes.load(Ordering::Acquire)
+        } else {
+            prior_bytes
+        };
+        let local = lock_device_window(device);
+        let _ = crate::reclaim::flush();
+        flush_releases();
+        let backend = lock(&scope.accounting).backend.clone();
+        if let Some(ref backend) = backend {
+            backend.begin_window(device)?;
+        }
+        let entry = entry_for(device);
+        entry.active_windows.fetch_add(1, Ordering::AcqRel);
+        Ok(Self {
+            device,
+            scope,
+            tag: effective_tag,
+            prior_bytes: effective_prior,
+            before_driver,
+            backend,
+            settled: false,
+            _local: local,
+        })
+    }
+
     fn sample_for_scope(&self) -> Result<Option<u64>> {
         if self.scope.isolated {
             sample_raw_driver_bytes(self.device)
@@ -1960,7 +2009,7 @@ mod tests {
 
             // Settling driver bytes inside the isolated scope updates the scope and device
             // `isolated_driver_bytes` without touching serving's `process_bytes`.
-            let window = MeasuredWindow::enter(dev, StorageTag::Process, 0).unwrap();
+            let window = MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, None).unwrap();
             window.settle_total(2_048).unwrap();
             assert_eq!(scope.driver_bytes(dev), 2_048);
             assert_eq!(scope.total_bytes(dev), 8_192);
@@ -1974,14 +2023,29 @@ mod tests {
             res
         };
 
-        // Serving scope saw zero charges from the sanitizer scope; sanitizer scope saw the
-        // accepted 6 KiB reservation and the rejected 10 KiB attempt, rolling back to 6 KiB.
+        // Serving scope saw zero deltas from the sanitizer scope; sanitizer scope saw the
+        // accepted +6 KiB reservation and the rejected +4 KiB attempt, leaving 6 KiB booked.
         assert_eq!(reserved_bytes(dev), 4_096);
         assert_eq!(scope.reserved_bytes(dev), 6_144);
-        assert_eq!(*serving_backend.charges.lock().unwrap(), vec![4_096]);
         assert_eq!(
-            *sanitizer_backend.charges.lock().unwrap(),
-            vec![6_144, 10_240]
+            serving_backend
+                .deltas
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&(_, delta)| delta)
+                .collect::<Vec<_>>(),
+            vec![4_096]
+        );
+        assert_eq!(
+            sanitizer_backend
+                .deltas
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&(_, delta)| delta)
+                .collect::<Vec<_>>(),
+            vec![6_144, 4_096]
         );
 
         // Dropping the sanitizer reservation on a different thread (simulating `cuda-reclaim`
@@ -2037,7 +2101,7 @@ mod tests {
             )
             .unwrap();
 
-            let window = MeasuredWindow::enter(dev, StorageTag::Process, 0).unwrap();
+            let window = MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, None).unwrap();
             let (settled, delta) = window.settle_observed_with(Some(3_450 * MIB)).unwrap();
             assert_eq!(settled, 1_450 * MIB);
             assert_eq!(delta, (1_450 * MIB) as i64);
@@ -2050,7 +2114,8 @@ mod tests {
 
             // 2. Out-of-window lazy cuBLASLt workspace growth (+200 MiB) settled via empty
             //    `MeasuredWindow::settle_current_with`: updates `scope_a` to 1650 MiB.
-            let window = MeasuredWindow::enter(dev, StorageTag::Sanitizer, 0).unwrap();
+            let window =
+                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, None).unwrap();
             let current = window.settle_current_with(Some(3_650 * MIB)).unwrap();
             assert_eq!(current, 1_650 * MIB);
             assert_eq!(scope_a.driver_bytes(dev), 1_650 * MIB);
@@ -2071,7 +2136,8 @@ mod tests {
                 Arc::clone(&sanitizer_b_backend) as Arc<dyn StorageAccounting>,
             )
             .unwrap();
-            let window = MeasuredWindow::enter(dev, StorageTag::Sanitizer, 0).unwrap();
+            let window =
+                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, None).unwrap();
             let (settled, delta) = window.settle_observed_with(Some(3_950 * MIB)).unwrap();
             assert_eq!(settled, 300 * MIB);
             assert_eq!(delta, (300 * MIB) as i64);

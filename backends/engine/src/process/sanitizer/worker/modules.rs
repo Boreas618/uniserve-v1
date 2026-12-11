@@ -98,7 +98,7 @@ pub(super) fn load_golden_modules(
     }
 
     if gpu_loads > 0 {
-        settle_sanitizer_devices(&devices);
+        settle_sanitizer_devices(&devices)?;
     }
 
     tracing::info!(
@@ -119,9 +119,9 @@ pub(super) fn preload_open_key_modules(
     launch: &proto::config::EngineArgs,
     devices: &[DeviceId],
     open_keys: Option<BTreeSet<builder::Key>>,
-) {
+) -> Result<()> {
     if devices.is_empty() {
-        return;
+        return Ok(());
     }
     let began = Instant::now();
     let mut module_keys = open_keys.unwrap_or_default();
@@ -142,14 +142,14 @@ pub(super) fn preload_open_key_modules(
         }
     }
     if module_keys.is_empty() {
-        return;
+        return Ok(());
     }
     if let Err(error) = compiler.prepare_load(devices[0], &module_keys, None) {
         tracing::info!(
             %error,
             "sanitizer open-key host staging fell back to rank-local loading"
         );
-        return;
+        return Ok(());
     }
 
     let mut loaded_count = 0_usize;
@@ -182,7 +182,7 @@ pub(super) fn preload_open_key_modules(
     }
 
     if loaded_count > 0 {
-        settle_sanitizer_devices(devices);
+        settle_sanitizer_devices(devices)?;
     }
 
     tracing::info!(
@@ -193,6 +193,7 @@ pub(super) fn preload_open_key_modules(
         elapsed_ms = began.elapsed().as_millis() as u64,
         "sanitizer pre-loaded open-key golden modules"
     );
+    Ok(())
 }
 
 /// Loads staged modules onto `device` inside an exclusive `StorageTag::Sanitizer`

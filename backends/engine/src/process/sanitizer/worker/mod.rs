@@ -437,22 +437,51 @@ pub(super) fn spawn_in_process_member(
     })
 }
 
+/// Next control input observed by [`run_leader_loop`].
+#[derive(Debug)]
+enum LeaderLoopEvent {
+    Request(SanitizerRequest),
+    Closed,
+    Cancelled,
+    PeerLost(String),
+}
+
+fn next_leader_event(
+    req_rx: &Receiver<SanitizerRequest>,
+    cancel_rx: &Receiver<()>,
+    lost_rx: &Receiver<String>,
+) -> LeaderLoopEvent {
+    crossbeam_channel::select! {
+        recv(req_rx) -> msg => match msg {
+            Ok(request) => LeaderLoopEvent::Request(request),
+            Err(_) => LeaderLoopEvent::Closed,
+        },
+        recv(cancel_rx) -> _ => LeaderLoopEvent::Cancelled,
+        recv(lost_rx) -> msg => {
+            LeaderLoopEvent::PeerLost(msg.unwrap_or_else(|_| "peer disconnected".to_owned()))
+        }
+    }
+}
+
 fn connect_leader_peers(
     spec: &mut SanitizerSpec,
     peer_lost: &Arc<Mutex<Option<String>>>,
     leader_diag: &Arc<Mutex<Option<Arc<Leader>>>>,
     cancel: &Arc<CancelSignal>,
 ) -> Result<(Peers, Receiver<String>)> {
-    let (lost_tx, lost_rx) = crossbeam_channel::bounded::<String>(1);
     let timeout = spec.launch.engine_config.worker.join_timeout;
     match &mut spec.role {
-        Role::Alone => Ok((Peers::alone(Arc::clone(cancel)), lost_rx)),
+        // Single-host (`Role::Alone`) has no cross-host peer link; use `never()` rather than a
+        // dropped sender whose closed channel would immediately trip `recv(lost_rx)` in
+        // `run_leader_loop` and trigger poisoned teardown after `GoldenRef` warmup.
+        Role::Alone => Ok((Peers::alone(Arc::clone(cancel)), crossbeam_channel::never())),
         Role::Leader {
             instance,
             members,
             link,
             ..
         } => {
+            let (lost_tx, lost_rx) = crossbeam_channel::bounded::<String>(1);
             let listener: TcpListener = link
                 .take()
                 .context("leader sanitizer link listener already consumed")?;
@@ -570,26 +599,16 @@ fn run_leader_loop(
 
     let cancel_rx = cancel.channel();
     loop {
-        let request = crossbeam_channel::select! {
-            recv(req_rx) -> msg => match msg {
-                Ok(request) => request,
-                Err(_) => {
-                    if let Some(leader) = peers.as_leader() {
-                        let _ = leader.relay(SanitizerRequest::Shutdown);
-                    }
-                    session.teardown(false);
-                    return;
-                }
-            },
-            recv(cancel_rx) -> _ => {
+        let request = match next_leader_event(&req_rx, &cancel_rx, &lost_rx) {
+            LeaderLoopEvent::Request(request) => request,
+            LeaderLoopEvent::Closed | LeaderLoopEvent::Cancelled => {
                 if let Some(leader) = peers.as_leader() {
                     let _ = leader.relay(SanitizerRequest::Shutdown);
                 }
                 session.teardown(false);
                 return;
-            },
-            recv(lost_rx) -> msg => {
-                let reason = msg.unwrap_or_else(|_| "peer disconnected".to_owned());
+            }
+            LeaderLoopEvent::PeerLost(reason) => {
                 tracing::error!(
                     reason,
                     "sanitizer lost a cross-host peer; running poisoned in-process teardown"

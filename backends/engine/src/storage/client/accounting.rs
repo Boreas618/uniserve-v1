@@ -67,7 +67,7 @@ impl DeltaLedger {
             .map_err(|_| platform::Error::InvalidArgument("private delta budget overflow".into()))
     }
 
-    fn committed_bytes(&self) -> u64 {
+    pub(super) fn committed_bytes(&self) -> u64 {
         if self.net_bytes <= 0 {
             0
         } else {
@@ -440,11 +440,14 @@ impl AccountingGuard {
 impl Drop for AccountingGuard {
     fn drop(&mut self) {
         if let Some((guard, backend)) = self.sanitizer.take() {
-            // Flush deferred sanitizer VMM unmaps, detach the isolated scope's accounting hook,
+            // Flush deferred sanitizer VMM unmaps and queued private-accounting releases, detach
+            // the isolated scope's accounting hook, drain any final release queued before detach,
             // and zero `StorageTag::Sanitizer` on the dedicated connection before disconnecting so
             // `StorageServer::DisconnectProc` records zero lost bytes.
             let _ = platform::reclaim::flush();
+            platform::private::flush_releases();
             drop(guard);
+            platform::private::flush_releases();
             backend.clear_reservations();
             return;
         }
@@ -564,12 +567,7 @@ impl SanitizerAccounting {
         ledger.explicit_bytes = 0;
     }
 
-    fn reserve_rpc(
-        &self,
-        device: DeviceId,
-        bytes: u64,
-        limit: u64,
-    ) -> platform::Result<()> {
+    fn reserve_rpc(&self, device: DeviceId, bytes: u64, limit: u64) -> platform::Result<()> {
         match self.client.reserve(
             self.gpu,
             self.total,
