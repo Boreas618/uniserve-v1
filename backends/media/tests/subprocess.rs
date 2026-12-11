@@ -261,3 +261,90 @@ fn subprocess_exits_when_lifeline_write_end_closes() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+struct TempScript(std::path::PathBuf);
+
+impl TempScript {
+    fn new(name: &str, body: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "hlse-media-test-{name}-{}-{}.sh",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        // Materialize and chmod the script in a short-lived child so the multithreaded test
+        // process never holds a writable fd to the executable inode across a sibling's fork(),
+        // which would otherwise race with execve() and return ETXTBSY on Linux.
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                "mk-script",
+            ])
+            .arg(&path)
+            .arg(body)
+            .status()
+            .expect("materialize helper script");
+        assert!(status.success(), "helper script creation failed: {status}");
+        Self(path)
+    }
+}
+
+impl Drop for TempScript {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn transport_error_surfaces_stderr_when_child_exits_before_main_with_status_127() {
+    let script = TempScript::new(
+        "missing-so",
+        "printf 'hlse-media: error while loading shared libraries: libavformat.so.62: cannot open shared object file: No such file or directory\\n' >&2\nexit 127",
+    );
+
+    let mut client = Client::spawn(&script.0).expect("spawn failing helper");
+    let error = client
+        .ping()
+        .expect_err("ping must fail when child aborts before main");
+    let message = error.to_string();
+    assert!(
+        matches!(error, Error::Codec(_)),
+        "expected Error::Codec, got {error:?}"
+    );
+    assert!(
+        message.contains("127"),
+        "expected exit status 127 in error, got {message:?}"
+    );
+    assert!(
+        message.contains("libavformat.so.62: cannot open shared object file"),
+        "expected dynamic linker stderr in error, got {message:?}"
+    );
+}
+
+#[test]
+fn transport_error_waits_for_exiting_child_and_captures_stderr_on_eof() {
+    let script = TempScript::new(
+        "delayed-stderr",
+        "printf 'fatal codec initialization error\\n' >&2\nexit 42",
+    );
+
+    let mut client = Client::spawn(&script.0).expect("spawn exiting helper");
+    let error = client
+        .ping()
+        .expect_err("ping must fail when child exits on startup");
+    let message = error.to_string();
+    assert!(
+        matches!(error, Error::Codec(_)),
+        "expected Error::Codec, got {error:?}"
+    );
+    assert!(
+        message.contains("42"),
+        "expected exit status 42 in error, got {message:?}"
+    );
+    assert!(
+        message.contains("fatal codec initialization error"),
+        "expected child stderr in error, got {message:?}"
+    );
+}
