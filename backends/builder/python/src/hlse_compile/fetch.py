@@ -61,7 +61,6 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
-import contextlib
 import dataclasses
 import fcntl
 import functools
@@ -609,7 +608,7 @@ def _transfer(http: urllib3.PoolManager, url: str, destination: Path) -> None:
         next_report = total + _PROGRESS_STEP_BYTES
         with destination.open(mode) as stream:
             while True:
-                chunk = response.read(256 * 1024)
+                chunk = response.read(64 * 1024)
                 if not chunk:
                     break
                 stream.write(chunk)
@@ -645,11 +644,13 @@ def _place(
     """Writes one cached file through ``write``, verified before it is visible.
 
     The in-progress file is named deterministically by its expected content
-    digest (``.<digest>.part``) under an advisory file lock (``.<digest>.lock``)
-    so interrupted downloads resume across process restarts instead of starting
-    over in random temporary files, while concurrent processes never corrupt
-    the same partial file. The partial file is removed after atomic placement
-    or on digest mismatch, and preserved on transient interruption for resume.
+    digest (``.<digest>.part``) under a persistent advisory file lock
+    (``.<digest>.lock``) so interrupted downloads resume across process restarts
+    instead of starting over in random temporary files, while concurrent writers
+    targeting the same digest always serialize on the same lock inode and never
+    corrupt the shared partial file. The partial file is removed after atomic
+    placement or on digest mismatch, and preserved on transient interruption for
+    resume; the lock file is kept in place (never unlinked while active).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     staged = _part_path(path, digest)
@@ -672,8 +673,6 @@ def _place(
                 os.close(dir_fd)
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
-    with contextlib.suppress(OSError):
-        lock_file.unlink(missing_ok=True)
 
 
 def manifest(source: Pin, cache: Path, offline: bool = False) -> dict[str, str]:

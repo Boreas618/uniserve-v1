@@ -484,9 +484,12 @@ impl Checkpoint {
     }
 
     /// Content-and-metadata fingerprint of this checkpoint, covering every visible file in its
-    /// root, pipeline stages, component directories, and attached adapter directory, every open
-    /// shard's [`FileIdentity`], and every recorded file read via [`Checkpoint::sidecar`] or
-    /// [`Checkpoint::record_file_read`].
+    /// root, pipeline stages, component directories, and attached adapter directory, plus every
+    /// open shard's [`FileIdentity`].
+    ///
+    /// The digest is a pure deterministic function of on-disk state and does not depend on in-memory
+    /// read history (`sidecar` / `record_file_read`); every recorded read path is still stat-checked
+    /// so a deleted or unreadable file fails loudly instead of being silently omitted.
     ///
     /// # Errors
     ///
@@ -640,10 +643,12 @@ impl Checkpoint {
             .iter()
             .cloned()
             .collect();
+        // Verify every previously read file remains readable on disk without folding in-memory read
+        // history into the digest stream: all visible files under root, stages, directories, and
+        // adapters are already covered deterministically above, so read-only queries (`sidecar`,
+        // `record_file_read`) must keep `fingerprint()` strictly idempotent.
         for path in recorded {
-            let identity = FileIdentity::of(&path)?;
-            feed_str(&mut hasher, b"read:", &path.to_string_lossy());
-            feed_str(&mut hasher, b"id:", identity.as_str());
+            let _ = FileIdentity::of(&path)?;
         }
         Ok(hasher.finalize().into())
     }
@@ -1459,9 +1464,35 @@ mod tests {
             "adapter contract edit must invalidate fingerprint"
         );
 
-        // Deleting a recorded read file fails fingerprint instead of silently omitting it.
+        // Read-only queries (`sidecar`, `record_file_read`) and reopening via `fresh()` must leave
+        // `fingerprint()` strictly idempotent so shape/load caches hit on subsequent probes.
         let sidecar = checkpoint.sidecar("hf_quant_config.json").unwrap();
         assert!(sidecar.is_some());
+        let fp_after_sidecar = checkpoint.fingerprint().expect("fp after sidecar");
+        assert_eq!(
+            fp_after_sidecar, fp4,
+            "sidecar() must not mutate Checkpoint::fingerprint()"
+        );
+        checkpoint.record_file_read(root.path().join("tokenizer.json"));
+        let fp_after_record = checkpoint.fingerprint().expect("fp after record_file_read");
+        assert_eq!(
+            fp_after_record, fp4,
+            "record_file_read() must not mutate Checkpoint::fingerprint()"
+        );
+        let fresh = Checkpoint::open(root.path())
+            .expect("reopen")
+            .attach(
+                Adapter::open(&Source::Local(adapter_dir.path().to_path_buf()), &format)
+                    .expect("reopen adapter"),
+            )
+            .expect("reattach");
+        assert_eq!(
+            fresh.fingerprint().expect("fresh fp"),
+            fp4,
+            "freshly opened checkpoint must produce the same fingerprint"
+        );
+
+        // Deleting a recorded read file fails fingerprint instead of silently omitting it.
         std::fs::remove_file(root.path().join("hf_quant_config.json")).unwrap();
         assert!(
             checkpoint.fingerprint().is_err(),

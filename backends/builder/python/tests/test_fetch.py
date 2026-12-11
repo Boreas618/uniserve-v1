@@ -360,3 +360,56 @@ def test_place_uses_digest_named_part_file_and_resumes_across_restarts(
         )
     assert not bad_part.exists()
     assert not bad_target.exists()
+
+
+def test_place_keeps_lock_inode_and_serializes_concurrent_same_digest_targets(
+    tmp_path,
+):
+    """Concurrent same-digest writers serialize on one persistent lock inode."""
+    import concurrent.futures
+    import threading
+    import time
+
+    body = b"shared-content-block-" * 4096
+    digest = hashlib.sha256(body).hexdigest()
+    out_dir = tmp_path / "shared"
+    lock_path = out_dir / f".{digest}.lock"
+    active_lock = threading.Lock()
+    active_writers = 0
+    max_concurrent = 0
+    observed_inodes: set[int] = set()
+
+    def place_one(index: int) -> None:
+        nonlocal active_writers, max_concurrent
+        target = out_dir / f"file_{index}.bin"
+
+        def slow_write(staged):
+            nonlocal active_writers, max_concurrent
+            with active_lock:
+                active_writers += 1
+                max_concurrent = max(max_concurrent, active_writers)
+                observed_inodes.add(lock_path.stat().st_ino)
+            try:
+                # Split the write so any flock bypass overlaps immediately.
+                mid = len(body) // 2
+                staged.write_bytes(body[:mid])
+                time.sleep(0.005)
+                with staged.open("ab") as stream:
+                    stream.write(body[mid:])
+            finally:
+                with active_lock:
+                    active_writers -= 1
+
+        fetch._place(target, slow_write, digest, f"worker-{index}")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(place_one, i) for i in range(16)]
+        for future in futures:
+            future.result()
+
+    assert max_concurrent == 1, f"flock did not serialize: {max_concurrent}"
+    assert len(observed_inodes) == 1, f"lock inode churned: {observed_inodes}"
+    assert lock_path.is_file()
+    assert not (out_dir / f".{digest}.part").exists()
+    for i in range(16):
+        assert (out_dir / f"file_{i}.bin").read_bytes() == body
