@@ -699,3 +699,57 @@ async fn multi_host_peer_loss_wakes_replica_watch_and_terminates_both_hosts() {
         "both scheduler host and peer host engines must be terminated"
     );
 }
+
+/// Regression for `#2208` Defect 7: once `Replica::shutdown()` closes `hold` permanently, racing
+/// `relaunch_lost()` or `set_target(HoldTarget::Holding)` calls can never revert `HoldTarget::Closed`
+/// back to `HoldTarget::Holding`, and blocked submission waiters wake immediately with `Unavailable`.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_hold_closure_is_monotonically_irreversible_against_relaunch_lost() {
+    use crate::engine::client::EngineClient;
+    use crate::engine::hold::{HoldState, HoldTarget};
+
+    let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
+    let reader = service::Connection::new(daemon).unwrap();
+    let writer = reader.writer().unwrap();
+    let client = Arc::new(
+        EngineClient::new(
+            reader,
+            writer,
+            1,
+            crate::test_support::engine_info(),
+            EngineState::Serving,
+            Box::new(|_| {}),
+            crate::test_support::unsupervised(1),
+        )
+        .unwrap(),
+    );
+    let engine = leader_over("shutdown-monotonic-model".into(), vec![Arc::clone(&client)]);
+    let replica = Arc::clone(&engine.replicas()[0]);
+    drop(link);
+
+    // Shutdown permanently closes the hold.
+    engine.shutdown().await.expect("shutdown completes");
+    assert!(matches!(replica.hold.state(), HoldState::Closed(_)));
+
+    // Racing `relaunch_lost()` and direct `set_target(Holding)` must be strict no-ops.
+    replica.relaunch_lost();
+    replica.hold.set_target(HoldTarget::Holding);
+    tokio::task::yield_now().await;
+
+    assert!(
+        matches!(replica.hold.state(), HoldState::Closed(_)),
+        "shutdown hold closure must remain monotonically Closed, got {:?}",
+        replica.hold.state()
+    );
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        replica.hold_ready_for_test(),
+    )
+    .await
+    .expect("waiter must wake immediately after shutdown")
+    .expect_err("waiter must fail with Unavailable");
+    assert!(matches!(
+        err,
+        crate::engine::client::SubmitError::Unavailable(_)
+    ));
+}

@@ -279,6 +279,9 @@ pub struct EngineInfo {
     /// interval each report covers, which the readers of the reports (the
     /// metrics, an epoch's observer and trial) take as the reports' cadence.
     pub stats_period: std::time::Duration,
+    /// Protocol-owned host response templates exported by the engine's registered
+    /// `Handler::declare()` packages (`None` when the engine did not report them).
+    pub host_responses: Option<std::sync::Arc<hlse::handler::HostResponses>>,
 }
 
 /// Why an engine's report of what it serves is refused: it leaves out a part
@@ -294,6 +297,9 @@ pub enum InfoError {
     /// A page seed is not a 32-byte key.
     #[error("the engine stated a page seed of {0} bytes, not 32")]
     Seed(usize),
+    /// The encoded `host_responses` JSON could not be decoded.
+    #[error("the engine stated malformed host_responses: {0}")]
+    HostResponses(String),
 }
 
 impl TryFrom<wire::EngineInfo> for EngineInfo {
@@ -307,6 +313,14 @@ impl TryFrom<wire::EngineInfo> for EngineInfo {
                 <[u8; 32]>::try_from(seed.as_slice()).map_err(|_| InfoError::Seed(seed.len()))
             })
             .collect::<Result<_, _>>()?;
+        let host_responses = if info.host_responses.is_empty() {
+            None
+        } else {
+            Some(std::sync::Arc::new(
+                serde_json::from_slice(&info.host_responses)
+                    .map_err(|error| InfoError::HostResponses(error.to_string()))?,
+            ))
+        };
         Ok(Self {
             limits: info
                 .limits
@@ -317,6 +331,7 @@ impl TryFrom<wire::EngineInfo> for EngineInfo {
             capacity: info.capacity.ok_or(InfoError::Capacity)?,
             prefix_seeds,
             stats_period: std::time::Duration::from_millis(u64::from(info.stats_period_ms)),
+            host_responses,
         })
     }
 }

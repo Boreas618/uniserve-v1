@@ -209,15 +209,14 @@ impl LeaderService {
         // not: a later floor only waits longer, and a member whose connection failed is lost by
         // the next image.
         let stated = super::super::lease::monotonic_ns();
-        let deadline_ms =
-            u64::try_from(super::super::lease::EXEC_DEADLINE.as_millis()).unwrap_or(u64::MAX);
         let mut member_snaps = Vec::with_capacity(members.len());
         for mut member in members {
-            member.held = member
-                .held
-                .max(super::super::lease::exec_floor(stated, member.lease));
+            let config = super::super::lease::LeaseConfig::from_term(member.lease);
+            member.held = member.held.max(config.exec_floor(stated));
             let statement = ToMember {
-                kind: Some(to_member::Kind::LeaderExec(LeaderExec { deadline_ms })),
+                kind: Some(to_member::Kind::LeaderExec(LeaderExec {
+                    deadline_ms: config.exec_hold_ms(),
+                })),
             };
             if let Err(error) = member.connection.deliver(&statement) {
                 tracing::warn!(

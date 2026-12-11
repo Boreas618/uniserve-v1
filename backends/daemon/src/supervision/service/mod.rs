@@ -54,6 +54,8 @@ use proto::process::{
 use service::{Checkpointable as _, Connection, FdTable, Listener, ListenerSnapshot, Waker};
 
 use crate::supervision::claims::{self, ClaimHolder};
+pub(crate) use renewal::LeaseRenewer;
+
 use crate::supervision::lease::Lease;
 use crate::supervision::supervisor::{
     Asker, LiveProcess, PreviousImage, Reaped, SpawnOutcome, Supervisor, SupervisorSnapshot,
@@ -533,7 +535,7 @@ pub(crate) struct Membership {
     /// nanoseconds): its lease's expiry runs from here once it is lost.
     pub(crate) heard: u64,
     /// The leader's floor for the member's expiry from the last exec it stated to it
-    /// ([`super::lease::exec_floor`], `CLOCK_MONOTONIC` in nanoseconds), 0 for none: the member
+    /// ([`super::lease::LeaseConfig::exec_floor`], `CLOCK_MONOTONIC` in nanoseconds), 0 for none: the member
     /// holds its lease through that exec, so its launches count as ended no earlier.
     pub(crate) held: u64,
     /// Switchover outcome reported in the member's `Join` hello (`(revision, taken, refused)`),
@@ -1121,9 +1123,22 @@ pub(crate) struct MemberCheckpointError {
 }
 
 impl MemberState {
-    /// Storage Server protocol version agreed on the node's active claim, if claimed.
-    pub(crate) fn storage_version(&self) -> Option<u32> {
-        self.local.claims.version()
+    /// Splits this member state so an independent [`LeaseRenewer`] thread owns `(leader, lease)`
+    /// and beats heartbeats continuously across blocking restart, proposal, storage switchover,
+    /// and checkpoint preparation phases. Reassemble with [`Self::from_parts`] once renewal stops.
+    pub(crate) fn into_renewing(self) -> (Local, u32, LeaseRenewer) {
+        let renewer = LeaseRenewer::start(self.leader, self.lease);
+        (self.local, self.version, renewer)
+    }
+
+    /// Reassembles a [`MemberState`] after stopping an independent [`LeaseRenewer`].
+    pub(crate) fn from_parts(local: Local, leader: Connection, version: u32, lease: Lease) -> Self {
+        Self {
+            local,
+            leader,
+            version,
+            lease,
+        }
     }
 
     /// Runs `work`, such as reading the image an exec runs next, on a thread of its own while
@@ -1196,6 +1211,10 @@ impl MemberState {
 
     /// Restores a live [`MemberState`] from a checkpointed [`ServiceSnapshot::Member`] and `fds`,
     /// with `storage`, the storage server switched over before the boundary.
+    ///
+    /// Restores the leader connection first and starts an independent [`LeaseRenewer`] thread
+    /// immediately so heartbeats resume while `Local::restore_from` restores local claims and
+    /// supervised processes.
     pub(crate) fn restore(
         host: String,
         snap: ServiceSnapshot,
@@ -1212,7 +1231,11 @@ impl MemberState {
                 local,
             } => {
                 let leader = Connection::restore(leader, fds, &())?;
-                let local = Local::restore_from(host, *local, fds, storage, previous, window)?;
+                let renewer = LeaseRenewer::start(leader, lease);
+                let restored_local =
+                    Local::restore_from(host, *local, fds, storage, previous, window);
+                let (leader, lease) = renewer.stop();
+                let local = restored_local?;
                 Ok(Self {
                     local,
                     leader,

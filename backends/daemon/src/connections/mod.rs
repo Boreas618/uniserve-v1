@@ -295,6 +295,10 @@ pub(crate) struct ConnectionManager {
     /// The engine generation the machine states alive, `None` while it states no engine alive:
     /// what a response formatted by an engine waits on before it is written under it.
     engine: watch::Sender<Option<EngineGen>>,
+    /// Protocol-owned wire framing and templates exported by registered `Handler::declare()`
+    /// packages (defaults to [`hlse::handler::HostResponses::default`] until a serving engine
+    /// reports its compiled declarations).
+    host_responses: arc_swap::ArcSwap<hlse::handler::HostResponses>,
 }
 
 /// A take of one connection from a listener's backlog that the machine granted (its [`Grant`]):
@@ -444,23 +448,6 @@ fn refusal(outputs: &[Output]) -> Option<&ConnectionFault> {
     })
 }
 
-fn payload_too_large_response(max_bytes: usize) -> Vec<u8> {
-    let body = serde_json::json!({
-        "error": {
-            "message": format!("Request exceeds maximum buffer size of {max_bytes} bytes"),
-            "type": "invalid_request_error",
-            "param": serde_json::Value::Null,
-            "code": "payload_too_large",
-        }
-    })
-    .to_string();
-    format!(
-        "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
-        body.len(),
-    )
-    .into_bytes()
-}
-
 impl ConnectionManager {
     /// Creates a new connection manager with an empty [`Connections`] state machine, whose
     /// connections keep their bytes unread until a consumer is set ([`Self::set_consumer`]).
@@ -479,6 +466,7 @@ impl ConnectionManager {
             intake: watch::Sender::new((true, 0)),
             accept_gate: Arc::new(tokio::sync::RwLock::new(())),
             engine: watch::Sender::new(engine),
+            host_responses: arc_swap::ArcSwap::from_pointee(hlse::handler::HostResponses::default()),
         })
     }
 
@@ -537,6 +525,7 @@ impl ConnectionManager {
             intake: watch::Sender::new(intake),
             accept_gate: Arc::new(tokio::sync::RwLock::new(())),
             engine: watch::Sender::new(engine),
+            host_responses: arc_swap::ArcSwap::from_pointee(hlse::handler::HostResponses::default()),
         });
 
         {
@@ -567,6 +556,20 @@ impl ConnectionManager {
     pub(crate) fn set_max_buffer_bytes(&self, max_buffer_bytes: usize) {
         self.max_buffer_bytes
             .store(max_buffer_bytes, Ordering::Relaxed);
+    }
+
+    /// Current protocol-owned host-response wire templates.
+    pub(crate) fn host_responses(&self) -> Arc<hlse::handler::HostResponses> {
+        self.host_responses.load_full()
+    }
+
+    /// Updates protocol-owned host-response wire templates reported by a serving engine's
+    /// registered `Handler::declare()` packages.
+    pub(crate) fn set_host_responses(&self, responses: Arc<hlse::handler::HostResponses>) {
+        let current = self.host_responses.load();
+        if !Arc::ptr_eq(&current, &responses) && **current != *responses {
+            self.host_responses.store(responses);
+        }
     }
 
     /// Sets `consumer` to handle every connection's bytes from the machine's next engine
@@ -1376,7 +1379,7 @@ impl ConnectionManager {
                     let _ = state.step(Input::Respond {
                         connection: id,
                         generation,
-                        bytes: payload_too_large_response(max_buf),
+                        bytes: self.host_responses.load().format_payload_too_large(max_buf),
                     });
                 }
                 let _ = state.step(Input::Close { connection: id });

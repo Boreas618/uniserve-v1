@@ -100,6 +100,242 @@ pub(crate) struct ReplicaStatus {
     pub(crate) standby: Vec<u64>,
 }
 
+/// Deployment and per-worker-group `mem_fraction_static` limits enforced on a serving engine.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FractionLimits {
+    pub(crate) deployment: f64,
+    pub(crate) groups: BTreeMap<String, f64>,
+}
+
+impl FractionLimits {
+    fn from_engine(engine: &proto::config::EngineConfig) -> Self {
+        let groups = engine
+            .parallel
+            .worker_groups
+            .iter()
+            .filter_map(|group| Some((group.id.0.clone(), group.mem_fraction_static?)))
+            .collect();
+        Self {
+            deployment: engine.mem_fraction_static,
+            groups,
+        }
+    }
+
+    fn raised_for(&self, target: &proto::config::EngineConfig) -> Option<Self> {
+        let raised_dep = self.deployment.max(target.mem_fraction_static.min(1.0));
+        let mut raised_groups = self.groups.clone();
+        let mut any_raised = raised_dep > self.deployment;
+        for (group_id, frac) in &mut raised_groups {
+            let target_group_frac = target
+                .parallel
+                .worker_groups
+                .iter()
+                .find(|g| g.id.0 == *group_id)
+                .and_then(|g| g.mem_fraction_static)
+                .unwrap_or(target.mem_fraction_static)
+                .min(1.0);
+            if target_group_frac > *frac {
+                *frac = target_group_frac;
+                any_raised = true;
+            }
+        }
+        any_raised.then_some(Self {
+            deployment: raised_dep,
+            groups: raised_groups,
+        })
+    }
+}
+
+/// Active temporary GPU memory fraction boost bound to one specific serving [`EngineClient`].
+struct ActiveFractionBoost {
+    token: u64,
+    client: std::sync::Weak<EngineClient>,
+    baseline: FractionLimits,
+    /// True once the owning [`FractionBoostGuard`] ended with a failed `LowerFractions` restore
+    /// on a still-living engine; allows explicit reconciliation or reuse of the authoritative
+    /// `baseline` on the next epoch update while still rejecting concurrent active guards.
+    restore_failed: bool,
+}
+
+/// Single authoritative ledger on [`Replica`] recording any temporarily borrowed GPU memory
+/// fraction ceiling boost for an in-flight epoch update.
+#[derive(Default)]
+struct FractionLedger {
+    active: Option<ActiveFractionBoost>,
+    next_token: u64,
+}
+
+impl FractionLedger {
+    /// Retires any recorded boost whose boosted [`EngineClient`] is dead, dropped, or no longer
+    /// the replica's current serving client.
+    fn retire_if_stale(&mut self, current: Option<&Arc<EngineClient>>) {
+        let still_live = self.active.as_ref().is_some_and(|entry| {
+            entry.client.upgrade().is_some_and(|boosted| {
+                boosted.is_alive() && current.is_some_and(|curr| Arc::ptr_eq(curr, &boosted))
+            })
+        });
+        if !still_live {
+            self.active = None;
+        }
+    }
+}
+
+/// RAII guard for one serving replica's temporarily raised GPU memory fraction ceiling.
+///
+/// Automatically restores the baseline limits on drop if the guard is neither committed
+/// ([`Self::commit`]) nor explicitly restored ([`Self::restore`]).
+pub(crate) struct FractionBoostGuard {
+    replica: Arc<Replica>,
+    client: Arc<EngineClient>,
+    token: u64,
+    baseline: FractionLimits,
+    runtime: Option<tokio::runtime::Handle>,
+    active: bool,
+}
+
+impl FractionBoostGuard {
+    /// The replica whose fraction ceiling this guard borrowed.
+    pub(crate) fn replica(&self) -> &Arc<Replica> {
+        &self.replica
+    }
+
+    /// Commits the epoch transition so this guard releases its ledger reservation without lowering
+    /// the retired or upgraded engine.
+    pub(crate) fn commit(mut self) {
+        self.active = false;
+        self.replica.clear_fraction_boost(self.token);
+    }
+
+    /// Explicitly restores the serving engine's baseline GPU memory fraction ceiling.
+    ///
+    /// Keeps the ledger entry intact and returns `Err` if `EngineOp::LowerFractions` fails on a
+    /// live serving engine so daemon ledger state never silently diverges from the engine.
+    pub(crate) async fn restore(mut self) -> Result<(), String> {
+        self.active = false;
+        self.replica
+            .restore_fraction_boost(self.token, &self.client, &self.baseline)
+            .await
+    }
+}
+
+impl Drop for FractionBoostGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let replica = Arc::clone(&self.replica);
+        let client = Arc::clone(&self.client);
+        let token = self.token;
+        let baseline = self.baseline.clone();
+        warn!(
+            replica = replica.ordinal(),
+            "temporary GPU fraction boost guard dropped without commit or restore; restoring \
+             baseline limits automatically"
+        );
+        if let Some(runtime) = &self.runtime {
+            runtime.spawn(async move {
+                if let Err(error) = replica
+                    .restore_fraction_boost(token, &client, &baseline)
+                    .await
+                {
+                    tracing::error!(
+                        replica = replica.ordinal(),
+                        %error,
+                        "automatic RAII restore of temporary GPU fraction boost failed"
+                    );
+                }
+            });
+        } else {
+            replica.mark_fraction_restore_failed(token);
+            tracing::error!(
+                replica = replica.ordinal(),
+                "no Tokio runtime handle available to restore dropped GPU fraction boost"
+            );
+        }
+    }
+}
+
+/// Collection of RAII [`FractionBoostGuard`]s held by an in-flight epoch update.
+#[derive(Default)]
+pub(crate) struct FractionBoosts(std::sync::Mutex<Vec<FractionBoostGuard>>);
+
+impl FractionBoosts {
+    pub(crate) fn new() -> Self {
+        Self(std::sync::Mutex::new(Vec::new()))
+    }
+
+    pub(crate) fn push(&self, guard: FractionBoostGuard) {
+        service::lock(&self.0).push(guard);
+    }
+
+    /// Commits all held guards once the target epoch commits.
+    pub(crate) fn commit_all(&self) {
+        let guards = std::mem::take(&mut *service::lock(&self.0));
+        for guard in guards {
+            guard.commit();
+        }
+    }
+
+    /// Restores every boosted replica not in `kept` (committing those in `kept` that stayed on the
+    /// target epoch), returning `(replica_ordinal, error)` for every restore that failed.
+    pub(crate) async fn restore_except(&self, kept: &[Arc<Replica>]) -> Vec<(usize, String)> {
+        let guards = std::mem::take(&mut *service::lock(&self.0));
+        let mut failures = Vec::new();
+        for guard in guards {
+            let ordinal = guard.replica().ordinal();
+            if kept.iter().any(|k| Arc::ptr_eq(k, guard.replica())) {
+                guard.commit();
+            } else if let Err(error) = guard.restore().await {
+                failures.push((ordinal, error));
+            }
+        }
+        failures
+    }
+}
+
+/// RAII guard for an in-progress replica restart transition.
+///
+/// Enters `HoldTarget::Holding` on construction. Unless explicitly completed
+/// ([`Self::complete`]), handed off to failover or deferred rollback ([`Self::disarm`]), or closed
+/// with a specific failure reason ([`Self::close`]), dropping the guard closes `hold` so no
+/// failed, cancelled, or panicked restart can strand callers in `HoldTarget::Holding`.
+struct RestartHoldGuard<'a> {
+    hold: &'a RequestHold,
+    armed: bool,
+}
+
+impl<'a> RestartHoldGuard<'a> {
+    fn hold(hold: &'a RequestHold) -> Self {
+        hold.set_target(HoldTarget::Holding);
+        Self { hold, armed: true }
+    }
+
+    fn complete(mut self, replica: &Replica, client: Arc<EngineClient>) {
+        self.armed = false;
+        replica.install_engine(client);
+    }
+
+    fn close(mut self, reason: String) {
+        self.armed = false;
+        self.hold.set_target(HoldTarget::Closed(reason));
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RestartHoldGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.hold.set_target(HoldTarget::Closed(
+                "the replica restart did not complete".to_owned(),
+            ));
+        }
+    }
+}
+
 /// The target of an epoch update, which its follower joins and routes the deployment to.
 pub(crate) struct EpochTarget {
     /// What starts and joins the replicas' engines.
@@ -120,11 +356,11 @@ pub(crate) struct EpochTarget {
     /// Whether the requests in flight at the switch continue with the state they reached
     /// where the target computes otherwise (`in_flight = keep`).
     pub(crate) keep: bool,
-    /// Serving replicas whose GPU memory fraction limit was raised ahead of the epoch switch so
-    /// the target epoch can reserve under its higher `mem_fraction_static` without violating the
-    /// quota bound (`QuotaBound`); restored if the epoch update rolls back or ends before
-    /// committing.
-    pub(crate) raised_fractions: Vec<(usize, f64, std::collections::BTreeMap<String, f64>)>,
+    /// RAII guards for serving replicas whose GPU memory fraction limit was raised ahead of the
+    /// epoch switch so the target epoch can reserve under its higher `mem_fraction_static` without
+    /// violating `QuotaBound`; committed on switch commit or restored automatically on rollback,
+    /// abandonment, or drop.
+    pub(crate) fraction_boosts: FractionBoosts,
 }
 
 /// One independent replica: the engine its requests go to, the arguments
@@ -184,6 +420,11 @@ pub(crate) struct Replica {
     sampled_traffic: AtomicBool,
     /// Host-RAM write-ahead log shared across the leader daemon's replicas.
     pub(super) wal: Arc<Wal>,
+    /// Host-RAM replay ring buffer shared across the leader daemon's replicas.
+    replay_buffer: Arc<ReplayBuffer>,
+    /// Single authoritative ledger of any active temporary GPU memory fraction boost on this
+    /// replica.
+    fraction_ledger: std::sync::Mutex<FractionLedger>,
     /// Automatic GPU failover notification sender attached by [`super::replicas::Replicas`].
     failover: std::sync::Mutex<
         Option<tokio::sync::mpsc::UnboundedSender<super::failover::FailoverRequest>>,
@@ -284,7 +525,7 @@ impl Replica {
             )
             .with_wal_and_replay(
                 Arc::clone(&wal),
-                replay_buffer,
+                Arc::clone(&replay_buffer),
                 u32::try_from(ordinal).unwrap_or(u32::MAX),
                 options.engine.kv_cache.block_tokens(),
                 options.engine.kv_cache.checkpoint_interval.get(),
@@ -307,6 +548,8 @@ impl Replica {
             stopping: AtomicBool::new(false),
             sampled_traffic: AtomicBool::new(false),
             wal,
+            replay_buffer,
+            fraction_ledger: std::sync::Mutex::new(FractionLedger::default()),
             failover: std::sync::Mutex::new(None),
             routes,
         });
@@ -401,6 +644,7 @@ impl Replica {
             }
             self.install_engine(client);
         }
+        self.retire_stale_fraction_boost();
     }
 
     /// Releases this replica from an epoch update and restarts standby monitoring if requested.
@@ -438,9 +682,249 @@ impl Replica {
         args: Option<proto::config::EngineArgs>,
         config: Config,
     ) {
+        let sanitizer_enabled = config.diagnostics.sanitizer.enabled;
         let mut serving = service::lock(&self.serving);
         serving.0 = args;
         serving.1 = config;
+        drop(serving);
+        self.replay_buffer.set_recording(sanitizer_enabled);
+        self.retire_stale_fraction_boost();
+    }
+
+    /// Retires any stale temporary GPU fraction boost whose engine died or was replaced.
+    fn retire_stale_fraction_boost(&self) {
+        let current = self.client();
+        service::lock(&self.fraction_ledger).retire_if_stale(current.as_ref());
+    }
+
+    /// Reconciles any un-restored temporary GPU memory fraction boost on this replica: retires the
+    /// ledger entry immediately if the boosted engine died or was replaced, or retries
+    /// `EngineOp::LowerFractions` with the authoritative original baseline if the same engine
+    /// still serves.
+    pub(crate) async fn reconcile_fraction_boost(&self) -> Result<(), String> {
+        let pending = {
+            let current = self.client();
+            let mut ledger = service::lock(&self.fraction_ledger);
+            ledger.retire_if_stale(current.as_ref());
+            ledger.active.as_ref().and_then(|entry| {
+                let client = entry.client.upgrade()?;
+                Some((entry.token, client, entry.baseline.clone()))
+            })
+        };
+        let Some((token, client, baseline)) = pending else {
+            return Ok(());
+        };
+        self.restore_fraction_boost(token, &client, &baseline).await
+    }
+
+    /// Temporarily raises this replica's stated GPU memory fraction ceiling to cover `target`,
+    /// recording the baseline in [`Self::fraction_ledger`] and returning an RAII
+    /// [`FractionBoostGuard`] that restores automatically on drop unless committed or restored.
+    ///
+    /// Automatically retires stale ledger entries from dead or replaced engines. If an earlier
+    /// restore failed transiently on the same still-living engine, reconciles or reuses that
+    /// entry's authoritative original baseline instead of permanently locking the replica.
+    pub(crate) async fn borrow_fraction_boost(
+        self: &Arc<Self>,
+        target: &proto::config::EngineConfig,
+    ) -> anyhow::Result<Option<FractionBoostGuard>> {
+        let (Some(client), Some(served)) = (self.client(), self.served()) else {
+            self.retire_stale_fraction_boost();
+            return Ok(None);
+        };
+        let served_baseline = FractionLimits::from_engine(&served.engine_config);
+
+        enum BorrowPlan {
+            None,
+            ReconcileOnly,
+            Raise {
+                token: u64,
+                baseline: FractionLimits,
+                raised: FractionLimits,
+                reused_failed: bool,
+            },
+        }
+
+        let plan = {
+            let mut ledger = service::lock(&self.fraction_ledger);
+            ledger.retire_if_stale(Some(&client));
+            if let Some(existing) = ledger.active.as_ref() {
+                if !existing.restore_failed {
+                    anyhow::bail!(
+                        "replica {} already holds an active temporary GPU fraction boost",
+                        self.ordinal
+                    );
+                }
+                let baseline = existing.baseline.clone();
+                if let Some(raised) = baseline.raised_for(target) {
+                    ledger.next_token = ledger.next_token.wrapping_add(1).max(1);
+                    let token = ledger.next_token;
+                    ledger.active = Some(ActiveFractionBoost {
+                        token,
+                        client: Arc::downgrade(&client),
+                        baseline: baseline.clone(),
+                        restore_failed: false,
+                    });
+                    BorrowPlan::Raise {
+                        token,
+                        baseline,
+                        raised,
+                        reused_failed: true,
+                    }
+                } else {
+                    BorrowPlan::ReconcileOnly
+                }
+            } else if let Some(raised) = served_baseline.raised_for(target) {
+                ledger.next_token = ledger.next_token.wrapping_add(1).max(1);
+                let token = ledger.next_token;
+                ledger.active = Some(ActiveFractionBoost {
+                    token,
+                    client: Arc::downgrade(&client),
+                    baseline: served_baseline.clone(),
+                    restore_failed: false,
+                });
+                BorrowPlan::Raise {
+                    token,
+                    baseline: served_baseline,
+                    raised,
+                    reused_failed: false,
+                }
+            } else {
+                BorrowPlan::None
+            }
+        };
+
+        match plan {
+            BorrowPlan::None => Ok(None),
+            BorrowPlan::ReconcileOnly => {
+                self.reconcile_fraction_boost().await.map_err(|error| {
+                    anyhow::anyhow!(
+                        "reconciling un-restored temporary GPU fraction boost before epoch start: \
+                         {error}"
+                    )
+                })?;
+                Ok(None)
+            }
+            BorrowPlan::Raise {
+                token,
+                baseline,
+                raised,
+                reused_failed,
+            } => {
+                if let Err(error) = client
+                    .operate(EngineOp::LowerFractions {
+                        deployment: raised.deployment,
+                        groups: raised.groups,
+                    })
+                    .await
+                {
+                    if reused_failed {
+                        // Engine still carries the previous un-restored boost; keep its baseline
+                        // recoverable instead of erasing the ledger entry.
+                        self.mark_fraction_restore_failed(token);
+                    } else {
+                        self.clear_fraction_boost(token);
+                    }
+                    anyhow::bail!(
+                        "raising the serving replica's GPU fraction limit before epoch start: \
+                         {error}"
+                    );
+                }
+                info!(
+                    replica = self.ordinal,
+                    previous = baseline.deployment,
+                    raised = raised.deployment,
+                    "raised serving replica GPU fraction limit to match target epoch"
+                );
+                Ok(Some(FractionBoostGuard {
+                    replica: Arc::clone(self),
+                    client,
+                    token,
+                    baseline,
+                    runtime: tokio::runtime::Handle::try_current().ok(),
+                    active: true,
+                }))
+            }
+        }
+    }
+
+    /// Whether this replica currently has an un-restored temporary GPU memory fraction boost
+    /// recorded for its live serving engine in its single authoritative ledger.
+    #[cfg(test)]
+    pub(crate) fn has_active_fraction_boost(&self) -> bool {
+        let current = self.client();
+        let mut ledger = service::lock(&self.fraction_ledger);
+        ledger.retire_if_stale(current.as_ref());
+        ledger.active.is_some()
+    }
+
+    /// Exposes `RequestHold::ready(None)` for tests verifying that failed restarts wake blocked
+    /// submission waiters promptly instead of stranding them in `HoldTarget::Holding`.
+    #[cfg(test)]
+    pub(crate) async fn hold_ready_for_test(&self) -> Result<(), SubmitError> {
+        self.hold.ready(None).await.map(|_| ())
+    }
+
+    fn clear_fraction_boost(&self, token: u64) {
+        let mut ledger = service::lock(&self.fraction_ledger);
+        if ledger
+            .active
+            .as_ref()
+            .is_some_and(|entry| entry.token == token)
+        {
+            ledger.active = None;
+        }
+    }
+
+    fn mark_fraction_restore_failed(&self, token: u64) {
+        let mut ledger = service::lock(&self.fraction_ledger);
+        if let Some(entry) = ledger.active.as_mut()
+            && entry.token == token
+        {
+            entry.restore_failed = true;
+        }
+    }
+
+    async fn restore_fraction_boost(
+        &self,
+        token: u64,
+        client: &Arc<EngineClient>,
+        baseline: &FractionLimits,
+    ) -> Result<(), String> {
+        // If this replica already moved on to another engine (or the engine died / closed), the
+        // old engine no longer serves here and the ledger entry is retired cleanly.
+        let still_serving = client.is_alive()
+            && self
+                .client()
+                .is_some_and(|current| Arc::ptr_eq(&current, client));
+        if !still_serving {
+            self.clear_fraction_boost(token);
+            return Ok(());
+        }
+        if let Err(error) = client
+            .operate(EngineOp::LowerFractions {
+                deployment: baseline.deployment,
+                groups: baseline.groups.clone(),
+            })
+            .await
+        {
+            self.mark_fraction_restore_failed(token);
+            tracing::error!(
+                replica = self.ordinal,
+                %error,
+                restored = baseline.deployment,
+                "restoring temporarily raised GPU fraction limit failed; ledger retains baseline \
+                 for reconciliation"
+            );
+            return Err(error);
+        }
+        self.clear_fraction_boost(token);
+        info!(
+            replica = self.ordinal,
+            restored = baseline.deployment,
+            "restored serving replica GPU fraction limit after ended epoch update"
+        );
+        Ok(())
     }
 
     /// Zero-based index of this replica in the deployment.
@@ -463,9 +947,12 @@ impl Replica {
         service::lock(&self.serving).1.checkpoint.media.clone()
     }
 
-    /// Replaces the replica's configuration snapshot.
+    /// Replaces the replica's configuration snapshot and keeps the leader's replay-buffer
+    /// recording gate synchronized with `engine.sanitizer.enabled`.
     pub(crate) fn set_config(&self, config: Config) {
+        let sanitizer_enabled = config.diagnostics.sanitizer.enabled;
         service::lock(&self.serving).1 = config;
+        self.replay_buffer.set_recording(sanitizer_enabled);
     }
 
     /// Current served engine arguments, if this daemon launched or adopted the engine.
@@ -672,6 +1159,87 @@ impl Replica {
         self.start_standby();
     }
 
+    /// Core engine launch step shared by every replica restart path (`recover`, `recover_with`,
+    /// `relaunch_lost`, and `watch_engine`).
+    ///
+    /// Returns the launched client paired with its armed [`RestartHoldGuard`] (so the caller must
+    /// either complete the hold transition, hand off to failover/rollback, or close the hold), or
+    /// the launch error paired with the armed guard so failure paths can never strand
+    /// `HoldTarget::Holding`.
+    async fn launch_replacement(
+        self: &Arc<Self>,
+        relaunches: Option<&[(String, u64)]>,
+    ) -> Result<(Arc<EngineClient>, RestartHoldGuard<'_>), (anyhow::Error, RestartHoldGuard<'_>)>
+    {
+        let guard = RestartHoldGuard::hold(&self.hold);
+        let control = match self
+            .control
+            .get()
+            .context("the replica has no engine control")
+        {
+            Ok(control) => Arc::clone(control),
+            Err(error) => return Err((error, guard)),
+        };
+        let args = match service::lock(&self.serving)
+            .0
+            .clone()
+            .context("the replica has no served arguments")
+        {
+            Ok(args) => args,
+            Err(error) => return Err((error, guard)),
+        };
+        let sink = stats_sink(
+            Arc::clone(&self.observer),
+            self.recorder.clone(),
+            self.ordinal,
+        );
+        let numbers: Option<Vec<u64>> =
+            relaunches.map(|relaunches| relaunches.iter().map(|(_, launch)| *launch).collect());
+        // A host whose Storage Server started again with the relaunch (its daemon lost its
+        // processes) knows the epoch only from the relaunch's claim, under which it is private
+        // until it is published again ([`publish_committed`]).
+        let epochs = Arc::clone(&self.epochs);
+        let launched = tokio::task::spawn_blocking(move || {
+            let numbers = numbers
+                .as_deref()
+                .map_or(LaunchNumbers::Auto, LaunchNumbers::Exact);
+            let published = args.clone();
+            let client = control.start(args, numbers, sink)?;
+            publish_committed(&control, &epochs, &published)
+                .context("publishing the relaunched world's epoch")?;
+            Ok::<_, anyhow::Error>(client)
+        })
+        .await;
+        match launched {
+            Ok(Ok(client)) => Ok((Arc::new(client), guard)),
+            Ok(Err(error)) => Err((error, guard)),
+            Err(error) => Err((anyhow::Error::from(error), guard)),
+        }
+    }
+
+    /// Finalizes a launched replacement engine: updates failure-domain records, reloads LoRA
+    /// adapters, releases the [`RestartHoldGuard`] onto `HoldTarget::Engine`, and starts a
+    /// standby.
+    async fn complete_replacement(
+        self: &Arc<Self>,
+        client: &Arc<EngineClient>,
+        relaunches: Option<&[(String, u64)]>,
+        guard: RestartHoldGuard<'_>,
+    ) {
+        if let Some(relaunches) = relaunches
+            && let Some(standbys) = service::lock(&self.standby).1.as_mut()
+        {
+            for (host, launch) in relaunches {
+                standbys.relaunched(host, *launch);
+            }
+        }
+        self.reload_adapters(client).await;
+        guard.complete(self, Arc::clone(client));
+        self.retire_stale_fraction_boost();
+        info!("the relaunched engine serves");
+        self.start_standby();
+    }
+
     /// Restarts the committed epoch while the caller owns its replacement
     /// lock: the engine starts from the arguments this replica keeps, whose
     /// launch file states the epoch's module set.
@@ -679,6 +1247,9 @@ impl Replica {
     /// `relaunches` are the launch numbers the failure domain's rules took for the domain's
     /// engines, each host's in the world's order, at which the world starts and which the rules
     /// are told of once it serves ([`Standbys::relaunched`]); `None` starts it at fresh numbers.
+    ///
+    /// On failure, closes `self.hold` with `HoldTarget::Closed(reason)` so waiting callers wake
+    /// immediately with `SubmitError::Unavailable` rather than stranding in `HoldTarget::Holding`.
     pub(crate) async fn recover(
         self: &Arc<Self>,
         relaunches: Option<Vec<(String, u64)>>,
@@ -687,53 +1258,23 @@ impl Replica {
             !self.stopping.load(Ordering::SeqCst),
             "the daemon is shutting down"
         );
-        let control = Arc::clone(
-            self.control
-                .get()
-                .context("the replica has no engine control")?,
-        );
-        let args = service::lock(&self.serving)
-            .0
-            .clone()
-            .context("the replica has no served arguments")?;
-        self.hold.set_target(HoldTarget::Holding);
-        let sink = stats_sink(
-            Arc::clone(&self.observer),
-            self.recorder.clone(),
-            self.ordinal,
-        );
-        let numbers: Option<Vec<u64>> = relaunches
-            .as_ref()
-            .map(|relaunches| relaunches.iter().map(|(_, launch)| *launch).collect());
-        // A host whose Storage Server started again with the relaunch (its daemon lost its
-        // processes) knows the epoch only from the relaunch's claim, under which it is private
-        // until it is published again ([`publish_committed`]).
-        let epochs = Arc::clone(&self.epochs);
-        let client = Arc::new(
-            tokio::task::spawn_blocking(move || {
-                let numbers = numbers
-                    .as_deref()
-                    .map_or(LaunchNumbers::Auto, LaunchNumbers::Exact);
-                let published = args.clone();
-                let client = control.start(args, numbers, sink)?;
-                publish_committed(&control, &epochs, &published)
-                    .context("publishing the relaunched world's epoch")?;
-                Ok::<_, anyhow::Error>(client)
-            })
-            .await??,
-        );
-        if let Some(relaunches) = &relaunches
-            && let Some(standbys) = service::lock(&self.standby).1.as_mut()
-        {
-            for (host, launch) in relaunches {
-                standbys.relaunched(host, *launch);
+        match self.launch_replacement(relaunches.as_deref()).await {
+            Ok((client, guard)) => {
+                self.complete_replacement(&client, relaunches.as_deref(), guard)
+                    .await;
+                Ok(client)
+            }
+            Err((error, guard)) => {
+                if self.stopping.load(Ordering::SeqCst) {
+                    guard.close("the daemon is shutting down".to_owned());
+                } else {
+                    let reason = format!("the replica's engine did not start again: {error:#}");
+                    tracing::error!(%reason, "no engine serves requests");
+                    guard.close(reason);
+                }
+                Err(error)
             }
         }
-        self.reload_adapters(&client).await;
-        self.install_engine(Arc::clone(&client));
-        info!("the relaunched engine serves");
-        self.start_standby();
-        Ok(client)
     }
 
     /// Starts the standby in the background, if this replica serves and has none.
@@ -1447,7 +1988,8 @@ impl Replica {
         self.end_standby().await;
         let client = self.hold.client();
         self.hold
-            .set_target(HoldTarget::Closed("the daemon is shutting down".to_owned()));
+            .close_permanently("the daemon is shutting down".to_owned());
+        self.retire_stale_fraction_boost();
         let Some(client) = client else {
             return Ok(());
         };
@@ -1460,12 +2002,14 @@ impl Replica {
 
     /// Starts a fresh engine on a closed/lost replica using newly submitted `target` config and
     /// `args`, then re-arms engine supervision so live updates recover a lost replica in place.
-    /// Restores the prior config and served arguments if launch fails.
+    /// Restores the prior config and served arguments — and closes `self.hold` via the unified
+    /// [`Self::recover`] transition — if launch fails.
     pub(crate) async fn recover_with(
         self: &Arc<Self>,
         target: Config,
         args: proto::config::EngineArgs,
     ) -> anyhow::Result<Arc<EngineClient>> {
+        let target_sanitizer = target.diagnostics.sanitizer.enabled;
         let (prev_served, prev_config) = {
             let mut serving = service::lock(&self.serving);
             (
@@ -1473,6 +2017,7 @@ impl Replica {
                 std::mem::replace(&mut serving.1, target),
             )
         };
+        self.replay_buffer.set_recording(target_sanitizer);
         match self.recover(None).await {
             Ok(client) => {
                 self.monitor();
@@ -1562,20 +2107,36 @@ impl Replica {
     /// Starts the engine of a replica whose engine was lost, its end proven, from the arguments
     /// the replica serves, and watches it as any serving engine: one lost after a rollback was
     /// decided ([`EngineHandoff::relaunch`]), or the previous engine a rollback could not start
-    /// again while no target serves the replica. Requests wait in the hold meanwhile, and a
-    /// launch that fails leaves them waiting rather than refused: the replica is not closed.
+    /// again while no target serves the replica. Requests wait in the hold while the start runs;
+    /// if the start fails, [`Self::recover`] closes the hold with the failure reason so waiting
+    /// requests fail promptly instead of hanging indefinitely in `HoldTarget::Holding`.
     pub(crate) fn relaunch_lost(self: &Arc<Self>) {
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
         self.hold.set_target(HoldTarget::Holding);
+        if self.stopping.load(Ordering::SeqCst) {
+            self.hold
+                .close_permanently("the daemon is shutting down".to_owned());
+            return;
+        }
         let replica = Arc::clone(self);
         tokio::spawn(async move {
             let _replacing = replica.replacing.lock().await;
+            if replica.stopping.load(Ordering::SeqCst) {
+                replica
+                    .hold
+                    .close_permanently("the daemon is shutting down".to_owned());
+                return;
+            }
             tracing::info!("the replica's lost engine starts again");
             match replica.recover(None).await {
                 Ok(_) => replica.monitor(),
                 Err(error) => {
-                    let reason =
-                        format!("the replica's lost engine did not start again: {error:#}");
-                    tracing::error!(%reason, "requests wait in the replica's hold");
+                    tracing::error!(
+                        error = format!("{error:#}"),
+                        "the replica's lost engine did not start again; replica hold closed"
+                    );
                 }
             }
         });
@@ -1924,8 +2485,8 @@ impl Replica {
                 None
             };
             tracing::error!(reason = %loss.reason, "the engine was lost; starting another");
-            match self.recover(relaunches).await {
-                Ok(relaunched)
+            match self.launch_replacement(relaunches.as_deref()).await {
+                Ok((relaunched, guard))
                     if self.launches_held.load(Ordering::SeqCst)
                         || self.stopping.load(Ordering::SeqCst) =>
                 {
@@ -1942,6 +2503,7 @@ impl Replica {
                                  provably"
                             );
                         }
+                        guard.close("the daemon is shutting down".to_owned());
                         return;
                     }
                     if let Err(unproven) = ended {
@@ -1950,23 +2512,28 @@ impl Replica {
                              provably, so nothing replaces it: {unproven}"
                         );
                         tracing::error!(%reason, "no engine serves requests");
-                        self.hold.set_target(HoldTarget::Closed(reason));
+                        guard.close(reason);
                         return;
                     }
                     self.defer_relaunch(&loss.reason);
+                    guard.disarm();
                     return;
                 }
-                Ok(relaunched) => {
+                Ok((relaunched, guard)) => {
+                    self.complete_replacement(&relaunched, relaunches.as_deref(), guard)
+                        .await;
                     client = Arc::downgrade(&relaunched);
                 }
-                Err(_) if self.stopping.load(Ordering::SeqCst) => {
+                Err((_, guard)) if self.stopping.load(Ordering::SeqCst) => {
+                    guard.close("the daemon is shutting down".to_owned());
                     return;
                 }
-                Err(error) => {
+                Err((error, guard)) => {
                     // Re-check live NVML health in case the hardware recovery state became
                     // visible during relaunch (`Gpus::claim` refused it).
                     let unusable = self.detect_unusable_gpus().await;
                     if !unusable.is_empty() {
+                        guard.disarm();
                         self.trigger_failover(replacing, &loss.reason, unusable)
                             .await;
                         return;
@@ -1976,7 +2543,7 @@ impl Replica {
                         loss.reason
                     );
                     tracing::error!(%reason, "no engine serves requests");
-                    self.hold.set_target(HoldTarget::Closed(reason));
+                    guard.close(reason);
                     return;
                 }
             }

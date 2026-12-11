@@ -1064,11 +1064,18 @@ pub(crate) fn exec_member(
         identity,
         instance,
         command,
-        mut state,
+        state,
     } = ctx;
-    let failed = |state, command, error| {
+    // Start an independent lease-renewal thread BEFORE spawning the successor, proposing,
+    // switching the Storage Server, or checkpointing the command listener so none of those
+    // unbounded steps can lapse the member's `L / 3` lease window.
+    let (mut local, version, renewer) = state.into_renewing();
+    let failed_renewing = |local, renewer: supervision::LeaseRenewer, command, error| {
+        let (leader, lease) = renewer.stop();
         Err(Box::new(MemberExecFailure {
-            state: Some(state),
+            state: Some(supervision::MemberState::from_parts(
+                local, leader, version, lease,
+            )),
             command,
             error,
         }))
@@ -1085,19 +1092,19 @@ pub(crate) fn exec_member(
             build,
         }) => match Named::of_process() {
             Ok(saved) => Some((fd, saved, build)),
-            Err(error) => return failed(state, command, error),
+            Err(error) => return failed_renewing(local, renewer, command, error),
         },
         None => None,
     };
     let config_printed = match crate::config::printed(&config) {
         Ok(printed) => printed,
-        Err(error) => return failed(state, command, error),
+        Err(error) => return failed_renewing(local, renewer, command, error),
     };
     let node = identity.host.clone();
     let proposal = Proposal::Member(MemberProposal {
         format: FORMATS.newest(),
         versions: proto::ENGINE_INTERFACE,
-        storage: state.storage_version(),
+        storage: local.claims.version(),
         config: config_printed,
         host: node.clone(),
     });
@@ -1107,25 +1114,25 @@ pub(crate) fn exec_member(
     });
     let mut successor = match started {
         Ok(successor) => successor,
-        Err(error) => return failed(state, command, error),
+        Err(error) => return failed_renewing(local, renewer, command, error),
     };
 
-    // The storage server passes itself on while the member's lease goes on: its service loop
-    // has ended for the exec.
-    let told = successor.switch_storage(|channel| state.local.claims.switch_storage(channel));
+    // The storage server passes itself on while the independent renewal thread holds the member's
+    // lease continuously.
+    let told = successor.switch_storage(|channel| local.claims.switch_storage(channel));
     let switched = match told {
-        Ok(Some(told)) => successor.storage_switched(state.beating(move || told.recv())),
+        Ok(Some(told)) => successor.storage_switched(told.recv()),
         Ok(None) => Ok(()),
         Err(error) => Err(error),
     };
     if let Err(error) = switched {
-        return failed(state, command, error);
+        return failed_renewing(local, renewer, command, error);
     }
     // From here on the storage server may serve in the successor: a member that stops before the
     // boundary left takes it back first.
-    let abandon = |successor: Successor, state: &mut supervision::MemberState| {
+    let abandon = |successor: Successor, local: &mut crate::supervision::Local| {
         if let Some(storage) = successor.abandon(&node) {
-            state.local.claims.take_storage_back(storage);
+            local.claims.take_storage_back(storage);
         }
     };
 
@@ -1133,12 +1140,16 @@ pub(crate) fn exec_member(
     let command_snapshot = match command.checkpoint_ref(&mut fds) {
         Ok(snap) => snap,
         Err(error) => {
-            abandon(successor, &mut state);
+            abandon(successor, &mut local);
             let error =
                 anyhow::Error::new(error).context("checkpointing the member command listener");
-            return failed(state, command, error);
+            return failed_renewing(local, renewer, command, error);
         }
     };
+    // Refresh the lease once more before stopping the renewal thread so the checkpointed boundary
+    // enters `cross()` with a fresh full `L / 3` margin.
+    let (leader, lease) = renewer.refresh_and_stop();
+    let state = supervision::MemberState::from_parts(local, leader, version, lease);
     let service = match state.checkpoint(&mut fds) {
         Ok(snap) => snap,
         Err(failure) => {
@@ -1213,7 +1224,11 @@ pub(crate) fn exec_member(
         supervision::VersionWindow::new(),
     );
     match restored {
-        Ok(state) => failed(state, command, error),
+        Ok(state) => Err(Box::new(MemberExecFailure {
+            state: Some(state),
+            command,
+            error,
+        })),
         Err(restore_err) => Err(Box::new(MemberExecFailure {
             state: None,
             command,

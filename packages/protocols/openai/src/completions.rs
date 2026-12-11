@@ -272,6 +272,10 @@ impl Completions {
 }
 
 impl Handler for Completions {
+    fn declare(&self) -> hlse::handler::Declaration {
+        crate::api_declaration()
+    }
+
     fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         accept_http_bytes(bytes, |http| self.accept_http(http))
     }
