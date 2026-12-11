@@ -1106,8 +1106,8 @@ impl Storage {
                     let (slabs, bindings, pending) = reconcile_failed_dual_slots(
                         &mut state.segment_slabs,
                         &mut lock(buffers),
-                        &commit.cleared_src,
-                        &commit.intact_src,
+                        &commit.detached_indices,
+                        &commit.intact_indices,
                     );
                     (commit.result, slabs, bindings, pending)
                 }

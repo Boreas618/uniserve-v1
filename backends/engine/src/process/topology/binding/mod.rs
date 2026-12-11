@@ -111,13 +111,14 @@ use crate::storage::client::{ReclaimGpuInfo, StorageClient, quota_limit};
 use crate::storage::graph_pool::GraphPool;
 use crate::storage::pool::KvStorage;
 use crate::storage::pool::info::CacheTable;
-use crate::storage::reload::{MetaWeights, Reload, paired};
+use crate::storage::reload::{Reload, paired};
 use crate::storage::weights::WeightStore;
 use crate::worker::completion::Status;
 use platform::{DeviceId, Stream};
 use proto::request::wire::{DeviceMemory, WeightLoad};
 use service::lock;
 use storage::runtime::GroupId;
+use weights::MetaWeights;
 use weights::WeightKey;
 
 use crate::runner::Runner;

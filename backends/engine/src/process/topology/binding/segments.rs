@@ -996,12 +996,12 @@ impl WeightBinding {
         groups: &[GroupId],
         region: u8,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
-        use crate::storage::pool::ArenaSubregion;
+        use hlse_core::dual_pool::Subregion;
 
         let selected = self.select_dual_ranks(groups)?;
         self.run_dual_pool_op(selected, |cache, client, gauge| {
             let mut changed = false;
-            for target in [ArenaSubregion::Mutable, ArenaSubregion::Immutable] {
+            for target in [Subregion::Mutable, Subregion::Immutable] {
                 let mapped = run_two_phase_dual_vmm(
                     cache,
                     |guard| {
@@ -1010,9 +1010,8 @@ impl WeightBinding {
                         }
                         let (want_rw, want_ro) = guard.plan_premap_initial_buffers();
                         let want = match target {
-                            ArenaSubregion::Mutable => want_rw,
-                            ArenaSubregion::Immutable => want_ro,
-                            ArenaSubregion::Main => 0,
+                            Subregion::Mutable => want_rw,
+                            Subregion::Immutable => want_ro,
                         };
                         if want == 0 {
                             return Ok(None);
@@ -1083,7 +1082,7 @@ impl WeightBinding {
             let mapped = run_two_phase_dual_vmm(
                 cache,
                 |guard| {
-                    let Some(subregion) = guard.arena_subregion(region) else {
+                    let Some(Some(subregion)) = guard.arena_subregion(region) else {
                         return Ok(None);
                     };
                     if guard.dual_pool_units().is_none() {
@@ -1147,22 +1146,21 @@ impl WeightBinding {
         target_region: u8,
         count: u32,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
-        use crate::storage::pool::{ArenaSubregion, MigrationDirection};
+        use hlse_core::dual_pool::{MigrateDir, Subregion};
 
         let selected = self.select_dual_ranks(groups)?;
         self.run_dual_pool_op(selected, |cache, client, gauge| {
             let direction = {
                 let mut guard = lock(cache);
-                let Some(target) = guard.arena_subregion(target_region) else {
+                let Some(Some(target)) = guard.arena_subregion(target_region) else {
                     return Ok(None);
                 };
                 if guard.dual_pool_units().is_none() {
                     return Ok(None);
                 }
                 let direction = match target {
-                    ArenaSubregion::Immutable => MigrationDirection::RwToRo,
-                    ArenaSubregion::Mutable => MigrationDirection::RoToRw,
-                    ArenaSubregion::Main => return Ok(None),
+                    Subregion::Immutable => MigrateDir::RwToRo,
+                    Subregion::Mutable => MigrateDir::RoToRw,
                 };
                 guard.begin_migrate_segments(direction, count)?;
                 direction

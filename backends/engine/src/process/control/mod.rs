@@ -792,11 +792,7 @@ impl EpochLoop {
             for output in &outputs {
                 select.recv(output);
             }
-            let ready = match deadline {
-                Some(due) => select.select_deadline(due).ok(),
-                None => Some(select.select()),
-            };
-            if let Some(ready) = ready {
+            if let Ok(ready) = select.select_deadline(deadline) {
                 match ready.index() {
                     0 => {
                         // The control thread holds a sender of its own inbox: it never closes.

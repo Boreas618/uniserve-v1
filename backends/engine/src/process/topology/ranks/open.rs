@@ -24,10 +24,9 @@ use crate::runner::{Runner, RunnerId};
 use crate::storage::client::unit_runs;
 use crate::storage::graph_pool::GraphPool;
 use crate::storage::pool::host_pages::HostParts;
-use crate::storage::pool::{
-    CacheRegions, KvStorage, PageTable, Placement, Subregion as ArenaSubregion,
-};
+use crate::storage::pool::{CacheRegions, KvStorage, PageTable, Placement};
 use crate::worker::{Watermark, Worker};
+use hlse_core::dual_pool::Subregion;
 
 /// Opens every rank of `ranks` over the session `layout` opened and `opened` responded, whose
 /// response states each region's segment table (`Opened::segments`), each rank on a thread of its
@@ -406,6 +405,22 @@ fn initial_step_chunks(standing_by: bool, replaces: bool, coexisting: bool) -> O
     (standing_by || replaces || coexisting).then_some(1)
 }
 
+/// Effective arena write-protection mode for [`open_rank`]: only ranks whose session layout
+/// declares a dual `kv_ro` region open a split `[ImmutableArena | GuardPage | MutableArena]`
+/// arena. Ranks that map no session KV region (dedicated expert groups, `region == None`) keep
+/// whole contiguous local planes mapped from VA base 0 rather than synthesizing a single-segment
+/// dual arena whose `ImmutableArena` has `ro_held = 0` (leaving `VA_ARENA_BASE + 0` unmapped).
+fn rank_write_protection(
+    region: Option<&RankRegionSpec<'_>>,
+    configured: proto::config::WriteProtection,
+) -> proto::config::WriteProtection {
+    if region.is_some_and(|(_, ro)| ro.is_some()) {
+        configured
+    } else {
+        proto::config::WriteProtection::Off
+    }
+}
+
 /// Computes initial `held` units for a single-arena (`ro_spec.is_none()`) rank in [`open_rank`].
 fn initial_single_held(
     units: u32,
@@ -627,8 +642,10 @@ fn open_rank(
         None => (None, Segments::new(), None, None, None),
     };
     let created = (created_rw, created_ro);
-    let cache_config =
+    let mut cache_config =
         model_runner.cache_config(Arc::clone(&layout), (units, rank.unit), segments, step);
+    cache_config.write_protection =
+        rank_write_protection(region.as_ref(), cache_config.write_protection);
     let meta_cache = KvStorage::meta(cache_config.clone())?;
 
     let Some(client) = client.clone() else {
@@ -1040,12 +1057,12 @@ pub(crate) fn bind(
             Placing::Here => None,
             Placing::Head(endpoint) => Some(endpoint.to_owned()),
         };
-        let subregions: Vec<(ArenaSubregion, u8)> = match kv_ro {
+        let subregions: Vec<(Option<Subregion>, u8)> = match kv_ro {
             Some(ro_idx) => vec![
-                (ArenaSubregion::Immutable, ro_idx),
-                (ArenaSubregion::Mutable, kv),
+                (Some(Subregion::Immutable), ro_idx),
+                (Some(Subregion::Mutable), kv),
             ],
-            None => vec![(ArenaSubregion::Main, kv)],
+            None => vec![(None, kv)],
         };
         for (subregion, region_idx) in subregions {
             let region = layout.regions[usize::from(region_idx)].name.clone();
@@ -1914,5 +1931,28 @@ mod tests {
         assert_eq!(initial_step_chunks(false, false, true), Some(1));
         assert_eq!(initial_step_chunks(false, true, false), Some(1));
         assert_eq!(initial_step_chunks(true, false, false), Some(1));
+
+        // Dedicated expert ranks (`region == None`) and single-arena regions (`ro == None`) stay
+        // contiguous writable arenas (`WriteProtection::Off`) even when the deployment enables
+        // `WriteProtection::Always`, keeping VA base 0 mapped.
+        let empty = Segments::new();
+        let single_region: RankRegionSpec<'_> = ((16, &empty), None);
+        let dual_region: RankRegionSpec<'_> = ((16, &empty), Some((16, &empty)));
+        assert_eq!(
+            rank_write_protection(None, proto::config::WriteProtection::Always),
+            proto::config::WriteProtection::Off
+        );
+        assert_eq!(
+            rank_write_protection(Some(&single_region), proto::config::WriteProtection::Always),
+            proto::config::WriteProtection::Off
+        );
+        assert_eq!(
+            rank_write_protection(Some(&dual_region), proto::config::WriteProtection::Always),
+            proto::config::WriteProtection::Always
+        );
+        assert_eq!(
+            rank_write_protection(Some(&dual_region), proto::config::WriteProtection::Off),
+            proto::config::WriteProtection::Off
+        );
     }
 }

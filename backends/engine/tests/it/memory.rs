@@ -15,12 +15,13 @@ use std::sync::Arc;
 use engine::storage::client::StorageClient;
 use engine::storage::offload::Scope as Offloaded;
 use engine::storage::pool::{CacheLayout, KvCacheConfig, KvStorage, PendingEntry, segments};
-use engine::storage::reload::{MetaWeights, Reload, paired};
+use engine::storage::reload::{Reload, paired};
 use engine::storage::weights::WeightStore;
 use platform::DeviceId;
 use storage::{Claim, Claimant, Client, Role, Scope};
 use tensor::DeviceLocation;
 use testkit::StorageServer;
+use weights::MetaWeights;
 use weights::{
     Checkpoint, CheckpointLoader, DType, RetainedWeights, Shape, Tensor, WeightKey,
     WeightLoader as _,
@@ -1007,7 +1008,7 @@ fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
             host: vec![None, None],
         })
         .unwrap();
-    assert_eq!(worker1.dual_held_segments(), Some((6, 2)));
+    assert_eq!(worker1.dual_held_segments(), Some((4, 4)));
     assert!(worker1.is_table_dual_protected());
 
     let app = layout.appended().next().unwrap().1;
@@ -1073,11 +1074,11 @@ fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
     drop(client1);
 
     // Respawned worker 2 opens the same scope/epoch: ImmutableArena re-imports zero-copy with all
-    // published data intact; MutableArena allocates 2 fresh zeroed local segments.
+    // published data intact; MutableArena allocates 4 fresh zeroed local segments.
     let client2 =
         StorageClient::connect_rank(&launch(&server, claim, EPOCH, false), GROUP, 0, 2).unwrap();
     let worker2 = KvStorage::open(make_config(), (device, &[], EPOCH), &*client2, &stream).unwrap();
-    assert_eq!(worker2.dual_held_segments(), Some((6, 2)));
+    assert_eq!(worker2.dual_held_segments(), Some((4, 4)));
     let keys2 = worker2.blocks(0).unwrap().field(0, "keys").unwrap().0;
     assert_eq!(
         read_device(&bytes_of(&keys2, kv_dst.offset, kv_bytes), &stream),

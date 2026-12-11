@@ -6,11 +6,10 @@ use std::sync::{Arc, Mutex};
 use hlse_core::dual_pool::{DualPoolInput, DualPoolOutput, Subregion};
 use hlse_core::machine::Machine;
 
-use super::dual::DualShell;
 use super::split::{
     ExtentWait, ReleaseMode, RestoreMode, SegmentTarget, SplitRelease, SplitRestore,
 };
-use super::{Arena, ArenaSubregion, first_unit_of};
+use super::{Arena, first_unit_of};
 use crate::error::{Error, Result};
 use crate::storage::exclusive::CacheSegment;
 
@@ -21,7 +20,7 @@ impl Arena {
     /// thread and outside the cache's lock.
     pub(crate) fn detach_release_subregion(
         &mut self,
-        subregion: ArenaSubregion,
+        subregion: Option<Subregion>,
         first: u32,
         bounded_mapped: u32,
     ) -> Result<Option<SplitRelease>> {
@@ -41,7 +40,7 @@ impl Arena {
 
         let seg_list = &segments.segments;
         let (mapped_segments, parked_key_parts, mode, released, held, wait_ro) =
-            match (&mut segments.dual, DualShell::subregion_of(subregion)) {
+            match (&mut segments.dual, subregion) {
                 (Some(dual), Some(sub)) => {
                     if dual.vmm_in_flight {
                         return Err(Error::State(
@@ -291,7 +290,7 @@ impl Arena {
     /// lock and the worker thread, then [`Self::commit_restore_subregion`].
     pub(crate) fn prepare_restore_subregion(
         &self,
-        subregion: ArenaSubregion,
+        subregion: Option<Subregion>,
         to: Option<u32>,
     ) -> Result<Option<SplitRestore>> {
         let device = self.device()?;
@@ -303,64 +302,61 @@ impl Arena {
             )));
         };
 
-        let (from, count, indices, first, bytes, mode) =
-            match (&segments.dual, DualShell::subregion_of(subregion)) {
-                (Some(dual), Some(sub)) => {
-                    let owned = dual.pool.owned_count(sub) as u32;
-                    let table_len = dual.table_target_len(sub);
-                    let room = (dual.pool.capacity() - dual.pool.total_held()) as u32;
-                    let target = to.map_or(table_len, |t| t.min(owned.saturating_add(room)));
-                    if target <= owned || room == 0 {
-                        return Ok(None);
-                    }
-                    let wanted = (target - owned).min(room);
-                    let (indices, park) = dual.plan_restore_parts(sub, wanted);
-                    let add = indices.len() as u32;
-                    if add == 0 {
-                        return Ok(None);
-                    }
-                    let target = owned + add;
-                    let (mapped, base_va, dual_ro) = match sub {
-                        Subregion::Immutable => (dual.pool.ro_held() as u32, 0u64, true),
-                        Subregion::Mutable => {
-                            (dual.pool.rw_held() as u32, dual.mut_va_start, false)
-                        }
-                    };
-                    let (first, bytes) = if park.is_none() {
-                        let start_slot = mapped;
-                        let end_slot = start_slot + add;
-                        let first =
-                            base_va + u64::from(segments.first_unit(start_slot)) * self.unit_bytes;
-                        let bytes = u64::from(segments.first_unit(end_slot)) * self.unit_bytes
-                            - u64::from(segments.first_unit(start_slot)) * self.unit_bytes;
-                        (first, bytes)
-                    } else {
-                        (0, 0)
-                    };
-                    (
-                        owned,
-                        target,
-                        indices,
-                        first,
-                        bytes,
-                        RestoreMode::Dual {
-                            immutable: dual_ro,
-                            park_into_free: park,
-                        },
-                    )
+        let (from, count, indices, first, bytes, mode) = match (&segments.dual, subregion) {
+            (Some(dual), Some(sub)) => {
+                let owned = dual.pool.owned_count(sub) as u32;
+                let table_len = dual.table_target_len(sub);
+                let room = (dual.pool.capacity() - dual.pool.total_held()) as u32;
+                let target = to.map_or(table_len, |t| t.min(owned.saturating_add(room)));
+                if target <= owned || room == 0 {
+                    return Ok(None);
                 }
-                _ => {
-                    let from = segments.released_from;
-                    let count = to.map_or(segments.count(), |to| to.min(segments.count()));
-                    if count <= from {
-                        return Ok(None);
-                    }
-                    let first = u64::from(segments.first_unit(from)) * self.unit_bytes;
-                    let bytes = u64::from(segments.first_unit(count)) * self.unit_bytes - first;
-                    let indices = (from..count).map(|index| index as usize).collect();
-                    (from, count, indices, first, bytes, RestoreMode::Single)
+                let wanted = (target - owned).min(room);
+                let (indices, park) = dual.plan_restore_parts(sub, wanted);
+                let add = indices.len() as u32;
+                if add == 0 {
+                    return Ok(None);
                 }
-            };
+                let target = owned + add;
+                let (mapped, base_va, dual_ro) = match sub {
+                    Subregion::Immutable => (dual.pool.ro_held() as u32, 0u64, true),
+                    Subregion::Mutable => (dual.pool.rw_held() as u32, dual.mut_va_start, false),
+                };
+                let (first, bytes) = if park.is_none() {
+                    let start_slot = mapped;
+                    let end_slot = start_slot + add;
+                    let first =
+                        base_va + u64::from(segments.first_unit(start_slot)) * self.unit_bytes;
+                    let bytes = u64::from(segments.first_unit(end_slot)) * self.unit_bytes
+                        - u64::from(segments.first_unit(start_slot)) * self.unit_bytes;
+                    (first, bytes)
+                } else {
+                    (0, 0)
+                };
+                (
+                    owned,
+                    target,
+                    indices,
+                    first,
+                    bytes,
+                    RestoreMode::Dual {
+                        immutable: dual_ro,
+                        park_into_free: park,
+                    },
+                )
+            }
+            _ => {
+                let from = segments.released_from;
+                let count = to.map_or(segments.count(), |to| to.min(segments.count()));
+                if count <= from {
+                    return Ok(None);
+                }
+                let first = u64::from(segments.first_unit(from)) * self.unit_bytes;
+                let bytes = u64::from(segments.first_unit(count)) * self.unit_bytes - first;
+                let indices = (from..count).map(|index| index as usize).collect();
+                (from, count, indices, first, bytes, RestoreMode::Single)
+            }
+        };
 
         Ok(Some(SplitRestore {
             target: SegmentTarget {
@@ -386,7 +382,7 @@ impl Arena {
     /// `mapped != owned` or skipped already-retained parked parts.
     pub(crate) fn commit_restore_subregion(
         &mut self,
-        subregion: ArenaSubregion,
+        subregion: Option<Subregion>,
         held: u32,
         parked: Option<bool>,
         part_indices: Option<&[usize]>,
@@ -396,7 +392,7 @@ impl Arena {
         {
             let own_epoch = segments.own_epoch;
             let all_ro = &segments.segments;
-            match (&mut segments.dual, DualShell::subregion_of(subregion)) {
+            match (&mut segments.dual, subregion) {
                 (Some(dual), Some(sub)) => {
                     let owned = dual.pool.owned_count(sub) as u32;
                     let mapped_before = match sub {

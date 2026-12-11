@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use hlse_core::dual_pool::{DualPoolOutput, Subregion};
+use hlse_core::dual_pool::{DualPoolOutput, MigrateDir, Subregion};
 use platform::{Event, Pending, Recording, Stream};
 use proto::config::WriteProtection;
 
-use super::arena::{ArenaSubregion, Extent, MigrationDirection, SplitRelease, SplitRestore};
+use super::arena::{Extent, SplitRelease, SplitRestore};
 use super::info;
 use super::{CacheRegions, KvStorage, Placement};
 use crate::error::{Error, Result};
@@ -37,9 +37,9 @@ impl KvStorage {
         let regions = self.regions.as_ref()?;
         let arena_ro = regions.arena_ro?;
         let (subregion, peer_region) = if region == regions.arena {
-            (ArenaSubregion::Mutable, arena_ro)
+            (Subregion::Mutable, arena_ro)
         } else if region == arena_ro {
-            (ArenaSubregion::Immutable, regions.arena)
+            (Subregion::Immutable, regions.arena)
         } else {
             return None;
         };
@@ -50,7 +50,10 @@ impl KvStorage {
     pub(crate) fn begin_park_segments(&mut self, region: u8, count: u32) -> Result<()> {
         let subregion = self
             .arena_subregion(region)
-            .ok_or_else(|| Error::Invalid(format!("region {region} is not the arena's")))?;
+            .ok_or_else(|| Error::Invalid(format!("region {region} is not the arena's")))?
+            .ok_or(Error::State(
+                "parking dual segments requires write_protection = \"always\" mode",
+            ))?;
         self.arena.begin_park_segments(subregion, count)
     }
 
@@ -64,7 +67,7 @@ impl KvStorage {
     /// for out-of-lock `Storage::apply_dual_pool_output`.
     pub(crate) fn prepare_map_free(
         &mut self,
-        subregion: ArenaSubregion,
+        subregion: Subregion,
         count: u32,
     ) -> Result<Option<DualRetirePlan>> {
         self.arena.prepare_map_free(subregion, count)
@@ -88,9 +91,12 @@ impl KvStorage {
     /// Atomically transfers ownership of all peer-owned handles mapped inside `region`'s
     /// dual-arena subregion to `region`'s subregion via [`hlse_core::DualPool`].
     pub(crate) fn rehome_dual(&mut self, region: u8) -> Result<u32> {
-        let subregion = self
+        let Some(subregion) = self
             .arena_subregion(region)
-            .ok_or_else(|| Error::Invalid(format!("region {region} is not the arena's")))?;
+            .ok_or_else(|| Error::Invalid(format!("region {region} is not the arena's")))?
+        else {
+            return Ok(0);
+        };
         self.arena.rehome_dual(subregion)
     }
 
@@ -103,7 +109,7 @@ impl KvStorage {
     /// Phase 1 (non-blocking) of a dual-arena frontier migration driven by [`hlse_core::DualPool`].
     pub(crate) fn begin_migrate_segments(
         &mut self,
-        direction: MigrationDirection,
+        direction: MigrateDir,
         count: u32,
     ) -> Result<()> {
         self.arena.begin_migrate_segments(direction, count)
@@ -255,20 +261,21 @@ impl KvStorage {
         }
     }
 
-    /// Resolves `region` to the corresponding [`ArenaSubregion`] (`Main`, `Immutable`, `Mutable`),
-    /// or `None` if `region` is not a device region of this arena.
-    pub(crate) fn arena_subregion(&self, region: u8) -> Option<ArenaSubregion> {
+    /// Resolves `region` to this arena's subregion: `Some(Some(Subregion))` in dual-arena mode,
+    /// `Some(None)` for the single-arena main region, or `None` if `region` is not a device region
+    /// of this arena.
+    pub(crate) fn arena_subregion(&self, region: u8) -> Option<Option<Subregion>> {
         let regions = self.regions.as_ref()?;
         if self.arena.is_dual() {
             if regions.arena_ro == Some(region) {
-                Some(ArenaSubregion::Immutable)
+                Some(Some(Subregion::Immutable))
             } else if regions.arena == region {
-                Some(ArenaSubregion::Mutable)
+                Some(Some(Subregion::Mutable))
             } else {
                 None
             }
         } else if regions.arena == region {
-            Some(ArenaSubregion::Main)
+            Some(None)
         } else {
             None
         }
@@ -339,7 +346,7 @@ impl KvStorage {
 
     /// Records where the rank's part of `subregion`'s units is stated, replacing any previous
     /// placement of the same `subregion`.
-    pub(crate) fn add_placement(&mut self, subregion: ArenaSubregion, placement: Placement) {
+    pub(crate) fn add_placement(&mut self, subregion: Option<Subregion>, placement: Placement) {
         if let Some(existing) = self
             .placements
             .iter_mut()
@@ -351,24 +358,24 @@ impl KvStorage {
         }
     }
 
-    /// Every recorded `(subregion, Placement)` pair for this arena (`[Main]` in single-arena mode;
-    /// `[Immutable, Mutable]` in dual-arena `"always"` mode).
-    pub(crate) fn placements(&self) -> &[(ArenaSubregion, Placement)] {
+    /// Every recorded `(subregion, Placement)` pair for this arena (`[None]` in single-arena mode;
+    /// `[Some(Immutable), Some(Mutable)]` in dual-arena `"always"` mode).
+    pub(crate) fn placements(&self) -> &[(Option<Subregion>, Placement)] {
         &self.placements
     }
 
     /// How the rank's part of `subregion` lays out the blocks of its classes, as every place of it
     /// states it (`storage::protocol::Request::Place`): each class's block in the copy manifest's
     /// vocabulary ([`CacheLayout::paged`]), with where each E4M3 part's scales lie (offset by
-    /// `mut_va_start` for [`ArenaSubregion::Mutable`] so scales align with unified per-page
+    /// `mut_va_start` for `Some(Subregion::Mutable)` so scales align with unified per-page
     /// indices), by which a handoff copies a request's blocks between replicas of any two layouts.
     /// `None` for an arena of no class it describes, whose blocks no handoff moves.
     pub(crate) fn unit_layout_of(
         &self,
-        subregion: ArenaSubregion,
+        subregion: Option<Subregion>,
     ) -> Option<::storage::protocol::UnitLayout> {
         let base_offset = match subregion {
-            ArenaSubregion::Mutable if self.arena.is_dual() => self.arena.mut_va_start(),
+            Some(Subregion::Mutable) if self.arena.is_dual() => self.arena.mut_va_start(),
             _ => 0,
         };
         let mut paged = self.config.layout.paged();

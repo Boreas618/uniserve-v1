@@ -713,15 +713,13 @@ impl ModelRunner {
         [self.extent.bytes(), first, end]
     }
 
-    /// The inputs of a join (`forward`): the idle columns of a decode of one row, whose row
-    /// holds no token, so its routed layers dispatch no route.
+    /// The inputs of a join (`forward`): an empty batch over one padding row (zero calls, zero
+    /// live tokens, zero `count` so `prepare_inputs` writes `seq_lens = [0]` and attention issues
+    /// no KV loads on the unbacked padding row) so routed layers dispatch no local route while
+    /// participating in the expert union's exchange.
     fn join_inputs(&self, columns: &mut [u8]) -> Result<()> {
         let joined = Bucket::step("", crate::batch::StepMode::DECODE_GREEDY, 1, 1);
-        let idle = stage::idle(
-            &joined,
-            self.active.config.page_size,
-            self.active.config.max_kv_len,
-        );
+        let empty = stage::join(self.active.config.page_size, self.active.config.max_kv_len);
         stage::fill(
             (
                 &self.active.layout,
@@ -729,13 +727,11 @@ impl ModelRunner {
                 self.active.model.vocabulary(),
                 self.bounds(),
             ),
-            &idle,
+            &empty,
             &joined,
             columns,
         )?;
-        self.active
-            .layout
-            .put(columns, Column::LiveTokens, &[0_u32])
+        Ok(())
     }
 
     /// The bytes of the input tensors of a runner under `config`, whatever its model: the

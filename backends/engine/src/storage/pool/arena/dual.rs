@@ -12,7 +12,7 @@ use hlse_core::machine::Machine;
 
 use super::extent::Extent;
 use super::split::balanced_dual_rw;
-use super::{Arena, ArenaSubregion, MigrationDirection, first_unit_of};
+use super::{Arena, first_unit_of};
 use crate::error::{Error, Result};
 use crate::storage::allocation::Storage;
 use crate::storage::exclusive::{CachePlaneRun, CacheSegment};
@@ -483,21 +483,6 @@ impl DualShell {
         self.pre_detach = None;
         Ok((self.pool.ro_held() as u32, self.pool.rw_held() as u32))
     }
-
-    pub(super) fn subregion_of(subregion: ArenaSubregion) -> Option<Subregion> {
-        match subregion {
-            ArenaSubregion::Immutable => Some(Subregion::Immutable),
-            ArenaSubregion::Mutable => Some(Subregion::Mutable),
-            ArenaSubregion::Main => None,
-        }
-    }
-
-    fn migrate_dir(direction: MigrationDirection) -> MigrateDir {
-        match direction {
-            MigrationDirection::RoToRw => MigrateDir::RoToRw,
-            MigrationDirection::RwToRo => MigrateDir::RwToRo,
-        }
-    }
 }
 
 impl Arena {
@@ -513,14 +498,13 @@ impl Arena {
         Some((ro_units, rw_units, free_units, seg_units))
     }
 
-    /// Authoritative [`DualPool`] ownership/mapping snapshot for `subregion` (`peer_region` filled
+    /// Authoritative [`DualPool`] ownership/mapping snapshot for `sub` (`peer_region` filled
     /// by the caller), or `None` outside `"always"` dual-arena mode.
     pub(crate) fn dual_layout(
         &self,
-        subregion: ArenaSubregion,
+        sub: Subregion,
         peer_region: u8,
     ) -> Option<super::super::info::DualLayout> {
-        let sub = DualShell::subregion_of(subregion)?;
         let segments = self.device.as_ref()?.segments.as_ref()?;
         let dual = segments.dual.as_ref()?;
         let seg_units = segments.segments.first().map_or(0, |s| s.units);
@@ -590,16 +574,13 @@ impl Arena {
     }
 
     /// Phase 1 (under brief `Mutex<KvStorage>`): plans mapping up to `count` parked physical
-    /// segments from [`DualPool`]'s free pool into `subregion` and returns `(storage, target,
+    /// segments from [`DualPool`]'s free pool into `target` and returns `(storage, target,
     /// requested, DualPoolOutput::MapFree)` for out-of-lock execution.
     pub(crate) fn prepare_map_free(
         &mut self,
-        subregion: ArenaSubregion,
+        target: Subregion,
         count: u32,
     ) -> Result<Option<crate::storage::pool::reclaim::DualRetirePlan>> {
-        let Some(target) = DualShell::subregion_of(subregion) else {
-            return Ok(None);
-        };
         let device = self.device.as_mut().ok_or(Error::State(
             "the arena holds no device: it has no free pool to map",
         ))?;
@@ -662,12 +643,9 @@ impl Arena {
     }
 
     /// Atomically transfers ownership of every peer-owned handle currently mapped inside
-    /// `subregion` to `subregion` via [`DualPoolInput::Rehome`], driving `peer_borrowed(peer)` to
+    /// `target` to `target` via [`DualPoolInput::Rehome`], driving `peer_borrowed(peer)` to
     /// `0` without moving any slot or VMM mapping. Returns the number of handles rehomed.
-    pub(crate) fn rehome_dual(&mut self, subregion: ArenaSubregion) -> Result<u32> {
-        let Some(target) = DualShell::subregion_of(subregion) else {
-            return Ok(0);
-        };
+    pub(crate) fn rehome_dual(&mut self, target: Subregion) -> Result<u32> {
         let device = self.device.as_mut().ok_or(Error::State(
             "the arena holds no device for dual-arena ownership transfer",
         ))?;
@@ -715,18 +693,9 @@ impl Arena {
     }
 
     /// Phase 1 (non-blocking) of a two-phase dual-arena park: asks [`DualPool`] to shrink
-    /// `subregion`'s live extent by `count` segments so subsequent launches never address the
+    /// `sub`'s live extent by `count` segments so subsequent launches never address the
     /// retiring tail before parking its handles into `free_slots`.
-    pub(crate) fn begin_park_segments(
-        &mut self,
-        subregion: ArenaSubregion,
-        count: u32,
-    ) -> Result<()> {
-        let Some(sub) = DualShell::subregion_of(subregion) else {
-            return Err(Error::State(
-                "parking dual segments requires write_protection = \"always\" mode",
-            ));
-        };
+    pub(crate) fn begin_park_segments(&mut self, sub: Subregion, count: u32) -> Result<()> {
         if !self.is_dual() {
             return Err(Error::State(
                 "parking dual segments requires write_protection = \"always\" mode",
@@ -777,7 +746,7 @@ impl Arena {
     /// never address the retiring tail.
     pub(crate) fn begin_migrate_segments(
         &mut self,
-        direction: MigrationDirection,
+        direction: MigrateDir,
         count: u32,
     ) -> Result<()> {
         if !self.is_dual() {
@@ -803,9 +772,8 @@ impl Arena {
                 "another dual-arena VMM operation is already in flight",
             ));
         }
-        let dir = DualShell::migrate_dir(direction);
         dual.pool.take(DualPoolInput::BeginRetire {
-            kind: RetireKind::Migrate(dir),
+            kind: RetireKind::Migrate(direction),
             count: count as usize,
         });
         match dual.pool.next() {

@@ -29,8 +29,6 @@ use weights::{CheckpointLoader, WeightKey, WeightLoader as _};
 
 use crate::storage::allocation::Storage;
 
-use super::is_meta_device;
-
 /// A pure view transformation applied to a pending open-time tensor.
 #[derive(Clone, Debug)]
 pub(super) enum ViewOp {
@@ -280,9 +278,7 @@ impl DerivedGraph {
             buf.bypassed = true;
             buf.origin = Some(origin);
             let _ = buf.cell.set(tensor.clone());
-            if !is_meta_device(tensor.device())
-                && let Some(key) = &buf.open_key
-            {
+            if let Some(key) = &buf.open_key {
                 opened.insert(key.clone(), tensor);
             }
         }
@@ -451,9 +447,7 @@ impl DerivedGraph {
             let buf = &mut self.buffers[m];
             buf.bypassed = true;
             let _ = buf.cell.set(tensor.clone());
-            if !is_meta_device(tensor.device())
-                && let Some(key) = &buf.open_key
-            {
+            if let Some(key) = &buf.open_key {
                 opened.insert(key.clone(), tensor);
             }
         }
@@ -559,9 +553,7 @@ impl DerivedGraph {
             let buf = &mut self.buffers[buf_id];
             buf.origin = Some(weight_origin(&key));
             let _ = buf.cell.set(tensor.clone());
-            if !is_meta_device(tensor.device())
-                && let Some(open_key) = &buf.open_key
-            {
+            if let Some(open_key) = &buf.open_key {
                 opened.insert(open_key.clone(), tensor);
             }
         }
