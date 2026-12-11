@@ -557,10 +557,11 @@ impl TryFrom<crate::common::GraphOptions> for GraphOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
-    /// Optional time a job of a rank's worker may stay in flight before it is reported `Stalled`,
-    /// which fails the epoch: its worker group is replaced, and an update on trial rolls back.
-    /// Every main process's watchdog takes a change at its engine's next step values
-    /// ([`Tuning`](crate::config::Tuning)). `None` leaves the watchdog bound unconfigured.
+    /// Time a job of a rank's worker may stay in flight before it is reported `Stalled`, which
+    /// fails the epoch: its worker group is replaced, and an update on trial rolls back. Defaults
+    /// to [`DEFAULT_WATCHDOG_TIMEOUT`] (`150s`); setting `None` explicitly disables stall
+    /// reporting. Every main process's watchdog takes a change at its engine's next step values
+    /// ([`Tuning`](crate::config::Tuning)).
     #[serde(with = "values::optional_duration")]
     #[reload(step)]
     pub watchdog_timeout: Option<Duration>,
@@ -637,7 +638,7 @@ pub struct WorkerConfig {
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
-            watchdog_timeout: None,
+            watchdog_timeout: Some(DEFAULT_WATCHDOG_TIMEOUT),
             join_timeout: DEFAULT_JOIN_TIMEOUT,
             standby: false,
             standby_storage: StandbyStorage::Auto,
@@ -760,6 +761,10 @@ impl TryFrom<SanitizerConfigStated> for SanitizerConfig {
 /// the one each thread runs, so a thread takes its next task without waiting for a step.
 pub const DEFAULT_HOST_QUEUE_DEPTH: usize = 4;
 
+/// Default time a job of a rank's worker may stay in flight before it is reported `Stalled`
+/// (`worker_config.watchdog_timeout`): 150 seconds, matching `docs/configuration.md`.
+pub const DEFAULT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(150);
+
 /// How long the main processes of a multi-host epoch wait for one another as they start, when the
 /// deployment states no bound (`worker_config.join_timeout`): five minutes, a policy bound above
 /// the skew between the hosts' spawns of one epoch's processes (the daemons spawn them together
@@ -823,5 +828,18 @@ impl Package {
                 .insert(source.file, source.digest);
         }
         kernels
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_config_default_watchdog_timeout_matches_documented_150s() {
+        assert_eq!(
+            WorkerConfig::default().watchdog_timeout,
+            Some(Duration::from_secs(150))
+        );
     }
 }

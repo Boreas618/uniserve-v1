@@ -1341,6 +1341,7 @@ fn a_resumed_batch_settles_before_the_jobs_submitted_after_it() {
         batch: Arc::new(batch(id, "decode", 2)),
         sequence: Some(id),
         guard: None,
+        prepare: None,
     };
     let taken = |queue: &super::queue::Queue| match queue.next().map(|entry| entry.job) {
         Some(super::Job::Execute { batch, .. }) => batch.id.0,
@@ -2147,6 +2148,7 @@ fn queue_in_flight_tracks_oldest_wait_free_and_disjoint_park_keys() {
             batch: Arc::new(batch(10, "decode", 2)),
             sequence: Some(1),
             guard: None,
+            prepare: None,
         })
         .unwrap();
     let _sub2 = queue.submit(super::Job::Stamp(Vec::new())).unwrap();

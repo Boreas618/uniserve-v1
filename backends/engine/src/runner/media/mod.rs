@@ -670,6 +670,40 @@ impl Runner for MediaRunner {
         )))
     }
 
+    fn prepare_batch(&mut self, batch: &ScheduleOutput, _tables: &PageTable) -> Result<()> {
+        if !batch.shape.is_media() {
+            return Err(Error::Invalid(format!(
+                "batch {} is a token step, which a media runner serves none of",
+                batch.id.0
+            )));
+        }
+        let function = batch.function.as_ref();
+        let deals = self.topology.deals();
+        let has_placement = self.topology.has_placement(function);
+        for row in &batch.media {
+            let media = row.record.as_ref().ok_or_else(|| {
+                Error::Invalid(format!(
+                    "a call of `{function}` of request {} states no media record",
+                    row.request.0
+                ))
+            })?;
+            if !has_placement {
+                continue;
+            }
+            self.topology
+                .partition(&self.graphs, &self.model, function)?;
+            let _ = self.slots.ensure_progress(&self.model, deals, row, media)?;
+            {
+                let cache = lock(&self.cache);
+                let _ = live_pages(&cache, self.slots.contexts(), row.slot)?;
+            }
+            let _ = self
+                .slots
+                .ensure_held(&self.model, row, media, self.stream.as_ref())?;
+        }
+        Ok(())
+    }
+
     fn start(
         &mut self,
         batch: &Arc<ScheduleOutput>,

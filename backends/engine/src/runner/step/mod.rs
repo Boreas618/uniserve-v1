@@ -503,11 +503,23 @@ pub struct ModelRunner {
     /// unit-stride decode (`stride == 1`) stay at rotation 0, letting [`Runner::settle_slot`] skip
     /// the no-op CUDA copy and stream wait on prefill-only cards.
     slot_rotated: RefCell<Vec<bool>>,
+    /// Pre-staged inputs from [`Runner::prepare_batch`] awaiting the cross-host prepare barrier
+    /// decision, consumed by [`ModelRunner::launch`] or discarded by [`Runner::abort_prepared`].
+    staged: Option<StagedBatch>,
     /// This rank's member of the expert union, for a model whose experts are split across
     /// ranks. Declared last so `active`, `regions`, `shapes`, and `models` drop every lease over
     /// the transport's views before `Member` / `Transport` drops (avoiding active-lease retention
     /// if a runner unwinds without calling [`Runner::leave_union`]).
     union: Option<Member>,
+}
+
+/// Pre-collective staged batch state produced by [`ModelRunner::prepare_batch`] and consumed by
+/// [`ModelRunner::launch`] once the cross-host prepare barrier releases.
+struct StagedBatch {
+    batch_id: crate::batch::BatchId,
+    base: Bucket,
+    refused: Vec<Refusal>,
+    direct: bool,
 }
 
 /// One shape of a runner: what a kernel generation's options fix of it, and the graphs captured
@@ -928,6 +940,7 @@ impl ModelRunner {
             models: Trial::default(),
             store,
             slot_rotated: RefCell::new(vec![false; slot_count]),
+            staged: None,
             union: None,
         };
 
@@ -1294,6 +1307,7 @@ impl ModelRunner {
             models: Trial::default(),
             store: Arc::clone(&self.store),
             slot_rotated: RefCell::new(vec![false; slot_count]),
+            staged: None,
             union: None,
         }
     }
@@ -1303,6 +1317,7 @@ impl ModelRunner {
     fn exchange(&mut self, shape: &mut Form) {
         std::mem::swap(&mut self.active, shape);
         *self.cached_decision.borrow_mut() = None;
+        self.staged = None;
     }
 
     /// The head of input tensor `column`, as `shape`.
