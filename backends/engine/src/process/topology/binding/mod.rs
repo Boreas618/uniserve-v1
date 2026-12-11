@@ -146,11 +146,7 @@ pub(crate) struct Target {
     /// The rule by which the model accepts its drafts (`speculative_config.rejection_sample_method`,
     /// `draft_sample_method` and `synthetic_acceptance_length`): the model reads them when it
     /// opens, so a rule of its own is another load.
-    pub rejection_sampling: (
-        hlse::progress::Rule,
-        proto::config::DraftSampleMethod,
-        Option<f32>,
-    ),
+    pub rejection_sampling: (hlse::progress::Rule, hlse::progress::Drafting, Option<f32>),
     /// The directory of the drafter released as a checkpoint of its own
     /// (`speculative_config.model_dir`), which the checkpoint composes as its `drafter`
     /// component; `None` for a model that drafts with the drafter its own checkpoint carries.

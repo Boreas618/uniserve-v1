@@ -490,9 +490,9 @@ pub struct SpeculativeConfig {
     /// from its own distribution, which the verification then reads. The model reads it when it
     /// opens, as the rule: a change is a kernel generation. Omitted when greedy (the default) so
     /// handoffs and launches that do not use sampled drafts remain readable by earlier builds.
-    #[serde(skip_serializing_if = "DraftSampleMethod::is_default")]
+    #[serde(skip_serializing_if = "Drafting::is_default")]
     #[reload(generation)]
-    pub draft_sample_method: DraftSampleMethod,
+    pub draft_sample_method: Drafting,
     /// The mean tokens a verification commits under synthetic rejection
     /// sampling, in `[1, num_draft_tokens + 1]` (vLLM's
     /// `synthetic_acceptance_length`): resolved to vLLM's minimum-variance
@@ -522,27 +522,7 @@ pub struct SpeculativeConfig {
     pub model_dir: Option<PathBuf>,
 }
 
-/// How a drafter chooses each draft (`speculative_config.draft_sample_method`, vLLM's names).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DraftSampleMethod {
-    /// Its most likely token at every depth.
-    #[default]
-    Greedy,
-    /// A draw from its own distribution at every depth, under the request's temperature, which
-    /// the verification reads: under the standard rule a draft then stands by speculative
-    /// sampling, `min(1, p(x) / q(x))`, and the token after the drafts that stand is drawn from
-    /// `max(p - q, 0)` normalized.
-    Probabilistic,
-}
-
-impl DraftSampleMethod {
-    /// Whether this is the default (`Greedy`), omitted during serialization for wire compatibility
-    /// with earlier daemons whose `SpeculativeConfig` rejects unknown fields.
-    pub fn is_default(&self) -> bool {
-        *self == Self::Greedy
-    }
-}
+pub use hlse::progress::Drafting;
 
 impl SpeculativeConfig {
     /// Checks the options against each other: the drafter's checkpoint is stated once, as a
@@ -995,10 +975,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(
-            speculative.draft_sample_method,
-            DraftSampleMethod::Probabilistic
-        );
+        assert_eq!(speculative.draft_sample_method, Drafting::Sampled);
         assert_eq!(speculative.rejection_sample_method, Rule::Block);
         assert_eq!(speculative.check(), Ok(()));
         assert!(speculative.synthetic_conditional_rates().is_empty());
@@ -1012,7 +989,7 @@ mod tests {
         );
 
         let greedy = SpeculativeConfig {
-            draft_sample_method: DraftSampleMethod::Greedy,
+            draft_sample_method: Drafting::Argmax,
             ..speculative.clone()
         };
         let changes = crate::reload::changes(Some(&greedy), &speculative);
@@ -1094,7 +1071,7 @@ mod tests {
 
         let probabilistic = SpeculativeConfig {
             num_draft_tokens: 8,
-            draft_sample_method: DraftSampleMethod::Probabilistic,
+            draft_sample_method: Drafting::Sampled,
             ..SpeculativeConfig::default()
         };
         let encoded = serde_json::to_string(&probabilistic).unwrap();

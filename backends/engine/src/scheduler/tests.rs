@@ -1691,8 +1691,8 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
         Shape::decode(16, false),
     ]);
     cap.cache_groups = vec![
-        (crate::batch::cache::ContextPolicy::append(), 16),
-        (crate::batch::cache::ContextPolicy::overwrite(), 16),
+        (hlse_core::contexts::ContextDecl::append(), 16),
+        (hlse_core::contexts::ContextDecl::overwrite(), 16),
     ];
     cap.seeds = vec![Key([0x11; 32]), Key([0x22; 32])];
 
@@ -3798,7 +3798,7 @@ fn live_atomic_page_mirrors_steps_gauges_and_counters_across_stats_rollovers() {
         4
     );
 
-    sched.obs.stats.prefix_cache_stats.base.hits += 48;
+    sched.obs.stats.prefix_cache_stats.hits += 48;
     sched.count_preempted();
     sched.step();
     assert_eq!(
@@ -3816,7 +3816,7 @@ fn live_atomic_page_mirrors_steps_gauges_and_counters_across_stats_rollovers() {
         }
     }
     let report = emitted.expect("publish_stats_now must emit Output::Stats");
-    assert_eq!(report.prefix_cache_stats.base.hits, 48);
+    assert_eq!(report.prefix_cache_stats.hits, 48);
     assert_eq!(report.preempted_requests, 1);
     assert_eq!(report.steps, reader.load(live::STEPS, Ordering::Acquire));
     let fwd = report
@@ -3831,7 +3831,7 @@ fn live_atomic_page_mirrors_steps_gauges_and_counters_across_stats_rollovers() {
 
     // Next interval adds more hits, preemption, and another verification (all 4 drafts accepted,
     // 5 committed) without double-counting the previous interval.
-    sched.obs.stats.prefix_cache_stats.base.hits += 32;
+    sched.obs.stats.prefix_cache_stats.hits += 32;
     sched.count_preempted();
     sched.count_speculation(&verify_batch, 0, &make_call(vec![11, 12, 13, 14, 100]));
     sched.step();
@@ -4522,7 +4522,7 @@ fn make_transfer_scheduler() -> DualSchedulerFixture {
         host_tier: false,
         ..proto::config::KvCacheConfig::default()
     });
-    cap.cache_groups = vec![(crate::batch::cache::ContextPolicy::append(), 16)];
+    cap.cache_groups = vec![(hlse_core::contexts::ContextDecl::append(), 16)];
     cap.functions.insert("prefill".to_owned(), 16);
     cap.functions.insert("decode".to_owned(), 16);
     cap.buckets = CapturedShapes::from(vec![

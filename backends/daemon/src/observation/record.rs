@@ -442,8 +442,8 @@ impl Recorder {
         let cache = &stats.prefix_cache_stats;
         for (slot_idx, delta) in [
             (2, delta_steps),
-            (3, cache.base.hits),
-            (4, cache.base.queries),
+            (3, cache.hits),
+            (4, cache.queries),
             (5, stats.preempted_requests),
         ] {
             self.add_live_counter(slot_idx, (&labels, revision), delta, is_live);
@@ -1520,7 +1520,7 @@ mod tests {
 
     #[test]
     fn live_atomic_page_is_realtime_monotonic_and_never_double_counts_across_folds() {
-        use proto::report::{BaseCacheStats, PrefixCacheStats, live};
+        use proto::report::{PrefixCacheStats, live};
         use service::AtomicPage;
 
         let recorder = recorder();
@@ -1590,11 +1590,9 @@ mod tests {
                 steps,
                 preempted_requests: preempted,
                 prefix_cache_stats: PrefixCacheStats {
-                    base: BaseCacheStats {
-                        requests: 0,
-                        queries,
-                        hits,
-                    },
+                    requests: 0,
+                    queries,
+                    hits,
                     ..PrefixCacheStats::default()
                 },
                 worker_forward_stats: spec.map(|(committed, rows, accepted, drafts)| {

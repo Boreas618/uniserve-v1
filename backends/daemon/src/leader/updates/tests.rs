@@ -19,7 +19,7 @@ fn served(
     builtins: proto::config::Package,
     package: Option<proto::config::Package>,
 ) -> EngineConfig {
-    let mut config = crate::config::engine_config(&Config::default()).unwrap();
+    let mut config = crate::config::engine_config(&crate::test_support::default_config()).unwrap();
     config.builtins = builtins;
     config.package = package;
     config
@@ -128,8 +128,9 @@ async fn an_epoch_change_sides_a_serving_replica_without_holding_its_lock() {
         replicas.iter().all(|replica| replica.client().is_some()),
         "every replica has an engine"
     );
-    let launch =
-        proto::config::EngineArgs::new(crate::config::engine_config(&Config::default()).unwrap());
+    let launch = proto::config::EngineArgs::new(
+        crate::config::engine_config(&crate::test_support::default_config()).unwrap(),
+    );
     for replica in &replicas {
         replica.set_served(launch.clone());
     }
@@ -171,7 +172,7 @@ async fn an_epoch_change_sides_a_serving_replica_without_holding_its_lock() {
 
 #[test]
 fn the_daemons_own_step_options_send_no_step_values() {
-    let served = Config::default();
+    let served = crate::test_support::default_config();
     let changed = |change: &dyn Fn(&mut Config)| {
         let mut target = served.clone();
         change(&mut target);
@@ -246,8 +247,8 @@ fn the_daemons_own_step_options_send_no_step_values() {
 
 #[test]
 fn a_layout_is_the_parallel_configuration_slots_and_kv_layout() {
-    let served =
-        crate::config::engine_config(&Config::default()).expect("the configuration resolves");
+    let served = crate::config::engine_config(&crate::test_support::default_config())
+        .expect("the configuration resolves");
     let same = |change: &dyn Fn(&mut EngineConfig)| {
         let mut target = served.clone();
         change(&mut target);
@@ -475,7 +476,7 @@ fn weight_peers_lists_other_serving_hosts_storage_endpoints() {
 /// `world_hosts` places the target epoch on the new host cleanly.
 #[test]
 fn explicit_worker_groups_on_another_host_defaults_engine_host() {
-    let mut config = Config::default();
+    let mut config = crate::test_support::default_config();
     config.placement.hosts = vec!["10.0.0.1".to_owned(), "10.0.0.2".to_owned()];
     config.placement.worker_groups = Some(vec![proto::config::WorkerGroupConfig {
         id: proto::config::WorkerGroupId("engine".to_owned()),
@@ -732,7 +733,7 @@ async fn a_tensor_degree_change_places_each_rank_on_the_gpu_holding_its_rows() {
         (8_u64, &wider[..], MODEL_BYTES / 2),
         (4, &narrower[..], MODEL_BYTES / 4),
     ] {
-        let mut config = Config::default();
+        let mut config = crate::test_support::default_config();
         config.checkpoint.model = Some("/models/dense".to_owned());
         config.placement.tensor_parallel_size =
             std::num::NonZeroUsize::new(target as usize).unwrap();
@@ -786,7 +787,7 @@ async fn a_tensor_degree_change_places_each_rank_on_the_gpu_holding_its_rows() {
 /// why: no rank is placed in another order instead.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_description_refuses_the_change_naming_its_host() {
-    let mut config = Config::default();
+    let mut config = crate::test_support::default_config();
     config.checkpoint.model = Some("/models/dense".to_owned());
     config.placement.tensor_parallel_size = std::num::NonZeroUsize::new(8).unwrap();
     let engine = crate::config::engine_config(&config).unwrap();
@@ -1065,7 +1066,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
     const REQUESTS: usize = 3;
     const BUILD: &str = "2.0.0+target";
 
-    let mut options = Config::default();
+    let mut options = crate::test_support::default_config();
     options.checkpoint.served_model_name = Some(crate::test_support::SERVED_MODEL.to_owned());
     options.service.logging = crate::config::LoggingConfig {
         log_requests: false,
@@ -1318,7 +1319,7 @@ async fn a_lost_engine_that_does_not_start_again_leaves_the_replica_holding() {
 /// none was read, and none at all where no built-in packages were.
 #[test]
 fn a_targets_predecessor_names_the_modules_its_engines_serve() {
-    let mut config = Config::default();
+    let mut config = crate::test_support::default_config();
     config.engine.builtins = Some(package("b", "k"));
     config.engine.package = Some(proto::config::Package {
         directory: "/srv/deployments/model".to_owned(),
@@ -1400,7 +1401,7 @@ async fn run_generation_trial_rollback_scenario(
     const LAUNCH: u64 = 1;
     const BUILD: &str = "2.0.0+gen";
 
-    let mut options = Config::default();
+    let mut options = crate::test_support::default_config();
     options.checkpoint.served_model_name = Some(crate::test_support::SERVED_MODEL.to_owned());
     options.service.logging = crate::config::LoggingConfig {
         log_requests: false,
@@ -1760,7 +1761,7 @@ async fn soft_fault_generation_trial_rollback_terminates_emitted_streams_and_res
 async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unset() {
     use proto::replay::{ReplayBatch, ReplayKind, ReplayRow};
 
-    let mut options = Config::default();
+    let mut options = crate::test_support::default_config();
     options.checkpoint.served_model_name = Some(crate::test_support::SERVED_MODEL.to_owned());
     let epochs = Arc::new(crate::epoch::Epochs::default());
     let (_engines, link) =
@@ -3772,6 +3773,7 @@ fn same_replica_engine_config_matches_untouched_sibling_across_shorthand_failove
     let (current, stated) = parse(
         r#"
 model = "test-model"
+mem_fraction_static = 0.7
 hosts = ["host-a"]
 tensor_parallel_size = 2
 data_parallel_size = 2

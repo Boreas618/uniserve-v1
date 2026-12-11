@@ -4,32 +4,12 @@
 //! API and a package (`hlse::stats::Window`) read.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::time::Duration;
+
+pub use hlse::observation::Instrument;
 
 use crate::histogram::Histogram;
 use crate::request::wire;
-
-/// How a metric's writes combine within a time bucket.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Instrument {
-    /// Increments: a bucket holds their sum.
-    Counter,
-    /// Readings of a level: a bucket holds the latest.
-    Gauge,
-    /// Observations: a bucket holds their distribution.
-    Histogram,
-}
-
-impl fmt::Display for Instrument {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Counter => "counter",
-            Self::Gauge => "gauge",
-            Self::Histogram => "histogram",
-        })
-    }
-}
 
 /// The value of a series in one bucket.
 #[derive(Clone, Debug, PartialEq)]
@@ -338,12 +318,13 @@ impl From<Instrument> for wire::Instrument {
     }
 }
 
-impl From<wire::Instrument> for Instrument {
-    fn from(instrument: wire::Instrument) -> Self {
-        match instrument {
-            wire::Instrument::Counter => Self::Counter,
-            wire::Instrument::Gauge => Self::Gauge,
-            wire::Instrument::Histogram => Self::Histogram,
+impl wire::Instrument {
+    /// Converts a protobuf wire instrument to [`Instrument`].
+    pub const fn into_instrument(self) -> Instrument {
+        match self {
+            Self::Counter => Instrument::Counter,
+            Self::Gauge => Instrument::Gauge,
+            Self::Histogram => Instrument::Histogram,
         }
     }
 }

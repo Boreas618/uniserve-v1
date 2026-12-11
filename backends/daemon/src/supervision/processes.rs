@@ -865,7 +865,7 @@ mod tests {
 
     /// A launch that names the engine it succeeds, so the engine parks.
     fn launch() -> proto::config::EngineArgs {
-        let options = crate::config::Config::default();
+        let options = crate::test_support::default_config();
         let mut launch = proto::config::EngineArgs::new(
             crate::config::engine_config(&options).expect("the configuration resolves"),
         );

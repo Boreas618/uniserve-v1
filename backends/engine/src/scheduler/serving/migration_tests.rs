@@ -23,7 +23,6 @@ use storage::runtime::{
 };
 use storage::{Key, QueuePair};
 
-use crate::batch::cache::ContextPolicy;
 use crate::batch::capacity::CapturedShapes;
 use crate::batch::{
     BatchOutput, CallOutput, CallStatus, Generations, Numerics, ScheduleOutput, Shape, StepMode,
@@ -31,6 +30,7 @@ use crate::batch::{
 };
 use crate::scheduler::tests::{built_in, capacity, tuned};
 use crate::scheduler::{Executor, Message, Output, Scheduler};
+use hlse_core::contexts::ContextDecl;
 
 type SharedBatches = Arc<Mutex<Vec<ScheduleOutput>>>;
 type SharedStamped = Arc<Mutex<Vec<PoolRequest>>>;
@@ -211,10 +211,7 @@ impl TwoGroupFixture {
                 Shape::decode(8, true),
                 Shape::decode(8, false),
             ]);
-            cap.cache_groups = vec![
-                (ContextPolicy::append(), 16),
-                (ContextPolicy::overwrite(), 16),
-            ];
+            cap.cache_groups = vec![(ContextDecl::append(), 16), (ContextDecl::overwrite(), 16)];
             cap.seeds = vec![Key([0x11; 32]), Key([0x22; 32])];
             cap
         };

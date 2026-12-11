@@ -58,7 +58,7 @@ impl Scheduler {
         let Some(page) = &self.obs.live_page else {
             return;
         };
-        let hits = self.obs.stats.prefix_cache_stats.base.hits;
+        let hits = self.obs.stats.prefix_cache_stats.hits;
         let delta_hits = hits.saturating_sub(self.obs.live_synced_prefix_hits);
         if delta_hits > 0 {
             self.obs.live_synced_prefix_hits = hits;
@@ -284,7 +284,7 @@ impl Scheduler {
         add(&mut stats.queue_wait_us_total, waited);
         stats.max_queue_wait_us = stats.max_queue_wait_us.max(waited);
         add(&mut stats.resumed_tokens, resumed);
-        add(&mut stats.prefix_cache_stats.base.queries, query);
+        add(&mut stats.prefix_cache_stats.queries, query);
         if let Some(page) = &self.obs.live_page {
             if query > 0 {
                 page.fetch_add(live::PREFIX_CACHE_QUERIED_TOKENS, query, Ordering::Relaxed);

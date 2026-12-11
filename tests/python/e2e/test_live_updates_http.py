@@ -1704,8 +1704,9 @@ def test_step_changes_under_a_request_keep_its_stream_whole(
 
 #: Options each change of which takes effect at the engines' next step: what
 #: every main process reads beside its batches, what a start reads, the
-#: cache's switches turned off, and a lower share of the GPUs (the default
-#: `mem_fraction_static` is 0.7). Each value differs from the deployment's.
+#: cache's switches turned off, and a lower share of the GPUs (the test
+#: profile sets `mem_fraction_static` to 0.7). Each value differs from the
+#: deployment's.
 STEP_OPTIONS: list[Config] = [
     {"worker_config": {"watchdog_timeout": "100s"}},
     {"worker_config": {"join_timeout": "100s"}},

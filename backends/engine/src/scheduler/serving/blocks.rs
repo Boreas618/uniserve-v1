@@ -356,11 +356,10 @@ impl Scheduler {
         if map.prefix() > 0 {
             if entry.binding.cached == 0 {
                 entry.binding.cached = u32::try_from(map.prefix()).unwrap_or(u32::MAX);
-                self.obs.stats.prefix_cache_stats.base.hits = self
+                self.obs.stats.prefix_cache_stats.hits = self
                     .obs
                     .stats
                     .prefix_cache_stats
-                    .base
                     .hits
                     .saturating_add(map.prefix() as u64);
             }

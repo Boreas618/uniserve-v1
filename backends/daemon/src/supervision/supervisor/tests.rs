@@ -502,7 +502,7 @@ fn marker_script(path: &std::path::Path, tag: &str, marker: &std::path::Path) {
 
 /// Builds a CPU-only `Spawn` whose `engine_config.executable` requests `build`.
 fn build_spawn(generation: u64, build: &str) -> Spawn {
-    let mut config = crate::config::engine_config(&crate::config::Config::default()).unwrap();
+    let mut config = crate::config::engine_config(&crate::test_support::default_config()).unwrap();
     config.executable = build.to_owned();
     config.parallel.engine_host = "n0".to_owned();
     config.parallel.worker_groups = vec![proto::config::WorkerGroupConfig {

@@ -8,6 +8,7 @@ description = "Mock Qwen3 deployment: real model and kernels over dummy weights,
 
 [package.metadata.hlse]
 load_format = "dummy"
+mem_fraction_static = 0.7
 
 [dependencies]
 mock.workspace = true

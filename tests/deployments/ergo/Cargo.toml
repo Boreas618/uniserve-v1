@@ -19,6 +19,7 @@ model = "Amazon-FMR/Ergo"
 served_model_name = "Ergo"
 tensor_parallel_size = 8
 max_running_requests = 64
+mem_fraction_static = 0.85
 kv_cache_config = { dtype = "float8_e4m3fn", prefix_caching = true }
 
 [package.metadata.hlse.moe_config]

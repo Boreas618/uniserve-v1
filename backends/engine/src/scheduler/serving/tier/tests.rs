@@ -17,7 +17,6 @@ use storage::runtime::{
 };
 use storage::{Key, QueuePair};
 
-use crate::batch::cache::ContextPolicy;
 use crate::batch::capacity::CapturedShapes;
 use crate::batch::{
     BatchOutput, CallOutput, CallStatus, Generations, ScheduleOutput, Shape, StepMode,
@@ -25,6 +24,7 @@ use crate::batch::{
 };
 use crate::scheduler::types::tests::{built_in, capacity, tuned};
 use crate::scheduler::{Executor, Message, Scheduler};
+use hlse_core::contexts::ContextDecl;
 
 const PAGE: u64 = 4096;
 
@@ -162,10 +162,7 @@ fn make_hybrid_scheduler() -> TestHarness {
         host_tier: false,
         ..KvCacheConfig::default()
     });
-    cap.cache_groups = vec![
-        (ContextPolicy::append(), 16),
-        (ContextPolicy::overwrite(), 16),
-    ];
+    cap.cache_groups = vec![(ContextDecl::append(), 16), (ContextDecl::overwrite(), 16)];
     cap.functions.insert("prefill".to_owned(), 16);
     cap.functions.insert("decode".to_owned(), 16);
     cap.buckets = CapturedShapes::from(vec![
@@ -1788,10 +1785,7 @@ fn bounded_immutable_evicts_cross_class_whole_cell_when_tail_class_has_no_unheld
         host_tier: false,
         ..KvCacheConfig::default()
     });
-    cap.cache_groups = vec![
-        (ContextPolicy::append(), 16),
-        (ContextPolicy::overwrite(), 16),
-    ];
+    cap.cache_groups = vec![(ContextDecl::append(), 16), (ContextDecl::overwrite(), 16)];
     cap.functions.insert("prefill".to_owned(), 16);
     cap.functions.insert("decode".to_owned(), 16);
     cap.buckets = CapturedShapes::from(vec![
@@ -2212,7 +2206,7 @@ fn store_shortage_fast_circuits_only_the_failing_group_bucket() {
         host_tier: false,
         ..KvCacheConfig::default()
     });
-    cap.cache_groups = vec![(ContextPolicy::append(), 16)];
+    cap.cache_groups = vec![(ContextDecl::append(), 16)];
     cap.functions.insert("prefill".to_owned(), 16);
     cap.functions.insert("decode".to_owned(), 16);
     cap.buckets = CapturedShapes::from(vec![
@@ -2562,7 +2556,7 @@ fn make_two_group_disjoint_region_scheduler() -> (Scheduler, QueuePair) {
         host_tier: false,
         ..KvCacheConfig::default()
     });
-    cap.cache_groups = vec![(ContextPolicy::append(), 16)];
+    cap.cache_groups = vec![(ContextDecl::append(), 16)];
     cap.functions.insert("prefill".to_owned(), 16);
     cap.functions.insert("decode".to_owned(), 16);
     cap.buckets = CapturedShapes::from(vec![

@@ -878,9 +878,9 @@ mod link_tests {
         DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, MainProcessResponseError,
         OperatedReply, Place, RankOperation, RankReports, ResponseKind, ToPeer, decode_requests,
     };
-    use crate::batch::cache::ContextPolicy;
     use crate::batch::{self, Capacity, ErrorCode, TimingCounters};
     use crate::storage::client::ReclaimGpuInfo;
+    use hlse_core::contexts::ContextDecl;
 
     /// Returns `message` as a receiver decodes it from the payload a sender encoded.
     fn round_trip<M: Message>(message: &M) -> M {
@@ -899,8 +899,8 @@ mod link_tests {
             slots: 8,
             kv_cache: Some(proto::config::KvCacheConfig::default()),
             cache_groups: vec![
-                (ContextPolicy::append(), 64),
-                (ContextPolicy::windowed(128), 64),
+                (ContextDecl::append(), 64),
+                (ContextDecl::windowed(128), 64),
             ],
             seeds: vec![storage::Key([1; 32]), storage::Key([2; 32])],
             buckets: vec![

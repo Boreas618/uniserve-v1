@@ -1,28 +1,15 @@
 //! Chat template, video, and media fetching configuration sections.
 
 use std::collections::HashMap;
-use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::time::Duration;
 
+pub use hlse::processor::{ContentFormat, ReasoningParser};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::values;
-
-/// Which reasoning parser splits model output.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReasoningParser {
-    /// The model description's parser splits `reasoning` from
-    /// `content`.
-    #[default]
-    Auto,
-    /// Reasoning delimiter tokens stream verbatim as content.
-    None,
-}
 
 /// Chat-template rendering and reasoning output of the chat families (`chat_config`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -34,7 +21,7 @@ pub struct ChatConfig {
     pub template_kwargs: Option<HashMap<String, Value>>,
     /// How message content renders: `auto`, `string` or `openai`.
     #[serde(with = "content_format")]
-    pub template_content_format: Option<ChatTemplateContentFormat>,
+    pub template_content_format: Option<ContentFormat>,
     /// `auto` splits `reasoning` from `content`; `none` streams
     /// reasoning delimiters as content.
     pub reasoning_parser: ReasoningParser,
@@ -234,72 +221,39 @@ mod media_defaults {
     }
 }
 
-/// The shape a chat template takes message `content` in.
-///
-/// A configuration states `string` or `openai`, or leaves the shape to be detected from the
-/// template's source (`auto`, which is the field unset). `Preserve` is never stated: only detection
-/// selects it, for a template that handles both shapes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ChatTemplateContentFormat {
-    /// Content is a simple string.
-    #[default]
-    String,
-    /// Content is a list of structured parts (OpenAI format).
-    OpenAi,
-    /// String messages remain strings and structured messages remain lists.
-    Preserve,
-}
-
-impl FromStr for ChatTemplateContentFormat {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.eq_ignore_ascii_case("string") {
-            Ok(Self::String)
-        } else if value.eq_ignore_ascii_case("openai") {
-            Ok(Self::OpenAi)
-        } else {
-            Err(format!(
-                "invalid content format `{value}`; expected one of: auto, string, openai"
-            ))
-        }
-    }
-}
-
-impl fmt::Display for ChatTemplateContentFormat {
-    /// Writes the configuration literal.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::String => "string",
-            Self::OpenAi => "openai",
-            Self::Preserve => "preserve",
-        })
-    }
-}
-
 /// `chat_config.template_content_format`: `auto`, or the field unset, detects the shape.
 mod content_format {
+    use hlse::processor::ContentFormat;
     use serde::{Deserialize, Deserializer, Serializer};
 
-    use super::ChatTemplateContentFormat;
-
     pub(super) fn serialize<S: Serializer>(
-        format: &Option<ChatTemplateContentFormat>,
+        format: &Option<ContentFormat>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        match format {
-            Some(format) => serializer.collect_str(format),
-            None => serializer.serialize_str("auto"),
-        }
+        let literal = match format {
+            Some(ContentFormat::String) => "string",
+            Some(ContentFormat::OpenAi) => "openai",
+            Some(ContentFormat::Preserve) => "preserve",
+            None => "auto",
+        };
+        serializer.serialize_str(literal)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Option<ChatTemplateContentFormat>, D::Error> {
+    ) -> Result<Option<ContentFormat>, D::Error> {
         let text = String::deserialize(deserializer)?;
         if text.eq_ignore_ascii_case("auto") {
             return Ok(None);
         }
-        text.parse().map(Some).map_err(serde::de::Error::custom)
+        if text.eq_ignore_ascii_case("string") {
+            return Ok(Some(ContentFormat::String));
+        }
+        if text.eq_ignore_ascii_case("openai") {
+            return Ok(Some(ContentFormat::OpenAi));
+        }
+        Err(serde::de::Error::custom(format!(
+            "invalid content format `{text}`; expected one of: auto, string, openai"
+        )))
     }
 }

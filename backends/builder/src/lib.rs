@@ -87,10 +87,14 @@ pub enum Error {
     #[error(transparent)]
     Child(#[from] child::Error),
 
-    /// A module's files could not be sealed: a job's output that is not only regular files and
-    /// directories, or a file that cannot be read.
-    #[error("{0}")]
-    Seal(#[from] seal::Refused),
+    /// A sealed artifact, or its seal record, is not there.
+    #[error("{} is not sealed", .0.display())]
+    Unsealed(PathBuf),
+
+    /// A sealed artifact does not match its seal record, holds an unsupported entry, or its record
+    /// was not sealed under the expected key.
+    #[error("{}: {reason}", path.display())]
+    Altered { path: PathBuf, reason: String },
 }
 
 impl Error {
@@ -98,6 +102,13 @@ impl Error {
         Self::Io {
             path: path.to_owned(),
             source,
+        }
+    }
+
+    pub(crate) fn altered(path: &Path, reason: impl Into<String>) -> Self {
+        Self::Altered {
+            path: path.to_owned(),
+            reason: reason.into(),
         }
     }
 }

@@ -68,6 +68,7 @@ fn flock(file: &File, operation: FlockOperation) -> io::Result<bool> {
 
 /// Removes a service's published readiness record and socket on drop unless disarmed by
 /// [`SocketLock::disarm`] or [`Checkpointable::checkpoint`].
+#[derive(Debug)]
 struct SocketCleanup(Option<PathBuf>);
 
 impl SocketCleanup {
@@ -97,6 +98,7 @@ impl Drop for SocketCleanup {
 
 /// The lock that makes a server the owner of its socket, held for the server's life; dropping it
 /// removes the socket and the published record before releasing the ownership lock.
+#[derive(Debug)]
 pub struct SocketLock {
     // Declared before `file` so `SocketCleanup::drop` removes the ready record and socket while
     // `file` still holds the advisory `flock`.
