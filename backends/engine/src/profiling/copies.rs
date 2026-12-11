@@ -145,7 +145,7 @@ mod tests {
     /// A batch of copies to pinned host memory, as the host tier stores pages, counts its
     /// device time once its end event completed, and only once.
     #[test]
-    #[ignore = "requires a CUDA device"]
+    #[ignore = "[hw:gpu1] requires a CUDA device"]
     fn a_batch_of_host_copies_counts_its_device_time_once() -> platform::Result<()> {
         const BYTES: usize = 256 << 20;
         let device = DeviceId(0);

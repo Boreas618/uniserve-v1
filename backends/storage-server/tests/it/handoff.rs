@@ -216,13 +216,13 @@ pub(crate) mod device {
     }
 
     #[test]
-    #[ignore = "requires three CUDA devices whose copy engines address each other"]
+    #[ignore = "[hw:gpu4] requires three CUDA devices whose copy engines address each other"]
     fn an_import_reads_lent_pages_from_one_gpu_into_two_and_reshards_them() {
         on_one_host(false);
     }
 
     #[test]
-    #[ignore = "requires three CUDA devices whose copy engines address each other"]
+    #[ignore = "[hw:gpu4] requires three CUDA devices whose copy engines address each other"]
     fn an_import_pushed_from_one_gpu_into_two_reshards_the_lent_pages() {
         on_one_host(true);
     }
@@ -272,7 +272,7 @@ pub(crate) mod device {
     /// state block, the rank's own bytes, from the lender's rank of each part into the importer's
     /// rank of the same part. Each replica holds two parts of one head each, on a GPU of its own.
     #[test]
-    #[ignore = "requires four CUDA devices whose copy engines address each other"]
+    #[ignore = "[hw:gpu4] requires four CUDA devices whose copy engines address each other"]
     fn an_import_copies_a_lent_recurrent_state_block_from_the_rank_of_its_part() {
         let [first, second, third, fourth] = gpus::<4>();
         let server = gpu_server(&[], None);
@@ -457,25 +457,25 @@ pub(crate) mod device {
     }
 
     #[test]
-    #[ignore = "requires three CUDA devices, the NIXL package and a usable RDMA port"]
+    #[ignore = "[hw:gpu4] requires three CUDA devices, the NIXL package and a usable RDMA port"]
     fn an_import_reads_a_lend_in_another_server_s_gpu_through_nixl() {
         across_servers(false, Transport::Nixl);
     }
 
     #[test]
-    #[ignore = "requires three CUDA devices, the NIXL package and a usable RDMA port"]
+    #[ignore = "[hw:gpu4] requires three CUDA devices, the NIXL package and a usable RDMA port"]
     fn an_import_pushed_into_this_server_s_gpus_is_written_through_nixl() {
         across_servers(true, Transport::Nixl);
     }
 
     #[test]
-    #[ignore = "requires three CUDA devices, Mooncake Transfer Engine and a usable RDMA port"]
+    #[ignore = "[hw:gpu4] requires three CUDA devices, Mooncake Transfer Engine and a usable RDMA port"]
     fn an_import_reads_a_lend_in_another_server_s_gpu_through_the_transfer_engine() {
         across_servers(false, Transport::Mooncake);
     }
 
     #[test]
-    #[ignore = "requires three CUDA devices, Mooncake Transfer Engine and a usable RDMA port"]
+    #[ignore = "[hw:gpu4] requires three CUDA devices, Mooncake Transfer Engine and a usable RDMA port"]
     fn an_import_pushed_into_this_server_s_gpus_is_written_through_the_transfer_engine() {
         across_servers(true, Transport::Mooncake);
     }
@@ -515,7 +515,7 @@ pub(crate) mod device {
     /// [`PEER_TRANSPORT`] (or both transports when unset). It states the lend on its standard
     /// output, `lent ENDPOINT SESSION OWNER`, and holds it until its standard input ends.
     #[test]
-    #[ignore = "the second host's half of the handoff cases across two hosts, which they start there"]
+    #[ignore = "[hw:helper] the second host's half of the handoff cases across two hosts, invoked by an_import_reads_a_lend_on_another_host_through_nixl"]
     fn the_lending_half_of_a_handoff_across_hosts() {
         use std::io::{Read as _, Write as _};
 
@@ -703,25 +703,25 @@ pub(crate) mod device {
     }
 
     #[test]
-    #[ignore = "requires a second host (HLSE_PEER_HOST), two CUDA devices on each, NIXL and RDMA ports"]
+    #[ignore = "[hw:mnnvl-2node] requires a second host (HLSE_PEER_HOST), two CUDA devices on each, NIXL and RDMA ports"]
     fn an_import_reads_a_lend_on_another_host_through_nixl() {
         across_hosts(false, Transport::Nixl);
     }
 
     #[test]
-    #[ignore = "requires a second host (HLSE_PEER_HOST), two CUDA devices on each, NIXL and RDMA ports"]
+    #[ignore = "[hw:mnnvl-2node] requires a second host (HLSE_PEER_HOST), two CUDA devices on each, NIXL and RDMA ports"]
     fn an_import_pushed_from_another_host_is_written_through_nixl() {
         across_hosts(true, Transport::Nixl);
     }
 
     #[test]
-    #[ignore = "requires a second host (HLSE_PEER_HOST), two CUDA devices on each, Mooncake Transfer Engine and RDMA ports"]
+    #[ignore = "[hw:mnnvl-2node] requires a second host (HLSE_PEER_HOST), two CUDA devices on each, Mooncake Transfer Engine and RDMA ports"]
     fn an_import_reads_a_lend_on_another_host_through_the_transfer_engine() {
         across_hosts(false, Transport::Mooncake);
     }
 
     #[test]
-    #[ignore = "requires a second host (HLSE_PEER_HOST), two CUDA devices on each, Mooncake Transfer Engine and RDMA ports"]
+    #[ignore = "[hw:mnnvl-2node] requires a second host (HLSE_PEER_HOST), two CUDA devices on each, Mooncake Transfer Engine and RDMA ports"]
     fn an_import_pushed_from_another_host_is_written_through_the_transfer_engine() {
         across_hosts(true, Transport::Mooncake);
     }

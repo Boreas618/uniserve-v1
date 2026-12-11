@@ -89,7 +89,7 @@ pub(crate) fn mapped(
 /// The key with a copy there already, and a source the worker's epoch does not retain, are
 /// refused, and a request with such a key publishes none of its tensors.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_derived_tensor_holds_its_rows_once_its_copies_landed() {
     let server = serving(Gpus::Visible);
     let [first] = gpus::<1>();
@@ -208,7 +208,7 @@ fn a_derived_tensor_holds_its_rows_once_its_copies_landed() {
 /// measures the host when it starts and copies within each of its GPUs by it: a worker derives
 /// a tensor on the GPU its source lies on.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_server_without_a_calibration_derives_within_a_gpu() {
     let settings = ::storage::Settings::default();
     assert_eq!(settings.server.transfer_calibration, None);
@@ -267,7 +267,7 @@ fn a_server_without_a_calibration_derives_within_a_gpu() {
 /// nothing from being written, and the Transfer Server copies by the record, which its listing
 /// states. The start after reads the record as it is.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_server_naming_no_calibration_records_the_host_beside_an_idle_context() {
     use storage_server::transfer::Calibration;
     use storage_server::transfer::calibration::FORMAT;
@@ -501,7 +501,7 @@ pub(crate) fn record(device: DeviceId, bytes: usize) -> StorageRecord {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_manifest_stages_borrowed_device_regions_through_host_storage() {
     use ::storage::manifest::IndexRange as LogicalSpan;
     use ::storage::manifest::{
@@ -636,7 +636,7 @@ fn a_manifest_stages_borrowed_device_regions_through_host_storage() {
 /// unmeasured run, with sessions holding the GPUs' contexts throughout, beside the fixed
 /// cost of one task (a 4 KiB copy from its submission to its reported end).
 #[test]
-#[ignore = "requires four CUDA devices"]
+#[ignore = "[hw:gpu4] requires four CUDA devices"]
 fn a_four_gpu_redistribution_runs_against_its_planned_makespan() {
     use ::storage::manifest::IndexRange as LogicalSpan;
     use ::storage::manifest::{
@@ -1023,7 +1023,7 @@ fn await_release(nvml: &Nvml, client: &mut ::storage::Client, device: DeviceId, 
 /// explicit sessions exist on that GPU (avoiding per-RPC teardown/re-retain thrashing), and
 /// releases it immediately once all resources and sessions on the GPU end.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_gpu_releases_transfer_contexts_after_tasks_and_sessions_end() {
     let server = serving(Gpus::Visible);
     let pid = super::transfer_pid(&server.socket, None);
@@ -1137,7 +1137,7 @@ fn a_gpu_releases_transfer_contexts_after_tasks_and_sessions_end() {
 /// matches NVML, the copy proceeds, and closing the session releases the context, clears the
 /// overrun, drops usage back within `quota`, and delivers `Event::LiftReclaim`.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_quota_without_room_for_the_context_records_an_overrun_and_reclaims_until_released() {
     let server = serving(Gpus::Visible);
     let pid = super::transfer_pid(&server.socket, None);
@@ -1257,7 +1257,7 @@ fn a_quota_without_room_for_the_context_records_an_overrun_and_reclaims_until_re
 /// engine gives back its cache's segments, so that a release which went on after the
 /// response is seen.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_released_storage_has_left_its_gpu_when_the_release_is_responded() {
     /// The storages given back together, each `PARTS` allocation granularities long: 8 GiB
     /// of the 2 MiB granularity of a GB200.
@@ -1337,7 +1337,7 @@ fn weights_on(head: &mut ::storage::Client, gpu: [u8; 16]) -> Vec<(Vec<u64>, u64
 /// successor maps stay on the GPU; the restore returns them to the GPU
 /// they left and to its quota.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_epochs_own_weights_move_to_host_storage_and_back() {
     let server = serving(Gpus::Visible);
     let [first] = gpus::<1>();
@@ -1431,7 +1431,7 @@ fn lists(transfer: &::storage::protocol::TransferListing, link: &Link) -> bool {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_transfer_copies_within_a_gpu_and_with_the_host() {
     let server = serving(Gpus::Visible);
     let mut head = head(&server.socket);
@@ -1511,7 +1511,7 @@ fn a_transfer_copies_within_a_gpu_and_with_the_host() {
 }
 
 #[test]
-#[ignore = "requires two CUDA devices whose copy engines address each other"]
+#[ignore = "[hw:gpu4] requires two CUDA devices whose copy engines address each other"]
 fn a_transfer_copies_between_gpus() {
     let server = serving(Gpus::Visible);
     let mut head = head(&server.socket);
@@ -1567,7 +1567,7 @@ fn a_transfer_copies_between_gpus() {
 }
 
 #[test]
-#[ignore = "requires two CUDA devices whose allocations export fabric handles (IMEX)"]
+#[ignore = "[hw:gpu4] requires two CUDA devices whose allocations export fabric handles (IMEX)"]
 fn a_fabric_region_is_copied_by_the_handle_its_creator_exported() {
     let [first, last] = gpus::<2>();
     assert_eq!(HandleType::probe(first).unwrap(), HandleType::Fabric);

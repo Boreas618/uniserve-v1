@@ -67,7 +67,7 @@ fn busy(stream: &Stream, buffer: &DeviceAllocation, rounds: usize) -> f32 {
 /// device to device, and repeats the frames' mapping while the device is busy with other work
 /// to see whether either side waits for the other.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn frame_mapping_costs_against_copies() {
     let _driver = exclusive_driver();
     let stream = Stream::with_least_priority(DEVICE).unwrap();

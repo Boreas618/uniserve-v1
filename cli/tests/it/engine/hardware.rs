@@ -34,7 +34,7 @@ const DEVICE_BOUND: Duration = Duration::from_secs(1800);
 /// context through freed state once another device's context was reset too, so the case takes
 /// two devices; the FP32 fixture has no kernels on a device.
 #[test]
-#[ignore = "needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
+#[ignore = "[hw:gpu4] needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
 fn an_engine_on_a_device_shut_down_while_asleep_exits_in_order() {
     let directory = tempfile::tempdir().unwrap();
     let storage = StorageServer::with_transfer_server(transfer_program());
@@ -121,7 +121,7 @@ fn an_engine_on_a_device_shut_down_while_asleep_exits_in_order() {
 /// maps, which no process maps once it is gone (`service::shm`, `docs/architecture.md`,
 /// the orderly close).
 #[test]
-#[ignore = "needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
+#[ignore = "[hw:gpu4] needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
 fn an_engine_killed_while_it_serves_leaves_no_nccl_shared_memory_once_reaped() {
     let directory = tempfile::tempdir().unwrap();
     let storage = StorageServer::with_transfer_server(transfer_program());
@@ -180,7 +180,7 @@ fn an_engine_killed_while_it_serves_leaves_no_nccl_shared_memory_once_reaped() {
 /// formed, which no process maps once it is gone (`service::shm`, `docs/architecture.md`,
 /// the orderly close).
 #[test]
-#[ignore = "needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
+#[ignore = "[hw:gpu4] needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
 fn an_engine_whose_start_fails_after_its_group_formed_leaves_no_nccl_shared_memory_once_reaped() {
     let directory = tempfile::tempdir().unwrap();
     let storage = StorageServer::with_transfer_server(transfer_program());
@@ -307,7 +307,7 @@ fn transfer_program() -> storage_server::Program {
 /// `expert_exchange` keys), so none of the NCCL shared memory the serving process mapped is left
 /// in `/dev/shm` (`docs/architecture.md`, the orderly close).
 #[test]
-#[ignore = "needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
+#[ignore = "[hw:gpu4] needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
 fn an_engine_of_a_dedicated_expert_group_releases_its_exchange_when_it_shuts_down() {
     let directory = tempfile::tempdir().unwrap();
     let storage = StorageServer::with_transfer_server(transfer_program());
@@ -492,7 +492,7 @@ fn media_epoch_serves_and_shuts_down(deployment: Deployment, peer_rank: u32) {
 /// two processes: the scheduler node and its peer each start their own host's ranks, and both
 /// serve.
 #[test]
-#[ignore = "reads the headers of a released FastH3 checkpoint, which the repository does not hold"]
+#[ignore = "[hw:checkpoint] reads the headers of a released FastH3 checkpoint, which the repository does not hold"]
 fn a_media_epoch_whose_replicas_lie_on_two_hosts_serves_and_shuts_down() {
     media_epoch_serves_and_shuts_down((testkit::layouts::fasth3_ulysses4x2_two_host, fast_h3()), 4);
 }
@@ -502,7 +502,7 @@ fn a_media_epoch_whose_replicas_lie_on_two_hosts_serves_and_shuts_down() {
 /// groups across its processes: the scheduler node, which holds ranks 0 to 3 of the `model`
 /// group, and its peer, which holds ranks 4 to 7, both start and serve.
 #[test]
-#[ignore = "reads the headers of the released MiniMax-H3 checkpoint, which the repository does not hold"]
+#[ignore = "[hw:checkpoint] reads the headers of the released MiniMax-H3 checkpoint, which the repository does not hold"]
 fn a_media_epoch_whose_replica_spans_two_hosts_serves_and_shuts_down() {
     media_epoch_serves_and_shuts_down((testkit::layouts::ulysses8_two_host, minimax_h3()), 4);
 }
@@ -510,7 +510,7 @@ fn a_media_epoch_whose_replica_spans_two_hosts_serves_and_shuts_down() {
 /// The two-host reference deployment, `testkit::layouts::ulysses8_reference_two_host`,
 /// whose text encoder lies on `host-0`'s four devices: both processes start and serve.
 #[test]
-#[ignore = "reads the headers of the released MiniMax-H3 checkpoint, which the repository does not hold"]
+#[ignore = "[hw:checkpoint] reads the headers of the released MiniMax-H3 checkpoint, which the repository does not hold"]
 fn the_two_host_reference_epoch_serves_and_shuts_down() {
     media_epoch_serves_and_shuts_down(
         (testkit::layouts::ulysses8_reference_two_host, minimax_h3()),
@@ -594,7 +594,7 @@ fn assert_zero_checkpoint_derivation(requests: &mut Connection, ranks: usize) {
 /// checkpoint and published nothing from reads, every byte derived on its GPU from epoch 1's
 /// (`docs/architecture.md`, Copy manifests).
 #[test]
-#[ignore = "needs GPUs 0, 1 and 2 and the released Qwen3-30B-A3B"]
+#[ignore = "[hw:gpu4] needs GPUs 0, 1 and 2 and the released Qwen3-30B-A3B"]
 fn an_epoch_of_another_tensor_degree_reads_no_weight_from_the_checkpoint() {
     // The host's calibration, measured as an operator measures it for
     // `storage_config.transfer_calibration`.
@@ -648,7 +648,7 @@ fn an_epoch_of_another_tensor_degree_reads_no_weight_from_the_checkpoint() {
 /// starts at TP2 on GPUs 1 and 2 on the target server with the source server's TCP endpoint in
 /// `weight_peers`.
 #[test]
-#[ignore = "needs GPUs 0, 1 and 2, fabric/RDMA and the released Qwen3-30B-A3B"]
+#[ignore = "[hw:gpu4] needs GPUs 0, 1 and 2, fabric/RDMA and the released Qwen3-30B-A3B"]
 fn an_epoch_on_another_host_reads_no_weight_from_the_checkpoint() {
     let calibrated = tempfile::tempdir().unwrap();
     let calibration = calibrated.path().join("transfer.json");

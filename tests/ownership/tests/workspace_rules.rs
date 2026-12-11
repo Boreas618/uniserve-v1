@@ -741,3 +741,28 @@ fn subworkspace_lockfiles_match_root_cargo_lock() {
         drift.join(", ")
     );
 }
+
+#[test]
+fn every_ignored_test_declares_a_valid_hardware_tier() {
+    let root = workspace_root();
+    let script = root.join("tests/support/src/hlse_testing/rust_gpu_suites.py");
+    assert!(
+        script.is_file(),
+        "missing hardware-tier Rust test validator at {}",
+        script.display()
+    );
+    let output = require_ok(
+        Command::new("python3")
+            .arg(&script)
+            .arg("validate")
+            .current_dir(&root)
+            .output(),
+        "failed to run rust_gpu_suites.py validate",
+    );
+    assert!(
+        output.status.success(),
+        "ignored Rust hardware-tier validation failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

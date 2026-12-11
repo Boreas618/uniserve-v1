@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import json
 import os
 import re
 import shlex
@@ -679,6 +680,97 @@ def cmd_validate() -> int:
     return 0
 
 
+def cmd_list(proofs: bool, suites: bool, verus: bool, as_json: bool) -> int:
+    models = list_models()
+    selected: list[str] = []
+    for model in models:
+        model_dir, data = load_model(model)
+        if proofs:
+            proof = data.get("proof", {})
+            mods = proof.get("modules")
+            if not mods:
+                proof_dir = model_dir / "proof"
+                mods = (
+                    sorted(p.stem for p in proof_dir.glob("*.tla"))
+                    if proof_dir.is_dir()
+                    else []
+                )
+            if not mods:
+                continue
+        if suites and not data.get("suite"):
+            continue
+        if verus and not data.get("verus"):
+            continue
+        selected.append(model)
+    if as_json:
+        print(json.dumps(selected))
+    else:
+        for model in selected:
+            print(model)
+    return 0
+
+
+def _has_proof_modules(model: str) -> bool:
+    model_dir, data = load_model(model)
+    if data.get("proof", {}).get("modules"):
+        return True
+    proof_dir = model_dir / "proof"
+    return proof_dir.is_dir() and any(proof_dir.glob("*.tla"))
+
+
+def cmd_prove_all(models: list[str]) -> int:
+    targets = models or [m for m in list_models() if _has_proof_modules(m)]
+    failed: list[str] = []
+    for model in targets:
+        proc = subprocess.run([str(SCRIPTS_DIR / "prove.sh"), model])
+        if proc.returncode != 0:
+            failed.append(model)
+    if failed:
+        print(
+            f"FAIL: TLAPS proofs failed for: {', '.join(failed)}",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def cmd_suite_all(models: list[str], exclude_parts: list[str]) -> int:
+    excluded = set(exclude_parts)
+    targets = models or [
+        m for m in list_models() if load_model(m)[1].get("suite")
+    ]
+    failed: list[str] = []
+    orig_logs = os.environ.get("TLC_LOGS")
+    for model in targets:
+        _, data = load_model(model)
+        suite = data.get("suite")
+        if not suite:
+            continue
+        parts = [p for p in suite.get("default_parts", []) if p not in excluded]
+        if not parts:
+            continue
+        # Preserve per-model log isolation when running multiple models with
+        # a shared TLC_LOGS root.
+        if orig_logs and len(targets) > 1:
+            os.environ["TLC_LOGS"] = str(Path(orig_logs) / model / "suite")
+        try:
+            rc = cmd_suite(model, parts)
+        finally:
+            if orig_logs is None:
+                os.environ.pop("TLC_LOGS", None)
+            else:
+                os.environ["TLC_LOGS"] = orig_logs
+        if rc != 0:
+            failed.append(model)
+    if failed:
+        print(
+            f"FAIL: verification suites failed for: {', '.join(failed)}",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Generic formal verification model runner."
@@ -702,7 +794,21 @@ def main() -> int:
     p_suite.add_argument("model")
     p_suite.add_argument("parts", nargs="*")
 
-    sub.add_parser("list")
+    p_list = sub.add_parser("list")
+    p_list.add_argument("--proofs", action="store_true")
+    p_list.add_argument("--suites", action="store_true")
+    p_list.add_argument("--verus", action="store_true")
+    p_list.add_argument("--json", action="store_true")
+
+    p_prove_all = sub.add_parser("prove-all")
+    p_prove_all.add_argument("models", nargs="*")
+
+    p_suite_all = sub.add_parser("suite-all")
+    p_suite_all.add_argument(
+        "--exclude-part", action="append", default=[], dest="exclude_parts"
+    )
+    p_suite_all.add_argument("models", nargs="*")
+
     sub.add_parser("validate")
 
     args = parser.parse_args()
@@ -717,9 +823,11 @@ def main() -> int:
     if args.command == "suite":
         return cmd_suite(args.model, args.parts)
     if args.command == "list":
-        for model in list_models():
-            print(model)
-        return 0
+        return cmd_list(args.proofs, args.suites, args.verus, args.json)
+    if args.command == "prove-all":
+        return cmd_prove_all(args.models)
+    if args.command == "suite-all":
+        return cmd_suite_all(args.models, args.exclude_parts)
     if args.command == "validate":
         return cmd_validate()
     return 2

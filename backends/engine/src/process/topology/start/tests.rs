@@ -623,7 +623,7 @@ fn qwen_vision() -> std::path::PathBuf {
 }
 
 #[test]
-#[ignore = "reads the headers of a released Qwen3.6 checkpoint, which the repository does not hold"]
+#[ignore = "[hw:checkpoint] reads the headers of a released Qwen3.6 checkpoint, which the repository does not hold"]
 fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefills() {
     let server = StorageServer::start();
     // The fixture's launch, one rank of one group with prefill buckets of up to 32 tokens, over
@@ -755,7 +755,7 @@ queue_depth = 2
 /// a successor epoch of the layout finds the region holding every unit past those it reserves,
 /// over the segments the start's rank created.
 #[test]
-#[ignore = "reads the headers of a released FastH3 checkpoint, which the repository does not hold"]
+#[ignore = "[hw:checkpoint] reads the headers of a released FastH3 checkpoint, which the repository does not hold"]
 fn a_meta_start_of_a_model_of_overwritten_contexts_lays_out_their_classes_alone() {
     let server = StorageServer::start();
     let launch = fast_h3_launch();

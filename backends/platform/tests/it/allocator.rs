@@ -80,7 +80,7 @@ fn with_budget(device: &platform::Device, budget: &Arc<RecordingBudget>) -> Allo
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn an_allocation_over_the_device_budget_fails_before_it_maps_anything() {
     let _driver = exclusive_driver();
     let device = platform::Device::new(DEVICE).unwrap();
@@ -112,7 +112,7 @@ fn an_allocation_over_the_device_budget_fails_before_it_maps_anything() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_freed_block_is_given_out_again_at_its_address_with_its_contents() {
     let _driver = exclusive_driver();
     let device = platform::Device::new(DEVICE).unwrap();
@@ -154,7 +154,7 @@ fn a_freed_block_is_given_out_again_at_its_address_with_its_contents() {
 /// storage back to the driver and the budget while the parts before it keep their addresses and
 /// contents, and a suspension and restore afterwards bring back only what is still held.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn parts_lie_back_to_back_and_a_released_tail_leaves_the_budget() {
     let _driver = exclusive_driver();
     let device = platform::Device::new(DEVICE).unwrap();
@@ -236,7 +236,7 @@ fn parts_lie_back_to_back_and_a_released_tail_leaves_the_budget() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn each_pool_has_its_own_range_and_a_block_exports_a_working_descriptor() {
     let _driver = exclusive_driver();
     let device = platform::Device::new(DEVICE).unwrap();
@@ -286,7 +286,7 @@ fn each_pool_has_its_own_range_and_a_block_exports_a_working_descriptor() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_suspended_allocator_gives_its_budget_back_and_restores_its_blocks() {
     let _driver = exclusive_driver();
     let device = platform::Device::new(DEVICE).unwrap();
@@ -352,7 +352,7 @@ fn a_suspended_allocator_gives_its_budget_back_and_restores_its_blocks() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
     let _driver = exclusive_driver();
     let device = platform::Device::new(DEVICE).unwrap();
@@ -445,7 +445,7 @@ fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
 /// nothing mapped is
 /// [`an_allocation_over_the_device_budget_fails_before_it_maps_anything`].)
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
     let _driver = exclusive_driver();
     let device = platform::Device::new(DEVICE).unwrap();
@@ -609,7 +609,7 @@ fn with_adapter(device: &platform::Device, quota: &Arc<SharedQuota>) -> Allocato
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn several_allocators_of_one_pool_reserve_one_quota_through_an_adapter() {
     let _driver = exclusive_driver();
     let device = platform::Device::new(DEVICE).unwrap();
@@ -649,7 +649,7 @@ fn several_allocators_of_one_pool_reserve_one_quota_through_an_adapter() {
 /// naming a handle the driver has taken back, and once the restore has mapped
 /// new storage the same buffer exports that storage.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn an_exported_block_follows_the_storage_a_restore_maps() {
     let _driver = exclusive_driver();
     let device = platform::Device::new(DEVICE).unwrap();
