@@ -19,6 +19,14 @@ use super::host_pages::{self, HostPart, HostParts};
 use crate::error::{Error, Result};
 use crate::storage::client::StorageClient;
 
+/// Declared mapping parameters of one permanent host KV region on this rank.
+#[derive(Clone, Copy)]
+pub(crate) struct HostRegionSpec<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) part_bytes: u64,
+    pub(crate) active_units: u32,
+}
+
 /// One temporary switch-time host part mapped and registered outside `KvStorage`'s mutex, ready
 /// for microsecond installation into [`HostCache`].
 pub(crate) struct MappedTemporaryHost {
@@ -174,7 +182,7 @@ impl HostCache {
     pub(crate) fn map(
         (mapped, client): (&HostParts, &StorageClient),
         device: DeviceId,
-        (regions, part): (&[Option<(&str, u64)>], u32),
+        (regions, part): (&[Option<HostRegionSpec<'_>>], u32),
         stream: Stream,
     ) -> Result<Self> {
         // A part the device's rank index creates lies on the host NUMA node closest to the
@@ -182,12 +190,19 @@ impl HostCache {
         let numa_node = host_pages::numa_node(device);
 
         let mut parts = BTreeMap::new();
-        for (name, bytes) in regions.iter().flatten() {
-            if parts.contains_key(*name) {
+        for spec in regions.iter().flatten() {
+            if parts.contains_key(spec.name) {
                 continue;
             }
-            let held = mapped.map(client, device, (name, part), *bytes, numa_node)?;
-            parts.insert((*name).to_owned(), held);
+            let held = mapped.map(
+                client,
+                device,
+                (spec.name, part),
+                spec.part_bytes,
+                Some(spec.active_units),
+                numa_node,
+            )?;
+            parts.insert(spec.name.to_owned(), held);
         }
 
         Ok(Self {
@@ -195,7 +210,7 @@ impl HostCache {
                 parts,
                 regions
                     .iter()
-                    .map(|region| region.map(|(name, _)| name.to_owned()))
+                    .map(|region| region.map(|spec| spec.name.to_owned()))
                     .collect(),
             ),
             stream,
@@ -211,18 +226,26 @@ impl HostCache {
         }
     }
 
-    /// Maps and registers temporary switch-time host parts `entries` (`(class, region_name,
-    /// part_bytes, region_number)` each) for `part` on `device` outside `KvStorage`'s mutex.
+    /// Maps and incrementally registers temporary switch-time host parts `entries` (`(class,
+    /// region_name, part_bytes, region_number, active_units)` each) for `part` on `device`
+    /// outside `KvStorage`'s mutex.
     pub(crate) fn map_temporary(
         (mapped, client): (&HostParts, &StorageClient),
         device: DeviceId,
-        entries: &[(u8, String, u64, u8)],
+        entries: &[(u8, String, u64, u8, Option<u32>)],
         part: u32,
     ) -> Result<Vec<MappedTemporaryHost>> {
         let numa_node = host_pages::numa_node(device);
         let mut ready = Vec::with_capacity(entries.len());
-        for (class, name, bytes, region) in entries {
-            let held = mapped.map(client, device, (name, part), *bytes, numa_node)?;
+        for (class, name, bytes, region, active_units) in entries {
+            let held = mapped.map(
+                client,
+                device,
+                (name, part),
+                *bytes,
+                *active_units,
+                numa_node,
+            )?;
             ready.push(MappedTemporaryHost {
                 class: *class,
                 name: name.clone(),

@@ -1977,7 +1977,23 @@ impl WeightBinding {
             return Ok(Vec::new());
         }
 
-        let host_parts = &self.switch_host_parts;
+        let host_parts = self.switch_host_parts.as_ref();
+        let map_entries: Vec<(u8, String, u64, u8, Option<u32>)> = entries
+            .iter()
+            .map(|(class, name, part_bytes, region_number)| {
+                let active_units = attachments
+                    .iter()
+                    .find(|attach| attach.region.name == *name)
+                    .map(|attach| attach.region.units);
+                (
+                    *class,
+                    name.clone(),
+                    *part_bytes,
+                    *region_number,
+                    active_units,
+                )
+            })
+            .collect();
         let epoch_ctx = crate::process::control::host::EpochContext::current();
         let results: Vec<Result<Vec<(String, Place)>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = selected
@@ -1995,15 +2011,20 @@ impl WeightBinding {
                         all_installed,
                     )| {
                         let epoch_ctx = epoch_ctx.clone();
+                        let map_entries = &map_entries;
                         scope.spawn(move || -> Result<Vec<(String, Place)>> {
                             let _ctx = epoch_ctx.enter();
+                            // Always resolve through the process-wide `HostParts` registry so
+                            // already-installed regions growing `active_units` incrementally
+                            // register only newly active segments outside `Mutex<KvStorage>`,
+                            // while co-resident epochs reuse live portable registrations in O(1).
+                            let mapped = crate::storage::pool::host::HostCache::map_temporary(
+                                (host_parts, &client),
+                                device,
+                                map_entries,
+                                part,
+                            )?;
                             if !all_installed {
-                                let mapped = crate::storage::pool::host::HostCache::map_temporary(
-                                    (host_parts, &client),
-                                    device,
-                                    entries,
-                                    part,
-                                )?;
                                 let host_stream = if needs_stream {
                                     Some(platform::Stream::with_least_priority(device)?)
                                 } else {
@@ -2164,13 +2185,16 @@ impl WeightBinding {
         for sub in worker_subs {
             let _ = sub.wait();
         }
+        // Drop this epoch's `Arc<HostPart>` handles first so the last epoch's strong count hits
+        // zero (unregistering and unmapping cleanly outside `Mutex<KvStorage>`), then prune dead
+        // weak slots without disturbing any sibling co-resident epoch that still shares a part.
+        drop(dropped_parts);
         for (name, part) in evicted {
-            self.switch_host_parts.remove(&name, part);
+            self.switch_host_parts.prune(&name, part);
         }
         for name in names {
-            self.switch_host_parts.remove_region(name);
+            self.switch_host_parts.prune_region(name);
         }
-        drop(dropped_parts);
     }
 
     /// Returns parked free physical slabs held in this process's resident [`SlabPool`] on the

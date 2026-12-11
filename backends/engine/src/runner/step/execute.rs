@@ -202,10 +202,8 @@ impl ModelRunner {
         };
 
         let timing_pair = {
-            let mut rb = lock(readback);
-            let start_ev = rb.take_timing_event();
-            let end_ev = rb.take_timing_event();
-            drop(rb);
+            let start_ev = Readback::take_timing_event(readback);
+            let end_ev = Readback::take_timing_event(readback);
             start_ev.record(stream).ok().map(|()| (start_ev, end_ev))
         };
 
@@ -234,7 +232,7 @@ impl ModelRunner {
         });
 
         span::begin(Stage::CopyOut, id);
-        let pending = lock(readback).issue(&outputs, stream)?;
+        let pending = Readback::issue(readback, &outputs, stream)?;
 
         Ok(Flight {
             bucket,

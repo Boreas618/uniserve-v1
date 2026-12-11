@@ -1,13 +1,13 @@
 //! Host-tier prefix storing, copy-budget wave pacing, and demotion replies.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crossbeam_channel::Sender;
 use hlse_core::serving::{Input, Store};
 use storage::Key;
-use storage::runtime::{self, Completion};
+use storage::runtime::{self, Completion, GroupId};
 
-use super::DemoteUnheld;
+use super::{DemoteUnheld, QueuedDemote};
 use crate::scheduler::serving::StoreEnd;
 use crate::scheduler::{Scheduler, WorkerGroup, types};
 
@@ -307,6 +307,11 @@ impl Scheduler {
             // leaving unrelated groups' queues untouched.
             if queue.is_empty() && !failed_buckets.is_empty() {
                 for bucket in std::mem::take(&mut failed_buckets) {
+                    for demote in self.tier.demoting_unheld.values_mut() {
+                        if demote.queued_demotes.contains_key(&bucket) {
+                            demote.failed_buckets.insert(bucket);
+                        }
+                    }
                     if let Some(pending) = self.tier.pending_stores.remove(&bucket) {
                         queue.extend(pending.into_iter().map(|k| (k, StoreEnd::Failed)));
                     }
@@ -334,6 +339,7 @@ impl Scheduler {
                 self.blocks.reserve.evicted(index, key, &places);
             }
         }
+        self.advance_demote_unheld();
         self.flush_stores();
         self.flush_evicts();
         if offload_drained {
@@ -360,7 +366,12 @@ impl Scheduler {
             .tier
             .demoting_unheld
             .iter()
-            .filter_map(|(&region, demote)| demote.pending.is_empty().then_some(region))
+            .filter_map(|(&region, demote)| {
+                (demote.pending.is_empty()
+                    && demote.queued_reclaims.is_empty()
+                    && demote.queued_demotes.is_empty())
+                .then_some(region)
+            })
             .collect();
         for region in finished_regions {
             if let Some(demote) = self.tier.demoting_unheld.remove(&region) {
@@ -473,11 +484,236 @@ impl Scheduler {
         self.reply_to_demote();
     }
 
+    /// Remaining host-store wave capacity (in keys) for `(group, class)` derived strictly from
+    /// `copy_budget`, currently in-flight/queued/staged store bytes, and `Pair::max_store_keys()`.
+    fn demote_wave_limit(&self, group: GroupId, class: u8, staged_group_bytes: u64) -> usize {
+        let max_ring_keys = self.pair.max_store_keys();
+        let pending_len = self
+            .tier
+            .pending_stores
+            .get(&(group, class))
+            .map_or(0, VecDeque::len);
+        let block_bytes = self.class_block_bytes(class).max(1);
+        let in_flight = self
+            .tier
+            .store_bytes_in_flight
+            .get(&group)
+            .copied()
+            .unwrap_or(0);
+        let queued_bytes = (pending_len as u64).saturating_mul(block_bytes);
+        let committed = in_flight
+            .saturating_add(queued_bytes)
+            .saturating_add(staged_group_bytes);
+        let by_budget = if self.policy.budget.copy_budget == 0 {
+            max_ring_keys.saturating_sub(pending_len)
+        } else {
+            let remaining = self.policy.budget.copy_budget.saturating_sub(committed);
+            if committed == 0 {
+                usize::try_from(remaining / block_bytes)
+                    .unwrap_or(usize::MAX)
+                    .max(1)
+            } else {
+                usize::try_from(remaining / block_bytes).unwrap_or(usize::MAX)
+            }
+        };
+        by_budget.min(max_ring_keys)
+    }
+
+    /// Whether any active `DemoteUnheld` has queued work immediately eligible to advance on the
+    /// next scheduler step (remaining reclaims, failed-bucket fallbacks, or demotes with positive
+    /// `copy_budget` / ring capacity).
+    pub(in crate::scheduler) fn has_ready_demote_unheld(&self) -> bool {
+        self.tier.demoting_unheld.values().any(|demote| {
+            !demote.queued_reclaims.is_empty()
+                || demote
+                    .queued_demotes
+                    .iter()
+                    .any(|(&(group, class), queue)| {
+                        !queue.is_empty()
+                            && (demote.failed_buckets.contains(&(group, class))
+                                || !self.tier.has_host_class(class)
+                                || self.demote_wave_limit(group, class, 0) > 0)
+                    })
+        })
+    }
+
+    /// Advances queued `DemoteUnheld` reclaims and demotions by at most one `max_evict_keys()`
+    /// reclaim slice and one `copy_budget`/`max_store_keys()` store wave per `(group, class)`
+    /// bucket, keeping per-tick CPU work O(wave) rather than O(total cached blocks).
+    pub(in crate::scheduler) fn advance_demote_unheld(&mut self) {
+        if self.tier.demoting_unheld.is_empty() {
+            return;
+        }
+        let regions: Vec<u8> = self.tier.demoting_unheld.keys().copied().collect();
+        let mut reclaim_budget = self.pair.max_evict_keys();
+        let mut staged_group_bytes: HashMap<GroupId, u64> = HashMap::new();
+        let mut any_inputs = false;
+
+        for region in regions {
+            let mut reclaims_batch = Vec::new();
+            let mut demotes_batch = Vec::new();
+            let mut joined_pending: Vec<(Key, usize)> = Vec::new();
+
+            if let Some(demote) = self.tier.demoting_unheld.get_mut(&region) {
+                while reclaim_budget > 0 {
+                    let Some(block) = demote.queued_reclaims.pop_front() else {
+                        break;
+                    };
+                    reclaims_batch.push(block);
+                    reclaim_budget -= 1;
+                }
+            }
+
+            let buckets: Vec<(GroupId, u8)> = self
+                .tier
+                .demoting_unheld
+                .get(&region)
+                .map(|demote| demote.queued_demotes.keys().copied().collect())
+                .unwrap_or_default();
+
+            for (group, class) in buckets {
+                let fallback_reclaim = !self.tier.has_host_class(class)
+                    || self
+                        .tier
+                        .demoting_unheld
+                        .get(&region)
+                        .is_some_and(|d| d.failed_buckets.contains(&(group, class)));
+
+                if fallback_reclaim {
+                    // Fast-circuit failed or detached host buckets directly to `Input::Reclaim`
+                    // bounded by `reclaim_budget` (`Pair::max_evict_keys()`) without issuing extra
+                    // `Store`s.
+                    let mut remove_bucket = false;
+                    if let Some(demote) = self.tier.demoting_unheld.get_mut(&region)
+                        && let Some(queue) = demote.queued_demotes.get_mut(&(group, class))
+                    {
+                        while reclaim_budget > 0 {
+                            let Some(QueuedDemote {
+                                group_idx,
+                                block,
+                                key,
+                            }) = queue.pop_front()
+                            else {
+                                break;
+                            };
+                            let digest = hlse_core::key::Key(key.0);
+                            let contexts = self.serving.contexts();
+                            let still_unheld = contexts
+                                .shared_entry(group_idx, &digest)
+                                .and_then(|shared| shared.id)
+                                == Some(block)
+                                && self
+                                    .handoff
+                                    .adopted_holders
+                                    .effective_holder_count(contexts, group_idx, &key)
+                                    == 0;
+                            if still_unheld {
+                                reclaims_batch.push(block);
+                                reclaim_budget -= 1;
+                            }
+                        }
+                        remove_bucket = queue.is_empty();
+                    }
+                    if remove_bucket
+                        && let Some(demote) = self.tier.demoting_unheld.get_mut(&region)
+                    {
+                        demote.queued_demotes.remove(&(group, class));
+                    }
+                    continue;
+                }
+
+                let already_staged = staged_group_bytes.get(&group).copied().unwrap_or(0);
+                let mut wave_budget = self.demote_wave_limit(group, class, already_staged);
+                if wave_budget == 0 {
+                    continue;
+                }
+                let block_bytes = self.class_block_bytes(class).max(1);
+                let mut remove_bucket = false;
+                if let Some(demote) = self.tier.demoting_unheld.get_mut(&region)
+                    && let Some(queue) = demote.queued_demotes.get_mut(&(group, class))
+                {
+                    while wave_budget > 0 {
+                        let Some(QueuedDemote {
+                            group_idx,
+                            block,
+                            key,
+                        }) = queue.pop_front()
+                        else {
+                            break;
+                        };
+                        let digest = hlse_core::key::Key(key.0);
+                        let contexts = self.serving.contexts();
+                        let still_live_unheld = contexts
+                            .shared_entry(group_idx, &digest)
+                            .and_then(|shared| shared.id)
+                            == Some(block)
+                            && self
+                                .handoff
+                                .adopted_holders
+                                .effective_holder_count(contexts, group_idx, &key)
+                                == 0
+                            && !contexts.has_tier_block(&digest);
+                        if !still_live_unheld {
+                            continue;
+                        }
+                        if self.tier.storing.contains_key(&key) {
+                            joined_pending.push((key, block));
+                        } else {
+                            demotes_batch.push((block, key));
+                            let entry = staged_group_bytes.entry(group).or_default();
+                            *entry = entry.saturating_add(block_bytes);
+                            wave_budget -= 1;
+                        }
+                    }
+                    remove_bucket = queue.is_empty();
+                }
+                if remove_bucket && let Some(demote) = self.tier.demoting_unheld.get_mut(&region) {
+                    demote.queued_demotes.remove(&(group, class));
+                }
+            }
+
+            if !joined_pending.is_empty()
+                && let Some(demote) = self.tier.demoting_unheld.get_mut(&region)
+            {
+                for (key, block) in joined_pending {
+                    demote.pending.insert(key, block);
+                }
+            }
+
+            if reclaims_batch.is_empty() && demotes_batch.is_empty() {
+                continue;
+            }
+            any_inputs = true;
+            let mut issued = HashSet::new();
+            for block in reclaims_batch {
+                self.take(Input::Reclaim { block });
+            }
+            for (block, key) in demotes_batch {
+                self.tier.offered.insert(key);
+                self.take(Input::Demote { block });
+            }
+            self.perform_into(Some(&mut issued));
+            if let Some(demote) = self.tier.demoting_unheld.get_mut(&region) {
+                for key in issued {
+                    if let Some(store) = self.tier.storing.get(&key) {
+                        demote.pending.insert(key, store.block());
+                    }
+                }
+            }
+        }
+
+        if any_inputs {
+            self.flush_stores();
+            self.flush_evicts();
+        }
+    }
+
     /// `DemoteUnheld`: reclaims superseded decode checkpoints and sub-block tails on `region`
     /// directly via `Input::Reclaim`, and offloads remaining **unheld** published full blocks
     /// (`holder_count == 0`, not yet on host) of classes in `hosted ∪ switch_hosted` to the host
-    /// tier via `Input::Demote` when `units == 0` or unowned pages reach past `units`, replying
-    /// with [`types::DemotedUnheld`] once all issued host stores finish.
+    /// tier via `Input::Demote` when `units == 0` or unowned pages reach past `units`, advancing
+    /// incrementally within `copy_budget` / ring limits and replying with [`types::DemotedUnheld`]
+    /// once all issued host stores finish.
     pub(in crate::scheduler) fn demote_unheld(
         &mut self,
         region: u8,
@@ -496,30 +732,23 @@ impl Scheduler {
                 by_class: earlier.by_class,
             });
         }
-        let mut demotes = Vec::new();
         let mut pending: HashMap<Key, usize> = HashMap::new();
-        for (block, key, class) in live_unheld {
-            if !self.tier.has_host_class(class) {
+        let mut queued_demotes: BTreeMap<(GroupId, u8), VecDeque<QueuedDemote>> = BTreeMap::new();
+        for candidate in live_unheld {
+            if !self.tier.has_host_class(candidate.class) {
                 continue;
             }
-            if self.tier.storing.contains_key(&key) {
-                pending.insert(key, block);
-            } else {
-                demotes.push((block, key));
-            }
-        }
-        let mut issued = HashSet::new();
-        for block in reclaims {
-            self.take(Input::Reclaim { block });
-        }
-        for (block, key) in demotes {
-            self.tier.offered.insert(key);
-            self.take(Input::Demote { block });
-        }
-        self.perform_into(Some(&mut issued));
-        for key in issued {
-            if let Some(store) = self.tier.storing.get(&key) {
-                pending.insert(key, store.block());
+            if self.tier.storing.contains_key(&candidate.key) {
+                pending.insert(candidate.key, candidate.block);
+            } else if let Some(group) = self.groups.get(candidate.group).map(WorkerGroup::id) {
+                queued_demotes
+                    .entry((group, candidate.class))
+                    .or_default()
+                    .push_back(QueuedDemote {
+                        group_idx: candidate.group,
+                        block: candidate.block,
+                        key: candidate.key,
+                    });
             }
         }
         self.tier.demoting_unheld.insert(
@@ -527,11 +756,15 @@ impl Scheduler {
             DemoteUnheld {
                 reply,
                 pending,
+                queued_reclaims: VecDeque::from(reclaims),
+                queued_demotes,
+                failed_buckets: HashSet::new(),
                 blocks: 0,
                 bytes: 0,
                 by_class: Vec::new(),
             },
         );
+        self.advance_demote_unheld();
         self.flush_stores();
         self.flush_evicts();
         self.reply_to_demote();

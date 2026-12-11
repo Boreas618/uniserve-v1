@@ -603,7 +603,7 @@ fn land(
     let (end, (mut calls, denied)) = observed.split();
     let landed = *end.value();
     let gpu_timing = timing.and_then(|(start_ev, end_ev, launch_done)| {
-        lock(readback).complete_timing(start_ev, end_ev, launch_done, landed)
+        Readback::complete_timing(readback, start_ev, end_ev, launch_done, landed)
     });
     if let Some((queue_delay_s, gpu_exec_s, inter_step_gap_s)) = gpu_timing {
         store.record_gpu_step(queue_delay_s, gpu_exec_s, inter_step_gap_s);
