@@ -11,9 +11,7 @@ use std::time::{Duration, Instant};
 use hlse_core::Machine;
 use hlse_core::machine::Backend;
 use serde::{Deserialize, Serialize};
-use storage::protocol::{
-    BufferPoolListing, ErrorKind, Holding, Key, Lent, RetainedWeights, Segment,
-};
+use storage::protocol::{BufferPoolListing, ErrorKind, Key, Lent, RetainedWeights, Segment};
 use storage::queue::Lane;
 use storage::runtime::{
     ARENA_UPCALL_SINCE, Cause, Completion, Context, FIXED_SINCE, GroupId, Lender, Open, Opened,
@@ -153,7 +151,7 @@ pub(in crate::server::sessions) enum Notice {
     /// `Request::List` before planning a cross-host import targeting GPUs on `endpoint`.
     PeerCalibration {
         endpoint: String,
-        result: Result<super::super::PeerCalibration, String>,
+        result: Result<storage::protocol::Bandwidths, String>,
     },
     /// Buffer-pool thread finished computing a migration import's copy manifest off the main loop.
     ImportPlanned {
@@ -588,16 +586,6 @@ impl Watch {
     /// Whether anything records the pool's inputs.
     fn watching(&self) -> bool {
         self.log.is_some() || self.trace.is_some()
-    }
-
-    /// The pool's holdings were read for the cluster directory: the trace marks where, among
-    /// its inputs, the node's report states the pool.
-    fn reported(&mut self, deployment: &str) {
-        if let Some(trace) = &mut self.trace
-            && let Err(error) = trace.reported()
-        {
-            self.stop(deployment, &error);
-        }
     }
 
     /// The pool acted on an input: the log and the trace record it. `input` is made only while
@@ -2612,20 +2600,6 @@ impl Deployment {
         self.pool.give_back(session, owner);
         self.watch
             .acted(deployment, || Input::GiveBack(session, owner));
-    }
-
-    /// What this deployment's pool holds on each tier ([`BufferPool::holdings`]).
-    pub(super) fn holdings(&mut self, deployment: &str) -> Vec<Holding> {
-        self.watch.reported(deployment);
-        self.pool
-            .holdings()
-            .into_iter()
-            .map(|(tier, keys, capacity)| Holding {
-                tier,
-                keys,
-                capacity,
-            })
-            .collect()
     }
 
     /// This pool as an operator's listing states it.

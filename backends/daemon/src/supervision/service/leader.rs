@@ -55,7 +55,6 @@ pub(crate) fn serve_leader(start: LeaderStart, stop: &mut Stop) -> anyhow::Resul
             spawning: HashMap::new(),
             in_doubt: Vec::new(),
             held: Vec::new(),
-            directing: Vec::new(),
             updater,
             switchover: None,
             next_member_exec: 1,
@@ -1177,45 +1176,17 @@ impl LeaderService {
         }
     }
 
-    /// Has `settings`, the Storage Server settings of the node of `host`, name the cluster
-    /// directory's server (`storage::ServerSettings::directory`): none on the leader's node,
-    /// whose server holds the directory, and the leader's server's TCP endpoint on every other.
-    /// The server serves by then, its start having run off this thread ([`Self::route`]); a
-    /// leader whose server did not start, or accepts no other hosts, leaves every node to its own
-    /// directory.
-    fn direct(&mut self, host: &str, settings: &mut proto::process::StorageSettings) {
-        settings.directory = if host == self.host {
-            String::new()
-        } else {
-            match self.local.claims.endpoint() {
-                Ok(endpoint) => endpoint.unwrap_or_default(),
-                Err(error) => {
-                    tracing::warn!(
-                        host,
-                        error = format!("{error:#}"),
-                        "the node reports to no cluster directory: the leader's Storage Server \
-                         has no endpoint"
-                    );
-                    String::new()
-                }
-            }
-        };
-    }
-
     /// `request` as the leader states it to the node it goes to, or `None` when it goes as it
     /// came; the failed reply when the leader cannot state it.
     fn stated(&mut self, request: &Request) -> Result<Option<Request>, Reply> {
         // A claim that states no Storage Server settings takes the deployment's, here or on the
-        // member it goes to: the server a node starts for the claim then serves with them. The
-        // settings a node's server serves with name the leader's server as the cluster
-        // directory's on every node but this one.
+        // member it goes to: the server a node starts for the claim then serves with them.
         let stated = match &request.kind {
             Some(request::Kind::Claim(claim)) => {
                 let mut claim = claim.clone();
-                let storage = claim
+                let _ = claim
                     .storage
                     .get_or_insert_with(|| self.local.claims.default_storage_settings());
-                self.direct(&claim.host, storage);
                 // Every node's server admits the deployment's other hosts by the one secret the
                 // leader issues for the deployment.
                 if claim.peer_secret.is_empty() {
@@ -1227,16 +1198,6 @@ impl LeaderService {
                 Request {
                     id: request.id,
                     kind: Some(request::Kind::Claim(claim)),
-                }
-            }
-            Some(request::Kind::ConfigureStorage(configure)) => {
-                let mut configure = configure.clone();
-                if let Some(storage) = &mut configure.storage {
-                    self.direct(&configure.host, storage);
-                }
-                Request {
-                    id: request.id,
-                    kind: Some(request::Kind::ConfigureStorage(configure)),
                 }
             }
             // Another node's copy of the module's source is the leader's own, which the request
@@ -1357,33 +1318,11 @@ impl LeaderService {
     }
 
     /// Answers what awaited this node's Storage Server once its start ended: the claims of this
-    /// node ([`Local::settled`]), and the requests whose node's cluster directory it is
-    /// ([`Self::directing`]), which go to their nodes now, naming its endpoint, or naming none
-    /// when it did not start.
+    /// node ([`Local::settled`]).
     fn serve_started(&mut self) {
         for (asker, reply) in self.local.settled() {
             self.record_claimed(&reply);
             self.deliver(asker, reply);
-        }
-        if self.local.claims.starting() {
-            return;
-        }
-        for (owner, asker, request) in std::mem::take(&mut self.directing) {
-            if let Some(reply) = self.dispatch(owner, asker, &request) {
-                self.deliver(asker, reply);
-            }
-        }
-    }
-
-    /// Whether `request` goes to another node with Storage Server settings that name this node's
-    /// server as that node's cluster directory ([`Self::direct`]).
-    fn directs(&self, request: &Request) -> bool {
-        match &request.kind {
-            Some(request::Kind::Claim(claim)) => claim.host != self.host,
-            Some(request::Kind::ConfigureStorage(configure)) => {
-                configure.storage.is_some() && configure.host != self.host
-            }
-            _ => false,
         }
     }
 
@@ -1427,22 +1366,6 @@ impl LeaderService {
                 until: std::time::Instant::now() + joins.wait,
             });
             return None;
-        }
-        // A request that names this node's Storage Server as its node's cluster directory waits
-        // while the server starts, which runs off this thread: the service answers the members'
-        // heartbeats and its connections meanwhile. One whose start cannot begin goes on now,
-        // naming no directory ([`Self::direct`]).
-        if self.directs(request) && !self.local.claims.serving() {
-            match self.local.claims.begin() {
-                Ok(()) => {
-                    self.directing.push((owner, asker, request.clone()));
-                    return None;
-                }
-                Err(error) => tracing::warn!(
-                    error = format!("{error:#}"),
-                    "the leader's Storage Server cannot start"
-                ),
-            }
         }
         self.dispatch(owner, asker, request)
     }

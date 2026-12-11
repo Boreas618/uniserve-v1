@@ -203,9 +203,6 @@ impl LeaderService {
             // A held request is a step of a start this daemon asked for itself (its engine control
             // or its updater), which the exec ends with this image.
             held: _,
-            // Empty: the checkpoint of the local part refused while this node's Storage Server
-            // started, which these await.
-            directing: _,
             // The next image makes its own updater's ends when it restores (`ProcessCommands`); an
             // exec that does not happen gives these back to the service.
             updater,
@@ -537,7 +534,6 @@ pub(crate) fn restore(
                     spawning: HashMap::new(),
                     in_doubt,
                     held: Vec::new(),
-                    directing: Vec::new(),
                     updater,
                     switchover: None,
                     next_member_exec: 1,

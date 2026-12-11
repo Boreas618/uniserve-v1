@@ -9,9 +9,9 @@
 //! The start runs on a thread of its own ([`ClaimHolder::begin`]): binding the socket, reading or
 //! measuring the host's transfer calibration and building the server take seconds to minutes,
 //! and the daemon's service thread answers the leader's or the members' heartbeats and its
-//! connections meanwhile. A request that needs the server (a claim, or the leader's cluster
-//! directory endpoint) waits for the start's end ([`ClaimHolder::settle`]) without blocking the
-//! service thread, which then answers it.
+//! connections meanwhile. A request that needs the server (such as a claim) waits for the
+//! start's end ([`ClaimHolder::settle`]) without blocking the service thread, which then answers
+//! it.
 //!
 //! An engine asks every node's daemon to claim the deployment before a worker starts there
 //! (`Claim`): the daemon claims the scopes the engine's epoch places on the node and holds the
@@ -276,11 +276,6 @@ impl ClaimHolder {
         self.storage.is_some()
     }
 
-    /// Whether the storage server's start runs and the service thread has not settled it.
-    pub(crate) fn starting(&self) -> bool {
-        self.starting.is_some()
-    }
-
     /// The descriptor the service thread waits on while the server starts, readable once the
     /// start ended ([`Self::settle`]).
     pub(crate) fn descriptor(&self) -> Option<RawFd> {
@@ -486,47 +481,6 @@ impl ClaimHolder {
         };
         storage::Client::connect(&socket, role)
             .with_context(|| format!("connecting to the Storage Server at {}", socket.display()))
-    }
-
-    /// The TCP endpoint (`host:port`) other nodes reach this node's serving Storage Server at,
-    /// admitting the deployment's peer secret so remote peers (such as member nodes reporting to
-    /// the leader's cluster directory when no engine runs on the leader) can connect; `None` when
-    /// it accepts no other hosts. A caller that needs it first has the server start
-    /// ([`Self::begin`]) and waits for its start to settle.
-    ///
-    /// # Errors
-    ///
-    /// Fails when no server serves, or it cannot be claimed or told the peer secret.
-    pub(crate) fn endpoint(&mut self) -> anyhow::Result<Option<String>> {
-        let record = self.record()?;
-        let tcp = self.tcp(&record);
-        if tcp.is_empty() {
-            return Ok(None);
-        }
-        let secret = self.peer_secret()?;
-        if self.stated != Some(secret) {
-            if self.claim.is_none() {
-                let socket = self.socket()?;
-                let mut client = storage::ClaimClient::connect(&socket, &self.deployment)
-                    .with_context(|| {
-                        format!("connecting to the storage server at {}", socket.display())
-                    })?;
-                client
-                    .claim(storage::Claimant::Head, 0, Vec::new(), Vec::new())
-                    .with_context(|| {
-                        format!("claiming deployment {} on directory node", self.deployment)
-                    })?;
-                self.claim = Some((client, tcp.clone()));
-                self.stated = None;
-            }
-            if let Some((client, _)) = &mut self.claim {
-                client
-                    .admit_peers(secret)
-                    .with_context(|| format!("stating the peer secret of {}", self.deployment))?;
-                self.stated = Some(secret);
-            }
-        }
-        Ok(Some(tcp))
     }
 
     /// The TCP endpoint (`host:port`) other nodes reach this node's already-running Storage Server
@@ -1154,7 +1108,6 @@ fn restore(client: &mut storage::ClaimClient, epoch: u64) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use storage_server::transfer::calibration::{Calibration, Cost, FORMAT, LinkCost, Method};
 
     #[test]
     fn usage_returns_empty_for_unclaimed_deployment_and_refuses_other_deployment() {
@@ -1172,76 +1125,5 @@ mod tests {
         assert!(usage.quotas.is_empty());
         assert!(usage.tasks.is_empty());
         assert!(holder.usage("other").is_err());
-    }
-
-    #[test]
-    fn endpoint_states_peer_secret_for_directory_node_without_local_engines() {
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = service::RuntimeDirectory::within(dir.path()).unwrap();
-        let mut settings = storage::Settings::default();
-        settings.server.tcp = Some("127.0.0.1:0".parse().unwrap());
-        // The server reads the calibration its settings name, a current record of a host
-        // calibrated without its GPUs (host storage's link to itself alone) in this test's own
-        // directory: it never reads or measures the user's own record, and never runs the
-        // calibration step. The test copies nothing, so the cost is any the record accepts.
-        let calibration = dir.path().join("transfer-calibration.json");
-        Calibration {
-            format: FORMAT,
-            method: Method {
-                chunk_us: settings.server.transfer_chunk_us,
-                sample_bytes: 1 << 20,
-                samples: 1,
-            },
-            gpus: Vec::new(),
-            links: vec![LinkCost {
-                link: storage::protocol::Link {
-                    source: storage::protocol::LinkEnd::Host,
-                    destination: storage::protocol::LinkEnd::Host,
-                },
-                cost: Cost {
-                    bytes_per_second: 1 << 30,
-                    overhead_ns: 1,
-                },
-            }],
-            ends: Vec::new(),
-            remote: Vec::new(),
-            platform: None,
-            pools: Vec::new(),
-            rows: Vec::new(),
-        }
-        .write(&calibration)
-        .unwrap();
-        settings.server.transfer_calibration = Some(calibration);
-        let mut holder = ClaimHolder::new(
-            runtime,
-            "dep-dir".to_owned(),
-            "leader".to_owned(),
-            true,
-            Some([127, 0, 0, 1].into()),
-            settings,
-        );
-        // The server starts on a thread of its own; the endpoint is the served server's.
-        assert!(
-            holder.endpoint().is_err(),
-            "no server serves before its start"
-        );
-        holder.begin().unwrap();
-        let started = loop {
-            if let Some(started) = holder.settle() {
-                break started;
-            }
-            let mut descriptors: Vec<_> = holder
-                .descriptor()
-                .map(service::readable_fd)
-                .into_iter()
-                .collect();
-            service::wait_ready(&mut descriptors, Some(std::time::Duration::from_secs(1))).unwrap();
-        };
-        started.unwrap();
-        let endpoint = holder.endpoint().unwrap().expect("peer TCP endpoint");
-        assert!(endpoint.starts_with("127.0.0.1:"), "{endpoint}");
-        let secret = holder.current_peer_secret().expect("peer secret issued");
-        assert_eq!(holder.stated, Some(secret));
-        assert!(holder.claim.is_some());
     }
 }

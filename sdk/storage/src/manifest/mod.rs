@@ -27,7 +27,7 @@
 //!    divided among the sources that hold them, at row granularity, so that
 //!    the copies finish earliest: the least time in which every link carries
 //!    its bytes at its bandwidth and every end its outgoing and incoming
-//!    bytes at its egress and ingress ([`Request::ends`]), a source on the
+//!    bytes at its egress and ingress ([`crate::transfer::Bandwidths::ends`]), a source on the
 //!    same GPU being a link of its own (`sources`).
 //! 4. Each block becomes byte copies through both sides' encodings
 //!    ([`Copy`](struct@Copy), strided rows where a dimension repeats with a constant
@@ -85,7 +85,7 @@ pub use tasks::{BoundManifest, Spans};
 
 use crate::Key;
 use crate::records::Location;
-use crate::transfer::{EndBandwidth, LinkBandwidth, LinkEnd, PoolBandwidth, RowBandwidth};
+use crate::transfer::{Bandwidths, LinkEnd};
 
 pub use crate::error::{Error, Result};
 
@@ -343,36 +343,16 @@ pub struct Request {
     pub target: Epoch,
     /// The GPUs the target epoch's ranks may take, at least one per rank.
     pub gpus: Vec<Gpu>,
-    /// The bandwidth of every physical storage link, as the host's Transfer
-    /// Server reports it from its host's calibration (the listing's `transfer.links`): from
-    /// its start for the links within its host, from their first use for the links from
-    /// another host's device or host storage (over the NVLink fabric, or READ). A copy within
-    /// one GPU takes the link from it to itself. A block copies only over a
-    /// measured link, which the Transfer Server copies by: a block no source
-    /// reaches over one is [`Missing`], and a chunk the target's GPU retains
-    /// already is mapped whatever is measured.
-    pub links: Vec<LinkBandwidth>,
-    /// What each end sustains over all of its links at once, as the host's Transfer Server
-    /// reports it (the listing's `transfer.ends`): the copies leaving an end share its egress,
-    /// and those entering it, from any other storage, its ingress. An end none is stated for is
-    /// bounded by its links alone, as another host's ends are.
-    pub ends: Vec<EndBandwidth>,
+    /// The host's measured link, end, remote-read, shared-pool, and pitched-row bandwidths
+    /// (`transfer.bandwidths`). A copy within one GPU takes the link from it to itself. A block
+    /// copies only over a measured link: a block no source reaches over one is [`Missing`], and a
+    /// chunk the target's GPU retains already is mapped whatever is measured.
+    #[serde(default)]
+    pub bandwidths: Bandwidths,
     /// The fixed cost of one transfer task, in nanoseconds, as the host's Storage Server timed
     /// it (the listing's `transfer.task_ns`): the manifest's copies run as one task on each
     /// host, which pays it once however many links it copies over.
     pub task_ns: u64,
-    /// The pools of links that share one rate across ends, as the host's Transfer Server reports
-    /// them (the listing's `transfer.pools`): the copies over a pool's links together move at
-    /// most its rate, besides each link's bandwidth and each end's egress, ingress and duplex. A
-    /// host whose platform no hardware plugin describes states none.
-    #[serde(default)]
-    pub pools: Vec<PoolBandwidth>,
-    /// The rate pitched copies reach on each class of links, by row width (the listing's
-    /// `transfer.rows`): a copy of rows at a pitch holds its link for its bytes over the link's
-    /// bandwidth times the share its row width reaches ([`RowBandwidth::efficiency`]). A class
-    /// none is stated for copies rows at its links' bandwidth.
-    #[serde(default)]
-    pub rows: Vec<RowBandwidth>,
 }
 
 impl Request {

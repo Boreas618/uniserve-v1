@@ -69,8 +69,8 @@ impl Client {
     /// Connect to the server of another host at `address` (`host:port`,
     /// its `Endpoint`) as a [`Role::Peer`] of `deployment`, proving that this host holds the
     /// deployment's peer secret `secret`: the Transfer Server of this host that READs and
-    /// WRITEs storage there, or its Storage Server that borrows a lend or reports to the
-    /// cluster directory. Connecting, and every call after it ([`Client::call`]), fails once
+    /// WRITEs storage there, or its Storage Server that borrows a lend. Connecting, and every
+    /// call after it ([`Client::call`]), fails once
     /// the protocol's bound of its request passes without a response
     /// ([`Request::remote_deadline`]), so a host that stopped responding fails the caller's task
     /// instead of holding it.
@@ -1144,34 +1144,6 @@ impl Client {
         match self.request(&Request::Spans { since }, &[])?.0 {
             Response::Spans { spans } => Ok(spans),
             other => Err(unexpected("spans", &other)),
-        }
-    }
-
-    /// See [`Request::Holdings`]: reports what node `node` holds of `deployment`'s pages to the
-    /// cluster directory of the server this client is connected to as a [`Role::Peer`].
-    pub fn report_holdings(
-        &mut self,
-        deployment: String,
-        node: String,
-        tiers: Vec<crate::protocol::Holding>,
-    ) -> Result<()> {
-        let request = Request::Holdings {
-            deployment,
-            node,
-            tiers,
-        };
-        match self.request(&request, &[])?.0 {
-            Response::Recorded => Ok(()),
-            other => Err(unexpected("holdings", &other)),
-        }
-    }
-
-    /// See [`Request::Hits`]: how much of each of `chains` the cluster directory knows held, one
-    /// entry per chain in order.
-    pub fn hits(&mut self, chains: Vec<Vec<Key>>) -> Result<Vec<crate::protocol::Hits>> {
-        match self.request(&Request::Hits { chains }, &[])?.0 {
-            Response::Hits { hits } => Ok(hits),
-            other => Err(unexpected("hits", &other)),
         }
     }
 

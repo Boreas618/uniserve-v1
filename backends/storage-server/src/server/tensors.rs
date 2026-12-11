@@ -11,7 +11,7 @@ use ::storage::protocol::{
     Claim, Claimant, ErrorKind, FabricHandle, HostStorage, Key, Location, Mode, Response, Scope,
     Segment, StorageRecord, StorageTag, TensorRecord, Tensors, Usage,
 };
-use hlse_core::device_storage::{Allocate, AllocateBatch, Done, Put, Refusal};
+use hlse_core::device_storage::{Allocate, AllocateBatch, Done, Put, Refusal, WindowOwner};
 
 use super::ledger::{
     Answer, Backing, Input, Meta, access_of, mode_of, random_token, refused, token,
@@ -64,15 +64,6 @@ pub(super) struct Pending {
     request: u64,
     pub(super) gpu: [u8; 16],
     settlement_retries: u8,
-}
-
-/// Who reserves on a GPU's quota ([`Server::reserve`]).
-#[derive(Clone)]
-pub(super) enum Reserver {
-    /// A worker, in its deployment's quota.
-    Worker { deployment: String },
-    /// The Transfer Server, in every quota of the GPU.
-    Transfer,
 }
 
 impl Server {
@@ -282,13 +273,13 @@ impl Server {
     pub(super) fn reserve(
         &mut self,
         (id, request_id): (ClientId, u64),
-        reserver: Reserver,
+        owner: WindowOwner,
         gpu: [u8; 16],
         (total, limit, outside_limit): (u64, Option<u64>, Option<u64>),
         items: &[(StorageTag, u64)],
     ) -> Result<Handling, (ErrorKind, String)> {
-        let allowed = |tag: &StorageTag| match &reserver {
-            Reserver::Worker { .. } => {
+        let allowed = |tag: &StorageTag| match owner {
+            WindowOwner::Proc(_) => {
                 matches!(
                     tag,
                     StorageTag::GraphPool
@@ -298,42 +289,39 @@ impl Server {
                         | StorageTag::Private
                 )
             }
-            Reserver::Transfer => {
+            WindowOwner::TransferServer => {
                 matches!(tag, StorageTag::Staging | StorageTag::TransferContext)
             }
         };
         if let Some(&(tag, _)) = items.iter().find(|(tag, _)| !allowed(tag)) {
-            return Err(invalid(&match &reserver {
-                Reserver::Worker { .. } => format!("a worker reserves no {}", tag.name()),
-                Reserver::Transfer => {
+            return Err(invalid(&match owner {
+                WindowOwner::Proc(_) => format!("a worker reserves no {}", tag.name()),
+                WindowOwner::TransferServer => {
                     format!("the Transfer Server reserves no {}", tag.name())
                 }
             }));
         }
         let location = self.store.names.location_id(Location::Device { gpu })?;
-        if matches!(reserver, Reserver::Transfer)
+        if matches!(owner, WindowOwner::TransferServer)
             && items
                 .iter()
                 .any(|&(tag, bytes)| tag == StorageTag::Staging && bytes > 0)
         {
             self.on_transfer_context_pinned_transient(location);
         }
-        let owner = match reserver {
-            Reserver::Worker { .. } => hlse_core::device_storage::WindowOwner::Proc(id),
-            Reserver::Transfer => hlse_core::device_storage::WindowOwner::TransferServer,
+        let (raises_bytes, in_quota) = self.reservation_raise_delta(owner, location, items);
+        let caller = match owner {
+            WindowOwner::Proc(proc_id) => self.proc_caller(proc_id),
+            WindowOwner::TransferServer => super::reclaim::Caller::Host,
         };
-        let (raises_bytes, in_quota) = self.reservation_raise_delta(id, &reserver, location, items);
-        let caller = match reserver {
-            Reserver::Worker { .. } => self.proc_caller(id),
-            Reserver::Transfer => super::reclaim::Caller::Host,
-        };
-        let current_limit = match &reserver {
-            Reserver::Worker { deployment, .. } => self
-                .store
-                .names
-                .find_deployment(deployment)
-                .and_then(|dep| self.store.ledger.quota(dep, location).limit),
-            Reserver::Transfer => None,
+        let current_limit = match owner {
+            WindowOwner::Proc(proc_id) => self.store.ledger.proc(proc_id).and_then(|st| {
+                self.store
+                    .ledger
+                    .quota(st.identity.deployment, location)
+                    .limit
+            }),
+            WindowOwner::TransferServer => None,
         };
         let tightens_limit = match (limit, current_limit) {
             (Some(proposed), Some(existing)) => proposed < existing,
@@ -354,9 +342,7 @@ impl Server {
         // Reject reservations that already violate `OutsideBound` before queuing behind any
         // window or reclaim waiter: reclaiming in-quota KV cache cannot admit an outside-quota
         // request that exceeds its own `outside_limit`.
-        if let Some(err) =
-            self.outside_bound_refusal(id, &reserver, gpu, location, outside_limit, items)
-        {
+        if let Some(err) = self.outside_bound_refusal(owner, gpu, location, outside_limit, items) {
             return Err(err);
         }
         if (raises_bytes > 0 && self.must_queue_on(location, owner)) || physical_shortfall > 0 {
@@ -367,7 +353,7 @@ impl Server {
                 location,
                 (raises_bytes, quota_in_scope),
                 super::reclaim::Waiter::Quota {
-                    reserver: reserver.clone(),
+                    owner,
                     gpu,
                     location,
                     total,
@@ -389,15 +375,9 @@ impl Server {
             }
         }
         let prev_usage = self.device_total_usage(location);
-        match self.try_reserve_immediate(
-            id,
-            reserver.clone(),
-            gpu,
-            (total, limit, outside_limit),
-            items,
-        ) {
+        match self.try_reserve_immediate(id, owner, gpu, (total, limit, outside_limit), items) {
             Ok(handling) => {
-                if matches!(reserver, Reserver::Transfer)
+                if matches!(owner, WindowOwner::TransferServer)
                     && self.transfer_staging_bytes_on(location) > 0
                 {
                     self.on_transfer_context_pinned(location);
@@ -417,7 +397,7 @@ impl Server {
                     location,
                     (raises_bytes, quota_in_scope),
                     super::reclaim::Waiter::Quota {
-                        reserver,
+                        owner,
                         gpu,
                         location,
                         total,
@@ -440,17 +420,20 @@ impl Server {
     /// reclaim waiter.
     fn outside_bound_refusal(
         &self,
-        id: ClientId,
-        reserver: &Reserver,
+        owner: WindowOwner,
         gpu: [u8; 16],
         location: hlse_core::device_storage::LocationId,
         outside_limit: Option<u64>,
         items: &[(StorageTag, u64)],
     ) -> Option<(ErrorKind, String)> {
-        let Reserver::Worker { deployment } = reserver else {
+        let WindowOwner::Proc(proc_id) = owner else {
             return None;
         };
-        let dep_id = self.store.names.find_deployment(deployment);
+        let dep_id = self
+            .store
+            .ledger
+            .proc(proc_id)
+            .map(|st| st.identity.deployment);
         let effective_limit = match outside_limit {
             Some(0) => None,
             Some(cap) => Some(cap),
@@ -472,7 +455,7 @@ impl Server {
         // this single process already exceeds `effective_limit`, `DeviceStorage` will always
         // refuse with `Refusal::OutsideExceeded` regardless of other epochs' in-quota usage.
         let mut proc_outside: BTreeMap<hlse_core::device_storage::ItemId, u64> = BTreeMap::new();
-        if let Some(st) = self.store.ledger.proc(id) {
+        if let Some(st) = self.store.ledger.proc(proc_id) {
             for &((loc, iid), bytes) in &st.reservations {
                 if loc == location && !hlse_core::device_storage::item_quota_class(iid).in_quota() {
                     proc_outside.insert(iid, bytes);
@@ -500,8 +483,7 @@ impl Server {
     /// tag counts inside the deployment's quota.
     pub(super) fn reservation_raise_delta(
         &self,
-        id: ClientId,
-        reserver: &Reserver,
+        owner: WindowOwner,
         location: hlse_core::device_storage::LocationId,
         items: &[(StorageTag, u64)],
     ) -> (u64, bool) {
@@ -511,11 +493,11 @@ impl Server {
             let Some(iid) = tag.slot_id() else {
                 continue;
             };
-            let cur = match reserver {
-                Reserver::Worker { .. } => self
+            let cur = match owner {
+                WindowOwner::Proc(proc_id) => self
                     .store
                     .ledger
-                    .proc(id)
+                    .proc(proc_id)
                     .and_then(|st| {
                         st.reservations
                             .iter()
@@ -523,7 +505,7 @@ impl Server {
                             .map(|(_, b)| *b)
                     })
                     .unwrap_or(0),
-                Reserver::Transfer => self
+                WindowOwner::TransferServer => self
                     .store
                     .ledger
                     .transfer_reservations()
@@ -545,7 +527,7 @@ impl Server {
     pub(super) fn try_reserve_immediate(
         &mut self,
         id: ClientId,
-        reserver: Reserver,
+        owner: WindowOwner,
         gpu: [u8; 16],
         (total, limit, outside_limit): (u64, Option<u64>, Option<u64>),
         items: &[(StorageTag, u64)],
@@ -560,8 +542,15 @@ impl Server {
             .location_id(Location::Device { gpu })
             .map_err(ReserveError::Immediate)?;
         let what = format!("reserving on GPU {}", ::storage::protocol::gpu_name(&gpu));
-        if let (Reserver::Worker { deployment }, Some(cap)) = (&reserver, outside_limit) {
-            let dep_id = self.store.names.deployment_id(deployment);
+        let dep_id = match owner {
+            WindowOwner::Proc(proc_id) => self
+                .store
+                .ledger
+                .proc(proc_id)
+                .map(|st| st.identity.deployment),
+            WindowOwner::TransferServer => None,
+        };
+        if let (Some(dep_id), Some(cap)) = (dep_id, outside_limit) {
             let desired = (cap > 0).then_some(cap);
             if self.store.ledger.outside_limit(dep_id, location) != desired {
                 match self.take(Input::SetOutsideLimit {
@@ -577,27 +566,18 @@ impl Server {
                 }
             }
         }
-        let owner = match reserver {
-            Reserver::Worker { .. } => hlse_core::device_storage::WindowOwner::Proc(id),
-            Reserver::Transfer => hlse_core::device_storage::WindowOwner::TransferServer,
-        };
-        let (input, deployment) = match reserver {
-            Reserver::Worker { deployment } => (
-                Input::Reserve {
-                    proc_id: id,
-                    gpu: location,
-                    limit,
-                    items: numbered.clone(),
-                },
-                Some(deployment),
-            ),
-            Reserver::Transfer => (
-                Input::TransferServerReserve {
-                    gpu: location,
-                    items: numbered.clone(),
-                },
-                None,
-            ),
+        let deployment = dep_id.map(|dep| self.store.names.deployment(dep).to_owned());
+        let input = match owner {
+            WindowOwner::Proc(proc_id) => Input::Reserve {
+                proc_id,
+                gpu: location,
+                limit,
+                items: numbered.clone(),
+            },
+            WindowOwner::TransferServer => Input::TransferServerReserve {
+                gpu: location,
+                items: numbered.clone(),
+            },
         };
         match self.take(input) {
             Answer::Done(Done::Reserved { .. }) => {

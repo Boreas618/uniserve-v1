@@ -231,7 +231,7 @@ fn a_server_without_a_calibration_derives_within_a_gpu() {
     let uuid = gpu.uuid().unwrap().0;
     let deadline = Instant::now() + Duration::from_secs(60);
     while !head.list().unwrap().transfer.is_some_and(|transfer| {
-        transfer.links.iter().any(|listed| {
+        transfer.bandwidths.links.iter().any(|listed| {
             listed.link.source == LinkEnd::Device { gpu: uuid }
                 && listed.link.destination == LinkEnd::Device { gpu: uuid }
         })
@@ -302,7 +302,7 @@ fn a_server_naming_no_calibration_records_the_host_beside_an_idle_context() {
     let deadline = Instant::now() + Duration::from_secs(60);
     let transfer = loop {
         if let Some(transfer) = operator.list().unwrap().transfer
-            && !transfer.links.is_empty()
+            && !transfer.bandwidths.links.is_empty()
         {
             break transfer;
         }
@@ -318,6 +318,7 @@ fn a_server_naming_no_calibration_records_the_host_beside_an_idle_context() {
             destination: destination.clone(),
         };
         let stated = transfer
+            .bandwidths
             .links
             .iter()
             .find(|listed| listed.link == link)
@@ -599,11 +600,12 @@ fn a_manifest_stages_borrowed_device_regions_through_host_storage() {
                 }],
             },
             gpus: vec![gpu],
-            links: transfer.links.clone(),
-            ends: transfer.ends.clone(),
+            bandwidths: ::storage::protocol::Bandwidths {
+                links: transfer.bandwidths.links.clone(),
+                ends: transfer.bandwidths.ends.clone(),
+                ..::storage::protocol::Bandwidths::default()
+            },
             task_ns: transfer.task_ns.unwrap_or(0),
-            pools: Vec::new(),
-            rows: Vec::new(),
         };
         let manifest = Manifest::compute(&request).unwrap();
         let spans = manifest
@@ -674,7 +676,11 @@ fn a_four_gpu_redistribution_runs_against_its_planned_makespan() {
     );
     for uuid in &uuids {
         let end = LinkEnd::Device { gpu: *uuid };
-        let stated = transfer.ends.iter().find(|measured| measured.end == end);
+        let stated = transfer
+            .bandwidths
+            .ends
+            .iter()
+            .find(|measured| measured.end == end);
         eprintln!("calibrated end {}: {stated:?}", platform::DeviceUuid(*uuid));
         assert!(stated.is_some(), "the calibration states each GPU's ends");
     }
@@ -853,11 +859,12 @@ fn a_four_gpu_redistribution_runs_against_its_planned_makespan() {
             source: epoch(source),
             target: epoch(targets.clone()),
             gpus: uuids.clone(),
-            links: transfer.links.clone(),
-            ends: transfer.ends.clone(),
+            bandwidths: ::storage::protocol::Bandwidths {
+                links: transfer.bandwidths.links.clone(),
+                ends: transfer.bandwidths.ends.clone(),
+                ..::storage::protocol::Bandwidths::default()
+            },
             task_ns: transfer.task_ns.unwrap_or(0),
-            pools: Vec::new(),
-            rows: Vec::new(),
         };
         let manifest = Manifest::compute(&request).unwrap();
         assert!(manifest.missing.is_empty());
@@ -923,6 +930,7 @@ fn a_four_gpu_redistribution_runs_against_its_planned_makespan() {
                 least = least.min(started.elapsed().as_secs_f64());
             }
             let rate = transfer
+                .bandwidths
                 .links
                 .iter()
                 .find(|measured| {
@@ -1425,6 +1433,7 @@ fn a_epochs_own_weights_move_to_host_storage_and_back() {
 /// Whether `transfer`'s listing names `link` with a bandwidth.
 fn lists(transfer: &::storage::protocol::TransferListing, link: &Link) -> bool {
     transfer
+        .bandwidths
         .links
         .iter()
         .any(|measured| measured.link == *link && measured.bytes_per_second > 0)

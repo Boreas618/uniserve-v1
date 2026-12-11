@@ -288,6 +288,13 @@ impl EpochLoop {
                 }
             }
         }
+        // Multi-scheduler deployments route by the leader's cache view, which the schedulers'
+        // per-step cache deltas feed from their first step on.
+        if self.cache_reporting {
+            for inbox in engine.inboxes() {
+                let _ = inbox.send(crate::scheduler::Message::SetCacheReporting(true));
+            }
+        }
         self.engine = Some(engine);
         // The start formed every communicator of the epoch, those the packages open included.
         state_shared_memory();

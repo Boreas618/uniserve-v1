@@ -131,11 +131,14 @@ fn a_half_of_an_encoded_stack_is_gathered_from_the_whole_stacks_staging() {
                 }],
             },
             gpus: vec![gpu(1)],
-            links: links.clone(),
-            ends: Vec::new(),
+            bandwidths: storage::protocol::Bandwidths {
+                links: links.clone(),
+                ends: Vec::new(),
+                reads: Vec::new(),
+                pools: Vec::new(),
+                rows: Vec::new(),
+            },
             task_ns: 0,
-            pools: Vec::new(),
-            rows: Vec::new(),
         };
         let manifest = Manifest::compute(&request).unwrap();
         assert!(!manifest.decodes.is_empty(), "the half converts");
@@ -223,11 +226,14 @@ fn a_half_of_an_encoded_stack_on_another_host_stages_remote_reads() {
             }],
         },
         gpus: vec![gpu(1)],
-        links,
-        ends: Vec::new(),
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
+        bandwidths: storage::protocol::Bandwidths {
+            links,
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
@@ -354,11 +360,14 @@ fn assert_converted_bytes(
             }],
         },
         gpus: vec![gpu(target_gpu)],
-        links: all_links(target_gpu + 1),
-        ends: Vec::new(),
+        bandwidths: storage::protocol::Bandwidths {
+            links: all_links(target_gpu + 1),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(
@@ -714,11 +723,14 @@ fn a_narrowed_f32_tensor_has_no_f32_source() {
             }],
         },
         gpus: vec![gpu(1)],
-        links: all_links(2),
-        ends: Vec::new(),
+        bandwidths: storage::protocol::Bandwidths {
+            links: all_links(2),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(manifest.copies.is_empty(), "{:?}", manifest.copies);
@@ -840,11 +852,14 @@ fn stacked_expert_layers_factor_periodically_and_share_runs() {
             }],
         },
         gpus: vec![gpu(2)],
-        links: all_links(3),
-        ends: Vec::new(),
+        bandwidths: storage::protocol::Bandwidths {
+            links: all_links(3),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let manifest = Manifest::compute(&request).unwrap();
     let converted = plan(&request, &manifest, 0, &[0, 1]);
@@ -976,11 +991,14 @@ fn apportioned_stacked_experts_factor_into_shared_periodic_slices() {
             }],
         },
         gpus: vec![gpu(3)],
-        links: all_links(4),
-        ends: Vec::new(),
+        bandwidths: storage::protocol::Bandwidths {
+            links: all_links(4),
+            ends: Vec::new(),
+            reads: Vec::new(),
+            pools: Vec::new(),
+            rows: Vec::new(),
+        },
         task_ns: 0,
-        pools: Vec::new(),
-        rows: Vec::new(),
     };
     let manifest = Manifest::compute(&request).unwrap();
     let converted = plan(&request, &manifest, 0, &[0]);
@@ -1442,11 +1460,14 @@ fn all_twelve_topology_edges_derive_through_engine_manifest_without_overlap() {
                         ranks: target_ranks,
                     },
                     gpus,
-                    links: nvlink_links(),
-                    ends: nvlink_ends(),
+                    bandwidths: storage::protocol::Bandwidths {
+                        links: nvlink_links(),
+                        ends: nvlink_ends(),
+                        reads: Vec::new(),
+                        pools: Vec::new(),
+                        rows: Vec::new(),
+                    },
                     task_ns: 0,
-                    pools: Vec::new(),
-                    rows: Vec::new(),
                 };
                 let manifest = Manifest::compute(&request)
                     .unwrap_or_else(|err| panic!("edge {src:?} -> {dst:?} failed: {err}"));

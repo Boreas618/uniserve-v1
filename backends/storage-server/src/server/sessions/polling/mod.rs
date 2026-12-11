@@ -83,7 +83,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use service::{Wake, Waker};
-use storage::protocol::{BufferPoolListing, ErrorKind, Holding, RetainedWeights, Segment};
+use storage::protocol::{BufferPoolListing, ErrorKind, RetainedWeights, Segment};
 use storage::runtime::{Open, Opened, OwnerId, RequestId};
 
 pub(in crate::server) use self::deployment::Boundary;
@@ -768,15 +768,6 @@ impl Pools {
         if let Some(hosted) = self.deployments.get_mut(deployment) {
             hosted.give_back(deployment, session, owner);
         }
-    }
-
-    /// What every deployment's pool holds on each tier ([`BufferPool::holdings`]), as this
-    /// node reports it to the cluster directory.
-    pub(super) fn holdings(&mut self) -> Vec<(String, Vec<Holding>)> {
-        self.deployments
-            .iter_mut()
-            .map(|(deployment, hosted)| (deployment.clone(), hosted.holdings(deployment)))
-            .collect()
     }
 
     /// Every pool as an operator's listing states it.

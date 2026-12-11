@@ -23,8 +23,8 @@ use super::{
 };
 use crate::records::Location;
 use crate::transfer::{
-    EndBandwidth, Link, LinkBandwidth, LinkClass, LinkEnd, Pool, PoolBandwidth, PoolKind, Rounds,
-    RowBandwidth,
+    Bandwidths, EndBandwidth, Link, LinkBandwidth, LinkClass, LinkEnd, Pool, PoolBandwidth,
+    PoolKind, ReadBandwidth, Rounds, RowBandwidth,
 };
 
 /// Domain prefix for canonical [`Request`] digests.
@@ -404,11 +404,15 @@ impl<'a> CanonicalHasher<'a> {
             source,
             target,
             gpus,
-            links,
-            ends,
+            bandwidths:
+                Bandwidths {
+                    links,
+                    ends,
+                    reads,
+                    pools,
+                    rows,
+                },
             task_ns,
-            pools,
-            rows,
         } = request;
         self.put_epoch(source);
         self.put_epoch(target);
@@ -437,6 +441,15 @@ impl<'a> CanonicalHasher<'a> {
             self.put_varint(*egress);
             self.put_varint(*ingress);
             self.put_varint(*duplex);
+        }
+        self.put_varint(reads.len() as u64);
+        for read_bw in reads {
+            let ReadBandwidth {
+                destination,
+                bytes_per_second,
+            } = read_bw;
+            self.put_link_end(destination);
+            self.put_varint(*bytes_per_second);
         }
         self.put_varint(*task_ns);
         self.put_varint(pools.len() as u64);
@@ -769,35 +782,38 @@ mod tests {
                 }],
             },
             gpus: vec![gpu0, gpu1],
-            links: vec![LinkBandwidth {
-                link: Link {
-                    source: LinkEnd::Device { gpu: gpu0 },
-                    destination: LinkEnd::Device { gpu: gpu1 },
-                },
-                bytes_per_second: 800_000_000_000,
-            }],
-            ends: vec![EndBandwidth {
-                end: LinkEnd::Device { gpu: gpu0 },
-                egress: 800_000_000_000,
-                ingress: 800_000_000_000,
-                duplex: 1_480_000_000_000,
-            }],
+            bandwidths: Bandwidths {
+                links: vec![LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Device { gpu: gpu0 },
+                        destination: LinkEnd::Device { gpu: gpu1 },
+                    },
+                    bytes_per_second: 800_000_000_000,
+                }],
+                ends: vec![EndBandwidth {
+                    end: LinkEnd::Device { gpu: gpu0 },
+                    egress: 800_000_000_000,
+                    ingress: 800_000_000_000,
+                    duplex: 1_480_000_000_000,
+                }],
+                reads: Vec::new(),
+                pools: vec![PoolBandwidth {
+                    pool: Pool {
+                        kind: PoolKind::HostNode { numa_node: 0 },
+                        links: vec![Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Device { gpu: gpu0 },
+                        }],
+                    },
+                    bytes_per_second: 350_000_000_000,
+                }],
+                rows: vec![RowBandwidth {
+                    class: LinkClass::Peer,
+                    contiguous: 800_000_000_000,
+                    rows: vec![(256, 100_000_000_000), (4096, 400_000_000_000)],
+                }],
+            },
             task_ns: 250_000,
-            pools: vec![PoolBandwidth {
-                pool: Pool {
-                    kind: PoolKind::HostNode { numa_node: 0 },
-                    links: vec![Link {
-                        source: LinkEnd::Host,
-                        destination: LinkEnd::Device { gpu: gpu0 },
-                    }],
-                },
-                bytes_per_second: 350_000_000_000,
-            }],
-            rows: vec![RowBandwidth {
-                class: LinkClass::Peer,
-                contiguous: 800_000_000_000,
-                rows: vec![(256, 100_000_000_000), (4096, 400_000_000_000)],
-            }],
         }
     }
 
@@ -834,11 +850,11 @@ mod tests {
         assert_eq!(base_digest, request_digest(&reordered_param));
 
         let mut changed_pool = base.clone();
-        changed_pool.pools[0].bytes_per_second += 1;
+        changed_pool.bandwidths.pools[0].bytes_per_second += 1;
         assert_ne!(base_digest, request_digest(&changed_pool));
 
         let mut changed_row = base.clone();
-        changed_row.rows[0].rows[0].1 += 1;
+        changed_row.bandwidths.rows[0].rows[0].1 += 1;
         assert_ne!(base_digest, request_digest(&changed_row));
     }
 

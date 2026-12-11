@@ -252,12 +252,22 @@ pub(crate) struct ActivePlacement {
     pub(crate) engine_request: RequestId,
 }
 
-/// Snapshot of one active generation request captured from [`Wal`] for post-program-swap
-/// transfer re-evaluation.
-pub(crate) struct ActiveGenerationRequest {
+/// Lightweight routing metadata for one active generation request captured from [`Wal`] for
+/// post-program-swap transfer re-evaluation without cloning prompt or generated token vectors.
+pub(crate) struct ActiveRouteItem {
     pub(crate) wal_id: RequestId,
     pub(crate) placement: ActivePlacement,
-    pub(crate) request: Request,
+    pub(crate) priority: i32,
+    pub(crate) prompt_len: u32,
+    pub(crate) generated_len: u32,
+    pub(crate) isolation_key: Option<u64>,
+    pub(crate) extras: BTreeMap<String, String>,
+}
+
+impl ActiveRouteItem {
+    pub(crate) fn is_active_decode(&self) -> bool {
+        self.generated_len > 0
+    }
 }
 
 /// Active streaming KV follow dispatched to a decode replica for an in-flight prefill request.
@@ -532,103 +542,135 @@ impl Wal {
         self.lock().active_trial
     }
 
-    /// Atomically clears every active request's pre-planned `decode` target (preventing
+    /// Clears every active request's pre-planned `decode` target (preventing
     /// `MigrationCause::Handoff` from routing back to a role-flipped target chosen by the prior
-    /// schedule) and returns a snapshot of every active generation request currently admitted on
-    /// an engine for re-evaluation under the newly committed schedule.
-    pub(crate) fn clear_decodes_and_snapshot_active(&self) -> Vec<ActiveGenerationRequest> {
-        let state = self.lock();
-        let mut active = Vec::with_capacity(state.entries.len());
-        for (&wal_id, entry) in &state.entries {
-            let mut guard = lock_entry(entry);
+    /// schedule) and returns lightweight routing metadata for every active generation request
+    /// currently admitted on an engine for sequential batch re-evaluation.
+    ///
+    /// Releases the global `Wal::state` lock immediately after cloning `Arc<Mutex<WalEntry>>`
+    /// handles so per-entry inspection never stalls unrelated registrations or lookups, and never
+    /// clones prompt or generated token vectors.
+    pub(crate) fn clear_decodes_and_snapshot_active(&self) -> Vec<ActiveRouteItem> {
+        let handles: Vec<(RequestId, Arc<Mutex<WalEntry>>)> = {
+            let state = self.lock();
+            state
+                .entries
+                .iter()
+                .map(|(&wal_id, entry)| (wal_id, Arc::clone(entry)))
+                .collect()
+        };
+        let mut active = Vec::with_capacity(handles.len());
+        for (wal_id, entry) in handles {
+            let mut guard = lock_entry(&entry);
             guard.decode = None;
             guard.cancel_active_follow();
-            if let (Some(placement), Some(request @ Request::Generation(_))) =
+            if let (Some(placement), Some(Request::Generation(generation))) =
                 (&guard.placement, &guard.request)
             {
-                active.push(ActiveGenerationRequest {
+                active.push(ActiveRouteItem {
                     wal_id,
                     placement: placement.clone(),
-                    request: request.clone(),
+                    priority: generation.priority,
+                    prompt_len: u32::try_from(generation.prompt_token_ids.len())
+                        .unwrap_or(u32::MAX),
+                    generated_len: u32::try_from(generation.generated_token_ids.len())
+                        .unwrap_or(u32::MAX),
+                    isolation_key: generation.cache.isolation_key,
+                    extras: generation.extras.clone(),
                 });
             }
         }
         active
     }
 
-    /// Atomically clears the pre-planned `decode` target on a single active WAL entry and returns
-    /// its snapshot when it is still an admitted generation request (used to close the TOCTOU
-    /// window when a program swap commits while a request's submission or migration is in flight).
+    /// Clears the pre-planned `decode` target on a single active WAL entry and returns its
+    /// lightweight routing metadata when it is still an admitted generation request (used to
+    /// close the TOCTOU window when a program swap commits while a request's submission or
+    /// migration is in flight).
     pub(crate) fn clear_decode_and_snapshot_entry(
         &self,
         wal_id: RequestId,
-    ) -> Option<ActiveGenerationRequest> {
-        let state = self.lock();
-        let entry = state.entries.get(&wal_id)?;
-        let mut guard = lock_entry(entry);
+    ) -> Option<ActiveRouteItem> {
+        let entry = {
+            let state = self.lock();
+            state.entries.get(&wal_id).cloned()?
+        };
+        let mut guard = lock_entry(&entry);
         guard.decode = None;
-        if let (Some(placement), Some(request @ Request::Generation(_))) =
+        if let (Some(placement), Some(Request::Generation(generation))) =
             (&guard.placement, &guard.request)
         {
-            Some(ActiveGenerationRequest {
+            Some(ActiveRouteItem {
                 wal_id,
                 placement: placement.clone(),
-                request: request.clone(),
+                priority: generation.priority,
+                prompt_len: u32::try_from(generation.prompt_token_ids.len()).unwrap_or(u32::MAX),
+                generated_len: u32::try_from(generation.generated_token_ids.len())
+                    .unwrap_or(u32::MAX),
+                isolation_key: generation.cache.isolation_key,
+                extras: generation.extras.clone(),
             })
         } else {
             None
         }
     }
 
-    /// Updates `WalEntry.request.transfer` and `evaluated_epoch` if `wal_id` is still placed on
-    /// `(hold, engine_request)`, keeping subsequent `MigrationCause::Drain`/`Transfer`
-    /// continuations and daemon `exec` checkpoints in sync with the engine scheduler's
-    /// `SetTransfer` policy while ignoring entries that already migrated or ended. Returns the
-    /// prior `(transfer, evaluated_epoch)` so callers can restore WAL state cleanly if the
-    /// `SetTransfer` RPC fails. Preserves `Wal::state -> WalEntry` lock order.
-    pub(crate) fn set_transfer_if_placed(
+    /// Returns whether `wal_id` is still placed on `(hold, engine_request)` without mutating WAL
+    /// state (used to filter already-ended or migrated entries before dispatching `SetTransfer`).
+    pub(crate) fn is_placed(
+        &self,
+        wal_id: RequestId,
+        hold: &Arc<RequestHold>,
+        engine_request: RequestId,
+    ) -> bool {
+        let Some(entry) = ({
+            let state = self.lock();
+            state.entries.get(&wal_id).cloned()
+        }) else {
+            return false;
+        };
+        let guard = lock_entry(&entry);
+        guard.placement.as_ref().is_some_and(|placement| {
+            Arc::ptr_eq(&placement.hold, hold) && placement.engine_request == engine_request
+        }) && matches!(guard.request, Some(Request::Generation(_)))
+    }
+
+    /// Commits `WalEntry.request.transfer`, the single chosen `decode` destination (when
+    /// transferring), and `evaluated_epoch` AFTER the source engine has confirmed `SetTransfer`,
+    /// ignoring entries that already migrated or ended while the RPC was in flight.
+    pub(crate) fn confirm_transfer_if_placed(
         &self,
         wal_id: RequestId,
         hold: &Arc<RequestHold>,
         engine_request: RequestId,
         transfer: bool,
+        decode: Option<(u32, u32)>,
         evaluated_epoch: u64,
-    ) -> Option<(bool, u64)> {
-        let state = self.lock();
-        let entry = state.entries.get(&wal_id)?;
-        let mut guard = lock_entry(entry);
+    ) -> bool {
+        let Some(entry) = ({
+            let state = self.lock();
+            state.entries.get(&wal_id).cloned()
+        }) else {
+            return false;
+        };
+        let mut guard = lock_entry(&entry);
         let matches_placement = guard.placement.as_ref().is_some_and(|placement| {
             Arc::ptr_eq(&placement.hold, hold) && placement.engine_request == engine_request
         });
         if !matches_placement {
-            return None;
+            return false;
         }
-        let prev_epoch = guard.evaluated_epoch;
         if let Some(Request::Generation(generation)) = &mut guard.request {
-            let prev = (generation.transfer, prev_epoch);
             generation.transfer = transfer;
+            guard.decode = if transfer { decode } else { None };
             guard.evaluated_epoch = evaluated_epoch;
             if !transfer {
                 guard.cancel_active_follow();
             }
-            Some(prev)
+            true
         } else {
-            None
+            false
         }
-    }
-
-    /// Restores `(prev_transfer, prev_epoch)` recorded by [`Self::set_transfer_if_placed`] if
-    /// `wal_id` is still placed at `(hold, engine_request)` after a failed `SetTransfer` RPC.
-    pub(crate) fn restore_transfer_if_placed(
-        &self,
-        wal_id: RequestId,
-        hold: &Arc<RequestHold>,
-        engine_request: RequestId,
-        prev_transfer: bool,
-        prev_epoch: u64,
-    ) {
-        let _ =
-            self.set_transfer_if_placed(wal_id, hold, engine_request, prev_transfer, prev_epoch);
     }
 
     /// Attaches an existing [`WalEntry`] (shared with [`RequestEvents`]) into the leader's index,
@@ -966,10 +1008,22 @@ pub(crate) trait Router: Send + Sync {
         &'a self,
         _epoch: u64,
         _wal: &'a Wal,
-        _active: ActiveGenerationRequest,
+        _active: ActiveRouteItem,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(std::future::ready(()))
     }
+
+    /// Registers expected prefix blocks for an in-flight generation request routed to `slot` so
+    /// consecutive same-prefix requests immediately hit the same replica before prefill finishes.
+    fn expect_request(&self, _wal_id: RequestId, _slot: (u32, u32), _request: &Request) {}
+
+    /// Releases any remaining expected prefix blocks for `wal_id` when the request finishes,
+    /// cancels, errors, or migrates away from its slot.
+    fn clear_request(&self, _wal_id: RequestId) {}
+
+    /// Attaches a newly installed replica `EngineClient` to the leader's cache mirror and syncs
+    /// the current cache view and scheduler reporting mode to it.
+    fn on_client_installed(&self, _replica: u32, _client: &Arc<EngineClient>) {}
 }
 
 /// Where a request goes next: the hold of a replica's engine, and the route's coordinates of the
@@ -1005,6 +1059,8 @@ pub struct Migrator {
     wal: Option<Arc<Wal>>,
     /// Optional pure host-RAM replay ring buffer recording real traffic for `Sanitizer`.
     replay_buffer: Option<Arc<ReplayBuffer>>,
+    /// Replica ordinal that owns this migrator (used for expected-block slot coordinates).
+    replica: u32,
     /// KV block size in tokens for WAL block-boundary tracking.
     block_size: AtomicU32,
     /// Periodic recurrent-state checkpoint interval in tokens for WAL checkpoint tracking.
@@ -1026,22 +1082,25 @@ impl Migrator {
             max_migrations: AtomicU32::new(max_migrations),
             wal: None,
             replay_buffer: None,
+            replica: 0,
             block_size: AtomicU32::new(proto::config::DEFAULT_BLOCK_SIZE),
             checkpoint_interval: AtomicU32::new(proto::config::DEFAULT_CHECKPOINT_INTERVAL.get()),
         }
     }
 
-    /// Attaches the leader's host-RAM [`Wal`], [`ReplayBuffer`], and KV boundary sizing to this
-    /// migrator.
+    /// Attaches the leader's host-RAM [`Wal`], [`ReplayBuffer`], replica ordinal, and KV boundary
+    /// sizing to this migrator.
     pub(crate) fn with_wal_and_replay(
         mut self,
         wal: Arc<Wal>,
         replay_buffer: Arc<ReplayBuffer>,
+        replica: u32,
         block_size: u32,
         checkpoint_interval: u32,
     ) -> Self {
         self.wal = Some(wal);
         self.replay_buffer = Some(replay_buffer);
+        self.replica = replica;
         self.block_size.store(block_size.max(1), Ordering::Relaxed);
         self.checkpoint_interval
             .store(checkpoint_interval.max(1), Ordering::Relaxed);
@@ -1075,17 +1134,30 @@ impl Migrator {
         if let Request::Generation(generation) = &mut request {
             generation.transfer = decode.is_some();
         }
-        let evaluated_epoch = self
-            .routes
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .map_or(0, |routes| routes.program_epoch());
+        let routes = self.routes.as_ref().and_then(Weak::upgrade);
+        let evaluated_epoch = routes.as_ref().map_or(0, |routes| routes.program_epoch());
         let record = request.clone();
-        let (stream, scheduler) = self.hold.submit(request, scheduler).await?;
-        let wal_id = self
-            .wal
-            .as_deref()
-            .map_or_else(|| stream.id(), Wal::allocate_id);
+        let pre_wal_id = self.wal.as_deref().map(Wal::allocate_id);
+        let expected_slot = scheduler.map(|sched| (self.replica, sched));
+        if let (Some(routes), Some(wal_id), Some(slot)) = (&routes, pre_wal_id, expected_slot) {
+            routes.expect_request(wal_id, slot, &record);
+        }
+        let (stream, scheduler) = match self.hold.submit(request, scheduler).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                if let (Some(routes), Some(wal_id)) = (&routes, pre_wal_id) {
+                    routes.clear_request(wal_id);
+                }
+                return Err(error);
+            }
+        };
+        let wal_id = pre_wal_id.unwrap_or_else(|| stream.id());
+        if let (Some(routes), Some(accepted)) = (&routes, scheduler) {
+            let actual_slot = (self.replica, accepted);
+            if expected_slot != Some(actual_slot) {
+                routes.expect_request(wal_id, actual_slot, &record);
+            }
+        }
         let placement = stream.engine_id().map(|engine_request| ActivePlacement {
             hold: Arc::clone(&self.hold),
             scheduler,
@@ -1628,6 +1700,9 @@ impl RequestEvents {
                 {
                     wal.notify_handoff_settled();
                 }
+                if let Some(routes) = self.routes.as_ref().and_then(Weak::upgrade) {
+                    routes.clear_request(self.wal_id);
+                }
                 self.pending = Migration::of(&event, epoch, provenance);
                 None
             }
@@ -1782,6 +1857,9 @@ impl RequestEvents {
         if let Some(wal) = &self.wal {
             wal.unregister_entry(self.wal_id, &self.entry);
         }
+        if let Some(routes) = self.routes.as_ref().and_then(Weak::upgrade) {
+            routes.clear_request(self.wal_id);
+        }
         if let Some(stream) = &mut self.stream {
             stream.cancel_at_consumed_prefix(cause);
         }
@@ -1915,10 +1993,24 @@ impl RequestEvents {
                 }
             },
         };
-        let (stream, accepted_scheduler) = client
-            .submit(continuation, scheduler)
-            .await
-            .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
+        let expected_target = routed
+            .as_ref()
+            .map(|target| (target.first.replica, target.first.scheduler));
+        if let (Some(routes), Some(slot)) = (
+            self.routes.as_ref().and_then(Weak::upgrade),
+            expected_target,
+        ) {
+            routes.expect_request(self.wal_id, slot, &record);
+        }
+        let (stream, accepted_scheduler) = match client.submit(continuation, scheduler).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                if let Some(routes) = self.routes.as_ref().and_then(Weak::upgrade) {
+                    routes.clear_request(self.wal_id);
+                }
+                return Err(failed(format!("the request could not migrate: {error}")));
+            }
+        };
         // The continuation is submitted: the record, placement, decode target, stream and count
         // follow synchronously with zero post-submit `.await` points so `carry_out` / `migrate`
         // remains strictly cancel-safe against caller `recv()` timeouts or `select!` drops.
@@ -2016,6 +2108,9 @@ impl RequestEvents {
         if let Some(wal) = &self.wal {
             wal.unregister_entry(self.wal_id, &self.entry);
         }
+        if let Some(routes) = self.routes.as_ref().and_then(Weak::upgrade) {
+            routes.clear_request(self.wal_id);
+        }
     }
 }
 
@@ -2026,6 +2121,9 @@ impl Drop for RequestEvents {
         }
         if let Some(wal) = &self.wal {
             wal.unregister_entry(self.wal_id, &self.entry);
+        }
+        if let Some(routes) = self.routes.as_ref().and_then(Weak::upgrade) {
+            routes.clear_request(self.wal_id);
         }
     }
 }
@@ -2149,6 +2247,9 @@ impl RequestEvents {
         self.pending = None;
         if let Some(wal) = &self.wal {
             wal.unregister_entry(self.wal_id, &self.entry);
+        }
+        if let Some(routes) = self.routes.as_ref().and_then(Weak::upgrade) {
+            routes.clear_request(self.wal_id);
         }
         if let Some(stream) = &mut self.stream {
             stream.detach();

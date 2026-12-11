@@ -48,7 +48,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -211,6 +211,104 @@ fn send_frame(
     Ok(())
 }
 
+/// A supervised process started by a [`Shell`]: seen to end through its pidfd, and reaped by the
+/// shell on request.
+#[derive(Debug)]
+pub struct Child {
+    pid: u32,
+    /// Readable once the process ended.
+    pidfd: Arc<OwnedFd>,
+}
+
+impl Child {
+    /// Reattaches a supervised process started earlier (for example across a server checkpoint),
+    /// using its `pid` and shared `pidfd`.
+    #[must_use]
+    pub fn from_shared(pid: u32, pidfd: Arc<OwnedFd>) -> Self {
+        Self { pid, pidfd }
+    }
+
+    /// The process's id.
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.pid
+    }
+
+    /// The process's pidfd, readable once it ended.
+    #[must_use]
+    pub fn pidfd(&self) -> BorrowedFd<'_> {
+        self.pidfd.as_fd()
+    }
+
+    /// The process's shared pidfd handle.
+    #[must_use]
+    pub fn pidfd_arc(&self) -> &Arc<OwnedFd> {
+        &self.pidfd
+    }
+
+    /// Consumes this handle into its `(pid, pidfd)`.
+    ///
+    /// # Errors
+    ///
+    /// Fails only if the pidfd was cloned elsewhere and duplicating the descriptor fails.
+    pub fn into_parts(self) -> io::Result<(u32, OwnedFd)> {
+        let pidfd = match Arc::try_unwrap(self.pidfd) {
+            Ok(fd) => fd,
+            Err(shared) => shared.try_clone()?,
+        };
+        Ok((self.pid, pidfd))
+    }
+
+    /// Whether the process has exited (its pidfd is readable).
+    #[must_use]
+    pub fn has_exited(&self) -> bool {
+        crate::pidfd_exited(self.pidfd.as_fd())
+    }
+
+    /// Sends `SIGKILL` to the process through its pidfd.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the kernel refuses the signal (for example after the process was already reaped).
+    pub fn kill(&self) -> io::Result<()> {
+        rustix::process::pidfd_send_signal(self.pidfd.as_fd(), rustix::process::Signal::KILL)?;
+        Ok(())
+    }
+
+    /// Has the shell reap the process once it ended: how it ended, `None` while it runs.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the shell cannot be asked or does not supervise the process.
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        if !self.has_exited() {
+            return Ok(None);
+        }
+        get()?.reap(self.pid)
+    }
+
+    /// Waits until the process ended, and has the shell reap it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the pidfd cannot be waited on or the shell cannot reap the process.
+    pub fn wait(&self) -> io::Result<ExitStatus> {
+        loop {
+            let mut fds = [rustix::event::PollFd::new(
+                &*self.pidfd,
+                rustix::event::PollFlags::IN,
+            )];
+            match rustix::event::poll(&mut fds, None) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+        }
+    }
+}
+
 /// The serving process's side of its shell.
 pub struct Shell {
     pid: u32,
@@ -302,13 +400,14 @@ impl Shell {
         self.lifeline.as_fd()
     }
 
-    /// Has the shell start `command` of the executable `image` opens, as a supervised process:
-    /// its id and its pidfd, which turns readable once it exited ([`Shell::reap`]).
+    /// Has the shell start `command` of the executable `image` opens, as a supervised [`Child`]:
+    /// its id and its pidfd, which turns readable once it exited ([`Child::try_wait`],
+    /// [`Shell::reap`]).
     ///
     /// # Errors
     ///
     /// Fails when the link fails or the shell cannot start the process, with its reason.
-    pub fn spawn(&self, image: BorrowedFd<'_>, command: Command) -> io::Result<(u32, OwnedFd)> {
+    pub fn spawn(&self, image: BorrowedFd<'_>, command: Command) -> io::Result<Child> {
         let mut descriptors = vec![image.try_clone_to_owned()?];
         let mut inherit = Vec::with_capacity(command.inherit.len());
         for (inherited, number) in command.inherit {
@@ -336,9 +435,10 @@ impl Shell {
             link,
         };
         match self.call(&request, descriptors)? {
-            (Reply::Spawned { pid }, mut descriptors) if descriptors.len() == 1 => {
-                Ok((pid, descriptors.remove(0)))
-            }
+            (Reply::Spawned { pid }, mut descriptors) if descriptors.len() == 1 => Ok(Child {
+                pid,
+                pidfd: Arc::new(descriptors.remove(0)),
+            }),
             (reply, _) => Err(refused(reply)),
         }
     }
@@ -370,7 +470,7 @@ impl Shell {
         &self,
         image: BorrowedFd<'_>,
         mut command: Command,
-    ) -> io::Result<(u32, OwnedFd)> {
+    ) -> io::Result<Child> {
         let (shells, theirs) = UnixStream::pair()?;
         let named = format!(
             "{},{},{}",
@@ -1502,9 +1602,9 @@ mod tests {
     }
 
     /// Waits until the pidfd turns readable: the process exited.
-    fn exited(pidfd: &OwnedFd) {
+    fn exited(pidfd: BorrowedFd<'_>) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !crate::pidfd_exited(pidfd.as_fd()) {
+        while !crate::pidfd_exited(pidfd) {
             assert!(Instant::now() < deadline, "the process did not exit");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1517,8 +1617,9 @@ mod tests {
         let shell = shell();
         let mut command = Command::new("sh");
         command.args(["-c", "exit 7"]);
-        let (pid, pidfd) = shell.spawn(image("/bin/sh").as_fd(), command).unwrap();
-        exited(&pidfd);
+        let child = shell.spawn(image("/bin/sh").as_fd(), command).unwrap();
+        let pid = child.id();
+        exited(child.pidfd());
 
         // Exited and unreaped: its id still names it, as the shell's child.
         let status = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
@@ -1531,7 +1632,7 @@ mod tests {
         assert_eq!(fields[0], "Z", "{status}");
         assert_eq!(fields[1], shell.pid().to_string(), "{status}");
 
-        let status = shell.reap(pid).unwrap().unwrap();
+        let status = child.try_wait().unwrap().unwrap();
         assert_eq!(status.code(), Some(7));
         assert!(shell.reap(pid).is_err(), "a process is reaped once");
     }
@@ -1542,25 +1643,11 @@ mod tests {
         let shell = shell();
         let mut command = Command::new("sleep");
         command.arg("30");
-        let (pid, pidfd) = shell.spawn(image("/bin/sleep").as_fd(), command).unwrap();
-        assert!(shell.reap(pid).unwrap().is_none());
+        let child = shell.spawn(image("/bin/sleep").as_fd(), command).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
 
-        // SAFETY: a signal to the process the pidfd names.
-        let sent = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                pidfd.as_raw_fd(),
-                libc::SIGKILL,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        };
-        assert_eq!(sent, 0);
-        exited(&pidfd);
-        assert_eq!(
-            shell.reap(pid).unwrap().unwrap().signal(),
-            Some(libc::SIGKILL)
-        );
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     /// The process gets the descriptors it inherits at the numbers named, its environment as
@@ -1581,11 +1668,10 @@ mod tests {
             .env("HLSE_SHELL_TEST_VALUE", "stated")
             .inherit_owned(write)
             .session();
-        let (pid, pidfd) = shell.spawn(image("/bin/sh").as_fd(), command).unwrap();
+        let child = shell.spawn(image("/bin/sh").as_fd(), command).unwrap();
         let mut said = String::new();
         std::fs::File::from(read).read_to_string(&mut said).unwrap();
-        exited(&pidfd);
-        assert_eq!(shell.reap(pid).unwrap().unwrap().code(), Some(0));
+        assert_eq!(child.wait().unwrap().code(), Some(0));
 
         let fields: Vec<&str> = said.split_whitespace().collect();
         assert_eq!(fields[0], "stated", "{said}");
@@ -1601,8 +1687,8 @@ mod tests {
         let shell = shell();
         let mut command = Command::new("sh");
         command.args(["-c", "exit 5"]);
-        let (exited_pid, pidfd) = shell.spawn(image("/bin/sh").as_fd(), command).unwrap();
-        exited(&pidfd);
+        let exited_child = shell.spawn(image("/bin/sh").as_fd(), command).unwrap();
+        exited(exited_child.pidfd());
 
         // This test binary with only `followed_shell` selected, which goes on as the shell.
         let binary = std::env::current_exe().unwrap();
@@ -1621,12 +1707,11 @@ mod tests {
         let line = String::from_utf8_lossy(&line).replace('\0', " ");
         assert!(line.contains("followed_shell --shell"), "{line}");
 
-        assert_eq!(shell.reap(exited_pid).unwrap().unwrap().code(), Some(5));
+        assert_eq!(exited_child.wait().unwrap().code(), Some(5));
         let mut command = Command::new("sh");
         command.args(["-c", "exit 6"]);
-        let (pid, pidfd) = shell.spawn(image("/bin/sh").as_fd(), command).unwrap();
-        exited(&pidfd);
-        assert_eq!(shell.reap(pid).unwrap().unwrap().code(), Some(6));
+        let child = shell.spawn(image("/bin/sh").as_fd(), command).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(6));
     }
 
     /// The body of the successor [`a_successor_asks_the_shell_on_a_link_of_its_own`] starts:
@@ -1640,9 +1725,8 @@ mod tests {
         let shell = inherit().unwrap().unwrap();
         let mut command = Command::new("sh");
         command.args(["-c", "exit 3"]);
-        let (pid, pidfd) = shell.spawn(image("/bin/sh").as_fd(), command).unwrap();
-        exited(&pidfd);
-        let code = shell.reap(pid).unwrap().unwrap().code().unwrap();
+        let child = shell.spawn(image("/bin/sh").as_fd(), command).unwrap();
+        let code = child.wait().unwrap().code().unwrap();
         std::process::exit(code + 10);
     }
 
@@ -1655,9 +1739,8 @@ mod tests {
         let mut command = Command::new(binary.clone().into_os_string());
         command.args(["--exact", "shell::tests::successor", "--nocapture", "-q"]);
         let binary = OwnedFd::from(std::fs::File::open(&binary).unwrap());
-        let (pid, pidfd) = shell.spawn_successor(binary.as_fd(), command).unwrap();
-        exited(&pidfd);
-        assert_eq!(shell.reap(pid).unwrap().unwrap().code(), Some(13));
+        let child = shell.spawn_successor(binary.as_fd(), command).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(13));
     }
 
     /// A script image starts by its interpreter, which reads the script through the descriptor
@@ -1671,14 +1754,13 @@ mod tests {
         let path = directory.path().join("script");
         std::fs::write(&path, "#!/bin/sh\nexit 4\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (pid, pidfd) = shell
+        let child = shell
             .spawn(
                 image(path.to_str().unwrap()).as_fd(),
                 Command::new("script"),
             )
             .unwrap();
-        exited(&pidfd);
-        assert_eq!(shell.reap(pid).unwrap().unwrap().code(), Some(4));
+        assert_eq!(child.wait().unwrap().code(), Some(4));
     }
 
     /// A process that cannot start is refused with the reason, and nothing is left to reap.

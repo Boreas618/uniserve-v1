@@ -32,7 +32,9 @@ use storage::Location;
 use storage::key::Digest;
 use storage::manifest::pages::{Held, Part, Piece};
 use storage::manifest::{Binding, Epoch, Gpu, Manifest, Rank as ManifestRank, Request, Storage};
-use storage::protocol::{ArenaClass, LinkBandwidth, LinkClass, LinkEnd, PoolKind, Region, Span};
+use storage::protocol::{
+    ArenaClass, Bandwidths, LinkBandwidth, LinkClass, LinkEnd, PoolKind, Region, Span,
+};
 
 use super::Calibration;
 use super::placement::{self, Rank, RunIndex};
@@ -148,14 +150,14 @@ struct RankView<'a> {
 }
 
 /// Builds the full link bandwidth table for a migration manifest, adding calibrated remote-source
-/// and remote-target links beyond local `calibration.links`.
+/// and remote-target links beyond local `bandwidths.links`.
 fn build_links(
     source: &BTreeMap<u32, Rank>,
     source_epoch: &Epoch,
     destination: &BTreeMap<u32, Rank>,
     target_epoch: &Epoch,
     gpus: &[Gpu],
-    calibration: Calibration<'_>,
+    bandwidths: &Bandwidths,
 ) -> Vec<LinkBandwidth> {
     // The lender's GPUs of another host, which this host's calibration states no link from
     // until a copy timed one: they are reached at the READ rate it timed into each importing GPU.
@@ -165,12 +167,12 @@ fn build_links(
         .filter(|(rank, _)| rank.endpoint.is_some())
         .filter_map(|(_, stated)| stated.gpu)
         .collect();
-    let mut links = calibration.links.to_vec();
+    let mut links = bandwidths.links.clone();
     storage::manifest::weights::add_remote_links(
         &mut links,
         &remote_sources,
         gpus,
-        calibration.reads,
+        &bandwidths.reads,
     );
     // Symmetrically, importing GPUs of another host (e.g. a TP4 -> TP8 expansion whose added
     // ranks live on a peer host) are connected only when a real cross-host READ bandwidth has
@@ -192,7 +194,7 @@ fn build_links(
             &mut links,
             &source_gpus,
             &remote_targets,
-            calibration.reads,
+            &bandwidths.reads,
         );
     }
     links
@@ -254,7 +256,10 @@ fn plan_uncached(
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
     (top, transport): (u32, Transport),
-    calibration: Calibration<'_>,
+    Calibration {
+        bandwidths,
+        task_ns,
+    }: Calibration<'_>,
 ) -> Result<Plan, String> {
     let source_epoch = epoch(source, blocks, Side::Lent, top)?;
     let target_epoch = epoch(destination, blocks, Side::Imported, top)?;
@@ -273,17 +278,20 @@ fn plan_uncached(
         destination,
         &target_epoch,
         &gpus,
-        calibration,
+        bandwidths,
     );
     let request = Request {
         source: source_epoch,
         target: target_epoch,
         gpus,
-        links,
-        ends: calibration.ends.to_vec(),
-        pools: calibration.pools.to_vec(),
-        rows: calibration.rows.to_vec(),
-        task_ns: calibration.task_ns,
+        bandwidths: Bandwidths {
+            links,
+            ends: bandwidths.ends.clone(),
+            reads: Vec::new(),
+            pools: bandwidths.pools.clone(),
+            rows: bandwidths.rows.clone(),
+        },
+        task_ns,
     };
 
     let manifest = Manifest::compute(&request)
@@ -450,27 +458,33 @@ fn hash_arena_class(digest: &mut Digest, class: &ArenaClass) {
     }
 }
 
-fn hash_calibration(digest: &mut Digest, calibration: Calibration<'_>) {
-    digest.number(calibration.links.len() as u64);
-    for link in calibration.links {
+fn hash_calibration(
+    digest: &mut Digest,
+    Calibration {
+        bandwidths,
+        task_ns,
+    }: Calibration<'_>,
+) {
+    digest.number(bandwidths.links.len() as u64);
+    for link in &bandwidths.links {
         hash_link_end(digest, &link.link.source);
         hash_link_end(digest, &link.link.destination);
         digest.number(link.bytes_per_second);
     }
-    digest.number(calibration.ends.len() as u64);
-    for end in calibration.ends {
+    digest.number(bandwidths.ends.len() as u64);
+    for end in &bandwidths.ends {
         hash_link_end(digest, &end.end);
         digest.number(end.egress);
         digest.number(end.ingress);
         digest.number(end.duplex);
     }
-    digest.number(calibration.reads.len() as u64);
-    for read in calibration.reads {
+    digest.number(bandwidths.reads.len() as u64);
+    for read in &bandwidths.reads {
         hash_link_end(digest, &read.destination);
         digest.number(read.bytes_per_second);
     }
-    digest.number(calibration.pools.len() as u64);
-    for pool in calibration.pools {
+    digest.number(bandwidths.pools.len() as u64);
+    for pool in &bandwidths.pools {
         match &pool.pool.kind {
             PoolKind::HostNode { numa_node } => {
                 digest.number(0);
@@ -488,8 +502,8 @@ fn hash_calibration(digest: &mut Digest, calibration: Calibration<'_>) {
         }
         digest.number(pool.bytes_per_second);
     }
-    digest.number(calibration.rows.len() as u64);
-    for row in calibration.rows {
+    digest.number(bandwidths.rows.len() as u64);
+    for row in &bandwidths.rows {
         let class_tag = match row.class {
             LinkClass::Within => 0,
             LinkClass::Peer => 1,
@@ -504,7 +518,7 @@ fn hash_calibration(digest: &mut Digest, calibration: Calibration<'_>) {
             digest.number(bps);
         }
     }
-    digest.number(calibration.task_ns);
+    digest.number(task_ns);
 }
 
 fn template_key(
@@ -616,7 +630,10 @@ fn build_class_template(
     src: SideClasses<'_>,
     dst: SideClasses<'_>,
     blocks: &[Blocks<'_>],
-    calibration: Calibration<'_>,
+    Calibration {
+        bandwidths,
+        task_ns,
+    }: Calibration<'_>,
 ) -> Result<Option<ClassTemplate>, String> {
     let source = src.ranks;
     let destination = dst.ranks;
@@ -629,17 +646,20 @@ fn build_class_template(
         destination,
         &target_epoch,
         &gpus,
-        calibration,
+        bandwidths,
     );
     let request = Request {
         source: source_epoch,
         target: target_epoch,
         gpus,
-        links,
-        ends: calibration.ends.to_vec(),
-        pools: calibration.pools.to_vec(),
-        rows: calibration.rows.to_vec(),
-        task_ns: calibration.task_ns,
+        bandwidths: Bandwidths {
+            links,
+            ends: bandwidths.ends.clone(),
+            reads: Vec::new(),
+            pools: bandwidths.pools.clone(),
+            rows: bandwidths.rows.clone(),
+        },
+        task_ns,
     };
 
     let manifest = Manifest::compute(&request)
@@ -716,7 +736,7 @@ fn build_class_template(
         .flat_map(|held| &held.chunks)
         .map(|chunk| chunk.length)
         .sum();
-    let task_secs = calibration.task_ns as f64 / 1e9;
+    let task_secs = task_ns as f64 / 1e9;
     let transfer_secs_per_block = if manifest.makespan > 0.0 {
         (manifest.makespan - task_secs).max(0.0)
     } else {
@@ -1732,8 +1752,7 @@ mod tests {
     /// The importing host's calibration: every link of its GPUs among themselves (a copy within
     /// a GPU over the link from it to itself), and READs from another host into each.
     struct Measured {
-        links: Vec<LinkBandwidth>,
-        reads: Vec<ReadBandwidth>,
+        bandwidths: Bandwidths,
     }
 
     impl Measured {
@@ -1762,16 +1781,18 @@ mod tests {
                     bytes_per_second: 40_000_000_000,
                 })
                 .collect();
-            Self { links, reads }
+            Self {
+                bandwidths: Bandwidths {
+                    links,
+                    reads,
+                    ..Bandwidths::default()
+                },
+            }
         }
 
         fn calibration(&self) -> Calibration<'_> {
             Calibration {
-                links: &self.links,
-                ends: &[],
-                reads: &self.reads,
-                pools: &[],
-                rows: &[],
+                bandwidths: &self.bandwidths,
                 task_ns: 10_000,
             }
         }
@@ -2151,7 +2172,7 @@ mod tests {
                 .collect(),
         };
         let mut measured = Measured::of(1);
-        measured.reads.clear();
+        measured.bandwidths.reads.clear();
         let Err(refused) = super::plan(
             &side(1, Some("lender:1"), &attention_ranks(1, 4, false)),
             &side(2, None, &attention_ranks(1, 4, false)),
@@ -2222,7 +2243,7 @@ mod tests {
         // Once the peer host's real measured cross-host READ rates for GPUs `(3, 2)` and `(3, 3)`
         // are merged into the calibration, planning succeeds and routes those spans to `peer:1`.
         for p in 2..4u32 {
-            measured.reads.push(ReadBandwidth {
+            measured.bandwidths.reads.push(ReadBandwidth {
                 destination: LinkEnd::Device { gpu: gpu(3, p) },
                 bytes_per_second: 12_500_000_000,
             });
@@ -2518,7 +2539,7 @@ mod tests {
             .collect();
         let mut measured = Measured::of(2);
         for p in 2..4u32 {
-            measured.reads.push(ReadBandwidth {
+            measured.bandwidths.reads.push(ReadBandwidth {
                 destination: LinkEnd::Device { gpu: gpu(3, p) },
                 bytes_per_second: 12_500_000_000,
             });

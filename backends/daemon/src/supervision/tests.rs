@@ -1371,8 +1371,8 @@ fn member_disconnect_during_exec_fails_without_hanging() {
 /// A member's lease outlasts a Storage Server start on the leader's node that takes longer than
 /// the third of the lease the member runs on past each renewal: the leader's service answers the
 /// member's heartbeats while its server's start reads the transfer calibration, so the process
-/// the member runs lives on, and the member's claim, which names the leader's server as its
-/// cluster directory, is answered once that server serves. The start is slow at an environmental
+/// the member runs lives on, and a claim starting the leader's Storage Server is answered once
+/// that server serves. The start is slow at an environmental
 /// boundary: the calibration record the settings name is a FIFO whose writer fills it only after
 /// the whole lease.
 #[test]
@@ -1500,14 +1500,14 @@ fn a_members_lease_outlasts_a_slow_storage_start_on_the_leaders_node() {
         panic!("the member starts the process: {spawned:?}");
     };
 
-    // The member's claim states the leader's server as its directory, which starts the leader's
-    // server now; its reply comes once that server serves and the member claimed.
+    // A claim on the leader starts the leader's Storage Server off-thread while the member's
+    // heartbeats keep renewing its lease; its reply arrives once that server serves.
     let asked = std::time::Instant::now();
     let claimed = ask(
         &mut client,
         2,
         request::Kind::Claim(proto::process::Claim {
-            host: "member".to_owned(),
+            host: "leader".to_owned(),
             deployment: "model".to_owned(),
             epoch: 1,
             ..proto::process::Claim::default()

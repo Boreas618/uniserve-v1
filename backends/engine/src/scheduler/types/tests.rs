@@ -67,6 +67,8 @@ pub(crate) fn tuned() -> Arc<ArcSwap<Tuning>> {
         kv_events: Default::default(),
         starvation_timeout: None,
         prefetch_min_tokens: None,
+        balance_abs_threshold: proto::config::DEFAULT_BALANCE_ABS_THRESHOLD,
+        balance_rel_threshold: proto::config::DEFAULT_BALANCE_REL_THRESHOLD,
         schedule_fuel: proto::config::DEFAULT_SCHEDULE_FUEL,
         prefetch_timeout_base: None,
         prefetch_timeout_per_ki_token: None,

@@ -222,16 +222,15 @@ fn stand_in_transfer(channel: OwnedFd, gpus: Vec<[u8; 16]>) -> anyhow::Result<()
         destination: ::storage::protocol::LinkEnd::Host,
     };
     let measured = ServerRequest::Measured {
-        links: vec![::storage::protocol::LinkBandwidth {
-            link: host,
-            bytes_per_second: 1 << 30,
-        }],
-        ends: Vec::new(),
-        reads: Vec::new(),
+        bandwidths: ::storage::protocol::Bandwidths {
+            links: vec![::storage::protocol::LinkBandwidth {
+                link: host,
+                bytes_per_second: 1 << 30,
+            }],
+            ..::storage::protocol::Bandwidths::default()
+        },
         contexts: Vec::new(),
         platform: None,
-        pools: Vec::new(),
-        rows: Vec::new(),
         granularities: gpus.into_iter().map(|uuid| (uuid, GRANULARITY)).collect(),
     };
     client.submit(&measured, &[])?;

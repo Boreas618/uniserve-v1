@@ -6,6 +6,7 @@
 //! lifecycle, replica routing, request submission/migration, adapters, updates, and
 //! observation recording.
 
+pub(crate) mod cache_view;
 pub mod experts;
 pub(crate) mod failover;
 pub(crate) mod jobs;

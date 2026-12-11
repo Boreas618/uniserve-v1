@@ -169,6 +169,8 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
         report_period: Every,
         lease: Every,
         storage: Every,
+        balance_abs_threshold: Every,
+        balance_rel_threshold: Every,
     });
     let devices = classified!(DeviceConfig, "device_config.", {
         device: Shorthand,
@@ -1143,6 +1145,11 @@ fn validate_timeouts_and_updates(config: &Config) -> anyhow::Result<()> {
             "invalid `scheduler_config.starvation_timeout`: it must be positive when set"
         );
     }
+    let balance_rel = config.engine.scheduler.balance_rel_threshold;
+    anyhow::ensure!(
+        balance_rel.is_finite() && balance_rel >= 0.0,
+        "invalid `scheduler_config.balance_rel_threshold`: {balance_rel} must be finite and non-negative"
+    );
     if let Some(lease) = config.engine.kv_cache.lease {
         anyhow::ensure!(
             !lease.is_zero(),

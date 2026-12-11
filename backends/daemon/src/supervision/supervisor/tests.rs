@@ -45,7 +45,8 @@ fn a_process_spawned_before_the_exec_is_reaped_with_its_status() {
     command
         .args(["-c", "cat >/dev/null; exit 3"])
         .stdin(OwnedFd::from(input));
-    let (pid, spawned) = shell().spawn(image("/bin/sh").as_fd(), command).unwrap();
+    let spawned = shell().spawn(image("/bin/sh").as_fd(), command).unwrap();
+    let pid = spawned.id();
     // The handoff carries the process as its pid and a pidfd; the pidfd the spawn returned is
     // gone.
     let records = Records {

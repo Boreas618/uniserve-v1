@@ -14,9 +14,9 @@
 //! its own deployment's storage.
 //!
 //! The server's own connections to other hosts prove the same secrets: its buffer pools'
-//! helpers (a borrow of a lend, a transfer or a host part's pages on another host), its reports
-//! to the cluster directory, and its Transfer Server's exposures, which it is given each
-//! deployment's secret for ([`Event::Peers`]). [`Secrets`] shares them with each.
+//! helpers (a borrow of a lend, a transfer or a host part's pages on another host) and its
+//! Transfer Server's exposures, which it is given each deployment's secret for ([`Event::Peers`]).
+//! [`Secrets`] shares them with each.
 //!
 //! [`Request::Peers`]: ::storage::protocol::Request::Peers
 //! [`ServerMessage::Challenge`]: ::storage::protocol::ServerMessage::Challenge

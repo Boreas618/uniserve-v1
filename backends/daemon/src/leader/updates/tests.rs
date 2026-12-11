@@ -1868,6 +1868,34 @@ enum SwapRoutePolicy {
 }
 
 impl SwapRoutePolicy {
+    fn decide_held(
+        &self,
+        count: usize,
+        held: u32,
+        extras: &std::collections::HashMap<String, String>,
+    ) -> Option<u32> {
+        if count == 0 {
+            return None;
+        }
+        let current = held as usize;
+        let dest = match self {
+            Self::Unified => current,
+            Self::PdSplit { prefills } => {
+                let split = (*prefills).min(count);
+                if split == count || current >= split {
+                    current
+                } else {
+                    split
+                }
+            }
+            Self::CustomExtras => {
+                let moves = extras.get("tier").is_some_and(|v| v == "move");
+                if moves && count > 1 { 1 } else { current }
+            }
+        };
+        u32::try_from(dest).ok()
+    }
+
     fn decide(&self, route: &proto::request::wire::Route) -> (Option<u32>, Option<u32>) {
         let count = route.slots.len();
         if count == 0 {
@@ -2086,6 +2114,41 @@ fn spawn_swap_replica_with(
                     if route.held.is_some()
                         && let Some((arrived, release)) = options.held_route_gate.take()
                     {
+                        let tx = reply_tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = arrived.send(());
+                            let _ = release.recv();
+                            let _ = tx.send(wire::FromEngine {
+                                kind: Some(from_engine::Kind::Operated(operated)),
+                            });
+                        });
+                    } else {
+                        let _ = reply_tx.send(wire::FromEngine {
+                            kind: Some(from_engine::Kind::Operated(operated)),
+                        });
+                    }
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(engine_command::Kind::RouteBatch(batch)),
+                })) => {
+                    let count = batch.slots.len();
+                    let policy_guard = policy.lock().unwrap();
+                    let mut results = Vec::with_capacity(batch.items.len());
+                    for item in &batch.items {
+                        let _ = hr_tx.send(item.held);
+                        results.push(wire::RoutedSlot {
+                            decode_slot: policy_guard.decide_held(count, item.held, &item.extras),
+                        });
+                    }
+                    drop(policy_guard);
+                    let operated = wire::Operated {
+                        id: batch.id,
+                        error: String::new(),
+                        reports: Some(wire::operated::Reports::RoutedBatch(wire::RoutedBatch {
+                            results,
+                        })),
+                    };
+                    if let Some((arrived, release)) = options.held_route_gate.take() {
                         let tx = reply_tx.clone();
                         std::thread::spawn(move || {
                             let _ = arrived.send(());

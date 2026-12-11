@@ -27,7 +27,7 @@ use storage::runtime::{Medium, Request};
 use super::BufferPool;
 use super::log::{Held, apply};
 use super::replay::{SessionNames, stated_input};
-use super::trace::{CLOCK, HOLDINGS, Input, frames};
+use super::trace::{CLOCK, Input, frames};
 
 /// A block's name: its runs.
 /// Projects `pool`'s snapshot into the JSON entries the data-plane model compares.
@@ -225,12 +225,6 @@ pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
                 .map(u64::from_le_bytes);
             // A pool's clock of 0 is one never told the time, which pairs with no real time.
             clock = mono.zip(real).filter(|(mono, _)| *mono > 0).or(clock);
-            continue;
-        }
-        if kind == HOLDINGS {
-            // The node's report to the cluster directory reads the pool as it stands here.
-            let real = real_time(clock, pool.now());
-            write(json!({ "n": replayed, "mono": pool.now(), "real": real, "input": "report" }))?;
             continue;
         }
         let input = Input::decode(kind, body)

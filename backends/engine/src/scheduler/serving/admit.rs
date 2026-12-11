@@ -1475,22 +1475,11 @@ pub(in crate::scheduler) fn computation_root(
     root.finish()
 }
 
-/// Builds the canonical per-request isolation salt from optional tenant isolation key and
-/// optional adapter ID. Computation identity (`computation_root`) lives on the serving machine's
-/// declaration (`Contexts::computation`), not in per-request salt. Shared by arrival admission
-/// and cross-layout prefix seeding so both derive byte-identical keys.
-pub(in crate::scheduler) fn isolation_salt(isolation_key: Option<u64>, adapter: u32) -> Vec<u8> {
-    let mut salt = Vec::with_capacity(18);
-    if let Some(key) = isolation_key {
-        salt.push(1);
-        salt.extend_from_slice(&key.to_le_bytes());
-    }
-    if adapter != 0 {
-        salt.push(2);
-        salt.extend_from_slice(&adapter.to_le_bytes());
-    }
-    salt
-}
+/// Builds the canonical per-request isolation salt from an optional tenant isolation key and an
+/// optional adapter ID. Re-exported from [`storage::key`] so the scheduler, daemon, and router
+/// derive byte-identical keys; the computation identity (`computation_root`) lives on the serving
+/// machine's declaration (`Contexts::computation`), not in the salt.
+pub(in crate::scheduler) use storage::key::isolation_salt;
 
 /// The isolation key a request's blocks are named under (`Arrival::salt`): its client's cache
 /// isolation key and the weight adapter it computes under.

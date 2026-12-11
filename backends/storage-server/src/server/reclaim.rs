@@ -22,7 +22,7 @@ use hlse_core::device_storage::{
 use hlse_core::machine::Machine as _;
 
 use super::ledger::{Answer, GPUS, Input, refused};
-use super::tensors::{ReserveError, Reserver};
+use super::tensors::ReserveError;
 use super::{ClientId, Handling, Server};
 use crate::control::{invalid, resource};
 
@@ -107,7 +107,7 @@ pub(super) enum Waiter {
     },
     /// Pending quota reservation (`Request::Quota`).
     Quota {
-        reserver: Reserver,
+        owner: WindowOwner,
         gpu: [u8; 16],
         location: LocationId,
         total: u64,
@@ -162,7 +162,7 @@ impl Waiter {
     /// Whether this waiter belongs to the Transfer Server (dropped on Transfer Server exit).
     fn is_transfer_server(&self) -> bool {
         match self {
-            Self::Quota { reserver, .. } => matches!(reserver, Reserver::Transfer),
+            Self::Quota { owner, .. } => matches!(owner, WindowOwner::TransferServer),
             Self::Reclaim { is_transfer, .. } => *is_transfer,
             Self::Allocate { .. }
             | Self::AllocateBatch { .. }
@@ -176,7 +176,7 @@ impl Waiter {
     fn caller(&self, server: &Server, client: ClientId) -> Caller {
         match self {
             Self::Quota {
-                reserver: Reserver::Transfer,
+                owner: WindowOwner::TransferServer,
                 ..
             } => Caller::Host,
             Self::Operation {
@@ -194,7 +194,7 @@ impl Waiter {
             Self::Allocate { .. }
             | Self::AllocateBatch { .. }
             | Self::Quota {
-                reserver: Reserver::Worker { .. },
+                owner: WindowOwner::Proc(_),
                 ..
             }
             | Self::Reclaim { .. }
@@ -207,19 +207,18 @@ impl Waiter {
 
     /// Exact additional bytes and whether they count inside deployment quota, used when promoting
     /// a zero-shortfall FIFO head waiter in place (`ReclaimInput::Promote`).
-    fn promotion_need(&self, server: &Server, client: ClientId) -> Option<(u64, bool)> {
+    fn promotion_need(&self, server: &Server, _client: ClientId) -> Option<(u64, bool)> {
         match self {
             Self::Allocate { bytes, .. } => Some((*bytes, true)),
             Self::AllocateBatch { total_bytes, .. } => Some((*total_bytes, true)),
             Self::Quota {
-                reserver,
+                owner,
                 location,
                 limit,
                 tags,
                 ..
             } => {
-                let (add, in_quota) =
-                    server.reservation_raise_delta(client, reserver, *location, tags);
+                let (add, in_quota) = server.reservation_raise_delta(*owner, *location, tags);
                 if add > 0 {
                     Some((add, in_quota || limit.is_some()))
                 } else if limit.is_some() {
@@ -337,7 +336,7 @@ impl Waiter {
                 server.settle_waiter_handling(client, request_id, result, true)
             }
             Self::Quota {
-                reserver,
+                owner,
                 gpu,
                 location,
                 total,
@@ -346,8 +345,7 @@ impl Waiter {
                 tags,
             } => {
                 let caller = self.caller(server, client);
-                let (add, in_quota) =
-                    server.reservation_raise_delta(client, reserver, *location, tags);
+                let (add, in_quota) = server.reservation_raise_delta(*owner, *location, tags);
                 let quota_in_scope = in_quota || limit.is_some();
                 if (add > 0 || limit.is_some())
                     && server.compute_shortfall(caller, *location, add, quota_in_scope, *limit) == 0
@@ -360,7 +358,7 @@ impl Waiter {
                 let mapped = server
                     .try_reserve_immediate(
                         client,
-                        reserver.clone(),
+                        *owner,
                         *gpu,
                         (*total, *limit, *outside_limit),
                         tags,
@@ -444,24 +442,20 @@ impl Waiter {
                 None,
             ),
             Self::Quota {
-                reserver,
+                owner,
                 gpu,
                 location,
                 limit,
                 tags,
                 ..
             } => {
-                let owner = match reserver {
-                    Reserver::Worker { .. } => WindowOwner::Proc(client),
-                    Reserver::Transfer => WindowOwner::TransferServer,
-                };
                 let mut q_add: u64 = 0;
                 let mut dev_add: u64 = 0;
                 for &(tag, new_bytes) in tags {
                     let Some(iid) = tag.slot_id() else {
                         continue;
                     };
-                    let cur = server.current_booked(owner, *location, iid);
+                    let cur = server.current_booked(*owner, *location, iid);
                     if new_bytes > cur {
                         let delta = new_bytes - cur;
                         dev_add = dev_add.saturating_add(delta);

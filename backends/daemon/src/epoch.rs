@@ -549,6 +549,14 @@ mod tests {
                 "scheduler_config.prefetch_min_tokens",
                 |config: &mut Config| config.engine.scheduler.prefetch_min_tokens = Some(512),
             ),
+            (
+                "scheduler_config.balance_abs_threshold",
+                |config: &mut Config| config.engine.scheduler.balance_abs_threshold = 64,
+            ),
+            (
+                "scheduler_config.balance_rel_threshold",
+                |config: &mut Config| config.engine.scheduler.balance_rel_threshold = 1.5,
+            ),
             ("max_num_batched_tokens", |config: &mut Config| {
                 config.engine.max_num_batched_tokens = NonZeroUsize::new(4096)
             }),

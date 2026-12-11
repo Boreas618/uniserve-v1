@@ -110,11 +110,8 @@ pub fn describe(describing: &Describing) -> Result<Description> {
                     .collect(),
             },
             gpus,
-            links: sources.links,
-            ends: sources.ends,
+            bandwidths: sources.bandwidths,
             task_ns: sources.task_ns,
-            pools: sources.pools,
-            rows: sources.rows,
         };
         let costs = Manifest::costs(&request)
             .map_err(|error| anyhow!("the costs of placing the target's ranks: {error}"));
@@ -217,11 +214,8 @@ fn verify_placed_manifest(
             ranks: placed_ranks,
         },
         gpus: request.gpus.clone(),
-        links: sources.links,
-        ends: sources.ends,
+        bandwidths: sources.bandwidths,
         task_ns: sources.task_ns,
-        pools: sources.pools,
-        rows: sources.rows,
     };
     Manifest::compute(&verify_request).map_err(|error| {
         anyhow!("verifying the host's weights' copy manifest before spawn: {error}")

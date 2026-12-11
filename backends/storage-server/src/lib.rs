@@ -27,7 +27,6 @@ pub mod command;
 mod control;
 #[cfg(feature = "verification")]
 pub mod device_trace;
-mod directory;
 mod dlopen;
 mod error;
 mod memory;

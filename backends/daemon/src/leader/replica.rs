@@ -210,6 +210,9 @@ pub(crate) struct Replica {
     failover: std::sync::Mutex<
         Option<tokio::sync::mpsc::UnboundedSender<super::failover::FailoverRequest>>,
     >,
+    /// Weak reference back to the deployment's [`Router`] (`Replicas`) for notifying cache-view
+    /// attachment whenever this replica installs a new serving `EngineClient`.
+    routes: std::sync::Weak<dyn Router>,
 }
 
 /// How long a replica's engine may take a program: building the target's modules compiles them.
@@ -299,11 +302,12 @@ impl Replica {
             migrator: Migrator::new(
                 Arc::clone(&hold),
                 options.service.migration.max_migrations,
-                Some(routes),
+                Some(std::sync::Weak::clone(&routes)),
             )
             .with_wal_and_replay(
                 Arc::clone(&wal),
                 replay_buffer,
+                u32::try_from(ordinal).unwrap_or(u32::MAX),
                 options.engine.kv_cache.block_tokens(),
                 options.engine.kv_cache.checkpoint_interval.get(),
             ),
@@ -326,14 +330,24 @@ impl Replica {
             sampled_traffic: AtomicBool::new(false),
             wal,
             failover: std::sync::Mutex::new(None),
+            routes,
         });
         match client {
-            Some(client) => hold.set_target(HoldTarget::Engine(client)),
+            Some(client) => replica.install_engine(client),
             None => hold.set_target(HoldTarget::Closed(
                 "no engine serves the deployment; awaiting live update recovery".to_owned(),
             )),
         }
         replica
+    }
+
+    /// Installs `client` as this replica's serving engine and notifies the leader's cache view.
+    fn install_engine(&self, client: Arc<EngineClient>) {
+        if let Some(routes) = self.routes.upgrade() {
+            let ordinal = u32::try_from(self.ordinal).unwrap_or(u32::MAX);
+            routes.on_client_installed(ordinal, &client);
+        }
+        self.hold.set_target(HoldTarget::Engine(client));
     }
 
     /// Subscribes to changes in this replica's request hold.
@@ -407,7 +421,7 @@ impl Replica {
             {
                 self.hold.keep(kept);
             }
-            self.hold.set_target(HoldTarget::Engine(client));
+            self.install_engine(client);
         }
     }
 
@@ -741,8 +755,7 @@ impl Replica {
             }
         }
         self.reload_adapters(&client).await;
-        self.hold
-            .set_target(HoldTarget::Engine(Arc::clone(&client)));
+        self.install_engine(Arc::clone(&client));
         info!("the relaunched engine serves");
         self.start_standby();
         Ok(client)
@@ -1429,8 +1442,7 @@ impl Replica {
             }
         }
         service::lock(&self.standby).1 = None;
-        self.hold
-            .set_target(HoldTarget::Engine(Arc::clone(&standby.client)));
+        self.install_engine(Arc::clone(&standby.client));
         info!(
             generations = ?standby.generations,
             "the failure domain's standby epoch was promoted"

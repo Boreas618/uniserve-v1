@@ -333,7 +333,27 @@ struct Shared {
     /// Structured fault reported alongside `wire::EngineState::Failed`, written before `state`
     /// transitions so waiters observing `EngineState::Failed` always see it without racing.
     fault: Mutex<Option<proto::process::Fault>>,
+    /// Leader `CacheView` sink receiving per-step `FromEngine::CacheDelta` frames.
+    cache_deltas: Mutex<CacheDeltaReceiver>,
 }
+
+/// Callback registered by the leader's `CacheView` to receive scheduler `CacheDelta` frames.
+pub(crate) type CacheDeltaSink = Arc<dyn Fn(wire::CacheDelta) + Send + Sync>;
+
+/// Buffers early `CacheDelta` frames (for example, right after daemon `exec` adoption) until the
+/// leader attaches its `CacheView` sink, bounded so detached test clients never grow unboundedly.
+enum CacheDeltaReceiver {
+    Buffering(VecDeque<wire::CacheDelta>),
+    Attached(CacheDeltaSink),
+}
+
+impl Default for CacheDeltaReceiver {
+    fn default() -> Self {
+        Self::Buffering(VecDeque::new())
+    }
+}
+
+const MAX_BUFFERED_CACHE_DELTAS: usize = 256;
 
 /// Where an engine command's response goes: each worker's result, or why the
 /// command failed.
@@ -619,6 +639,7 @@ impl EngineClient {
             detached: std::sync::atomic::AtomicBool::new(false),
             ended: watch::channel(None).0,
             fault: Mutex::new(None),
+            cache_deltas: Mutex::default(),
         });
         let writer_thread = std::thread::Builder::new()
             .name("engine-writer".into())
@@ -997,6 +1018,33 @@ impl EngineClient {
         }
     }
 
+    /// Pushes one leader-daemon `CacheSync` update to this engine's router mirror and scheduler
+    /// reporting toggle over the ordered priority write lane (strictly ahead of subsequent
+    /// `HandleBytes` / `Route` / `Submit` frames).
+    pub(crate) fn send_cache_sync(&self, sync: wire::CacheSync) {
+        if !self.shared.detached.load(Ordering::Acquire) {
+            self.shared.send(to_engine::Kind::CacheSync(sync));
+        }
+    }
+
+    /// Attaches `sink` to receive every `FromEngine::CacheDelta` frame from this engine, draining
+    /// any early deltas buffered before attachment outside the internal lock.
+    pub(crate) fn set_cache_delta_sink(&self, sink: CacheDeltaSink) {
+        let buffered = {
+            let mut receiver = lock(&self.shared.cache_deltas);
+            match std::mem::replace(
+                &mut *receiver,
+                CacheDeltaReceiver::Attached(Arc::clone(&sink)),
+            ) {
+                CacheDeltaReceiver::Buffering(deltas) => deltas,
+                CacheDeltaReceiver::Attached(_) => VecDeque::new(),
+            }
+        };
+        for delta in buffered {
+            sink(delta);
+        }
+    }
+
     /// Takes the event stream of the request the engine knows as `engine`
     /// over from the connection that consumed it, going on after the
     /// `consumed` events that response took: the daemon's next image
@@ -1141,6 +1189,11 @@ impl EngineClient {
                 return Ok(Some(exit.status));
             }
         }
+    }
+
+    /// Number of data-parallel schedulers announced by this engine.
+    pub(crate) fn schedulers(&self) -> u32 {
+        lock(&self.shared.info).schedulers
     }
 
     /// The requests in flight on each of the engine's schedulers, by its index: those the engine
@@ -1726,6 +1779,28 @@ fn handle_frame(
         }
         Some(from_engine::Kind::FollowReady(ready)) => {
             file_follow_ready(shared, ready);
+            Ok(())
+        }
+        Some(from_engine::Kind::CacheDelta(delta)) => {
+            let delivery = {
+                let mut receiver = lock(&shared.cache_deltas);
+                match &mut *receiver {
+                    CacheDeltaReceiver::Attached(sink) => Some((Arc::clone(sink), delta)),
+                    CacheDeltaReceiver::Buffering(queue) => {
+                        if delta.reset {
+                            queue.retain(|queued| queued.scheduler != delta.scheduler);
+                        }
+                        if queue.len() >= MAX_BUFFERED_CACHE_DELTAS {
+                            queue.pop_front();
+                        }
+                        queue.push_back(delta);
+                        None
+                    }
+                }
+            };
+            if let Some((sink, delta)) = delivery {
+                sink(delta);
+            }
             Ok(())
         }
         // The statistics thread runs until the reader ends, so a send fails only when it

@@ -17,7 +17,7 @@ use storage::protocol::Segment;
 use storage::runtime::{Completion, Medium, Request, RequestId};
 
 use super::log::{Held, apply};
-use super::trace::{CLOCK, COMPLETED, COMPLETION, HOLDINGS, Input, Task, frames, queue};
+use super::trace::{CLOCK, COMPLETED, COMPLETION, Input, Task, frames, queue};
 use super::{BufferPool, ClientId};
 pub(crate) use hlse_core::buffer_pool::model::{SessionNames, joined, stated_request};
 
@@ -117,8 +117,8 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
     let bytes = read(inputs)?;
     let mut records = Vec::new();
     for (at, kind, body) in frames(&bytes)? {
-        // A clock record places the trace in time, a holdings record marks a report: no input.
-        if kind == CLOCK || kind == HOLDINGS {
+        // A clock record places the trace in time: no input.
+        if kind == CLOCK {
             continue;
         }
         let input = Input::decode(kind, body)

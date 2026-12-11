@@ -25,10 +25,11 @@ pub use device::{
     Kernels, MoeConfig, Package, PeakMemory, RankDevice, SanitizerConfig, WorkerConfig,
 };
 pub use engine::{
-    BuildPart, DEFAULT_MAX_BATCH, DEFAULT_MAX_NUM_BATCHED_TOKENS, DEFAULT_MAX_RUNNING_REQUESTS,
-    DEFAULT_SCHEDULE_FUEL, Describing, Description, EngineArgs, EngineConfig, Layout, ModelConfig,
-    ParallelConfig, PolicyState, SchedulerConfig, Sockets, Tuning, World, budget_effect,
-    fraction_effect, worker_groups_effect,
+    BuildPart, DEFAULT_BALANCE_ABS_THRESHOLD, DEFAULT_BALANCE_REL_THRESHOLD, DEFAULT_MAX_BATCH,
+    DEFAULT_MAX_NUM_BATCHED_TOKENS, DEFAULT_MAX_RUNNING_REQUESTS, DEFAULT_SCHEDULE_FUEL,
+    Describing, Description, EngineArgs, EngineConfig, Layout, ModelConfig, ParallelConfig,
+    PolicyState, SchedulerConfig, Sockets, Tuning, World, budget_effect, fraction_effect,
+    worker_groups_effect,
 };
 pub use media::{
     ChatConfig, ChatTemplateSource, ConditionMedia, ContentFormat, DEFAULT_FIRST_TEXT_CAPACITY,
