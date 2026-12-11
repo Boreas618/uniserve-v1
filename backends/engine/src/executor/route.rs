@@ -415,6 +415,10 @@ static NEXT_ROUTE_ID: AtomicU64 = AtomicU64::new(1);
 pub struct Route {
     id: u64,
     groups: Vec<Arc<Group>>,
+    /// Coupled group sets (such as independent DP groups sharing one expert union) whose members
+    /// must enter coordinated `Job::SanitizerSlot` barriers together even when a sanitizer overlaps
+    /// only a subset of their GPUs.
+    coupled_groups: Vec<BTreeSet<GroupId>>,
     /// Active peer-side prepare gates for incoming `MainProcessRequest::SanitizerSlot` requests,
     /// keyed by sanitizer slot `token`.
     sanitizer_prepared: Arc<Mutex<BTreeMap<u64, Arc<PrepareGate>>>>,
@@ -1034,6 +1038,7 @@ impl Route {
         let route = Self {
             id: NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed),
             groups,
+            coupled_groups: Vec::new(),
             sanitizer_prepared: Arc::new(Mutex::new(BTreeMap::new())),
             _cold: cold,
         };
@@ -1092,6 +1097,35 @@ impl Route {
     /// `SanitizerSlotRegistry`.
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Registers a coupled group set (such as all worker groups participating in one expert union)
+    /// so coordinated `Job::SanitizerSlot` dispatch closes over the full set rather than stranding
+    /// non-overlapping sibling union members.
+    pub(crate) fn add_coupled_groups(&mut self, groups: BTreeSet<GroupId>) {
+        if groups.len() > 1 {
+            self.coupled_groups.push(groups);
+        }
+    }
+
+    /// Expands `groups` to include every sibling group coupled via [`Self::coupled_groups`].
+    fn expand_coupled_groups(&self, groups: &[GroupId]) -> BTreeSet<GroupId> {
+        let mut wanted: BTreeSet<GroupId> = groups.iter().copied().collect();
+        if self.coupled_groups.is_empty() || wanted.is_empty() {
+            return wanted;
+        }
+        loop {
+            let before = wanted.len();
+            for coupled in &self.coupled_groups {
+                if coupled.iter().any(|group| wanted.contains(group)) {
+                    wanted.extend(coupled.iter().copied());
+                }
+            }
+            if wanted.len() == before {
+                break;
+            }
+        }
+        wanted
     }
 
     /// Waits deterministically until all in-flight cross-node cold capture coordinations and their
@@ -1283,7 +1317,7 @@ impl Route {
         groups: &[GroupId],
         token: u64,
     ) -> Result<PreparedSanitizerSlot> {
-        let wanted: BTreeSet<GroupId> = groups.iter().copied().collect();
+        let wanted = self.expand_coupled_groups(groups);
         let target_groups: Vec<&Arc<Group>> = self
             .groups
             .iter()
@@ -1393,7 +1427,7 @@ impl Route {
         token: u64,
         on_prepared: PrepareCallback,
     ) -> Result<Submission> {
-        let wanted: BTreeSet<GroupId> = groups.iter().copied().collect();
+        let wanted = self.expand_coupled_groups(groups);
         let target_groups: Vec<&Arc<Group>> = self
             .groups
             .iter()

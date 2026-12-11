@@ -885,7 +885,11 @@ pub(crate) fn start(
         bind(&mut ranks, &open, &opened, Placing::Here, &host_parts)?;
 
         let registers = |group: GroupId| head.completed_registers(group, &pairs);
-        let (watermarks, workers) = spawn_workers(
+        let crate::process::topology::ranks::SpawnedWorkers {
+            watermarks,
+            workers,
+            coupled_groups,
+        } = spawn_workers(
             &mut ranks,
             (&open, &opened),
             &registers,
@@ -931,7 +935,11 @@ pub(crate) fn start(
         // Every peer has finished `warm_up`, replied `Placed`, and is entering `Upstream::serve`;
         // now construct `Route` so its `StageColdInstall` handshake completes against live peer
         // upstream loops before any batch or cold capture can be submitted.
-        let route = Arc::new(Route::new(watermarks, workers.clone(), remotes.clone())?);
+        let mut route = Route::new(watermarks, workers.clone(), remotes.clone())?;
+        for coupled in coupled_groups {
+            route.add_coupled_groups(coupled);
+        }
+        let route = Arc::new(route);
 
         for (region, segments) in &created {
             head.grant(region, segments)?;

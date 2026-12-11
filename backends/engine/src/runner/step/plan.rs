@@ -384,7 +384,7 @@ pub(crate) mod experts {
                 })?;
                 self.group.mark_all_peers_notified(self.round);
             }
-            self.agree(tokens, parts)
+            self.agree(tokens, parts, step.kernels)
         }
 
         /// Takes part in the step the join batch `batch` asks for, with no token of this member's
@@ -406,7 +406,23 @@ pub(crate) mod experts {
                 )));
             }
             self.group.mark_round_entered(self.round);
-            self.agree(0, 0).map(Some)
+            self.agree(0, 0, 0).map(Some)
+        }
+
+        /// Participates in a union quiescence barrier (used by coordinated `Job::SanitizerSlot`
+        /// boundaries across independent DP queues sharing one expert union).
+        ///
+        /// Marks the current round entered and gathers `(0, 0, 0)` with all union members:
+        /// - If any peer entered this round with real tokens (`capacity > 0`), advances
+        ///   `self.round` and returns `Ok(Some(agreed))` so the caller executes that peer's union
+        ///   step as a join forward before looping back into the barrier.
+        /// - If every member sent `tokens == 0`, advances `self.round` in lockstep across all
+        ///   members (preserving [`HostGroup`] `peer_rounds` alignment for the next real step)
+        ///   and returns `Ok(None)` to signal that every union member has drained all pre-barrier
+        ///   batches and reached the barrier together.
+        pub(crate) fn agree_barrier(&mut self) -> Result<Option<Agreed>> {
+            self.group.mark_round_entered(self.round);
+            self.gather_round(0, 0, 0)
         }
 
         /// Writes `capacity`, the agreed rows a member of the step, on `stream`, ahead of the
@@ -423,28 +439,50 @@ pub(crate) mod experts {
                 .map_err(|error| Error::Invalid(format!("writing the step's capacity: {error}")))
         }
 
-        /// Gathers the members' token counts and asked parts of the next step, and closes it.
-        fn agree(&mut self, tokens: u32, parts: u32) -> Result<Agreed> {
-            let mut record = [0; RECORD];
+        /// Gathers the members' token counts, asked parts, and kernel generation for a non-empty
+        /// step, rejecting a zero-capacity round.
+        fn agree(&mut self, tokens: u32, parts: u32, kernels: u64) -> Result<Agreed> {
+            let round = self.round;
+            self.gather_round(tokens, parts, kernels)?.ok_or_else(|| {
+                Error::Invariant(format!(
+                    "expert step {round} was agreed at 0 rows a member, and a member sends \
+                     between one and {}",
+                    self.shape.max_tokens
+                ))
+            })
+        }
+
+        /// Gathers every member's `(tokens, parts, kernels)` for `self.round` and always advances
+        /// `self.round` by 1 across all members. Returns `Ok(None)` when every member contributed
+        /// zero tokens (all members reached a union quiescence barrier together).
+        fn gather_round(
+            &mut self,
+            tokens: u32,
+            parts: u32,
+            kernels: u64,
+        ) -> Result<Option<Agreed>> {
+            let mut record = [0u8; RECORD];
             record[..4].copy_from_slice(&tokens.to_le_bytes());
-            record[4..].copy_from_slice(&parts.to_le_bytes());
+            record[4..8].copy_from_slice(&parts.to_le_bytes());
+            record[8..16].copy_from_slice(&kernels.to_le_bytes());
             self.group.all_gather_fixed(&record, &mut self.records)?;
 
-            let entered: Vec<(u32, u32)> = self
-                .records
-                .as_chunks::<RECORD>()
-                .0
-                .iter()
-                .map(|record| {
-                    let [t0, t1, t2, t3, p0, p1, p2, p3] = *record;
-                    (
-                        u32::from_le_bytes([t0, t1, t2, t3]),
-                        u32::from_le_bytes([p0, p1, p2, p3]),
-                    )
-                })
-                .collect();
+            let mut entered: Vec<(u32, u32)> = Vec::with_capacity(self.group.size());
+            let mut step_kernels = 0u64;
+            for record in self.records.as_chunks::<RECORD>().0 {
+                let rank_tokens = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+                let rank_parts = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
+                let rank_kernels = u64::from_le_bytes([
+                    record[8], record[9], record[10], record[11], record[12], record[13],
+                    record[14], record[15],
+                ]);
+                entered.push((rank_tokens, rank_parts));
+                if rank_tokens > 0 && rank_kernels > step_kernels {
+                    step_kernels = rank_kernels;
+                }
+            }
             let capacity = entered.iter().map(|(tokens, _)| *tokens).max().unwrap_or(0);
-            if capacity == 0 || capacity > self.shape.max_tokens {
+            if capacity > self.shape.max_tokens {
                 return Err(Error::Invariant(format!(
                     "expert step {} was agreed at {capacity} rows a member, and a member sends \
                      between one and {}",
@@ -454,17 +492,21 @@ pub(crate) mod experts {
 
             let round = self.round;
             self.round += 1;
-            Ok(Agreed {
+            if capacity == 0 {
+                return Ok(None);
+            }
+            Ok(Some(Agreed {
                 round,
                 capacity,
                 parts: step_parts(&entered),
-            })
+                kernels: step_kernels,
+            }))
         }
     }
 
-    /// The bytes one member states of a step it enters: its tokens and the parts its bucket asks
-    /// for, four bytes each.
-    const RECORD: usize = 8;
+    /// The bytes one member states of a step it enters: its tokens (`u32`), the parts its bucket
+    /// asks for (`u32`), and its kernel generation (`u64`).
+    const RECORD: usize = 16;
 
     /// The buckets a member of an expert union captures, from those its runner planned at their
     /// capacity classes (`planned`): each of them, a bucket the runner cuts into parts also whole,
@@ -579,6 +621,8 @@ pub(crate) mod experts {
         pub(crate) capacity: u32,
         /// The parts every member cuts the step into.
         pub(crate) parts: u32,
+        /// The kernel generation carried by active entering peers (0 when unspecified).
+        pub(crate) kernels: u64,
     }
 
     /// The parts every member cuts a step into, from each member's `(tokens, parts)`: the count the
@@ -1019,6 +1063,196 @@ pub(crate) mod experts {
                 per_peer_sent[3].load(Ordering::Relaxed),
                 MIXED_ROUNDS as usize
             );
+        }
+
+        /// Verifies that `Member::agree_barrier` drains an arbitrary asymmetric prefix of active
+        /// pre-barrier steps (`capacity > 0`, propagating `kernels`) before all members exit the
+        /// barrier together (`Ok(None)`), ignores stale pre-barrier `ExpertJoin` batches, and keeps
+        /// `self.round` and `HostGroup::peer_rounds` strictly aligned so the very next post-barrier
+        /// solo step still wakes every idle peer via `ExpertJoin`.
+        #[test]
+        fn agree_barrier_drains_asymmetric_pre_barrier_rounds_and_preserves_post_barrier_peer_wakes()
+         {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let make_shape = |rank: u32, ranks: u32| TransportShape {
+                ranks,
+                rank,
+                experts: 4,
+                hidden: 16,
+                max_tokens: 32,
+                top: 2,
+                dtype: tensor::DType::BF16,
+                device: rank as i32,
+                multiprocessors: 8,
+                attention_ranks: 0,
+            };
+            let make_step = |batch_id: u64, group: u8, kernels: u64| ScheduleOutput {
+                id: BatchId(batch_id),
+                group: storage::runtime::GroupId(group),
+                function: std::borrow::Cow::Borrowed("decode_greedy"),
+                kernels,
+                schedule: 1,
+                revision: 1,
+                copy_budget: 0,
+                shape: BatchShape::step(
+                    "decode_greedy",
+                    crate::batch::StepMode::DECODE_GREEDY,
+                    1,
+                    1,
+                ),
+                requests: Vec::new(),
+                columns: Columns::default(),
+                media: Vec::new(),
+                new_slots: Vec::new(),
+            };
+
+            let groups: Vec<Arc<HostGroup>> = HostGroup::local(4)
+                .unwrap()
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            let channels: Vec<_> = (0..4)
+                .map(|_| crossbeam_channel::unbounded::<ScheduleOutput>())
+                .collect();
+            let senders: Arc<Vec<_>> =
+                Arc::new(channels.iter().map(|(tx, _)| tx.clone()).collect());
+            let mut receivers: Vec<Option<_>> =
+                channels.into_iter().map(|(_, rx)| Some(rx)).collect();
+            let post_barrier_wakes: Arc<Vec<AtomicUsize>> =
+                Arc::new((0..4).map(|_| AtomicUsize::new(0)).collect());
+
+            // Pre-barrier real step counts per rank: `[2, 1, 1, 0]` (rank 3 enters the barrier
+            // immediately while ranks 0..2 still have pre-barrier batches).
+            let pre_batches: [Vec<u32>; 4] = [vec![12, 8], vec![15], vec![6], vec![]];
+            let post_gate = Arc::new(std::sync::Barrier::new(4));
+
+            let (drained_by_rank, post_agreed): (Vec<Vec<Agreed>>, Vec<Agreed>) =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(4);
+                    for (rank, group) in groups.into_iter().enumerate() {
+                        let hook_group = Arc::clone(&group);
+                        let senders = Arc::clone(&senders);
+                        let post_wakes = Arc::clone(&post_barrier_wakes);
+                        let hook: JoinHook = Arc::new(move |batch| {
+                            let round = batch.id.0;
+                            for peer in 0..4 {
+                                if peer == rank || !hook_group.claim_peer_join(peer, round) {
+                                    continue;
+                                }
+                                if round >= 3 {
+                                    post_wakes[peer].fetch_add(1, Ordering::AcqRel);
+                                }
+                                senders[peer]
+                                    .send(batch.clone())
+                                    .map_err(|_| Error::State("join channel closed"))?;
+                            }
+                            Ok(())
+                        });
+                        let mut member =
+                            Member::new(group, make_shape(rank as u32, 4), hook, 2).unwrap();
+                        let rx = receivers[rank].take().unwrap();
+                        let batches = pre_batches[rank].clone();
+                        let post_gate = Arc::clone(&post_gate);
+                        handles.push(scope.spawn(move || {
+                            for (i, tokens) in batches.into_iter().enumerate() {
+                                let step = make_step(100 + i as u64, rank as u8, 7);
+                                let agreed = member.enter(tokens, 1, &step).unwrap();
+                                assert_eq!(agreed.kernels, 7);
+                            }
+
+                            // Drain remaining pre-barrier rounds via `agree_barrier`.
+                            let mut drained = Vec::new();
+                            while let Some(agreed) = member.agree_barrier().unwrap() {
+                                drained.push(agreed);
+                            }
+
+                            // Drain any stale pre-barrier `ExpertJoin` messages that arrived while
+                            // this member was inside `agree_barrier`; every one must be a no-op.
+                            while let Ok(stale) = rx.try_recv() {
+                                assert!(
+                                    member.join(&stale).unwrap().is_none(),
+                                    "stale pre-barrier join {stale:?} must be ignored"
+                                );
+                            }
+
+                            post_gate.wait();
+
+                            // Post-barrier solo step: ONLY rank 0 has a batch, ranks 1..3 are idle.
+                            // `peer_rounds` must still wake ranks 1..3 for round 3!
+                            let post = if rank == 0 {
+                                let step = make_step(500, 0, 9);
+                                member.enter(11, 1, &step).unwrap()
+                            } else {
+                                loop {
+                                    let msg = rx.recv().expect("post-barrier expert_join wakeup");
+                                    if let Some(agreed) = member.join(&msg).unwrap() {
+                                        break agreed;
+                                    }
+                                }
+                            };
+                            (drained, post)
+                        }));
+                    }
+                    let mut drained = Vec::with_capacity(4);
+                    let mut post = Vec::with_capacity(4);
+                    for handle in handles {
+                        let (d, p) = handle.join().unwrap();
+                        drained.push(d);
+                        post.push(p);
+                    }
+                    (drained, post)
+                });
+
+            // Rank 0 ran both rounds itself (0 barrier joins); ranks 1 & 2 drained round 1;
+            // rank 3 drained both round 0 (capacity=15, kernels=7) and round 1 (capacity=8, kernels=7).
+            assert!(drained_by_rank[0].is_empty());
+            assert_eq!(
+                drained_by_rank[1],
+                vec![Agreed {
+                    round: 1,
+                    capacity: 8,
+                    parts: 1,
+                    kernels: 7
+                }]
+            );
+            assert_eq!(drained_by_rank[2], drained_by_rank[1]);
+            assert_eq!(
+                drained_by_rank[3],
+                vec![
+                    Agreed {
+                        round: 0,
+                        capacity: 15,
+                        parts: 1,
+                        kernels: 7
+                    },
+                    Agreed {
+                        round: 1,
+                        capacity: 8,
+                        parts: 1,
+                        kernels: 7
+                    },
+                ]
+            );
+
+            // Round 2 was the zero-capacity quiesce barrier, so the post-barrier step agrees at
+            // round 3 with capacity 11 and kernels 9 across all 4 ranks, waking idle ranks 1..3.
+            let expected_post = Agreed {
+                round: 3,
+                capacity: 11,
+                parts: 1,
+                kernels: 9,
+            };
+            for agreed in &post_agreed {
+                assert_eq!(*agreed, expected_post);
+            }
+            for peer in 1..4 {
+                assert_eq!(
+                    post_barrier_wakes[peer].load(Ordering::Acquire),
+                    1,
+                    "idle peer {peer} must receive post-barrier expert_join for round 3"
+                );
+            }
         }
     }
 }

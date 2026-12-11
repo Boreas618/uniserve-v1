@@ -877,6 +877,16 @@ impl Runner for ModelRunner {
         self.union.take().map(crate::runner::UnionMember::new)
     }
 
+    fn quiesce_union(&mut self) -> Result<()> {
+        while let Some(agreed) = match self.union.as_mut() {
+            Some(member) => member.agree_barrier()?,
+            None => None,
+        } {
+            let _ = self.run_agreed_join(agreed)?;
+        }
+        Ok(())
+    }
+
     /// The runner's forward over `graphs` backed by an independent cloned `PackageModel` (fresh
     /// Wasm model + `Kernels` stores over the already-cached weights): shares the model's device
     /// weights and fixed-address slot/cache/state views while never sharing any Wasm store mutex
@@ -1994,6 +2004,7 @@ mod tests {
                 capacity: 12,
                 parts: 1,
                 round: 1,
+                kernels: 0,
             },
         )
         .unwrap();
@@ -2006,6 +2017,7 @@ mod tests {
                 capacity: 32,
                 parts: 1,
                 round: 2,
+                kernels: 0,
             },
         )
         .unwrap();
@@ -2018,6 +2030,7 @@ mod tests {
                 capacity: 32,
                 parts: 2,
                 round: 3,
+                kernels: 0,
             },
         )
         .unwrap();
@@ -2030,6 +2043,7 @@ mod tests {
                 capacity: 128,
                 parts: 1,
                 round: 4,
+                kernels: 0,
             },
         );
         assert!(too_large.is_err());
