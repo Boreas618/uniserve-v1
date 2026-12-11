@@ -392,9 +392,18 @@ impl Children {
         running: Option<crate::transfer::Calibration>,
     ) -> Result<Self, crate::Error> {
         let chunk = settings.server.transfer_chunk();
-        let required = crate::transfer::Calibration::required(&settings.server);
-        // A server given no GPU starts no step that loads the driver or NVML.
+        // A server given no GPU starts no step that loads the driver or NVML. A single-host
+        // deployment (`peer_hosts == 0`) requires no remote paths and skips driver queries here.
         let gpus = !platform::DeviceId::none_visible();
+        let hardware = if gpus && settings.server.peer_hosts > 0 {
+            crate::transfer::RemoteHardware::detect()?
+        } else {
+            crate::transfer::RemoteHardware {
+                has_gpus: gpus,
+                fabric: false,
+            }
+        };
+        let required = crate::transfer::Calibration::required(&settings.server, hardware);
         let named = settings.server.transfer_calibration.as_deref();
         let calibration = match (running, named) {
             (Some(running), _) => crate::transfer::Calibration::resumed(
@@ -403,14 +412,18 @@ impl Children {
                 chunk,
                 &required,
                 running,
-                gpus,
+                hardware.has_gpus,
             )?,
             (None, Some(path)) => {
                 crate::transfer::Calibration::current(path, &program, chunk, &required)?
             }
-            (None, None) => {
-                crate::transfer::Calibration::host(host_record, &program, chunk, &required, gpus)?
-            }
+            (None, None) => crate::transfer::Calibration::host(
+                host_record,
+                &program,
+                chunk,
+                &required,
+                hardware.has_gpus,
+            )?,
         };
         Ok(Self {
             program,

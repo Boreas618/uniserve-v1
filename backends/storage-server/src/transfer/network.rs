@@ -79,7 +79,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 
 use ::storage::Client;
 use ::storage::protocol::{
@@ -88,6 +88,7 @@ use ::storage::protocol::{
 use ::storage::settings::Transports;
 use hlse::kv::Transport;
 
+use super::TryOnce;
 use super::contexts::Hold;
 use super::mooncake;
 use super::nixl;
@@ -98,8 +99,8 @@ use super::transport::{
     RemoteTarget, RowTransfer, Transport as RdmaTransport,
 };
 
-/// An exposure id paired with each remote registration and its resolved transport target.
-type ExposedRanges = (u64, Vec<(Registration, RemoteTarget)>);
+/// An exposure lease paired with each remote registration and its resolved transport target.
+type ExposedRanges = (Lease, Vec<(Registration, RemoteTarget)>);
 
 /// Upper bound on cached peer Storage Server slots retained in [`Network::hosts`].
 /// Disconnected idle slots are pruned immediately on failure, and excess idle slots are evicted
@@ -117,10 +118,10 @@ pub(super) struct Network {
     /// Optional per-peer staging cap in bytes (`ServerSettings::peer_staging_bytes`); `None` means
     /// no fixed cap beyond host/device quota.
     peer_staging_bytes: Option<u64>,
-    /// The agent, or why it could not start, once something needed it.
-    agent: OnceLock<Result<nixl::Agent, String>>,
-    /// The Transfer Engine, or why it could not start, once something needed it.
-    engine: OnceLock<Result<mooncake::Engine, String>>,
+    /// The NIXL agent once started; transient initialization errors are not cached.
+    agent: TryOnce<nixl::Agent>,
+    /// The Transfer Engine once started; transient initialization errors are not cached.
+    engine: TryOnce<mooncake::Engine>,
     /// Other hosts' Storage Servers by endpoint, each serialized through a cancel-interruptible
     /// slot so waiting helpers exit immediately when cancelled instead of blocking behind an
     /// active peer exposure RPC. Bounded by `max_hosts` with LRU eviction of idle entries.
@@ -674,8 +675,8 @@ impl Network {
             transports,
             node,
             peer_staging_bytes,
-            agent: OnceLock::new(),
-            engine: OnceLock::new(),
+            agent: TryOnce::new(),
+            engine: TryOnce::new(),
             hosts: Mutex::new(HostsTable::new(max_hosts)),
             secrets: Mutex::new(HashMap::new()),
         }
@@ -704,19 +705,16 @@ impl Network {
 
     /// The process's Transfer Engine, started at the first call: other nodes' engines reach it
     /// at the node's name in the deployment, its entry of `hosts` (as the Mooncake connector
-    /// names the node), and the port it picks; an error says why it cannot start, for every task
-    /// that needs it.
+    /// names the node), and the port it picks; transient startup failures are retried by
+    /// subsequent callers.
     pub(super) fn engine(&self) -> Result<&mooncake::Engine, String> {
-        self.engine
-            .get_or_init(|| {
-                let engine = mooncake::Topology::of_host()
-                    .and_then(|topology| mooncake::Engine::new(&self.node, &topology))
-                    .map_err(|error| format!("starting the Transfer Engine: {error}"))?;
-                tracing::info!(segment = engine.name(), "started the Transfer Engine");
-                Ok(engine)
-            })
-            .as_ref()
-            .map_err(Clone::clone)
+        self.engine.get_or_try_init(|| {
+            let engine = mooncake::Topology::of_host()
+                .and_then(|topology| mooncake::Engine::new(&self.node, &topology))
+                .map_err(|error| format!("starting the Transfer Engine: {error}"))?;
+            tracing::info!(segment = engine.name(), "started the Transfer Engine");
+            Ok(engine)
+        })
     }
 
     /// Registers a raw mapped storage range `[address, address + len)` with the agent or engine of
@@ -819,48 +817,40 @@ impl Network {
         first_remote.post_batch(self, endpoint, items)
     }
 
-    /// The process's NIXL agent, started at the first call; an error says
-    /// why NIXL or UCX cannot start, for every task that needs them.
+    /// The process's NIXL agent, started at the first call; transient startup failures are
+    /// retried by subsequent callers.
     pub(super) fn agent(&self) -> Result<&nixl::Agent, String> {
-        self.agent
-            .get_or_init(|| {
-                let name =
-                    nixl::agent_name().map_err(|error| format!("naming a NIXL agent: {error}"))?;
-                let backend = nixl::Backend::of_host(self.transports)
-                    .map_err(|error| format!("starting a NIXL agent: {error}"))?;
-                let agent = nixl::Agent::new(&name, &backend)
-                    .map_err(|error| format!("starting a NIXL agent: {error}"))?;
-                tracing::info!(agent = name, "started the NIXL agent");
-                Ok(agent)
-            })
-            .as_ref()
-            .map_err(Clone::clone)
+        self.agent.get_or_try_init(|| {
+            let name =
+                nixl::agent_name().map_err(|error| format!("naming a NIXL agent: {error}"))?;
+            let backend = nixl::Backend::of_host(self.transports)
+                .map_err(|error| format!("starting a NIXL agent: {error}"))?;
+            let agent = nixl::Agent::new(&name, &backend)
+                .map_err(|error| format!("starting a NIXL agent: {error}"))?;
+            tracing::info!(agent = name, "started the NIXL agent");
+            Ok(agent)
+        })
     }
 
     /// Asks each peer host referenced by `moves` to expose its regions (deduplicated per
     /// endpoint, deployment, and transport), returning the resolved remote sources and the
-    /// exposure leases to release when the task ends. On error, releases any exposures already
-    /// acquired.
+    /// exposure leases to release when the task ends. On error or unwind, every already-acquired
+    /// exposure is automatically deregistered via RAII guards.
     pub(super) fn expose_sources(
         &self,
         moves: &[Inbound],
         cancelled: &AtomicBool,
     ) -> Result<(ExposedSources, Vec<Lease>), (TaskFailure, String)> {
-        let mut leases = Vec::new();
-        match self.expose_wanted(moves, cancelled, &mut leases) {
-            Ok(sources) => Ok((sources, leases)),
-            Err(failed) => {
-                self.unexpose(leases);
-                Err(failed)
-            }
-        }
+        let mut leases = LeaseBatchGuard::new(self);
+        let sources = self.expose_wanted(moves, cancelled, &mut leases)?;
+        Ok((sources, leases.into_leases()))
     }
 
     fn expose_wanted(
         &self,
         moves: &[Inbound],
         cancelled: &AtomicBool,
-        leases: &mut Vec<Lease>,
+        leases: &mut LeaseBatchGuard<'_>,
     ) -> Result<ExposedSources, (TaskFailure, String)> {
         if cancelled.load(Ordering::Acquire) {
             return Err(copy("the task was cancelled while exposing regions".into()));
@@ -903,18 +893,14 @@ impl Network {
                 })
                 .collect();
             let bytes = extents.iter().map(|extent| extent.bytes).sum();
-            let (exposure, ranges) = self.expose(
+            let (lease, ranges) = self.expose(
                 &endpoint,
                 &deployment,
                 (extents.clone(), bytes),
                 transport,
                 cancelled,
             )?;
-            leases.push(Lease {
-                endpoint: endpoint.clone(),
-                exposure,
-                bytes,
-            });
+            leases.push(lease);
             if ranges.len() != extents.len() {
                 return Err(copy(format!(
                     "{endpoint} exposed {} of {} ranges",
@@ -957,6 +943,34 @@ impl Network {
         Ok(sources)
     }
 
+    /// Ends one peer exposure on `slot`, unreserving its staging bytes and pruning a disconnected
+    /// idle slot afterwards. Shared by [`Self::unexpose`] and [`ExposureGuard::drop`].
+    fn unexpose_lease(&self, slot: Arc<HostSlot>, endpoint: &str, exposure: u64, bytes: u64) {
+        let disconnected = {
+            let Ok(mut host) = slot.acquire_unexpose() else {
+                slot.unreserve(bytes);
+                drop(slot);
+                return;
+            };
+            let ended = match &mut host.connection {
+                Some((_, client)) => client.unexpose(exposure),
+                None => Err(::storage::Error::Protocol("not connected".into())),
+            };
+            if let Err(error) = ended {
+                tracing::warn!(%error, endpoint, "ending an exposure failed");
+                if !matches!(error, ::storage::Error::Server { .. }) {
+                    host.connection = None;
+                }
+            }
+            host.connection.is_none()
+        };
+        slot.unreserve(bytes);
+        drop(slot);
+        if disconnected {
+            self.prune_disconnected(endpoint);
+        }
+    }
+
     /// End `leases`, the exposures of other hosts a task READ from. A host that cannot be reached
     /// ended them already: its server ends a peer's exposures when the peer's connection closes.
     pub(super) fn unexpose(&self, leases: Vec<Lease>) {
@@ -964,27 +978,7 @@ impl Network {
             let Some(slot) = self.existing_host(&lease.endpoint) else {
                 continue;
             };
-            let disconnected = {
-                let Ok(mut host) = slot.acquire_unexpose() else {
-                    continue;
-                };
-                let ended = match &mut host.connection {
-                    Some((_, client)) => client.unexpose(lease.exposure),
-                    None => Err(::storage::Error::Protocol("not connected".into())),
-                };
-                if let Err(error) = ended {
-                    tracing::warn!(%error, endpoint = lease.endpoint, "ending an exposure failed");
-                    if !matches!(error, ::storage::Error::Server { .. }) {
-                        host.connection = None;
-                    }
-                }
-                host.connection.is_none()
-            };
-            slot.unreserve(lease.bytes);
-            drop(slot);
-            if disconnected {
-                self.prune_disconnected(&lease.endpoint);
-            }
+            self.unexpose_lease(slot, &lease.endpoint, lease.exposure, lease.bytes);
         }
     }
 
@@ -1043,7 +1037,7 @@ impl Network {
         if peers.is_empty() {
             return;
         }
-        let Some(Ok(agent)) = self.agent.get() else {
+        let Some(agent) = self.agent.get() else {
             return;
         };
         for peer in peers {
@@ -1078,8 +1072,16 @@ impl Network {
             self.prune_disconnected(endpoint);
             return Err(cancelled);
         }
-        let result = (|| {
-            let mut host = slot.acquire(Some(cancelled))?;
+        // Own the staging reservation—and, as soon as the peer returns an exposure id, the remote
+        // exposure—in an RAII guard declared before `host`. Any error or unwind after `host.expose`
+        // drops `host` first (releasing the peer slot lock) and then automatically sends
+        // `Unexpose(exposure)` and unreserves `bytes`.
+        let mut guard = ExposureGuard::reserved(self, endpoint, slot, bytes);
+        let (exposure, resolved) = {
+            let slot_ref = guard
+                .slot_clone()
+                .ok_or_else(|| copy("exposure guard lost its peer slot".into()))?;
+            let mut host = slot_ref.acquire(Some(cancelled))?;
             tracing::debug!(
                 endpoint,
                 deployment,
@@ -1102,8 +1104,9 @@ impl Network {
                         format!("{endpoint} did not expose the regions of {deployment}: {error}");
                     (failure, message)
                 })?;
+            guard.arm(exposure);
 
-            if transport == Transport::Mooncake {
+            let resolved = if transport == Transport::Mooncake {
                 // The metadata is the engine's segment name, opened afresh so that its description
                 // states the regions just registered.
                 let name = String::from_utf8(metadata).map_err(|_| {
@@ -1122,7 +1125,7 @@ impl Network {
                     regions = ranges.len(),
                     "another host exposed regions"
                 );
-                let resolved = ranges
+                ranges
                     .into_iter()
                     .map(|range| {
                         let target = RemoteTarget::Mooncake(MooncakeEndpoint {
@@ -1131,65 +1134,151 @@ impl Network {
                         });
                         (range, target)
                     })
-                    .collect();
-                return Ok((exposure, resolved));
-            }
-            let peer = match (&host.peer, &host.peer_metadata) {
-                (Some(peer), Some(cached)) if cached.as_slice() == metadata.as_slice() => {
-                    peer.clone()
-                }
-                _ => {
-                    let agent = self.agent().map_err(copy)?;
-                    let peer = agent.load_peer(&metadata).map_err(|error| {
-                        copy(format!(
-                            "loading the metadata of the NIXL agent of {endpoint}: {error}"
-                        ))
-                    })?;
-                    if let Some(previous) = host.peer.replace(peer.clone())
-                        && previous != peer
-                    {
-                        // The host's Transfer Server restarted, and its previous agent
-                        // ended with it.
-                        if let Err(error) = agent.forget_peer(&previous) {
-                            tracing::warn!(%error, peer = previous, "forgetting an ended NIXL agent failed");
-                        }
+                    .collect()
+            } else {
+                let peer = match (&host.peer, &host.peer_metadata) {
+                    (Some(peer), Some(cached)) if cached.as_slice() == metadata.as_slice() => {
+                        peer.clone()
                     }
-                    host.peer_metadata = Some(metadata);
-                    peer
+                    _ => {
+                        let agent = self.agent().map_err(copy)?;
+                        let peer = agent.load_peer(&metadata).map_err(|error| {
+                            copy(format!(
+                                "loading the metadata of the NIXL agent of {endpoint}: {error}"
+                            ))
+                        })?;
+                        if let Some(previous) = host.peer.replace(peer.clone())
+                            && previous != peer
+                        {
+                            // The host's Transfer Server restarted, and its previous agent
+                            // ended with it.
+                            if let Err(error) = agent.forget_peer(&previous) {
+                                tracing::warn!(
+                                    %error,
+                                    peer = previous,
+                                    "forgetting an ended NIXL agent failed"
+                                );
+                            }
+                        }
+                        host.peer_metadata = Some(metadata);
+                        peer
+                    }
+                };
+                // Release the peer connection slot before building local endpoint descriptors.
+                drop(host);
+                tracing::debug!(
+                    endpoint,
+                    exposure,
+                    peer,
+                    regions = ranges.len(),
+                    "another host exposed regions"
+                );
+                let mut resolved = Vec::with_capacity(ranges.len());
+                for range in ranges {
+                    let region = source_region(&range).map_err(copy)?;
+                    let target = RemoteTarget::Nixl(NixlEndpoint {
+                        peer: peer.clone(),
+                        region,
+                    });
+                    resolved.push((range, target));
                 }
+                resolved
             };
-            // Release the peer connection slot before building local endpoint descriptors.
-            drop(host);
-            tracing::debug!(
-                endpoint,
-                exposure,
-                peer,
-                regions = ranges.len(),
-                "another host exposed regions"
-            );
-            let mut resolved = Vec::with_capacity(ranges.len());
-            for range in ranges {
-                let region = source_region(&range).map_err(copy)?;
-                let target = RemoteTarget::Nixl(NixlEndpoint {
-                    peer: peer.clone(),
-                    region,
-                });
-                resolved.push((range, target));
-            }
-            Ok((exposure, resolved))
-        })();
+            (exposure, resolved)
+        };
+        Ok((guard.into_lease(exposure), resolved))
+    }
+}
 
-        // An exposure that was not made holds none of the staging.
-        if result.is_err() {
-            slot.unreserve(bytes);
+/// RAII guard for a single in-flight peer exposure acquisition.
+///
+/// Created immediately after [`HostSlot::reserve`] and armed with the peer's `exposure` id the
+/// instant `host.expose(...)` succeeds. Dropping without [`Self::into_lease`] releases the remote
+/// exposure (`Unexpose { exposure }`) if armed, unreserves local staging bytes, and prunes a
+/// disconnected slot.
+struct ExposureGuard<'a> {
+    network: &'a Network,
+    endpoint: &'a str,
+    slot: Option<Arc<HostSlot>>,
+    bytes: u64,
+    exposure: Option<u64>,
+}
+
+impl<'a> ExposureGuard<'a> {
+    fn reserved(network: &'a Network, endpoint: &'a str, slot: Arc<HostSlot>, bytes: u64) -> Self {
+        Self {
+            network,
+            endpoint,
+            slot: Some(slot),
+            bytes,
+            exposure: None,
         }
-        // Release `slot` before pruning so `Arc::strong_count` drops to 1 when idle and
-        // disconnected slots (e.g. unreachable or cancelled before connecting) are reclaimed.
-        drop(slot);
-        if result.is_err() {
-            self.prune_disconnected(endpoint);
+    }
+
+    fn slot_clone(&self) -> Option<Arc<HostSlot>> {
+        self.slot.as_ref().map(Arc::clone)
+    }
+
+    fn arm(&mut self, exposure: u64) {
+        self.exposure = Some(exposure);
+    }
+
+    fn into_lease(mut self, exposure: u64) -> Lease {
+        let _ = self.slot.take();
+        let _ = self.exposure.take();
+        Lease {
+            endpoint: self.endpoint.to_owned(),
+            exposure,
+            bytes: self.bytes,
         }
-        result
+    }
+}
+
+impl Drop for ExposureGuard<'_> {
+    fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        if let Some(exposure) = self.exposure.take() {
+            self.network
+                .unexpose_lease(slot, self.endpoint, exposure, self.bytes);
+        } else {
+            slot.unreserve(self.bytes);
+            drop(slot);
+            self.network.prune_disconnected(self.endpoint);
+        }
+    }
+}
+
+/// RAII guard for the leases accumulated across all peers during [`Network::expose_sources`].
+/// Dropping without [`Self::into_leases`] releases every already-acquired exposure.
+struct LeaseBatchGuard<'a> {
+    network: &'a Network,
+    leases: Vec<Lease>,
+}
+
+impl<'a> LeaseBatchGuard<'a> {
+    fn new(network: &'a Network) -> Self {
+        Self {
+            network,
+            leases: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, lease: Lease) {
+        self.leases.push(lease);
+    }
+
+    fn into_leases(mut self) -> Vec<Lease> {
+        std::mem::take(&mut self.leases)
+    }
+}
+
+impl Drop for LeaseBatchGuard<'_> {
+    fn drop(&mut self) {
+        if !self.leases.is_empty() {
+            self.network.unexpose(std::mem::take(&mut self.leases));
+        }
     }
 }
 
@@ -1749,5 +1838,178 @@ mod tests {
         assert!(find_exposed_source(&sources, mid + 4096, 4097).is_none());
         assert!(find_exposed_source(&sources, last + 8192, 64).is_none());
         assert!(find_exposed_source(&sources, u64::MAX, 2).is_none());
+    }
+
+    /// Spawns a single-connection fake peer Storage Server that answers one `Expose` request with
+    /// `(exposure_id, metadata, regions)` and records every subsequent `Unexpose` request received
+    /// over that connection.
+    fn spawn_fake_peer(
+        exposure_id: u64,
+        metadata: Vec<u8>,
+        regions: Vec<Registration>,
+    ) -> (String, std::thread::JoinHandle<Vec<u64>>) {
+        use ::storage::protocol::{
+            ClientMessage, Request, Response, ServerMessage, VERSIONS, Welcome,
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut conn = ::service::Connection::new(stream).unwrap();
+            let Some(ClientMessage::Hello(hello)) = conn
+                .recv::<ClientMessage>(std::time::Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected Hello");
+            };
+            conn.send(&ServerMessage::Welcome(Welcome::of_version(
+                &hello,
+                VERSIONS.newest(),
+            )))
+            .unwrap();
+
+            let mut unexposed = Vec::new();
+            while let Ok(Some(message)) =
+                conn.recv::<ClientMessage>(std::time::Duration::from_secs(5))
+            {
+                match message {
+                    ClientMessage::Request {
+                        id,
+                        request: Request::Expose { .. },
+                    } => {
+                        conn.send(&ServerMessage::Response {
+                            id,
+                            response: Response::Exposed {
+                                exposure: exposure_id,
+                                metadata: metadata.clone(),
+                                regions: regions.clone(),
+                            },
+                        })
+                        .unwrap();
+                    }
+                    ClientMessage::Request {
+                        id,
+                        request: Request::Unexpose { exposure },
+                    } => {
+                        unexposed.push(exposure);
+                        conn.send(&ServerMessage::Response {
+                            id,
+                            response: Response::Unexposed,
+                        })
+                        .unwrap();
+                        break;
+                    }
+                    other => panic!("unexpected peer message: {other:?}"),
+                }
+            }
+            unexposed
+        });
+        (endpoint, handle)
+    }
+
+    /// When a peer returns an exposure id and a subsequent step inside `Network::expose` fails
+    /// (here invalid UTF-8 Mooncake metadata), the RAII `ExposureGuard` immediately deregisters
+    /// the peer exposure (`Unexpose { exposure }`) and releases local staging bytes.
+    #[test]
+    fn expose_deregisters_peer_exposure_via_raii_when_metadata_fails() {
+        const EXPOSURE: u64 = 77;
+        const BYTES: u64 = 8192;
+        let (endpoint, peer) = spawn_fake_peer(
+            EXPOSURE,
+            vec![0xff, 0xfe],
+            vec![Registration {
+                end: LinkEnd::Host,
+                address: 0x1000,
+                bytes: BYTES,
+                key: 0,
+                fabric: None,
+            }],
+        );
+
+        let network = Network::new(Transports::Rdma, "node".to_owned(), Some(1 << 20));
+        network.admit("dep".into(), PeerSecret([2; 32]));
+        let cancelled = AtomicBool::new(false);
+        let result = network.expose(
+            &endpoint,
+            "dep",
+            (
+                vec![Extent {
+                    region: Region::Part {
+                        region: "kv".to_owned(),
+                        rank: 0,
+                    },
+                    offset: 0,
+                    bytes: BYTES,
+                }],
+                BYTES,
+            ),
+            Transport::Mooncake,
+            &cancelled,
+        );
+        assert!(result.is_err());
+
+        // Peer must have received `Unexpose { exposure: 77 }`, and local staging accounting must
+        // be back to 0.
+        assert_eq!(peer.join().unwrap(), vec![EXPOSURE]);
+        let slot = network.existing_host(&endpoint).unwrap();
+        assert_eq!(::service::lock(&slot.state).exposed, 0);
+    }
+
+    /// When `expose_sources` fails after a peer already exposed ranges (here a range count
+    /// mismatch), `LeaseBatchGuard` deregisters the peer exposure and releases staging bytes.
+    #[test]
+    fn expose_sources_deregisters_peer_exposure_when_range_count_mismatches() {
+        const EXPOSURE: u64 = 88;
+        const BYTES: u64 = 4096;
+        // Use a cached peer to reach the post-expose range validation in `expose_wanted` without
+        // requiring a live UCX/NIXL library.
+        let metadata = b"cached-nixl-meta".to_vec();
+        let (endpoint, peer) = spawn_fake_peer(EXPOSURE, metadata.clone(), Vec::new());
+
+        let network = Network::new(Transports::Rdma, "node".to_owned(), Some(1 << 20));
+        network.admit("dep".into(), PeerSecret([3; 32]));
+        {
+            let slot = network.host(&endpoint);
+            let mut host = slot.acquire(None).unwrap();
+            host.peer = Some("cached-peer".to_owned());
+            host.peer_metadata = Some(metadata);
+        }
+
+        let (fd, _) = crate::memory::shared_memory("test-expose-guard", 4096, None, false).unwrap();
+        let gpus = super::super::devices::Gpus::of(&[]).unwrap();
+        let local = Arc::new(Mapping::new(
+            LinkEnd::Host,
+            BYTES,
+            true,
+            fd,
+            &gpus,
+            Arc::new(|_| {}),
+            None,
+        ));
+        let moves = vec![Inbound {
+            endpoint: endpoint.clone(),
+            deployment: "dep".to_owned(),
+            transport: Transport::Nixl,
+            region: Region::Part {
+                region: "kv".to_owned(),
+                rank: 0,
+            },
+            remote_offset: 0,
+            local,
+            hold: None,
+            local_offset: 0,
+            bytes: BYTES,
+            rows: 1,
+            remote_pitch: 0,
+            local_pitch: 0,
+            round: 0,
+        }];
+        let cancelled = AtomicBool::new(false);
+        let err = network.expose_sources(&moves, &cancelled).err().unwrap();
+        assert!(err.1.contains("exposed 0 of 1 ranges"), "{}", err.1);
+        assert_eq!(peer.join().unwrap(), vec![EXPOSURE]);
+        let slot = network.existing_host(&endpoint).unwrap();
+        assert_eq!(::service::lock(&slot.state).exposed, 0);
     }
 }

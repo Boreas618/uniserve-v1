@@ -67,18 +67,16 @@
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::Instant;
 
 use ::storage::protocol::StorageTag;
 use hlse::kv::Transport;
 use platform::{DeviceId, DeviceRange, HostRegistration, PeerMapping, PrimaryContext};
 
+use super::TryOnce;
 use super::storage::{HostMap, Mapping};
 use super::transport::{RegionHandle, RegisteredRange};
-
-/// A value made once, or why it could not be made.
-type Once<T> = OnceLock<Result<T, String>>;
 
 /// One GPU as its context is reserved: its device, UUID and total storage, the
 /// bytes its context takes, as the host's calibration states them, and whether
@@ -851,9 +849,9 @@ pub(super) struct Session {
 /// before the mappings they register, and mappings/host registrations before
 /// the CUDA context they live in.
 struct Live {
-    remote: HashMap<(Transport, u64), Arc<Once<RegisteredRange>>>,
-    host: HashMap<u64, Arc<Once<HostRange>>>,
-    mappings: HashMap<u64, Arc<Once<PeerMapping>>>,
+    remote: HashMap<(Transport, u64), Arc<TryOnce<RegisteredRange>>>,
+    host: HashMap<u64, Arc<TryOnce<HostRange>>>,
+    mappings: HashMap<u64, Arc<TryOnce<PeerMapping>>>,
     _context: PrimaryContext,
 }
 
@@ -866,39 +864,26 @@ struct HostRange {
 }
 
 impl Session {
-    /// The entry of `id` in one of the session's tables, made by `make` at
-    /// its first use outside the table's lock: making a mapping takes a
-    /// while, and other allocations' entries are used meanwhile.
+    /// Looks up or inserts the lazy entry of `id` in one of the session's tables under
+    /// `self.live`, returning its shared [`TryOnce`] handle so callers perform slow CUDA/RDMA
+    /// initialization outside the table lock and retry after transient errors.
     fn entry<T>(
         &self,
-        table: impl FnOnce(&mut Live) -> &mut HashMap<u64, Arc<Once<T>>>,
+        table: impl FnOnce(&mut Live) -> &mut HashMap<u64, Arc<TryOnce<T>>>,
         id: u64,
-        make: impl FnOnce() -> Result<T, String>,
-    ) -> Result<Arc<Once<T>>, String> {
-        let entry = {
-            let mut live = ::service::lock(&self.live);
-            let live = live.as_mut().ok_or("the GPU's transfer session closed")?;
-            Arc::clone(table(live).entry(id).or_default())
-        };
-        entry.get_or_init(make);
-        Ok(entry)
+    ) -> Result<Arc<TryOnce<T>>, String> {
+        let mut live = ::service::lock(&self.live);
+        let live = live.as_mut().ok_or("the GPU's transfer session closed")?;
+        Ok(Arc::clone(table(live).entry(id).or_default()))
     }
 
     /// The range of `mapped`, a device allocation on this GPU, as this GPU's
     /// mapping of it states it, mapped with access for every GPU that can
     /// address it.
     pub(super) fn device_range(&self, mapped: &Mapping) -> Result<DeviceRange, String> {
-        let entry = self.entry(
-            |live| &mut live.mappings,
-            mapped.id(),
-            || mapped.import_device(self.device),
-        )?;
-        let made = entry.get().map(Result::as_ref);
-        match made {
-            Some(Ok(mapping)) => Ok(DeviceRange::from(mapping)),
-            Some(Err(message)) => Err(message.clone()),
-            None => Err("a mapping was not made".into()),
-        }
+        let entry = self.entry(|live| &mut live.mappings, mapped.id())?;
+        let mapping = entry.get_or_try_init(|| mapped.import_device(self.device))?;
+        Ok(DeviceRange::from(mapping))
     }
 
     /// The range of `mapped`, host storage, as this GPU's registration of its
@@ -912,36 +897,28 @@ impl Session {
     /// Transfer Server only reads a read-only allocation: the server refuses
     /// it as a destination.
     pub(super) fn host_range(&self, mapped: &Mapping) -> Result<DeviceRange, String> {
-        let entry = self.entry(
-            |live| &mut live.host,
-            mapped.id(),
-            || {
-                let (map, length) = mapped.map_host()?;
-                let pointer = map.address() as *mut u8;
-                let read_only = !mapped.writable() && self.read_only_registration;
-                // SAFETY: `map` maps the whole range and is kept beside the
-                // registration, which is undone first.
-                let registered = unsafe {
-                    if read_only {
-                        HostRegistration::read_only(self.device, pointer, length)
-                    } else {
-                        HostRegistration::new(self.device, pointer, length)
-                    }
-                };
-                let registration =
-                    registered.map_err(|error| format!("registering host storage: {error}"))?;
-                Ok(HostRange {
-                    registration,
-                    _map: map,
-                })
-            },
-        )?;
-        let made = entry.get().map(Result::as_ref);
-        match made {
-            Some(Ok(range)) => Ok(DeviceRange::from(&range.registration)),
-            Some(Err(message)) => Err(message.clone()),
-            None => Err("a host registration was not made".into()),
-        }
+        let entry = self.entry(|live| &mut live.host, mapped.id())?;
+        let range = entry.get_or_try_init(|| -> Result<HostRange, String> {
+            let (map, length) = mapped.map_host()?;
+            let pointer = map.address() as *mut u8;
+            let read_only = !mapped.writable() && self.read_only_registration;
+            // SAFETY: `map` maps the whole range and is kept beside the
+            // registration, which is undone first.
+            let registered = unsafe {
+                if read_only {
+                    HostRegistration::read_only(self.device, pointer, length)
+                } else {
+                    HostRegistration::new(self.device, pointer, length)
+                }
+            };
+            let registration =
+                registered.map_err(|error| format!("registering host storage: {error}"))?;
+            Ok(HostRange {
+                registration,
+                _map: map,
+            })
+        })?;
+        Ok(DeviceRange::from(&range.registration))
     }
 
     /// Registers `mapped` (a device allocation on this GPU) for `transport` on first use via
@@ -965,16 +942,11 @@ impl Session {
             let live = live.as_mut().ok_or("the GPU's transfer session closed")?;
             Arc::clone(live.remote.entry((transport, mapped.id())).or_default())
         };
-        entry.get_or_init(|| {
+        let registration = entry.get_or_try_init(|| {
             let len = mapped.length()?;
             register(address, len)
-        });
-        let made = entry.get().map(Result::as_ref);
-        match made {
-            Some(Ok(registration)) => Ok(registration.region()),
-            Some(Err(message)) => Err(message.clone()),
-            None => Err("an RDMA registration was not made".into()),
-        }
+        })?;
+        Ok(registration.region())
     }
 
     /// Drop what the session made for the allocation `id`, RDMA registrations first.
