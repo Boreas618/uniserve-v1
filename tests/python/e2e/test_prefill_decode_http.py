@@ -436,7 +436,9 @@ def test_streaming_kv_follow_transfers_multi_chunk_prompt_bit_exact(
     bit-for-bit with zero failed imports.
     """  # noqa: D205
     multi_chunk_prompt = chat.long_prompt(160)
-    chunked_options = merged(OPTIONS, {"chunked_prefill_size": 256})
+    chunked_options = merged(
+        OPTIONS, {"scheduler_config": {"chunked_prefill_size": 256}}
+    )
 
     def _run_long(base_url: str) -> list[tuple[str, set[str]]]:
         return chat.ranked_tokens(

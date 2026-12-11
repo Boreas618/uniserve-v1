@@ -1259,18 +1259,30 @@ def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
         stream = _start_count(server, name)
         applying = admin.now(server)
         with admin.changing(server, revision) as applied:
-            trial = admin.wait_for_log(
+            trial_event = admin.wait_for_log(
                 server, "update", after=applying, phase="trial"
-            ).fields
+            )
+            trial = trial_event.fields
             assert trial["change"] == "epoch", trial
+            target_pid = admin.serving_engine(server, after=trial_event.time)[
+                "pid"
+            ]
             # The target serves until it is lost, and the previous epoch then
             # serves again.
             update = _fail_the_target(server, applying)
             print("rolled back:", json.dumps(update))
         _rolled_back(applied.result())
-        # The rollback promoted the parked previous epoch: its processes are
-        # the ones that serve again, none of them started anew.
-        assert before <= updates.running_engine_pids(server)
+        after_pids = updates.running_engine_pids(server)
+        assert after_pids, "no engine process serves after rollback"
+        if target_pid in before:
+            # Same-layout epochs co-reside in one engine OS process, so
+            # killing the target's PID also ends the parked predecessor and
+            # rollback relaunches a fresh process to finish the stream.
+            assert target_pid not in after_pids, (target_pid, after_pids)
+        else:
+            # When epochs run in distinct processes, rollback promotes the
+            # parked previous epoch without starting a new process.
+            assert before <= after_pids, (before, after_pids)
         _assert_whole(stream)
         assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
             response

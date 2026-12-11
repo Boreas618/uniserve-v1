@@ -711,6 +711,7 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
     with _serve(deployments, _topology(topology), READ_TRIAL) as server:
         serving = _executing(server)
         engines_before = updates.running_engine_launches(server)
+        pids_before = updates.running_engine_pids(server)
         # Every GPU's quota reserves the serving epoch alone, within its
         # limit: its weights, KV cache segments, graph pool and process.
         quotas = _quotas(server)
@@ -731,9 +732,12 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
             assert trial.update["shrink"] is False, trial.update
 
             # The previous epoch drained and stays parked through the trial
-            # with its processes and everything they hold: the weights and
+            # with its launches and everything they hold: the weights and
             # the segments of the regions both name are reserved once, held
-            # by both, and each epoch keeps its own process.
+            # by both, and each epoch keeps its own graph pool. When both
+            # epochs co-reside in one engine OS process, `DeviceAccounting`
+            # hands the shared `process` reservation to the newest active
+            # epoch alone to prevent double-counting.
             assert engines_before <= updates.running_engine_launches(server), (
                 engines_before
             )
@@ -741,10 +745,17 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
             both = (serving, trial.epoch)
             assert _epochs_of(quotas, "weights") == {both}, quotas
             assert both in _epochs_of(quotas, "cache_segment"), quotas
-            assert _epochs_of(quotas, "process") == {
+            assert _epochs_of(quotas, "graph_pool") == {
                 (serving,),
                 (trial.epoch,),
             }, quotas
+            if updates.running_engine_pids(server) == pids_before:
+                assert _epochs_of(quotas, "process") == {(trial.epoch,)}, quotas
+            else:
+                assert _epochs_of(quotas, "process") == {
+                    (serving,),
+                    (trial.epoch,),
+                }, quotas
 
             # The trial ends while the count streams on the target.
             streaming.wait_for(streaming.marked + 64)
