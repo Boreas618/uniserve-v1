@@ -1,13 +1,17 @@
 //! Process-owned hardware-ordered `SanitizerSlot` rendezvous between live serving worker threads
 //! and colocated in-process sanitizer ranks.
 //!
-//! When an in-process sanitizer shares `>= 2` GPUs with live serving epochs on full-SM
-//! `PrimaryContext` streams, unserialized concurrent multi-GPU collectives (`all_reduce`,
-//! `gpu_mc_barrier`, NCCL) can enter a cross-GPU AB-BA SM spin deadlock because CUDA stream
-//! priority never preempts resident CTAs.
+//! An in-process sanitizer shares its GPUs with live serving epochs on full-SM `PrimaryContext`
+//! streams, and CUDA stream priority never preempts resident CTAs. Every sanitizer step is
+//! therefore ordered on the device against the serving steps of each GPU it shares, whatever the
+//! topology: it starts once the serving work issued before it has completed, and serving work
+//! issued after it starts once it has completed, so the kernels of a sanitizer step and of a
+//! serving step are never resident on one GPU together. On one GPU that keeps the two streams'
+//! kernels apart; across `>= 2` GPUs it also keeps unserialized concurrent multi-GPU collectives
+//! (`all_reduce`, `gpu_mc_barrier`, NCCL) out of a cross-GPU AB-BA SM spin deadlock.
 //!
-//! To eliminate that cycle with zero SM partitioning (no Green Contexts) and zero host wait on
-//! sanitizer CPU/IO work:
+//! To order them with zero SM partitioning (no Green Contexts) and zero host wait on sanitizer
+//! CPU/IO work:
 //! 1. Each sanitizer rank finishes all host preparation (staging, H2D input copies, compilation,
 //!    graph capture, `PoisonPool`) on its own thread and registers a ready-to-launch
 //!    [`SanitizerSlotAction`] under `(device, token)` in this process-owned

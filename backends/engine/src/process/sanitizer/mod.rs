@@ -599,10 +599,8 @@ impl Sanitizer {
         self.golden.clone()
     }
 
-    /// Closes the handle, cancelling any active in-process sanitizer run or steady-state
-    /// pre-publisher immediately and waiting cleanly for scoped teardown to complete.
-    pub(crate) fn close(&self) {
-        let wait_bound = self.settings().timeout;
+    /// Admits no further run or pre-publish and cancels the active one, waiting for nothing.
+    fn cancel_runs(&self) {
         let cancel_to_trigger = {
             let mut state = service::lock(&self.core);
             state.closing = true;
@@ -613,6 +611,24 @@ impl Sanitizer {
         if let Some(cancel) = cancel_to_trigger {
             cancel.trigger();
         }
+    }
+
+    /// Cancels any active in-process sanitizer run or steady-state pre-publisher and admits no
+    /// further one, without waiting for either to unwind or joining any thread.
+    ///
+    /// For an epoch that ends on a sticky device fault: a sanitizer thread may then wait for a
+    /// device kernel that never completes, so [`Self::close`] could wait for it without end. The
+    /// caller keeps the handle undropped for the rest of the process, because dropping the last
+    /// handle closes it ([`Drop`]).
+    pub(crate) fn abandon(&self) {
+        self.cancel_runs();
+    }
+
+    /// Closes the handle, cancelling any active in-process sanitizer run or steady-state
+    /// pre-publisher immediately and waiting cleanly for scoped teardown to complete.
+    pub(crate) fn close(&self) {
+        let wait_bound = self.settings().timeout;
+        self.cancel_runs();
         {
             let mut state = service::lock(&self.core);
             if state.machine.child_live() || state.pre_publishing {
@@ -655,6 +671,18 @@ impl Sanitizer {
             generation: 0,
         });
         self.complete_run(true, true, false);
+    }
+
+    /// Enters a `Verify` run of `generation` that nothing completes, as a run whose thread waits
+    /// for the device leaves the handle, and returns the run's cancel signal (used in pure-CPU
+    /// behavioral tests of how an ending epoch treats such a run).
+    #[cfg(test)]
+    pub(crate) fn begin_unfinished_run_for_test(&self, generation: u64) -> Arc<CancelSignal> {
+        self.acquire_run(RunKind::Verify, generation)
+            .expect("an idle handle starts a run");
+        let cancel = Arc::new(CancelSignal::default());
+        service::lock(&self.core).active_cancel = Some(Arc::clone(&cancel));
+        cancel
     }
 
     fn acquire_run(&self, kind: RunKind, generation: u64) -> Result<()> {
