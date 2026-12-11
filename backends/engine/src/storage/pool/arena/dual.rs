@@ -197,11 +197,11 @@ impl DualShell {
         match sub {
             Subregion::Immutable => {
                 let used_parts: HashSet<usize> = self.meta.values().map(|m| m.1).collect();
-                // Rebuild `ro_table_segments[0..ro_owned]` across ALL three slot pools (`ro_slots`,
-                // `free_slots`, and `rw_slots`) in strictly ascending `handle_id` (chronological
-                // creation) order so `RoToRw` borrowing and `AllocateParked(front=true)` never
-                // omit borrowed handles or reorder previously granted Storage Server segment
-                // ordinals.
+                // Rebuild `Immutable` table segments `[0..ro_owned]` across ALL three slot pools
+                // (`ro_slots`, `free_slots`, and `rw_slots`) in strictly ascending `handle_id`
+                // (chronological creation) order so `RoToRw` borrowing and
+                // `AllocateParked(front=true)` never omit borrowed handles or reorder previously
+                // granted Storage Server segment ordinals.
                 let mut owned_ro: Vec<(u64, CacheSegment)> = self
                     .pool
                     .ro_slots()

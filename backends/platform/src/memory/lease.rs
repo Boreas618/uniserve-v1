@@ -287,10 +287,19 @@ impl<A: Access> Lease<A> {
     }
 
     /// Merges two adjacent contiguous slices `[A, B)` and `[B, C)` sharing the exact same backing
-    /// owner and memory attributes into `[A, C)`, reusing `self`'s live trace lease at address `A`.
+    /// owner, memory attributes, and [`crate::regions`] `PermissionMap` region into `[A, C)`,
+    /// reusing `self`'s live trace lease at address `A`.
+    ///
+    /// Refuses to merge across distinct `PermissionMap` regions (such as adjacent `DualMapping`
+    /// segments that share one owner `Arc` but hold independent `Region`s and `TraceId`s) so each
+    /// region retains its own live trace lease and `DeviceLedger` permission check.
     pub(crate) fn merge_contiguous(&self, next: &Self) -> Option<Self> {
         if self.id() != next.id() || self.memory != next.memory || self.symmetric != next.symmetric
         {
+            return None;
+        }
+        let self_region = crate::regions::lookup(self.raw_address());
+        if self_region != crate::regions::lookup(next.raw_address()) {
             return None;
         }
         let end = self.raw_address().checked_add(self.bytes())?;
@@ -298,6 +307,12 @@ impl<A: Access> Lease<A> {
             return None;
         }
         let combined = self.range.bytes().checked_add(next.range.bytes())?;
+        let merged_end = self.raw_address().checked_add(combined as u64)?;
+        if let Some((start, bytes, _)) = self_region
+            && merged_end > start.saturating_add(bytes)
+        {
+            return None;
+        }
         Some(Self {
             traced: self.traced.clone(),
             owner: Arc::clone(&self.owner),
@@ -308,18 +323,30 @@ impl<A: Access> Lease<A> {
         })
     }
 
-    /// Extends `self` to `total_bytes` when `next` shares the exact same backing owner and memory
-    /// attributes and `next`'s range ends at `self.raw_address() + total_bytes` (used to coalesce
-    /// adjacent identical-stride 2D pitched copies along `height`), reusing `self`'s live trace
-    /// lease at `self.raw_address()`.
+    /// Extends `self` to `total_bytes` when `next` shares the exact same backing owner, memory
+    /// attributes, and [`crate::regions`] `PermissionMap` region, and `next`'s range ends at
+    /// `self.raw_address() + total_bytes` (used to coalesce adjacent identical-stride 2D pitched
+    /// copies along `height`), reusing `self`'s live trace lease at `self.raw_address()`.
+    ///
+    /// Refuses to extend across distinct `PermissionMap` regions so `extend_same_owner` can never
+    /// bridge an intermediate guard page or drop a second segment's `TraceId` / permission check.
     pub(crate) fn extend_same_owner(&self, next: &Self, total_bytes: usize) -> Option<Self> {
         if self.id() != next.id() || self.memory != next.memory || self.symmetric != next.symmetric
         {
             return None;
         }
+        let self_region = crate::regions::lookup(self.raw_address());
+        if self_region != crate::regions::lookup(next.raw_address()) {
+            return None;
+        }
         let merged_end = self.raw_address().checked_add(total_bytes as u64)?;
         let next_end = next.raw_address().checked_add(next.bytes())?;
         if next.raw_address() < self.raw_address() || next_end != merged_end {
+            return None;
+        }
+        if let Some((start, bytes, _)) = self_region
+            && merged_end > start.saturating_add(bytes)
+        {
             return None;
         }
         Some(Self {

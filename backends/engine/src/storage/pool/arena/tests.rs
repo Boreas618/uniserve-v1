@@ -302,9 +302,9 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
     // Case 5 (`#794` wrap-around + `Rehome` + live `rw_demand_segments`):
     // After `RoToRw` migrates high `part_index`es `[4, 5]` into `rw_slots` and `Rehome`
     // transfers their ownership to `Mutable`, `plan_restore_parts(Immutable, add)` wraps
-    // around `[0..mapped)` when needed, `ro_table_segments` matches actual `ro_slots`
-    // `meta.segment` entries, and `rw_demand_segments` expands `rw_table_segments` while
-    // conserving `ro_table_segments.len() + rw_table_segments.len() == capacity`.
+    // around `[0..mapped)` when needed, `table_segments_for(Immutable)` matches actual `ro_slots`
+    // `meta.segment` entries, and `rw_demand_segments` expands `table_segments_for(Mutable)` while
+    // conserving `ro_segments.len() + rw_segments.len() == capacity`.
     let all_ro: Vec<CacheSegment> = (0..8u32)
         .map(|ordinal| CacheSegment {
             epoch: 2,

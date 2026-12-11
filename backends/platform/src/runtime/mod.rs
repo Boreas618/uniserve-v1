@@ -1206,6 +1206,133 @@ mod tests {
             "expected Rule::ReadOnly, got: {err}"
         );
 
+        // 4. Regression proof (P1-2): two adjacent independent `PermissionMap` regions sharing the
+        //    exact same backing owner `Arc` (RW immediately followed by RO, as across adjacent
+        //    `DualMapping` segments) must NEVER coalesce across the region boundary in either
+        //    linear (`merge_contiguous`) or 2D strided (`extend_same_owner`) copies: both retain
+        //    their own non-zero `TraceId`, and issuing the write targeting the RO region is refused
+        //    with `Rule::ReadOnly`.
+        let seg_a_addr = 0x7000_0000u64;
+        let seg_len = 4096usize;
+        let seg_b_addr = seg_a_addr + seg_len as u64;
+        let _seg_a =
+            Region::map(DeviceId(1), seg_a_addr, seg_len, RegionAccess::ReadWrite).expect("seg A");
+        let _seg_b =
+            Region::map(DeviceId(1), seg_b_addr, seg_len, RegionAccess::ReadOnly).expect("seg B");
+        let shared_owner = Arc::new(());
+        // SAFETY: synthetic pure-CPU ranges mapped in `PermissionMap` above; never dereferenced.
+        let seg_a_lease = unsafe {
+            Lease::new(
+                Arc::clone(&shared_owner),
+                DeviceRange::new(DevicePtr::from_address(seg_a_addr), seg_len),
+            )
+        };
+        // SAFETY: synthetic pure-CPU range mapped in `PermissionMap` above; never dereferenced.
+        let seg_b_lease = unsafe {
+            Lease::new(
+                Arc::clone(&shared_owner),
+                DeviceRange::new(DevicePtr::from_address(seg_b_addr), seg_len),
+            )
+        };
+
+        let cross_lin_a = Pitched::linear(
+            seg_a_lease.slice((seg_len - 1024) as u64, 1024).unwrap(),
+            src_base.slice(0, 1024).unwrap(),
+        )
+        .unwrap();
+        let cross_lin_b = Pitched::linear(
+            seg_b_lease.slice(0, 1024).unwrap(),
+            src_base.slice(1024, 1024).unwrap(),
+        )
+        .unwrap();
+        let cross_lin = coalesce_pitched(&[
+            (DeviceId(0), DeviceId(1), cross_lin_a),
+            (DeviceId(0), DeviceId(1), cross_lin_b),
+        ])
+        .expect("coalesce adjacent cross-region linear ops");
+        assert_eq!(
+            cross_lin.len(),
+            2,
+            "coalesce_pitched must not merge linear leases across independent PermissionMap regions"
+        );
+        let cross_lin_ops: Vec<(DeviceId, Pitched)> = cross_lin
+            .into_iter()
+            .map(|(src_dev, _, op)| (src_dev, op))
+            .collect();
+        let cross_lin_issues = cuda::issue_ops_for_pitched(&cross_lin_ops);
+        assert_eq!(cross_lin_issues.len(), 4);
+        assert!(
+            cross_lin_issues.iter().all(|op| op.lease != 0),
+            "every cross-region copy operand must retain its own non-zero TraceId"
+        );
+        let cross_err = crate::trace::try_issue_batch(stream_raw, &cross_lin_issues)
+            .expect_err("second op writing ReadOnly segment must be refused with Rule::ReadOnly");
+        assert!(
+            matches!(
+                cross_err,
+                Error::Ledger(Refusal {
+                    op: "issue",
+                    rule: Rule::ReadOnly,
+                })
+            ),
+            "expected Rule::ReadOnly on adjacent RO segment, got: {cross_err}"
+        );
+
+        let cross_strided_a = Pitched {
+            destination: seg_a_lease.slice((seg_len - 512) as u64, 128).unwrap(),
+            destination_pitch: 512,
+            destination_layer: 1,
+            source: src_base.slice(0, 128).unwrap(),
+            source_pitch: 256,
+            source_layer: 1,
+            width: 128,
+            height: 1,
+            depth: 1,
+        };
+        let cross_strided_b = Pitched {
+            destination: seg_b_lease.slice(0, 128).unwrap(),
+            destination_pitch: 512,
+            destination_layer: 1,
+            source: src_base.slice(256, 128).unwrap(),
+            source_pitch: 256,
+            source_layer: 1,
+            width: 128,
+            height: 1,
+            depth: 1,
+        };
+        let cross_strided = coalesce_pitched(&[
+            (DeviceId(0), DeviceId(1), cross_strided_a),
+            (DeviceId(0), DeviceId(1), cross_strided_b),
+        ])
+        .expect("coalesce adjacent cross-region strided ops");
+        assert_eq!(
+            cross_strided.len(),
+            2,
+            "coalesce_pitched must not merge strided 2D leases across independent PermissionMap regions"
+        );
+        let cross_strided_ops: Vec<(DeviceId, Pitched)> = cross_strided
+            .into_iter()
+            .map(|(src_dev, _, op)| (src_dev, op))
+            .collect();
+        let cross_strided_issues = cuda::issue_ops_for_pitched(&cross_strided_ops);
+        assert_eq!(cross_strided_issues.len(), 4);
+        assert!(
+            cross_strided_issues.iter().all(|op| op.lease != 0),
+            "every cross-region strided copy operand must retain its own non-zero TraceId"
+        );
+        let cross_strided_err = crate::trace::try_issue_batch(stream_raw, &cross_strided_issues)
+            .expect_err("strided op writing ReadOnly segment must be refused with Rule::ReadOnly");
+        assert!(
+            matches!(
+                cross_strided_err,
+                Error::Ledger(Refusal {
+                    op: "issue",
+                    rule: Rule::ReadOnly,
+                })
+            ),
+            "expected Rule::ReadOnly on adjacent strided RO segment, got: {cross_strided_err}"
+        );
+
         // Observe stream completion before leases drop so `DeviceLedger` sees valid return order.
         let point = crate::trace::try_record(stream_raw).expect("record stream point");
         crate::trace::try_observe(point).expect("observe stream point");
