@@ -381,7 +381,7 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     let (ro_region, ro_segments) = created[1].clone();
     assert!(segments.is_empty(), "dual kv_rw must stay unsegmented");
     let initial_rw = warm_rw
-        .min(crate::storage::pool::balanced_dual_rw(HELD))
+        .min(crate::storage::pool::max_dual_rw_segments(HELD))
         .max(least.min(HELD))
         .min(HELD);
     let expected_ro = HELD.saturating_sub(initial_rw);

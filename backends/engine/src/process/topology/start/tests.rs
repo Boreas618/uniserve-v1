@@ -432,7 +432,7 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
         limit,
     );
     let expected_rw = warm_rw
-        .min(crate::storage::pool::balanced_dual_rw(limit))
+        .min(crate::storage::pool::max_dual_rw_segments(limit))
         .max(least.min(limit))
         .min(limit);
     let expected_ro = limit.saturating_sub(expected_rw);

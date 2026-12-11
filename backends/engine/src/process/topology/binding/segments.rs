@@ -8,6 +8,10 @@ use crate::storage::capacity::CapacityPlanner;
 use crate::storage::client::unit_runs;
 use crate::storage::pool::info::{DualLayout, SegmentReach};
 
+/// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` paired with the
+/// exact count of parked segments mapped by one `MapFreeSegments` step.
+pub(super) type MappedDualPool = ((u32, u32, u32, u32), u32);
+
 impl WeightBinding {
     /// The ranks' side of a release from segment `first` on (module documentation): every rank
     /// of the worker groups `groups`, which state the device region `region` (the buffer pool's
@@ -86,120 +90,137 @@ impl WeightBinding {
         let vmm_gates = self.vmm_gates(groups);
         let _vmm_guards: Vec<_> = vmm_gates.iter().map(|gate| lock(gate)).collect();
 
-        // Phase 1 (on each rank's worker): settle active work and mark the tail segments
-        // withdrawn under the cache lock (< 1 ms), releasing the worker immediately so serving
-        // batches do not stall behind CUDA VMM unmaps and Storage Server retention updates.
+        // Phase 1 (on each rank's worker): read-only pre-check every requested region BEFORE
+        // mutating any extent or state, then prepare one RAII-guarded `SplitRelease` (shrinking
+        // live extents without yet committing `DualPoolInput::Detach`). Dropping an uncommitted
+        // `SplitRelease` automatically restores shrunk extents, so a mid-round failure on any rank
+        // leaves zero half-detached ranks behind.
         let detached = self.each_of(groups, "detaching the cache's segments", |index, rank| {
             let cache = rank.cache.as_ref().map(Arc::clone);
             let gauge = self.kv_gauge(index);
 
             Box::new(move |_: &mut [Box<dyn Runner>]| {
                 let Some(cache) = cache else {
-                    return Ok((index, None, Vec::new()));
+                    return Ok((index, None, None));
                 };
-                let mut cache = lock(&cache);
-                let split = cache.split_regions();
-                let Some(&reported) = split.first() else {
-                    return Ok((index, None, Vec::new()));
-                };
-                let mut released: Vec<u8> = match region {
-                    Some(region) if split.contains(&region) => vec![region],
-                    Some(_) => return Ok((index, None, Vec::new())),
-                    None => split,
-                };
-                // On full-arena sleep (`region.is_none()`), detach any dual subregion whose peer
-                // borrows none of its handles FIRST so borrowed handles park cleanly into
-                // `free_slots` before the peer detaches (`NoBorrowedPeerDetach`).
-                if region.is_none() && released.len() > 1 {
-                    released.sort_by_key(|&r| {
-                        cache.dual_layout(r).map_or(0, |info| info.peer_borrowed)
-                    });
-                }
-
-                let mut works = Vec::with_capacity(released.len());
-                for region in &released {
-                    if let Some(work) = cache.detach_release(*region, first, bounded_mapped)? {
-                        works.push(work);
+                let (reported_region, released) = {
+                    let cache_guard = lock(&cache);
+                    let split = cache_guard.split_regions();
+                    let Some(&reported) = split.first() else {
+                        return Ok((index, None, None));
+                    };
+                    let mut released: Vec<u8> = match region {
+                        Some(region) if split.contains(&region) => vec![region],
+                        Some(_) => return Ok((index, None, None)),
+                        None => split,
+                    };
+                    // On full-arena sleep (`region.is_none()`), detach any dual subregion whose
+                    // peer borrows none of its handles FIRST so borrowed handles park cleanly into
+                    // `free_slots` before the peer detaches (`NoBorrowedPeerDetach`).
+                    if region.is_none() && released.len() > 1 {
+                        released.sort_by_key(|&r| {
+                            cache_guard
+                                .dual_layout(r)
+                                .map_or(0, |info| info.peer_borrowed)
+                        });
                     }
-                    publish(gauge.as_deref(), &cache);
+                    (region.unwrap_or(reported), released)
+                };
+
+                let work = KvStorage::prepare_releases(&cache, &released, first, bounded_mapped)?;
+                if work.is_some() {
+                    // The graphs address the planes, whose tail is being unmapped.
+                    crate::profiling::storage_remapped();
+                } else {
+                    let cache_guard = lock(&cache);
+                    publish(gauge.as_deref(), &cache_guard);
                 }
-                // The graphs address the planes, whose tail is being unmapped.
-                crate::profiling::storage_remapped();
-                Ok((
-                    index,
-                    segment_table(&cache, region.unwrap_or(reported)),
-                    works,
-                ))
+                Ok((index, Some(reported_region), work))
             })
         })?;
 
-        let mut tables = Vec::with_capacity(detached.len());
+        let mut tables: Vec<Option<CacheTable>> = vec![None; detached.len()];
         let mut pending = Vec::new();
-        for (index, table, works) in detached {
-            tables.push(table);
-            if !works.is_empty() {
-                let rank = &self.ranks[index];
+        for (slot, (index, reported_region, work)) in detached.into_iter().enumerate() {
+            let Some(reported_region) = reported_region else {
+                continue;
+            };
+            let rank = &self.ranks[index];
+            let Some(cache) = rank.cache.as_ref().map(Arc::clone) else {
+                continue;
+            };
+            if let Some(work) = work {
                 let client = Arc::clone(&rank.client);
-                let cache = rank.cache.as_ref().map(Arc::clone);
                 let gauge = self.kv_gauge(index);
-                pending.push((client, cache, gauge, works));
+                pending.push((slot, client, cache, gauge, reported_region, work));
+            } else {
+                let cache_guard = lock(&cache);
+                tables[slot] = segment_table(&cache_guard, reported_region);
             }
         }
         if pending.is_empty() {
             return Ok(tables);
         }
 
-        // Phase 2 (off worker threads and outside cache locks): unmap segments and drop keys at
-        // the Storage Server in parallel across ranks under relaxed capture mode so concurrent
-        // graph capture on worker threads is unaffected.
-        let mut failure = None;
+        // Phase 2 (off worker threads and outside cache locks): observe event-driven GPU and
+        // launch-lease drains, commit `DualPoolInput::Detach`, unmap segments, and drop keys at
+        // the Storage Server in parallel across ranks under relaxed capture mode. Any failure
+        // before commit triggers `SplitRelease::drop` automatic RAII rollback.
+        let mut results: Vec<(usize, Result<Option<CacheTable>>)> =
+            Vec::with_capacity(pending.len());
         let slot_ctx = crate::process::control::host::EpochContext::current();
         std::thread::scope(|scope| {
             let handles: Vec<_> = pending
                 .into_iter()
-                .map(|(client, cache, gauge, works)| {
+                .map(|(slot, client, cache, gauge, reported_region, work)| {
                     let slot_ctx = slot_ctx.clone();
-                    scope.spawn(move || {
+                    let handle = scope.spawn(move || -> Result<Option<CacheTable>> {
                         let _ctx = slot_ctx.enter();
-                        let result: Result<()> = platform::reclaim::relaxed(|| {
-                            for work in &works {
-                                work.run(&*client)?;
-                            }
-                            Ok(())
-                        });
+                        let result = platform::reclaim::relaxed(|| work.run(&cache, &*client));
+                        // Always drop `work` before locking `cache` so uncommitted RAII rollback
+                        // never re-enters `cache`.
+                        drop(work);
                         if let Err(error) = result {
                             if !error.is_partial_unmap() {
-                                if let Some(cache) = &cache {
-                                    let mut cache = lock(cache);
-                                    let _ = cache.reconcile_released();
-                                    publish(gauge.as_deref(), &cache);
-                                }
+                                let cache_guard = lock(&cache);
+                                publish(gauge.as_deref(), &cache_guard);
+                                drop(cache_guard);
                                 // The runs placed stay those of the segments the arena maps.
-                                if let Some(cache) = &cache {
-                                    let _ = place_units(&client, cache);
-                                }
+                                let _ = place_units(&client, &cache);
                             }
                             return Err(error);
                         }
+                        let table = {
+                            let cache_guard = lock(&cache);
+                            publish(gauge.as_deref(), &cache_guard);
+                            segment_table(&cache_guard, reported_region)
+                        };
                         // The segments given back hold no unit a handoff can read: their runs
                         // leave the rank's statement at its Storage Server.
-                        match &cache {
-                            Some(cache) => place_units(&client, cache),
-                            None => Ok(()),
-                        }
-                    })
+                        place_units(&client, &cache)?;
+                        Ok(table)
+                    });
+                    (slot, handle)
                 })
                 .collect();
 
-            for handle in handles {
+            for (slot, handle) in handles {
                 let ended = handle.join().unwrap_or_else(|_| {
                     Err(Error::Invariant("a segment release thread panicked".into()))
                 });
-                if let Err(error) = ended {
+                results.push((slot, ended));
+            }
+        });
+
+        let mut failure = None;
+        for (slot, ended) in results {
+            match ended {
+                Ok(table) => tables[slot] = table,
+                Err(error) => {
                     crate::error::merge_error(&mut failure, error);
                 }
             }
-        });
+        }
 
         match failure {
             Some(error) => Err(error),
@@ -508,7 +529,14 @@ impl WeightBinding {
                             let part_indices = restore.part_indices().to_vec();
                             let table = {
                                 let mut cache = lock(&cache);
-                                cache.commit_wake(region, held, parked, Some(&part_indices));
+                                if let Err(error) =
+                                    cache.commit_wake(region, held, parked, Some(&part_indices))
+                                {
+                                    drop(cache);
+                                    let _ =
+                                        platform::reclaim::relaxed(|| restore.rollback(&*client));
+                                    return Err(error);
+                                }
                                 publish(gauge.as_deref(), &cache);
                                 crate::profiling::storage_remapped();
                                 segment_table(&cache, region)
@@ -617,7 +645,15 @@ impl WeightBinding {
                                 if held > current {
                                     let added = (held - current) as usize;
                                     let imported = &part_indices[..added.min(part_indices.len())];
-                                    cache.commit_wake(region, held, None, Some(imported));
+                                    if let Err(error) =
+                                        cache.commit_wake(region, held, None, Some(imported))
+                                    {
+                                        drop(cache);
+                                        let _ = platform::reclaim::relaxed(|| {
+                                            restore.rollback_indices(&*client, imported)
+                                        });
+                                        return Err(error);
+                                    }
                                 }
                                 publish(gauge.as_deref(), &cache);
                                 crate::profiling::storage_remapped();
@@ -942,9 +978,13 @@ impl WeightBinding {
     /// As [`Self::suspend_graphs`] and [`Self::release_segments`]; a wake undoes what was done.
     pub(crate) fn sleep(&self) -> Result<Vec<Option<CacheTable>>> {
         let responses = self.ask_peers(None, || DataOperation::Sleep)?;
-        let here = self
-            .suspend_here()
-            .and_then(|()| self.release_of(None, None, 0, 0));
+        let here = self.suspend_here().and_then(|did_suspend| {
+            let res = self.release_of(None, None, 0, 0);
+            if res.is_err() && did_suspend {
+                let _ = self.restore_here();
+            }
+            res
+        });
         let tables = joined_tables(here, responses)?;
 
         tracing::info!("the ranks sleep: their graph storage and KV planes are given back");
@@ -1083,34 +1123,64 @@ impl WeightBinding {
     /// Maps `count` physical segments from the dual-arena free pool into `region`'s subregion
     /// across every rank of `groups` (here and on peers) in one batched VMM call per rank,
     /// returning the resulting `(ro_units, rw_units, free_units, seg_units)`.
+    ///
+    /// On split failure or cross-host disagreement, rolls back each succeeded host by ONLY the
+    /// exact count of parked segments it actually mapped (`0` when `free_held == 0`), so active
+    /// in-use segments are never parked.
     pub(crate) fn map_free_segments(
         &self,
         groups: &[GroupId],
         region: u8,
         count: u32,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
-        let responses = self.ask_peers(Some(groups), || DataOperation::MapFreeSegments {
-            groups: groups.to_vec(),
-            region,
-            count,
-        })?;
-        let here = self.map_free_segments_here(groups, region, count);
-        let peers = collect_replies(responses, |reply| match reply {
-            OperatedReply::DualPool(pool) => Ok(pool),
-            other => Err(other),
-        });
-        let (here, peers) = both(here, peers)?;
-        mesh::agree_on("dual-arena pool state", here, peers)
+        let (here, peers) = self.mesh.run_with_undo(
+            Some(groups),
+            (
+                || DataOperation::MapFreeSegments {
+                    groups: groups.to_vec(),
+                    region,
+                    count,
+                },
+                |reply| match reply {
+                    OperatedReply::MappedFree { pool, mapped } => Ok(pool.map(|p| (p, mapped))),
+                    other => Err(other),
+                },
+            ),
+            || self.map_free_segments_here(groups, region, count),
+            |here, peers| mesh::agree_on("dual-arena pool state", *here, peers.to_vec()).map(drop),
+            (
+                |here: &Option<MappedDualPool>| {
+                    if let Some((_, mapped)) = *here
+                        && mapped > 0
+                    {
+                        self.park_dual_segments_here(groups, region, mapped)
+                            .map(drop)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |peer: &Option<MappedDualPool>| {
+                    peer.and_then(|(_, mapped)| {
+                        (mapped > 0).then(|| DataOperation::ParkDualSegments {
+                            groups: groups.to_vec(),
+                            region,
+                            count: mapped,
+                        })
+                    })
+                },
+            ),
+        )?;
+        Ok(mesh::agree_on("dual-arena pool state", here, peers)?.map(|(pool, _)| pool))
     }
 
-    fn map_free_segments_here(
+    pub(super) fn map_free_segments_here(
         &self,
         groups: &[GroupId],
         region: u8,
         count: u32,
-    ) -> Result<Option<(u32, u32, u32, u32)>> {
+    ) -> Result<Option<MappedDualPool>> {
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op(selected, |cache, client, gauge| {
+        self.run_dual_pool_op_with(selected, |cache, client, gauge| {
             let mapped = run_two_phase_dual_vmm(
                 cache,
                 |guard| {
@@ -1141,10 +1211,11 @@ impl WeightBinding {
                 }
                 guard.dual_pool_units()
             };
-            if mapped.is_some() {
+            let actual_mapped = mapped.unwrap_or(0);
+            if actual_mapped > 0 {
                 place_units(client, cache)?;
             }
-            Ok(pool)
+            Ok(pool.map(|p| (p, actual_mapped)))
         })
     }
 
@@ -1262,18 +1333,88 @@ impl WeightBinding {
         if count == 0 {
             return self.dual_pool_units(groups, region);
         }
-        let responses = self.ask_peers(Some(groups), || DataOperation::ParkDualSegments {
-            groups: groups.to_vec(),
-            region,
-            count,
-        })?;
-        let here = self.park_dual_segments_here(groups, region, count);
-        let peers = collect_replies(responses, |reply| match reply {
-            OperatedReply::DualPool(pool) => Ok(pool),
-            other => Err(other),
-        });
-        let (here, peers) = both(here, peers)?;
+        let (here, peers) = self.mesh.run_with_undo(
+            Some(groups),
+            (
+                || DataOperation::ParkDualSegments {
+                    groups: groups.to_vec(),
+                    region,
+                    count,
+                },
+                |reply| match reply {
+                    OperatedReply::DualPool(pool) => Ok(pool),
+                    other => Err(other),
+                },
+            ),
+            || self.park_dual_segments_here(groups, region, count),
+            |here, peers| mesh::agree_on("dual-arena pool state", *here, peers.to_vec()).map(drop),
+            (
+                |here: &Option<(u32, u32, u32, u32)>| {
+                    if here.is_some() {
+                        self.unpark_dual_segments_here(groups, region, count)
+                            .map(drop)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |peer| {
+                    peer.is_some().then(|| DataOperation::UnparkDualSegments {
+                        groups: groups.to_vec(),
+                        region,
+                        count,
+                    })
+                },
+            ),
+        )?;
         mesh::agree_on("dual-arena pool state", here, peers)
+    }
+
+    /// Exact rollback inverse of [`Self::park_dual_segments_here`]: maps the `count` just-parked
+    /// tail handles back into `region`'s subregion in exact pre-park order without owner-first
+    /// reselection, preserving bit-for-bit `DualPool` handle ownership and `peer_borrowed`.
+    pub(super) fn unpark_dual_segments_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        count: u32,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let selected = self.select_dual_ranks(groups)?;
+        self.run_dual_pool_op(selected, |cache, client, gauge| {
+            let unparked = run_two_phase_dual_vmm(
+                cache,
+                |guard| {
+                    let Some(Some(subregion)) = guard.arena_subregion(region) else {
+                        return Ok(None);
+                    };
+                    if guard.dual_pool_units().is_none() {
+                        return Ok(None);
+                    }
+                    guard.prepare_unpark(subregion, count)
+                },
+                |(storage, _, _, output)| {
+                    platform::reclaim::relaxed(|| storage.apply_dual_pool_output(output))?;
+                    Ok(())
+                },
+                |guard, (_, target, indices, _)| {
+                    let n = guard.commit_unpark(target, &indices)?;
+                    publish(gauge, guard);
+                    crate::profiling::storage_remapped();
+                    Ok(n)
+                },
+                |_guard, _error| {},
+            )?;
+            let pool = {
+                let guard = lock(cache);
+                if guard.arena_subregion(region).is_none() {
+                    return Ok(None);
+                }
+                guard.dual_pool_units()
+            };
+            if unparked.is_some() {
+                place_units(client, cache)?;
+            }
+            Ok(pool)
+        })
     }
 
     fn park_dual_segments_here(
@@ -1719,40 +1860,67 @@ impl WeightBinding {
     /// region_number)`) on every local rank, relays `attachments` + `entries` to peers, and
     /// registers every peer's temporary host `Place` at `head` (`PlaceRemote`) so switch-time host
     /// offload works identically across single-host and multi-host deployments.
+    ///
+    /// On partial failure (local rank error, peer error, or `place_remote` error), only
+    /// `rollback_names` (regions newly attached in this wave) are detached from local ranks and
+    /// peers so previously live regions grown in the same wave stay intact.
     pub(crate) fn attach_temporary_host_parts(
         &self,
         head: &StorageClient,
         attachments: &[storage::runtime::HostAttachment],
         entries: &[(u8, String, u64, u8)],
+        rollback_names: &[String],
     ) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
-        let responses = self.ask_peers(None, || DataOperation::AttachHost {
-            attachments: attachments.to_vec(),
-            entries: entries.to_vec(),
-        })?;
-        let here = self.attach_temporary_host_parts_here(attachments, entries);
-        let peer_places = collect_replies(responses, |reply| match reply {
-            OperatedReply::Places(places) => Ok(places),
-            other => Err(other),
-        });
-        let (_, peer_places) = both(here, peer_places)?;
+        let rollback: Vec<String> = rollback_names.to_vec();
+        let (_, peer_places) = self.mesh.run_with_undo(
+            None,
+            (
+                || DataOperation::AttachHost {
+                    attachments: attachments.to_vec(),
+                    entries: entries.to_vec(),
+                    rollback_names: rollback.clone(),
+                },
+                |reply| match reply {
+                    OperatedReply::Places(places) => Ok(places),
+                    other => Err(other),
+                },
+            ),
+            || self.attach_temporary_host_parts_here(attachments, entries, &rollback),
+            |_, _| Ok(()),
+            (
+                |_| {
+                    if !rollback.is_empty() {
+                        self.detach_temporary_host_parts_here(&rollback);
+                    }
+                    Ok(())
+                },
+                |_| {
+                    (!rollback.is_empty()).then(|| DataOperation::DetachHost {
+                        names: rollback.clone(),
+                    })
+                },
+            ),
+        )?;
         for (endpoint, place) in peer_places.into_iter().flatten() {
-            head.place_remote(
+            if let Err(error) = head.place_remote(
                 &place.region,
                 &place.memory,
                 place.part,
                 (&endpoint, place.layout),
                 &place.runs,
-            )
-            .map_err(|error| {
-                Error::Invariant(format!(
+            ) {
+                if !rollback.is_empty() {
+                    self.detach_temporary_host_parts(&rollback);
+                }
+                return Err(Error::Invariant(format!(
                     "stating where a peer's rank keeps its temporary host part of region {}: \
                      {error:#}",
                     place.region
-                ))
-            })?;
+                )));
+            }
         }
         Ok(())
     }
@@ -1768,6 +1936,7 @@ impl WeightBinding {
         &self,
         attachments: &[storage::runtime::HostAttachment],
         entries: &[(u8, String, u64, u8)],
+        rollback_names: &[String],
     ) -> Result<Vec<(String, Place)>> {
         if entries.is_empty() {
             return Ok(Vec::new());
@@ -1915,18 +2084,35 @@ impl WeightBinding {
                 .collect()
         });
         let mut remote_places: Vec<(String, Place)> = Vec::new();
+        let mut first_error = None;
         for result in results {
-            for (endpoint, place) in result? {
-                let duplicate = remote_places.iter().any(|(ep, held)| {
-                    ep == &endpoint
-                        && held.region == place.region
-                        && held.memory == place.memory
-                        && held.part == place.part
-                });
-                if !duplicate {
-                    remote_places.push((endpoint, place));
+            match result {
+                Ok(places) => {
+                    for (endpoint, place) in places {
+                        let duplicate = remote_places.iter().any(|(ep, held)| {
+                            ep == &endpoint
+                                && held.region == place.region
+                                && held.memory == place.memory
+                                && held.part == place.part
+                        });
+                        if !duplicate {
+                            remote_places.push((endpoint, place));
+                        }
+                    }
+                }
+                Err(error) => {
+                    crate::error::merge_error(&mut first_error, error);
                 }
             }
+        }
+        if let Some(error) = first_error {
+            // If any rank on this host failed, roll back newly attached regions from every
+            // sibling rank that succeeded on this host before returning Err (leaving already-live
+            // regions grown in the same wave untouched).
+            if !rollback_names.is_empty() {
+                self.detach_temporary_host_parts_here(rollback_names);
+            }
+            return Err(error);
         }
         Ok(remote_places)
     }
@@ -2085,6 +2271,14 @@ impl WeightBinding {
                 Option<&AtomicU64>,
             ) -> Result<Option<(u32, u32, u32, u32)>>
             + Sync,
+    {
+        self.run_dual_pool_op_with(selected, op)
+    }
+
+    fn run_dual_pool_op_with<T, F>(&self, selected: Vec<DualRankTarget>, op: F) -> Result<Option<T>>
+    where
+        T: Copy + PartialEq + std::fmt::Debug + Send,
+        F: Fn(&Mutex<KvStorage>, &StorageClient, Option<&AtomicU64>) -> Result<Option<T>> + Sync,
     {
         let results = run_serialized_rank_ops(
             selected,
@@ -2299,10 +2493,13 @@ fn finish_dual_retire(
     gauge: Option<&AtomicU64>,
     what: &str,
 ) -> Result<Option<(u32, u32, u32, u32)>> {
-    const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
-
-    let deadline = std::time::Instant::now() + DRAIN_BOUND;
     loop {
+        if crate::process::control::host::epoch_shutting_down() {
+            lock(cache).cancel_dual_retire();
+            return Err(Error::State(
+                "epoch cancelled while draining dual-arena retire",
+            ));
+        }
         let (pending, extent, target_bytes, wait_ro, _) = {
             let mut guard = lock(cache);
             match guard.take_dual_retire_drain() {
@@ -2319,16 +2516,15 @@ fn finish_dual_retire(
                 return Err(error.into());
             }
         }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let lease_wait = if wait_ro {
-            extent.wait_ro_returned(target_bytes, remaining)
+            extent.wait_ro_returned(target_bytes)
         } else {
-            extent.wait_returned(target_bytes, remaining)
+            extent.wait_returned(target_bytes)
         };
         if let Err(error) = lease_wait {
             lock(cache).cancel_dual_retire();
             return Err(Error::Invalid(format!(
-                "timed out waiting for in-flight launches to drain before {what}: {error}"
+                "in-flight launch drain aborted before {what}: {error}"
             )));
         }
         let drained = {
@@ -2343,12 +2539,6 @@ fn finish_dual_retire(
         };
         if drained {
             break;
-        }
-        if std::time::Instant::now() >= deadline {
-            lock(cache).cancel_dual_retire();
-            return Err(Error::Invalid(format!(
-                "timed out waiting for in-flight launches to drain before {what}"
-            )));
         }
     }
 

@@ -14,6 +14,10 @@ use crate::storage::allocation::Storage;
 /// Planned out-of-lock dual-arena `MapFree` transition: `(storage, target, requested, output)`.
 pub(crate) type DualRetirePlan = (Arc<Storage>, Subregion, usize, DualPoolOutput);
 
+/// Planned out-of-lock dual-arena exact-handle unpark transition:
+/// `(storage, target, parked_indices, output)`.
+pub(crate) type DualUnparkPlan = (Arc<Storage>, Subregion, Vec<usize>, DualPoolOutput);
+
 /// Event-driven drain snapshot for an active dual-arena retire:
 /// `(pending_events, extent, target_bytes, wait_ro, needs_publish)`.
 pub(crate) type DualRetireDrain = (Vec<Event<Pending>>, Extent, u64, bool, bool);
@@ -86,6 +90,25 @@ impl KvStorage {
     /// multi-phase VMM transition so concurrent growth, reclaim, and switches serialize cleanly.
     pub(crate) fn vmm_gate(&self) -> Arc<std::sync::Mutex<()>> {
         self.arena.vmm_gate()
+    }
+
+    /// Phase 1 (under brief lock): prepares exact-handle unpark rollback of `count` just-parked
+    /// tail segments back into `subregion` for out-of-lock `Storage::apply_dual_pool_output`.
+    pub(crate) fn prepare_unpark(
+        &mut self,
+        subregion: Subregion,
+        count: u32,
+    ) -> Result<Option<DualUnparkPlan>> {
+        self.arena.prepare_unpark(subregion, count)
+    }
+
+    /// Phase 2 (under brief lock): commits a completed exact-handle unpark into `DualPool`.
+    pub(crate) fn commit_unpark(
+        &mut self,
+        target: Subregion,
+        parked_indices: &[usize],
+    ) -> Result<u32> {
+        self.arena.commit_unpark(target, parked_indices)
     }
 
     /// Atomically transfers ownership of all peer-owned handles mapped inside `region`'s
@@ -167,19 +190,17 @@ impl KvStorage {
 
     /// Blocking event-driven drain helper for direct single-threaded GPU unit tests.
     #[cfg(test)]
-    pub(crate) fn wait_dual_retire_drained(&mut self, bound: std::time::Duration) -> Result<()> {
-        let deadline = std::time::Instant::now() + bound;
+    pub(crate) fn wait_dual_retire_drained(&mut self) -> Result<()> {
         loop {
             let (pending, extent, target_bytes, wait_ro, _needs_publish) =
                 self.take_dual_retire_drain()?;
             for event in pending {
                 event.wait()?;
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if wait_ro {
-                extent.wait_ro_returned(target_bytes, remaining)?;
+                extent.wait_ro_returned(target_bytes)?;
             } else {
-                extent.wait_returned(target_bytes, remaining)?;
+                extent.wait_returned(target_bytes)?;
             }
             if self.observe_dual_retire_drained()? {
                 return Ok(());
@@ -396,46 +417,100 @@ impl KvStorage {
     }
 
     /// Records the segments restored by [`SplitRestore`] into [`DualPool`] (or single-arena
-    /// `released_from`).
+    /// `released_from`), returning an error without mutating core state on missing metadata or
+    /// [`DualPool`] refusal.
     pub(crate) fn commit_wake(
         &mut self,
         region: u8,
         held: u32,
         parked: Option<bool>,
         part_indices: Option<&[usize]>,
-    ) {
-        if let Some(subregion) = self.arena_subregion(region) {
-            self.arena
-                .commit_restore_subregion(subregion, held, parked, part_indices);
-        }
-    }
-
-    /// Marks the segments of `region` from `first` on as given back (requiring `region` to already
-    /// be bounded in the scheduler down to `bounded_mapped` mapped segments), returning the work
-    /// that gives them back. Any in-flight GPU publishes and fill/state-restore work are detached
-    /// non-blockingly and awaited by [`SplitRelease::run`] outside `KvStorage`'s mutex.
-    pub(crate) fn detach_release(
-        &mut self,
-        region: u8,
-        first: u32,
-        bounded_mapped: u32,
-    ) -> Result<Option<SplitRelease>> {
+    ) -> Result<()> {
         let subregion = self
             .arena_subregion(region)
             .ok_or_else(|| Error::Invalid(format!("region {region} is not the arena's")))?;
-        let Some(mut release) =
-            self.arena
-                .detach_release_subregion(subregion, first, bounded_mapped)?
-        else {
-            return Ok(None);
+        self.arena
+            .commit_restore_subregion(subregion, held, parked, part_indices)
+    }
+
+    /// Atomically pre-checks all `regions` read-only and prepares one RAII-guarded
+    /// [`SplitRelease`] (shrinking live extents and detaching in-flight GPU work without yet
+    /// committing `DualPoolInput::Detach`).
+    ///
+    /// Dropping the returned [`SplitRelease`] before [`SplitRelease::run`] commits automatically
+    /// rolls back the shrunk extents cleanly.
+    pub(crate) fn prepare_releases(
+        cache: &Arc<std::sync::Mutex<Self>>,
+        regions: &[u8],
+        first: u32,
+        bounded_mapped: u32,
+    ) -> Result<Option<SplitRelease>> {
+        let mut release = {
+            let mut guard = service::lock(cache);
+            let mut subregions = Vec::with_capacity(regions.len());
+            for &region in regions {
+                let subregion = guard
+                    .arena_subregion(region)
+                    .ok_or_else(|| Error::Invalid(format!("region {region} is not the arena's")))?;
+                subregions.push(subregion);
+            }
+            let Some(mut release) =
+                guard
+                    .arena
+                    .prepare_release_subregions(&subregions, first, bounded_mapped)?
+            else {
+                return Ok(None);
+            };
+            let pending: Vec<Event<Pending>> = guard.in_flight_work.drain(..).collect();
+            release.with_pending_work(pending);
+            release
         };
-        let pending: Vec<Event<Pending>> = self.in_flight_work.drain(..).collect();
-        release.with_pending_work(pending);
+        // Attach rollback AFTER dropping the `Mutex<KvStorage>` guard so dropping `SplitRelease`
+        // can never re-enter the same mutex.
+        release.attach_rollback(cache);
         Ok(Some(release))
     }
 
-    /// Reconciles the segments given back with what the storage maps after a failed release.
+    pub(super) fn in_flight_work_empty(&self) -> bool {
+        self.in_flight_work.is_empty()
+    }
+
+    pub(super) fn preview_prepared_release(
+        &self,
+        planned: &[super::arena::PlannedSubregionRelease],
+    ) -> Result<Vec<super::arena::CommittedSubregionRelease>> {
+        let publish_drained = self.in_flight_work.is_empty();
+        self.arena
+            .preview_prepared_release_subregions(planned, publish_drained)
+    }
+
+    pub(super) fn begin_subregion_release_commit(
+        &mut self,
+        entry: &super::arena::PlannedSubregionRelease,
+        publish_drained: bool,
+    ) -> Result<()> {
+        self.arena
+            .begin_subregion_release_commit(entry, publish_drained)
+    }
+
+    pub(super) fn commit_single_prepared_release(
+        &mut self,
+        entry: &super::arena::PlannedSubregionRelease,
+        publish_drained: bool,
+    ) -> Result<()> {
+        self.arena
+            .commit_single_prepared_release(entry, publish_drained)
+    }
+
     pub(crate) fn reconcile_released(&mut self) -> Result<()> {
         self.arena.reconcile_released()
+    }
+
+    pub(super) fn cancel_prepared_release(&mut self) {
+        self.arena.cancel_prepared_release();
+    }
+
+    pub(super) fn finish_release_vmm(&mut self) {
+        self.arena.finish_release_vmm();
     }
 }

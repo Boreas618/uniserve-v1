@@ -6,10 +6,10 @@ use super::{Arena, ArenaProtection, Extent};
 
 /// A give-back waits for the launches whose lease reaches its units, and only for those: a
 /// launch issued after the extent shrank leases no unit given back. A lease returned on
-/// another thread ends the wait.
+/// another thread ends the wait, and an epoch `CancelSignal` aborts the wait immediately without
+/// any hardcoded timeout.
 #[test]
 fn a_give_back_waits_for_the_launches_that_lease_its_units() {
-    let short = Duration::from_millis(20);
     let extent = Extent::new(64, None);
     let before = extent.lease().unwrap();
 
@@ -17,23 +17,54 @@ fn a_give_back_waits_for_the_launches_that_lease_its_units() {
     // them, one issued after does not.
     extent.set(48);
     let after = extent.lease().unwrap();
-    assert!(extent.wait_returned(48, short).is_err());
 
-    let ready = Arc::new(Barrier::new(2));
-    let ready_bg = Arc::clone(&ready);
-    let returned = std::thread::spawn(move || {
-        ready_bg.wait();
-        drop(before);
+    // While `before` is live, `wait_returned(48)` blocks until `before` drops.
+    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    let extent_bg = extent.clone();
+    let waiter = std::thread::spawn(move || {
+        let _ = done_tx.send(extent_bg.wait_returned(48));
     });
-    ready.wait();
-    extent.wait_returned(48, Duration::from_secs(10)).unwrap();
-    returned.join().unwrap();
+    assert!(matches!(
+        done_rx.recv_timeout(Duration::from_millis(20)),
+        Err(crossbeam_channel::RecvTimeoutError::Timeout)
+    ));
+    drop(before);
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("wait_returned must wake when pre-shrink lease drops")
+        .unwrap();
+    waiter.join().unwrap();
 
-    // The later launch's lease ends at the extent: it holds no unit past it.
-    extent.wait_returned(48, short).unwrap();
-    assert!(extent.wait_returned(40, short).is_err());
+    // The later launch's lease ends at the extent (48): it holds no unit past 48.
+    extent.wait_returned(48).unwrap();
+
+    // While `after` (end = 48) is live, waiting from 40 aborts immediately on epoch cancellation.
+    let cancel = std::sync::Arc::new(crate::process::control::host::CancelSignal::default());
+    let mut ctx = crate::process::control::host::EpochContext::default();
+    ctx.cancel = Some(std::sync::Arc::clone(&cancel));
+    let cancel_ctx = ctx.clone();
+    let extent_cancel = extent.clone();
+    let (cancel_tx, cancel_rx) = crossbeam_channel::bounded(1);
+    let cancel_waiter = std::thread::spawn(move || {
+        let _guard = cancel_ctx.enter();
+        let _ = cancel_tx.send(extent_cancel.wait_returned(40));
+    });
+    assert!(matches!(
+        cancel_rx.recv_timeout(Duration::from_millis(20)),
+        Err(crossbeam_channel::RecvTimeoutError::Timeout)
+    ));
+    cancel.trigger();
+    let cancelled = cancel_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("wait_returned must wake immediately on epoch cancellation");
+    assert!(
+        cancelled.is_err(),
+        "cancelled wait_returned must return Err"
+    );
+    cancel_waiter.join().unwrap();
+
     drop(after);
-    extent.wait_returned(0, short).unwrap();
+    extent.wait_returned(0).unwrap();
 }
 
 /// `Arena::classify_range` (the exact bounds check behind `Arena::range`) admits ranges wholly
@@ -97,23 +128,60 @@ fn arena_classify_range_enforces_single_and_dual_bounds() {
     assert_eq!(dual.classify_range(u64::MAX, 1), None, "overflowing span");
 }
 
-/// `Extent::wait_ro_returned` drains only launches issued before `ImmutableArena` shrank.
+/// `Extent::wait_ro_returned` drains only launches issued before `ImmutableArena` shrank and wakes
+/// immediately on epoch cancellation when a pre-shrink launch still holds the tail.
 #[test]
 fn ro_extent_drains_only_pre_shrink_launches() {
-    let short = Duration::from_millis(20);
     let extent = Extent::new(128, None);
     extent.set_ro(64);
     let before = extent.lease().unwrap();
 
     extent.set_ro(48);
     let after = extent.lease().unwrap();
-    assert!(extent.wait_ro_returned(48, short).is_err());
 
+    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    let extent_bg = extent.clone();
+    let waiter = std::thread::spawn(move || {
+        let _ = done_tx.send(extent_bg.wait_ro_returned(48));
+    });
+    assert!(matches!(
+        done_rx.recv_timeout(Duration::from_millis(20)),
+        Err(crossbeam_channel::RecvTimeoutError::Timeout)
+    ));
     drop(before);
-    extent.wait_ro_returned(48, short).unwrap();
-    assert!(extent.wait_ro_returned(32, short).is_err());
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("wait_ro_returned must wake when pre-shrink lease drops")
+        .unwrap();
+    waiter.join().unwrap();
+
+    extent.wait_ro_returned(48).unwrap();
+
+    let cancel = std::sync::Arc::new(crate::process::control::host::CancelSignal::default());
+    let mut ctx = crate::process::control::host::EpochContext::default();
+    ctx.cancel = Some(std::sync::Arc::clone(&cancel));
+    let cancel_ctx = ctx.clone();
+    let extent_cancel = extent.clone();
+    let (cancel_tx, cancel_rx) = crossbeam_channel::bounded(1);
+    let cancel_waiter = std::thread::spawn(move || {
+        let _guard = cancel_ctx.enter();
+        let _ = cancel_tx.send(extent_cancel.wait_ro_returned(32));
+    });
+    assert!(matches!(
+        cancel_rx.recv_timeout(Duration::from_millis(20)),
+        Err(crossbeam_channel::RecvTimeoutError::Timeout)
+    ));
+    cancel.trigger();
+    assert!(
+        cancel_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wait_ro_returned must wake immediately on epoch cancellation")
+            .is_err()
+    );
+    cancel_waiter.join().unwrap();
+
     drop(after);
-    extent.wait_ro_returned(0, short).unwrap();
+    extent.wait_ro_returned(0).unwrap();
 }
 
 /// Regression test for `#711` (`RoToRw` -> `rw_held > rw_owned`) and `#726` (`RwToRo` ->
@@ -135,7 +203,7 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
             mut_va_start: 1024,
             meta: HashMap::new(),
             next_handle_id: 1,
-            rw_warm_segments: super::split::balanced_dual_rw(capacity as u32),
+            rw_warm_segments: super::split::max_dual_rw_segments(capacity as u32),
             rw_demand_segments: 0,
             pre_detach: None,
         };
@@ -358,6 +426,7 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
 
     // Raising `rw_demand_segments` past the 1-segment writable floor funds `rw` table segments
     // directly up to `capacity - ro_owned == 6` while conserving `ro + rw == 8`.
+    shell.rw_warm_segments = 1;
     shell.rw_demand_segments = 5;
     let rw_table = shell.table_segments_for(Subregion::Mutable, &all_ro, 2);
     let ro_table = shell.table_segments_for(Subregion::Immutable, &all_ro, 2);
@@ -433,173 +502,6 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
     assert_eq!(after_grows, vec![0, 1, 2, 3, 4, 5, 6, 7]);
 }
 
-/// Partial `SplitRelease::run` failures at Step 0 (before parked release), Step 1 (after
-/// parked release), and Step 2/3 (after parking borrowed peer tail + partial chunk unmap)
-/// reconcile `DualShell` without losing `free_slots`, `part_index`, or `runs_rw` even after
-/// `RoToRw` migrations.
-#[test]
-fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failures() {
-    use std::collections::HashMap;
-
-    use crate::storage::exclusive::{CachePlaneRun, CacheSegment};
-    use hlse_core::Machine;
-    use hlse_core::dual_pool::{
-        DualPool, DualPoolInput, DualPoolOutput, MigrateDir, RetireKind, Subregion,
-    };
-
-    let all_ro: Vec<CacheSegment> = (0..6)
-        .map(|ordinal| CacheSegment {
-            epoch: 1,
-            ordinal,
-            units: 32,
-        })
-        .collect();
-    let make_run = |id: u8| CachePlaneRun {
-        field: "arena".to_owned(),
-        key: storage::Key([id; 32]),
-        gpu: [id; 16],
-        first: 0,
-        count: 32,
-        offset: 0,
-        bytes: 32 * 65536,
-    };
-
-    // Build a shell with:
-    // - 3 Immutable handles in `ro_slots` (part_index 0..3, runs 10..13)
-    // - 2 Mutable handles in `rw_slots` (part_index 7..9, runs 20..22)
-    // - 1 Immutable handle migrated `RoToRw` onto the tail of `rw_slots` (borrowed peer tail!)
-    // - 1 Mutable handle parked in `free_slots` (part_index 11, run 30)
-    let build_pre_detach = || {
-        let mut shell = DualShell {
-            pool: DualPool::new(6),
-            mut_va_start: 1 << 30,
-            meta: HashMap::new(),
-            next_handle_id: 1,
-            rw_warm_segments: super::split::balanced_dual_rw(6),
-            rw_demand_segments: 0,
-            pre_detach: None,
-        };
-        let rw_start = shell.pool.rw_start_index();
-        for (i, &seg) in all_ro.iter().take(4).enumerate() {
-            let h = shell.alloc_handle(Subregion::Immutable, seg, i, Some(make_run(10 + i as u8)));
-            shell.pool.take(DualPoolInput::SeedMapped {
-                subregion: Subregion::Immutable,
-                handle: h,
-            });
-            let _ = shell.pool.next();
-        }
-        let rw_seg = CacheSegment {
-            epoch: 2,
-            ordinal: 0,
-            units: 32,
-        };
-        let h = shell.alloc_handle(Subregion::Mutable, rw_seg, rw_start, Some(make_run(20)));
-        shell.pool.take(DualPoolInput::SeedMapped {
-            subregion: Subregion::Mutable,
-            handle: h,
-        });
-        let _ = shell.pool.next();
-        // Add one parked Mutable handle at part_index = rw_start + 3.
-        let parked_seg = CacheSegment {
-            epoch: 2,
-            ordinal: 3,
-            units: 32,
-        };
-        let h_parked = shell.alloc_handle(
-            Subregion::Mutable,
-            parked_seg,
-            rw_start + 3,
-            Some(make_run(30)),
-        );
-        shell.pool.take(DualPoolInput::AllocateParked {
-            handle: h_parked,
-            front: false,
-        });
-        let _ = shell.pool.next();
-
-        // Migrate 1 Immutable handle RoToRw so `rw_slots` ends with a borrowed Immutable tail!
-        shell.pool.take(DualPoolInput::BeginRetire {
-            kind: RetireKind::Migrate(MigrateDir::RoToRw),
-            count: 1,
-        });
-        let _ = shell.pool.next();
-        shell.pool.take(DualPoolInput::ObserveLeaseDrain);
-        let _ = shell.pool.next();
-        shell.pool.take(DualPoolInput::ObservePublishDrain);
-        let _ = shell.pool.next();
-        shell.pool.take(DualPoolInput::CompleteRetire);
-        let _ = shell.pool.next();
-
-        // Detach Mutable down to 0 owned: Step 1 releases parked Mutable, Step 2 parks
-        // borrowed Immutable tail from `rw_slots`, Step 3 unmaps Mutable slot 0.
-        let pre_pool = shell.pool.clone();
-        let pre_ro = pre_pool.ro_slots().to_vec();
-        let pre_rw = pre_pool.rw_slots().to_vec();
-        let pre_free = pre_pool.free_slots().to_vec();
-        let pre_meta = shell.meta.clone();
-        shell.pool.take(DualPoolInput::Detach {
-            subregion: Subregion::Mutable,
-            keep_owned: 0,
-            bounded_mapped: 0,
-            lease_drained: true,
-            publish_drained: true,
-        });
-        let (release_parked_indices, park_tail_count) = match shell.pool.next() {
-            Some(DualPoolOutput::Detached {
-                release_parked_indices,
-                park_tail_count,
-                ..
-            }) => (release_parked_indices, park_tail_count),
-            other => panic!("expected Detached, got {other:?}"),
-        };
-        assert_eq!(release_parked_indices.len(), 1);
-        assert_eq!(park_tail_count, 1);
-        shell.pre_detach = Some((pre_pool, pre_meta));
-        (shell, pre_ro, pre_rw, pre_free)
-    };
-
-    // Case 1: failure BEFORE Step 1 (e.g. `wait_returned` timeout): all 3 ro, 2 rw, 1 free intact.
-    let (mut shell, pre_ro, pre_rw, pre_free) = build_pre_detach();
-    shell.reconcile_from_observed(3, 2, 1);
-    assert_eq!(shell.pool.ro_slots(), pre_ro.as_slice());
-    assert_eq!(shell.pool.rw_slots(), pre_rw.as_slice());
-    assert_eq!(shell.pool.free_slots(), pre_free.as_slice());
-    assert_eq!(
-        shell.runs_for(Subregion::Mutable).len(),
-        2,
-        "runs_rw must be preserved intact"
-    );
-
-    // Case 2: failure AFTER Step 1 (parked Mutable released, Step 2 park_tail not yet run).
-    let (mut shell, pre_ro, pre_rw, _) = build_pre_detach();
-    shell.reconcile_from_observed(3, 2, 0);
-    assert_eq!(shell.pool.ro_slots(), pre_ro.as_slice());
-    assert_eq!(shell.pool.rw_slots(), pre_rw.as_slice());
-    assert!(shell.pool.free_slots().is_empty());
-
-    // Case 3: failure AFTER Step 2 (borrowed Immutable tail parked in `free_slots`, Step 3
-    // failed before unmapping Mutable slot 0).
-    let (mut shell, pre_ro, pre_rw, _) = build_pre_detach();
-    shell.reconcile_from_observed(3, 1, 1);
-    assert_eq!(shell.pool.ro_slots(), pre_ro.as_slice());
-    assert_eq!(shell.pool.rw_slots(), &pre_rw[..1]);
-    assert_eq!(shell.pool.free_slots().len(), 1);
-    assert_eq!(
-        shell.pool.free_slots()[0].owner,
-        Subregion::Immutable,
-        "borrowed Immutable handle must survive in free_slots with exact metadata"
-    );
-    assert_eq!(shell.meta[&shell.pool.free_slots()[0].handle_id].1, 3);
-    assert_eq!(
-        shell.meta[&shell.pool.rw_slots()[0].handle_id]
-            .2
-            .as_ref()
-            .unwrap()
-            .key,
-        make_run(20).key
-    );
-}
-
 /// Chunked VMM step pages advance `Extent::step_end` and `Arena::classify_range` strictly with the
 /// mapped leading prefix, rejecting accesses into unmapped trailing chunks until mapped.
 #[test]
@@ -661,16 +563,33 @@ fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
     // `Extent::step_end` to `step_start`, while preserving the VA span for transparent re-mapping.
     let zero_extent = Extent::new(0, None);
     let zero_lease = zero_extent.lease().unwrap();
+    let zero_cancel = std::sync::Arc::new(crate::process::control::host::CancelSignal::default());
+    let mut zero_ctx = crate::process::control::host::EpochContext::default();
+    zero_ctx.cancel = Some(std::sync::Arc::clone(&zero_cancel));
+    let zero_ctx_bg = zero_ctx.clone();
+    let zero_extent_bg = zero_extent.clone();
+    let (zero_tx, zero_rx) = crossbeam_channel::bounded(1);
+    let zero_waiter = std::thread::spawn(move || {
+        let _guard = zero_ctx_bg.enter();
+        let _ = zero_tx.send(zero_extent_bg.wait_all_returned());
+    });
     assert!(
-        zero_extent
-            .wait_all_returned(Duration::from_millis(5))
-            .is_err(),
+        matches!(
+            zero_rx.recv_timeout(Duration::from_millis(20)),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        ),
         "wait_all_returned must also track leases acquired at KV extent 0"
     );
+    zero_cancel.trigger();
+    assert!(
+        zero_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wait_all_returned must wake immediately on epoch cancellation")
+            .is_err()
+    );
+    zero_waiter.join().unwrap();
     drop(zero_lease);
-    zero_extent
-        .wait_all_returned(Duration::from_millis(5))
-        .unwrap();
+    zero_extent.wait_all_returned().unwrap();
 
     let active_lease = extent.lease().unwrap();
     let started = Arc::new(Barrier::new(2));
@@ -898,7 +817,7 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
         mut_va_start: 1 << 30,
         meta: HashMap::new(),
         next_handle_id: 1,
-        rw_warm_segments: super::split::balanced_dual_rw(6),
+        rw_warm_segments: super::split::max_dual_rw_segments(6),
         rw_demand_segments: 0,
         pre_detach: None,
     };
@@ -1027,7 +946,7 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
 }
 
 /// Regression for MNNVL `E02`/`E04`/`E06` 60s `split.rs:498` self-deadlock:
-/// `StepGrowHandle::release_all_within` MUST NOT hold `StepChunkState::gate` while awaiting
+/// `StepGrowHandle::release_all` MUST NOT hold `StepChunkState::gate` while awaiting
 /// `Extent::wait_all_returned`, must never transiently zero `step_end()` / `mapped_chunks()`
 /// while a live lease exists, yields concurrent off-hotpath `map_to` cleanly, and unmaps every
 /// mapped chunk once the lease drops.
@@ -1049,7 +968,7 @@ fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
     let handle = arena.step_grow_handle().expect("chunked step handle");
     let extent = arena.extent();
 
-    // Hold a live forward lease on `extent` so `release_all_within` must wait outside `gate`
+    // Hold a live forward lease on `extent` so `release_all` must wait outside `gate`
     // without ever transiently zeroing `extent.step_end()` or `handle.mapped_chunks()`.
     let lease = extent.lease().expect("live forward lease");
     let step_base = arena.step_va_start();
@@ -1076,17 +995,17 @@ fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
     let handle_bg = handle.clone();
     let releaser = std::thread::spawn(move || {
         started_bg.wait();
-        handle_bg.release_all_within(Duration::from_secs(5))
+        handle_bg.release_all()
     });
     started.wait();
 
-    // Wait deterministically until `release_all_within` has dropped `gate` and parked in
+    // Wait deterministically until `release_all` has dropped `gate` and parked in
     // `Extent::wait_all_returned` before testing concurrent off-hotpath `map_to`.
     let wait_enter = std::time::Instant::now();
     while !handle.is_waiting_for_leases() {
         assert!(
             wait_enter.elapsed() < Duration::from_secs(2),
-            "release_all_within never entered wait_all_returned"
+            "release_all never entered wait_all_returned"
         );
         std::hint::spin_loop();
     }
@@ -1132,7 +1051,7 @@ fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
 /// working sets and never starving `kv_ro` on small pools.
 #[test]
 fn dual_rw_working_segments_sizes_hybrid_and_transformer_without_50_percent_hoarding() {
-    use super::split::{balanced_dual_rw, dual_rw_working_segments};
+    use super::split::{dual_rw_working_segments, max_dual_rw_segments};
     use crate::storage::context::{ContextLayout, StateField};
     use crate::storage::pool::{CacheLayout, Stored};
     use tensor::DType;
@@ -1182,10 +1101,11 @@ fn dual_rw_working_segments_sizes_hybrid_and_transformer_without_50_percent_hoar
     assert_eq!(dual_rw_working_segments(&hybrid, 16, 2, SEG_256M, 508), 8);
     // 128 active slots: 29 segments (~7.78 GiB), still < 6% of a 533-segment GPU.
     assert_eq!(dual_rw_working_segments(&hybrid, 128, 2, SEG_256M, 533), 29);
-    // Small pool never starves `kv_ro`: clamped by `balanced_dual_rw(10) == 5`.
+    // Small pool reserves only segment 0 for `ImmutableArena`'s padding unit (`max_dual_rw_segments(10) == 9`),
+    // allowing demand to occupy up to 9 writable segments without an artificial 50% cap.
     assert_eq!(
         dual_rw_working_segments(&hybrid, 64, 2, SEG_256M, 10),
-        balanced_dual_rw(10)
+        max_dual_rw_segments(10)
     );
     assert_eq!(dual_rw_working_segments(&hybrid, 64, 2, SEG_256M, 1), 1);
     assert_eq!(dual_rw_working_segments(&hybrid, 64, 2, SEG_256M, 0), 0);
@@ -1257,4 +1177,421 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         defer_shared_prefix: None,
     };
     assert_eq!(dual_ro_create_cap(linear, 533, 525), 533);
+}
+
+/// Verifies `#2115` (`max_dual_rw_segments`): dual-arena RW capacity reserves only the 1 padding
+/// segment for `ImmutableArena` unit 0 instead of an artificial 50% split cap.
+#[test]
+fn max_dual_rw_segments_reserves_only_single_immutable_padding_segment() {
+    use super::split::max_dual_rw_segments;
+
+    assert_eq!(max_dual_rw_segments(0), 0);
+    assert_eq!(max_dual_rw_segments(1), 1);
+    assert_eq!(max_dual_rw_segments(2), 1);
+    assert_eq!(max_dual_rw_segments(10), 9);
+    assert_eq!(max_dual_rw_segments(533), 532);
+}
+
+/// Verifies uncommitted `SplitRelease::drop` triggers RAII `cancel_prepared_release` rollback on
+/// the owning `KvStorage`, and skips rollback once settled.
+#[test]
+fn split_release_uncommitted_drop_triggers_raii_rollback_once() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use proto::config::WriteProtection;
+    use tensor::DType;
+
+    use crate::storage::context::{ContextLayout, StateField};
+    use crate::storage::pool::{CacheLayout, KvCacheConfig, KvStorage, StepCounts};
+
+    let kv = ContextLayout::appended_planes(
+        "kv",
+        (0, 0),
+        2,
+        vec![
+            StateField {
+                name: "k".into(),
+                dtype: DType::BF16,
+                dims: vec![1, 16],
+            },
+            StateField {
+                name: "v".into(),
+                dtype: DType::BF16,
+                dims: vec![1, 16],
+            },
+        ],
+    );
+    let layout = Arc::new(CacheLayout::new(&[kv], 16, DType::BF16).expect("layout"));
+    let config = KvCacheConfig {
+        layout,
+        units: 4,
+        unit_bytes: super::super::layout::MAX_ALIGN,
+        slots: 2,
+        width: 4,
+        segments: None,
+        workspace_bytes: 1 << 20,
+        step: StepCounts { pages: 0 },
+        queue_depth: 1,
+        write_protection: WriteProtection::Off,
+    };
+    let cache = Arc::new(Mutex::new(KvStorage::meta(config).expect("meta cache")));
+
+    // Shrink the arena extent artificially to simulate an uncommitted prepared release, then drop
+    // `SplitRelease` without running it and confirm `cancel_prepared_release` restores the extent.
+    let full_bytes = service::lock(&cache).arena.extent().bytes();
+    assert!(full_bytes > 0);
+    service::lock(&cache).arena.extent().set(0);
+    assert_eq!(service::lock(&cache).arena.extent().bytes(), 0);
+    {
+        let mut rel = super::split::SplitRelease {
+            planned: Vec::new(),
+            pending_work: Mutex::new(Vec::new()),
+            rollback_cache: None,
+            settled: AtomicBool::new(false),
+        };
+        rel.attach_rollback(&cache);
+    }
+    assert_eq!(
+        service::lock(&cache).arena.extent().bytes(),
+        full_bytes,
+        "dropping an uncommitted SplitRelease must restore the live extent via RAII rollback"
+    );
+
+    // When `settled` is already true, Drop must NOT touch the extent.
+    service::lock(&cache).arena.extent().set(0);
+    {
+        let mut rel = super::split::SplitRelease {
+            planned: Vec::new(),
+            pending_work: Mutex::new(Vec::new()),
+            rollback_cache: None,
+            settled: AtomicBool::new(true),
+        };
+        rel.attach_rollback(&cache);
+    }
+    assert_eq!(
+        service::lock(&cache).arena.extent().bytes(),
+        0,
+        "dropping a settled SplitRelease must not roll back"
+    );
+}
+
+#[test]
+fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failures() {
+    use std::collections::HashMap;
+
+    use crate::storage::exclusive::{CachePlaneRun, CacheSegment};
+    use hlse_core::Machine;
+    use hlse_core::dual_pool::{
+        DualPool, DualPoolInput, DualPoolOutput, MigrateDir, RetireKind, Subregion,
+    };
+
+    let all_ro: Vec<CacheSegment> = (0..6)
+        .map(|ordinal| CacheSegment {
+            epoch: 1,
+            ordinal,
+            units: 32,
+        })
+        .collect();
+    let make_run = |id: u8| CachePlaneRun {
+        field: "arena".to_owned(),
+        key: storage::Key([id; 32]),
+        gpu: [id; 16],
+        first: 0,
+        count: 32,
+        offset: 0,
+        bytes: 32 * 65536,
+    };
+
+    // Build a shell with:
+    // - 3 Immutable handles in `ro_slots` (part_index 0..3, runs 10..13)
+    // - 1 Mutable handle in `rw_slots` (part_index 7, run 20)
+    // - 1 Immutable handle migrated `RoToRw` onto the tail of `rw_slots` (borrowed peer tail!)
+    // - 1 Mutable handle parked in `free_slots` (part_index 10, run 30)
+    let build_pre_detach = || {
+        let mut shell = DualShell {
+            pool: DualPool::new(6),
+            mut_va_start: 1 << 30,
+            meta: HashMap::new(),
+            next_handle_id: 1,
+            rw_warm_segments: super::split::max_dual_rw_segments(6),
+            rw_demand_segments: 0,
+            pre_detach: None,
+        };
+        let rw_start = shell.pool.rw_start_index();
+        for (i, &seg) in all_ro.iter().take(4).enumerate() {
+            let h = shell.alloc_handle(Subregion::Immutable, seg, i, Some(make_run(10 + i as u8)));
+            shell.pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Immutable,
+                handle: h,
+            });
+            let _ = shell.pool.next();
+        }
+        let rw_seg = CacheSegment {
+            epoch: 2,
+            ordinal: 0,
+            units: 32,
+        };
+        let h = shell.alloc_handle(Subregion::Mutable, rw_seg, rw_start, Some(make_run(20)));
+        shell.pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Mutable,
+            handle: h,
+        });
+        let _ = shell.pool.next();
+        let parked_seg = CacheSegment {
+            epoch: 2,
+            ordinal: 3,
+            units: 32,
+        };
+        let h_parked = shell.alloc_handle(
+            Subregion::Mutable,
+            parked_seg,
+            rw_start + 3,
+            Some(make_run(30)),
+        );
+        shell.pool.take(DualPoolInput::AllocateParked {
+            handle: h_parked,
+            front: false,
+        });
+        let _ = shell.pool.next();
+
+        // Migrate 1 Immutable handle RoToRw so `rw_slots` ends with a borrowed Immutable tail!
+        shell.pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Migrate(MigrateDir::RoToRw),
+            count: 1,
+        });
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::ObservePublishDrain);
+        let _ = shell.pool.next();
+        shell.pool.take(DualPoolInput::CompleteRetire);
+        let _ = shell.pool.next();
+
+        // Preview Detach(Mutable, keep_owned = 0) on `post_pool` while keeping live `shell.pool`
+        // uncommitted (matching the new preview-execute-commit order in `SplitRelease::run`).
+        let pre_pool = shell.pool.clone();
+        let pre_ro = pre_pool.ro_slots().to_vec();
+        let pre_rw = pre_pool.rw_slots().to_vec();
+        let pre_free = pre_pool.free_slots().to_vec();
+        let pre_meta = shell.meta.clone();
+        let mut post_pool = pre_pool.clone();
+        post_pool.take(DualPoolInput::Detach {
+            subregion: Subregion::Mutable,
+            keep_owned: 0,
+            bounded_mapped: 0,
+            lease_drained: true,
+            publish_drained: true,
+        });
+        let (release_parked_indices, park_tail_count) = match post_pool.next() {
+            Some(DualPoolOutput::Detached {
+                release_parked_indices,
+                park_tail_count,
+                ..
+            }) => (release_parked_indices, park_tail_count),
+            other => panic!("expected Detached, got {other:?}"),
+        };
+        assert_eq!(release_parked_indices.len(), 1);
+        assert_eq!(park_tail_count, 1);
+        shell.pre_detach = Some((pre_pool, post_pool, pre_meta));
+        (shell, pre_ro, pre_rw, pre_free)
+    };
+
+    // Case 1: failure BEFORE Step 1 (nothing unmapped or freed): all 3 ro, 2 rw, 1 free intact.
+    let (mut shell, pre_ro, pre_rw, pre_free) = build_pre_detach();
+    shell.reconcile_from_observed(3, 2, 1);
+    assert_eq!(shell.pool.ro_slots(), pre_ro.as_slice());
+    assert_eq!(shell.pool.rw_slots(), pre_rw.as_slice());
+    assert_eq!(shell.pool.free_slots(), pre_free.as_slice());
+    assert_eq!(
+        shell.runs_for(Subregion::Mutable).len(),
+        2,
+        "runs_rw must be preserved intact"
+    );
+
+    // Case 2: failure AFTER Step 1 (parked Mutable released, Step 2 park_tail not yet run).
+    let (mut shell, pre_ro, pre_rw, _) = build_pre_detach();
+    shell.reconcile_from_observed(3, 2, 0);
+    assert_eq!(shell.pool.ro_slots(), pre_ro.as_slice());
+    assert_eq!(shell.pool.rw_slots(), pre_rw.as_slice());
+    assert!(shell.pool.free_slots().is_empty());
+
+    // Case 3: failure AFTER Step 2 (borrowed Immutable tail parked in `free_slots`, Step 3
+    // failed before unmapping Mutable slot 0).
+    let (mut shell, pre_ro, pre_rw, _) = build_pre_detach();
+    shell.reconcile_from_observed(3, 1, 1);
+    assert_eq!(shell.pool.ro_slots(), pre_ro.as_slice());
+    assert_eq!(shell.pool.rw_slots(), &pre_rw[..1]);
+    assert_eq!(shell.pool.free_slots().len(), 1);
+    assert_eq!(
+        shell.pool.free_slots()[0].owner,
+        Subregion::Immutable,
+        "borrowed Immutable handle must survive in free_slots with exact metadata"
+    );
+    assert_eq!(shell.meta[&shell.pool.free_slots()[0].handle_id].1, 3);
+    assert_eq!(
+        shell.meta[&shell.pool.rw_slots()[0].handle_id]
+            .2
+            .as_ref()
+            .unwrap()
+            .key,
+        make_run(20).key
+    );
+}
+
+/// Verifies `#2212` P0-3 Mechanism B: `plan_unpark` + `commit_unpark` is the exact bit-for-bit
+/// inverse of `ParkRange` for both `Mutable` and `Immutable` under mixed ownership (`[M0, I1]`
+/// with `free_slots = [M2]` and multi-segment `count = 2`), restoring the exact just-parked
+/// handles rather than owner-first `MapFree` reselection.
+#[test]
+fn plan_unpark_restores_exact_borrowed_handles_bit_for_bit() {
+    use std::collections::HashMap;
+
+    use crate::storage::exclusive::CacheSegment;
+    use hlse_core::Machine;
+    use hlse_core::dual_pool::{
+        DualPool, DualPoolInput, DualPoolOutput, MigrateDir, RetireKind, Subregion,
+    };
+
+    let make_seg = |epoch: u64, ordinal: u32| CacheSegment {
+        epoch,
+        ordinal,
+        units: 16,
+    };
+
+    // Setup: ro_slots = [I0, I1], rw_slots = [M0, I2, I3] (2 borrowed Immutable handles on rw
+    // tail), free_slots = [M2] (1 Mutable handle already parked).
+    let mut shell = DualShell {
+        pool: DualPool::new(6),
+        mut_va_start: 1 << 30,
+        meta: HashMap::new(),
+        next_handle_id: 1,
+        rw_warm_segments: 5,
+        rw_demand_segments: 0,
+        pre_detach: None,
+    };
+    let rw_start = shell.pool.rw_start_index();
+    for i in 0..4 {
+        let h = shell.alloc_handle(Subregion::Immutable, make_seg(1, i as u32), i, None);
+        shell.pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Immutable,
+            handle: h,
+        });
+        let _ = shell.pool.next();
+    }
+    let m0 = shell.alloc_handle(Subregion::Mutable, make_seg(2, 0), rw_start, None);
+    shell.pool.take(DualPoolInput::SeedMapped {
+        subregion: Subregion::Mutable,
+        handle: m0,
+    });
+    let _ = shell.pool.next();
+    let m2 = shell.alloc_handle(Subregion::Mutable, make_seg(2, 2), rw_start + 2, None);
+    shell.pool.take(DualPoolInput::AllocateParked {
+        handle: m2,
+        front: false,
+    });
+    let _ = shell.pool.next();
+
+    // Migrate 2 Immutable handles onto rw tail so rw_slots = [M0, I3, I2] (borrowed).
+    shell.pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Migrate(MigrateDir::RoToRw),
+        count: 2,
+    });
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::ObservePublishDrain);
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::CompleteRetire);
+    let _ = shell.pool.next();
+
+    // 1. Mutable park(1) -> unpark(1) must restore exact borrowed tail handle (NOT M2).
+    let before_ro = shell.pool.ro_slots().to_vec();
+    let before_rw = shell.pool.rw_slots().to_vec();
+    let before_free = shell.pool.free_slots().to_vec();
+    let before_borrowed = shell.pool.borrowed_by_peer(Subregion::Immutable);
+    assert_eq!(before_borrowed, 2);
+
+    shell.pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Park(Subregion::Mutable),
+        count: 1,
+    });
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::CompleteRetire);
+    let _ = shell.pool.next();
+    assert_eq!(shell.pool.borrowed_by_peer(Subregion::Immutable), 1);
+
+    let (indices, output) = shell
+        .plan_unpark(Subregion::Mutable, 1)
+        .unwrap()
+        .expect("unpark plan");
+    assert_eq!(indices, vec![1], "just-parked Mutable tail sits at back");
+    assert!(matches!(
+        output,
+        DualPoolOutput::MapFree {
+            target: Subregion::Mutable,
+            count: 1,
+            ..
+        }
+    ));
+    assert_eq!(
+        shell.commit_unpark(Subregion::Mutable, &indices).unwrap(),
+        1
+    );
+    assert_eq!(shell.pool.ro_slots(), before_ro.as_slice());
+    assert_eq!(shell.pool.rw_slots(), before_rw.as_slice());
+    assert_eq!(shell.pool.free_slots(), before_free.as_slice());
+    assert_eq!(
+        shell.pool.borrowed_by_peer(Subregion::Immutable),
+        before_borrowed
+    );
+
+    // 2. Mutable park(2) -> unpark(2) restores both borrowed handles in exact original order.
+    shell.pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Park(Subregion::Mutable),
+        count: 2,
+    });
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::CompleteRetire);
+    let _ = shell.pool.next();
+    let (indices, _) = shell
+        .plan_unpark(Subregion::Mutable, 2)
+        .unwrap()
+        .expect("unpark 2 plan");
+    assert_eq!(indices, vec![2, 1]);
+    assert_eq!(
+        shell.commit_unpark(Subregion::Mutable, &indices).unwrap(),
+        2
+    );
+    assert_eq!(shell.pool.rw_slots(), before_rw.as_slice());
+    assert_eq!(shell.pool.free_slots(), before_free.as_slice());
+
+    // 3. Immutable park(2) -> unpark(2) restores both Immutable tail handles in exact order.
+    shell.pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Park(Subregion::Immutable),
+        count: 2,
+    });
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::ObservePublishDrain);
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::CompleteRetire);
+    let _ = shell.pool.next();
+    let (indices, _) = shell
+        .plan_unpark(Subregion::Immutable, 2)
+        .unwrap()
+        .expect("unpark ro 2 plan");
+    assert_eq!(indices, vec![0, 1]);
+    assert_eq!(
+        shell.commit_unpark(Subregion::Immutable, &indices).unwrap(),
+        2
+    );
+    assert_eq!(shell.pool.ro_slots(), before_ro.as_slice());
+    assert_eq!(shell.pool.rw_slots(), before_rw.as_slice());
+    assert_eq!(shell.pool.free_slots(), before_free.as_slice());
 }

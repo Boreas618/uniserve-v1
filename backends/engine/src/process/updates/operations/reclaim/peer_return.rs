@@ -10,8 +10,10 @@ use service::lock;
 
 use super::{ReclaimCandidate, ReleaseContext, gpu_reclaim_info, tail_plan, unshared_tail_start};
 use crate::process::topology::binding::WeightBinding;
-use crate::process::updates::epoch::{self, ask, stopped};
-use crate::scheduler::{Bounded, Message};
+use crate::process::updates::epoch::{
+    self, PeerReturnOptions, PeerReturnTarget, PeerTailReturn, TailWait, ask,
+};
+use crate::scheduler::Message;
 use crate::storage::pool::info::DualLayout;
 
 /// Refreshes the scheduler's dual-arena unmapped free-pool units after parking or detaching
@@ -72,7 +74,7 @@ pub(super) fn return_peer_borrowed_segments(
     if ctx.is_cancelled() {
         return Ok(PeerReturn::Cancelled);
     }
-    let Some(mut info) = ctx
+    let Some(info) = ctx
         .binding
         .dual_layout(&candidate.groups, candidate.number)?
     else {
@@ -82,229 +84,114 @@ pub(super) fn return_peer_borrowed_segments(
         return Ok(PeerReturn::Ready(Some(info)));
     }
 
-    let (peer_scheduler, peer_reserved, peer_part_bytes, peer_retained) = {
-        let (open, opened) = epoch::session(ctx.head)?;
-        let peer_sched =
-            epoch::scheduler_of(&open, &opened, info.peer_region).unwrap_or(candidate.scheduler);
-        let dual_mutable = epoch::dual_mutable_regions(&open);
-        let peer_idx = opened
-            .regions
-            .iter()
-            .position(|&(num, _)| num == info.peer_region);
-        let (peer_res, peer_part) = peer_idx
-            .and_then(|idx| open.regions.get(idx))
-            .map_or((0, candidate.part_bytes), |region| {
-                (region.reserved, region.part_bytes)
-            });
-        let peer_ret = peer_idx.map_or(!candidate.retained, |idx| !dual_mutable.contains(&idx));
-        (peer_sched, peer_res, peer_part.max(1), peer_ret)
-    };
-    let peer_inbox = ctx
-        .schedulers
-        .get(peer_scheduler)
-        .ok_or_else(|| stopped(peer_scheduler))?;
-    let target_peer_segs = info.peer_borrowed_floor.min(info.peer_mapped);
-    let park_count = info.peer_mapped.saturating_sub(target_peer_segs);
-    if park_count == 0 {
-        return Ok(PeerReturn::Ready(Some(info)));
-    }
-    let target_peer_units = target_peer_segs
-        .saturating_mul(info.seg_units)
-        .saturating_sub(peer_reserved);
-
-    if ctx.is_cancelled() {
-        return Ok(PeerReturn::Cancelled);
-    }
-
-    // Enforce `NoStarveWriteArena` BEFORE issuing `Message::Bound` on a writable peer (`kv_rw`):
-    // never cap writable `kv_rw` at or below its active `running_reach` while requests run, or
-    // active decode freezes with zero free slots and deadlocks the serial operations thread.
-    let peer_tail = ask(std::slice::from_ref(peer_inbox), |reply| {
-        Message::InspectTail(info.peer_region, target_peer_units, reply)
-    })?
-    .into_iter()
-    .next();
-    if ctx.is_cancelled() {
-        return Ok(PeerReturn::Cancelled);
-    }
-    if let Some(ref tail) = peer_tail {
-        let peer_running_reach_bytes =
-            u64::from(tail.running_reach).saturating_mul(peer_part_bytes);
-        let target_peer_bytes = u64::from(target_peer_units).saturating_mul(peer_part_bytes);
-        if !hlse_core::buffer_pool::allows_switch_reclaim_bound(
-            peer_retained,
-            false,
-            peer_running_reach_bytes,
-            target_peer_bytes,
-        ) {
-            // `NoStarveWriteArena` forbids bounding writable `kv_rw` below live `running_reach`.
-            // When reclaiming segmented `Immutable` (`kv_ro`) under `ExpandSingleSession`,
-            // withdraw the already-unmapped tail past `info.mapped` from
-            // `BufferPool::segments[kv_ro]` and atomically transfer ownership of the borrowed
-            // handles to `Mutable` (`DualPoolInput::Rehome`), driving `peer_borrowed -> 0` so
-            // `kv_ro` reclaims its unpinned cache without touching active `kv_rw` mappings.
-            if !candidate.unsegmented
-                && let Some((from, updated)) = epoch::try_rehome_unmapped_ro_tail(
-                    ctx.head,
-                    ctx.binding,
-                    ctx.schedulers.get(candidate.scheduler),
-                    &candidate.name,
-                    (candidate.index, candidate.number, candidate.reserved),
-                    &candidate.groups,
-                    &info,
-                )?
-            {
-                // Keep `candidate.table` aligned with Storage Server's withdrawn table so
-                // subsequent `tail_plan` and `release_region_tail` steps target the remaining
-                // `Immutable`-owned segments rather than the rehomed tail.
-                candidate.table.truncate(from);
-                info = updated;
-                if info.peer_borrowed == 0 {
-                    tracing::info!(
-                        gpu = %platform::DeviceUuid(ctx.gpu),
-                        region = candidate.number,
-                        peer_region = info.peer_region,
-                        running_reach = tail.running_reach,
-                        "rehomed live borrowed Immutable handles to Mutable instead of starving kv_rw"
-                    );
-                    return Ok(PeerReturn::Ready(Some(info)));
-                }
-            }
-            tracing::info!(
-                gpu = %platform::DeviceUuid(ctx.gpu),
-                region = candidate.number,
-                peer_region = info.peer_region,
-                peer_borrowed = info.peer_borrowed,
-                peer_borrowed_floor = target_peer_segs,
-                running_reach = tail.running_reach,
-                target_peer_units,
-                "deferring peer-borrowed return without bounding writable workspace below running_reach"
-            );
-            return Ok(PeerReturn::HeldWritable);
-        }
-    }
-
     let wait_started = Instant::now();
-    let outcome = ctx.ask_bound(
-        peer_inbox,
-        peer_scheduler,
-        info.peer_region,
-        target_peer_units,
-        deadline,
-    )?;
-    if ctx.is_cancelled() {
-        return Ok(PeerReturn::Cancelled);
-    }
-    let wait_ms = wait_started.elapsed().as_secs_f64() * 1e3;
-    let held_status = if peer_retained {
-        PeerReturn::Held
-    } else {
-        PeerReturn::HeldWritable
+    let is_cancelled = || ctx.is_cancelled();
+    let ask_bound = |peer_inbox: &Sender<Message>,
+                     peer_scheduler: usize,
+                     peer_region: u8,
+                     target_units: u32,
+                     bound_deadline: Option<Instant>,
+                     _yields: bool| {
+        ctx.ask_bound(
+            peer_inbox,
+            peer_scheduler,
+            peer_region,
+            target_units,
+            bound_deadline,
+        )
     };
+    let target = PeerReturnTarget {
+        index: candidate.index,
+        region: candidate.number,
+        reserved: candidate.reserved,
+        unsegmented: candidate.unsegmented,
+        name: &candidate.name,
+        scheduler: candidate.scheduler,
+        part_bytes: candidate.part_bytes,
+        groups: &candidate.groups,
+        info,
+    };
+    let options = PeerReturnOptions {
+        protect_writable: true,
+        restore_writable_headroom: true,
+        allow_partial_park: true,
+        is_cancelled: &is_cancelled,
+        wait: TailWait::Bound {
+            deadline,
+            yields: false,
+            demote: false,
+            ask_bound: &ask_bound,
+        },
+    };
+    let outcome =
+        epoch::return_peer_borrowed_tail(ctx.schedulers, ctx.head, ctx.binding, &target, options)?;
+    let wait_ms = wait_started.elapsed().as_secs_f64() * 1e3;
 
     match outcome {
-        Some(Bounded::Reached(_)) | None => {
-            ctx.binding
-                .park_dual_segments(&candidate.groups, info.peer_region, park_count)?;
-            let mut updated = ctx
-                .binding
-                .dual_layout(&candidate.groups, candidate.number)?;
-            let mut restored_peer_owned = 0_u32;
-            // If writable `kv_rw` had its own handles stacked above buried `kv_ro` handles,
-            // immediately re-map those `kv_rw`-owned handles back via owner-first `map_free` so
-            // decode keeps full writable headroom while returned `kv_ro` handles stay parked.
-            if !peer_retained
-                && let Some(u) = updated
-                && u.peer_borrowed == 0
-            {
-                let extra_peer_owned = park_count.saturating_sub(info.peer_borrowed);
-                let restore_segs = extra_peer_owned.min(u.peer_parked_owned);
-                if restore_segs > 0
-                    && let Some((new_ro, new_rw, _, _)) = ctx.binding.map_free_segments(
-                        &candidate.groups,
-                        info.peer_region,
-                        restore_segs,
-                    )?
-                {
-                    restored_peer_owned = restore_segs;
-                    ctx.binding.place_peers(ctx.head, Some(&candidate.groups))?;
-                    let restored_units = (if candidate.unsegmented {
-                        new_ro
-                    } else {
-                        new_rw
-                    })
-                    .saturating_sub(peer_reserved);
-                    let _ = ask(std::slice::from_ref(peer_inbox), |reply| {
-                        Message::Resize(info.peer_region, restored_units, reply)
-                    })?;
-                    updated = ctx
-                        .binding
-                        .dual_layout(&candidate.groups, candidate.number)?;
+        PeerTailReturn::Ready {
+            layout,
+            peer_scheduler,
+            parked,
+            restored_peer_owned,
+        } => {
+            if parked > 0 {
+                if let Some(peer_inbox) = ctx.schedulers.get(peer_scheduler) {
+                    sync_dual_pool_capacity(ctx.binding, peer_inbox, candidate, info.peer_region)?;
                 }
+                tracing::info!(
+                    gpu = %platform::DeviceUuid(ctx.gpu),
+                    region = candidate.number,
+                    peer_region = info.peer_region,
+                    parked,
+                    peer_borrowed = info.peer_borrowed,
+                    restored_peer_owned,
+                    wait_ms,
+                    "parked peer-borrowed dual-arena handles before switch reclaim detach"
+                );
             }
-            if restored_peer_owned == 0 {
-                ctx.binding.place_peers(ctx.head, Some(&candidate.groups))?;
-            }
-            sync_dual_pool_capacity(ctx.binding, peer_inbox, candidate, info.peer_region)?;
+            Ok(PeerReturn::Ready(Some(layout)))
+        }
+        PeerTailReturn::Rehomed { from, layout } => {
+            // Keep `candidate.table` aligned with Storage Server's withdrawn table so subsequent
+            // `tail_plan` and `release_region_tail` steps target the remaining `Immutable`-owned
+            // segments rather than the rehomed tail.
+            candidate.table.truncate(from);
             tracing::info!(
                 gpu = %platform::DeviceUuid(ctx.gpu),
                 region = candidate.number,
                 peer_region = info.peer_region,
-                parked = park_count,
-                peer_borrowed = info.peer_borrowed,
-                restored_peer_owned,
-                wait_ms,
-                "parked peer-borrowed dual-arena handles before switch reclaim detach"
+                from,
+                "rehomed live borrowed Immutable handles to Mutable instead of starving kv_rw"
             );
-            if updated.is_some_and(|u| u.peer_borrowed > 0) {
-                Ok(held_status)
-            } else {
-                Ok(PeerReturn::Ready(updated))
-            }
+            Ok(PeerReturn::Ready(Some(layout)))
         }
-        Some(Bounded::Held { units, reach, .. }) => {
-            // Park any already-drained tail above `reach` when the peer is retained (`kv_ro`) or
-            // when `keep_segs <= target_peer_segs` can actually finish clearing `peer_borrowed`.
-            // Never shrink writable `kv_rw` down to `reach` with zero free headroom if borrowed
-            // handles still sit pinned below `reach`.
-            let keep_segs = peer_reserved
-                .saturating_add(reach)
-                .div_ceil(info.seg_units)
-                .max(target_peer_segs);
-            if keep_segs < info.peer_mapped && (peer_retained || keep_segs <= target_peer_segs) {
-                let partial_kept = keep_segs
-                    .saturating_mul(info.seg_units)
-                    .saturating_sub(peer_reserved);
-                let actual_units = if units > partial_kept {
-                    ask(std::slice::from_ref(peer_inbox), |reply| {
-                        Message::Resize(info.peer_region, partial_kept, reply)
-                    })?
-                    .into_iter()
-                    .next()
-                    .unwrap_or(units)
-                } else {
-                    units
-                };
-                let actual_segs = peer_reserved
-                    .saturating_add(actual_units.max(partial_kept))
-                    .div_ceil(info.seg_units)
-                    .max(target_peer_segs);
-                let parkable = info.peer_mapped.saturating_sub(actual_segs).min(park_count);
-                if parkable > 0 && !ctx.is_cancelled() {
-                    ctx.binding.park_dual_segments(
-                        &candidate.groups,
-                        info.peer_region,
-                        parkable,
-                    )?;
-                    ctx.binding.place_peers(ctx.head, Some(&candidate.groups))?;
-                    sync_dual_pool_capacity(ctx.binding, peer_inbox, candidate, info.peer_region)?;
-                    let updated = ctx
-                        .binding
-                        .dual_layout(&candidate.groups, candidate.number)?;
-                    if updated.is_none_or(|u| u.peer_borrowed == 0) {
-                        return Ok(PeerReturn::Ready(updated));
-                    }
-                }
+        PeerTailReturn::HeldWritable {
+            running_reach,
+            target_units,
+        } => {
+            tracing::info!(
+                gpu = %platform::DeviceUuid(ctx.gpu),
+                region = candidate.number,
+                peer_region = info.peer_region,
+                peer_borrowed = info.peer_borrowed,
+                peer_borrowed_floor = info.peer_borrowed_floor.min(info.peer_mapped),
+                running_reach,
+                target_peer_units = target_units,
+                "deferring peer-borrowed return without bounding writable workspace below running_reach"
+            );
+            Ok(PeerReturn::HeldWritable)
+        }
+        PeerTailReturn::Held {
+            peer_scheduler,
+            peer_retained,
+            parked,
+            reach,
+            ..
+        } => {
+            if parked > 0
+                && let Some(peer_inbox) = ctx.schedulers.get(peer_scheduler)
+            {
+                sync_dual_pool_capacity(ctx.binding, peer_inbox, candidate, info.peer_region)?;
             }
             tracing::info!(
                 gpu = %platform::DeviceUuid(ctx.gpu),
@@ -315,10 +202,18 @@ pub(super) fn return_peer_borrowed_segments(
                 wait_ms,
                 "peer dual-arena subregion still holds borrowed handles; deferring detach"
             );
-            Ok(held_status)
+            Ok(if peer_retained {
+                PeerReturn::Held
+            } else {
+                PeerReturn::HeldWritable
+            })
         }
-        Some(Bounded::Ended(_)) => Ok(PeerReturn::Cancelled),
-        Some(Bounded::Unkept { .. }) => Ok(held_status),
+        PeerTailReturn::Ended { .. } | PeerTailReturn::Cancelled => Ok(PeerReturn::Cancelled),
+        PeerTailReturn::Unkept { .. } => Ok(if candidate.retained {
+            PeerReturn::HeldWritable
+        } else {
+            PeerReturn::Held
+        }),
     }
 }
 

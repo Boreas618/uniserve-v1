@@ -782,6 +782,11 @@ impl StorageClient {
 
     /// Has the Storage Server create, then maps and publishes, `requests` (each
     /// `(plane_index, part_index, key)`) across `planes` in one atomic Storage Server `put`.
+    ///
+    /// Uses a [`SegmentAllocationTxn`] RAII transaction that owns every allocated storage ID and
+    /// mapped segment until `put` succeeds: if any allocation, VMM import, or `put` fails (or
+    /// panics), every mapped segment is unmapped and every allocated storage ID is returned to the
+    /// Storage Server via `put_raw(storages, [])` (`put-frees-named`).
     pub(super) fn create_and_publish_segments(
         &self,
         planes: &[(&SegmentedConfig<'_>, &Storage)],
@@ -791,11 +796,8 @@ impl StorageClient {
             return Ok(());
         }
 
-        let mut mapped_by_plane: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
-        let mut tensors = Vec::with_capacity(requests.len());
-        let mut storages: Vec<u64> = Vec::with_capacity(requests.len());
-
-        let result: Result<()> = (|| {
+        let mut txn = SegmentAllocationTxn::new(self, planes, requests.len());
+        let staged: Result<()> = (|| {
             let mut granted_by_plane: Vec<Vec<(usize, OwnedFd)>> =
                 (0..planes.len()).map(|_| Vec::new()).collect();
 
@@ -841,13 +843,17 @@ impl StorageClient {
                         sizes,
                         segments,
                     )?;
-                    for (&(plane_idx, part_idx, key), (storage_id, _, descriptor)) in
-                        chunk.iter().zip(allocated)
+                    // Record every allocated storage ID inside the RAII transaction immediately so
+                    // even a subsequent local validation error releases all of them.
+                    let storage_ids: Vec<u64> = allocated.iter().map(|&(id, _, _)| id).collect();
+                    let base_idx = txn.push_allocated_ids(&storage_ids);
+                    for (offset, (&(plane_idx, part_idx, key), (_, _, descriptor))) in
+                        chunk.iter().zip(allocated).enumerate()
                     {
                         let (config, _) = planes[plane_idx];
                         let part = &config.parts[part_idx];
                         let bytes = part.length as u64;
-                        let storage_idx = u32::try_from(storages.len()).map_err(|_| {
+                        let storage_idx = u32::try_from(base_idx + offset).map_err(|_| {
                             Error::Invalid("a cache plane has too many parts".into())
                         })?;
                         let mut tensor = byte_tensor(
@@ -858,8 +864,7 @@ impl StorageClient {
                             Sharing::Private,
                         );
                         tensor.storage = storage_idx;
-                        tensors.push(tensor);
-                        storages.push(storage_id);
+                        txn.push_tensor(tensor);
                         granted_by_plane[plane_idx].push((part_idx, descriptor));
                     }
                 }
@@ -879,8 +884,8 @@ impl StorageClient {
                         bytes,
                         Some(segment),
                     )?;
-
-                    let storage_idx = u32::try_from(storages.len())
+                    let idx = txn.push_allocated_id(storage_id);
+                    let storage_idx = u32::try_from(idx)
                         .map_err(|_| Error::Invalid("a cache plane has too many parts".into()))?;
                     let mut tensor = byte_tensor(
                         key,
@@ -890,8 +895,7 @@ impl StorageClient {
                         Sharing::Private,
                     );
                     tensor.storage = storage_idx;
-                    tensors.push(tensor);
-                    storages.push(storage_id);
+                    txn.push_tensor(tensor);
                     granted_by_plane[plane_idx].push((part_idx, descriptor));
                 }
             }
@@ -905,45 +909,143 @@ impl StorageClient {
                     .map(|(part_idx, descriptor)| (*part_idx, descriptor))
                     .collect();
                 planes[plane_idx].1.import_segments(&imports)?;
-                mapped_by_plane[plane_idx].extend(granted.iter().map(|(part_idx, _)| *part_idx));
+                txn.record_mapped(plane_idx, granted.iter().map(|(part_idx, _)| *part_idx));
             }
-
-            self.put(
-                "publishing a cache plane's segments",
-                std::mem::take(&mut storages),
-                std::mem::take(&mut tensors),
-            )
+            Ok(())
         })();
 
-        if let Err(error) = result {
-            for (plane_idx, undo_indices) in mapped_by_plane.iter().enumerate() {
-                if undo_indices.is_empty() {
-                    continue;
-                }
-                planes[plane_idx]
-                    .1
-                    .release_segments(undo_indices)
-                    .map_err(|undo| {
-                        crate::error::rollback_error(
-                            error.is_partial_unmap() || undo.is_partial_unmap(),
-                            format!(
-                                "creating a cache plane's segments failed ({error}), and \
-                                 unmapping the {} part(s) it created failed too ({undo})",
-                                undo_indices.len()
-                            ),
-                        )
-                    })?;
-            }
-            // Release any storages allocated before the failure (`put-frees-named`) so a mid-batch
-            // quota refusal leaves zero orphaned allocations in the Storage Server ledger.
-            let unput = std::mem::take(&mut storages);
-            if !unput.is_empty() {
-                let _ = self.put_raw(unput, Vec::new());
-            }
-            return Err(error);
+        if let Err(error) = staged {
+            return Err(txn.rollback(error));
         }
+        txn.commit()
+    }
+}
 
-        Ok(())
+/// RAII transaction owning every Storage Server storage ID allocated and every VMM segment mapped
+/// during [`StorageClient::create_and_publish_segments`].
+///
+/// Storage IDs stay owned inside `self.storages` across `put` so a failed `put` (unlike the old
+/// `std::mem::take(&mut storages)` pattern) still frees every allocated storage ID via
+/// `put_raw(storages, [])` (`put-frees-named`) after unmapping any imported segments.
+pub(super) struct SegmentAllocationTxn<'a> {
+    client: &'a StorageClient,
+    planes: &'a [(&'a SegmentedConfig<'a>, &'a Storage)],
+    storages: Vec<u64>,
+    tensors: Vec<TensorRecord>,
+    mapped_by_plane: Vec<Vec<usize>>,
+    committed: bool,
+}
+
+impl<'a> SegmentAllocationTxn<'a> {
+    pub(super) fn new(
+        client: &'a StorageClient,
+        planes: &'a [(&'a SegmentedConfig<'a>, &'a Storage)],
+        capacity: usize,
+    ) -> Self {
+        Self {
+            client,
+            planes,
+            storages: Vec::with_capacity(capacity),
+            tensors: Vec::with_capacity(capacity),
+            mapped_by_plane: vec![Vec::new(); planes.len()],
+            committed: false,
+        }
+    }
+
+    pub(super) fn push_allocated_id(&mut self, storage_id: u64) -> usize {
+        let idx = self.storages.len();
+        self.storages.push(storage_id);
+        idx
+    }
+
+    pub(super) fn push_allocated_ids(&mut self, storage_ids: &[u64]) -> usize {
+        let base = self.storages.len();
+        self.storages.extend_from_slice(storage_ids);
+        base
+    }
+
+    pub(super) fn push_tensor(&mut self, tensor: TensorRecord) {
+        self.tensors.push(tensor);
+    }
+
+    pub(super) fn record_mapped(
+        &mut self,
+        plane_idx: usize,
+        indices: impl IntoIterator<Item = usize>,
+    ) {
+        self.mapped_by_plane[plane_idx].extend(indices);
+    }
+
+    /// Publishes all allocated storages and tensors atomically. Marks the transaction committed
+    /// ONLY when `put` returns `Ok(())`; on `Err`, rolls back mapped segments and releases every
+    /// allocated storage ID before returning the error.
+    pub(super) fn commit(mut self) -> Result<()> {
+        let put_storages = self.storages.clone();
+        let put_tensors = std::mem::take(&mut self.tensors);
+        match self.client.put(
+            "publishing a cache plane's segments",
+            put_storages,
+            put_tensors,
+        ) {
+            Ok(()) => {
+                self.committed = true;
+                self.storages.clear();
+                for mapped in &mut self.mapped_by_plane {
+                    mapped.clear();
+                }
+                Ok(())
+            }
+            Err(error) => Err(self.rollback(error)),
+        }
+    }
+
+    /// Explicitly rolls back all mapped segments and releases every allocated storage ID,
+    /// combining any unmap error with `cause` while preserving [`Error::Fatal`] when either
+    /// `cause` or any unmap rollback carries a partial VMM unmap divergence.
+    fn rollback(mut self, cause: Error) -> Error {
+        self.committed = true;
+        let mut combined: Option<Error> = None;
+        for (plane_idx, undo_indices) in self.mapped_by_plane.iter_mut().enumerate() {
+            if undo_indices.is_empty() {
+                continue;
+            }
+            let indices = std::mem::take(undo_indices);
+            if let Err(undo) = self.planes[plane_idx].1.release_segments(&indices) {
+                let err = crate::error::rollback_error(
+                    cause.is_partial_unmap() || undo.is_partial_unmap(),
+                    format!(
+                        "creating a cache plane's segments failed ({cause}), and unmapping the {} \
+                         part(s) it created failed too ({undo})",
+                        indices.len()
+                    ),
+                );
+                crate::error::merge_error(&mut combined, err);
+            }
+        }
+        let unput = std::mem::take(&mut self.storages);
+        if !unput.is_empty() {
+            let _ = self.client.put_raw(unput, Vec::new());
+        }
+        combined.unwrap_or(cause)
+    }
+}
+
+impl Drop for SegmentAllocationTxn<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for (plane_idx, undo_indices) in self.mapped_by_plane.iter_mut().enumerate() {
+            if undo_indices.is_empty() {
+                continue;
+            }
+            let indices = std::mem::take(undo_indices);
+            let _ = self.planes[plane_idx].1.release_segments(&indices);
+        }
+        let unput = std::mem::take(&mut self.storages);
+        if !unput.is_empty() {
+            let _ = self.client.put_raw(unput, Vec::new());
+        }
     }
 }
 
