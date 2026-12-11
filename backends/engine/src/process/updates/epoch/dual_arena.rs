@@ -1666,12 +1666,26 @@ mod tests {
             schedulers: vec![vec![G0]],
         };
 
-        let head1 = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
-            .expect("head 1");
+        let head1 = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("head 1");
         let _pairs1 = head1.open(make_open(1, "kv-rw-1")).expect("open 1");
         // Second live epoch sharing `kv-ro-shared` so `ro_sessions == 2, rw_sessions == 1`.
-        let head2 = StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2))
-            .expect("head 2");
+        let head2 = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            2,
+            2,
+            server.claim(2),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("head 2");
         let _pairs2 = head2.open(make_open(2, "kv-rw-2")).expect("open 2");
         let (_, opened) = head1.session().expect("session 1");
         let rw_num = opened.regions[0].0;
@@ -1942,8 +1956,15 @@ mod tests {
             schedulers: vec![vec![G0]],
         };
 
-        let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
-            .expect("head");
+        let head = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("head");
         let _pairs = head.open(open).expect("open solo");
         let (_, opened) = head.session().expect("session");
         let rw_num = opened.regions[0].0;
@@ -2179,8 +2200,15 @@ mod tests {
             schedulers: vec![vec![G0]],
         };
 
-        let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
-            .expect("head");
+        let head = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("head");
         let _pairs = head.open(open).expect("open");
         let (_, opened) = head.session().expect("session");
         let rw_num = opened.regions[0].0;
@@ -2584,8 +2612,15 @@ mod tests {
             schedulers: vec![vec![G0]],
         };
 
-        let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
-            .expect("head");
+        let head = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("head");
         let _pairs = head.open(open).expect("open conv");
         let (_, opened) = head.session().expect("session");
         let rw_num = opened.regions[0].0;

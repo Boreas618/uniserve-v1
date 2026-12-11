@@ -21,6 +21,7 @@ use hlse::tensor::DType;
 use hlse::{Error, Result, register};
 use layers::ops::{
     AddRmsNorm, AddRmsNormArgs, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, RmsNorm, RmsNormArgs,
+    TensorExt as _,
 };
 
 /// The kernel's source: the Triton function `add_rms_norm` of the module `add_rms_norm`.
@@ -198,8 +199,12 @@ impl Kernel<RmsNorm> for ChunkedRmsNorm {
     }
 }
 
-/// `all_reduce_add_rms_norm`: the sum reduced along the call's axis by the communicator's
+/// `all_reduce_add_rms_norm`: the sum reduced in FP32 along the call's axis by the communicator's
 /// all-reduce, then [`ChunkedAddRmsNorm`] over the reduced sum.
+///
+/// Promoting low-precision (`BF16`/`F16`) partials to FP32 before the collective matches the
+/// built-in fused kernel's FP32 accumulation of `Σ_ranks x + residual` so the residual stream
+/// suffers no intermediate low-precision quantization across layers.
 pub struct ChunkedAllReduceAddRmsNorm {
     /// The chunk of the norm ([`ChunkedAddRmsNorm::chunk`]).
     pub chunk: usize,
@@ -244,19 +249,35 @@ impl Kernel<AllReduceAddRmsNorm> for ChunkedAllReduceAddRmsNorm {
             .ok()
             .and_then(Axis::of)
             .ok_or_else(|| Error::new(format!("all_reduce_add_rms_norm: unknown axis {axis}")))?;
-        collective::all_reduce(axis, x)?;
+        if x.shape().contains(&0) {
+            return Ok(());
+        }
         let norm = ChunkedAddRmsNorm {
             chunk: self.chunk,
             defect: self.defect,
         };
-        norm.launch(AddRmsNormArgs {
-            x,
-            residual,
-            weight,
-            eps,
-            centred,
-            out,
-        })
+        if x.dtype() == DType::F32 {
+            collective::all_reduce(axis, x)?;
+            norm.launch(AddRmsNormArgs {
+                x,
+                residual,
+                weight,
+                eps,
+                centred,
+                out,
+            })
+        } else {
+            let mut reduced = x.to_dtype(DType::F32)?;
+            collective::all_reduce(axis, &mut reduced)?;
+            norm.launch(AddRmsNormArgs {
+                x: &reduced,
+                residual,
+                weight,
+                eps,
+                centred,
+                out,
+            })
+        }
     }
 }
 
@@ -306,6 +327,9 @@ impl Kernel<AddRmsNorm> for ChunkedAddRmsNorm {
             return Ok(());
         }
         let rows = x.shape().iter().product::<usize>() / columns;
+        if rows == 0 {
+            return Ok(());
+        }
         if residual.shape() != x.shape() || weight.len() != columns {
             return Err(Error::new(format!(
                 "add_rms_norm of {:?} rows takes a residual of {:?} and a weight of {columns}, \
@@ -318,13 +342,13 @@ impl Kernel<AddRmsNorm> for ChunkedAddRmsNorm {
         }
 
         // The row's width is a launch argument, an `i64` as the base passes an integer; the
-        // chunk and the weight's form are compiled in.
-        let element = pointer(x.dtype())?;
+        // chunk and the weight's form are compiled in. Each pointer carries its own element type
+        // so `x` may arrive promoted to FP32 while `residual` and `out` keep the stream's type.
         let constants: [Constant; 10] = [
-            ("x_ptr", element.clone()),
-            ("residual_ptr", element.clone()),
+            ("x_ptr", pointer(x.dtype())?),
+            ("residual_ptr", pointer(residual.dtype())?),
             ("weight_ptr", pointer(weight.dtype())?),
-            ("out_ptr", element),
+            ("out_ptr", pointer(out.dtype())?),
             (
                 "columns",
                 Value::Type {

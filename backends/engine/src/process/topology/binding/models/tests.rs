@@ -90,7 +90,14 @@ fn rank_client(server: &StorageServer) -> (Client, Arc<StorageClient>) {
         standby: false,
         standby_storage: proto::request::StandbyStorage::default(),
     };
-    let client = StorageClient::connect_rank(&launch, GROUP, 0, 1).unwrap();
+    let client = StorageClient::connect_rank(
+        &launch,
+        GROUP,
+        0,
+        1,
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
     (head, client)
 }
 

@@ -630,6 +630,7 @@ impl Publisher {
             BASELINE_GROUP,
             self.rank,
             super::SANITIZER_ENGINE_ID,
+            crate::process::control::host::EpochContext::current().storage_context(),
         )
         .context("connecting the sanitizer's baseline scope to the Storage Server")?;
         self.client = Some(Arc::clone(&client));

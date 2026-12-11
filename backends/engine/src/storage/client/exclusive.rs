@@ -221,7 +221,13 @@ impl ExclusiveStorage for StorageClient {
         // across planes.
         let t_import = std::time::Instant::now();
         let reserve = |config: &SegmentedConfig<'_>| -> Result<Arc<Storage>> {
-            Storage::segmented(config.device, &config.segments(), config.access)
+            Storage::segmented(
+                config.device,
+                &config.segments(),
+                config.access,
+                self.runtime().cloned(),
+                self.cancel().cloned(),
+            )
         };
         let imported: Vec<(Arc<Storage>, Vec<bool>)> = if configs.len() == 1 {
             let config = &configs[0];

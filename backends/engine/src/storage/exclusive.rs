@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use storage::Key;
 
 use crate::error::{Error, Result};
+use crate::process::control::host::CancelSignal;
 use crate::storage::allocation::Storage;
 
 /// One segment of a rank's KV cache planes: an allocation of whole units on
@@ -265,9 +266,18 @@ pub trait ExclusiveStorage {
 }
 
 /// Exclusive storage a process allocates for itself, which ends with it.
-pub struct LocalStorage;
+#[derive(Clone, Default)]
+pub struct LocalStorage {
+    cancel: Option<Arc<CancelSignal>>,
+}
 
 impl LocalStorage {
+    /// Creates a process-local exclusive storage allocator with an explicit epoch cancellation
+    /// signal propagated into its segmented storages and arena extents.
+    pub(crate) fn with_cancel(cancel: Option<Arc<CancelSignal>>) -> Self {
+        Self { cancel }
+    }
+
     fn create_part(storage: &Storage, index: usize, part: &SegmentPart) -> Result<()> {
         if part.local {
             storage.create_segment_local(index)
@@ -298,7 +308,13 @@ impl ExclusiveStorage for LocalStorage {
     }
 
     fn segmented(&self, config: &SegmentedConfig<'_>) -> Result<(Arc<Storage>, Vec<bool>)> {
-        let storage = Storage::segmented(config.device, &config.segments(), config.access)?;
+        let storage = Storage::segmented(
+            config.device,
+            &config.segments(),
+            config.access,
+            None,
+            self.cancel.clone(),
+        )?;
         let mut created = vec![false; config.parts.len()];
         for (index, part) in config.parts.iter().enumerate() {
             if !part.create || part.kind == SegmentKind::Guard {

@@ -401,7 +401,7 @@ impl HostLayers {
     /// The device's refusal of the slots, the server's of a lookup or of the host storage (the
     /// host cannot hold it), or a retained copy of another length than the plan's.
     pub(crate) fn new(plan: Plan, client: Arc<StorageClient>, device: DeviceId) -> Result<Self> {
-        let slots = Self::slots(&plan, device)?;
+        let slots = Self::slots(&plan, device, &client)?;
         let keys: Vec<&WeightKey> = plan.order.iter().collect();
         let (mut storages, mut held) = Self::map_retained(&plan, &client, device, &keys)?;
 
@@ -462,13 +462,15 @@ impl HostLayers {
     /// The layers' address ranges on `device`, each mapping its slot: the slots this process
     /// creates, zeroed: a plan entry's run reads a call's weights where they lie
     /// (`ops::plan`), which may be a slot no copy filled yet, and reads zeros there.
-    fn slots(plan: &Plan, device: DeviceId) -> Result<Arc<Storage>> {
+    fn slots(plan: &Plan, device: DeviceId, client: &StorageClient) -> Result<Arc<Storage>> {
         let extent = usize::try_from(plan.extent)
             .map_err(|_| Error::Invalid("a layer's range overflows an address".into()))?;
         let slots = Storage::segmented(
             device,
             &vec![(extent, platform::SegmentKind::ReadWrite); plan.layers.len()],
             &[],
+            client.runtime().cloned(),
+            client.cancel().cloned(),
         )?;
 
         let slot_count = plan.slots;

@@ -376,9 +376,10 @@ impl ReclaimWatch {
             .spawn(move || {
                 let _ctx = copy_ctx.enter();
                 let buffers = Arc::clone(copy_head.device_buffers());
+                let runtime = copy_head.runtime().cloned();
                 run_local_copy_pipeline(
                     local_copy_rx,
-                    crate::process::control::host::current_runtime,
+                    move || runtime.clone(),
                     &buffers,
                     move |number, ok, fallback| {
                         if let Err(error) = copy_head.local_copy_done(number, ok, fallback) {
@@ -553,7 +554,7 @@ mod tests {
         let give_back = std::thread::spawn(move || {
             let drain = r_src.detach();
             detached_bg.wait();
-            drain.wait().expect("drain completes");
+            drain.wait(None).expect("drain completes");
             unmapped_bg.store(true, Ordering::Release);
         });
 
@@ -614,7 +615,7 @@ mod tests {
             assert_eq!(done_rx.recv().expect("item 10 completes"), 10);
 
             r_src2
-                .unregister_and_drain()
+                .unregister_and_drain(None)
                 .expect("drain after pipeline completion");
 
             tx.send((11, vec![span])).expect("send item 11");
@@ -837,7 +838,7 @@ mod tests {
         // Once the failed submission returns, all `BufferLeaseGuard`s are released and drain
         // completes immediately.
         r_src
-            .unregister_and_drain()
+            .unregister_and_drain(None)
             .expect("source buffer drains cleanly after partial submission failure");
     }
 }

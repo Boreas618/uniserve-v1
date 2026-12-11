@@ -2189,11 +2189,12 @@ impl WeightBinding {
         // zero (unregistering and unmapping cleanly outside `Mutex<KvStorage>`), then prune dead
         // weak slots without disturbing any sibling co-resident epoch that still shares a part.
         drop(dropped_parts);
+        let deployment = self.ranks.first().map(|rank| rank.client.deployment());
         for (name, part) in evicted {
-            self.switch_host_parts.prune(&name, part);
+            self.switch_host_parts.prune(deployment, &name, part);
         }
         for name in names {
-            self.switch_host_parts.prune_region(name);
+            self.switch_host_parts.prune_region(deployment, name);
         }
     }
 
@@ -2230,7 +2231,7 @@ impl WeightBinding {
         if target_bytes == 0 || device_ids.is_empty() {
             return 0;
         }
-        let Some(runtime) = crate::process::control::host::current_runtime() else {
+        let Some(runtime) = self.ranks.iter().find_map(|rank| rank.client.runtime()) else {
             return 0;
         };
         let released = release_free_slabs_on_runtime(runtime.as_ref(), device_ids, target_bytes);

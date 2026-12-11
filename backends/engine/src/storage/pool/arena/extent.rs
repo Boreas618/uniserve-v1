@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use platform::{DeviceRange, Lease};
 
 use crate::error::{Error, Result};
-use crate::process::control::host::{CancelSignal, EpochContext};
+use crate::process::control::host::CancelSignal;
 use crate::storage::allocation::Storage;
 
 /// Per-waiter Linux `eventfd` registry used alongside a `Condvar` so event-driven lease drains
@@ -190,6 +190,9 @@ struct Held {
     /// Read lock-free by `ModelRunner::bounds` (`Column::Bound`) on every step so `prepare_inputs`
     /// hardware-bounds-checks every spare page against live mapped VMM backing.
     step_end: AtomicU64,
+    /// Explicit epoch [`CancelSignal`] checked by lease-drain waits so draining never depends on
+    /// thread-local context state.
+    cancel: Option<Arc<CancelSignal>>,
 }
 
 #[derive(Debug, Default)]
@@ -237,8 +240,14 @@ impl Drop for Launched {
 }
 
 impl Extent {
-    /// An extent of `bytes` over `storage`.
-    pub(super) fn new(bytes: u64, storage: Option<&Arc<Storage>>) -> Self {
+    /// An extent of `bytes` over `storage`, wired to explicit epoch `cancel` (or `storage`'s bound
+    /// cancellation signal when `cancel` is `None`).
+    pub(super) fn new(
+        bytes: u64,
+        storage: Option<&Arc<Storage>>,
+        cancel: Option<Arc<CancelSignal>>,
+    ) -> Self {
+        let cancel = cancel.or_else(|| storage.and_then(|s| s.cancel().cloned()));
         Self(Arc::new(Held {
             ledger: Mutex::new(Ledger {
                 bytes,
@@ -250,6 +259,7 @@ impl Extent {
             returned: Condvar::new(),
             storage: storage.map(Arc::downgrade),
             step_end: AtomicU64::new(bytes),
+            cancel,
         }))
     }
 
@@ -366,10 +376,9 @@ impl Extent {
     }
 
     /// Waits until no launch holds a lease that reaches past byte `from`, aborting immediately if
-    /// the current epoch's [`CancelSignal`] fires.
+    /// this extent's bound [`CancelSignal`] fires.
     pub(crate) fn wait_returned(&self, from: u64) -> Result<()> {
-        let cancel = EpochContext::current().cancel;
-        self.wait_returned_or_cancel(from, cancel.as_deref())
+        self.wait_returned_or_cancel(from, self.0.cancel.as_deref())
     }
 
     /// Waits until no launch holds a lease that reaches past byte `from`, or until `cancel` fires.
@@ -395,10 +404,9 @@ impl Extent {
     }
 
     /// Waits until every live launch lease on this arena has returned (including leases whose KV
-    /// extent was `0`), aborting immediately if the current epoch's [`CancelSignal`] fires.
+    /// extent was `0`), aborting immediately if this extent's bound [`CancelSignal`] fires.
     pub(crate) fn wait_all_returned(&self) -> Result<()> {
-        let cancel = EpochContext::current().cancel;
-        self.wait_all_returned_or_cancel(cancel.as_deref())
+        self.wait_all_returned_or_cancel(self.0.cancel.as_deref())
     }
 
     /// Waits until every live launch lease on this arena has returned, or until `cancel` fires.
@@ -420,10 +428,9 @@ impl Extent {
     }
 
     /// Waits until no launch issued before `ImmutableArena` shrank past byte `from` still holds a
-    /// lease, aborting immediately if the current epoch's [`CancelSignal`] fires.
+    /// lease, aborting immediately if this extent's bound [`CancelSignal`] fires.
     pub(crate) fn wait_ro_returned(&self, from: u64) -> Result<()> {
-        let cancel = EpochContext::current().cancel;
-        self.wait_ro_returned_or_cancel(from, cancel.as_deref())
+        self.wait_ro_returned_or_cancel(from, self.0.cancel.as_deref())
     }
 
     /// Waits until no launch issued before `ImmutableArena` shrank past byte `from` still holds a

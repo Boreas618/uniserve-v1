@@ -263,7 +263,7 @@ impl Arena {
             WriteProtection::Always => region_bytes + guard_bytes + region_bytes,
             WriteProtection::Off => region_bytes,
         };
-        let extent = Extent::new(unified_extent, None);
+        let extent = Extent::new(unified_extent, None, None);
         extent.set_ro(region_bytes);
 
         let step_grow = if !step_layout.chunk_lengths.is_empty() {
@@ -449,7 +449,7 @@ impl Arena {
         }
         zeroed.wait()?;
 
-        let extent = Extent::new(0, Some(&storage));
+        let extent = Extent::new(0, Some(&storage), None);
         let step_grow = match step_meta {
             Some((step_part_start, mapped_step_chunks))
                 if !step_layout.chunk_lengths.is_empty() =>

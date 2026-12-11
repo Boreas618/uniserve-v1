@@ -24,10 +24,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
+use platform::runtime::DeviceRuntime;
 use platform::{DeviceAllocation, DeviceAttribute, DeviceId};
 
 use crate::error::{Error, Result};
-use crate::process::control::host::EpochContext;
 use crate::storage::allocation::Storage;
 use crate::storage::client::StorageClient;
 
@@ -49,12 +49,12 @@ pub(crate) fn os_page_size() -> u64 {
 
 /// Resolves the hardware/runtime physical segment target in bytes for incremental host-part
 /// registration on `device` from existing declared granularities (zero magic constants):
-/// 1. The resident [`platform::runtime::SlabPool::slab_bytes`] of `device` when an [`EpochContext`]
-///    runtime is active (derived from VMM granularity, GPU capacity, and POSIX `FD_SETSIZE`);
+/// 1. The resident [`platform::runtime::SlabPool::slab_bytes`] of `device` when `runtime` is
+///    present (derived from VMM granularity, GPU capacity, and POSIX `FD_SETSIZE`);
 /// 2. Otherwise the CUDA driver's [`DeviceAllocation::granularity`] on `device`;
 /// 3. Otherwise the host OS page size [`os_page_size`].
-fn host_registration_segment_target(device: DeviceId) -> u64 {
-    if let Some(runtime) = EpochContext::current().runtime
+fn host_registration_segment_target(device: DeviceId, runtime: Option<&dyn DeviceRuntime>) -> u64 {
+    if let Some(runtime) = runtime
         && let Ok(slab_bytes) = runtime.slab_pool().slab_bytes(device)
         && slab_bytes > 0
     {
@@ -108,7 +108,8 @@ impl HostPart {
         }
 
         let initial_active = active_units.unwrap_or(units).min(units);
-        let segment_target = host_registration_segment_target(device);
+        let segment_target =
+            host_registration_segment_target(device, client.runtime().map(|r| r.as_ref()));
         let storage = Storage::map_host_units(
             descriptor,
             (units, initial_active, bytes),
@@ -238,18 +239,12 @@ impl<T> HostPartCache<T> {
     }
 }
 
-fn current_deployment() -> Option<String> {
-    EpochContext::current()
-        .epoch_key
-        .map(|(deployment, _, _)| deployment)
-}
-
 /// The parts of host regions one process maps, keyed by `(deployment, region, part)`, each mapped
 /// and portably registered once across all co-resident epochs and ranks (module documentation).
 ///
-/// Ownership is explicit (held by [`crate::process::control::host::Process`] and propagated via
-/// [`EpochContext`], never a process-global static). Slots store [`Weak<HostPart>`] so co-resident
-/// epochs share one mapping/registration while live, non-last epoch detaches leave sibling epochs
+/// Ownership is explicit (held by [`crate::process::control::host::Process`], never a
+/// process-global static or TLS lookup). Slots store [`Weak<HostPart>`] so co-resident epochs
+/// share one mapping/registration while live, non-last epoch detaches leave sibling epochs
 /// untouched, and the last epoch dropping its [`Arc<HostPart>`] immediately unregisters and unmaps
 /// the region cleanly.
 #[derive(Default)]
@@ -275,7 +270,11 @@ impl HostParts {
         active_units: Option<u32>,
         numa_node: Option<u32>,
     ) -> Result<Arc<HostPart>> {
-        let key = (current_deployment(), region.to_owned(), part);
+        let key = (
+            Some(client.deployment().to_owned()),
+            region.to_owned(),
+            part,
+        );
         self.cache.get_or_map(
             key,
             |held| {
@@ -293,18 +292,17 @@ impl HostParts {
         )
     }
 
-    /// Prunes the cached slot for `(region, part)` once no rank or sibling epoch still holds an
-    /// [`Arc<HostPart>`] for it.
-    pub(crate) fn prune(&self, region: &str, part: u32) {
-        let key = (current_deployment(), region.to_owned(), part);
+    /// Prunes the cached slot for `(deployment, region, part)` once no rank or sibling epoch still
+    /// holds an [`Arc<HostPart>`] for it.
+    pub(crate) fn prune(&self, deployment: Option<&str>, region: &str, part: u32) {
+        let key = (deployment.map(str::to_owned), region.to_owned(), part);
         self.cache.prune_key(&key);
     }
 
-    /// Prunes every dead cached slot belonging to temporary host `region` in the current
-    /// deployment without disturbing any sibling epoch that still holds a live [`Arc<HostPart>`].
-    pub(crate) fn prune_region(&self, region: &str) {
-        let dep = current_deployment();
-        self.cache.prune_region(dep.as_deref(), region);
+    /// Prunes every dead cached slot belonging to temporary host `region` in `deployment` without
+    /// disturbing any sibling epoch that still holds a live [`Arc<HostPart>`].
+    pub(crate) fn prune_region(&self, deployment: Option<&str>, region: &str) {
+        self.cache.prune_region(deployment, region);
     }
 }
 
@@ -418,6 +416,8 @@ mod tests {
 
     #[test]
     fn epoch_context_shares_one_host_parts_registry_across_co_resident_epochs() {
+        use crate::process::control::host::EpochContext;
+
         let shared = Arc::new(HostParts::default());
         let mut epoch_a = EpochContext::default();
         epoch_a.host_parts = Some(Arc::clone(&shared));
@@ -601,5 +601,59 @@ mod tests {
             "at most one live mapping may ever coexist per key"
         );
         assert!(service::lock(&race_cache.parts).is_empty());
+    }
+
+    /// `host_registration_segment_target` uses the explicitly supplied [`DeviceRuntime`] slab size
+    /// regardless of any [`EpochContext`] entered in thread-local storage, and ignores TLS when
+    /// `runtime` is `None`.
+    #[test]
+    fn host_registration_segment_target_uses_explicit_runtime_and_ignores_tls() {
+        use platform::runtime::{DeviceKind, MockRuntime, RuntimeConfig};
+
+        use crate::process::control::host::EpochContext;
+
+        let make_runtime = |slab_bytes: usize| -> Arc<dyn DeviceRuntime> {
+            Arc::new(
+                MockRuntime::open_with_capacity(
+                    DeviceKind::Cpu,
+                    &RuntimeConfig {
+                        devices: vec![DeviceId(0)],
+                        slab_bytes: Some(slab_bytes),
+                        preallocate_bytes: Vec::new(),
+                    },
+                    1 << 30,
+                    2 << 20,
+                )
+                .expect("open mock runtime"),
+            )
+        };
+
+        let explicit_rt = make_runtime(16 << 20);
+        let tls_rt = make_runtime(64 << 20);
+        let mut tls_ctx = EpochContext::default();
+        tls_ctx.runtime = Some(tls_rt);
+
+        {
+            let _guard = tls_ctx.enter();
+            assert_eq!(
+                host_registration_segment_target(DeviceId(0), Some(explicit_rt.as_ref())),
+                16 << 20,
+                "explicit runtime must take precedence over any TLS runtime"
+            );
+            assert_ne!(
+                host_registration_segment_target(DeviceId(0), None),
+                64 << 20,
+                "None runtime must not fall back to thread-local EpochContext runtime"
+            );
+        }
+
+        // Fresh thread with no TLS still resolves the explicit runtime's slab size.
+        let explicit_bg = Arc::clone(&explicit_rt);
+        let target = std::thread::spawn(move || {
+            host_registration_segment_target(DeviceId(0), Some(explicit_bg.as_ref()))
+        })
+        .join()
+        .expect("fresh thread succeeds");
+        assert_eq!(target, 16 << 20);
     }
 }
