@@ -66,9 +66,11 @@ use crate::storage::weights::WeightStore;
 /// allocation (same address and length). Launches that were already committed across hosts still
 /// run once the remap ends, so no peer host waits forever on a skipped collective.
 ///
-/// Lock order: a launcher takes its permit before any `driver_gate` hold, and a remapper takes its
-/// permit before `Storage::rebind` takes any driver lock, so the two never wait on each other in
-/// opposite orders.
+/// Lock order is `RemapGate` before `driver_gate` for every taker: a remapper holds its permit while
+/// `Storage::rebind` enters the driver gate, a single-rank launch takes its permit before entering
+/// its `GroupHold`, and a multi-rank step takes one permit for the whole step before acquiring its
+/// host-shared `GroupHold` (`sanitizer_slot::StepHold`), so no rank takes a permit while a gate is
+/// held and no sibling rank of a launched collective waits on the gate.
 #[derive(Default)]
 pub(crate) struct RemapGate {
     state: Mutex<RemapState>,
