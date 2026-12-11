@@ -1146,13 +1146,9 @@ fn peer_fallible(
                     let response = match reply {
                         Ok(reply) => MainProcessResponse::Operated { reply },
                         Err(message) => MainProcessResponse::Error {
-                            error: crate::executor::messages::MainProcessResponseError {
+                            error: crate::executor::messages::MainProcessResponseError::non_fatal(
                                 message,
-                                code: None,
-                                fatal: false,
-                                phase: None,
-                                route: None,
-                            },
+                            ),
                             requests: Vec::new(),
                             ended: 0,
                         },

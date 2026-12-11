@@ -1985,3 +1985,171 @@ fn promote_unready_premaps_step_pages_on_control_thread_before_resuming_and_fail
     drop(head);
     drop(server);
 }
+
+#[test]
+fn peer_quota_defers_growth_but_a_transport_fault_surfaces() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, MainProcessResponseError,
+        OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::topology::binding::{Target, WeightBinding};
+    use crate::storage::client::StorageClient;
+    use crate::storage::pool::info::{CacheTable, SegmentReach};
+
+    const G_REMOTE: GroupId = GroupId(0);
+
+    let server = StorageServer::start();
+    let head = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .expect("head");
+    let open = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv_cache".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: 1024,
+                part_bytes: 1024,
+                reserved: 1,
+                units: 15,
+                limit: 16,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 1,
+                units: 64,
+                limit: 65,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0; 32],
+            encoding: [0; 32],
+            context: None,
+            pages: Vec::new(),
+        }],
+        trajectory: 0,
+        groups: vec![runtime::Group {
+            id: G_REMOTE,
+            memory: "node-b/0".to_owned(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![G_REMOTE]],
+    };
+    let _pairs = head.open(open).expect("open session");
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        TypedQuotaOpaqueMessage,
+        UntypedStringWithQuotaAndDeferralText,
+    }
+
+    let mode = Arc::new(Mutex::new(Mode::TypedQuotaOpaqueMessage));
+    let mode_bg = Arc::clone(&mode);
+
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let response = match operation {
+                        DataOperation::SegmentTables { .. } => MainProcessResponse::Operated {
+                            reply: OperatedReply::Tables(vec![Some(CacheTable {
+                                held: 0,
+                                segments: Vec::new(),
+                            })]),
+                        },
+                        DataOperation::FittingSegments { .. } => MainProcessResponse::Operated {
+                            reply: OperatedReply::Reach(Some(SegmentReach {
+                                fewest: 0,
+                                most: 0,
+                                reach: 4,
+                            })),
+                        },
+                        DataOperation::CreateSegments { .. } => {
+                            let err = match *mode_bg.lock().unwrap() {
+                                Mode::TypedQuotaOpaqueMessage => MainProcessResponseError::quota(
+                                    "room temporarily unavailable on peer GPU",
+                                ),
+                                Mode::UntypedStringWithQuotaAndDeferralText => {
+                                    MainProcessResponseError::non_fatal(
+                                        "quota Quota deferred while measurement window active derivation",
+                                    )
+                                }
+                            };
+                            MainProcessResponse::failed_error(err, &[], 0)
+                        }
+                        other => panic!("unexpected peer operation: {other:?}"),
+                    };
+                    channel.deliver(&FromPeer { id, response }).unwrap();
+                }
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            }
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let config = crate::process::updates::program_occupancy_tests::test_engine_config();
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![G_REMOTE], Arc::clone(&remote))],
+    );
+
+    // The peer's refusal carries no quota-related words.
+    let progress = super::create_fitting(&head, &binding, None, Some(4))
+        .expect("typed quota refusal yields cleanly for event-driven resumption");
+    assert_eq!(progress, 0);
+
+    // A transport fault with the same wording as a quota denial still fails the operation.
+    *mode.lock().unwrap() = Mode::UntypedStringWithQuotaAndDeferralText;
+    let err = super::create_fitting(&head, &binding, None, None)
+        .expect_err("untyped transport failure must not match quota/deferral substrings");
+    assert!(
+        format!("{err:#}").contains("deferred while measurement window"),
+        "{err:#}"
+    );
+
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+    drop(head);
+    drop(server);
+}

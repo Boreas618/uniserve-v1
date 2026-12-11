@@ -30,6 +30,8 @@
 //!
 //! | From | Message | To | Report |
 //! | --- | --- | --- | --- |
+//! | `Steady`, not draining | `ApplyProgram` / `install_program` | `Program`; refuses concurrent `Prepare` or `ApplyProgram` until installed, declined, or failed | — |
+//! | `Program` | program swap ended (installed, declined, or failed) | `Steady` | — |
 //! | `Steady`, serving | `Prepare` | `Preparing(n)`, `n` one past the generation that executes | — |
 //! | `Committing(n)` | `Prepare` | unchanged; the prepare waits for the commit's end and is taken then | — |
 //! | any other | `Prepare` | unchanged | `PrepareFailed` |
@@ -104,6 +106,10 @@ pub(crate) enum Update {
     /// The generation executes and is committed; the commit's job, which releases the generation
     /// the trial kept, still runs on the operations thread.
     Committing(u64),
+    /// A host-program hot swap (`ApplyProgram` / `install_program`) is queued or running on the
+    /// work/serial lanes; no generation `Prepare` or second `ApplyProgram` may interleave until it
+    /// finishes.
+    Program,
 }
 
 impl Lifecycle {
@@ -246,9 +252,11 @@ pub(crate) fn prepare(
         )));
     }
     if *update != Update::Steady {
-        return Err(prepare_failed(format!(
-            "a generation update is already in flight ({update:?})"
-        )));
+        let reason = match *update {
+            Update::Program => "a host-program update is already in flight".to_owned(),
+            other => format!("a generation update is already in flight ({other:?})"),
+        };
+        return Err(prepare_failed(reason));
     }
 
     let generation = match given {
@@ -265,6 +273,36 @@ pub(crate) fn prepare(
     Ok(generation)
 }
 
+/// `ApplyProgram` / `install_program`: occupies the update state machine (`Update::Program`)
+/// before dispatching to `Lane::Detached("work")` or `Lane::Serial`, preventing concurrent
+/// `Prepare` or `ApplyProgram` commands from interleaving while queued or in flight.
+pub(crate) fn begin_program(lifecycle: Lifecycle, update: &mut Update) -> Result<(), String> {
+    if let Some(refusal) = lifecycle.boundary_refusal() {
+        return Err(refusal.to_owned());
+    }
+    match *update {
+        Update::Steady => {
+            *update = Update::Program;
+            Ok(())
+        }
+        Update::Program => Err("a host-program update is already in progress".to_owned()),
+        Update::Preparing(_) | Update::Prepared(_) | Update::Trial(_) | Update::Committing(_) => {
+            Err("a generation update is already in progress".to_owned())
+        }
+    }
+}
+
+/// Completes an in-flight host-program update (`Update::Program`), deterministically restoring
+/// `Update::Steady` on success, decline, or error. Returns `true` when `Update::Program` was
+/// released.
+pub(crate) fn end_program(update: &mut Update) -> bool {
+    if *update != Update::Program {
+        return false;
+    }
+    *update = Update::Steady;
+    true
+}
+
 /// The generation whose commit a `Prepare` arriving now waits for: the update is `Committing`,
 /// and its commit still releases the generation the trial kept, which a preparation would find
 /// held. The caller keeps the prepare and takes it once the commit ended ([`commit_ended`]).
@@ -272,7 +310,11 @@ pub(crate) fn prepare(
 pub(crate) fn waits_for_commit(update: Update) -> Option<u64> {
     match update {
         Update::Committing(generation) => Some(generation),
-        Update::Steady | Update::Preparing(_) | Update::Prepared(_) | Update::Trial(_) => None,
+        Update::Steady
+        | Update::Program
+        | Update::Preparing(_)
+        | Update::Prepared(_)
+        | Update::Trial(_) => None,
     }
 }
 
@@ -305,8 +347,8 @@ pub(crate) fn superseded(update: &mut Update, in_flight: u64, next: u64) -> Opti
             Some(Stale::Discard(generation))
         }
         Update::Trial(_) => Some(Stale::Commit),
-        // A commit in flight is the ended update's own; the prepare waits for it.
-        Update::Steady | Update::Committing(_) => None,
+        // A commit or host-program swap in flight is never discarded by `superseded`.
+        Update::Steady | Update::Program | Update::Committing(_) => None,
     }
 }
 
@@ -356,7 +398,7 @@ pub(crate) fn switch(
             "a switch to generation {generation}, while generation {preparing} is still being \
              prepared"
         ),
-        Update::Steady | Update::Trial(_) | Update::Committing(_) => format!(
+        Update::Steady | Update::Program | Update::Trial(_) | Update::Committing(_) => format!(
             "a switch to generation {generation}, which this engine prepared nothing for: the \
              preparation failed or never arrived"
         ),
@@ -387,6 +429,9 @@ pub(crate) fn commit(update: &mut Update, executing: u64) -> Result<Option<u64>,
         }
         Update::Committing(_) => Ok(None),
         Update::Steady => Err(committed()),
+        Update::Program => Err(rolled_back(format!(
+            "a host-program update is in flight: generation {executing} executes"
+        ))),
         Update::Preparing(generation) | Update::Prepared(generation) => Err(rolled_back(format!(
             "the commit names generation {generation}, which is not on trial: generation \
              {executing} executes"
@@ -427,8 +472,10 @@ pub(crate) fn rollback(
             (generation, true)
         }
         Update::Preparing(generation) | Update::Prepared(generation) => (generation, false),
-        // A committed generation is not rolled back: what the command asks for holds already.
-        Update::Steady | Update::Committing(_) => return Err(rolled_back(reason.to_owned())),
+        // A committed generation or in-flight host-program swap is not rolled back here.
+        Update::Steady | Update::Program | Update::Committing(_) => {
+            return Err(rolled_back(reason.to_owned()));
+        }
     };
     *update = Update::Steady;
     Ok(left)
@@ -456,7 +503,7 @@ pub(crate) fn discarded_by_drain(update: &mut Update) -> Option<u64> {
             *update = Update::Steady;
             Some(generation)
         }
-        Update::Steady | Update::Trial(_) | Update::Committing(_) => None,
+        Update::Steady | Update::Program | Update::Trial(_) | Update::Committing(_) => None,
     }
 }
 
@@ -1027,5 +1074,43 @@ mod tests {
 
         let mut steady = Update::Steady;
         assert_eq!(discarded_by_drain(&mut steady), None);
+    }
+
+    #[test]
+    fn program_update_occupies_state_machine_and_blocks_interleaving_until_released() {
+        let mut update = Update::Steady;
+        assert_eq!(begin_program(Lifecycle::Serving, &mut update), Ok(()));
+        assert_eq!(update, Update::Program);
+
+        // Concurrent `ApplyProgram`, `Prepare`, `Switch`, `Commit`, `Rollback`, `superseded`, and
+        // `Drain` cannot interleave or clear `Update::Program` while queued/in flight.
+        assert!(begin_program(Lifecycle::Serving, &mut update).is_err());
+        assert_eq!(update, Update::Program);
+
+        let prep = prepare(Lifecycle::Serving, &mut update, 1, 2).expect_err("prepare refused");
+        assert!(matches!(kind(&prep), report::Kind::PrepareFailed(_)));
+        assert_eq!(update, Update::Program);
+
+        assert_eq!(waits_for_commit(update), None);
+        assert_eq!(superseded(&mut update, 1, 2), None);
+        assert_eq!(update, Update::Program);
+
+        let sw = switch(Lifecycle::Serving, &mut update, 2).expect_err("switch refused");
+        assert!(matches!(kind(&sw), report::Kind::PrepareFailed(_)));
+        assert_eq!(update, Update::Program);
+
+        let cm = commit(&mut update, 1).expect_err("commit refused");
+        assert!(matches!(kind(&cm), report::Kind::RolledBack(_)));
+        assert_eq!(update, Update::Program);
+
+        assert_eq!(discarded_by_drain(&mut update), None);
+        assert_eq!(update, Update::Program);
+
+        // Deterministic release returns to `Update::Steady` and re-opens `Prepare`/`begin_program`.
+        assert!(end_program(&mut update));
+        assert_eq!(update, Update::Steady);
+        assert!(!end_program(&mut update));
+        assert_eq!(prepare(Lifecycle::Serving, &mut update, 1, 2), Ok(2));
+        assert!(begin_program(Lifecycle::Serving, &mut update).is_err());
     }
 }

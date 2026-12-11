@@ -1149,6 +1149,30 @@ impl Drop for Remote {
     }
 }
 
+/// Decodes one settled peer response to a data plane operation into its typed [`OperatedReply`],
+/// preserving typed `fatal` ([`Error::Fatal`]) and `quota` ([`Error::Quota`]) discriminants.
+pub(crate) fn decode_operated(
+    rank: u32,
+    responded: std::result::Result<MainProcessResponse, MainProcessResponseError>,
+) -> Result<OperatedReply> {
+    match responded {
+        Ok(MainProcessResponse::Operated { reply }) => Ok(reply),
+        Ok(other) => Err(Error::transport(format!(
+            "rank {rank}'s engine process responded to an operation with {:?}",
+            other.kind()
+        ))),
+        Err(error) if error.fatal => Err(Error::Fatal(format!(
+            "rank {rank}'s engine process suffered a fatal operation fault: {error}"
+        ))),
+        Err(error) if error.quota => Err(Error::Quota(format!(
+            "rank {rank}'s engine process hit GPU quota: {error}"
+        ))),
+        Err(error) => Err(Error::transport(format!(
+            "rank {rank}'s engine process failed the operation: {error}"
+        ))),
+    }
+}
+
 /// The typed value a peer's data plane operation returned, once its response arrived.
 ///
 /// # Errors
@@ -1159,19 +1183,7 @@ pub(crate) fn operated(rank: u32, response: &PendingResponse) -> Result<Operated
     let responded = response
         .recv()
         .map_err(|_| Error::State("the peer link ended before it responded"))?;
-    match responded {
-        Ok(MainProcessResponse::Operated { reply }) => Ok(reply),
-        Ok(other) => Err(Error::transport(format!(
-            "rank {rank}'s engine process responded to an operation with {:?}",
-            other.kind()
-        ))),
-        Err(error) if error.fatal => Err(Error::Fatal(format!(
-            "rank {rank}'s engine process suffered a fatal operation fault: {error}"
-        ))),
-        Err(error) => Err(Error::transport(format!(
-            "rank {rank}'s engine process failed the operation: {error}"
-        ))),
-    }
+    decode_operated(rank, responded)
 }
 
 /// The scheduler node's side of the connection to the peer whose ranks start at `rank`: sends

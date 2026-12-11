@@ -739,6 +739,11 @@ pub(crate) struct MainProcessResponseError {
     pub code: Option<ErrorCode>,
     /// Whether the worker is unsafe to serve further requests.
     pub fatal: bool,
+    /// Whether the failure is a typed Storage Server / GPU quota refusal
+    /// (`storage::protocol::ErrorKind::Quota`), preserved across the peer wire without message
+    /// parsing.
+    #[serde(default)]
+    pub quota: bool,
     /// Optional worker phase that failed.
     pub phase: Option<String>,
     /// Call kind of the failed batch (for example `prefill`), or the forward
@@ -749,12 +754,26 @@ pub(crate) struct MainProcessResponseError {
 }
 
 impl MainProcessResponseError {
-    /// Constructs a recoverable operation error with `fatal = false`.
+    /// Constructs a recoverable operation error with `fatal = false` and `quota = false`.
     pub(crate) fn non_fatal(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             code: None,
             fatal: false,
+            quota: false,
+            phase: None,
+            route: None,
+        }
+    }
+
+    /// Constructs a recoverable typed GPU quota refusal carrying `quota = true` so the receiving
+    /// head classifies quota refusals strictly by wire discriminant without substring matching.
+    pub(crate) fn quota(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: None,
+            fatal: false,
+            quota: true,
             phase: None,
             route: None,
         }
@@ -767,6 +786,7 @@ impl MainProcessResponseError {
             message: message.into(),
             code: None,
             fatal: true,
+            quota: false,
             phase: None,
             route: None,
         }
@@ -1529,12 +1549,18 @@ mod link_tests {
                     message: "device fault on decode".into(),
                     code: Some(ErrorCode::ComputeError),
                     fatal: false,
+                    quota: false,
                     phase: Some("execute".into()),
                     route: Some("und.decode".into()),
                 },
                 requests: Vec::new(),
                 ended: 0,
             },
+            MainProcessResponse::failed_error(
+                MainProcessResponseError::quota("GPU room temporarily held by reclaim"),
+                &[],
+                0,
+            ),
             MainProcessResponse::failed("a device fault".into(), &stamped()[1..], 9),
         ]
     }
