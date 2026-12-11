@@ -15,10 +15,16 @@
 //!   with strict-priority Side-B deferral, five-rank total lock ordering (`LaunchBarrier <
 //!   DeviceWindow < CapturePlan < GraphDriver < DriverGate`), `GroupMode` collective participation,
 //!   and proof-only composed deadlock freedom (`GateSystem`).
+//! - `refinement` (`#[cfg(verus_keep_ghost)]`): proof-only refinement coupling both
+//!   [`lifecycle::GraphLifecycle`] and [`capture::CaptureCoordinator`] to the single runtime
+//!   address-region authority [`crate::regions::PermissionMap`] and transitively to
+//!   [`crate::ledger::model`] and [`crate::device::DeviceModel`].
 
 pub mod capture;
 pub mod gate;
 pub mod lifecycle;
+#[cfg(verus_keep_ghost)]
+pub mod refinement;
 
 pub use capture::{
     BucketId, CaptureAction, CaptureCoordinator, CaptureInput, CaptureOutput, GenId,
@@ -433,5 +439,137 @@ mod tests {
         assert_eq!(cc.readiness_settled(2, None), None);
         cc.mark_ready(2, (0, 7));
         assert_eq!(cc.readiness_settled(2, None), Some(Ok(())));
+    }
+
+    #[test]
+    fn graph_lifecycle_and_capture_coordinator_couple_with_permission_map() {
+        use crate::regions::{PermissionMap, RegionAccess, RegionInput, RegionOutput, RegionRule};
+
+        let step_pm = |pm: &mut PermissionMap, input: RegionInput| -> RegionOutput {
+            pm.take(input);
+            pm.next()
+                .expect("every PermissionMap input produces one output")
+        };
+
+        // 1. GraphLifecycle range lease + retarget inheritance <-> PermissionMap.
+        let mut lc = GraphLifecycle::new(1);
+        let mut pm = PermissionMap::new();
+        lc.map_range(7).unwrap();
+        let RegionOutput::Granted { region: r0 } = step_pm(
+            &mut pm,
+            RegionInput::Map {
+                start: 7,
+                bytes: 1,
+                access: RegionAccess::ReadWrite,
+            },
+        ) else {
+            panic!("expected Map granted");
+        };
+
+        let InstallOutcome::Installed(Some(src_gid)) =
+            lc.install_background(10, 1, true, &[7]).unwrap()
+        else {
+            panic!("expected source graph id");
+        };
+        let dst_gid = lc.retarget_graph(src_gid).unwrap();
+
+        // Owner gives back range 7 -> PermissionMap::Retire granted, Unmap refused while leased.
+        lc.give_back_range(7).unwrap();
+        assert_eq!(
+            step_pm(&mut pm, RegionInput::Retire { region: r0 }),
+            RegionOutput::Granted { region: r0 }
+        );
+        assert_eq!(
+            step_pm(&mut pm, RegionInput::Unmap { region: r0 }),
+            RegionOutput::Refused {
+                rule: RegionRule::State
+            }
+        );
+
+        // Dropping and returning `src_gid` alone does not free range 7 because `dst_gid` inherited it.
+        lc.drop_graph(src_gid).unwrap();
+        lc.return_leases(src_gid).unwrap();
+        assert_eq!(lc.release_range(7), Err(LifecycleError::RangeStillLeased));
+        assert_eq!(
+            step_pm(&mut pm, RegionInput::Unmap { region: r0 }),
+            RegionOutput::Refused {
+                rule: RegionRule::State
+            }
+        );
+
+        // Once `dst_gid` is also dropped and returned, ReleaseRange succeeds -> Drain + Unmap grant,
+        // and RemapRange allocates a strictly fresh region ID distinct from `r0`.
+        lc.drop_graph(dst_gid).unwrap();
+        lc.return_leases(dst_gid).unwrap();
+        lc.release_range(7).unwrap();
+        assert_eq!(
+            step_pm(&mut pm, RegionInput::Drain { region: r0 }),
+            RegionOutput::Granted { region: r0 }
+        );
+        assert_eq!(
+            step_pm(&mut pm, RegionInput::Unmap { region: r0 }),
+            RegionOutput::Granted { region: r0 }
+        );
+        lc.remap_range(7).unwrap();
+        let RegionOutput::Granted { region: r1 } = step_pm(
+            &mut pm,
+            RegionInput::Map {
+                start: 7,
+                bytes: 1,
+                access: RegionAccess::ReadWrite,
+            },
+        ) else {
+            panic!("expected Remap granted");
+        };
+        assert_ne!(r1, r0);
+
+        // 2. CaptureCoordinator generation drain <-> PermissionMap.
+        let mut cc = CaptureCoordinator::new();
+        let mut cpm = PermissionMap::new();
+        let RegionOutput::Granted { region: g1_reg } = step_pm(
+            &mut cpm,
+            RegionInput::Map {
+                start: 1,
+                bytes: 1,
+                access: RegionAccess::ReadWrite,
+            },
+        ) else {
+            panic!("expected gen 1 Map granted");
+        };
+        assert!(cc.register_instance(0, 1));
+        cc.cancel_and_drain(1);
+        assert_eq!(
+            step_pm(&mut cpm, RegionInput::Retire { region: g1_reg }),
+            RegionOutput::Granted { region: g1_reg }
+        );
+        // Default instance still holds gen 1 -> drain blocks and PermissionMap refuses Unmap.
+        assert!(!cc.complete_drain_for(1));
+        assert_eq!(
+            step_pm(&mut cpm, RegionInput::Unmap { region: g1_reg }),
+            RegionOutput::Refused {
+                rule: RegionRule::State
+            }
+        );
+        // Renew moves runner 0 off gen 1 -> CompleteDrain fires -> Drain + Unmap grant.
+        assert!(cc.enqueue_renew(0, 2));
+        assert_eq!(
+            cc.dispatch_next(),
+            CaptureAction::RunRenew {
+                runner: 0,
+                generation: 2
+            }
+        );
+        assert_eq!(
+            cc.dispatch_next(),
+            CaptureAction::CompleteDrain { generation: 1 }
+        );
+        assert_eq!(
+            step_pm(&mut cpm, RegionInput::Drain { region: g1_reg }),
+            RegionOutput::Granted { region: g1_reg }
+        );
+        assert_eq!(
+            step_pm(&mut cpm, RegionInput::Unmap { region: g1_reg }),
+            RegionOutput::Granted { region: g1_reg }
+        );
     }
 }
