@@ -518,6 +518,15 @@ fn report_to_core(report: &Report) -> Option<core::EngineReport> {
         Some(report::Kind::Shrunk(s)) => Some(core::EngineReport::Shrunk {
             host: s.host.clone(),
         }),
+        Some(report::Kind::Fault(f))
+            if proto::process::FaultKind::try_from(f.kind)
+                == Ok(proto::process::FaultKind::Drain) =>
+        {
+            Some(core::EngineReport::DrainFailed {
+                epoch: 0,
+                reason: f.reason.clone(),
+            })
+        }
         _ => Failure::of_report(report).map(|f| core::EngineReport::Fault(failure_to_core(f))),
     }
 }
@@ -812,7 +821,6 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
         "failed": m.failed,
         "incorrect": m.incorrect,
         "commitAsked": m.commit_asked,
-        "rollbackAsked": m.rollback_asked,
         "trialBegan": m.trial_began,
         "switchBegan": m.switch_began,
         "nodes": m.nodes.iter().map(core_node_json).collect::<Vec<_>>(),

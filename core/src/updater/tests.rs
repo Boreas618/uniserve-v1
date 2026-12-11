@@ -215,12 +215,8 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
                     "{:?}|{:?}|{:?}",
                     s.in_flight(),
                     s.ended_updates(),
-                    s.active_model().map(|u| (
-                        u.acknowledged,
-                        u.back,
-                        u.commit_asked,
-                        u.rollback_asked
-                    ))
+                    s.active_model()
+                        .map(|u| (u.acknowledged, u.back, u.commit_asked))
                 )
             },
             alphabet: |_: &Updater| alphabet.clone(),
@@ -1875,6 +1871,406 @@ fn untagged_zero_update_reports_are_ignored_while_faults_still_apply() {
     assert!(outputs.iter().any(|o| matches!(
         o,
         Output::Command(c) if matches!(c.command(), EngineCommand::Rollback { update: 1, .. })
+    )));
+    assert!(u.check().is_ok());
+}
+
+/// Helper: drives an epoch update to `Stage::Switching (!back)` with the target serving and the
+/// previous engine sent `Drain` (not yet drained).
+fn epoch_to_draining_switch(u: &mut Updater, spec: UpdateSpec, shares_regions: Option<bool>) {
+    u.take(Input::Apply { spec, now_ns: 10 });
+    let mut outputs = drain(u);
+    let mut t = 20u64;
+    loop {
+        let mut stepped = false;
+        for out in outputs.drain(..) {
+            match out {
+                Output::HoldSanitizer(h) => {
+                    assert!(h.held());
+                    u.take(h.done(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Spawn(s) => {
+                    u.take(s.started(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Claim(c) => {
+                    u.take(c.claimed(t));
+                    t += 10;
+                    stepped = true;
+                }
+                _ => {}
+            }
+        }
+        if !stepped {
+            break;
+        }
+        outputs = drain(u);
+    }
+
+    // Target parks -> Updater enters Switching and promotes target.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 10,
+            report: EngineReport::Parked {
+                generation: 2,
+                shares_regions,
+            },
+        }],
+        now_ns: t,
+    });
+    let _ = drain(u);
+    t += 10;
+
+    // Target serves -> Updater sends Drain to previous engine (launch 4) and stays in Switching.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 10,
+            report: EngineReport::Serving { generation: 2 },
+        }],
+        now_ns: t,
+    });
+    let outputs = drain(u);
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        Output::Command(c) if c.launch() == 4 && matches!(c.command(), EngineCommand::Drain { .. })
+    )));
+    assert_eq!(u.in_flight(), Some((1, Stage::Switching)));
+}
+
+#[test]
+fn rollback_during_epoch_switching_takes_effect_immediately_and_promotes_undrained_previous() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    let mut spec = epoch_spec(1, 2, WHOLE, false);
+    if let UpdateForm::Epoch(ref mut plan) = spec.form {
+        plan.launches[0].layout = "L1".to_owned();
+        plan.target_layouts = vec!["L1".to_owned()];
+    }
+    epoch_to_draining_switch(&mut u, spec, Some(false));
+
+    // Rollback arrives while previous engine (launch 4) is still draining and never sends Drained.
+    // It must take effect immediately (`back == true`) and promote launch 4 back to serving right
+    // away without waiting for `Drained`.
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "operator".to_owned()),
+        now_ns: 100,
+    });
+    let outputs = drain(&mut u);
+    assert!(
+        u.active_model().is_some_and(|m| m.back),
+        "rollback in Switching must take effect immediately instead of deferring"
+    );
+    assert!(
+        outputs.iter().any(|o| matches!(
+            o,
+            Output::Command(c)
+                if c.launch() == 4 && matches!(c.command(), EngineCommand::Promote { .. })
+        )),
+        "undrained previous engine must be promoted immediately on switch rollback: {outputs:?}"
+    );
+    assert_eq!(u.epochs()[&2].status, EpochStatus::Released);
+
+    // Previous engine resumes Serving directly (no Drained ever arrived) -> target drains and
+    // stops -> rollback settles cleanly.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::Serving { generation: 1 },
+        }],
+        now_ns: 110,
+    });
+    let outputs = drain(&mut u);
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        Output::Command(c) if c.launch() == 10 && matches!(c.command(), EngineCommand::Drain { .. })
+    )));
+
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 10,
+            report: EngineReport::Drained { epoch: 2 },
+        }],
+        now_ns: 120,
+    });
+    let mut outputs = drain(&mut u);
+    let mut t = 130u64;
+    let mut settled = None;
+    loop {
+        let mut stepped = false;
+        for out in outputs.drain(..) {
+            match out {
+                Output::Stop(s) => {
+                    u.take(s.exited(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Claim(c) => {
+                    u.take(c.claimed(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::HoldSanitizer(h) => {
+                    u.take(h.done(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::UpdateEnded { snapshot, .. } => settled = Some(*snapshot),
+                _ => {}
+            }
+        }
+        if !stepped {
+            break;
+        }
+        outputs = drain(&mut u);
+    }
+    assert_eq!(settled.map(|s| s.stage), Some(Stage::RolledBack));
+    assert_eq!(u.in_flight(), None);
+
+    // A subsequent update must be accepted rather than permanently rejected.
+    u.take(Input::Apply {
+        spec: epoch_spec(2, 3, WHOLE, false),
+        now_ns: t,
+    });
+    let _ = drain(&mut u);
+    assert_eq!(u.in_flight(), Some((2, Stage::Preparing)));
+    assert!(u.check().is_ok());
+}
+
+#[test]
+fn rollback_during_generation_switching_takes_effect_immediately() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: gen_spec(),
+        now_ns: 10,
+    });
+    let _ = drain(&mut u);
+    u.take(Input::Events {
+        events: vec![
+            EngineEvent::Report {
+                host: "host-0".to_owned(),
+                launch: 4,
+                report: EngineReport::Prepared {
+                    generation: 2,
+                    uncompared: Vec::new(),
+                    update: 1,
+                },
+            },
+            EngineEvent::Report {
+                host: "host-1".to_owned(),
+                launch: 5,
+                report: EngineReport::Prepared {
+                    generation: 2,
+                    uncompared: Vec::new(),
+                    update: 1,
+                },
+            },
+        ],
+        now_ns: 20,
+    });
+    let _ = drain(&mut u);
+    assert_eq!(u.in_flight(), Some((1, Stage::Switching)));
+
+    // Neither engine has reported Switched; rollback must take effect immediately.
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "operator".to_owned()),
+        now_ns: 30,
+    });
+    let outputs = drain(&mut u);
+    assert!(
+        u.active_model().is_some_and(|m| m.back),
+        "generation rollback in Switching must set back=true immediately"
+    );
+    let rolled_launches: Vec<u64> = outputs
+        .iter()
+        .filter_map(|o| match o {
+            Output::Command(c)
+                if matches!(c.command(), EngineCommand::Rollback { update: 1, .. }) =>
+            {
+                Some(c.launch())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rolled_launches, vec![4, 5]);
+    assert!(u.check().is_ok());
+}
+
+#[test]
+fn drain_failed_on_previous_and_target_exits_switching_cleanly() {
+    // 1. Cross-layout (`shares_regions = Some(false)`) previous engine reports `DrainFailed`:
+    //    rolls back immediately, promotes previous engine, and target rollback `DrainFailed`
+    //    stops the target rather than stalling rollback.
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    let mut spec = epoch_spec(1, 2, WHOLE, false);
+    if let UpdateForm::Epoch(ref mut plan) = spec.form {
+        plan.launches[0].layout = "L1".to_owned();
+        plan.target_layouts = vec!["L1".to_owned()];
+    }
+    epoch_to_draining_switch(&mut u, spec, Some(false));
+
+    // Wrong epoch tag is ignored.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::DrainFailed {
+                epoch: 99,
+                reason: "stale epoch".to_owned(),
+            },
+        }],
+        now_ns: 95,
+    });
+    assert!(drain(&mut u).is_empty());
+    assert!(!u.active_model().unwrap().back);
+
+    // Matching epoch tag triggers immediate rollback and promotes launch 4.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::DrainFailed {
+                epoch: 1,
+                reason: "target cannot fit migrated KV cache".to_owned(),
+            },
+        }],
+        now_ns: 100,
+    });
+    let outputs = drain(&mut u);
+    assert!(u.active_model().is_some_and(|m| m.back));
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        Output::Command(c)
+            if c.launch() == 4 && matches!(c.command(), EngineCommand::Promote { .. })
+    )));
+
+    // Previous engine returns to Serving -> target is sent Drain -> target reports DrainFailed
+    // -> Updater marks target left and stops it immediately without stalling.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::Serving { generation: 1 },
+        }],
+        now_ns: 110,
+    });
+    let _ = drain(&mut u);
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 10,
+            report: EngineReport::DrainFailed {
+                epoch: 2,
+                reason: "rollback target drain failed".to_owned(),
+            },
+        }],
+        now_ns: 120,
+    });
+    let mut outputs = drain(&mut u);
+    let mut saw_stop = false;
+    let mut t = 130u64;
+    let mut settled = None;
+    loop {
+        let mut stepped = false;
+        for out in outputs.drain(..) {
+            match out {
+                Output::Stop(s) => {
+                    assert_eq!(s.launch(), 10);
+                    saw_stop = true;
+                    u.take(s.exited(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Claim(c) => {
+                    u.take(c.claimed(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::HoldSanitizer(h) => {
+                    u.take(h.done(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::UpdateEnded { snapshot, .. } => settled = Some(*snapshot),
+                _ => {}
+            }
+        }
+        if !stepped {
+            break;
+        }
+        outputs = drain(&mut u);
+    }
+    assert!(
+        saw_stop,
+        "target DrainFailed during rollback must Stop the target"
+    );
+    let snap = settled.expect("rollback must settle cleanly");
+    assert_eq!(snap.stage, Stage::RolledBack);
+    assert_eq!(
+        snap.failure.as_ref().and_then(|f| f.tag.as_deref()),
+        Some("drain_fault")
+    );
+    assert_eq!(u.in_flight(), None);
+
+    // Subsequent update is accepted cleanly.
+    u.take(Input::Apply {
+        spec: epoch_spec(2, 3, WHOLE, false),
+        now_ns: t,
+    });
+    let _ = drain(&mut u);
+    assert_eq!(u.in_flight(), Some((2, Stage::Preparing)));
+    assert!(u.check().is_ok());
+}
+
+#[test]
+fn drain_failed_during_trial_after_steering_to_whole_rolls_back_immediately() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    let mut spec = epoch_spec(1, 2, 500, false);
+    if let UpdateForm::Epoch(ref mut plan) = spec.form {
+        plan.launches[0].layout = "L1".to_owned();
+        plan.target_layouts = vec!["L1".to_owned()];
+    }
+    epoch_to_trial(&mut u, spec);
+
+    // Steer share to WHOLE during Trial -> previous engine starts draining.
+    u.take(Input::Steer {
+        recompute: false,
+        share: WHOLE,
+        now_ns: 200,
+    });
+    let outputs = drain(&mut u);
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        Output::Command(c) if c.launch() == 4 && matches!(c.command(), EngineCommand::Drain { .. })
+    )));
+
+    // Untagged `DrainFailed { epoch: 0 }` during Trial drain rolls back immediately and promotes 4.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::DrainFailed {
+                epoch: 0,
+                reason: "target out of space".to_owned(),
+            },
+        }],
+        now_ns: 210,
+    });
+    let outputs = drain(&mut u);
+    assert!(u.active_model().is_some_and(|m| m.back));
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        Output::Command(c)
+            if c.launch() == 4 && matches!(c.command(), EngineCommand::Promote { .. })
     )));
     assert!(u.check().is_ok());
 }

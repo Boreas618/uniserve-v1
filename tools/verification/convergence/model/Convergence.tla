@@ -598,7 +598,7 @@ Receive(l) ==
                     /\ graph' = IF IsHead(l) /\ "RollbackPerRank" \in Hazards
                                 THEN AllRanks(l, LAMBDA r : [b \in Buckets |-> e.gen]) ELSE graph
                     /\ UNCHANGED <<released, switching, pages>>
-               [] m.k = "promote" /\ e.life = "parked" ->
+               [] m.k = "promote" /\ e.life \in {"parked", "draining", "serving"} ->
                     /\ eng' = [eng EXCEPT ![l].life = "serving"]
                     /\ Report(l, [k |-> "serving", g |-> e.gen])
                     /\ UNCHANGED <<stream, graph, released, switching, pages>>
@@ -689,11 +689,13 @@ GoesBack(w) ==
     /\ UNCHANGED <<daemonVars, cmds, hellos, exits, effectVars, pos, graph, installed, released, switching,
                    ran, misrun, rolledAt, rolledGens, blockVars>>
 
-\* An engine reports a fault: a wrong value it computed (`incorrect`), or any other.
+\* An engine reports a fault: a wrong value it computed (`incorrect`), a drain failure while
+\* draining (`drain_failed`), or any other fault (`fault`).
 Fault(l) ==
     /\ Alive(l) /\ faults > 0
     /\ faults' = faults - 1
-    /\ \E k \in {"fault", "incorrect"} : Report(l, [k |-> k])
+    /\ \/ \E k \in {"fault", "incorrect"} : Report(l, [k |-> k])
+       \/ eng[l].life = "draining" /\ Report(l, [k |-> "drain_failed", epoch |-> Info[l].epoch])
     /\ UNCHANGED <<daemonVars, cmds, hellos, exits, eng, effectVars, batchVars, blockVars>>
 
 \* A process is lost; its node reports the exit.

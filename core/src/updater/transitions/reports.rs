@@ -362,6 +362,9 @@ impl Updater {
             (Stage::Preparing, _, EngineReport::PrepareFailed { reason, .. }) => {
                 self.abandon(Failure::new(FailureKind::PrepareFailed, reason), now_ns);
             }
+            (Stage::Preparing, _, EngineReport::DrainFailed { reason, .. }) => {
+                self.abandon(drain_failure(reason), now_ns);
+            }
             (Stage::Switching, false, EngineReport::Serving { generation: held }) => {
                 let mismatch = match &self.active {
                     Some(u) => match &u.form {
@@ -434,6 +437,26 @@ impl Updater {
                 hvec.push(host);
                 self.emit_grow_on(hvec.as_slice(), growing.as_slice());
             }
+            (Stage::Switching, true, EngineReport::DrainFailed { epoch, .. }) => {
+                let mut stop: Option<(String, u64)> = None;
+                if let Some(mut u) = self.active.take() {
+                    if let ActiveForm::Epoch(mut t) = u.form {
+                        let matches_epoch = epoch == 0 || t.targets[target].epoch == epoch;
+                        if matches_epoch {
+                            let ghost tlen = t.targets@.len();
+                            if idx_set_insert(&mut t.target_left, target, Ghost(tlen)) {
+                                stop = Some((clone_string(&u.group), t.targets[target].launch));
+                            }
+                        }
+                        u.form = ActiveForm::Epoch(t);
+                    }
+                    self.active = Some(u);
+                }
+                if let Some((group, launch)) = stop {
+                    let ticket = self.issue();
+                    self.emit(Output::Stop(Stop { ticket, group, launch }));
+                }
+            }
             (Stage::Switching, true, EngineReport::Fault(_)) => {
                 let mut stop: Option<(String, u64)> = None;
                 if let Some(mut u) = self.active.take() {
@@ -450,6 +473,10 @@ impl Updater {
                     let ticket = self.issue();
                     self.emit(Output::Stop(Stop { ticket, group, launch }));
                 }
+            }
+            (Stage::Switching, false, EngineReport::DrainFailed { reason, .. })
+            | (Stage::Trial, _, EngineReport::DrainFailed { reason, .. }) => {
+                self.roll_back(drain_failure(reason), Some(target), now_ns);
             }
             (Stage::Switching, false, EngineReport::Fault(failure))
             | (Stage::Trial, _, EngineReport::Fault(failure)) => {
@@ -506,21 +533,30 @@ impl Updater {
             None => false,
         };
         match (stage, back, report) {
-            (_, back, EngineReport::Drained { epoch }) if drains => {
-                let mut should_promote = false;
+            (_, _, EngineReport::Drained { epoch }) if drains => {
                 if let Some(mut u) = self.active.take() {
                     if u.nodes[node].epoch == epoch {
                         if let ActiveForm::Epoch(mut t) = u.form {
                             let ghost nlen = u.nodes@.len();
                             let _ = idx_set_insert(&mut t.drained, node, Ghost(nlen));
-                            should_promote = back && !idx_set_contains(&t.relaunch_due, node);
                             u.form = ActiveForm::Epoch(t);
                         }
                     }
                     self.active = Some(u);
                 }
-                if should_promote {
-                    self.promote_previous(node);
+            }
+            // Explicit drain failure (e.g., target has no room for migrated cache) rolls the
+            // update back immediately regardless of whether regions are shared across layouts.
+            (Stage::Switching, false, EngineReport::DrainFailed { epoch, reason })
+            | (Stage::Trial, false, EngineReport::DrainFailed { epoch, reason }) => {
+                if draining {
+                    let matches_epoch = match &self.active {
+                        Some(u) => epoch == 0 || u.nodes[node].epoch == epoch,
+                        None => false,
+                    };
+                    if matches_epoch {
+                        self.roll_back(drain_failure(reason), None, now_ns);
+                    }
                 }
             }
             (Stage::Switching, true, EngineReport::Serving { .. }) => {
@@ -618,41 +654,6 @@ impl Updater {
         if let Some(epoch) = serve_epoch {
             // The previous epoch serving again takes every new request of its replicas.
             self.emit(Output::Route { epoch, share: WHOLE });
-        }
-    }
-
-    pub(super) fn promote_previous(&mut self, node_idx: usize)
-        requires
-            old(self).wf(),
-            old(self).active.is_some(),
-            node_idx < old(self).active.unwrap().nodes@.len(),
-        ensures
-            Self::step_wf(*old(self), *final(self)),
-            final(self).spec_view() == old(self).spec_view(),
-    {
-        let cmd = match &self.active {
-            Some(u) => match &u.form {
-                ActiveForm::Epoch(t) => {
-                    let node = &u.nodes[node_idx];
-                    Some((
-                        clone_string(&node.host),
-                        node.launch,
-                        EngineCommand::Promote {
-                            recompute: t.plan.recompute,
-                            grow: drains_across(node, t.targets.as_slice(), t.plan.target_layouts.as_slice()),
-                        },
-                    ))
-                }
-                ActiveForm::Generation | ActiveForm::Recovery(_) => None,
-            },
-            None => None,
-        };
-        if let Some((host, launch, command)) = cmd {
-            self.emit(Output::Command(Command {
-                host,
-                launch,
-                command,
-            }));
         }
     }
 

@@ -56,7 +56,6 @@ pub ghost struct SpecActiveUpdate {
     pub back: bool,
     pub failed: bool,
     pub commit_asked: bool,
-    pub rollback_asked: bool,
     pub switch_began: bool,
     pub trial_began: bool,
     pub nodes_len: nat,
@@ -787,13 +786,19 @@ pub open spec fn spec_updater_rollback(pre: SpecUpdater, post: SpecUpdater) -> b
         Some(u) => match u.stage {
             Stage::Preparing => spec_updater_abandon(pre, post),
             Stage::Switching if !u.back => {
-                &&& post.active == Some(SpecActiveUpdate { rollback_asked: true, ..u })
-                &&& post.continuation == pre.continuation
-                &&& post.trial_observing == pre.trial_observing
-                &&& post.records == pre.records
-                &&& post.unavailable == pre.unavailable
-                &&& post.retire == pre.retire
-                &&& post.ended == pre.ended
+                ||| {
+                    &&& post.active.is_some()
+                    &&& post.active.unwrap().number == u.number
+                    &&& post.active.unwrap().is_epoch == u.is_epoch
+                    &&& post.active.unwrap().back
+                    &&& post.ended == pre.ended
+                }
+                ||| {
+                    &&& post.active.is_none()
+                    &&& !post.trial_observing
+                    &&& post.continuation == SpecContinuation::None
+                    &&& post.ended == spec_ended_append(pre.ended, (u.number, Stage::RolledBack))
+                }
             }
             Stage::Trial => {
                 ||| {
