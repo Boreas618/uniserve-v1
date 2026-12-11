@@ -178,8 +178,8 @@ pub(in crate::server) fn allocate_on(transfer: &mut Client) -> ([u8; 16], u64) {
 }
 
 #[test]
-fn local_copy_delegation_requires_same_pid_v57_and_device_spans() {
-    use ::storage::protocol::{LOCAL_COPY_VERSION, Region, Span};
+fn local_copy_delegation_requires_same_pid_opt_in_and_device_spans() {
+    use ::storage::protocol::{Region, Span, VERSIONS};
 
     let dir = tempfile::tempdir().unwrap();
     let (listener, _lock) = bound(&dir.path().join("storage.sock"));
@@ -189,8 +189,8 @@ fn local_copy_delegation_requires_same_pid_v57_and_device_spans() {
     let (s2, _c2) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut head1 = super::connections::admit_unix(s1).unwrap();
     let mut head2 = super::connections::admit_unix(s2).unwrap();
-    head1.version = LOCAL_COPY_VERSION;
-    head2.version = LOCAL_COPY_VERSION;
+    head1.version = VERSIONS.newest();
+    head2.version = VERSIONS.newest();
     head1.pid = 4242;
     head2.pid = 4242;
     server.connections.clients.insert(1, head1);
@@ -231,7 +231,7 @@ fn local_copy_delegation_requires_same_pid_v57_and_device_spans() {
         destination_pitch: 0,
     };
 
-    // Same PID + version >= 57 WITHOUT explicit `SetLocalCopy { enabled: true }` opt-in MUST NOT
+    // Same PID WITHOUT explicit `SetLocalCopy { enabled: true }` opt-in MUST NOT
     // delegate (regression for `#2024`/`#2102`: plain `Role::Head` clients without an active
     // `Event::LocalCopy` reader loop must route through Transfer Server rather than hanging).
     assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
@@ -266,11 +266,6 @@ fn local_copy_delegation_requires_same_pid_v57_and_device_spans() {
     server.connections.clients.get_mut(&1).unwrap().pid = 9999;
     assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
     server.connections.clients.get_mut(&1).unwrap().pid = 4242;
-
-    // Older protocol client => stays on Transfer Server.
-    server.connections.clients.get_mut(&2).unwrap().version = LOCAL_COPY_VERSION - 1;
-    assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
-    server.connections.clients.get_mut(&2).unwrap().version = LOCAL_COPY_VERSION;
 
     // Pending local copy completion enforces owning head identity and clears quiescence.
     server.transfers.local_copies.insert(
@@ -360,7 +355,7 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
     let (srv_head, cli_head) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut conn_head = service::Connection::new(cli_head).unwrap();
     let mut head = super::connections::admit_unix(srv_head).unwrap();
-    head.version = ::storage::protocol::LOCAL_COPY_VERSION;
+    head.version = ::storage::protocol::VERSIONS.newest();
     head.role = Some(Role::Head {
         deployment: "dep".to_owned(),
         epoch: 1,
@@ -425,7 +420,7 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
     let mut conn_b = service::Connection::new(cli_b).unwrap();
 
     let mut head_client = super::connections::admit_unix(srv_a).unwrap();
-    head_client.version = ::storage::protocol::LOCAL_COPY_VERSION;
+    head_client.version = ::storage::protocol::VERSIONS.newest();
     head_client.role = Some(Role::Worker {
         scope: scope_a,
         generation: 1,
@@ -439,7 +434,7 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
     server.enter_ledger(1, &role, (pid, pidfd));
 
     let mut holder_client = super::connections::admit_unix(srv_b).unwrap();
-    holder_client.version = ::storage::protocol::LOCAL_COPY_VERSION;
+    holder_client.version = ::storage::protocol::VERSIONS.newest();
     holder_client.role = Some(Role::Worker {
         scope: scope_b,
         generation: 2,

@@ -23,15 +23,12 @@ use hlse_core::handles::{Access, Extent, Handles};
 use hlse_core::ledger::Term;
 use hlse_core::registry::{Binding, Registry};
 use hlse_core::requests::{Input as ReqInput, Requests, Stop};
-use hlse_core::scheduler::{Budget, Input as SchedInput, Output as SchedOutput, Scheduler};
+use hlse_core::scheduler::{Answer, Budget, Input as SchedInput, Output as SchedOutput, Scheduler};
 use hlse_core::serving::{
     Arrival, End, Event, Input as ServInput, Launch as ServLaunch, Output as ServOutput,
     RowOutcome, Serving, ServingConfig,
 };
 use hlse_core::{Fault, Key, Machine};
-
-/// An answer of a scheduler's step decision.
-type Answer<'s> = Vec<(Pick<'s, GroupId>, Vec<(Pick<'s, RequestId>, NonZeroU32)>)>;
 
 /// The answer that computes, on each group `plan` names, the requests it lists with their
 /// tokens: the picks a schedule chooses, by the views the decision lent with them.

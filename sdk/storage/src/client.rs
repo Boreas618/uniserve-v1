@@ -1221,16 +1221,9 @@ impl Client {
         }
     }
 
-    /// See [`Request::LocalCopyDone`] (version 57): report completion (or Transfer Server fallback)
-    /// for a same-PID [`Event::LocalCopy`] task delegated to this engine host.
+    /// See [`Request::LocalCopyDone`]: report completion (or Transfer Server fallback) for a
+    /// same-PID [`Event::LocalCopy`] task delegated to this engine host.
     pub fn local_copy_done(&mut self, number: u64, ok: bool, fallback: bool) -> Result<()> {
-        if self.version < crate::protocol::LOCAL_COPY_VERSION {
-            return Err(Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve local_copy_done ({} required)",
-                self.version,
-                crate::protocol::LOCAL_COPY_VERSION,
-            )));
-        }
         match self
             .request(
                 &Request::LocalCopyDone {
@@ -1247,16 +1240,9 @@ impl Client {
         }
     }
 
-    /// See [`Request::SetLocalCopy`] (version 58): opt this local engine head in or out of
-    /// receiving delegated same-PID [`Event::LocalCopy`] tasks.
+    /// See [`Request::SetLocalCopy`]: opt this local engine head in or out of receiving delegated
+    /// same-PID [`Event::LocalCopy`] tasks.
     pub fn set_local_copy(&mut self, enabled: bool) -> Result<()> {
-        if self.version < crate::protocol::LOCAL_COPY_OPT_IN_VERSION {
-            return Err(Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve set_local_copy ({} required)",
-                self.version,
-                crate::protocol::LOCAL_COPY_OPT_IN_VERSION,
-            )));
-        }
         match self.request(&Request::SetLocalCopy { enabled }, &[])?.0 {
             Response::LocalCopyNoted => Ok(()),
             other => Err(unexpected("set_local_copy", &other)),

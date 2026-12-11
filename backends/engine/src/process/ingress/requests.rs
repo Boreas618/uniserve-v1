@@ -914,22 +914,10 @@ impl EpochLoop {
     }
 
     /// Queues one unit of a request's events for front `front`, each naming the request by
-    /// `local`, the identity that front gives it. On a link that agreed on
-    /// [`proto::STEP_EVENTS`] the unit is one `Events` frame, which the daemon hands the request's
-    /// consumer whole; a frame carries one artifact at most, so a unit of two is written as one
-    /// frame per artifact. On an earlier link each event is a frame of its own: a daemon serves on
-    /// with an engine an earlier image started in the version its hello agreed, and a sender uses
-    /// a version's additions only on a link that agreed on it ([`proto::ENGINE_INTERFACE`]). That
-    /// branch leaves when the window's oldest version passes [`proto::STEP_EVENTS`].
+    /// `local`, the identity that front gives it. Each unit is written as one `Events` frame,
+    /// which the daemon hands the request's consumer whole; a frame carries one artifact at most,
+    /// so a unit of two is written as one frame per artifact.
     fn write_unit(&mut self, front: usize, local: RequestId, unit: Vec<(wire::Event, Media)>) {
-        if self.links.agreed.0 < proto::STEP_EVENTS {
-            for (mut event, media) in unit {
-                event.request = local.0;
-                self.queue(front, from_engine::Kind::Event(event), media.as_ref());
-            }
-            return;
-        }
-
         let mut frame: Vec<wire::Event> = Vec::with_capacity(unit.len());
         let mut carried: Media = None;
         for (mut event, media) in unit {

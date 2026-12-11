@@ -268,14 +268,6 @@ use crate::runtime::{Open, Opened};
 /// `Role::Head` clients without an active event loop route cleanly through the Transfer Server.
 pub const VERSIONS: service::Versions = service::Versions::new(58, 58);
 
-/// First storage protocol version supporting same-PID in-engine local copy delegation
-/// ([`Event::LocalCopy`] / [`Request::LocalCopyDone`]).
-pub const LOCAL_COPY_VERSION: u32 = 57;
-
-/// First storage protocol version requiring explicit head opt-in ([`Request::SetLocalCopy`])
-/// before the server delegates same-PID [`Event::LocalCopy`] spans.
-pub const LOCAL_COPY_OPT_IN_VERSION: u32 = 58;
-
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
 /// pages): a host whose server does not respond within it is taken as unresponsive, so a transfer

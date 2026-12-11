@@ -1077,7 +1077,7 @@ impl Completion {
         Ok(comp)
     }
 
-    /// Decodes an arena-tagged `Upcall` (variant 32, introduced in [`ARENA_UPCALL_SINCE`]).
+    /// Decodes an arena-tagged `Upcall` (variant 32).
     pub(super) fn decode_upcall_arena(
         Ghost(id): Ghost<RequestId>,
         reader: &mut Reader<'_>,
