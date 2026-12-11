@@ -684,7 +684,7 @@ fn an_exported_block_follows_the_storage_a_restore_maps() {
 /// A single pool chunk spanning multiple VMM granularity units (`4 * granularity`) maps,
 /// suspends, and restores cleanly using whole-mapping `cuMemSetAccess`.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn multi_granularity_pool_chunk_maps_suspends_and_restores() {
     let _driver = exclusive_driver();
     let device = platform::Device::new(DEVICE).unwrap();
