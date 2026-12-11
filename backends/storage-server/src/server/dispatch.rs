@@ -285,11 +285,21 @@ impl Server {
         })
     }
 
-    /// Drain every ready high-priority request across all clients.
+    /// Drain every ready high-priority request across all clients, repeating passes while any
+    /// request made progress so a higher-`ClientId` report (such as `Request::Measured`,
+    /// `Released`, `Reclaimed`, or `WindowEnd`) immediately unblocks lower-`ClientId` waiters.
     pub(super) fn serve_high_queues(&mut self) {
-        let ids: Vec<ClientId> = self.connections.clients.keys().copied().collect();
-        for id in ids {
-            while self.serve_one(id, true) == StepQueue::Continued {}
+        loop {
+            let mut progressed = false;
+            let ids: Vec<ClientId> = self.connections.clients.keys().copied().collect();
+            for id in ids {
+                while self.serve_one(id, true) == StepQueue::Continued {
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
         }
     }
 
