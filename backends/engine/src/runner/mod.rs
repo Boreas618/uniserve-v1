@@ -504,6 +504,24 @@ pub trait Runner: Forward {
     /// entry for, or a writable one for, where the batch writes.
     fn prepare_inputs(&mut self, batch: &ScheduleOutput, tables: &PageTable) -> Result<Bucket>;
 
+    /// Completes all fallible pre-collective preparation for `batch` over `tables` (input, bucket,
+    /// page-table, quota, and buffer checks/staging) without launching any cross-rank collective.
+    ///
+    /// Invoked on every rank of a cross-host coordinated batch before the group's prepare/release
+    /// barrier so any preparation failure aborts the entire group before any host enters NCCL.
+    /// Runners that stage state here consume it in the subsequent [`Runner::start`] /
+    /// [`Runner::execute`] call and discard it if [`Runner::abort_prepared`] is called.
+    fn prepare_batch(&mut self, batch: &ScheduleOutput, tables: &PageTable) -> Result<()> {
+        let _ = (batch, tables);
+        Ok(())
+    }
+
+    /// Discards any pre-staged batch state created by [`Runner::prepare_batch`] when the group
+    /// aborts `batch` at the cross-host prepare barrier before entering collective execution.
+    fn abort_prepared(&mut self, batch: crate::batch::BatchId) {
+        let _ = batch;
+    }
+
     /// One step: prepare the inputs from `batch` and `tables`, run the bucket's graph, read the
     /// outputs. Returns the outputs with the observed end of the step's work on every stream of
     /// the runner it was issued on: the outputs are read on the host only once the device

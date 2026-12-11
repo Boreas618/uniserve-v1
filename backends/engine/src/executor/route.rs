@@ -60,11 +60,13 @@ use super::messages::MainProcessRequest;
 use crate::batch::ScheduleOutput;
 use storage::runtime::{Completion, GroupId, Request, RequestId};
 
-use super::peers::Remote;
+use super::peers::{PrepareCallback, Remote};
 use crate::worker::capture::{ColdNotify, Key};
 use crate::worker::completion::{Fault, Status, Submission};
 use crate::worker::{Error, Result};
-use crate::worker::{PassGate, Watermark, Worker, alone};
+use crate::worker::{
+    PassGate, PrepareGate, PrepareOutcome, PrepareTicket, Watermark, Worker, alone,
+};
 use service::lock;
 
 type ColdItem = (GroupId, u64, Key);
@@ -265,6 +267,190 @@ impl GroupOrder {
     }
 }
 
+/// Cross-host Phase-1/Phase-2 batch release coordinator held by the scheduler node for one
+/// coordinated multi-host batch (`participating_hosts > 1`).
+///
+/// Tracks readiness across all participating local workers and remote peer links. Only once every
+/// party reports Phase-1 preparation success does it broadcast [`PrepareOutcome::Proceed`] to all
+/// local workers and send `ReleaseBatch { proceed: true }` to all participating remote peers. The
+/// first failure (prepare error, dispatch failure, disconnect, or worker close) atomically decides
+/// [`PrepareOutcome::Abort`] and notifies all waiting local workers and already-dispatched peers.
+struct BatchBarrier {
+    group: GroupId,
+    sequence: u64,
+    gate: Arc<PrepareGate>,
+    state: Mutex<BatchBarrierState>,
+}
+
+struct BatchBarrierState {
+    remaining: usize,
+    dispatched: Vec<Arc<Remote>>,
+    decision: Option<PrepareOutcome>,
+}
+
+impl BatchBarrier {
+    fn new(group: GroupId, sequence: u64, parties: usize) -> Arc<Self> {
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let weak_barrier = Weak::clone(weak);
+            let gate = PrepareGate::with_on_abort(move |reason| {
+                if let Some(barrier) = weak_barrier.upgrade() {
+                    barrier.abort(reason);
+                }
+            });
+            Self {
+                group,
+                sequence,
+                gate,
+                state: Mutex::new(BatchBarrierState {
+                    remaining: parties,
+                    dispatched: Vec::new(),
+                    decision: None,
+                }),
+            }
+        })
+    }
+
+    fn register_remote(&self, link: Arc<Remote>) {
+        let immediate = {
+            let mut state = lock(&self.state);
+            if let Some(decision) = state.decision.clone() {
+                Some((link, decision))
+            } else {
+                state.dispatched.push(link);
+                None
+            }
+        };
+        if let Some((link, decision)) = immediate {
+            self.send_release(&link, &decision);
+        }
+    }
+
+    /// Linearizes the terminal decision on `self.gate` (the single source of truth shared with
+    /// local workers and `Queue::{wait_prepare, begin_close}`), commits that winning decision to
+    /// `self.state`, and broadcasts `ReleaseBatch` to every dispatched remote peer without ever
+    /// nesting `gate.state` and `self.state`.
+    fn settle(&self, proposed: PrepareOutcome) {
+        let (winning, _) = self.gate.settle(proposed);
+        let release = {
+            let mut state = lock(&self.state);
+            if state.decision.is_some() {
+                return;
+            }
+            state.decision = Some(winning.clone());
+            std::mem::take(&mut state.dispatched)
+        };
+        for link in release {
+            self.send_release(&link, &winning);
+        }
+    }
+
+    fn report_ok(&self) {
+        let ready = {
+            let mut state = lock(&self.state);
+            if state.decision.is_some() {
+                return;
+            }
+            state.remaining = state.remaining.saturating_sub(1);
+            state.remaining == 0
+        };
+        if ready {
+            self.settle(PrepareOutcome::Proceed);
+        }
+    }
+
+    fn abort(&self, reason: String) {
+        self.settle(PrepareOutcome::Abort(reason));
+    }
+
+    fn send_release(&self, link: &Remote, outcome: &PrepareOutcome) {
+        match outcome {
+            PrepareOutcome::Proceed => link.release_batch(self.group, self.sequence, true, None),
+            PrepareOutcome::Abort(reason) => {
+                link.release_batch(self.group, self.sequence, false, Some(reason.clone()));
+            }
+        }
+    }
+}
+
+/// Peer-host Phase-1 aggregator for one coordinated batch received from the scheduler node: waits
+/// for every participating local worker on this host to finish preparation before reporting
+/// `BatchPrepared { ok: true }`, or immediately aborts sibling local workers and reports
+/// `BatchPrepared { ok: false }` on the first local preparation failure.
+struct HostPrepare {
+    prepared: Arc<Mutex<BTreeMap<u64, Arc<PrepareGate>>>>,
+    sequence: u64,
+    gate: Arc<PrepareGate>,
+    state: Mutex<HostPrepareState>,
+}
+
+struct HostPrepareState {
+    remaining: usize,
+    on_prepared: Option<PrepareCallback>,
+}
+
+impl HostPrepare {
+    fn new(
+        prepared: Arc<Mutex<BTreeMap<u64, Arc<PrepareGate>>>>,
+        sequence: u64,
+        parties: usize,
+        on_prepared: PrepareCallback,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let weak_peer = Weak::clone(weak);
+            let gate = PrepareGate::with_on_abort(move |reason| {
+                if let Some(peer) = weak_peer.upgrade() {
+                    peer.abort(reason);
+                }
+            });
+            Self {
+                prepared,
+                sequence,
+                gate,
+                state: Mutex::new(HostPrepareState {
+                    remaining: parties,
+                    on_prepared: Some(on_prepared),
+                }),
+            }
+        })
+    }
+
+    fn report_ok(&self) {
+        let callback = {
+            let mut state = lock(&self.state);
+            if state.on_prepared.is_none() {
+                return;
+            }
+            state.remaining = state.remaining.saturating_sub(1);
+            if state.remaining > 0 {
+                return;
+            }
+            state.on_prepared.take()
+        };
+        let Some(callback) = callback else {
+            return;
+        };
+        // Re-check `self.gate` after claiming `on_prepared`: if a sibling local worker's
+        // `Queue::{wait_prepare, begin_close}` already aborted the gate before `on_abort`
+        // reached `HostPrepare::abort`, report `ok: false` so the scheduler node never releases
+        // remote hosts into a collective while a local peer worker already exited.
+        if let Some(reason) = self.gate.abort_reason() {
+            lock(&self.prepared).remove(&self.sequence);
+            callback(false, Some(reason));
+        } else {
+            callback(true, None);
+        }
+    }
+
+    fn abort(&self, reason: String) {
+        let callback = lock(&self.state).on_prepared.take();
+        self.gate.abort(reason.clone());
+        lock(&self.prepared).remove(&self.sequence);
+        if let Some(callback) = callback {
+            callback(false, Some(reason));
+        }
+    }
+}
+
 /// One worker group's ranks, as [`Route`] hands them the group's jobs.
 struct Group {
     watermark: Arc<Watermark>,
@@ -276,6 +462,9 @@ struct Group {
     /// The group's numbers (the executor's verified [`Sequencer`]) and partial-dispatch fault
     /// fence, held while any job is passed to the ranks so every rank sees jobs in one order.
     next: Mutex<GroupOrder>,
+    /// Active peer-side prepare gates keyed by batch sequence, resolved by incoming
+    /// `MainProcessRequest::ReleaseBatch` frames or aborted when the upstream peer link closes.
+    prepared: Arc<Mutex<BTreeMap<u64, Arc<PrepareGate>>>>,
 }
 
 impl Route {
@@ -342,6 +531,7 @@ impl Route {
                 workers: ranks,
                 remotes: links,
                 next: Mutex::new(GroupOrder::new()),
+                prepared: Arc::new(Mutex::new(BTreeMap::new())),
             }));
         }
 
@@ -489,7 +679,7 @@ impl Route {
                 group.watermark.group().0
             )));
         };
-        group.hand(sequence, batch, named, false, &mut order)
+        group.hand(sequence, batch, named, false, None, &mut order)
     }
 
     /// Hands `batch`, which the scheduler node numbered `sequence`, to this process's ranks of
@@ -507,6 +697,30 @@ impl Route {
         batch: ScheduleOutput,
         pass: bool,
     ) -> Result<Submission> {
+        self.run_inner(sequence, batch, pass, None)
+    }
+
+    /// Like [`Self::run`], participating in the cross-host two-phase batch prepare/release
+    /// barrier: invokes `on_prepared` once all local running ranks complete Phase-1 preparation
+    /// (or immediately on the first preparation failure) and holds them at the prepare gate until
+    /// [`Self::release_batch`] or [`Self::abort_all_prepared`] resolves `sequence`.
+    pub(super) fn run_coordinated(
+        &self,
+        sequence: u64,
+        batch: ScheduleOutput,
+        pass: bool,
+        on_prepared: PrepareCallback,
+    ) -> Result<Submission> {
+        self.run_inner(sequence, batch, pass, Some(on_prepared))
+    }
+
+    fn run_inner(
+        &self,
+        sequence: u64,
+        batch: ScheduleOutput,
+        pass: bool,
+        peer_prepare: Option<PrepareCallback>,
+    ) -> Result<Submission> {
         let group = self.group(batch.group)?;
         let named = if pass { None } else { alone(&batch)? };
         let once = group
@@ -523,7 +737,50 @@ impl Route {
 
         group.check(&batch, named, pass)?;
         order.sequencer.follow(sequence);
-        group.hand(sequence, Arc::new(batch), named, pass, &mut order)
+        group.hand(
+            sequence,
+            Arc::new(batch),
+            named,
+            pass,
+            peer_prepare,
+            &mut order,
+        )
+    }
+
+    /// Resolves the peer-side cross-host prepare gate for `(group, sequence)` upon receiving
+    /// `MainProcessRequest::ReleaseBatch` from the scheduler node.
+    pub(super) fn release_batch(
+        &self,
+        group: GroupId,
+        sequence: u64,
+        proceed: bool,
+        reason: Option<String>,
+    ) {
+        let Ok(group) = self.group(group) else {
+            return;
+        };
+        let gate = lock(&group.prepared).remove(&sequence);
+        if let Some(gate) = gate {
+            if proceed {
+                gate.proceed();
+            } else {
+                gate.abort(reason.unwrap_or_else(|| "batch aborted by scheduler node".to_owned()));
+            }
+        }
+    }
+
+    /// Aborts every pending peer-side prepare gate across all groups when the peer link to the
+    /// scheduler node closes or drops so no worker thread can stay parked waiting for a release.
+    pub(super) fn abort_all_prepared(&self, reason: &str) {
+        let mut gates = Vec::new();
+        for group in &self.groups {
+            let mut prepared = lock(&group.prepared);
+            gates.extend(prepared.values().cloned());
+            prepared.clear();
+        }
+        for gate in gates {
+            gate.abort(reason);
+        }
     }
 
     /// Maps `completion`, the buffer pool's response to `request` numbered `id`, into the device
@@ -996,6 +1253,7 @@ impl Group {
         batch: Arc<ScheduleOutput>,
         named: Option<u32>,
         pass: bool,
+        peer_prepare: Option<PrepareCallback>,
         order: &mut GroupOrder,
     ) -> Result<Submission> {
         let host = self.host_work(&batch, named, pass)?;
@@ -1016,35 +1274,6 @@ impl Group {
         let here = host.and_then(|(_, rank)| rank);
         let named = named.or(here);
 
-        // The parts whose output counts come first, this node's before the peers': the joined
-        // submission's output is its first part's.
-        let mut running = Vec::new();
-        let mut remote = Vec::new();
-        let mut passing = Vec::new();
-        let mut dispatched = 0usize;
-
-        for (index, link) in self.remotes.iter().enumerate() {
-            let link_pass = !link_runs(index);
-            let frame = MainProcessRequest::submit(sequence, link_pass, (*batch).clone());
-            let reporting = (&self.watermark, self.workers.len() + index);
-            let part = match link.send(frame, Some(reporting)) {
-                Ok(part) => part,
-                Err(error) => {
-                    if dispatched > 0 {
-                        order.mark_faulted(&error);
-                    }
-                    return Err(error);
-                }
-            };
-            dispatched += 1;
-
-            if link_pass {
-                passing.push(part);
-            } else {
-                remote.push(part);
-            }
-        }
-
         let own = match here {
             Some(rank) => {
                 let mut renamed = (*batch).clone();
@@ -1053,7 +1282,7 @@ impl Group {
                 }
                 Arc::new(renamed)
             }
-            None => batch,
+            None => Arc::clone(&batch),
         };
 
         let worker_runs: Vec<bool> = self
@@ -1068,6 +1297,95 @@ impl Group {
             .collect();
         let running_count = worker_runs.iter().filter(|&&runs| runs).count();
         let passing_count = worker_runs.len() - running_count;
+        let remote_running = (0..self.remotes.len()).filter(|&i| link_runs(i)).count();
+        let participating_hosts = usize::from(running_count > 0) + remote_running;
+        let group_id = self.watermark.group();
+
+        // Scheduler-node cross-host barrier: engage when 2+ hosts execute a non-host, non-empty
+        // collective batch together so every host finishes Phase-1 preparation before any host
+        // enters NCCL collectives.
+        let coordinator = (peer_prepare.is_none()
+            && participating_hosts > 1
+            && host.is_none()
+            && !crate::worker::empty(&batch))
+        .then(|| BatchBarrier::new(group_id, sequence, running_count + remote_running));
+
+        // Peer-node Phase-1 aggregator when executing a coordinated batch from the scheduler node.
+        let peer_aggregator = match peer_prepare {
+            Some(on_prepared) if running_count > 0 && !crate::worker::empty(&batch) => {
+                let peer = HostPrepare::new(
+                    Arc::clone(&self.prepared),
+                    sequence,
+                    running_count,
+                    on_prepared,
+                );
+                lock(&self.prepared).insert(sequence, Arc::clone(&peer.gate));
+                Some(peer)
+            }
+            Some(on_prepared) => {
+                // No local worker executes a collective for this batch (all pass or empty);
+                // immediately confirm readiness so the scheduler node does not wait on this host.
+                on_prepared(true, None);
+                None
+            }
+            None => None,
+        };
+
+        // The parts whose output counts come first, this node's before the peers': the joined
+        // submission's output is its first part's.
+        let mut running = Vec::new();
+        let mut remote = Vec::new();
+        let mut passing = Vec::new();
+        let mut dispatched = 0usize;
+
+        for (index, link) in self.remotes.iter().enumerate() {
+            let link_pass = !link_runs(index);
+            let link_coordinated = !link_pass && coordinator.is_some();
+            let frame = MainProcessRequest::submit_coordinated(
+                sequence,
+                link_pass,
+                link_coordinated,
+                (*batch).clone(),
+            );
+            let reporting = (&self.watermark, self.workers.len() + index);
+            let on_prepared = coordinator.as_ref().filter(|_| !link_pass).map(|barrier| {
+                let barrier = Arc::clone(barrier);
+                let rank = link.rank();
+                let cb: PrepareCallback = Box::new(move |ok, reason| {
+                    if ok {
+                        barrier.report_ok();
+                    } else {
+                        barrier.abort(reason.unwrap_or_else(|| {
+                            format!("peer rank {rank} failed batch preparation")
+                        }));
+                    }
+                });
+                cb
+            });
+            let part = match link.send_coordinated(frame, Some(reporting), on_prepared) {
+                Ok(part) => part,
+                Err(error) => {
+                    if let Some(barrier) = &coordinator {
+                        barrier.abort(error.to_string());
+                    }
+                    if dispatched > 0 {
+                        order.mark_faulted(&error);
+                    }
+                    return Err(error);
+                }
+            };
+            if link_coordinated && let Some(barrier) = &coordinator {
+                barrier.register_remote(Arc::clone(link));
+            }
+            dispatched += 1;
+
+            if link_pass {
+                passing.push(part);
+            } else {
+                remote.push(part);
+            }
+        }
+
         // When a batch runs on only a subset of this node's local ranks (e.g., `encode_image` on
         // rank 0 of a TP group), attach a `PassGate` so passing local ranks wait for the running
         // rank(s) before launching the next collective step.
@@ -1081,13 +1399,40 @@ impl Group {
         for (worker, runs) in self.workers.iter().zip(worker_runs) {
             let sent = if runs {
                 let guard = pass_guards.pop();
-                worker.submit_guarded(sequence, Arc::clone(&own), guard)
+                let ticket = if let Some(barrier) = &coordinator {
+                    let barrier_cb = Arc::clone(barrier);
+                    Some(PrepareTicket::new(
+                        Arc::clone(&barrier.gate),
+                        move |outcome| match outcome {
+                            Ok(()) => barrier_cb.report_ok(),
+                            Err(reason) => barrier_cb.abort(reason),
+                        },
+                    ))
+                } else if let Some(peer) = &peer_aggregator {
+                    let peer_cb = Arc::clone(peer);
+                    Some(PrepareTicket::new(
+                        Arc::clone(&peer.gate),
+                        move |outcome| match outcome {
+                            Ok(()) => peer_cb.report_ok(),
+                            Err(reason) => peer_cb.abort(reason),
+                        },
+                    ))
+                } else {
+                    None
+                };
+                worker.submit_prepared(sequence, Arc::clone(&own), guard, ticket)
             } else {
                 worker.pass_guarded(sequence, pass_gate.clone())
             };
             let part = match sent {
                 Ok(part) => part,
                 Err(error) => {
+                    if let Some(barrier) = &coordinator {
+                        barrier.abort(error.to_string());
+                    }
+                    if let Some(peer) = &peer_aggregator {
+                        peer.abort(error.to_string());
+                    }
                     if dispatched > 0 {
                         order.mark_faulted(&error);
                     }
