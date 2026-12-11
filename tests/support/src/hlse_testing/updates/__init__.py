@@ -370,17 +370,27 @@ def ballast(lease: Lease, leave: int) -> Iterator[int]:
     GPU alone, holds what the device lets it allocate of its free storage
     but ``leave`` bytes, and ends when its input closes, which frees them.
     """  # noqa: D205
+    extra_env: dict[str, str] = {"CUDA_VISIBLE_DEVICES": lease.visible}
+    pythonpath = os.environ.get("PYTHONPATH")
+    if pythonpath:
+        extra_env["PYTHONPATH"] = pythonpath
     process = subprocess.Popen(
         [sys.executable, "-m", BALLAST, str(leave)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        env=environment(CUDA_VISIBLE_DEVICES=lease.visible),
+        env=environment(**extra_env),
     )
     assert process.stdin is not None and process.stdout is not None
+    assert process.stderr is not None
     try:
         line = process.stdout.readline()
-        assert line.strip().isdigit(), f"the ballast process responded {line!r}"
+        if not line.strip().isdigit():
+            stderr = process.stderr.read()
+            raise AssertionError(
+                f"the ballast process responded {line!r} (stderr: {stderr!r})"
+            )
         yield int(line)
     finally:
         process.stdin.close()
