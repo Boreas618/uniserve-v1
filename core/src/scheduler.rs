@@ -374,7 +374,9 @@ impl IndexSet {
 // ---------------------------------------------------------------------------
 
 /// How many tokens one request computes in a step.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Work {
     pub request: RequestId,
     pub tokens: u32,
@@ -382,6 +384,8 @@ pub struct Work {
 
 /// One group's work in a step.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Batch {
     pub group: GroupId,
     pub work: Vec<Work>,
@@ -1851,7 +1855,17 @@ impl Scheduler {
     }
 }
 
-// Plain-Rust diagnostic checks formatting human-readable messages (outside `verus!`, zero `external_body`).
+// Plain-Rust helpers and diagnostic checks outside `verus!` (zero `external_body`).
+impl Batch {
+    /// Total tokens this batch computes across all requests in [`Self::work`].
+    pub fn tokens(&self) -> u32 {
+        self.work
+            .iter()
+            .map(|work| work.tokens)
+            .fold(0u32, u32::saturating_add)
+    }
+}
+
 impl Scheduler {
     /// Structural invariant check verified after every transition.
     ///

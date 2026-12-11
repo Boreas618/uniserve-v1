@@ -554,3 +554,36 @@ fn scheduler_tracks_more_than_256_concurrent_requests_accurately() {
     );
     assert!(sched.check_invariants().is_ok());
 }
+
+#[test]
+fn batch_tokens_sums_work_with_saturation() {
+    let batch = Batch {
+        group: 1,
+        work: vec![
+            Work {
+                request: RequestId(1),
+                tokens: 5,
+            },
+            Work {
+                request: RequestId(2),
+                tokens: 512,
+            },
+        ],
+    };
+    assert_eq!(batch.tokens(), 517);
+
+    let saturated = Batch {
+        group: 0,
+        work: vec![
+            Work {
+                request: RequestId(1),
+                tokens: u32::MAX,
+            },
+            Work {
+                request: RequestId(2),
+                tokens: 7,
+            },
+        ],
+    };
+    assert_eq!(saturated.tokens(), u32::MAX);
+}

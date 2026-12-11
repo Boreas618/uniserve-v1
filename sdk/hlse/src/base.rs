@@ -1054,6 +1054,8 @@ pub enum SpanField {
     Batch = 6,
     /// The most likely tokens at each position, `Vec<Vec<u32>>`'s message.
     Candidates = 7,
+    /// The tokens of the batch belonging to requests still in prefill, little-endian `u32`.
+    PrefillTokens = 8,
 }
 
 impl SpanField {
@@ -1073,6 +1075,7 @@ impl SpanField {
             5 => Self::Queue,
             6 => Self::Batch,
             7 => Self::Candidates,
+            8 => Self::PrefillTokens,
             _ => return None,
         })
     }
@@ -1298,11 +1301,12 @@ mod tests {
             (5, super::SpanField::Queue),
             (6, super::SpanField::Batch),
             (7, super::SpanField::Candidates),
+            (8, super::SpanField::PrefillTokens),
         ] {
             assert_eq!(expected.code(), code);
             assert_eq!(super::SpanField::from_wire(code), Some(expected));
         }
-        assert_eq!(super::SpanField::from_wire(8), None);
+        assert_eq!(super::SpanField::from_wire(9), None);
     }
 
     #[test]
