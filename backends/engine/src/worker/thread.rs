@@ -69,10 +69,6 @@ pub(super) struct Thread {
     /// communicators the thread destroys when it ends ([`Thread::retire`]).
     groups: Vec<Arc<ops::Group>>,
     queue: Arc<Queue>,
-    /// The generations the runners' graphs hold, by number: the serving one, and the one being
-    /// prepared or kept during a trial. Which of them serves is the graphs' to say
-    /// ([`Graphs::generation`](crate::runner::graphs::Graphs::generation)).
-    kernels: BTreeMap<u64, Arc<Generation>>,
     /// The capture thread, which the worker hands warm-up's and each generation's buckets.
     /// `None` only after [`Thread::retire`] has taken ownership for orderly teardown.
     capturer: Option<Capturer>,
@@ -181,7 +177,6 @@ impl Thread {
         runners: Vec<Box<dyn Runner>>,
         groups: Vec<Arc<ops::Group>>,
         queue: Arc<Queue>,
-        kernels: BTreeMap<u64, Arc<Generation>>,
         capturer: Capturer,
         readiness: Arc<Readiness>,
         counters: Arc<Counters>,
@@ -197,7 +192,6 @@ impl Thread {
             runners,
             groups,
             queue,
-            kernels,
             capturer: Some(capturer),
             readiness,
             counters,
@@ -1524,7 +1518,7 @@ impl Thread {
         let serving_gen = self.serving().ok();
         for (bucket, target_gen) in missing {
             let key = (index, bucket);
-            let Some(kernels) = self.kernels.get(&target_gen).cloned() else {
+            let Some(kernels) = self.runner_kernels(index, target_gen) else {
                 let reason = format!(
                     "cold bucket {} names generation {target_gen}, which the worker does not hold",
                     key.1
@@ -1773,7 +1767,6 @@ impl Thread {
             }
         }
         self.queue.set_functions(functions);
-        self.kernels.insert(number, Arc::clone(next));
         Ok(())
     }
 
@@ -1939,7 +1932,6 @@ impl Thread {
             }
             return Err(error);
         }
-        self.kernels.insert(number, Arc::clone(next));
         Ok(())
     }
 
@@ -2425,7 +2417,6 @@ impl Thread {
         // Converge worker metadata as soon as runners committed their graphs/shapes so a later
         // capture-thread renewal failure can never leak superseded generations or readiness entries.
         if committed.is_ok() {
-            self.kernels.retain(|held, _| *held >= number);
             self.readiness.commit_generation(number);
             self.readiness.forget(number);
         }
@@ -2519,7 +2510,7 @@ impl Thread {
     fn rollback(&mut self, number: u64) -> Result<()> {
         // A preparation that a runner refused left nothing of the generation here, and the
         // engine rolls a failed update back on every device alike.
-        if !self.kernels.contains_key(&number) {
+        if !self.holds_generation(number) {
             return Ok(());
         }
         // Only retire and drain `number` on the capture thread when at least one runner has an
@@ -2577,7 +2568,6 @@ impl Thread {
             .iter()
             .any(|runner| runner.graphs().generation() == number);
         if !serves {
-            self.kernels.remove(&number);
             self.readiness.forget(number);
             self.readiness.resume_cold_after_rollback(number);
         }
@@ -2585,33 +2575,41 @@ impl Thread {
         rolled_back
     }
 
-    /// The generation the runners serve whole; a worker of no runner serves the one it started
-    /// with. Refuses with [`Error::Invariant`] if runners disagree on their serving generation.
+    /// Looks up generation `number` on runner `index` (from its serving graphs or its prepared
+    /// reshaped graphs).
+    fn runner_kernels(&self, index: usize, number: u64) -> Option<Arc<Generation>> {
+        let runner = self.runners.get(index)?;
+        runner.graphs().generation_kernels(number).or_else(|| {
+            runner
+                .reshaped()
+                .filter(|(shaped, _)| *shaped == number)
+                .and_then(|(_, graphs)| graphs.generation_kernels(number))
+        })
+    }
+
+    /// Whether any runner currently holds generation `number` (serving, prepared, or reshaped).
+    fn holds_generation(&self, number: u64) -> bool {
+        (0..self.runners.len()).any(|index| self.runner_kernels(index, number).is_some())
+    }
+
+    /// The generation the runners serve whole. Refuses with [`Error::Invariant`] if runners
+    /// disagree on their serving generation.
     fn serving(&self) -> Result<Arc<Generation>> {
-        let number = match self.runners.first() {
-            Some(first) => {
-                let expected = first.graphs().generation();
-                for (index, runner) in self.runners.iter().enumerate().skip(1) {
-                    let actual = runner.graphs().generation();
-                    if actual != expected {
-                        return Err(Error::Invariant(format!(
-                            "worker runners are split across generations: runner 0 serves \
-                             {expected}, runner {index} serves {actual}"
-                        )));
-                    }
-                }
-                expected
+        let first = self
+            .runners
+            .first()
+            .ok_or(Error::State("the worker holds no runner"))?;
+        let expected = first.graphs().generation();
+        for (index, runner) in self.runners.iter().enumerate().skip(1) {
+            let actual = runner.graphs().generation();
+            if actual != expected {
+                return Err(Error::Invariant(format!(
+                    "worker runners are split across generations: runner 0 serves {expected}, \
+                     runner {index} serves {actual}"
+                )));
             }
-            None => self
-                .kernels
-                .keys()
-                .next()
-                .copied()
-                .ok_or(Error::State("the worker holds no generation"))?,
-        };
-        self.kernels.get(&number).cloned().ok_or(Error::State(
-            "the worker holds no generation of what its runners serve",
-        ))
+        }
+        Ok(first.graphs().kernels())
     }
 
     /// Observes that the device passed everything the rank issued: a point on every stream of

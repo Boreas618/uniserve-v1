@@ -80,13 +80,13 @@ impl Kernels {
     pub(crate) fn generation(
         &mut self,
         number: u64,
-        keys: &BTreeSet<(std::borrow::Cow<'static, str>, String)>,
+        keys: &BTreeSet<ops::LaunchRecord>,
     ) -> TestResult<Arc<Generation>> {
         // A launch entry is the path the call resolved to, its kernel's identity and the key of
         // every module its launch reached (`ops::call`).
         let mut wanted: BTreeSet<Key> = BTreeSet::new();
-        for (_, entry) in keys {
-            for word in entry.split(' ').skip(2) {
+        for record in keys {
+            for word in record.key.split(' ').skip(2) {
                 wanted.insert(Key::parse(word)?);
             }
         }

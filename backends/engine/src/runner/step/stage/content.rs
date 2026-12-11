@@ -18,7 +18,6 @@
 //! staging, and its marks are cleared first. A later request reuses an image only through the
 //! cached blocks of a prefix that holds it.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -34,9 +33,6 @@ use crate::package::PackageModel;
 use crate::package::media::HostMedia;
 use crate::storage::allocation::Storage;
 use crate::storage::context::StateField;
-
-/// The `(operator, key)` of each kernel a profile run launched.
-type LaunchKeys = Vec<(Cow<'static, str>, String)>;
 
 /// The distinct `(dtype, merged rank)` layouts a profile run wrote.
 type WrittenLayouts = HashSet<(DType, usize)>;
@@ -112,7 +108,7 @@ impl ContentState {
     pub(crate) fn profile_encode(
         model: &PackageModel,
         generation: &Arc<ops::Generation>,
-    ) -> Result<(LaunchKeys, WrittenLayouts)> {
+    ) -> Result<(Vec<ops::LaunchRecord>, WrittenLayouts)> {
         let Some(fields) = declared_fields(model) else {
             return Ok((Vec::new(), HashSet::new()));
         };
@@ -136,7 +132,7 @@ impl ContentState {
         let keys = context
             .take_launches()
             .into_iter()
-            .map(|(operator, key, ..)| (operator, key))
+            .map(|record| record.key_only())
             .collect();
         let layouts = context.take_written_layouts();
         Ok((keys, layouts))

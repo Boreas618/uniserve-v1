@@ -375,7 +375,7 @@ fn switch_reclaim_withdraws_tail_segments_and_lifts_reclaim_cleanly() {
         inbox.send(Message::LiftBound(None)).unwrap();
     }
     let lift_gen = lock(&switch_host).clear_pending(gpu);
-    super::reclaim::lift_reclaim(
+    let should_grow = super::reclaim::lift_reclaim(
         &node.schedulers,
         &node.head,
         &node.binding,
@@ -384,6 +384,10 @@ fn switch_reclaim_withdraws_tail_segments_and_lifts_reclaim_cleanly() {
         lift_gen,
     )
     .unwrap();
+    assert!(
+        should_grow,
+        "solo lift_reclaim must hand off to the unified growth state machine"
+    );
 
     // Verify `ReclaimWatch` starts and drops cleanly without hanging.
     let head = head(&node.server, 3);
@@ -855,7 +859,7 @@ fn lift_reclaim_reissues_region_resizes_for_mapped_shared_kv() {
 
     let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
     let lift_gen = lock(&switch_host).clear_pending(gpu);
-    super::reclaim::lift_reclaim(
+    let should_grow = super::reclaim::lift_reclaim(
         std::slice::from_ref(&tx),
         &head,
         &binding,
@@ -864,6 +868,7 @@ fn lift_reclaim_reissues_region_resizes_for_mapped_shared_kv() {
         lift_gen,
     )
     .unwrap();
+    assert!(should_grow);
     drop(tx);
     handler.join().unwrap();
 

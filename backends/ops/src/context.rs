@@ -162,9 +162,51 @@ pub(crate) struct State {
     pub(crate) sites: Vec<Option<Site>>,
 }
 
-/// One entry in a recorded launch table: `(operator, key, module path, shadow bytes,
-/// fingerprint)` ([`crate::fingerprint`]).
-pub(crate) type LaunchRecord = (Cow<'static, str>, String, String, u64, u64);
+/// One entry in a recorded launch table ([`Context::record_launches`], [`Context::take_launches`]).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LaunchRecord {
+    /// Operator name (for example `"rms_norm"` or `"launch"`).
+    pub operator: Cow<'static, str>,
+    /// Launch descriptor key naming path, kernel identity, and module build keys.
+    pub key: String,
+    /// Module path where the launch was issued.
+    pub path: String,
+    /// Bytes a compared shadow call of this launch carves from a shadow region (`ops::call`).
+    pub shadow_bytes: u64,
+    /// Operand/attribute fingerprint ([`crate::fingerprint`]).
+    pub fingerprint: u64,
+}
+
+impl LaunchRecord {
+    /// Constructs a launch record with explicit operator, key, and module path (zero shadow bytes
+    /// and fingerprint).
+    #[must_use]
+    pub fn new(
+        operator: impl Into<Cow<'static, str>>,
+        key: impl Into<String>,
+        path: impl Into<String>,
+    ) -> Self {
+        Self {
+            operator: operator.into(),
+            key: key.into(),
+            path: path.into(),
+            shadow_bytes: 0,
+            fingerprint: 0,
+        }
+    }
+
+    /// Returns a normalized copy carrying only `(operator, key)` for deduplicated key sets.
+    #[must_use]
+    pub fn key_only(&self) -> Self {
+        Self {
+            operator: self.operator.clone(),
+            key: self.key.clone(),
+            path: String::new(),
+            shadow_bytes: 0,
+            fingerprint: 0,
+        }
+    }
+}
 
 /// A probe placed before a call's launches: the profiler that placed it, the stream it is on and
 /// the site its stamp behind the launches takes (`Profiler::launch`, `launched`).
@@ -1179,7 +1221,7 @@ pub(crate) fn fold_installed(fold: impl FnOnce(&mut Folder<'_>)) {
         let print = match state.folding.last() {
             Some(print) => *print,
             None => match state.launches.as_ref().and_then(|launches| launches.last()) {
-                Some(entry) => entry.4,
+                Some(entry) => entry.fingerprint,
                 None => return,
             },
         };
@@ -1197,7 +1239,7 @@ pub(crate) fn fold_installed(fold: impl FnOnce(&mut Folder<'_>)) {
             .as_mut()
             .and_then(|launches| launches.last_mut())
         {
-            entry.4 = print;
+            entry.fingerprint = print;
         }
     });
 }

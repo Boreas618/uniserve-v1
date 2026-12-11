@@ -401,7 +401,7 @@ fn capture_costs_beside_serving_steps() -> TestResult {
     // planned, which is a generation of compiled kernels.
     let compiled: std::collections::BTreeSet<_> = keys
         .iter()
-        .filter(|(operator, _)| *operator != "gemm")
+        .filter(|record| record.operator != "gemm")
         .cloned()
         .collect();
     let fresh = kernels.generation(3, &compiled)?;

@@ -213,9 +213,17 @@ fn paid(budget: &Budget, certain: u32, survivals: &[f64]) -> Option<u32> {
         .map(|(drafts, _)| drafts as u32)
 }
 
-/// Magic header and version tag for [`Speculation`] checkpoint snapshots.
+use crate::checkpoint::{self, checkpoint_state};
+
+/// Magic tag for [`Speculation`] checkpoint snapshots; wire version is derived automatically from
+/// [`SpeculationCheckpoint`]'s structural [`checkpoint::Schema::FINGERPRINT`].
 const CHECKPOINT_MAGIC: [u8; 4] = *b"SPEC";
-const CHECKPOINT_VERSION: u8 = 1;
+
+checkpoint_state! {
+    struct SpeculationCheckpoint {
+        measured: Vec<(u64, u32, u32, u32)>,
+    }
+}
 
 impl hlse::Checkpointable for Speculation {
     fn save(&mut self) -> Vec<u8> {
@@ -227,41 +235,19 @@ impl hlse::Checkpointable for Speculation {
             .map(|(id, acc)| (id.0, acc.accepted, acc.rejected, acc.computed))
             .collect();
         entries.sort_unstable_by_key(|(id, _, _, _)| *id);
-
-        let mut out = Vec::with_capacity(4 + 1 + 4 + entries.len() * 20);
-        out.extend_from_slice(&CHECKPOINT_MAGIC);
-        out.push(CHECKPOINT_VERSION);
-        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        for (id, accepted, rejected, computed) in entries {
-            out.extend_from_slice(&id.to_le_bytes());
-            out.extend_from_slice(&accepted.to_le_bytes());
-            out.extend_from_slice(&rejected.to_le_bytes());
-            out.extend_from_slice(&computed.to_le_bytes());
-        }
-        out
+        checkpoint::encode(
+            CHECKPOINT_MAGIC,
+            &SpeculationCheckpoint { measured: entries },
+        )
     }
 
     fn restore(&mut self, state: Vec<u8>) {
-        if state.len() < 9 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
-            return;
-        }
-        let Ok(count) = state[5..9].try_into().map(u32::from_le_bytes) else {
+        let Some(saved) = checkpoint::decode::<SpeculationCheckpoint>(CHECKPOINT_MAGIC, &state)
+        else {
             return;
         };
-        let rest = &state[9..];
-        if rest.len() != (count as usize).saturating_mul(20) {
-            return;
-        }
-        let mut measured = HashMap::with_capacity(count as usize);
-        for chunk in rest.as_chunks::<20>().0 {
-            let (Ok(id), Ok(accepted), Ok(rejected), Ok(computed)) = (
-                chunk[0..8].try_into().map(u64::from_le_bytes),
-                chunk[8..12].try_into().map(u32::from_le_bytes),
-                chunk[12..16].try_into().map(u32::from_le_bytes),
-                chunk[16..20].try_into().map(u32::from_le_bytes),
-            ) else {
-                return;
-            };
+        let mut measured = HashMap::with_capacity(saved.measured.len());
+        for (id, accepted, rejected, computed) in saved.measured {
             measured.insert(
                 RequestId(id),
                 Acceptance {

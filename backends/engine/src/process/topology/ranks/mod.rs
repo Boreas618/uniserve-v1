@@ -14,8 +14,7 @@ pub(crate) use self::blocks::Partitioning;
 pub use self::layout::text_layout;
 pub(crate) use self::layout::{group_numbers, layout};
 pub(crate) use self::load::{
-    Backing, FIRST_GENERATION, Loaded, LoadedRank, Meeting, load_model_weights, load_ranks,
-    load_ranks_with_hook,
+    Backing, Loaded, LoadedRank, Meeting, load_model_weights, load_ranks, load_ranks_with_hook,
 };
 pub(crate) use self::media::Placement;
 pub(crate) use self::memory::fewest_units;
@@ -28,7 +27,6 @@ pub(crate) use self::open::{
 };
 #[cfg(test)]
 pub(crate) use self::open::{open_ranks, spawn};
-pub(crate) use self::text::Keys;
 
 #[cfg(test)]
 pub(crate) mod tests;

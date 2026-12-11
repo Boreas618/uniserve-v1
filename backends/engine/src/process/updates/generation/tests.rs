@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use crate::worker::completion::Status;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
@@ -13,7 +12,6 @@ use super::{
     relaunched, rollback, serving_kernels, superseded, switch, unreached,
 };
 use crate::batch::Numerics;
-use crate::modules::kernels::Keys;
 use crate::process::updates::epoch::ask;
 use crate::process::updates::operations::tests::Node;
 use crate::scheduler::Message;
@@ -407,13 +405,14 @@ fn module(index: u8) -> builder::Key {
 }
 
 /// A runner's launch table entries: one call of `operator` per module, each reaching it.
-fn entries(modules: &[u8]) -> Keys {
+fn entries(modules: &[u8]) -> BTreeSet<ops::LaunchRecord> {
     modules
         .iter()
         .map(|&index| {
-            (
-                Cow::Borrowed("gemm"),
+            ops::LaunchRecord::new(
+                "gemm",
                 format!("gemm/{index} package {}", module(index)),
+                "",
             )
         })
         .collect()
@@ -460,7 +459,7 @@ fn a_module_another_runner_still_launches_is_not_superseded() {
     assert_eq!(unreached(&serving, &next), keys(&[1]));
 
     // A worker the generation states nothing of supersedes nothing.
-    let next = relaunched::<Keys>(&serving, None, |keys| keys).unwrap();
+    let next = relaunched::<BTreeSet<ops::LaunchRecord>>(&serving, None, |keys| keys).unwrap();
     assert!(unreached(&serving, &next).is_empty());
 }
 

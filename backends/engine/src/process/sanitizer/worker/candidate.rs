@@ -11,7 +11,7 @@ use proto::config::GraphOptions;
 
 use crate::package::PackageModel;
 use crate::process::topology::binding::Target;
-use crate::process::topology::ranks::{Keys, ModelRunner, load_model_weights};
+use crate::process::topology::ranks::{ModelRunner, load_model_weights};
 use crate::runner::Forward;
 use crate::runner::buckets::Bucket;
 use crate::runner::step;
@@ -29,7 +29,7 @@ use super::rank::{GoldenRank, collect_rank_results, reset_region, spawn_rank};
 
 struct Opened {
     model: Arc<PackageModel>,
-    keys: Keys,
+    keys: BTreeSet<ops::LaunchRecord>,
     modules: Vec<(builder::Key, Arc<ops::Image>)>,
     opens: u64,
 }
@@ -413,10 +413,10 @@ fn open_candidate(
         aimed.load_text(&weights::MetaWeights::new(), experts)
     }
     .map_err(|error| Failure::clean(format!("loading candidate meta model: {error:#}")))?;
-    let open_keys: Keys = opening
+    let open_keys: BTreeSet<ops::LaunchRecord> = opening
         .take_launches()
         .into_iter()
-        .map(|(operator, key, ..)| (operator, key))
+        .map(|record| record.key_only())
         .collect();
     let missing: BTreeSet<builder::Key> = crate::modules::kernels::module_keys(&open_keys)
         .map_err(|error| Failure::clean(format!("reading candidate open keys: {error:#}")))?
@@ -577,12 +577,13 @@ pub(super) fn compare_operators_offline(
                     }
                     rank.watch.phase("loading offline diagnostic kernels");
                     let layouts = Forward::graphs(&rank.runner).written_layouts();
-                    let keys: Keys = ops::comparison::profile_difference(
+                    let keys: BTreeSet<ops::LaunchRecord> = ops::comparison::profile_difference(
                         Arc::clone(&rank.kernels),
                         rank.model.packages(),
                         &layouts,
                     )
                     .into_iter()
+                    .map(|record| record.key_only())
                     .collect();
                     let wanted = crate::modules::kernels::module_keys(&keys)
                         .map_err(|error| Failure::clean(format!("{error:#}")))?;
@@ -850,26 +851,33 @@ fn compare_rank_offline(
     outcome
 }
 
-fn replaced_paths(keys: &Keys, replaced: &BTreeMap<builder::Key, builder::Key>) -> Vec<String> {
+fn replaced_paths(
+    keys: &BTreeSet<ops::LaunchRecord>,
+    replaced: &BTreeMap<builder::Key, builder::Key>,
+) -> Vec<String> {
     keys.iter()
-        .filter(|(_, entry)| {
-            entry
+        .filter(|record| {
+            record
+                .key
                 .split(' ')
                 .skip(2)
                 .any(|word| builder::Key::parse(word).is_ok_and(|key| replaced.contains_key(&key)))
         })
-        .filter_map(|(_, entry)| entry.split(' ').next().map(str::to_owned))
+        .filter_map(|record| record.key.split(' ').next().map(str::to_owned))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
 }
 
-pub(super) fn changed_paths(golden: &Keys, candidate: &Keys) -> Vec<String> {
-    let served: BTreeSet<&str> = golden.iter().map(|(_, entry)| entry.as_str()).collect();
+pub(super) fn changed_paths(
+    golden: &BTreeSet<ops::LaunchRecord>,
+    candidate: &BTreeSet<ops::LaunchRecord>,
+) -> Vec<String> {
+    let served: BTreeSet<&str> = golden.iter().map(|record| record.key.as_str()).collect();
     candidate
         .iter()
-        .filter(|(_, entry)| !served.contains(entry.as_str()))
-        .filter_map(|(_, entry)| entry.split(' ').next().map(str::to_owned))
+        .filter(|record| !served.contains(record.key.as_str()))
+        .filter_map(|record| record.key.split(' ').next().map(str::to_owned))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()

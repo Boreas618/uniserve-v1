@@ -17,7 +17,6 @@
 //! and every key the process loads is reported to the daemon ([`loaded_keys`]), which adds it to
 //! the record.
 
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
@@ -29,14 +28,10 @@ use crate::process::control::host::CancelSignal;
 use anyhow::{Context as _, Result, bail};
 use builder::{Build, Cache, Jobs, Key, Target};
 use hlse::compute::Properties;
-use ops::Image;
 use ops::compute::StagedModule;
+use ops::{Image, LaunchRecord};
 use platform::DeviceId;
 use proto::config::EngineArgs;
-
-/// The launch table keys recorded by a profile run: `(operator, entry)` pairs naming the path,
-/// kernel identity, and module keys reached by each launch.
-pub(crate) type Keys = std::collections::BTreeSet<(Cow<'static, str>, String)>;
 
 /// Per-device loaded module map paired with its monotonic LRU tick.
 type ImageMap<T> = (u64, HashMap<(DeviceId, Key), (Arc<T>, u64)>);
@@ -983,13 +978,19 @@ pub(crate) fn launch_entry_keys(entry: &str) -> impl Iterator<Item = &str> {
 /// # Errors
 ///
 /// An entry that names no registered kernel, or a module key that does not read.
-pub(crate) fn module_keys(keys: &Keys) -> Result<BTreeSet<Key>> {
+pub(crate) fn module_keys<'a>(
+    records: impl IntoIterator<Item = &'a LaunchRecord>,
+) -> Result<BTreeSet<Key>> {
     let mut modules = BTreeSet::new();
-    for (operator, entry) in keys {
-        if !entry.contains(' ') {
-            bail!("a launch of `{operator}` at `{entry}` names no registered kernel");
+    for record in records {
+        if !record.key.contains(' ') {
+            bail!(
+                "a launch of `{}` at `{}` names no registered kernel",
+                record.operator,
+                record.key
+            );
         }
-        for word in launch_entry_keys(entry) {
+        for word in launch_entry_keys(&record.key) {
             modules.insert(Key::parse(word)?);
         }
     }

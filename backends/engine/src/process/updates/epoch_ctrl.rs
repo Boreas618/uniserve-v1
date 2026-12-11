@@ -10,6 +10,19 @@ use crossbeam_channel::Receiver;
 use service::lock;
 
 use super::jobs::{GrowState, dispatch_grow_round, settle_retired_predecessor};
+
+/// Trigger entering the single incremental KV-cache growth state machine ([`EpochLoop::request_grow`]).
+pub(in crate::process) enum GrowTrigger {
+    /// `Command::Grow`, `Promote { grow }`, post-update, or kept growth: cancels stale reclaim
+    /// bounds and detaches switch-time host regions before growing.
+    Epoch,
+    /// `Event::LiftReclaim` finished detaching switch-time host regions on a solo GPU: joins the
+    /// growth state machine without disturbing sibling GPUs.
+    ReclaimLifted,
+    /// Admin `ResizeCache { Grow }` expecting an `Operated` reply on `(front, id)` once growth
+    /// completes; respects active update and reclaim isolation.
+    Operated { front: usize, id: u64 },
+}
 use super::verify::format_succession_refusal;
 use super::{epoch, operations};
 use crate::executor::messages::RankOperation;
@@ -104,8 +117,9 @@ impl EpochLoop {
         let schedulers = engine.inboxes();
         let binding = Arc::clone(&engine.execution.binding);
         let switch_host = Arc::clone(&self.storage.switch_host);
-        self.dispatch(SilentJob::serial(move || {
-            if let Err(error) = operations::reclaim::lift_reclaim(
+        self.dispatch(FnJob::new(
+            Lane::Serial,
+            move || match operations::reclaim::lift_reclaim(
                 &schedulers,
                 &head,
                 &binding,
@@ -113,13 +127,22 @@ impl EpochLoop {
                 gpu,
                 lift_gen,
             ) {
-                tracing::warn!(
-                    gpu = %platform::DeviceUuid(gpu),
-                    %error,
-                    "lifting GPU reclaim failed"
-                );
-            }
-        }));
+                Ok(should_grow) => should_grow,
+                Err(error) => {
+                    tracing::warn!(
+                        gpu = %platform::DeviceUuid(gpu),
+                        %error,
+                        "lifting GPU reclaim failed"
+                    );
+                    false
+                }
+            },
+            |should_grow, proc| {
+                if should_grow {
+                    proc.request_grow(GrowTrigger::ReclaimLifted);
+                }
+            },
+        ));
     }
 
     /// The start ended: the engine is installed, and parks or opens admission.
@@ -144,8 +167,7 @@ impl EpochLoop {
             });
             worker.on_fault(&faulted);
         }
-        *lock(&self.storage.relist_predecessor) =
-            lock(&engine.transition.relist_predecessor).take();
+        self.storage.relist_predecessor = engine.transition.relist_predecessor.take();
         if let Some(head) = engine.execution.head.as_ref() {
             let control = self.jobs.control();
             match operations::reclaim::ReclaimWatch::start(head, move |signal| {
@@ -628,13 +650,18 @@ impl EpochLoop {
         // When the predecessor lived on another host or already exited before promotion (so no
         // local Storage Server `Grow` notification will fire for its retirement), settle exact
         // solo process storage right away.
-        if lock(&self.storage.relist_predecessor).is_some()
+        if let Some(predecessor) = self.storage.relist_predecessor
             && let Ok((schedulers, _head, binding)) = self.segment_parts()
         {
-            let relist = Arc::clone(&self.storage.relist_predecessor);
-            self.dispatch(SilentJob::serial(move || {
-                let _ = settle_retired_predecessor(&schedulers, &binding, &relist);
-            }));
+            self.dispatch(FnJob::new(
+                Lane::Serial,
+                move || settle_retired_predecessor(&schedulers, &binding, predecessor),
+                move |retired, proc| {
+                    if retired && proc.storage.relist_predecessor == Some(predecessor) {
+                        proc.storage.relist_predecessor = None;
+                    }
+                },
+            ));
         }
 
         // A standby that parked without its device memory starts its sandbox now, beside the
@@ -1041,7 +1068,8 @@ impl EpochLoop {
                 }
             }));
         }
-        let serves_again = lifecycle::drained(&mut self.lifecycle, &mut self.storage.grow);
+        let serves_again =
+            lifecycle::drained(&mut self.lifecycle, &mut self.storage.growth.pending);
         self.metrics();
         self.report(lifecycle::drained_report(epoch));
         self.announce(false);
@@ -1096,67 +1124,119 @@ impl EpochLoop {
         ));
     }
 
-    /// `Grow`, or a promotion with `grow`: the ranks create the segments their quotas now hold,
-    /// the head grants them, and the schedulers grow their regions into them. While the engine
-    /// starts, is parked or drains the grow is kept instead ([`lifecycle::grow`]).
+    /// `Grow`, or a promotion with `grow`: enters the unified growth state machine under
+    /// [`GrowTrigger::Epoch`].
     pub(super) fn grow(&mut self) {
-        if !lifecycle::grow(self.lifecycle, &mut self.storage.grow) {
-            return;
-        }
-        if !matches!(self.generations.update, Update::Steady) {
-            // Defer live KV growth while a generation update or sanitizer is active so VMM
-            // allocations do not contend with co-resident graph capture or replay; `grow_after_update`
-            // resumes automatically once `self.generations.update` returns to `Update::Steady`.
-            self.storage.grow = true;
-            return;
-        }
-        // `Command::Grow` arrives when a failed target epoch rolls back or a predecessor retires
-        // and the serving epoch reclaims full GPU headroom. Cancel any active/queued reclaim
-        // immediately on the control thread and lift scheduler bounds so an in-flight reclaim
-        // aborts before blocking Pass 2.
-        if lock(&self.storage.switch_host).clear_all_pending()
-            && let Some(engine) = self.engine.as_ref()
-        {
-            for scheduler in &engine.schedulers.threads {
-                let _ = scheduler
-                    .inbox
-                    .send(crate::scheduler::Message::LiftBound(None));
-            }
-        }
-        if lock(&self.storage.switch_host).has_attached_hosts()
-            && let Ok((schedulers, head, binding)) = self.segment_parts()
-        {
-            let switch_host = Arc::clone(&self.storage.switch_host);
-            self.dispatch(SilentJob::serial(move || {
-                if let Err(error) = operations::reclaim::detach_switch_hosts(
-                    &schedulers,
-                    &head,
-                    &binding,
-                    &switch_host,
-                ) {
-                    tracing::warn!(
-                        %error,
-                        "detaching switch-time host regions on Command::Grow failed"
-                    );
+        self.request_grow(GrowTrigger::Epoch);
+    }
+
+    /// Single entry point into the incremental KV-cache growth state machine for every trigger
+    /// (`Command::Grow`, `Promote { grow }`, `Event::LiftReclaim`, and `ResizeCache { Grow }`),
+    /// serializing rounds on `Lane::Serial` and preventing concurrent growth paths from
+    /// interleaving or bypassing update/reclaim guards.
+    pub(in crate::process) fn request_grow(&mut self, trigger: GrowTrigger) {
+        let waiter = match trigger {
+            GrowTrigger::Operated { front, id } => {
+                if let Some(refusal) = self.lifecycle.boundary_refusal() {
+                    return self.operated(front, id, Err(anyhow::anyhow!(refusal)));
                 }
-            }));
-        }
-        if self.storage.grow_in_flight {
-            self.storage.grow_retrigger.store(true, Ordering::Release);
+                if !matches!(self.generations.update, Update::Steady)
+                    || lock(&self.storage.switch_host).has_active_reclaim()
+                {
+                    // Defer VMM growth until the active generation update or reclaim ends rather
+                    // than bypassing isolation or failing an already-committed expert operation.
+                    self.storage.growth.pending = true;
+                    return self.operated(front, id, Ok(None));
+                }
+                Some((front, id))
+            }
+            GrowTrigger::Epoch | GrowTrigger::ReclaimLifted => {
+                if !lifecycle::grow(self.lifecycle, &mut self.storage.growth.pending) {
+                    return;
+                }
+                if !matches!(self.generations.update, Update::Steady) {
+                    // Defer live KV growth while a generation update or sanitizer is active so VMM
+                    // allocations do not contend with co-resident graph capture or replay;
+                    // `grow_after_update` resumes automatically once `self.generations.update`
+                    // returns to `Update::Steady`.
+                    self.storage.growth.pending = true;
+                    return;
+                }
+                None
+            }
+        };
+
+        if matches!(trigger, GrowTrigger::Epoch) {
+            // `Command::Grow` arrives when a failed target epoch rolls back or a predecessor
+            // retires and the serving epoch reclaims full GPU headroom. Cancel any active/queued
+            // reclaim immediately on the control thread and lift scheduler bounds so an in-flight
+            // reclaim aborts before blocking Pass 2.
+            if lock(&self.storage.switch_host).clear_all_pending()
+                && let Some(engine) = self.engine.as_ref()
+            {
+                for scheduler in &engine.schedulers.threads {
+                    let _ = scheduler
+                        .inbox
+                        .send(crate::scheduler::Message::LiftBound(None));
+                }
+            }
+            if lock(&self.storage.switch_host).has_attached_hosts()
+                && let Ok((schedulers, head, binding)) = self.segment_parts()
+            {
+                let switch_host = Arc::clone(&self.storage.switch_host);
+                self.dispatch(SilentJob::serial(move || {
+                    if let Err(error) = operations::reclaim::detach_switch_hosts(
+                        &schedulers,
+                        &head,
+                        &binding,
+                        &switch_host,
+                    ) {
+                        tracing::warn!(
+                            %error,
+                            "detaching switch-time host regions on Command::Grow failed"
+                        );
+                    }
+                }));
+            }
+        } else if matches!(trigger, GrowTrigger::ReclaimLifted)
+            && lock(&self.storage.switch_host).has_active_reclaim()
+        {
+            self.storage.growth.pending = true;
             return;
         }
+
+        if self.storage.growth.in_flight {
+            if let Some(waiter) = waiter {
+                self.storage.growth.next_waiters.push(waiter);
+            }
+            self.storage.growth.retrigger.store(true, Ordering::Release);
+            return;
+        }
+
         let (schedulers, head, binding) = match self.segment_parts() {
             Ok(parts) => parts,
             Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "a grow changes nothing");
+                if let Some((front, id)) = waiter {
+                    self.operated(front, id, Err(error));
+                } else {
+                    tracing::warn!(error = %format!("{error:#}"), "a grow changes nothing");
+                }
                 return;
             }
         };
-        self.storage.grow_in_flight = true;
-        self.storage.grow_retrigger.store(false, Ordering::Release);
-        let relist = Arc::clone(&self.storage.relist_predecessor);
+
+        if let Some(waiter) = waiter {
+            self.storage.growth.waiters.push(waiter);
+        }
+        self.storage.growth.in_flight = true;
+        self.storage.growth.pending = false;
+        self.storage
+            .growth
+            .retrigger
+            .store(false, Ordering::Release);
+        let relist = self.storage.relist_predecessor;
         let switch_host = Arc::clone(&self.storage.switch_host);
-        let grow_retrigger = Arc::clone(&self.storage.grow_retrigger);
+        let grow_retrigger = Arc::clone(&self.storage.growth.retrigger);
         let transfers = self
             .engine
             .as_ref()
@@ -1180,7 +1260,7 @@ impl EpochLoop {
 
     /// Applies the grow kept while the engine could not grow, once it serves.
     pub(super) fn grow_kept(&mut self) {
-        if std::mem::take(&mut self.storage.grow) {
+        if std::mem::take(&mut self.storage.growth.pending) {
             self.grow();
         }
     }

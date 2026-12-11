@@ -175,7 +175,6 @@ pub(crate) mod watchdog;
 
 use self::thread::Thread;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -331,8 +330,8 @@ pub(crate) struct Profiled {
     /// bucket to recapture even when its launches are unchanged.
     pub(crate) moved: bool,
     /// Every launch-table entry the model's forwards of every bucket, eager ones included,
-    /// launch, as `(operator, entry)`: the modules a generation loads before its captures.
-    pub(crate) keys: BTreeSet<(Cow<'static, str>, String)>,
+    /// launch: the modules a generation loads before its captures.
+    pub(crate) keys: BTreeSet<ops::LaunchRecord>,
     /// Whether every forward of the model fits the runner's region, the host values of a
     /// replay fit a slot of its input buffer, and the planning walk of every captured bucket fits the
     /// runner's standing planning region: a model that does not computes in a shape of its own
@@ -380,8 +379,8 @@ impl Profiled {
 /// forward over graphs that hold no device ([`Worker::measure`]).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Measured {
-    /// The kernels the shape launches, as `(operator, key)`.
-    pub(crate) keys: BTreeSet<(Cow<'static, str>, String)>,
+    /// The kernels the shape launches.
+    pub(crate) keys: BTreeSet<ops::LaunchRecord>,
     /// Bucket launch tables and peaks from the measure profile run, reused on the reshaped graphs.
     pub(crate) profiles: crate::runner::graphs::Profiles,
     /// The bytes of the region the shape's forwards allocate in, its input tensors included
@@ -1140,7 +1139,6 @@ impl Worker {
             runners,
             groups,
             Arc::clone(&queue),
-            BTreeMap::from([(kernels.number(), kernels)]),
             capturer,
             Arc::clone(&readiness),
             Arc::clone(&counters),
@@ -1917,12 +1915,12 @@ fn extract_retarget_map(kept: &Launches, next: &Launches) -> Option<ReplacedKeys
     }
     let mut replaced: BTreeMap<builder::Key, builder::Key> = BTreeMap::new();
     let mut unchanged: BTreeSet<builder::Key> = BTreeSet::new();
-    for ((op_a, entry_a, _), (op_b, entry_b, _)) in kept.table.iter().zip(&next.table) {
-        if op_a != op_b {
+    for (left, right) in kept.table.iter().zip(&next.table) {
+        if left.operator != right.operator {
             return None;
         }
-        let words_a: Vec<&str> = entry_a.split(' ').collect();
-        let words_b: Vec<&str> = entry_b.split(' ').collect();
+        let words_a: Vec<&str> = left.key.split(' ').collect();
+        let words_b: Vec<&str> = right.key.split(' ').collect();
         if words_a.len() != words_b.len() {
             return None;
         }

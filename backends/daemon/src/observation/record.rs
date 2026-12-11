@@ -40,8 +40,9 @@ pub(crate) struct Recorder {
     /// Conformance event deduplication state for engine targets (`None` for root).
     cold: Option<Arc<Mutex<TargetCold>>>,
     /// RAII retirement guard shared across clones of an engine target (`None` for root) so a
-    /// target dropped without emitting `Stats::Ended` (e.g. failed startup or `replica.engine == 0`
-    /// switchover) can never leak an empty live partition or pin `retired_counters` on shutdown.
+    /// target dropped without emitting `Stats::Ended` (e.g. failed startup, crash, or
+    /// `replica.engine == 0` switchover) drops its live gauges immediately and folds its
+    /// cumulative counters into the deployment-owned offsets.
     _target_guard: Option<Arc<TargetGuard>>,
 }
 
@@ -244,11 +245,11 @@ impl Recorder {
     }
 
     /// The writer of one engine's reports, an isolated partition of the deployment's observation
-    /// store: [`Self::retire`] atomically drops its live series and `AtomicPage`s in O(1) once the
-    /// engine ends while keeping all historical buckets intact.
+    /// store: [`Self::retire`] atomically drops its live gauges and `AtomicPage`s in O(1) once the
+    /// engine ends while folding its cumulative counters into the deployment-owned offsets and
+    /// keeping all historical buckets intact.
     pub(crate) fn target(&self) -> Self {
         let target_id = self.inner.next_target.fetch_add(1, Ordering::Relaxed);
-        self.inner.store.register_target(target_id);
         Self {
             inner: Arc::clone(&self.inner),
             target_id,

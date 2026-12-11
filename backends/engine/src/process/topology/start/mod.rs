@@ -74,6 +74,7 @@ use crate::profiling::counters::Counters;
 use anyhow::{Context as _, Result, bail};
 use arc_swap::ArcSwap;
 use crossbeam_channel::Sender;
+use hlse_core::updater::FIRST_GENERATION;
 use platform::DeviceId;
 use proto::config::{DeviceKind, EngineArgs, SchedulerConfig, Tuning, WorkerGroupConfig};
 use proto::request::{GenerationFeatures, GenerationLimits};
@@ -82,8 +83,8 @@ use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::binding::{Target as LoadTarget, WeightBinding};
 use super::ranks::{
-    Backing, FIRST_GENERATION, ModelRunner, Place, Placing, beside, bind, capacities,
-    group_numbers, layout, load_ranks_with_hook, open_ranks_with, served, spawn_with, standby,
+    Backing, ModelRunner, Place, Placing, beside, bind, capacities, group_numbers, layout,
+    load_ranks_with_hook, open_ranks_with, served, spawn_with, standby,
 };
 use super::shapes::{lowered, step_budget};
 use crate::executor::{Executor, WorkerExecutor};
@@ -1055,7 +1056,7 @@ pub(crate) fn start(
         engine.observability.kernel_records = kernel_records;
         engine.observability.nvtx_ranges = nvtx_ranges;
         engine.transition.shares_regions = shares_regions;
-        engine.transition.relist_predecessor = Arc::new(Mutex::new(relist_predecessor));
+        engine.transition.relist_predecessor = relist_predecessor;
         engine.transition.transfers = Arc::new(Mutex::new(transfers));
         engine.transition.early_sanitizer = early_sanitized;
         if !remotes.is_empty() {

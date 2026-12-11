@@ -15,6 +15,7 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender};
+use hlse_core::updater::FIRST_GENERATION;
 use ops::Generation;
 use platform::{Completed, Event};
 use proto::config::{SchedulerConfig, Tuning};
@@ -23,7 +24,7 @@ use storage::runtime::GroupId;
 use testkit::LONG;
 
 use super::planes::{EpochTransition, ExecutionPlane, Observability, PeerLinks, SchedulerPlane};
-use super::{Engine, FIRST_GENERATION, LoadTarget};
+use super::{Engine, LoadTarget};
 use crate::batch::{BatchId, BatchOutput, Columns, Generations, Numerics, ScheduleOutput, Shape};
 use crate::executor::Route;
 use crate::executor::peers::{Liveness, PeerCloseAck, Remote};

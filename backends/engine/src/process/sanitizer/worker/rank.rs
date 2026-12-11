@@ -1,7 +1,7 @@
 //! Per-rank sanitizer execution state, scoped thread spawning with [`ops::SourceScope`]
 //! inheritance, `PoisonPool` opening, reclaim, and orderly teardown.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::thread::{Scope, ScopedJoinHandle};
 
@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, anyhow};
 use platform::{DeviceId, PinnedBuffer, Stream};
 
 use crate::package::PackageModel;
-use crate::process::topology::ranks::{Keys, Loaded, LoadedRank, ModelRunner, fewest_units};
+use crate::process::topology::ranks::{Loaded, LoadedRank, ModelRunner, fewest_units};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
 use crate::runner::step;
@@ -109,7 +109,7 @@ pub(super) struct GoldenRank {
     pub(super) model: Arc<PackageModel>,
     pub(super) runner: step::ModelRunner,
     pub(super) kernels: Arc<ops::Generation>,
-    pub(super) keys: Keys,
+    pub(super) keys: BTreeSet<ops::LaunchRecord>,
     pub(super) golden_weights: Vec<(weights::WeightKey, bool)>,
     /// Whether the offline diagnostic difference kernels have been compiled for this rank.
     pub(super) differences: bool,

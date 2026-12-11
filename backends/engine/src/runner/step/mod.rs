@@ -313,54 +313,40 @@ impl State {
     }
 }
 
-/// Dual-generation trial slot for live shape or model updates: holds a `prepared` candidate
-/// before switching, then the `kept` predecessor while the generation serves on trial.
-struct Trial<T> {
-    prepared: Option<(u64, T)>,
-    kept: Option<(u64, T)>,
+/// Dual-generation slot backed by [`hlse_core::registry::Binding`]: holds `None` when idle,
+/// `Prepared(Some((generation, candidate)))` before switching, and `Trial`
+/// (`serving = Some((generation, kept))`) while the generation serves on trial.
+type GenerationSlot<T> = hlse_core::registry::Binding<Option<(u64, T)>>;
+
+fn slot_is_active<T>(slot: &GenerationSlot<T>) -> bool {
+    slot.prepared().is_some() || slot.on_trial()
 }
 
-impl<T> Default for Trial<T> {
-    fn default() -> Self {
-        Self {
-            prepared: None,
-            kept: None,
-        }
-    }
+fn slot_prepared<T>(slot: &GenerationSlot<T>) -> Option<(u64, &T)> {
+    slot.prepared()
+        .and_then(Option::as_ref)
+        .map(|(number, value)| (*number, value))
 }
 
-impl<T> Trial<T> {
-    const fn is_active(&self) -> bool {
-        self.prepared.is_some() || self.kept.is_some()
-    }
+fn slot_kept<T>(slot: &GenerationSlot<T>) -> Option<(u64, &T)> {
+    slot.on_trial()
+        .then(|| slot.serving().as_ref())
+        .flatten()
+        .map(|(number, value)| (*number, value))
+}
 
-    fn prepared(&self) -> Option<(u64, &T)> {
-        self.prepared.as_ref().map(|(n, v)| (*n, v))
+fn take_slot_prepared<T>(slot: &mut GenerationSlot<T>, number: u64) -> Option<T> {
+    if !slot_prepared(slot).is_some_and(|(prepared, _)| prepared == number) {
+        return None;
     }
+    slot.rollback().flatten().map(|(_, value)| value)
+}
 
-    fn kept(&self) -> Option<(u64, &T)> {
-        self.kept.as_ref().map(|(n, v)| (*n, v))
+fn take_slot_kept<T>(slot: &mut GenerationSlot<T>, number: u64) -> Option<T> {
+    if !slot_kept(slot).is_some_and(|(kept, _)| kept == number) {
+        return None;
     }
-
-    fn set_prepared(&mut self, number: u64, value: T) {
-        self.prepared = Some((number, value));
-    }
-
-    fn set_kept(&mut self, number: u64, value: T) {
-        self.kept = Some((number, value));
-    }
-
-    fn take_prepared(&mut self, number: u64) -> Option<T> {
-        self.prepared
-            .take_if(|(prepared, _)| *prepared == number)
-            .map(|(_, value)| value)
-    }
-
-    fn take_kept(&mut self, number: u64) -> Option<T> {
-        self.kept
-            .take_if(|(kept, _)| *kept == number)
-            .map(|(_, value)| value)
-    }
+    slot.rollback().flatten().map(|(_, value)| value)
 }
 
 /// Async step-readback and lander-thread pipeline owned by [`ModelRunner`].
@@ -492,9 +478,9 @@ pub struct ModelRunner {
     /// Async readback ring, in-flight launched batches, and dedicated lander thread.
     flight: StepFlight,
     /// Live shape-update trial state (`prepared` / `kept` [`Form`]).
-    shapes: Trial<Form>,
+    shapes: GenerationSlot<Form>,
     /// Live model-update trial state (`prepared` / `kept` [`ModelRunner`] writer instance).
-    models: Trial<Box<ModelRunner>>,
+    models: GenerationSlot<Box<ModelRunner>>,
     /// Slot-owned metrics store recording per-step GPU queue/exec/gap timings.
     store: Arc<crate::stats::Store>,
     /// Per-slot dirty flag tracking whether the slot has executed a strided step (`stride > 1`)
@@ -936,8 +922,8 @@ impl ModelRunner {
             stream,
             inputs: Vec::new(),
             flight: StepFlight::new(readback),
-            shapes: Trial::default(),
-            models: Trial::default(),
+            shapes: GenerationSlot::new(None),
+            models: GenerationSlot::new(None),
             store,
             slot_rotated: RefCell::new(vec![false; slot_count]),
             staged: None,
@@ -1303,8 +1289,8 @@ impl ModelRunner {
             stream: None,
             inputs: Vec::new(),
             flight: StepFlight::new(None),
-            shapes: Trial::default(),
-            models: Trial::default(),
+            shapes: GenerationSlot::new(None),
+            models: GenerationSlot::new(None),
             store: Arc::clone(&self.store),
             slot_rotated: RefCell::new(vec![false; slot_count]),
             staged: None,
@@ -1622,12 +1608,12 @@ impl ModelRunner {
     /// whichever generation serves it: both models' launches of it are equal, fingerprints and
     /// input copies included, so either writes host values its graph reads.
     fn writer(&self, bucket: &Bucket) -> &dyn Forward {
-        if !self.models.is_active() {
+        if !slot_is_active(&self.models) {
             return self;
         }
 
         let at = self.active.graphs.computes_at(bucket);
-        match (self.models.prepared(), self.models.kept()) {
+        match (slot_prepared(&self.models), slot_kept(&self.models)) {
             (Some((number, next)), _) if number == at => &**next,
             (_, Some((number, kept))) if at < number => &**kept,
             _ => self,

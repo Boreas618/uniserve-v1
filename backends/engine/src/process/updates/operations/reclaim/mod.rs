@@ -78,8 +78,10 @@ pub(crate) fn reclaim_queued_gpu(
 }
 
 /// Responds to `Event::LiftReclaim { gpu }` on the serial operations thread: awaits any unwinding
-/// cancelled reclaim workers, re-issues region resizes, and regrows KV cache segments once no
-/// other epoch shares `gpu`.
+/// cancelled reclaim workers, re-issues region resizes, detaches temporary switch-time host
+/// regions once no other epoch shares `gpu`, and returns `Ok(true)` when the control thread should
+/// enter the unified incremental growth state machine (or `Ok(false)` when stale, still
+/// reclaiming, or still sharing `gpu` with another epoch).
 pub(crate) fn lift_reclaim(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
@@ -87,11 +89,11 @@ pub(crate) fn lift_reclaim(
     switch_host: &Mutex<ReclaimState>,
     gpu: [u8; 16],
     lift_gen: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let (should_grow, workers) = {
         let mut state = lock(switch_host);
         if !state.is_current_lift(gpu, lift_gen) {
-            return Ok(());
+            return Ok(false);
         }
         state.active_gpus.remove(&gpu);
         (
@@ -100,7 +102,7 @@ pub(crate) fn lift_reclaim(
         )
     };
     if !should_grow {
-        return Ok(());
+        return Ok(false);
     }
 
     wait_workers_idle(&workers);
@@ -110,7 +112,7 @@ pub(crate) fn lift_reclaim(
             || !state.active_gpus.is_empty()
             || !state.pending_reclaim.is_empty()
         {
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -123,7 +125,7 @@ pub(crate) fn lift_reclaim(
     }
 
     if gpu_reclaim_info(head, binding, gpu).is_ok_and(|info| info.has_other_epoch) {
-        return Ok(());
+        return Ok(false);
     }
 
     if let Err(error) = host::detach_switch_hosts(schedulers, head, binding, switch_host) {
@@ -134,14 +136,7 @@ pub(crate) fn lift_reclaim(
         );
     }
 
-    if let Err(error) = epoch::grow(schedulers, head, binding) {
-        tracing::warn!(
-            gpu = %platform::DeviceUuid(gpu),
-            %error,
-            "regrowing KV cache after Event::LiftReclaim encountered an error"
-        );
-    }
-    Ok(())
+    Ok(true)
 }
 
 /// Parameters shared by every region-tail withdrawal/release inside one reclaim run.

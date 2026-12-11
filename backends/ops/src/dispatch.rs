@@ -250,13 +250,13 @@ fn reached(
         let entry = format!("launch module {}", key.as_str());
         if let Some(launches) = state.launches.as_mut() {
             // The launch of the module that follows folds into this entry's fingerprint.
-            launches.push((
-                Cow::Borrowed("launch"),
-                entry,
-                range,
-                0,
-                crate::fingerprint::SEED,
-            ));
+            launches.push(crate::LaunchRecord {
+                operator: Cow::Borrowed("launch"),
+                key: entry,
+                path: range,
+                shadow_bytes: 0,
+                fingerprint: crate::fingerprint::SEED,
+            });
         }
     }
     drop(state);
@@ -797,7 +797,13 @@ fn record(
         *top = crate::fingerprint::fold(outer, print);
     }
     if let Some(launches) = state.launches.as_mut() {
-        launches.push((operator, entry, range, shadow, print));
+        launches.push(crate::LaunchRecord {
+            operator,
+            key: entry,
+            path: range,
+            shadow_bytes: shadow,
+            fingerprint: print,
+        });
     }
 }
 
@@ -965,7 +971,10 @@ pub(crate) mod dispatch_tests {
         // shadow output then takes the tensor's bytes after them.
         let table = context.take_launches();
         assert_eq!(table.len(), 1);
-        assert_eq!(table[0].3, crate::comparison::DIFFERENCES_AREA + 3 * 50 * 2);
+        assert_eq!(
+            table[0].shadow_bytes,
+            crate::comparison::DIFFERENCES_AREA + 3 * 50 * 2
+        );
     }
 
     struct Touch;
@@ -1006,7 +1015,7 @@ pub(crate) mod dispatch_tests {
         context
             .take_launches()
             .into_iter()
-            .map(|(.., print)| print)
+            .map(|record| record.fingerprint)
             .collect()
     }
 
@@ -1032,8 +1041,8 @@ pub(crate) mod dispatch_tests {
 
         let table = context.take_launches();
         assert_eq!(table.len(), 1);
-        assert_eq!(table[0].0, "scale");
-        assert_eq!(table[0].1, "scale package");
+        assert_eq!(table[0].operator, "scale");
+        assert_eq!(table[0].key, "scale package");
     }
 
     #[test]
@@ -1048,9 +1057,9 @@ pub(crate) mod dispatch_tests {
 
         let table = context.take_launches();
         assert_eq!(table.len(), 1);
-        assert_eq!(table[0].0, "custom_op_42");
-        assert!(matches!(table[0].0, Cow::Owned(_)));
-        assert_eq!(table[0].1, "custom_op_42/decode package");
+        assert_eq!(table[0].operator, "custom_op_42");
+        assert!(matches!(table[0].operator, Cow::Owned(_)));
+        assert_eq!(table[0].key, "custom_op_42/decode package");
     }
 
     #[test]
