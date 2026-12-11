@@ -759,6 +759,141 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
     drop(slot1);
 }
 
+/// When the last serving slot on a device exits while cross-epoch resident private allocations
+/// (such as `SlabPool` backing slabs) remain alive in `platform::private`, `DeviceAccounting`
+/// must reset its `DeltaLedger` upon last-slot exit so a subsequent epoch re-registration on the
+/// same `DeviceAccounting` hub books the resident bytes exactly once (never double-counting) and
+/// releasing the resident allocation afterwards returns both `hub.ledger` and Storage Server to `0`.
+#[test]
+fn last_slot_exit_and_reregistration_never_double_counts_resident_private_allocations() {
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    let server = StorageServer::start();
+    let gpu = [0x9B_u8; 16];
+    let total = 32_u64 << 30;
+    let limit = 24_u64 << 30;
+    let scope = Scope {
+        deployment: DEPLOYMENT.into(),
+        group: "model".into(),
+        rank: 0,
+    };
+    // High synthetic device ordinal isolated from other tests and any real CUDA device.
+    let device = DeviceId(919);
+
+    let mut head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: DEPLOYMENT.into(),
+            epoch: 1,
+            generation: 1,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let claim1 = head
+        .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
+        .unwrap();
+    let claim2 = head
+        .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
+        .unwrap();
+
+    let connect_slot = |epoch: u64, claim: Claim| -> Arc<ServingAccounting> {
+        let role = Role::Worker {
+            scope: scope.clone(),
+            generation: epoch,
+            claim,
+            epoch,
+        };
+        let mut main = Client::connect(&server.socket, role.clone()).unwrap();
+        main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
+        let dedicated =
+            FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false).unwrap();
+        let storage_client = Arc::new(
+            StorageClient::over(
+                main,
+                DEPLOYMENT.into(),
+                Some(scope.clone()),
+                epoch,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        lock(&storage_client.inner.local).gpus.insert(device.0, gpu);
+        Arc::new(ServingAccounting {
+            this: storage_client,
+            tag: StorageTag::Private,
+            gpu,
+            total,
+            client: dedicated,
+            active: AtomicBool::new(false),
+        })
+    };
+
+    let private_total = |client: &StorageClient| -> u64 {
+        let quota = client
+            .usage_raw(vec![gpu])
+            .unwrap()
+            .quotas
+            .into_iter()
+            .next()
+            .unwrap();
+        quota
+            .reservations
+            .iter()
+            .filter(|item| item.tag == StorageTag::Private)
+            .map(|item| item.bytes)
+            .sum()
+    };
+
+    let hub = DeviceAccounting::for_device(device);
+
+    // Epoch 1 registers, allocates a 2 GiB resident cross-epoch `PrivateReservation` plus a
+    // transient 1 GiB reservation that drops before Epoch 1 exits.
+    let slot1 = connect_slot(1, claim1);
+    let guard1 = hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap();
+    let resident =
+        platform::private::reserve(device, 2 << 30, platform::private::NvmlPresence::Counted)
+            .unwrap();
+    let transient =
+        platform::private::reserve(device, 1 << 30, platform::private::NvmlPresence::Counted)
+            .unwrap();
+    assert_eq!(private_total(&slot1.this), 3 << 30);
+
+    drop(transient);
+    platform::private::flush_releases();
+    assert_eq!(private_total(&slot1.this), 2 << 30);
+
+    // Last slot (Epoch 1) exits while `resident` remains alive across the epoch boundary.
+    drop(guard1);
+    drop(slot1);
+    assert_eq!(
+        platform::private::reserved_bytes(device),
+        2 << 30,
+        "resident allocation must remain tracked by platform::private across epoch restart"
+    );
+
+    // Epoch 2 re-registers on the SAME `DeviceAccounting` hub: `install_backend` replays the
+    // 2 GiB resident delta onto the freshly reset `hub.ledger`, so Storage Server must show
+    // exactly 2 GiB (never 4 GiB double-counting).
+    let slot2 = connect_slot(2, claim2);
+    let guard2 = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
+    assert_eq!(
+        private_total(&slot2.this),
+        2 << 30,
+        "re-registration after last-slot exit must not double-count resident private bytes"
+    );
+
+    // Releasing the resident allocation under Epoch 2 must return Storage Server cleanly to 0.
+    drop(resident);
+    platform::private::flush_releases();
+    assert_eq!(private_total(&slot2.this), 0);
+
+    drop(guard2);
+    drop(slot2);
+}
+
 /// Verifies that a single [`StorageClient`] connection runs concurrent RPCs and unsolicited
 /// server events (`Event::Reclaim`, `Event::LocalCopy`) in full duplex without lock
 /// inversion or head-of-line blocking: while RPC #1 (`Request::List`) is held unanswered on
