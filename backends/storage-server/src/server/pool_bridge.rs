@@ -471,6 +471,10 @@ impl Server {
             Some(sessions::Dispatch::RegionCapLifted { engine }) => {
                 self.notify_region_cap_lifted(&engine);
             }
+            Some(sessions::Dispatch::PeerEvent { peer, event }) => {
+                self.connections.push_event(peer, event, Vec::new());
+                self.send_events();
+            }
             Some(sessions::Dispatch::Pages {
                 number,
                 upload,
@@ -489,6 +493,7 @@ impl Server {
             Some(sessions::Dispatch::Transfer {
                 session,
                 number,
+                priority,
                 local,
                 remote,
                 local_heads,
@@ -511,8 +516,14 @@ impl Server {
                             Vec::new(),
                         );
                         let port = self.connections.tcp_port();
-                        self.sessions
-                            .finish_transfer_start(session, number, Ok(()), remote, port);
+                        self.sessions.finish_transfer_start(
+                            session,
+                            number,
+                            priority,
+                            Ok(()),
+                            remote,
+                            port,
+                        );
                         // Flush `Event::LocalCopy` onto `dst_head`'s Unix socket immediately
                         // rather than waiting for the rest of the notice batch, and pump any
                         // ready high-priority completions (such as `LocalCopyDone`) on it.
@@ -535,15 +546,16 @@ impl Server {
                             transfers::PendingPoolTransfer {
                                 session,
                                 number,
+                                priority,
                                 local: spans,
                                 remote,
                             },
                         );
                         return;
                     }
-                    self.finish_pool_transfer(session, number, Some(spans), remote);
+                    self.finish_pool_transfer(session, number, priority, Some(spans), remote);
                 } else {
-                    self.finish_pool_transfer(session, number, None, remote);
+                    self.finish_pool_transfer(session, number, priority, None, remote);
                 }
             }
         }
@@ -560,6 +572,7 @@ impl Server {
             self.finish_pool_transfer(
                 transfer.session,
                 transfer.number,
+                transfer.priority,
                 Some(transfer.local),
                 transfer.remote,
             );
@@ -588,8 +601,10 @@ impl Server {
     /// Returns whether local import `spans` between `lender_head` and `dst_head` can run directly
     /// inside their shared `hlse engine` OS process via [`Event::LocalCopy`] instead of the
     /// Transfer Server: both heads must be local Unix clients sharing one OS PID, `dst_head` must
-    /// speak [`::storage::protocol::LOCAL_COPY_VERSION`], and every span must be a device-to-device
-    /// tensor copy.
+    /// speak [`::storage::protocol::LOCAL_COPY_VERSION`], `dst_head` must have explicitly opted
+    /// into handling `Event::LocalCopy` via [`::storage::protocol::Request::SetLocalCopy`] (so
+    /// plain heads without an active event watcher loop never hang), and every span must be a
+    /// device-to-device tensor copy.
     pub(super) fn can_delegate_local_copy(
         &self,
         dst_head: ClientId,
@@ -609,6 +624,7 @@ impl Server {
             || lender.pidfd.is_none()
             || dst.pid != lender.pid
             || dst.version < ::storage::protocol::LOCAL_COPY_VERSION
+            || !dst.local_copy_enabled
         {
             return false;
         }
@@ -694,6 +710,7 @@ impl Server {
         &mut self,
         session: (String, u64),
         number: u64,
+        priority: Priority,
         local: Option<Vec<::storage::protocol::Span>>,
         remote: sessions::RemoteTransfers,
     ) {
@@ -703,7 +720,7 @@ impl Server {
                     transfers::Owner::Pool { number },
                     &session.0,
                     (&spans, &::storage::protocol::Rounds::default()),
-                    Priority::Request,
+                    priority,
                     None,
                     &[],
                 )
@@ -713,7 +730,7 @@ impl Server {
         };
         let port = self.connections.tcp_port();
         self.sessions
-            .finish_transfer_start(session, number, local_ok, remote, port);
+            .finish_transfer_start(session, number, priority, local_ok, remote, port);
     }
 
     /// Ends the lost tasks whose child process has exited: the pools' tasks and the connector

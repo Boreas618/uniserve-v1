@@ -83,14 +83,16 @@ fn layout(newest: u32) -> Open {
     }
 }
 
-/// A deployment with one session opened by an engine of versions 16 to `newest`, and the
-/// session's queue pair; the session agreed on `newest`.
-fn opened(newest: u32) -> (Deployment, QueueId) {
+/// A deployment with one session opened at the current buffer pool interface version.
+fn opened(version: u32) -> (Deployment, QueueId) {
     let mut hosted = Deployment::new(DEPLOYMENT, (1_000, 1_000), Duration::ZERO, None);
+    let mut open = layout(version);
+    open.oldest = version;
+    open.newest = Some(version);
     let (client, opened, _descriptors) = hosted
-        .open(DEPLOYMENT, &layout(newest))
+        .open(DEPLOYMENT, &open)
         .expect("the pool admits the layout");
-    assert_eq!(opened.version, Some(newest));
+    assert_eq!(opened.version, Some(version));
 
     (hosted, (client, 0))
 }
@@ -122,47 +124,113 @@ fn written(hosted: &Deployment, queue: QueueId) -> Vec<Completion> {
         .collect()
 }
 
-/// A session of version 16 is written nothing when the pool fixes places in its arenas, and is
-/// served on: the places freed after it reach it. A session of version 17 is written the fixity,
-/// then the places freed.
+/// A current-version session receives `Completion::Fixed` followed by `Completion::Freed` in order.
 #[test]
-fn fixity_reaches_a_session_of_version_17_and_none_of_version_16() {
+fn fixity_reaches_a_current_version_session() {
     let pages = vec![Page {
         arena: 0,
         offset: 0,
         bytes: 64,
     }];
 
-    for (newest, told) in [(16, false), (17, true)] {
-        let (mut hosted, queue) = opened(newest);
-        carry(
-            &mut hosted,
-            Output::Fixed {
-                queue,
-                pages: pages.clone(),
-                fixed: true,
-            },
-        );
-        carry(
-            &mut hosted,
-            Output::Freed {
-                queue,
-                pages: pages.clone(),
-            },
-        );
-
-        let mut expected = Vec::new();
-        if told {
-            expected.push(Completion::Fixed {
-                pages: pages.clone(),
-                fixed: true,
-            });
-        }
-        expected.push(Completion::Freed {
+    let (mut hosted, queue) = opened(VERSIONS.newest());
+    carry(
+        &mut hosted,
+        Output::Fixed {
+            queue,
             pages: pages.clone(),
-        });
-        assert_eq!(written(&hosted, queue), expected, "version {newest}");
-    }
+            fixed: true,
+        },
+    );
+    carry(
+        &mut hosted,
+        Output::Freed {
+            queue,
+            pages: pages.clone(),
+        },
+    );
+
+    let expected = vec![
+        Completion::Fixed {
+            pages: pages.clone(),
+            fixed: true,
+        },
+        Completion::Freed { pages },
+    ];
+    assert_eq!(written(&hosted, queue), expected);
+}
+
+/// Multiple `Completion::Followed { done: false }` updates keep the request's `in_flight`
+/// translation entry alive until the terminal `Completion::Followed { done: true }` arrives.
+#[test]
+fn streaming_follow_completions_keep_in_flight_mapping_until_done() {
+    let (mut hosted, queue) = opened(VERSIONS.newest());
+    let pool_id = RequestId(42);
+    let engine_id = RequestId(7);
+    hosted.queues.get_mut(&queue).unwrap().in_flight.insert(
+        pool_id.0,
+        InFlight {
+            engine_id,
+            lane: Lane::Hot,
+            remaining: 1,
+            finish_copy: None,
+            lease_arena: None,
+            set_target: false,
+        },
+    );
+
+    let page0 = Page {
+        arena: 0,
+        offset: 0,
+        bytes: 64,
+    };
+    let page1 = Page {
+        arena: 0,
+        offset: 64,
+        bytes: 64,
+    };
+    carry(
+        &mut hosted,
+        Output::Completion {
+            queue,
+            id: pool_id,
+            completion: Completion::Followed {
+                blocks: vec![(0, 0)],
+                pages: vec![page0],
+                done: false,
+            },
+        },
+    );
+    assert!(
+        hosted.queues[&queue].in_flight.contains_key(&pool_id.0),
+        "intermediate Followed(done=false) must keep in_flight translation alive"
+    );
+
+    carry(
+        &mut hosted,
+        Output::Completion {
+            queue,
+            id: pool_id,
+            completion: Completion::Followed {
+                blocks: vec![(0, 1)],
+                pages: vec![page1],
+                done: true,
+            },
+        },
+    );
+    assert!(
+        !hosted.queues[&queue].in_flight.contains_key(&pool_id.0),
+        "terminal Followed(done=true) must retire in_flight translation"
+    );
+
+    let decoded: Vec<(RequestId, Completion)> = hosted.queues[&queue]
+        .pending_hot
+        .iter()
+        .map(|record| Completion::decode(record).unwrap())
+        .collect();
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].0, engine_id);
+    assert_eq!(decoded[1].0, engine_id);
 }
 
 /// A queue pair handed over by a build that states no version beside it (one that spoke version

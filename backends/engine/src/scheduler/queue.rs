@@ -1275,6 +1275,19 @@ impl Pair {
         id: runtime::RequestId,
         completion: &Completion,
     ) -> Result<(Option<OwnerId>, runtime::Request, Lane), Error> {
+        // Streaming follow emits intermediate `Completion::Followed { done: false }` updates
+        // while keeping the original `Request::Import { follow: true }` outstanding until the
+        // terminal `done: true` (or `Shortage`/`Failed`/`Refused`).
+        if matches!(completion, Completion::Followed { done: false, .. }) {
+            let (owner, request, _, lane) = self.outstanding.get(&id.0).ok_or_else(|| {
+                Error::Storage(format!(
+                    "a completion responds to request {}, which is not outstanding",
+                    id.0
+                ))
+            })?;
+            return Ok((*owner, request.clone(), *lane));
+        }
+
         let item_owner = match completion {
             Completion::Place { owner, .. } => Some(*owner),
             Completion::Shortage { owner, .. } => *owner,
@@ -1429,6 +1442,10 @@ impl Pair {
                 }
             }
             (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
+                // Zero-copy lend-return imports (`tables.is_empty()`) mount no new pages.
+                if tables.is_empty() {
+                    return;
+                }
                 // An import's pages are entered whole, or not at all once a later request took
                 // any of its positions away.
                 let gone = self.superseded(*owner, id.0);
@@ -1438,6 +1455,40 @@ impl Pair {
                 });
                 if !taken {
                     self.give(executor, *owner, id, request, completion);
+                }
+            }
+            (
+                runtime::Request::Import {
+                    owner,
+                    lender,
+                    transport,
+                    trace,
+                    ..
+                },
+                Completion::Followed { blocks, pages, .. },
+            ) if !blocks.is_empty() && !pages.is_empty() => {
+                // Each incremental follow batch carries its exact `(class, pos)` block list in
+                // 1:1 order with `pages`. Synthesize an `Import`/`Imported` pair for this batch
+                // so worker device tables enter every landed block at its exact `(class, pos)`.
+                let gone = self.superseded(*owner, id.0);
+                let taken = blocks.iter().any(|&(class, position)| {
+                    gone.iter().any(|taken| names(*taken, class, position))
+                });
+                if !taken {
+                    let batch_tables: Vec<(u8, u32, u32)> =
+                        blocks.iter().map(|&(class, pos)| (class, pos, 1)).collect();
+                    let synthetic_import = runtime::Request::Import {
+                        owner: *owner,
+                        tables: batch_tables,
+                        lender: lender.clone(),
+                        follow: false,
+                        transport: *transport,
+                        trace: *trace,
+                    };
+                    let synthetic_comp = Completion::Imported {
+                        pages: pages.clone(),
+                    };
+                    self.give(executor, *owner, id, &synthetic_import, &synthetic_comp);
                 }
             }
             // A host-tier store's copy is queued for the next batch of the group whose device
@@ -1729,9 +1780,21 @@ impl Pair {
             runtime::Request::Take { class, count, .. } => self
                 .shape(*class)
                 .map(|shape| LIST + (*count as usize).saturating_mul(LIST + PAGE * shape.pages)),
-            // One `Imported { pages }` (or smaller `Shortage`/`Failed`/`Refused`), plus one
-            // allocator `Upcall` per table run (`BufferPool::import` calls `alloc_pages` per run).
-            runtime::Request::Import { tables, .. } => {
+            // One `Imported { pages }` (or incremental `Followed { blocks, pages, done }` / smaller
+            // `Shortage`/`Failed`/`Refused`), plus allocator `Upcall`s.
+            runtime::Request::Import { tables, follow, .. } => {
+                if *follow {
+                    // Open streaming follows are long-lived asynchronous subscriptions that stay
+                    // in `self.outstanding` across steps until the lender finishes/lends or the
+                    // follower detaches, and the Storage Server buffers their incremental
+                    // `Followed` completions via `served.push_pending` just like unsolicited
+                    // `RequestId(0)` events (`Upcall`/`Freed`/`Fixed`/`Returned`). Reserving any
+                    // non-zero `owed` bytes on `Lane::Hot` permanently deadlocks every `ring`-
+                    // bounded request (`Request::Owners`, `Request::List`, `Request::Load`,
+                    // `Request::Clone`, or any large `Grow`/final `Import` clamping to `ring`)
+                    // because `owed + ring > ring` holds until the open follow closes.
+                    return 0;
+                }
                 let mut total_pages: usize = 0;
                 let mut upcalls: usize = 0;
                 for &(class, _, count) in tables {
@@ -2156,7 +2219,7 @@ mod tests {
                 session: 1,
                 owner: OwnerId(lent),
             },
-            push: false,
+            follow: false,
             transport: runtime::TransportCode(0),
             trace: 0,
         };

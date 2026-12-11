@@ -17,7 +17,7 @@ holds as delivered holds it until the request ends. It holds through role switch
 switches, a stale directory and moves in flight."""
 formulas = ["Faithful", "Filled"]
 assumptions = ["E1", "E2", "E3", "E4", "M1", "B1", "R1", "T1", "T2", "T3", "T4", "K1"]
-violated_by = ["StaleAddress", "Unfenced", "KeyedTail", "SeedBlind", "SeedlessKey", "EarlyRelease", "UnreservedPush", "RoleFlush", "SameRank", "LayoutBlind"]
+violated_by = ["StaleAddress", "Unfenced", "KeyedTail", "SeedBlind", "SeedlessKey", "EarlyRelease", "RoleFlush", "SameRank", "LayoutBlind"]
 status = "proved"
 assumes = ["Design", "Sizes", "Cover"]
 proof = "proof/PlaneStep.tla"
@@ -45,7 +45,7 @@ kind = "safety"
 statement = "Every copy of a handoff writes a page its request's decode reserved and still holds."
 formulas = ["Reserved"]
 assumptions = ["E1"]
-violated_by = ["UnreservedPush", "RoleFlush"]
+violated_by = ["RoleFlush"]
 status = "proved"
 assumes = ["Design", "Sizes", "Cover"]
 proof = "proof/PlaneStep.tla"
@@ -86,7 +86,7 @@ file = "PlaneSafety.tla"
 name = "Unkeyed items"
 kind = "safety"
 statement = "An item without a key, the tail after the last full page or the live recurrent state, is never pulled."
-formulas = ["UnkeyedPushed"]
+formulas = ["UnkeyedDirect"]
 assumptions = []
 violated_by = ["KeyedTail"]
 status = "proved"
@@ -137,7 +137,7 @@ id = "D9"
 file = "PlaneSafety.tla"
 name = "Resharding"
 kind = "safety"
-statement = """Every destination rank a push, or a read whose lease holds, has written holds its own \
+statement = """Every destination rank a read whose lease holds has written holds its own \
 heads' slice of the content the request needs: once every rank is written, the decode's ranks together \
 hold the content the key names, whatever the two tensor-parallel layouts."""
 formulas = ["Resharded"]

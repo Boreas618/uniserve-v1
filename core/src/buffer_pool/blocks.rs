@@ -708,6 +708,7 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),

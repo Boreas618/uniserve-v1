@@ -1462,6 +1462,9 @@ async fn soft_fault_recovery_actively_wakes_blocked_stream_without_engine_frame(
                     request: req_id,
                     scheduler: 0,
                     engine_request: req_id,
+                    session: None,
+                    owner: None,
+                    endpoint: None,
                 })),
             })
             .unwrap();
@@ -1756,6 +1759,9 @@ async fn hard_gpu_fault_on_one_replica_continues_in_flight_requests_without_affe
                     request: req_id,
                     scheduler: 0,
                     engine_request: 101,
+                    session: None,
+                    owner: None,
+                    endpoint: None,
                 })),
             })
             .unwrap();
@@ -1846,6 +1852,9 @@ async fn hard_gpu_fault_on_one_replica_continues_in_flight_requests_without_affe
                             request: req_id,
                             scheduler: 0,
                             engine_request: engine_req,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
                         })),
                     });
                     let decoded = Request::from_wire(item.clone()).unwrap();
@@ -2026,4 +2035,576 @@ async fn hard_gpu_fault_on_one_replica_continues_in_flight_requests_without_affe
     client1.detach();
     let _ = engine0_thread.join();
     let _ = engine1_thread.join();
+}
+
+/// When a prefill engine returns `(session, owner, endpoint)` in `Accepted` for a request routed
+/// with a decode target, `Migrator::submit` immediately dispatches `ToEngine::Follow` to the
+/// decode engine and dispatches `ToEngine::CancelFollow` if the stream is cancelled before handoff.
+#[tokio::test]
+async fn streaming_follow_dispatches_on_accepted_and_cancels_on_abort() {
+    use std::os::unix::net::UnixStream;
+
+    use proto::request::wire::{self, from_engine, to_engine};
+    use service::Connection;
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+
+    // Prefill engine: answers Accepted with storage lender `(session=7, owner=99, endpoint)`.
+    let (p_daemon, p_engine) = UnixStream::pair().unwrap();
+    let mut prefill_conn = Connection::new(p_engine).unwrap();
+    let prefill_client = Arc::new(
+        crate::engine::client::EngineClient::new(
+            Connection::new(p_daemon.try_clone().unwrap()).unwrap(),
+            Connection::new(p_daemon).unwrap(),
+            1,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::engine::client::EngineProcess {
+                engine: 1,
+                processes: crate::engine::ProcessSocket::new(
+                    supervision.endpoint.clone(),
+                    "test".to_owned(),
+                ),
+                control: None,
+            },
+        )
+        .unwrap(),
+    );
+    let prefill_thread = std::thread::spawn(move || {
+        while let Ok(msg) = prefill_conn.recv_next::<wire::ToEngine>() {
+            if let Some(to_engine::Kind::Submit(sub)) = msg.kind {
+                let req_id = sub.requests[0].id;
+                let _ = prefill_conn.deliver(&wire::FromEngine {
+                    kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                        request: req_id,
+                        scheduler: 0,
+                        engine_request: 500,
+                        session: Some(7),
+                        owner: Some(99),
+                        endpoint: Some("10.0.0.1:9000".to_owned()),
+                    })),
+                });
+            }
+        }
+    });
+
+    // Decode engine: records received `Follow` and `CancelFollow` frames.
+    let (d_daemon, d_engine) = UnixStream::pair().unwrap();
+    let mut decode_conn = Connection::new(d_engine).unwrap();
+    let decode_client = Arc::new(
+        crate::engine::client::EngineClient::new(
+            Connection::new(d_daemon.try_clone().unwrap()).unwrap(),
+            Connection::new(d_daemon).unwrap(),
+            1,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::engine::client::EngineProcess {
+                engine: 2,
+                processes: crate::engine::ProcessSocket::new(
+                    supervision.endpoint.clone(),
+                    "test".to_owned(),
+                ),
+                control: None,
+            },
+        )
+        .unwrap(),
+    );
+    let (follow_tx, follow_rx) = std::sync::mpsc::channel();
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+    let decode_thread = std::thread::spawn(move || {
+        while let Ok(msg) = decode_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Follow(f)) => {
+                    let _ = follow_tx.send(f);
+                }
+                Some(to_engine::Kind::CancelFollow(c)) => {
+                    let _ = cancel_tx.send(c);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let p_hold = Arc::new(RequestHold::new());
+    p_hold.set_target(HoldTarget::Engine(Arc::clone(&prefill_client)));
+    let d_hold = Arc::new(RequestHold::new());
+    d_hold.set_target(HoldTarget::Engine(Arc::clone(&decode_client)));
+
+    let migrator = Migrator::new(p_hold, 2, None);
+    let (mut events, _) = migrator
+        .submit(
+            Request::Generation(Box::new(request(12))),
+            Some(0),
+            Some(Next {
+                hold: d_hold,
+                replica: 1,
+                scheduler: 2,
+            }),
+        )
+        .await
+        .unwrap();
+
+    let follow = follow_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("decode engine must receive Follow on prefill Accepted");
+    assert_eq!(follow.scheduler, Some(2));
+    assert_eq!(follow.session, 7);
+    assert_eq!(follow.owner, 99);
+    assert_eq!(follow.endpoint.as_deref(), Some("10.0.0.1:9000"));
+    assert_eq!(follow.prompt_tokens, 4);
+
+    // Cancelling the stream before handoff sends CancelFollow to decode.
+    events.cancel();
+    let cancel = cancel_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("decode engine must receive CancelFollow when prefill stream is cancelled");
+    assert_eq!(cancel.scheduler, Some(2));
+    assert_eq!(cancel.session, 7);
+    assert_eq!(cancel.owner, 99);
+    assert_eq!(cancel.endpoint.as_deref(), Some("10.0.0.1:9000"));
+
+    prefill_client.detach();
+    decode_client.detach();
+    let _ = prefill_thread.join();
+    let _ = decode_thread.join();
+}
+
+/// Regression for `#2082` Defect 4A: when a prefill engine returns `Accepted` without lender
+/// coordinates and emits `FromEngine::FollowReady` only once `BufferPool::attach` completes,
+/// `Migrator::submit` must NOT send `ToEngine::Follow` on `Accepted` alone, MUST dispatch
+/// `ToEngine::Follow` immediately when `FollowReady` arrives (even before `recv()` is polled),
+/// and MUST NOT dispatch `Follow` if the request is cancelled before `FollowReady` arrives.
+#[tokio::test]
+async fn streaming_follow_waits_for_follow_ready_after_accepted_and_ignores_post_cancel() {
+    use std::os::unix::net::UnixStream;
+
+    use proto::request::wire::{self, from_engine, to_engine};
+    use service::Connection;
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+
+    let (p_daemon, p_engine) = UnixStream::pair().unwrap();
+    let mut prefill_conn = Connection::new(p_engine).unwrap();
+    let prefill_client = Arc::new(
+        crate::engine::client::EngineClient::new(
+            Connection::new(p_daemon.try_clone().unwrap()).unwrap(),
+            Connection::new(p_daemon).unwrap(),
+            1,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::engine::client::EngineProcess {
+                engine: 1,
+                processes: crate::engine::ProcessSocket::new(
+                    supervision.endpoint.clone(),
+                    "test".to_owned(),
+                ),
+                control: None,
+            },
+        )
+        .unwrap(),
+    );
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<(u64, u64)>();
+    let (sent_req_tx, sent_req_rx) = std::sync::mpsc::channel::<u64>();
+    let prefill_thread = std::thread::spawn(move || {
+        while let Ok(msg) = prefill_conn.recv_next::<wire::ToEngine>() {
+            if let Some(to_engine::Kind::Submit(sub)) = msg.kind {
+                let req_id = sub.requests[0].id;
+                // Send `Accepted` with NO lender coordinates (prefill not attached yet).
+                let _ = prefill_conn.deliver(&wire::FromEngine {
+                    kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                        request: req_id,
+                        scheduler: 0,
+                        engine_request: 600 + req_id,
+                        session: None,
+                        owner: None,
+                        endpoint: None,
+                    })),
+                });
+                let _ = sent_req_tx.send(req_id);
+                if let Ok((expected_id, owner_id)) = gate_rx.recv() {
+                    let _ = prefill_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::FollowReady(wire::FollowReady {
+                            request: expected_id,
+                            session: 13,
+                            owner: owner_id,
+                            endpoint: Some("10.0.0.7:9000".to_owned()),
+                        })),
+                    });
+                }
+            }
+        }
+    });
+
+    let (d_daemon, d_engine) = UnixStream::pair().unwrap();
+    let mut decode_conn = Connection::new(d_engine).unwrap();
+    let decode_client = Arc::new(
+        crate::engine::client::EngineClient::new(
+            Connection::new(d_daemon.try_clone().unwrap()).unwrap(),
+            Connection::new(d_daemon).unwrap(),
+            1,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::engine::client::EngineProcess {
+                engine: 2,
+                processes: crate::engine::ProcessSocket::new(
+                    supervision.endpoint.clone(),
+                    "test".to_owned(),
+                ),
+                control: None,
+            },
+        )
+        .unwrap(),
+    );
+    let (follow_tx, follow_rx) = std::sync::mpsc::channel();
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+    let decode_thread = std::thread::spawn(move || {
+        while let Ok(msg) = decode_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Follow(f)) => {
+                    let _ = follow_tx.send(f);
+                }
+                Some(to_engine::Kind::CancelFollow(c)) => {
+                    let _ = cancel_tx.send(c);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let p_hold = Arc::new(RequestHold::new());
+    p_hold.set_target(HoldTarget::Engine(Arc::clone(&prefill_client)));
+    let d_hold = Arc::new(RequestHold::new());
+    d_hold.set_target(HoldTarget::Engine(Arc::clone(&decode_client)));
+
+    let migrator = Migrator::new(p_hold, 2, None);
+
+    // 1. Submit request 1: Accepted without lender must NOT dispatch Follow yet.
+    let (mut events1, _) = migrator
+        .submit(
+            Request::Generation(Box::new(request(12))),
+            Some(0),
+            Some(Next {
+                hold: Arc::clone(&d_hold),
+                replica: 1,
+                scheduler: 2,
+            }),
+        )
+        .await
+        .unwrap();
+    let req1_id = sent_req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        follow_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "ToEngine::Follow must NOT be sent before prefill emits FollowReady"
+    );
+
+    // Emit FollowReady -> decode must receive ToEngine::Follow immediately!
+    gate_tx.send((req1_id, 777)).unwrap();
+    let follow = follow_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("decode engine must receive Follow on prefill FollowReady");
+    assert_eq!(follow.scheduler, Some(2));
+    assert_eq!(follow.session, 13);
+    assert_eq!(follow.owner, 777);
+    assert_eq!(follow.endpoint.as_deref(), Some("10.0.0.7:9000"));
+    events1.cancel();
+    let cancel = cancel_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("cancelling after FollowReady must send CancelFollow");
+    assert_eq!(cancel.owner, 777);
+
+    // 2. Submit request 2, cancel BEFORE FollowReady -> late FollowReady must NOT send Follow!
+    let (mut events2, _) = migrator
+        .submit(
+            Request::Generation(Box::new(request(13))),
+            Some(0),
+            Some(Next {
+                hold: d_hold,
+                replica: 1,
+                scheduler: 2,
+            }),
+        )
+        .await
+        .unwrap();
+    let req2_id = sent_req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    events2.cancel();
+    gate_tx.send((req2_id, 888)).unwrap();
+    assert!(
+        follow_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "late FollowReady for an already-cancelled request must NOT send Follow"
+    );
+
+    drop(gate_tx);
+    prefill_client.detach();
+    decode_client.detach();
+    let _ = prefill_thread.join();
+    let _ = decode_thread.join();
+}
+
+/// Regression for `#2082` Defect 8: when `MigrationCause::Handoff` re-routes a prefill request to a
+/// DIFFERENT decode replica/scheduler than the one that received `ToEngine::Follow`, the daemon
+/// must cancel the original decode target's `active_follow` (`ToEngine::CancelFollow`); when
+/// handing off to the SAME `(client, scheduler)`, it must NOT cancel so the target adopts it.
+#[tokio::test]
+async fn handoff_rerouted_to_different_decode_cancels_original_follow() {
+    use std::os::unix::net::UnixStream;
+
+    use proto::request::wire::{self, from_engine, to_engine};
+    use service::Connection;
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+
+    let make_client = |engine_num: u64| {
+        let (daemon_sock, engine_sock) = UnixStream::pair().unwrap();
+        let conn = Connection::new(engine_sock).unwrap();
+        let client = Arc::new(
+            crate::engine::client::EngineClient::new(
+                Connection::new(daemon_sock.try_clone().unwrap()).unwrap(),
+                Connection::new(daemon_sock).unwrap(),
+                1,
+                crate::test_support::engine_info(),
+                crate::engine::client::EngineState::Serving,
+                Box::new(|_| {}),
+                crate::engine::client::EngineProcess {
+                    engine: engine_num,
+                    processes: crate::engine::ProcessSocket::new(
+                        supervision.endpoint.clone(),
+                        "test".to_owned(),
+                    ),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        );
+        (client, conn)
+    };
+
+    // Prefill engine (replica 0): accepts, emits FollowReady(owner=301), answers `Route` pointing
+    // to Decode B (replica 2), and emits Migratable(Handoff) when triggered.
+    let (p_client, mut p_conn) = make_client(1);
+    let (handoff_tx, handoff_rx) = std::sync::mpsc::channel::<()>();
+    let p_thread = std::thread::spawn(move || {
+        while let Ok(msg) = p_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Submit(sub)) => {
+                    let req_id = sub.requests[0].id;
+                    let _ = p_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                            request: req_id,
+                            scheduler: 0,
+                            engine_request: 901,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
+                        })),
+                    });
+                    let _ = p_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::FollowReady(wire::FollowReady {
+                            request: req_id,
+                            session: 5,
+                            owner: 301,
+                            endpoint: None,
+                        })),
+                    });
+                    if handoff_rx.recv().is_ok() {
+                        let (ev, _) = Event::Migratable {
+                            cause: MigrationCause::Handoff,
+                            denoised_steps: 0,
+                            lend: Some(proto::request::Lend {
+                                endpoint: None,
+                                session: 5,
+                                owner: 301,
+                                tokens: 4,
+                                stored: 0,
+                                root: None,
+                            }),
+                            stored_layout: Vec::new(),
+                        }
+                        .to_wire(RequestId(req_id));
+                        let _ = p_conn.deliver(&wire::FromEngine {
+                            kind: Some(from_engine::Kind::Events(wire::Events {
+                                events: vec![ev],
+                            })),
+                        });
+                    }
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Route(route)),
+                })) => {
+                    let b_slot = route
+                        .slots
+                        .iter()
+                        .position(|s| s.replica == 2)
+                        .expect("replica 2 slot present") as u32;
+                    let _ = p_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Operated(wire::Operated {
+                            id: route.id,
+                            error: String::new(),
+                            reports: Some(wire::operated::Reports::Routed(wire::Routed {
+                                prefill_slot: Some(b_slot),
+                                decode_slot: None,
+                            })),
+                        })),
+                    });
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Decode engine A (replica 1): receives initial `Follow`; also answers `Route` pointing to
+    // Decode engine B (replica 2).
+    let (d_a_client, mut d_a_conn) = make_client(2);
+    let (a_follow_tx, a_follow_rx) = std::sync::mpsc::channel();
+    let (a_cancel_tx, a_cancel_rx) = std::sync::mpsc::channel();
+    let d_a_thread = std::thread::spawn(move || {
+        while let Ok(msg) = d_a_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Follow(f)) => {
+                    let _ = a_follow_tx.send(f);
+                }
+                Some(to_engine::Kind::CancelFollow(c)) => {
+                    let _ = a_cancel_tx.send(c);
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Route(route)),
+                })) => {
+                    let b_slot = route
+                        .slots
+                        .iter()
+                        .position(|s| s.replica == 2)
+                        .expect("replica 2 slot present") as u32;
+                    let _ = d_a_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Operated(wire::Operated {
+                            id: route.id,
+                            error: String::new(),
+                            reports: Some(wire::operated::Reports::Routed(wire::Routed {
+                                prefill_slot: Some(b_slot),
+                                decode_slot: None,
+                            })),
+                        })),
+                    });
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Decode engine B (replica 2): accepts the re-routed Handoff continuation and finishes it.
+    let (d_b_client, mut d_b_conn) = make_client(3);
+    let d_b_thread = std::thread::spawn(move || {
+        while let Ok(msg) = d_b_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Route(route)),
+                })) => {
+                    let b_slot = route
+                        .slots
+                        .iter()
+                        .position(|s| s.replica == 2)
+                        .expect("replica 2 slot present") as u32;
+                    let _ = d_b_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Operated(wire::Operated {
+                            id: route.id,
+                            error: String::new(),
+                            reports: Some(wire::operated::Reports::Routed(wire::Routed {
+                                prefill_slot: Some(b_slot),
+                                decode_slot: None,
+                            })),
+                        })),
+                    });
+                }
+                Some(to_engine::Kind::Submit(sub)) => {
+                    let req_id = sub.requests[0].id;
+                    let _ = d_b_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                            request: req_id,
+                            scheduler: 0,
+                            engine_request: 902,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
+                        })),
+                    });
+                    let (tok, _) = Event::TextToken {
+                        id: 42,
+                        logprob: None,
+                    }
+                    .to_wire(RequestId(req_id));
+                    let (fin, _) = Event::Finished {
+                        reason: proto::request::FinishReason::Stop,
+                        stop_reason: None,
+                        prompt_tokens: 4,
+                        completion_tokens: 1,
+                    }
+                    .to_wire(RequestId(req_id));
+                    let _ = d_b_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Events(wire::Events {
+                            events: vec![tok, fin],
+                        })),
+                    });
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Build Leader over prefill (0), decode A (1), decode B (2).
+    let leader = crate::test_support::leader_over(
+        "follow-reroute-model".into(),
+        vec![
+            Arc::clone(&p_client),
+            Arc::clone(&d_a_client),
+            Arc::clone(&d_b_client),
+        ],
+    );
+    let decode_a_target = leader.replicas()[1].next_target(0);
+    let (mut events, _) = leader.replicas()[0]
+        .submit(
+            Request::Generation(Box::new(request(20))),
+            Some(0),
+            Some(decode_a_target),
+        )
+        .await
+        .unwrap();
+
+    // Decode A receives initial `Follow`.
+    let follow = a_follow_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("decode A must receive initial Follow");
+    assert_eq!(follow.owner, 301);
+
+    // Clear pre-planned `decode` (simulating a program swap / target invalidation) so Handoff
+    // re-routes through `routes.route()`, which chooses Decode B instead of Decode A!
+    let _ = leader.wal().clear_decodes_and_snapshot_active();
+    handoff_tx.send(()).unwrap();
+
+    // Consume continuation output from Decode B.
+    let mut got_token = false;
+    while let Some(ev) = events.recv().await {
+        if matches!(ev, Event::TextToken { id: 42, .. }) {
+            got_token = true;
+        }
+    }
+    assert!(
+        got_token,
+        "re-routed continuation must complete on decode B"
+    );
+
+    // Decode A MUST have received `ToEngine::CancelFollow` because Handoff landed on Decode B!
+    let cancel = a_cancel_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("re-routed Handoff to Decode B must cancel original Follow on Decode A");
+    assert_eq!(cancel.session, 5);
+    assert_eq!(cancel.owner, 301);
+
+    p_client.detach();
+    d_a_client.detach();
+    d_b_client.detach();
+    let _ = p_thread.join();
+    let _ = d_a_thread.join();
+    let _ = d_b_thread.join();
 }

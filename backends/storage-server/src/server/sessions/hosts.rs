@@ -50,8 +50,6 @@ pub(super) enum Here {
     Neither,
     /// The source, which the running host READs.
     Source(Transport),
-    /// The destination, which the running host WRITEs.
-    Destination(Transport),
 }
 
 /// What a helper heard of a part of a pool task that runs on another host.
@@ -105,7 +103,7 @@ pub(super) fn transfer_at(
     number: u64,
     endpoint: String,
     session: (String, u64),
-    spans: Vec<(Span, Here)>,
+    (spans, priority): (Vec<(Span, Here)>, Priority),
     port: Option<u16>,
     (cancel, limit): (OwnedFd, Duration),
 ) -> io::Result<()> {
@@ -116,6 +114,7 @@ pub(super) fn transfer_at(
                 &endpoint,
                 (session, &secrets),
                 spans,
+                priority,
                 port,
                 (&cancel, limit),
             ) {
@@ -136,6 +135,7 @@ fn transfer(
     endpoint: &str,
     ((deployment, epoch), secrets): ((String, u64), &Secrets),
     spans: Vec<(Span, Here)>,
+    priority: Priority,
     port: Option<u16>,
     (cancel, limit): (&OwnedFd, Duration),
 ) -> Heard<bool> {
@@ -166,7 +166,7 @@ fn transfer(
     };
     let submission = Request::Submit {
         spans,
-        priority: Priority::Request,
+        priority,
         update: 0,
     };
     let answered = client
@@ -268,14 +268,8 @@ fn reached(client: &Client, spans: Vec<(Span, Here)>, port: Option<u16>) -> Resu
                 region: Box::new(region),
                 transport,
             };
-            match (end, &here) {
-                (Here::Source(transport), Some(here)) => {
-                    span.source = remote(span.source, here, transport);
-                }
-                (Here::Destination(transport), Some(here)) => {
-                    span.destination = remote(span.destination, here, transport);
-                }
-                _ => {}
+            if let (Here::Source(transport), Some(here)) = (end, &here) {
+                span.source = remote(span.source, here, transport);
             }
             span
         })
@@ -600,6 +594,7 @@ mod tests {
                 &endpoint,
                 (("test".into(), 1), &secrets()),
                 vec![(span(1, 2), Here::Neither)],
+                Priority::Request,
                 None,
                 (&cancel_fd, Duration::from_millis(80)),
             );
@@ -640,6 +635,7 @@ mod tests {
             &endpoint,
             (("test".into(), 1), &secrets()),
             vec![(span(3, 4), Here::Neither)],
+            Priority::Request,
             None,
             (&cancel_fd, Duration::from_millis(100)),
         );
@@ -688,6 +684,7 @@ mod tests {
                 &endpoint,
                 (("test".into(), 1), &secrets()),
                 vec![(span(5, 6), Here::Neither)],
+                Priority::Request,
                 None,
                 // The limit lies far beyond the test: only the peer's answers end the waits.
                 (&cancel_fd, Duration::from_secs(600)),
@@ -737,6 +734,7 @@ mod tests {
             &endpoint,
             (("test".into(), 1), &secrets()),
             vec![(span(7, 8), Here::Neither)],
+            Priority::Request,
             None,
             (&cancel_fd, Duration::from_secs(600)),
         );
@@ -765,10 +763,54 @@ mod tests {
             &endpoint,
             (("test".into(), 1), &secrets()),
             vec![(span(5, 6), Here::Neither)],
+            Priority::Warming,
             None,
             (&cancel_fd, Duration::from_millis(100)),
         );
         assert_eq!(heard, Heard::Ended(false));
+        peer.join().unwrap();
+    }
+
+    /// A streaming follow transfer submitted to a peer host forwards `Priority::Warming` on its
+    /// `Request::Submit` so the peer's Transfer Server paces it beneath active decode transfers.
+    #[test]
+    fn a_follow_transfer_forwards_warming_priority_to_peer_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+
+        let peer = std::thread::spawn(move || {
+            let mut connection = accept(&listener);
+            let (copy, submitted) = request(&mut connection);
+            assert!(
+                matches!(
+                    submitted,
+                    Request::Submit {
+                        priority: Priority::Warming,
+                        ..
+                    }
+                ),
+                "expected Priority::Warming on remote follow submit, got {submitted:?}"
+            );
+            respond(&mut connection, copy, Response::Submitted { task: 11 });
+            connection
+                .send(&ServerMessage::Event(Event::TaskEnded {
+                    task: 11,
+                    bytes: 4096,
+                    status: TaskStatus::Complete,
+                }))
+                .unwrap();
+        });
+
+        let (_stop, cancel_fd) = Stop::new().unwrap();
+        let heard = transfer(
+            &endpoint,
+            (("test".into(), 1), &secrets()),
+            vec![(span(5, 6), Here::Neither)],
+            Priority::Warming,
+            None,
+            (&cancel_fd, Duration::from_secs(5)),
+        );
+        assert_eq!(heard, Heard::Ended(true));
         peer.join().unwrap();
     }
 

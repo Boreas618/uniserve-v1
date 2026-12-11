@@ -100,9 +100,10 @@ proof fn lemma_released_above_commit(
 pub struct ImportWork {
     /// The owner it imports from.
     pub lender: Lender,
-    /// Whether the lender's host's Transfer Server writes the pages (a push), or this host's
-    /// reads them.
-    pub push: bool,
+    /// Whether this task is a batch of a streaming follow (`Request::Import { follow: true }`),
+    /// which runs at `Priority::Warming` and keeps any cross-host borrow open until
+    /// `Output::StopFollowRemote`.
+    pub follow: bool,
     /// The transport the pages cross between the two hosts by.
     pub transport: TransportCode,
     /// The memory the importing owner's group addresses.
@@ -133,13 +134,54 @@ pub(crate) struct Import {
     /// The importing owner.
     pub(crate) owner: OwnerId,
     pub(crate) lender: Lender,
-    pub(crate) push: bool,
+    pub(crate) follow: bool,
     pub(crate) transport: TransportCode,
     /// Whether it reads a running owner's committed blocks rather than a standing lend
     /// ([`BufferPool::committed_blocks`]).
     pub(crate) live: bool,
     /// Per-position copy/reuse plan in original `tables` order.
     pub(crate) slots: Vec<ImportSlot>,
+}
+
+/// Active streaming follow import (`Request::Import { follow: true }`).
+///
+/// Holds zero [`BlockId`]s: while a batch is copying, its blocks live in `workload.copies` under
+/// the same `(queue, request)` key; between batches and once ended or cancelled, the follow holds
+/// zero block references anywhere in [`BufferPool`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct Follow {
+    pub(crate) owner: OwnerId,
+    pub(crate) lender: Lender,
+    pub(crate) transport: TransportCode,
+    /// Remaining `(class, at, count)` position ranges not yet dispatched.
+    pub(crate) remaining: Vec<(u8, u32, u32)>,
+    /// Remote lender positions `(class, pos)` announced by `FollowBatch` and not yet dispatched.
+    pub(crate) remote_ready: Vec<(u8, u32)>,
+    /// Whether a Transfer Server copy batch is currently in flight under `(queue, request)`.
+    pub(crate) in_flight: bool,
+    /// Whether the lender has stopped committing (`Lend` / `Detach` / `Close` / `FollowEnded`).
+    pub(crate) closing: bool,
+}
+
+/// Active cross-host streaming follow served by this pool for `(peer, client, owner)`.
+///
+/// Holds zero [`BlockId`]s: all retained source blocks live in `handoffs.borrows[(peer, client, owner)]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct PeerFollow {
+    /// Committed `(class, pos)` pairs already announced to `peer` under this single borrow.
+    pub(crate) sent: Vec<(u8, u32)>,
+}
+
+/// Outcome of launching one import batch ([`BufferPool::launch_import_batch`]).
+enum BatchLaunch {
+    /// Every requested position hit session-scoped `imported_sources` zero-copy.
+    Reused(Vec<(u8, u32)>, Vec<Page>),
+    /// Target unit region hit shortage before committing any block.
+    Shortage,
+    /// Copy task was registered in `workload.copies` and `handoffs.imports`.
+    Started,
 }
 
 /// The blocks a lent owner holds, by class and position, as a borrow states them
@@ -760,6 +802,7 @@ impl BufferPool {
             self.lends_insert(queue, owner, deadline);
             self.notify_cap_lifted(&caps_before);
         }
+        self.close_follows_for(client, owner);
         self.complete(queue, request, Completion::Done);
     }
 
@@ -1035,21 +1078,51 @@ impl BufferPool {
         Some((memory, blocks))
     }
 
-    /// The committed blocks of owner `owner` of `client` that an `Import` may read while the
-    /// owner runs, each by its class and position, with the memory its group addresses: the
-    /// owner is neither lent nor importing (`Owner::moving`). A committed block keeps its bytes
-    /// whatever the owner computes next: a shared block, and a private one a commit left with
-    /// the owner as a duplicate of a cached key (`Block::committed`). The private blocks its
-    /// steps still write are not read. The import holds what its copies read until they end, as
-    /// it holds a lent block (R9).
+    /// Spec predicate asserting that `bid` is a live committed block at `(class, pos)` of
+    /// running (non-moving) owner `(client, owner)`: either `Held::Shared(bid)` or
+    /// `Held::Private(bid)` with `Block::committed == true`.
+    pub(crate) open spec fn block_is_committed_spec(
+        &self,
+        client: ClientId,
+        owner: OwnerId,
+        class: u8,
+        pos: u32,
+        bid: BlockId,
+    ) -> bool {
+        &&& self.workload.owners.dom_spec().contains((client, owner))
+        &&& !self.workload.owners.map_view()[(client, owner)].moving
+        &&& (class as int) < self.workload.owners.map_view()[(client, owner)].tables@.len()
+        &&& (bid as int) < self.store.blocks@.len()
+        &&& self.store.blocks@[bid as int].is_some()
+        &&& match super::table_lookup_spec(
+            self.workload.owners.map_view()[(client, owner)].tables@[class as int]@,
+            pos,
+        ) {
+            Some(Held::Shared(b)) => b == bid,
+            Some(Held::Private(b)) => b == bid && self.store.blocks@[bid as int].unwrap().committed,
+            None => false,
+        }
+    }
+
+    /// The committed blocks of owner `owner` of `client` that an `Import` or streaming `Follow`
+    /// may read while the owner runs, each by its class and position, with the memory its group
+    /// addresses: the owner is neither lent nor importing (`Owner::moving`). A committed block
+    /// keeps its bytes whatever the owner computes next: a shared block, and a private one a
+    /// commit left with the owner as a duplicate of a cached key (`Block::committed`). The private
+    /// blocks its steps still write are not read. The import holds what its copies read until they
+    /// end, as it holds a lent block (R9).
     fn committed_blocks(&self, client: ClientId, owner: OwnerId) -> (res: Option<(u8, Vec<LentBlock>)>)
         requires
             self.inv(),
         ensures
             match res {
-                Some((_, blks)) => forall|i: int| 0 <= i < blks@.len() ==>
-                    (#[trigger] blks@[i].2 as int) < self.store.blocks@.len()
-                    && self.store.blocks@[blks@[i].2 as int].is_some(),
+                Some((_, blks)) => forall|i: int| 0 <= i < blks@.len() ==> {
+                    let entry = #[trigger] blks@[i];
+                    &&& (entry.2 as int) < self.store.blocks@.len()
+                    &&& self.store.blocks@[entry.2 as int].is_some()
+                    &&& entry.3 == true
+                    &&& self.block_is_committed_spec(client, owner, entry.0, entry.1, entry.2)
+                },
                 None => true,
             },
     {
@@ -1057,6 +1130,9 @@ impl BufferPool {
             Some(idx) => idx,
             None => return None,
         };
+        proof {
+            self.workload.owners.lemma_map_view_at(oidx as int);
+        }
         if self.workload.owners.val_at(oidx).moving {
             return None;
         }
@@ -1069,15 +1145,24 @@ impl BufferPool {
         let mut blocks: Vec<LentBlock> = Vec::new();
         let tables = &self.workload.owners.val_at(oidx).tables;
         let mut c: usize = 0;
-        while c < tables.len()
+        while c < tables.len() && c < 256
             invariant
                 self.inv(),
                 oidx < self.workload.owners.keys_spec().len(),
+                self.workload.owners.keys_spec()[oidx as int] == (client, owner),
+                self.workload.owners.dom_spec().contains((client, owner)),
+                self.workload.owners.map_view()[(client, owner)] == self.workload.owners.vals_spec()[oidx as int],
+                !self.workload.owners.map_view()[(client, owner)].moving,
                 tables@ == self.workload.owners.vals_spec()[oidx as int].tables@,
                 0 <= c <= tables@.len(),
-                forall|i: int| 0 <= i < blocks@.len() ==>
-                    (#[trigger] blocks@[i].2 as int) < self.store.blocks@.len()
-                    && self.store.blocks@[blocks@[i].2 as int].is_some(),
+                c <= 256,
+                forall|i: int| 0 <= i < blocks@.len() ==> {
+                    let entry = #[trigger] blocks@[i];
+                    &&& (entry.2 as int) < self.store.blocks@.len()
+                    &&& self.store.blocks@[entry.2 as int].is_some()
+                    &&& entry.3 == true
+                    &&& self.block_is_committed_spec(client, owner, entry.0, entry.1, entry.2)
+                },
             decreases tables@.len() - c,
         {
             let table = &tables[c];
@@ -1086,13 +1171,22 @@ impl BufferPool {
                 invariant
                     self.inv(),
                     oidx < self.workload.owners.keys_spec().len(),
+                    self.workload.owners.keys_spec()[oidx as int] == (client, owner),
+                    self.workload.owners.dom_spec().contains((client, owner)),
+                    self.workload.owners.map_view()[(client, owner)] == self.workload.owners.vals_spec()[oidx as int],
+                    !self.workload.owners.map_view()[(client, owner)].moving,
                     tables@ == self.workload.owners.vals_spec()[oidx as int].tables@,
                     c < tables@.len(),
+                    c < 256,
                     table@ == tables@[c as int]@,
                     0 <= k <= table@.len(),
-                    forall|i: int| 0 <= i < blocks@.len() ==>
-                        (#[trigger] blocks@[i].2 as int) < self.store.blocks@.len()
-                        && self.store.blocks@[blocks@[i].2 as int].is_some(),
+                    forall|i: int| 0 <= i < blocks@.len() ==> {
+                        let entry = #[trigger] blocks@[i];
+                        &&& (entry.2 as int) < self.store.blocks@.len()
+                        &&& self.store.blocks@[entry.2 as int].is_some()
+                        &&& entry.3 == true
+                        &&& self.block_is_committed_spec(client, owner, entry.0, entry.1, entry.2)
+                    },
                 decreases table@.len() - k,
             {
                 let (position, ref held) = table[k];
@@ -1103,6 +1197,17 @@ impl BufferPool {
                     lemma_seq_sum_at(tables@, c as int, f_owner_table_refs(bid));
                     lemma_seq_sum_at(self.workload.owners.vals_spec(), oidx as int, f_owner_refs(bid));
                     self.lemma_held_is_live(bid);
+                    assert(super::table_sorted(table@));
+                    assert(table@[k as int].0 == position);
+                    assert(super::table_has_pos(table@, position));
+                    let j = choose|j: int| 0 <= j < table@.len() && (#[trigger] table@[j]).0 == position;
+                    if j < k as int {
+                        assert(table@[j].0 < table@[k as int].0);
+                    } else if j > k as int {
+                        assert(table@[k as int].0 < table@[j].0);
+                    }
+                    assert(j == k as int);
+                    assert(super::table_lookup_spec(table@, position) == Some(table@[k as int].1));
                 }
                 if !held.is_private() || self.store.committed(bid) {
                     blocks.push((c as u8, position, bid, true));
@@ -1684,6 +1789,7 @@ impl BufferPool {
         if peer >= REVOKING {
             return false;
         }
+        let _ = self.peer_follows_remove((peer, client, owner));
         self.release_borrow((peer, client, owner))
     }
 
@@ -1706,6 +1812,7 @@ impl BufferPool {
         if peer >= REVOKING {
             return asked;
         }
+        self.remove_peer_follows_for_peer(peer);
         let mut gone: Vec<(u64, ClientId, OwnerId)> = Vec::new();
         proof {
             assert forall|b: BlockId|
@@ -2149,7 +2256,7 @@ impl BufferPool {
         client: ClientId,
         owner: OwnerId,
         slots: &Vec<ImportSlot>,
-    ) -> (runs: Vec<crate::storage::Page>)
+    ) -> (res: (Vec<(u8, u32)>, Vec<crate::storage::Page>))
         requires
             old(self).inv(),
             forall|j: int| 0 <= j < slots@.len() ==> match #[trigger] slots@[j].3 {
@@ -2165,6 +2272,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
+        let mut blocks: Vec<(u8, u32)> = Vec::new();
         let mut runs: Vec<crate::storage::Page> = Vec::new();
         let mut si: usize = 0;
         while si < slots.len()
@@ -2203,6 +2311,9 @@ impl BufferPool {
                             runs.push(stated[pi]);
                             pi = pi + 1;
                         }
+                        if stated.len() > 0 {
+                            blocks.push((class, at));
+                        }
                         if let Some(oi) = self.workload.owners_find(client, owner) {
                             if (class as usize) < self.workload.owners.val_at(oi).tables.len() {
                                 self.retain_block(dst_bid);
@@ -2228,13 +2339,17 @@ impl BufferPool {
             }
             si = si + 1;
         }
-        runs
+        (blocks, runs)
     }
 
     /// See [`crate::storage::Request::Import`]. R1: every position named is free, all or
     /// none take blocks, and the owner takes no other request until the task ends. A lender of
     /// this pool (`lender.endpoint` absent) must have its lend standing, or the import fails at
     /// once; its blocks at the same positions are what the task reads, and holds (R9).
+    ///
+    /// When `follow` is `true`, registers a streaming follow ([`Follow`]) that incrementally
+    /// copies committed blocks as the lender produces them and completes each landed batch with
+    /// [`Completion::Followed`].
     #[verifier::spinoff_prover]
     pub(crate) fn import(
         &mut self,
@@ -2242,7 +2357,7 @@ impl BufferPool {
         request: RequestId,
         owner: OwnerId,
         tables: &[(u8, u32, u32)],
-        (lender, push, transport): (Lender, bool, TransportCode),
+        (lender, follow, transport): (Lender, bool, TransportCode),
     ) -> (res: Taken)
         requires
             old(self).inv(),
@@ -2339,6 +2454,83 @@ impl BufferPool {
             ti = ti + 1;
         }
 
+        if follow {
+            let mut remaining: Vec<(u8, u32, u32)> = Vec::with_capacity(tables.len());
+            let mut ri: usize = 0;
+            while ri < tables.len()
+                invariant
+                    0 <= ri <= tables@.len(),
+                decreases tables@.len() - ri,
+            {
+                remaining.push(tables[ri]);
+                ri = ri + 1;
+            }
+            if remaining.len() == 0 {
+                return Ok(Some(Completion::Followed {
+                    blocks: Vec::new(),
+                    pages: Vec::new(),
+                    done: true,
+                }));
+            }
+            if lender.endpoint.is_none() {
+                if self.committed_blocks(lender.session, lender.owner).is_none() {
+                    return Ok(Some(Completion::Followed {
+                        blocks: Vec::new(),
+                        pages: Vec::new(),
+                        done: true,
+                    }));
+                }
+                let task = (queue, request);
+                self.follows_insert(
+                    task,
+                    Follow {
+                        owner,
+                        lender,
+                        transport,
+                        remaining,
+                        remote_ready: Vec::new(),
+                        in_flight: false,
+                        closing: false,
+                    },
+                );
+                self.advance_follow(task);
+                return Ok(None);
+            } else {
+                let task = (queue, request);
+                let ask_lender = clone_lender(&lender);
+                self.follows_insert(
+                    task,
+                    Follow {
+                        owner,
+                        lender,
+                        transport,
+                        remaining,
+                        remote_ready: Vec::new(),
+                        in_flight: false,
+                        closing: false,
+                    },
+                );
+                self.outbox.asked.push_back(super::machine::Output::FollowRemote {
+                    queue,
+                    request,
+                    lender: ask_lender,
+                });
+                return Ok(None);
+            }
+        }
+
+        // Zero-copy lend-return import (`follow == false`, `tables` empty): every position was
+        // already mounted locally (for example by a streaming follower or in-place `Take`), so
+        // no bytes copy, yet the standing lend still returns immediately (same-host `give_back`
+        // or cross-host empty-page `Import` task issuing `Request::Return`).
+        if wanted.len() == 0 {
+            if lender.endpoint.is_none() {
+                let _ = self.give_back(lender.session, lender.owner);
+                return Ok(Some(Completion::Imported { pages: Vec::new() }));
+            }
+            return self.start_empty_remote_import(queue, request, owner, lender, transport);
+        }
+
         // A lender of this pool lends the blocks the copies read, or, running, reads none but
         // its shared ones: an update's target copies a running request's committed blocks while
         // its predecessor still computes the request.
@@ -2406,6 +2598,195 @@ impl BufferPool {
             }
         }
 
+        let lender_session = lender.session;
+        let lender_owner = lender.owner;
+        let lender_local = lender.endpoint.is_none();
+        match self.launch_import_batch(
+            queue,
+            request,
+            (owner, group, memory),
+            wanted.as_slice(),
+            (lender, false, transport, live),
+            &reads_index,
+        ) {
+            BatchLaunch::Reused(_, runs) => {
+                if !live && lender_local {
+                    let _ = self.give_back(lender_session, lender_owner);
+                }
+                Ok(Some(Completion::Imported { pages: runs }))
+            }
+            BatchLaunch::Shortage => Ok(Some(Completion::Shortage {
+                owner: Some(owner),
+                rollback_pages: Vec::new(),
+            })),
+            BatchLaunch::Started => Ok(None),
+        }
+    }
+
+    /// Registers a zero-page remote `Import` task whose sole work on the main loop is returning
+    /// the remote host's standing lend (`Request::Return`) after streaming follow already copied
+    /// every block of the prompt.
+    #[verifier::spinoff_prover]
+    fn start_empty_remote_import(
+        &mut self,
+        queue: QueueId,
+        request: RequestId,
+        owner: OwnerId,
+        lender: Lender,
+        transport: TransportCode,
+    ) -> (res: Taken)
+        requires
+            old(self).inv(),
+            !old(self).workload.copies.dom_spec().contains((queue, request)),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            held_eq(final(self)._ghost_commit@, old(self)._ghost_commit@),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+    {
+        let client = queue.0;
+        if let Some(oidx) = self.workload.owners_find(client, owner) {
+            self.owner_set_moving(oidx, true);
+        }
+        let task = (queue, request);
+        let copies: Vec<Copy> = Vec::new();
+        proof {
+            assert forall|b: BlockId|
+                #[trigger] copy_list_refs(copies@, b) == 0
+                && copy_list_priv_write_refs(copies@, b) == 0
+                && super::copy_list_slot_write_refs(copies@, b) == 0
+                && super::copy_list_worker_read_refs(copies@, b) == 0
+                && super::copy_list_put_write_refs(copies@, b) == 0
+                && super::copy_list_fill_write_refs(copies@, b) == 0
+            by {
+                crate::collections::lemma_seq_sum_zero(copies@, f_copy_refs(b));
+                crate::collections::lemma_seq_sum_zero(copies@, f_copy_priv_write_refs(b));
+                crate::collections::lemma_seq_sum_zero(copies@, super::f_copy_slot_write_refs(b));
+                crate::collections::lemma_seq_sum_zero(copies@, super::f_copy_worker_read_refs(b));
+                crate::collections::lemma_seq_sum_zero(copies@, super::f_copy_put_write_refs(b));
+                crate::collections::lemma_seq_sum_zero(copies@, super::f_copy_fill_write_refs(b));
+            };
+            assert forall|b: BlockId|
+                #[trigger] (held_at(self._ghost_priv@, b) - copy_list_priv_write_refs(copies@, b))
+                    + copy_list_refs(copies@, b)
+                    <= held_at(self._ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId|
+                #[trigger] held_at(self._ghost_commit@, b) + copy_list_refs(copies@, b)
+                    <= held_at(self._ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
+                    b,
+                ));
+            };
+        }
+        self.hold_copies(task, copies);
+        self.imports_insert(
+            task,
+            Import {
+                owner,
+                lender,
+                follow: false,
+                transport,
+                live: false,
+                slots: Vec::new(),
+            },
+        );
+        self.responses_insert(task, Vec::new());
+        self.begin_span(task);
+        self.outbox.started.push_back(task);
+        Ok(None)
+    }
+
+    /// Allocates destination blocks and registers one import copy batch (`workload.copies` +
+    /// `handoffs.imports`) — or mounts zero-copy reused blocks from `imported_sources` — for both
+    /// one-shot `Import` (`follow == false`) and streaming `Follow` batches (`follow == true`).
+    #[verifier::spinoff_prover]
+    fn launch_import_batch(
+        &mut self,
+        queue: QueueId,
+        request: RequestId,
+        (owner, group, memory): (OwnerId, GroupId, super::Memories),
+        wanted: &[(u8, u32, u32, u8, u32)],
+        (lender, follow, transport, live): (Lender, bool, TransportCode, bool),
+        reads_index: &crate::collections::DenseMap<u64, (BlockId, bool)>,
+    ) -> (res: BatchLaunch)
+        requires
+            old(self).inv(),
+            !old(self).workload.copies.dom_spec().contains((queue, request)),
+            reads_index.wf(),
+            reads_index_live(*reads_index, old(self).store.blocks@),
+            wanted@.len() > 0 ==> memory.0 != 0,
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            held_eq(final(self)._ghost_commit@, old(self)._ghost_commit@),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+    {
+        let client = queue.0;
+        proof {
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    old(self)._ghost_held@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    old(self)._ghost_held@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
+                    b,
+                ));
+            };
+        }
+
         // Partition requested positions into session-scoped dedup hits (`copy_index = None`) and
         // misses (`copy_index = Some(ci)`), coalescing consecutive misses into `miss_runs` so only
         // miss blocks are allocated, page-placed, and copied by the Transfer Server.
@@ -2417,7 +2798,7 @@ impl BufferPool {
             invariant
                 self.inv(),
                 reads_index.wf(),
-                reads_index_live(reads_index, old(self).store.blocks@),
+                reads_index_live(*reads_index, old(self).store.blocks@),
                 self._ghost_held@ == old(self)._ghost_held@,
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
@@ -2458,7 +2839,7 @@ impl BufferPool {
                 invariant
                     self.inv(),
                     reads_index.wf(),
-                    reads_index_live(reads_index, old(self).store.blocks@),
+                    reads_index_live(*reads_index, old(self).store.blocks@),
                     self._ghost_held@ == old(self)._ghost_held@,
                     self._ghost_priv@ == old(self)._ghost_priv@,
                     self._ghost_commit@ == old(self)._ghost_commit@,
@@ -2543,14 +2924,10 @@ impl BufferPool {
         }
 
         // Fast path: every requested position hit `imported_sources` — zero allocations, zero
-        // Transfer Server copies. Mount all blocks directly as `Held::Shared` and return any
-        // standing lend immediately so the lender receives `Completion::Returned`.
+        // Transfer Server copies. Mount all blocks directly as `Held::Shared`.
         if !slots.is_empty() && miss_runs.is_empty() {
-            let runs = self.mount_reused_import(client, owner, &slots);
-            if !live && lender.endpoint.is_none() {
-                let _ = self.give_back(lender.session, lender.owner);
-            }
-            return Ok(Some(Completion::Imported { pages: runs }));
+            let (blocks, runs) = self.mount_reused_import(client, owner, &slots);
+            return BatchLaunch::Reused(blocks, runs);
         }
 
         // All or none: every region has room for all miss classes' block sizes simultaneously
@@ -2618,7 +2995,7 @@ impl BufferPool {
                     }
                     self.reclaim_all(gone);
                     self.evict_client_imported_in_region(client, region);
-                    return Ok(Some(Completion::Shortage { owner: Some(owner), rollback_pages: Vec::new() }));
+                    return BatchLaunch::Shortage;
                 }
             }
             let ghost alloc_v = allocated;
@@ -2737,7 +3114,7 @@ impl BufferPool {
                 forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
                     ==> self.store.blocks@[b].is_some(),
                 reads_index.wf(),
-                reads_index_live(reads_index, old(self).store.blocks@),
+                reads_index_live(*reads_index, old(self).store.blocks@),
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
@@ -2783,7 +3160,7 @@ impl BufferPool {
                     forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
                         ==> self.store.blocks@[b].is_some(),
                     reads_index.wf(),
-                    reads_index_live(reads_index, old(self).store.blocks@),
+                    reads_index_live(*reads_index, old(self).store.blocks@),
                     super::keeps_outputs(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
@@ -2964,7 +3341,7 @@ impl BufferPool {
             Import {
                 owner,
                 lender,
-                push,
+                follow,
                 transport,
                 live,
                 slots,
@@ -2976,7 +3353,7 @@ impl BufferPool {
             self.outbox.started.push_back(task);
         }
         self.apply(effects);
-        Ok(None)
+        BatchLaunch::Started
     }
 
     pub fn import_work(&self, task: (QueueId, RequestId)) -> Option<ImportWork>
@@ -3051,7 +3428,7 @@ impl BufferPool {
         }
         Some(ImportWork {
             lender: clone_lender(&importing.lender),
-            push: importing.push,
+            follow: importing.follow,
             transport: importing.transport,
             memory,
             pages,
@@ -3524,10 +3901,33 @@ impl BufferPool {
         let client = task.0.0;
         let oidx = match self.workload.owners_find(client, importing.owner) {
             Some(i) => i,
-            None => return None,
+            None => {
+                if importing.follow {
+                    if self.follows_remove(task).is_some() && importing.lender.endpoint.is_some() {
+                        self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                            queue: task.0,
+                            request: task.1,
+                        });
+                    }
+                    return Some(Completion::Followed {
+                        blocks: Vec::new(),
+                        pages: Vec::new(),
+                        done: true,
+                    });
+                }
+                return None;
+            }
         };
         self.owner_set_moving(oidx, false);
         if !ok {
+            if importing.follow {
+                if self.follows_remove(task).is_some() && importing.lender.endpoint.is_some() {
+                    self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                        queue: task.0,
+                        request: task.1,
+                    });
+                }
+            }
             return Some(Completion::Failed);
         }
 
@@ -3545,6 +3945,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= vi <= importing.slots@.len(),
                 0 <= check_ci <= copies@.len(),
             decreases importing.slots@.len() - vi,
@@ -3554,18 +3955,44 @@ impl BufferPool {
                 None => {
                     let key = match source_opt {
                         Some(key) => key,
-                        None => return Some(Completion::Failed),
+                        None => {
+                            if importing.follow && self.follows_remove(task).is_some() && importing.lender.endpoint.is_some() {
+                                self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                                    queue: task.0,
+                                    request: task.1,
+                                });
+                            }
+                            return Some(Completion::Failed);
+                        }
                     };
                     if key.client != client || self.handoffs.imported_sources_find(&key).is_none() {
+                        if importing.follow && self.follows_remove(task).is_some() && importing.lender.endpoint.is_some() {
+                            self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                                queue: task.0,
+                                request: task.1,
+                            });
+                        }
                         return Some(Completion::Failed);
                     }
                 }
                 Some(copy_index) => {
                     if copy_index != check_ci || copy_index >= copies.len() {
+                        if importing.follow && self.follows_remove(task).is_some() && importing.lender.endpoint.is_some() {
+                            self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                                queue: task.0,
+                                request: task.1,
+                            });
+                        }
                         return Some(Completion::Failed);
                     }
                     if let Some(key) = source_opt {
                         if key.client != client {
+                            if importing.follow && self.follows_remove(task).is_some() && importing.lender.endpoint.is_some() {
+                                self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                                    queue: task.0,
+                                    request: task.1,
+                                });
+                            }
                             return Some(Completion::Failed);
                         }
                     }
@@ -3575,6 +4002,7 @@ impl BufferPool {
             vi = vi + 1;
         }
 
+        let mut blocks: Vec<(u8, u32)> = Vec::new();
         let mut runs: Vec<crate::storage::Page> = Vec::new();
         let mut next_ci: usize = 0;
         let mut si: usize = 0;
@@ -3615,6 +4043,7 @@ impl BufferPool {
                 None => {
                     if let Some(key) = source_opt {
                         if key.client == client {
+                            let before = runs.len();
                             self.mount_imported_reused(
                                 client,
                                 importing.owner,
@@ -3623,6 +4052,9 @@ impl BufferPool {
                                 key,
                                 &mut runs,
                             );
+                            if runs.len() > before {
+                                blocks.push((class, at));
+                            }
                         }
                     }
                 }
@@ -3666,12 +4098,16 @@ impl BufferPool {
                                 assert(copy_list_priv_write_refs(copies@.subrange(0, ci as int), write_id) == 0);
                                 assert(held_at(self._ghost_priv@, write_id) >= 1);
                             }
+                            let before = runs.len();
                             self.mount_imported_copy_slot(
                                 (client, importing.owner, class, at),
                                 write_id,
                                 source_opt,
                                 &mut runs,
                             );
+                            if runs.len() > before {
+                                blocks.push((class, at));
+                            }
                         }
                         proof {
                             assert(copies@.subrange(0, ci as int).push(copies@[ci as int])
@@ -3727,6 +4163,35 @@ impl BufferPool {
                     f_copy_priv_write_refs(b),
                 );
             };
+        }
+        if importing.follow {
+            if let Some(mut fl) = self.follows_remove(task) {
+                if fl.remaining.len() == 0 || fl.closing {
+                    if fl.lender.endpoint.is_some() {
+                        self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                            queue: task.0,
+                            request: task.1,
+                        });
+                    }
+                    return Some(Completion::Followed {
+                        blocks,
+                        pages: runs,
+                        done: true,
+                    });
+                }
+                fl.in_flight = false;
+                self.follows_insert(task, fl);
+                return Some(Completion::Followed {
+                    blocks,
+                    pages: runs,
+                    done: false,
+                });
+            }
+            return Some(Completion::Followed {
+                blocks,
+                pages: runs,
+                done: true,
+            });
         }
         Some(Completion::Imported { pages: runs })
     }
@@ -4178,6 +4643,1469 @@ impl BufferPool {
         }
         Ok(Some(Completion::Committed))
     }
+
+    // -------------------------------------------------------------------------
+    // Streaming KV follow (same-host & single-borrow cross-host)
+    // -------------------------------------------------------------------------
+
+    /// Advances one streaming follow `task`, launching the next batch of committed blocks
+    /// (or completing with `Completion::Followed { done: true }` if finished/closed, or
+    /// `Completion::Shortage` if the target region is short).
+    ///
+    /// Verified invariant: for a same-host follow (`lender.endpoint.is_none()`), every read
+    /// block comes strictly from [`Self::committed_blocks`] (proven `block_is_committed_spec`).
+    #[verifier::spinoff_prover]
+    pub(crate) fn advance_follow(&mut self, task: (QueueId, RequestId))
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            held_eq(final(self)._ghost_commit@, old(self)._ghost_commit@),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+    {
+        if self.workload.copies_find(task).is_some() {
+            return;
+        }
+        let mut fl = match self.follows_remove(task) {
+            Some(f) => f,
+            None => return,
+        };
+        if fl.in_flight {
+            self.follows_insert(task, fl);
+            return;
+        }
+        let client = task.0.0;
+        let is_remote = fl.lender.endpoint.is_some();
+        let group = match self.workload.settled(client, fl.owner) {
+            Ok(oidx) => self.workload.owners.val_at(oidx).group,
+            Err(_) => {
+                if is_remote {
+                    self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                        queue: task.0,
+                        request: task.1,
+                    });
+                }
+                self.complete(
+                    task.0,
+                    task.1,
+                    Completion::Followed {
+                        blocks: Vec::new(),
+                        pages: Vec::new(),
+                        done: true,
+                    },
+                );
+                return;
+            }
+        };
+        let memory = self.memory(client, group);
+
+        let mut reads_index: crate::collections::DenseMap<u64, (BlockId, bool)> =
+            crate::collections::DenseMap::new();
+        let mut ready_positions: Vec<(u8, u32)> = Vec::new();
+        proof {
+            reveal(reads_index_live);
+        }
+        if !is_remote {
+            let committed = match self.committed_blocks(fl.lender.session, fl.lender.owner) {
+                Some((_, blocks)) => blocks,
+                None => {
+                    self.complete(
+                        task.0,
+                        task.1,
+                        Completion::Followed {
+                            blocks: Vec::new(),
+                            pages: Vec::new(),
+                            done: true,
+                        },
+                    );
+                    return;
+                }
+            };
+            reads_index = Self::index_lent_blocks(&committed, Ghost(self.store.blocks@));
+            let mut ci: usize = 0;
+            while ci < committed.len()
+                invariant
+                    0 <= ci <= committed@.len(),
+                decreases committed@.len() - ci,
+            {
+                let (c, p, _, _) = committed[ci];
+                ready_positions.push((c, p));
+                ci = ci + 1;
+            }
+        } else {
+            let mut ri: usize = 0;
+            while ri < fl.remote_ready.len()
+                invariant
+                    0 <= ri <= fl.remote_ready@.len(),
+                decreases fl.remote_ready@.len() - ri,
+            {
+                ready_positions.push(fl.remote_ready[ri]);
+                ri = ri + 1;
+            }
+        }
+
+        // Intersect `ready_positions` with `fl.remaining` in O(|ready| * |remaining|) so
+        // open-ended follows (`count = u32::MAX - at`) stay O(|committed|) per step.
+        let mut batch_wanted: Vec<(u8, u32, u32, u8, u32)> = Vec::new();
+        let mut pi: usize = 0;
+        while pi < ready_positions.len()
+            invariant
+                self.inv(),
+                reads_index.wf(),
+                reads_index_live(reads_index, self.store.blocks@),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                held_eq(self._ghost_commit@, old(self)._ghost_commit@),
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                !self.workload.copies.dom_spec().contains(task),
+                self.workload.groups.dom_spec().contains((client, group)) ==> memory.0 != 0,
+                batch_wanted@.len() > 0 ==> memory.0 != 0,
+                0 <= pi <= ready_positions@.len(),
+            decreases ready_positions@.len() - pi,
+        {
+            let (class, pos) = ready_positions[pi];
+            if in_ranges(fl.remaining.as_slice(), class, pos)
+                && !wanted_contains(batch_wanted.as_slice(), class, pos)
+                && self.free_positions(client, fl.owner, class, pos, 1)
+            {
+                let size = match self.topology.class(client, class) {
+                    Ok(c) => c.units,
+                    Err(_) => {
+                        pi = pi + 1;
+                        continue;
+                    }
+                };
+                let region = match self.workload.region(client, group, class) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        pi = pi + 1;
+                        continue;
+                    }
+                };
+                proof {
+                    assert(self.workload.groups.dom_spec().contains((client, group)));
+                    assert(memory.0 != 0);
+                }
+                coalesce_wanted(&mut batch_wanted, class, pos, region, size);
+            }
+            pi = pi + 1;
+        }
+
+        if batch_wanted.len() == 0 {
+            if fl.remaining.len() == 0 || fl.closing {
+                if is_remote {
+                    self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                        queue: task.0,
+                        request: task.1,
+                    });
+                }
+                self.complete(
+                    task.0,
+                    task.1,
+                    Completion::Followed {
+                        blocks: Vec::new(),
+                        pages: Vec::new(),
+                        done: true,
+                    },
+                );
+            } else {
+                self.follows_insert(task, fl);
+            }
+            return;
+        }
+
+        let owner = fl.owner;
+        let transport = fl.transport;
+        let lender = clone_lender(&fl.lender);
+        let launch = self.launch_import_batch(
+            task.0,
+            task.1,
+            (owner, group, memory),
+            batch_wanted.as_slice(),
+            (lender, true, transport, true),
+            &reads_index,
+        );
+        match launch {
+            BatchLaunch::Shortage => {
+                if is_remote {
+                    self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                        queue: task.0,
+                        request: task.1,
+                    });
+                }
+                self.complete(
+                    task.0,
+                    task.1,
+                    Completion::Shortage {
+                        owner: Some(owner),
+                        rollback_pages: Vec::new(),
+                    },
+                );
+            }
+            BatchLaunch::Reused(blocks, runs) => {
+                fl.remaining = subtract_wanted(fl.remaining, batch_wanted.as_slice());
+                if is_remote {
+                    fl.remote_ready = filter_remote_ready(fl.remote_ready.as_slice(), batch_wanted.as_slice());
+                }
+                let done = fl.remaining.len() == 0 || fl.closing;
+                if done {
+                    if is_remote {
+                        self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                            queue: task.0,
+                            request: task.1,
+                        });
+                    }
+                } else {
+                    self.follows_insert(task, fl);
+                }
+                self.complete(task.0, task.1, Completion::Followed { blocks, pages: runs, done });
+            }
+            BatchLaunch::Started => {
+                fl.remaining = subtract_wanted(fl.remaining, batch_wanted.as_slice());
+                if is_remote {
+                    fl.remote_ready = filter_remote_ready(fl.remote_ready.as_slice(), batch_wanted.as_slice());
+                }
+                fl.in_flight = true;
+                self.follows_insert(task, fl);
+            }
+        }
+    }
+
+    /// Wakes all idle same-host follows and cross-host peer follows (e.g. after `settle` or
+    /// `Finish`). Zero-cost fast path when no follows are active.
+    pub(crate) fn advance_all_follows(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            held_eq(final(self)._ghost_commit@, old(self)._ghost_commit@),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+    {
+        if self.handoffs.follows.len() == 0 && self.handoffs.peer_follows.len() == 0 {
+            return;
+        }
+        let mut tasks: Vec<(QueueId, RequestId)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.handoffs.follows.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.handoffs.follows.keys_spec().len(),
+            decreases self.handoffs.follows.keys_spec().len() - i,
+        {
+            let fl = self.handoffs.follows.val_at(i);
+            if !fl.in_flight && fl.lender.endpoint.is_none() {
+                tasks.push(*self.handoffs.follows.key_at(i));
+            }
+            i = i + 1;
+        }
+        let mut ti: usize = 0;
+        while ti < tasks.len()
+            invariant
+                self.inv(),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                held_eq(self._ghost_commit@, old(self)._ghost_commit@),
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                0 <= ti <= tasks@.len(),
+            decreases tasks@.len() - ti,
+        {
+            self.advance_follow(tasks[ti]);
+            ti = ti + 1;
+        }
+        let mut peers: Vec<(u64, ClientId, OwnerId)> = Vec::new();
+        let mut pi: usize = 0;
+        while pi < self.handoffs.peer_follows.len()
+            invariant
+                self.inv(),
+                0 <= pi <= self.handoffs.peer_follows.keys_spec().len(),
+            decreases self.handoffs.peer_follows.keys_spec().len() - pi,
+        {
+            peers.push(*self.handoffs.peer_follows.key_at(pi));
+            pi = pi + 1;
+        }
+        let mut pj: usize = 0;
+        while pj < peers.len()
+            invariant
+                self.inv(),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                held_eq(self._ghost_commit@, old(self)._ghost_commit@),
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                0 <= pj <= peers@.len(),
+            decreases peers@.len() - pj,
+        {
+            self.advance_peer_follow(peers[pj]);
+            pj = pj + 1;
+        }
+    }
+
+    /// Wakes same-host follows and cross-host peer follows watching lender `(client, owner)`
+    /// after newly committed or pinned blocks appear in its table.
+    pub(crate) fn notify_committed(&mut self, client: ClientId, owner: OwnerId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            held_eq(final(self)._ghost_commit@, old(self)._ghost_commit@),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+    {
+        if self.handoffs.follows.len() == 0 && self.handoffs.peer_follows.len() == 0 {
+            return;
+        }
+        let mut tasks: Vec<(QueueId, RequestId)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.handoffs.follows.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.handoffs.follows.keys_spec().len(),
+            decreases self.handoffs.follows.keys_spec().len() - i,
+        {
+            let fl = self.handoffs.follows.val_at(i);
+            if !fl.in_flight
+                && fl.lender.endpoint.is_none()
+                && fl.lender.session == client
+                && fl.lender.owner.0 == owner.0
+            {
+                tasks.push(*self.handoffs.follows.key_at(i));
+            }
+            i = i + 1;
+        }
+        let mut ti: usize = 0;
+        while ti < tasks.len()
+            invariant
+                self.inv(),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                held_eq(self._ghost_commit@, old(self)._ghost_commit@),
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                0 <= ti <= tasks@.len(),
+            decreases tasks@.len() - ti,
+        {
+            self.advance_follow(tasks[ti]);
+            ti = ti + 1;
+        }
+        let mut peers: Vec<(u64, ClientId, OwnerId)> = Vec::new();
+        let mut pi: usize = 0;
+        while pi < self.handoffs.peer_follows.len()
+            invariant
+                self.inv(),
+                0 <= pi <= self.handoffs.peer_follows.keys_spec().len(),
+            decreases self.handoffs.peer_follows.keys_spec().len() - pi,
+        {
+            let k = *self.handoffs.peer_follows.key_at(pi);
+            if k.1 == client && k.2.0 == owner.0 {
+                peers.push(k);
+            }
+            pi = pi + 1;
+        }
+        let mut pj: usize = 0;
+        while pj < peers.len()
+            invariant
+                self.inv(),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                held_eq(self._ghost_commit@, old(self)._ghost_commit@),
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                0 <= pj <= peers@.len(),
+            decreases peers@.len() - pj,
+        {
+            self.advance_peer_follow(peers[pj]);
+            pj = pj + 1;
+        }
+    }
+
+    /// Marks every same-host follow watching lender `(client, owner)` as closing (completing
+    /// idle ones immediately with `Followed { done: true }`) and ends every cross-host
+    /// `PeerFollow` watching `(client, owner)` with `Output::FollowEnded` (keeping borrows alive
+    /// until returned or revoked).
+    pub(crate) fn close_follows_for(&mut self, client: ClientId, owner: OwnerId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_pending_commits(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+    {
+        if self.handoffs.follows.len() > 0 {
+            let mut watching: Vec<(QueueId, RequestId)> = Vec::new();
+            let mut i: usize = 0;
+            while i < self.handoffs.follows.len()
+                invariant
+                    self.inv(),
+                    0 <= i <= self.handoffs.follows.keys_spec().len(),
+                decreases self.handoffs.follows.keys_spec().len() - i,
+            {
+                let fl = self.handoffs.follows.val_at(i);
+                if fl.lender.endpoint.is_none()
+                    && fl.lender.session == client
+                    && fl.lender.owner.0 == owner.0
+                {
+                    watching.push(*self.handoffs.follows.key_at(i));
+                }
+                i = i + 1;
+            }
+            let mut wi: usize = 0;
+            while wi < watching.len()
+                invariant
+                    self.inv(),
+                    self._ghost_held@ == old(self)._ghost_held@,
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
+                    keeps_pending_commits(*old(self), *self),
+                    super::keeps_outputs(*old(self), *self),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@ == old(self).topology.regions@,
+                    self.workload.groups == old(self).workload.groups,
+                    self.workload.owners == old(self).workload.owners,
+                    self.workload.copies == old(self).workload.copies,
+                    self.store.blocks@ == old(self).store.blocks@,
+                    0 <= wi <= watching@.len(),
+                decreases watching@.len() - wi,
+            {
+                let task = watching[wi];
+                if let Some(mut fl) = self.follows_remove(task) {
+                    if fl.in_flight {
+                        fl.closing = true;
+                        self.follows_insert(task, fl);
+                    } else {
+                        self.complete(
+                            task.0,
+                            task.1,
+                            Completion::Followed {
+                                blocks: Vec::new(),
+                                pages: Vec::new(),
+                                done: true,
+                            },
+                        );
+                    }
+                }
+                wi = wi + 1;
+            }
+        }
+        if self.handoffs.peer_follows.len() > 0 {
+            let mut peers: Vec<(u64, ClientId, OwnerId)> = Vec::new();
+            let mut pi: usize = 0;
+            while pi < self.handoffs.peer_follows.len()
+                invariant
+                    self.inv(),
+                    0 <= pi <= self.handoffs.peer_follows.keys_spec().len(),
+                decreases self.handoffs.peer_follows.keys_spec().len() - pi,
+            {
+                let k = *self.handoffs.peer_follows.key_at(pi);
+                if k.1 == client && k.2.0 == owner.0 {
+                    peers.push(k);
+                }
+                pi = pi + 1;
+            }
+            let mut pj: usize = 0;
+            while pj < peers.len()
+                invariant
+                    self.inv(),
+                    self._ghost_held@ == old(self)._ghost_held@,
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
+                    keeps_pending_commits(*old(self), *self),
+                    super::keeps_outputs(*old(self), *self),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@ == old(self).topology.regions@,
+                    self.workload.groups == old(self).workload.groups,
+                    self.workload.owners == old(self).workload.owners,
+                    self.workload.copies == old(self).workload.copies,
+                    self.store.blocks@ == old(self).store.blocks@,
+                    0 <= pj <= peers@.len(),
+                decreases peers@.len() - pj,
+            {
+                let k = peers[pj];
+                if self.peer_follows_remove(k).is_some() {
+                    self.outbox.asked.push_back(super::machine::Output::FollowEnded {
+                        peer: k.0,
+                        client: k.1,
+                        owner: k.2,
+                    });
+                }
+                pj = pj + 1;
+            }
+        }
+    }
+
+    /// Cancels every active follow whose importing owner is `(client, owner)`. Idle follows are
+    /// removed immediately with `Completion::Followed { done: true }` (and `StopFollowRemote` if
+    /// cross-host); in-flight batches are stopped and marked closing so `ended` releases them
+    /// cleanly with zero leaked block references.
+    pub(crate) fn cancel_follows_of(&mut self, client: ClientId, owner: OwnerId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+    {
+        if self.handoffs.follows.len() == 0 {
+            return;
+        }
+        let mut owned: Vec<(QueueId, RequestId)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.handoffs.follows.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.handoffs.follows.keys_spec().len(),
+            decreases self.handoffs.follows.keys_spec().len() - i,
+        {
+            let task = *self.handoffs.follows.key_at(i);
+            let fl = self.handoffs.follows.val_at(i);
+            if task.0.0 == client && fl.owner.0 == owner.0 {
+                owned.push(task);
+            }
+            i = i + 1;
+        }
+        let mut oi: usize = 0;
+        while oi < owned.len()
+            invariant
+                self.inv(),
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.copies == old(self).workload.copies,
+                self.store.blocks@ == old(self).store.blocks@,
+                0 <= oi <= owned@.len(),
+            decreases owned@.len() - oi,
+        {
+            let task = owned[oi];
+            if let Some(mut fl) = self.follows_remove(task) {
+                if fl.in_flight {
+                    fl.closing = true;
+                    self.follows_insert(task, fl);
+                    self.outbox.stopped.push_back(task);
+                } else {
+                    if fl.lender.endpoint.is_some() {
+                        self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                            queue: task.0,
+                            request: task.1,
+                        });
+                    }
+                    self.complete(
+                        task.0,
+                        task.1,
+                        Completion::Followed {
+                            blocks: Vec::new(),
+                            pages: Vec::new(),
+                            done: true,
+                        },
+                    );
+                }
+            }
+            oi = oi + 1;
+        }
+    }
+
+    /// Tears down all follows owned by or watching closing session `client`.
+    pub(crate) fn close_follows_for_client(&mut self, client: ClientId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+    {
+        if self.handoffs.follows.len() > 0 {
+            let mut drop_own: Vec<(QueueId, RequestId)> = Vec::new();
+            let mut close_watch: Vec<(QueueId, RequestId)> = Vec::new();
+            let mut i: usize = 0;
+            while i < self.handoffs.follows.len()
+                invariant
+                    self.inv(),
+                    0 <= i <= self.handoffs.follows.keys_spec().len(),
+                decreases self.handoffs.follows.keys_spec().len() - i,
+            {
+                let task = *self.handoffs.follows.key_at(i);
+                let fl = self.handoffs.follows.val_at(i);
+                if task.0.0 == client {
+                    drop_own.push(task);
+                } else if fl.lender.endpoint.is_none() && fl.lender.session == client {
+                    close_watch.push(task);
+                }
+                i = i + 1;
+            }
+            let mut di: usize = 0;
+            while di < drop_own.len()
+                invariant
+                    self.inv(),
+                    self._ghost_held@ == old(self)._ghost_held@,
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
+                    super::keeps_outputs(*old(self), *self),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@ == old(self).topology.regions@,
+                    self.workload.groups == old(self).workload.groups,
+                    self.workload.owners == old(self).workload.owners,
+                    self.workload.copies == old(self).workload.copies,
+                    self.store.blocks@ == old(self).store.blocks@,
+                    0 <= di <= drop_own@.len(),
+                decreases drop_own@.len() - di,
+            {
+                let task = drop_own[di];
+                if let Some(fl) = self.follows_remove(task) {
+                    if fl.lender.endpoint.is_some() {
+                        self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                            queue: task.0,
+                            request: task.1,
+                        });
+                    }
+                }
+                di = di + 1;
+            }
+            let mut wi: usize = 0;
+            while wi < close_watch.len()
+                invariant
+                    self.inv(),
+                    self._ghost_held@ == old(self)._ghost_held@,
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
+                    super::keeps_outputs(*old(self), *self),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@ == old(self).topology.regions@,
+                    self.workload.groups == old(self).workload.groups,
+                    self.workload.owners == old(self).workload.owners,
+                    self.workload.copies == old(self).workload.copies,
+                    self.store.blocks@ == old(self).store.blocks@,
+                    0 <= wi <= close_watch@.len(),
+                decreases close_watch@.len() - wi,
+            {
+                let task = close_watch[wi];
+                if let Some(mut fl) = self.follows_remove(task) {
+                    if fl.in_flight {
+                        fl.closing = true;
+                        self.follows_insert(task, fl);
+                    } else {
+                        self.complete(
+                            task.0,
+                            task.1,
+                            Completion::Followed {
+                                blocks: Vec::new(),
+                                pages: Vec::new(),
+                                done: true,
+                            },
+                        );
+                    }
+                }
+                wi = wi + 1;
+            }
+        }
+        if self.handoffs.peer_follows.len() > 0 {
+            let mut peers: Vec<(u64, ClientId, OwnerId)> = Vec::new();
+            let mut pi: usize = 0;
+            while pi < self.handoffs.peer_follows.len()
+                invariant
+                    self.inv(),
+                    0 <= pi <= self.handoffs.peer_follows.keys_spec().len(),
+                decreases self.handoffs.peer_follows.keys_spec().len() - pi,
+            {
+                let k = *self.handoffs.peer_follows.key_at(pi);
+                if k.1 == client {
+                    peers.push(k);
+                }
+                pi = pi + 1;
+            }
+            let mut pj: usize = 0;
+            while pj < peers.len()
+                invariant
+                    self.inv(),
+                    self._ghost_held@ == old(self)._ghost_held@,
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
+                    super::keeps_outputs(*old(self), *self),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@ == old(self).topology.regions@,
+                    self.workload.groups == old(self).workload.groups,
+                    self.workload.owners == old(self).workload.owners,
+                    self.workload.copies == old(self).workload.copies,
+                    self.store.blocks@ == old(self).store.blocks@,
+                    0 <= pj <= peers@.len(),
+                decreases peers@.len() - pj,
+            {
+                let k = peers[pj];
+                if self.peer_follows_remove(k).is_some() {
+                    self.outbox.asked.push_back(super::machine::Output::FollowEnded {
+                        peer: k.0,
+                        client: k.1,
+                        owner: k.2,
+                    });
+                }
+                pj = pj + 1;
+            }
+        }
+    }
+
+    /// Removes all `PeerFollow` entries belonging to disconnected peer `peer` (their underlying
+    /// borrows are moved to revocation by [`Self::borrower_gone`]).
+    fn remove_peer_follows_for_peer(&mut self, peer: u64)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+    {
+        if self.handoffs.peer_follows.len() == 0 {
+            return;
+        }
+        let mut gone: Vec<(u64, ClientId, OwnerId)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.handoffs.peer_follows.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.handoffs.peer_follows.keys_spec().len(),
+            decreases self.handoffs.peer_follows.keys_spec().len() - i,
+        {
+            let k = *self.handoffs.peer_follows.key_at(i);
+            if k.0 == peer {
+                gone.push(k);
+            }
+            i = i + 1;
+        }
+        let mut j: usize = 0;
+        while j < gone.len()
+            invariant
+                self.inv(),
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.copies == old(self).workload.copies,
+                self.store.blocks@ == old(self).store.blocks@,
+                0 <= j <= gone@.len(),
+            decreases gone@.len() - j,
+        {
+            let _ = self.peer_follows_remove(gone[j]);
+            j = j + 1;
+        }
+    }
+
+    /// Starts a single-borrow cross-host streaming follow of running owner `(client, owner)` for
+    /// peer connection `peer`. Retains every already-committed block into `handoffs.borrows`
+    /// under `(peer, client, owner)` and registers a [`PeerFollow`] so subsequent commits push
+    /// `Output::FollowBatch` under the same borrow until `Lend`/`Detach`/`Close` emits
+    /// `Output::FollowEnded`. Returns `None` if `peer >= REVOKING` or the owner is not running.
+    pub fn borrow_follow(
+        &mut self,
+        peer: u64,
+        client: ClientId,
+        owner: OwnerId,
+    ) -> (res: Option<LentBlocks>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if peer >= REVOKING {
+            return None;
+        }
+        let (memory, blocks) = match self.committed_blocks(client, owner) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        let mut held: Vec<BlockId> = Vec::with_capacity(blocks.len());
+        let mut sent: Vec<(u8, u32)> = Vec::with_capacity(blocks.len());
+        proof {
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    old(self)._ghost_held@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    old(self)._ghost_held@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
+                    b,
+                ));
+            };
+        }
+        let mut i: usize = 0;
+        while i < blocks.len()
+            invariant
+                self.inv(),
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b),
+                forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
+                self.store.blocks@.len() == old(self).store.blocks@.len(),
+                forall|b: int| 0 <= b < self.store.blocks@.len() ==>
+                    self.store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some(),
+                forall|j: int| 0 <= j < blocks@.len() ==>
+                    (#[trigger] blocks@[j].2 as int) < old(self).store.blocks@.len()
+                    && old(self).store.blocks@[blocks@[j].2 as int].is_some(),
+                0 <= i <= blocks@.len(),
+                forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                    == held_at(old(self)._ghost_held@, b) + bid_seq_count(held@, b),
+            decreases blocks@.len() - i,
+        {
+            let ghost pre_held = held@;
+            let (class, pos, block_id, _) = blocks[i];
+            proof {
+                assert((blocks@[i as int].2 as int) < old(self).store.blocks@.len()
+                    && old(self).store.blocks@[blocks@[i as int].2 as int].is_some());
+                assert((block_id as int) < self.store.blocks@.len()
+                    && self.store.blocks@[block_id as int].is_some());
+            }
+            self.retain_block(block_id);
+            held.push(block_id);
+            sent.push((class, pos));
+            proof {
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                    == held_at(old(self)._ghost_held@, b) + bid_seq_count(held@, b)
+                by {
+                    lemma_seq_sum_push(pre_held, block_id, f_bid_count(b));
+                };
+            }
+            i = i + 1;
+        }
+        proof {
+            assert forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b) + bid_seq_count(held@, b)
+                <= held_at(self._ghost_held@, b)
+            by {
+                assert(held_at(self._ghost_priv@, b) == held_at(old(self)._ghost_priv@, b));
+            };
+            assert forall|b: BlockId| #[trigger] held_at(self._ghost_commit@, b) + bid_seq_count(held@, b)
+                <= held_at(self._ghost_held@, b)
+            by {
+                assert(held_at(self._ghost_commit@, b) == held_at(old(self)._ghost_commit@, b));
+            };
+        }
+        if let Some(prev) = self.borrows_insert((peer, client, owner), held) {
+            let ghost after_ins = self._ghost_held@;
+            let ghost entry_held = old(self)._ghost_held@;
+            let ghost entry_commit = old(self)._ghost_commit@;
+            let mut p: usize = 0;
+            while p < prev.len()
+                invariant
+                    self.inv(),
+                    super::keeps_outputs(*old(self), *self),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
+                    entry_held == old(self)._ghost_held@,
+                    entry_commit == old(self)._ghost_commit@,
+                    forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b),
+                    forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
+                    forall|b: BlockId| #[trigger] held_at(entry_commit, b) <= held_at(entry_held, b),
+                    0 <= p <= prev@.len(),
+                    forall|b: BlockId| #[trigger] held_at(after_ins, b)
+                        == held_at(old(self)._ghost_held@, b) + bid_seq_count(prev@, b),
+                    forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                        + bid_seq_count(prev@.subrange(0, p as int), b)
+                        == held_at(after_ins, b),
+                decreases prev@.len() - p,
+            {
+                proof {
+                    assert(prev@ =~= prev@.subrange(0, p as int) + prev@.subrange(p as int, prev@.len() as int));
+                    lemma_seq_sum_concat(
+                        prev@.subrange(0, p as int),
+                        prev@.subrange(p as int, prev@.len() as int),
+                        f_bid_count(prev@[p as int]),
+                    );
+                    lemma_bid_seq_count_suffix_step(prev@, p as int);
+                    lemma_released_above_commit(
+                        self._ghost_held@,
+                        after_ins,
+                        entry_held,
+                        entry_commit,
+                        prev@,
+                        p as int,
+                    );
+                }
+                self.reclaim(prev[p]);
+                proof {
+                    assert(prev@.subrange(0, p + 1).drop_last() =~= prev@.subrange(0, p as int));
+                    assert(prev@.subrange(0, p + 1).last() == prev@[p as int]);
+                    assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                        + bid_seq_count(prev@.subrange(0, p + 1), b)
+                        == held_at(after_ins, b)
+                    by {
+                        lemma_seq_sum_push(prev@.subrange(0, p as int), prev@[p as int], f_bid_count(b));
+                    };
+                }
+                p = p + 1;
+            }
+            proof {
+                assert(prev@.subrange(0, prev@.len() as int) =~= prev@);
+            }
+        }
+        self.peer_follows_insert((peer, client, owner), PeerFollow { sent });
+        let mut stated: Vec<(u8, u32, Vec<NamedPage>)> = Vec::with_capacity(blocks.len());
+        let mut j: usize = 0;
+        while j < blocks.len()
+            invariant
+                self.inv(),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                super::keeps_outputs(*old(self), *self),
+                0 <= j <= blocks@.len(),
+            decreases blocks@.len() - j,
+        {
+            let (class, position, block_id, _) = blocks[j];
+            stated.push((class, position, self.named_pages(block_id)));
+            j = j + 1;
+        }
+        let mem_name = if (memory as usize) < self.topology.memories.len() {
+            self.topology.memories[memory as usize].0.as_str().to_owned()
+        } else {
+            String::new()
+        };
+        Some((mem_name, stated))
+    }
+
+    /// Checks one active [`PeerFollow`] for newly committed blocks, extends its single borrow in
+    /// `handoffs.borrows`, and pushes `Output::FollowBatch` (or `Output::FollowEnded` if the
+    /// lender stopped running).
+    fn advance_peer_follow(&mut self, key: (u64, ClientId, OwnerId))
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            held_eq(final(self)._ghost_commit@, old(self)._ghost_commit@),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+    {
+        let mut pf = match self.peer_follows_remove(key) {
+            Some(p) => p,
+            None => return,
+        };
+        if !self.handoffs.borrows.contains_key(&key) {
+            return;
+        }
+        let (_, blocks) = match self.committed_blocks(key.1, key.2) {
+            Some(pair) => pair,
+            None => {
+                self.outbox.asked.push_back(super::machine::Output::FollowEnded {
+                    peer: key.0,
+                    client: key.1,
+                    owner: key.2,
+                });
+                return;
+            }
+        };
+        let mut fresh: Vec<LentBlock> = Vec::new();
+        let mut bi: usize = 0;
+        while bi < blocks.len()
+            invariant
+                self.inv(),
+                0 <= bi <= blocks@.len(),
+                forall|j: int| 0 <= j < blocks@.len() ==>
+                    (#[trigger] blocks@[j].2 as int) < self.store.blocks@.len()
+                    && self.store.blocks@[blocks@[j].2 as int].is_some(),
+                forall|j: int| 0 <= j < fresh@.len() ==>
+                    (#[trigger] fresh@[j].2 as int) < self.store.blocks@.len()
+                    && self.store.blocks@[fresh@[j].2 as int].is_some(),
+            decreases blocks@.len() - bi,
+        {
+            let entry = blocks[bi];
+            if !contains_pos(pf.sent.as_slice(), entry.0, entry.1) {
+                fresh.push(entry);
+            }
+            bi = bi + 1;
+        }
+        if fresh.len() == 0 {
+            self.peer_follows_insert(key, pf);
+            return;
+        }
+        proof {
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    old(self)._ghost_held@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    old(self)._ghost_held@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
+                    b,
+                ));
+            };
+        }
+        let mut extra: Vec<BlockId> = Vec::with_capacity(fresh.len());
+        let mut stated: Vec<(u8, u32, Vec<NamedPage>)> = Vec::with_capacity(fresh.len());
+        let mut fi: usize = 0;
+        while fi < fresh.len()
+            invariant
+                self.inv(),
+                self.handoffs.borrows.dom_spec().contains(key),
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b),
+                forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
+                self.store.blocks@.len() == old(self).store.blocks@.len(),
+                forall|b: int| 0 <= b < self.store.blocks@.len() ==>
+                    self.store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some(),
+                forall|j: int| 0 <= j < fresh@.len() ==>
+                    (#[trigger] fresh@[j].2 as int) < old(self).store.blocks@.len()
+                    && old(self).store.blocks@[fresh@[j].2 as int].is_some(),
+                0 <= fi <= fresh@.len(),
+                forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                    == held_at(old(self)._ghost_held@, b) + bid_seq_count(extra@, b),
+            decreases fresh@.len() - fi,
+        {
+            let ghost pre_extra = extra@;
+            let (class, pos, block_id, _) = fresh[fi];
+            proof {
+                assert((fresh@[fi as int].2 as int) < old(self).store.blocks@.len()
+                    && old(self).store.blocks@[fresh@[fi as int].2 as int].is_some());
+                assert((block_id as int) < self.store.blocks@.len()
+                    && self.store.blocks@[block_id as int].is_some());
+            }
+            self.retain_block(block_id);
+            extra.push(block_id);
+            pf.sent.push((class, pos));
+            stated.push((class, pos, self.named_pages(block_id)));
+            proof {
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                    == held_at(old(self)._ghost_held@, b) + bid_seq_count(extra@, b)
+                by {
+                    lemma_seq_sum_push(pre_extra, block_id, f_bid_count(b));
+                };
+            }
+            fi = fi + 1;
+        }
+        proof {
+            assert forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b) + bid_seq_count(extra@, b)
+                <= held_at(self._ghost_held@, b)
+            by {
+                assert(held_at(self._ghost_priv@, b) == held_at(old(self)._ghost_priv@, b));
+            };
+            assert forall|b: BlockId| #[trigger] held_at(self._ghost_commit@, b) + bid_seq_count(extra@, b)
+                <= held_at(self._ghost_held@, b)
+            by {
+                assert(held_at(self._ghost_commit@, b) == held_at(old(self)._ghost_commit@, b));
+            };
+        }
+        self.borrows_extend(key, extra);
+        self.peer_follows_insert(key, pf);
+        self.outbox.asked.push_back(super::machine::Output::FollowBatch {
+            peer: key.0,
+            client: key.1,
+            owner: key.2,
+            blocks: stated,
+        });
+    }
+
+    /// Feeds newly committed remote lender positions into receiver-side follow `task` and
+    /// immediately advances it if idle.
+    pub fn follow_remote_batch(&mut self, task: (QueueId, RequestId), positions: Vec<(u8, u32)>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let mut fl = match self.follows_remove(task) {
+            Some(f) => f,
+            None => return,
+        };
+        let mut i: usize = 0;
+        while i < positions.len()
+            invariant
+                0 <= i <= positions@.len(),
+            decreases positions@.len() - i,
+        {
+            let (class, pos) = positions[i];
+            if !contains_pos(fl.remote_ready.as_slice(), class, pos) {
+                fl.remote_ready.push((class, pos));
+            }
+            i = i + 1;
+        }
+        let idle = !fl.in_flight;
+        self.follows_insert(task, fl);
+        if idle {
+            self.advance_follow(task);
+        }
+    }
+
+    /// Marks receiver-side remote follow `task` as closed (lender ended streaming or peer
+    /// connection dropped), advancing it to emit `Followed { done: true }` + `StopFollowRemote`
+    /// once no batch is in flight.
+    pub fn follow_remote_ended(&mut self, task: (QueueId, RequestId))
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let mut fl = match self.follows_remove(task) {
+            Some(f) => f,
+            None => return,
+        };
+        fl.closing = true;
+        let idle = !fl.in_flight;
+        self.follows_insert(task, fl);
+        if idle {
+            self.advance_follow(task);
+        }
+    }
+
+    /// Whether any cross-host receiver-side streaming follow (`lender.endpoint.is_some()`) is
+    /// currently registered in this pool. Used by Storage Server switchover quiescence checks so
+    /// no remote follow loses its `follow_at` helper across an in-place exec.
+    pub fn has_remote_follows(&self) -> bool
+        requires
+            self.inv(),
+    {
+        let mut i: usize = 0;
+        while i < self.handoffs.follows.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.handoffs.follows.keys_spec().len(),
+            decreases self.handoffs.follows.keys_spec().len() - i,
+        {
+            if self.handoffs.follows.val_at(i).lender.endpoint.is_some() {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Lists all active cross-host receiver-side follow tasks (`lender.endpoint.is_some()`) so a
+    /// Storage Server preparing a live switchover can drain them gracefully through
+    /// [`Self::follow_remote_ended`] (preserving trace/log replay without format changes).
+    pub fn remote_follow_tasks(&self) -> Vec<(QueueId, RequestId)>
+        requires
+            self.inv(),
+    {
+        let mut tasks: Vec<(QueueId, RequestId)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.handoffs.follows.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.handoffs.follows.keys_spec().len(),
+            decreases self.handoffs.follows.keys_spec().len() - i,
+        {
+            if self.handoffs.follows.val_at(i).lender.endpoint.is_some() {
+                tasks.push(*self.handoffs.follows.key_at(i));
+            }
+            i = i + 1;
+        }
+        tasks
+    }
+
+    /// Formal proof that once a streaming follow `task` has ended or been cancelled (absent from
+    /// `follows`, `imports`, and `copies`), it retains zero references to any block in the pool.
+    #[cfg(verus_keep_ghost)]
+    pub(crate) proof fn lemma_follow_ended_zero_refs(&self, task: (QueueId, RequestId))
+        requires
+            self.safe_inv(),
+            !self.handoffs.follows.dom_spec().contains(task),
+            !self.handoffs.imports.dom_spec().contains(task),
+            !self.workload.copies.dom_spec().contains(task),
+        ensures
+            forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                b,
+            ),
+            forall|b: BlockId| held_at(self._ghost_held@, b) == 0,
+    {
+    }
+}
+
+/// Whether `(class, pos)` falls inside any `(c, at, count)` range in `ranges`.
+fn in_ranges(ranges: &[(u8, u32, u32)], class: u8, pos: u32) -> bool {
+    let mut i: usize = 0;
+    while i < ranges.len()
+        invariant
+            0 <= i <= ranges@.len(),
+        decreases ranges@.len() - i,
+    {
+        let (c, at, count) = ranges[i];
+        if c == class
+            && (pos as u64) >= (at as u64)
+            && (pos as u64) < (at as u64) + (count as u64)
+        {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Whether `(class, pos)` is already covered by any run in `wanted`.
+fn wanted_contains(wanted: &[(u8, u32, u32, u8, u32)], class: u8, pos: u32) -> bool {
+    let mut i: usize = 0;
+    while i < wanted.len()
+        invariant
+            0 <= i <= wanted@.len(),
+        decreases wanted@.len() - i,
+    {
+        let (c, at, count, _, _) = wanted[i];
+        if c == class
+            && (pos as u64) >= (at as u64)
+            && (pos as u64) < (at as u64) + (count as u64)
+        {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Whether `list` contains `(class, pos)`.
+fn contains_pos(list: &[(u8, u32)], class: u8, pos: u32) -> bool {
+    let mut i: usize = 0;
+    while i < list.len()
+        invariant
+            0 <= i <= list@.len(),
+        decreases list@.len() - i,
+    {
+        if list[i].0 == class && list[i].1 == pos {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Appends `(class, pos, 1, region, size)` to `out`, coalescing with the last run if contiguous.
+fn coalesce_wanted(
+    out: &mut Vec<(u8, u32, u32, u8, u32)>,
+    class: u8,
+    pos: u32,
+    region: u8,
+    size: u32,
+) {
+    let len = out.len();
+    if len > 0 {
+        let (c0, a0, n0, r0, s0) = out[len - 1];
+        if c0 == class
+            && r0 == region
+            && s0 == size
+            && (a0 as u64) + (n0 as u64) == (pos as u64)
+            && n0 < u32::MAX
+        {
+            out.set(len - 1, (c0, a0, n0 + 1, r0, s0));
+            return;
+        }
+    }
+    out.push((class, pos, 1, region, size));
+}
+
+/// Subtracts the contiguous run `(class, r_at..r_at+r_count)` from `ranges`.
+fn subtract_run(
+    ranges: &[(u8, u32, u32)],
+    class: u8,
+    r_at: u32,
+    r_count: u32,
+) -> Vec<(u8, u32, u32)> {
+    let r_start = r_at as u64;
+    let r_end = (r_at as u64) + (r_count as u64);
+    let mut out: Vec<(u8, u32, u32)> = Vec::with_capacity(ranges.len());
+    let mut i: usize = 0;
+    while i < ranges.len()
+        invariant
+            0 <= i <= ranges@.len(),
+        decreases ranges@.len() - i,
+    {
+        let (c, at, count) = ranges[i];
+        let s = at as u64;
+        let e = (at as u64) + (count as u64);
+        if c != class || r_end <= s || r_start >= e {
+            if count > 0 {
+                out.push((c, at, count));
+            }
+        } else {
+            if s < r_start {
+                out.push((c, at, (r_start - s) as u32));
+            }
+            if r_end < e {
+                out.push((c, r_end as u32, (e - r_end) as u32));
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+/// Subtracts every dispatched run in `wanted` from `ranges`.
+fn subtract_wanted(
+    mut ranges: Vec<(u8, u32, u32)>,
+    wanted: &[(u8, u32, u32, u8, u32)],
+) -> Vec<(u8, u32, u32)> {
+    let mut i: usize = 0;
+    while i < wanted.len()
+        invariant
+            0 <= i <= wanted@.len(),
+        decreases wanted@.len() - i,
+    {
+        let (class, at, count, _, _) = wanted[i];
+        ranges = subtract_run(ranges.as_slice(), class, at, count);
+        i = i + 1;
+    }
+    ranges
+}
+
+/// Removes positions covered by `wanted` from `ready`.
+fn filter_remote_ready(
+    ready: &[(u8, u32)],
+    wanted: &[(u8, u32, u32, u8, u32)],
+) -> Vec<(u8, u32)> {
+    let mut out: Vec<(u8, u32)> = Vec::new();
+    let mut i: usize = 0;
+    while i < ready.len()
+        invariant
+            0 <= i <= ready@.len(),
+        decreases ready@.len() - i,
+    {
+        let (c, p) = ready[i];
+        let mut covered = false;
+        let mut j: usize = 0;
+        while j < wanted.len()
+            invariant
+                0 <= j <= wanted@.len(),
+            decreases wanted@.len() - j,
+        {
+            let (wc, wat, wcnt, _, _) = wanted[j];
+            if wc == c && (p as u64) >= (wat as u64) && (p as u64) < (wat as u64) + (wcnt as u64) {
+                covered = true;
+                break;
+            }
+            j = j + 1;
+        }
+        if !covered {
+            out.push((c, p));
+        }
+        i = i + 1;
+    }
+    out
 }
 
 } // verus!

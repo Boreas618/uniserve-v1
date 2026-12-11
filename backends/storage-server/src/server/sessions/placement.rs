@@ -234,6 +234,34 @@ pub(super) fn ranks<'a>(
         .collect()
 }
 
+/// All placed ranks across every region of `(deployment, epoch, memory)`, returning
+/// `(region, part, rank)`. Used by cross-host streaming follow so the receiver learns the
+/// lender's full region/rank layout even before the first block commits.
+pub(super) fn memory_ranks<'a>(
+    places: &'a BTreeMap<Place, Rank>,
+    deployment: &str,
+    epoch: Option<u64>,
+    memory: &str,
+) -> Vec<(String, u32, &'a Rank)> {
+    let target = epoch.or_else(|| {
+        places
+            .keys()
+            .filter(|(of, _, _, at, _)| of == deployment && at == memory)
+            .filter_map(|(_, at_epoch, ..)| *at_epoch)
+            .max()
+    });
+    let Some(target) = target else {
+        return Vec::new();
+    };
+    places
+        .iter()
+        .filter(|((of, at_epoch, _, at, _), _)| {
+            of == deployment && *at_epoch == Some(target) && at == memory
+        })
+        .map(|((_, _, region, _, rank), placed)| (region.clone(), *rank, placed))
+        .collect()
+}
+
 /// The tensor byte ranges, on this host, of `pages` of `deployment`'s regions in `memories`
 /// (every memory that maps a region when `memories` is empty): per local rank of each, every
 /// field's bytes of the units the page covers, as `(tensor key, location, first byte, end)`.

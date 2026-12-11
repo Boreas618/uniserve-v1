@@ -31,7 +31,9 @@ use proto::request::{
 use serde::{Deserialize, Serialize};
 
 use super::replay_buffer::ReplayBuffer;
-use crate::engine::client::{EventStream, StateSeeds, StreamCancelCause, SubmitError};
+use crate::engine::client::{
+    EngineClient, EventStream, StateSeeds, StreamCancelCause, SubmitError,
+};
 use crate::engine::hold::RequestHold;
 
 #[cfg(test)]
@@ -258,6 +260,74 @@ pub(crate) struct ActiveGenerationRequest {
     pub(crate) request: Request,
 }
 
+/// Active streaming KV follow dispatched to a decode replica for an in-flight prefill request.
+/// Cancelled automatically when the request is cancelled, retargeted, or faulted before handoff;
+/// cleared without cancellation when `MigrationCause::Handoff` delivers the continuation to adopt
+/// the follower holder.
+struct ActiveFollow {
+    client: Arc<EngineClient>,
+    cancel: wire::CancelFollow,
+}
+
+/// Arms a fire-once `FromEngine::FollowReady` hook on `stream` so `ToEngine::Follow` is sent to
+/// `decode` only after the prefill scheduler's `Request::Attach` completes in its Storage Server
+/// (preventing any `Follow`-before-`Attach` race), and only while `entry` still targets `decode`
+/// with compatible prefix seeds (`ps == ds`).
+///
+/// Must be called without holding `entry`'s mutex, because `stream.arm_follow` invokes the hook
+/// synchronously when lender coordinates have already arrived.
+fn arm_streaming_follow(
+    wal_id: RequestId,
+    record: &Request,
+    stream: &EventStream,
+    source_hold: &RequestHold,
+    decode: &Next,
+    entry: &Arc<Mutex<WalEntry>>,
+) {
+    let Request::Generation(generation) = record else {
+        return;
+    };
+    let Some(decode_client) = decode.hold.client() else {
+        return;
+    };
+    if let Some(source_client) = source_hold.client()
+        && source_client.prefix_seeds() != decode_client.prefix_seeds()
+    {
+        return;
+    }
+    let prompt_tokens = u32::try_from(generation.prompt_token_ids.len()).unwrap_or(u32::MAX);
+    let trace = generation.trace;
+    let decode_coords = (decode.replica, decode.scheduler);
+    let entry = Arc::clone(entry);
+    stream.arm_follow(move |lender| {
+        let mut guard = lock_entry(&entry);
+        if guard.request.is_none()
+            || guard.decode != Some(decode_coords)
+            || guard.active_follow.is_some()
+        {
+            return;
+        }
+        decode_client.follow(wire::Follow {
+            request: wal_id.0,
+            scheduler: Some(decode_coords.1),
+            endpoint: lender.endpoint.clone(),
+            session: lender.session,
+            owner: lender.owner,
+            prompt_tokens,
+            trace,
+        });
+        guard.active_follow = Some(ActiveFollow {
+            client: decode_client,
+            cancel: wire::CancelFollow {
+                scheduler: Some(decode_coords.1),
+                endpoint: lender.endpoint,
+                session: lender.session,
+                owner: lender.owner,
+            },
+        });
+    });
+}
+
 /// Single authoritative host-RAM record for one in-flight request, shared via `Arc<Mutex<_>>`
 /// between [`RequestEvents`] (the stream hot path) and [`Wal`] (leader recovery control plane).
 ///
@@ -293,6 +363,8 @@ struct WalEntry {
     /// Used by `Replicas::reevaluate_transfers` to pace live-decode handoffs strictly 1-in-flight
     /// per `(source_replica, dest_replica)` link without waking early before `LocalCopy` completes.
     resuming_handoff: bool,
+    /// Active streaming KV follow sent to the pre-planned decode replica, if any.
+    active_follow: Option<ActiveFollow>,
 }
 
 impl WalEntry {
@@ -315,6 +387,13 @@ impl WalEntry {
             cursor,
             terminated: Arc::new(tokio::sync::Notify::new()),
             resuming_handoff: false,
+            active_follow: None,
+        }
+    }
+
+    fn cancel_active_follow(&mut self) {
+        if let Some(follow) = self.active_follow.take() {
+            follow.client.cancel_follow(follow.cancel);
         }
     }
 
@@ -463,6 +542,7 @@ impl Wal {
         for (&wal_id, entry) in &state.entries {
             let mut guard = lock_entry(entry);
             guard.decode = None;
+            guard.cancel_active_follow();
             if let (Some(placement), Some(request @ Request::Generation(_))) =
                 (&guard.placement, &guard.request)
             {
@@ -528,6 +608,9 @@ impl Wal {
             let prev = (generation.transfer, prev_epoch);
             generation.transfer = transfer;
             guard.evaluated_epoch = evaluated_epoch;
+            if !transfer {
+                guard.cancel_active_follow();
+            }
             Some(prev)
         } else {
             None
@@ -1008,7 +1091,7 @@ impl Migrator {
             scheduler,
             engine_request,
         });
-        let decode_coords = decode.map(|next| (next.replica, next.scheduler));
+        let decode_coords = decode.as_ref().map(|next| (next.replica, next.scheduler));
         let is_generation = matches!(&record, Request::Generation(_));
         let emitted_cursor = match &record {
             Request::Generation(generation) => {
@@ -1027,7 +1110,7 @@ impl Migrator {
         };
         let wal_entry = WalEntry::new(
             wal_id,
-            Some(record),
+            Some(record.clone()),
             placement,
             decode_coords,
             evaluated_epoch,
@@ -1038,6 +1121,9 @@ impl Migrator {
         let entry = Arc::new(Mutex::new(wal_entry));
         if let (Some(wal), true) = (&self.wal, is_generation) {
             wal.register_entry(wal_id, Arc::clone(&entry));
+        }
+        if let Some(next) = decode.as_ref() {
+            arm_streaming_follow(wal_id, &record, &stream, &self.hold, next, &entry);
         }
         let events = RequestEvents {
             stream: Some(stream),
@@ -1533,6 +1619,9 @@ impl RequestEvents {
                     let mut entry = lock_entry(&self.entry);
                     entry.resuming_handoff = cause == MigrationCause::Handoff;
                     entry.placement = None;
+                    if cause != MigrationCause::Handoff {
+                        entry.cancel_active_follow();
+                    }
                 }
                 if cause != MigrationCause::Handoff
                     && let Some(wal) = &self.wal
@@ -1688,6 +1777,7 @@ impl RequestEvents {
             entry.request = None;
             entry.placement = None;
             entry.decode = None;
+            entry.cancel_active_follow();
         }
         if let Some(wal) = &self.wal {
             wal.unregister_entry(self.wal_id, &self.entry);
@@ -1832,15 +1922,34 @@ impl RequestEvents {
         // The continuation is submitted: the record, placement, decode target, stream and count
         // follow synchronously with zero post-submit `.await` points so `carry_out` / `migrate`
         // remains strictly cancel-safe against caller `recv()` timeouts or `select!` drops.
+        let follow_arm = routed.as_ref().and_then(|target| {
+            target
+                .decode
+                .as_ref()
+                .map(|next| (Arc::clone(&target.first.hold), next, record.clone()))
+        });
         let evaluated_epoch = {
             let mut entry = lock_entry(&self.entry);
-            entry.request = Some(record);
+            let next_scheduler =
+                accepted_scheduler.or_else(|| routed.as_ref().map(|target| target.first.scheduler));
+            let adopted_by_target = cause == MigrationCause::Handoff
+                && entry.active_follow.as_ref().is_some_and(|follow| {
+                    Arc::ptr_eq(&follow.client, &client)
+                        && follow.cancel.scheduler == next_scheduler
+                });
+            if adopted_by_target {
+                // Target decode continuation adopts the follower holder; do not cancel it.
+                entry.active_follow = None;
+            } else {
+                // Non-handoff migrations or handoffs re-routed to a different decode replica or
+                // scheduler must cancel the orphaned follow immediately.
+                entry.cancel_active_follow();
+            }
             let next_hold = match &routed {
                 Some(target) => Arc::clone(&target.first.hold),
                 None => Arc::clone(&hold),
             };
-            let next_scheduler =
-                accepted_scheduler.or_else(|| routed.as_ref().map(|target| target.first.scheduler));
+            entry.request = Some(record);
             entry.placement = stream.engine_id().map(|engine_request| ActivePlacement {
                 hold: next_hold,
                 scheduler: next_scheduler,
@@ -1855,6 +1964,16 @@ impl RequestEvents {
             }
             entry.evaluated_epoch
         };
+        if let Some((source_hold, next_decode, follow_record)) = follow_arm {
+            arm_streaming_follow(
+                self.wal_id,
+                &follow_record,
+                &stream,
+                &source_hold,
+                next_decode,
+                &self.entry,
+            );
+        }
         if counted {
             self.counted += 1;
         }
@@ -1892,6 +2011,7 @@ impl RequestEvents {
             entry.request = None;
             entry.placement = None;
             entry.decode = None;
+            entry.cancel_active_follow();
         }
         if let Some(wal) = &self.wal {
             wal.unregister_entry(self.wal_id, &self.entry);
@@ -1901,6 +2021,9 @@ impl RequestEvents {
 
 impl Drop for RequestEvents {
     fn drop(&mut self) {
+        if self.open {
+            lock_entry(&self.entry).cancel_active_follow();
+        }
         if let Some(wal) = &self.wal {
             wal.unregister_entry(self.wal_id, &self.entry);
         }

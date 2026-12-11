@@ -3348,10 +3348,18 @@ impl BufferPool {
                             }
                         }
                     }
-                    if self.imports_remove(task).is_some() {
+                    if let Some(imp) = self.imports_remove(task) {
                         let _ = self.responses_remove(task);
                         if let Some(oidx) = self.workload.owners_find(client, placing.owner) {
                             self.owner_set_moving(oidx, false);
+                        }
+                        if imp.follow {
+                            if self.follows_remove(task).is_some() && imp.lender.endpoint.is_some() {
+                                self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
+                                    queue: task.0,
+                                    request: task.1,
+                                });
+                            }
                         }
                     }
                 }

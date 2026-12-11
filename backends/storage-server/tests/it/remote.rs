@@ -434,10 +434,9 @@ mod device {
                     bytes,
                 }],
                 hlse::kv::Transport::Nixl,
-                false,
             )
             .unwrap();
-        peer.unexpose(exposure, false).unwrap();
+        peer.unexpose(exposure).unwrap();
         registered[0].fabric
     }
 
@@ -509,7 +508,6 @@ mod device {
                     bytes: granularity as u64,
                 }],
                 hlse::kv::Transport::Nixl,
-                false,
             )
             .unwrap();
         // The staging's first chunk is reserved in the GPU's quota.
@@ -519,7 +517,7 @@ mod device {
             "the quota reserves {staged} bytes of the peer's staging"
         );
         assert!(reserved(&mut head, ::storage::StorageTag::TransferContext) > 0);
-        peer.unexpose(exposure, false).unwrap();
+        peer.unexpose(exposure).unwrap();
         assert_eq!(reserved(&mut head, ::storage::StorageTag::Staging), staged);
 
         // Once the peer's connection ends, its staging is released promptly; once the source

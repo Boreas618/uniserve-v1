@@ -95,8 +95,12 @@ pub fn summarize(
     // final event that closes the latency.
     let tpots: Vec<f64> = timed.iter().filter_map(|record| record.tpot()).collect();
     let mut itls: Vec<f64> = Vec::new();
+    let mut second_tokens: Vec<f64> = Vec::new();
     for record in &timed {
         record.extend_itl(&mut itls);
+        if let Some(second) = record.second_token_latency() {
+            second_tokens.push(second);
+        }
     }
     let e2e: Vec<f64> = successful.iter().map(|record| record.latency()).collect();
     let duration = duration_s.max(1e-9);
@@ -134,6 +138,14 @@ pub fn summarize(
     put("mean_itl_ms", optional_ms(&itls, mean(&itls)));
     put("itl_ms", distribution(&itls, 1000.0));
     put("max_itl_ms", optional_ms(&itls, extreme(&itls, true)));
+    put(
+        "mean_second_token_latency_ms",
+        optional_ms(&second_tokens, mean(&second_tokens)),
+    );
+    put(
+        "second_token_latency_ms",
+        distribution(&second_tokens, 1000.0),
+    );
     // The time-averaged number of successful requests in flight.
     put("concurrency", (e2e.iter().sum::<f64>() / duration).into());
     put("max_output_tokens_per_s", peak_tokens.into());
@@ -323,5 +335,60 @@ mod tests {
         assert_eq!(general(1234567.0), "1.23457e+06");
         assert_eq!(general(0.00001234), "1.234e-05");
         assert_eq!(general(100.0), "100");
+    }
+
+    #[test]
+    fn summarize_reports_second_token_latency_separately_from_steady_state_itl() {
+        use crate::record::{Clock, Example, Record, Start};
+
+        let clock = Clock::new();
+        let example = Example {
+            id: "row-1".to_owned(),
+            prompt: "hello".to_owned(),
+            ..Example::default()
+        };
+        let make = |second_gap: f64| {
+            let mut record = Record::start(
+                Start {
+                    example: &example,
+                    task: "text",
+                    endpoint: "/v1/chat/completions",
+                    base_url: "http://127.0.0.1:8000",
+                    scheduled_time: Some(0.0),
+                    prompt_len: 1024,
+                    requested_output_len: 4,
+                    video_shape: None,
+                },
+                &clock,
+            );
+            record.add_text("a", Some(0.10), None, true);
+            record.add_text("b", Some(0.10 + second_gap), Some(0.10), true);
+            record.add_text("c", Some(0.11 + second_gap), Some(0.10 + second_gap), true);
+            record.add_text("d", Some(0.12 + second_gap), Some(0.11 + second_gap), true);
+            record.close_at(0.12 + second_gap);
+            record.mark_success();
+            record
+        };
+
+        let req_a = make(0.08);
+        let req_b = make(0.04);
+        assert!(
+            (req_a.to_value()["second_token_latency_ms"]
+                .as_f64()
+                .unwrap()
+                - 80.0)
+                .abs()
+                < 1e-9
+        );
+
+        let summary = summarize(&[&req_a, &req_b], 1.0, None);
+        let mean_second = summary["mean_second_token_latency_ms"].as_f64().unwrap();
+        assert!((mean_second - 60.0).abs() < 1e-9);
+        assert_eq!(
+            summary["second_token_latency_ms"]["count"].as_u64(),
+            Some(2)
+        );
+        assert!((summary["second_token_latency_ms"]["min"].as_f64().unwrap() - 40.0).abs() < 1e-9);
+        assert!((summary["second_token_latency_ms"]["max"].as_f64().unwrap() - 80.0).abs() < 1e-9);
     }
 }

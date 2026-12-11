@@ -122,7 +122,7 @@ use rustix::event::{PollFd, PollFlags, poll};
 pub use calibration::Calibration;
 use contexts::{Contexts, GpuContext, Hold, Reservation, Reservations};
 use devices::Gpus;
-use network::{Direction, Exposure, Inbound, Leases, Network};
+use network::{Exposure, Inbound, Leases, Network};
 use staging::Staging;
 use storage::{Fabric, Held, Mapping};
 use threads::{CopyThreads, End, Piece, Policy, Runner, Sources, ThreadKey};
@@ -373,11 +373,8 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
             server.send(&mut client, &measured)?;
         }
         for (task, bytes, status) in reports {
-            // A task that WROTE into another host ends once its exposures there landed.
-            if let Some(status) = status.clone()
-                && server.ended(task, bytes, status)
-            {
-                continue;
+            if let Some(status) = status.as_ref() {
+                server.ended(task, status);
             }
             let copied = Request::Copied {
                 task,
@@ -579,19 +576,10 @@ enum Done {
         request: u64,
         registered: Result<(Vec<u8>, Vec<Registration>, Exposure), String>,
     },
-    /// The places of the server's exposure `request` are let go, after their landing, which
-    /// `failure` says failed, and what it held let go.
+    /// The places of the server's exposure `request` are let go, and what it held let go.
     Deregistered {
         request: u64,
         failure: Option<String>,
-    },
-    /// Task `task`, which WROTE into other hosts, ended with `status` after `bytes`, and its
-    /// exposures there ended, landed when it completed: its end, a failure when a landing
-    /// failed.
-    Landed {
-        task: u64,
-        bytes: u64,
-        status: TaskStatus,
     },
     /// The device storage of the server's allocation `request`: its POSIX
     /// descriptor, its size, rounded up to the GPU's granularity, and its
@@ -1474,8 +1462,7 @@ impl TransferServer {
                 peer,
                 ranges,
                 transport,
-                write,
-            } => self.register(request, peer, &ranges, transport, write),
+            } => self.register(request, peer, &ranges, transport),
             Event::Allocate {
                 request,
                 gpu,
@@ -1486,7 +1473,7 @@ impl TransferServer {
                 gpu,
                 storages,
             } => self.allocate_batch(request, gpu, storages),
-            Event::Deregister { request, land } => self.deregister(request, land),
+            Event::Deregister { request } => self.deregister(request),
             Event::PeerEnded { peer } => {
                 // Extract the peer's stagings and drop them on a helper thread so
                 // `StagingReservation::drop` (`platform::reclaim::flush`) never runs on the main
@@ -1528,7 +1515,9 @@ impl TransferServer {
             | Event::Download { .. }
             | Event::PagesMoved { .. }
             | Event::LiftReclaim { .. }
-            | Event::LocalCopy { .. } => {}
+            | Event::LocalCopy { .. }
+            | Event::FollowBatch { .. }
+            | Event::FollowEnded { .. } => {}
         }
     }
 
@@ -1578,7 +1567,6 @@ impl TransferServer {
                     inbound.push(Inbound {
                         endpoint: endpoint.clone(),
                         deployment: deployment.clone(),
-                        direction: Direction::Read,
                         transport: *transport,
                         region: (**region).clone(),
                         remote_offset: copy.source_offset,
@@ -1593,42 +1581,6 @@ impl TransferServer {
                     });
                     Ok(())
                 }),
-                // Into another host's region: a WRITE from this host's allocation.
-                _ if matches!(copy.destination, Allocation::Remote { .. }) => {
-                    let Allocation::Remote {
-                        endpoint,
-                        deployment,
-                        region,
-                        transport,
-                    } = &copy.destination
-                    else {
-                        unreachable!("matched as another host's region");
-                    };
-                    self.given(&copy.source).and_then(|source| {
-                        let hold = if source.is_device() {
-                            Some(self.hold(&mut holds, source.device()?)?)
-                        } else {
-                            None
-                        };
-                        inbound.push(Inbound {
-                            endpoint: endpoint.clone(),
-                            deployment: deployment.clone(),
-                            direction: Direction::Write,
-                            transport: *transport,
-                            region: (**region).clone(),
-                            remote_offset: copy.destination_offset,
-                            local: source,
-                            hold,
-                            local_offset: copy.source_offset,
-                            bytes: copy.bytes,
-                            rows: copy.rows,
-                            remote_pitch: copy.destination_pitch,
-                            local_pitch: copy.source_pitch,
-                            round,
-                        });
-                        Ok(())
-                    })
-                }
                 _ => self
                     .piece(task, copy, &mut imports, &mut holds)
                     .map(|(thread, piece)| pieces.push((thread, Piece { round, ..piece }))),
@@ -1675,59 +1627,31 @@ impl TransferServer {
         });
     }
 
-    /// Task `task` ended with `status` after `bytes`: the exposures of other hosts it READ from
-    /// and WROTE into end, on a helper, since each waits for its host's response; a task that
-    /// ended lost keeps them ([`Leases::ended`]). When it WROTE into other hosts, its written
-    /// exposures land if it completed, and its end is reported once they ended
-    /// ([`Done::Landed`]), so its submitter finds the written ranges filled. Returns whether it
-    /// took the task's end so.
-    fn ended(&mut self, task: u64, bytes: u64, status: TaskStatus) -> bool {
-        let leases = self.leases.ended(task, &status);
+    /// Task `task` ended with `status`: the exposures of other hosts it READ from end on a
+    /// helper, since each waits for its host's response; a task that ended lost keeps them
+    /// ([`Leases::ended`]).
+    fn ended(&mut self, task: u64, status: &TaskStatus) {
+        let leases = self.leases.ended(task, status);
         if leases.is_empty() {
-            return false;
+            return;
         }
         let network = Arc::clone(&self.network);
-        if !network::lands(&leases) {
-            self.helpers.spawn(move || {
-                // Nothing of a task that is not landed reaches the ranges: its end is reported.
-                let _ = network.unexpose(leases, false);
-                None
-            });
-            return false;
-        }
         self.helpers.spawn(move || {
-            let completed = status == TaskStatus::Complete;
-            let status = match network.unexpose(leases, completed) {
-                Err(message) if completed => {
-                    tracing::warn!(task, message, "a task's written ranges did not land");
-                    TaskStatus::Failed {
-                        failure: TaskFailure::Copy,
-                        message,
-                    }
-                }
-                _ => status,
-            };
-            Some(Done::Landed {
-                task,
-                bytes,
-                status,
-            })
+            network.unexpose(leases);
+            None
         });
-        true
     }
 
     /// Place `ranges` for the exposure `request` in the staging of the peer connection `peer`
-    /// on each range's end, registered with the agent of `transport`, for another host's READs
-    /// and, when `write`, its WRITEs, on a helper: a READ's ranges are copied into their
-    /// places, and a staging's first chunk on an end retains its GPU's context, creates its
-    /// storage and registers it, which take a while.
+    /// on each range's end, registered with the agent of `transport`, for another host's READs,
+    /// on a helper: ranges are copied into their places, and a staging's first chunk on an end
+    /// retains its GPU's context, creates its storage and registers it, which take a while.
     fn register(
         &mut self,
         request: u64,
         peer: u64,
         ranges: &[::storage::protocol::Exposed],
         transport: hlse::kv::Transport,
-        write: bool,
     ) {
         let mut holds = TaskHolds::new();
         let exposed = ranges
@@ -1753,7 +1677,7 @@ impl TransferServer {
         let network = Arc::clone(&self.network);
         self.helpers.spawn(move || {
             let registered =
-                exposed.and_then(|exposed| network::register(&network, exposed, transport, write));
+                exposed.and_then(|exposed| network::register(&network, exposed, transport));
             drop(holds);
             Some(Done::Registered {
                 request,
@@ -1791,21 +1715,17 @@ impl TransferServer {
         Ok(staging)
     }
 
-    /// End the exposure `request`, on a helper: its places are copied into its ranges first
-    /// when `land`, then they return to their staging and its allocations and holds go, and the
-    /// server is told, with the landing's failure. An exposure this process does not hold (its
-    /// placement failed) is reported at once.
-    fn deregister(&mut self, request: u64, land: bool) {
+    /// End the exposure `request`, on a helper: its places return to their staging and its
+    /// allocations and holds go, and the server is told. An exposure this process does not hold
+    /// (its placement failed) is reported at once.
+    fn deregister(&mut self, request: u64) {
         let exposure = self.exposures.remove(&request);
         self.helpers.spawn(move || {
-            let failure = match &exposure {
-                Some(exposure) if land => exposure.land().err(),
-                Some(_) => None,
-                None if land => Some("the exposure holds no places to land".to_owned()),
-                None => None,
-            };
             drop(exposure);
-            Some(Done::Deregistered { request, failure })
+            Some(Done::Deregistered {
+                request,
+                failure: None,
+            })
         });
     }
 
@@ -2124,18 +2044,6 @@ impl TransferServer {
             Done::Deregistered { request, failure } => {
                 Some((Request::Deregistered { request, failure }, Vec::new()))
             }
-            Done::Landed {
-                task,
-                bytes,
-                status,
-            } => Some((
-                Request::Copied {
-                    task,
-                    bytes,
-                    status: Some(status),
-                },
-                Vec::new(),
-            )),
             Done::Registered {
                 request,
                 registered,

@@ -1760,6 +1760,8 @@ impl BufferPool {
             return Err(c);
         }
         self.orphan(queue.0, owner);
+        self.close_follows_for(queue.0, owner);
+        self.cancel_follows_of(queue.0, owner);
         let ghost pre_rem_gh = self._ghost_held@;
         proof {
             assert forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b) <= held_at(pre_rem_gh, b)

@@ -1434,7 +1434,7 @@ fn same_layout_continuation_unions_precopy_holder_and_in_place_take_before_impor
     );
     sched.step();
 
-    // Answer holder `Attach` and pre-copy `Import` for block `{2}`.
+    // Answer holder `Attach` and streaming pre-copy `Import { follow: true }` for block `{2}`.
     let reqs = drain_requests(&mut pool);
     let mut holder_owner = None;
     for (id, req) in reqs {
@@ -1443,18 +1443,26 @@ fn same_layout_continuation_unions_precopy_holder_and_in_place_take_before_impor
                 holder_owner = Some(owner);
                 push_completion(&mut pool, id, Completion::Done);
             }
-            Request::Import { owner, tables, .. } => {
-                assert_eq!(tables, vec![(0, 2, 1)]);
+            Request::Import {
+                owner,
+                tables,
+                follow,
+                ..
+            } => {
+                assert!(follow, "Precopy must use streaming follow: true");
+                assert_eq!(tables, vec![(0, 2, u32::MAX - 2)]);
                 holder_owner = Some(owner);
                 push_completion(
                     &mut pool,
                     id,
-                    Completion::Imported {
+                    Completion::Followed {
+                        blocks: vec![(0, 2)],
                         pages: vec![Page {
                             arena: 0,
                             offset: 0,
                             bytes: PAGE,
                         }],
+                        done: true,
                     },
                 );
             }
@@ -1464,14 +1472,7 @@ fn same_layout_continuation_unions_precopy_holder_and_in_place_take_before_impor
     let holder_owner = holder_owner.expect("precopy attached holder owner");
     sched.step();
 
-    // Round 1 lists the same runs (converged, 0 missing) -> pre-copy completes.
-    let reqs = drain_requests(&mut pool);
-    let owners2 = reqs
-        .iter()
-        .find_map(|(id, r)| matches!(r, Request::Owners).then_some(*id))
-        .expect("Precopy submits Round 1 Request::Owners");
-    push_completion(&mut pool, owners2, Completion::Owners { runs: suffix_runs });
-    sched.step();
+    // Streaming pre-copy completes after the single initial `Owners` listing (no polling loop).
     assert_eq!(precopy_rx.try_recv(), Ok(()));
 
     // 2. Admit the lent continuation covering 4 blocks (`64` prompt tokens, `56` lent tokens):
@@ -5162,4 +5163,998 @@ fn proactive_refill_uses_exact_scheduled_batch_demand_independent_of_queue_depth
     );
     assert_eq!(grow_d1, 3);
     assert_eq!(grow_d16, 3);
+}
+
+/// Cross-replica P/D streaming follow:
+/// 1. Short prompts that fit within `chunked_prefill_size` skip follow (zero Attach/Import).
+/// 2. Multi-chunk prompts attach a holder and submit one `Request::Import { follow: true }`.
+/// 3. Incremental `Completion::Followed { blocks, done: false }` and terminal `done: true` mount
+///    each landed block into `entry.held`.
+/// 4. When the continuation arrives with a cross-host `Lend`, it adopts the follower holder and
+///    its final `Request::Import { follow: false }` requests ONLY the unfollowed tail block.
+#[test]
+fn cross_replica_streaming_follow_streams_blocks_and_continuation_imports_only_tail() {
+    let (mut sched, mut pool, _) = make_dual_scheduler(8, 8);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.policy.config.chunked_prefill_size = std::num::NonZeroUsize::new(32);
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    // 1. Short prompt (32 tokens <= chunked_prefill_size 32) must NOT start follow.
+    sched.apply(Message::Follow(FollowRequest {
+        endpoint: Some("10.0.0.1:9000".to_owned()),
+        session: 5,
+        owner: OwnerId(101),
+        prompt_tokens: 32,
+        trace: 0,
+    }));
+    sched.step();
+    assert!(
+        drain_requests(&mut pool).is_empty(),
+        "single-chunk prompt must skip streaming follow"
+    );
+
+    // 2. Multi-chunk prompt (64 tokens = 4 full blocks > chunk 32) starts streaming follow.
+    sched.apply(Message::Follow(FollowRequest {
+        endpoint: Some("10.0.0.1:9000".to_owned()),
+        session: 5,
+        owner: OwnerId(202),
+        prompt_tokens: 64,
+        trace: 77,
+    }));
+    sched.step();
+    let reqs = drain_requests(&mut pool);
+    let mut holder_owner = None;
+    let mut follow_req_id = None;
+    for (id, req) in reqs {
+        match req {
+            Request::Attach { owner, .. } => {
+                holder_owner = Some(owner);
+                push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+            }
+            Request::Import {
+                owner,
+                tables,
+                lender,
+                follow,
+                ..
+            } => {
+                assert!(follow, "cross-replica follow must submit follow: true");
+                assert_eq!(tables, vec![(0, 0, 4)]);
+                assert_eq!(lender.endpoint.as_deref(), Some("10.0.0.1:9000"));
+                assert_eq!(lender.session, 5);
+                assert_eq!(lender.owner, OwnerId(202));
+                holder_owner = Some(owner);
+                follow_req_id = Some(id);
+            }
+            other => panic!("unexpected follow request: {other:?}"),
+        }
+    }
+    let holder_owner = holder_owner.expect("holder attached");
+    let follow_req_id = follow_req_id.expect("follow import submitted");
+    sched.step();
+
+    // 3. Deliver blocks 0..2 incrementally (`done: false`), then block 2 (`done: true`).
+    push_completion(
+        &mut pool,
+        follow_req_id,
+        Completion::Followed {
+            blocks: vec![(0, 0), (0, 1)],
+            pages: vec![
+                Page {
+                    arena: 0,
+                    offset: 0,
+                    bytes: PAGE,
+                },
+                Page {
+                    arena: 0,
+                    offset: PAGE,
+                    bytes: PAGE,
+                },
+            ],
+            done: false,
+        },
+    );
+    sched.step();
+    assert!(sched.handoff.imports[&holder_owner].is_follow_active());
+    assert_eq!(sched.handoff.imports[&holder_owner].held.len(), 2);
+
+    push_completion(
+        &mut pool,
+        follow_req_id,
+        Completion::Followed {
+            blocks: vec![(0, 2)],
+            pages: vec![Page {
+                arena: 0,
+                offset: 2 * PAGE,
+                bytes: PAGE,
+            }],
+            done: true,
+        },
+    );
+    sched.step();
+    assert!(!sched.handoff.imports[&holder_owner].is_follow_active());
+    assert_eq!(sched.handoff.imports[&holder_owner].held.len(), 3);
+
+    // 4. Cross-host continuation arrives covering 60 lent tokens (blocks 0..4): adopts the
+    //    follower holder (`holder_owner`) and imports ONLY the unfollowed tail block `(0, 3, 1)`!
+    let cont = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(9),
+        trace: 77,
+        prompt_token_ids: vec![1; 64],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: Some("10.0.0.1:9000".to_owned()),
+            session: 5,
+            owner: 202,
+            tokens: 60,
+            stored: 0,
+            root: Some(sched.lend_root(0)),
+        }),
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(cont)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+
+    let final_reqs = drain_requests(&mut pool);
+    let final_import = final_reqs.iter().find_map(|(_, req)| match req {
+        Request::Import {
+            owner,
+            tables,
+            follow,
+            ..
+        } => Some((*owner, tables.clone(), *follow)),
+        _ => None,
+    });
+    assert_eq!(
+        final_import,
+        Some((holder_owner, vec![(0, 3, 1)], false)),
+        "final handoff Import must reuse adopted follower owner and transfer ONLY unfollowed tail block 3"
+    );
+}
+
+/// Target shortage on streaming follow abandons the follower, detaches its holder, marks the lender
+/// non-refollowable (`noFollow`), and lets the continuation fall back cleanly to final `Import`.
+#[test]
+fn streaming_follow_shortage_abandons_and_marks_non_refollowable() {
+    let (mut sched, mut pool, _, stamped) = make_dual_scheduler_stamped(8, 8);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.policy.config.chunked_prefill_size = std::num::NonZeroUsize::new(32);
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    let follow_req = FollowRequest {
+        endpoint: Some("10.0.0.2:9000".to_owned()),
+        session: 8,
+        owner: OwnerId(303),
+        prompt_tokens: 64,
+        trace: 0,
+    };
+    sched.apply(Message::Follow(follow_req.clone()));
+    sched.step();
+    let reqs = drain_requests(&mut pool);
+    let mut holder_owner = None;
+    let mut follow_id = None;
+    for (id, req) in reqs {
+        match req {
+            Request::Attach { owner, .. } => {
+                holder_owner = Some(owner);
+                push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+            }
+            Request::Import { follow: true, .. } => {
+                follow_id = Some(id);
+            }
+            _ => {}
+        }
+    }
+    let holder_owner = holder_owner.expect("holder attached");
+    let follow_id = follow_id.expect("follow submitted");
+
+    // Pool reports Shortage -> follower must be abandoned, detached, and marked non-refollowable.
+    push_completion(
+        &mut pool,
+        follow_id,
+        Completion::Shortage {
+            owner: Some(holder_owner),
+            rollback_pages: Vec::new(),
+        },
+    );
+    sched.step();
+    flush_stamped(&mut sched, &stamped);
+    assert!(!sched.handoff.has_holders());
+    let after_short = drain_requests(&mut pool);
+    assert!(
+        after_short
+            .iter()
+            .any(|(_, req)| matches!(req, Request::Detach { owner, .. } if *owner == holder_owner)),
+        "abandoned follower must submit Request::Detach"
+    );
+
+    // Re-sending the same `Message::Follow` must be ignored (`noFollow = true`).
+    sched.apply(Message::Follow(follow_req));
+    sched.step();
+    assert!(
+        drain_requests(&mut pool).is_empty(),
+        "abandoned lender must never be re-followed"
+    );
+}
+
+/// `Message::CancelFollow` detaches an active follower holder cleanly and leaves zero holders.
+#[test]
+fn cancel_follow_detaches_holder_and_leaves_zero_holders() {
+    let (mut sched, mut pool, _, stamped) = make_dual_scheduler_stamped(8, 8);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.policy.config.chunked_prefill_size = std::num::NonZeroUsize::new(32);
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    sched.apply(Message::Follow(FollowRequest {
+        endpoint: Some("10.0.0.3:9000".to_owned()),
+        session: 9,
+        owner: OwnerId(404),
+        prompt_tokens: 64,
+        trace: 0,
+    }));
+    sched.step();
+    let reqs = drain_requests(&mut pool);
+    let holder_owner = reqs
+        .iter()
+        .find_map(|(_, req)| match req {
+            Request::Attach { owner, .. } => Some(*owner),
+            _ => None,
+        })
+        .expect("holder attached");
+    assert!(sched.handoff.has_holders());
+
+    sched.apply(Message::CancelFollow {
+        endpoint: Some("10.0.0.3:9000".to_owned()),
+        session: 9,
+        owner: OwnerId(404),
+    });
+    sched.step();
+    flush_stamped(&mut sched, &stamped);
+    assert!(!sched.handoff.has_holders());
+    let after_cancel = drain_requests(&mut pool);
+    assert!(
+        after_cancel
+            .iter()
+            .any(|(_, req)| matches!(req, Request::Detach { owner, .. } if *owner == holder_owner)),
+        "CancelFollow must detach the follower holder"
+    );
+}
+
+/// Regression for `#2082` Defect 1 (Precopy): `Message::Precopy` with 10 concurrent predecessor
+/// owners opening open-ended `u32::MAX - class_end` follow ranges must submit ALL 10 `Attach` +
+/// `Import { follow: true }` requests onto `Lane::Hot` without exhausting response quota, allow
+/// subsequent `Lane::Hot` operations (such as `Attach` / `Detach`), and complete cleanly.
+#[test]
+fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
+    let (mut sched, mut pool, _, stamped) = make_dual_scheduler_stamped(64, 64);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.slots = 16;
+    sched.policy.config.max_running_requests = 16;
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Precopy(reply_tx));
+    sched.step();
+    let owners_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
+        .expect("Precopy must submit Request::Owners");
+
+    let runs: Vec<(u32, OwnerId, u8, u32, u32)> =
+        (1..=10u64).map(|i| (3, OwnerId(i), 0, 0, 2)).collect();
+    push_completion(&mut pool, owners_id, Completion::Owners { runs });
+    sched.step();
+
+    let reqs = drain_requests(&mut pool);
+    let mut attaches = 0usize;
+    let mut follow_ids = Vec::new();
+    for (id, req) in reqs {
+        match req {
+            Request::Attach { .. } => {
+                attaches += 1;
+                push_completion(
+                    &mut pool,
+                    id,
+                    Completion::Attached {
+                        slot: attaches as u32,
+                    },
+                );
+            }
+            Request::Import {
+                tables,
+                follow: true,
+                ..
+            } => {
+                assert!(
+                    tables.iter().any(|&(_, _, count)| count > 1_000_000),
+                    "Precopy must submit open-ended follow range"
+                );
+                follow_ids.push(id);
+            }
+            other => panic!("unexpected precopy request: {other:?}"),
+        }
+    }
+    assert_eq!(
+        attaches, 10,
+        "all 10 precopy holders must Attach immediately"
+    );
+    assert_eq!(
+        follow_ids.len(),
+        10,
+        "all 10 open-ended follow Imports must post on Lane::Hot without stalling"
+    );
+
+    // Deliver initial 2 blocks (`done: false`, keeping all 10 open follows outstanding on Lane::Hot).
+    for (idx, follow_id) in follow_ids.iter().copied().enumerate() {
+        let base = (idx as u64) * 2 * PAGE;
+        push_completion(
+            &mut pool,
+            follow_id,
+            Completion::Followed {
+                blocks: vec![(0, 0), (0, 1)],
+                pages: vec![
+                    Page {
+                        arena: 0,
+                        offset: base,
+                        bytes: PAGE,
+                    },
+                    Page {
+                        arena: 0,
+                        offset: base + PAGE,
+                        bytes: PAGE,
+                    },
+                ],
+                done: false,
+            },
+        );
+    }
+    sched.step();
+    reply_rx.try_recv().expect(
+        "Precopy with 10 concurrent open follows must complete immediately once targets land",
+    );
+
+    // While all 10 open follows remain outstanding on `Lane::Hot`, another request (`Detach` via
+    // `release_all_followers`) must post immediately without deadlocking `Lane::Hot`.
+    sched.release_all_followers();
+    sched.step();
+    flush_stamped(&mut sched, &stamped);
+    let detaches = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, req)| matches!(req, Request::Detach { .. }))
+        .count();
+    assert_eq!(
+        detaches, 10,
+        "Lane::Hot must stay unblocked for Detach while 10 open follows are outstanding"
+    );
+}
+
+/// Regression for `#2082` Defect 1 (P/D decode): 10 concurrent long-prompt cross-replica
+/// `Message::Follow`s must all post onto `Lane::Hot` without exhausting completion quota, and
+/// `Message::CancelFollow` (`Request::Detach`) must still post immediately while they remain open.
+#[test]
+fn pd_ten_concurrent_long_prompt_follows_never_deadlock_hot_lane() {
+    let (mut sched, mut pool, _, stamped) = make_dual_scheduler_stamped(64, 64);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.slots = 16;
+    sched.policy.config.max_running_requests = 16;
+    sched.policy.config.chunked_prefill_size = std::num::NonZeroUsize::new(32);
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    for i in 1..=10u64 {
+        sched.apply(Message::Follow(FollowRequest {
+            endpoint: Some("10.0.0.5:9000".to_owned()),
+            session: 9,
+            owner: OwnerId(i),
+            // 131_072 tokens = 8192 blocks: previously exceeded ring/4 per follow -> deadlocked at 4!
+            prompt_tokens: 131_072,
+            trace: 0,
+        }));
+    }
+    sched.step();
+
+    let reqs = drain_requests(&mut pool);
+    let mut attached = 0usize;
+    let mut follows = 0usize;
+    for (id, req) in reqs {
+        match req {
+            Request::Attach { .. } => {
+                attached += 1;
+                push_completion(
+                    &mut pool,
+                    id,
+                    Completion::Attached {
+                        slot: attached as u32,
+                    },
+                );
+            }
+            Request::Import { follow: true, .. } => {
+                follows += 1;
+            }
+            other => panic!("unexpected P/D follow request: {other:?}"),
+        }
+    }
+    assert_eq!(attached, 10, "all 10 P/D followers must Attach immediately");
+    assert_eq!(
+        follows, 10,
+        "all 10 long-prompt P/D follows must post on Lane::Hot"
+    );
+
+    // Cancelling one open follow must immediately post `Request::Detach` on `Lane::Hot`.
+    sched.apply(Message::CancelFollow {
+        endpoint: Some("10.0.0.5:9000".to_owned()),
+        session: 9,
+        owner: OwnerId(1),
+    });
+    sched.step();
+    flush_stamped(&mut sched, &stamped);
+    let detached = drain_requests(&mut pool)
+        .into_iter()
+        .any(|(_, req)| matches!(req, Request::Detach { .. }));
+    assert!(
+        detached,
+        "CancelFollow Detach must not be blocked on Lane::Hot by 10 open P/D follows"
+    );
+}
+
+/// Regression for `#2082` Defect 3: when a P/D streaming follower already copied 100% of a
+/// block-aligned pure-attention prompt (`tables.is_empty()`), `Scheduler::import` must still
+/// submit a zero-page `Request::Import { tables: [], lender, follow: false }` so the Storage
+/// Server explicitly returns the prefill lender's standing `Lend` (same-host `give_back` or
+/// cross-host `Request::Return`), and land cleanly on `Completion::Imported { pages: [] }`.
+#[test]
+fn pd_full_block_aligned_follow_submits_zero_page_import_to_return_lend() {
+    for endpoint in [None, Some("10.0.0.8:9000".to_owned())] {
+        let (mut sched, mut pool, _) = make_dual_scheduler(16, 16);
+        sched
+            .handoff
+            .transports
+            .push(storage::runtime::TransportCode(1));
+        sched.policy.config.chunked_prefill_size = std::num::NonZeroUsize::new(32);
+        sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+        let _ = drain_requests(&mut pool);
+
+        // 64 tokens = exact 4 blocks (`block_size = 16`).
+        sched.apply(Message::Follow(FollowRequest {
+            endpoint: endpoint.clone(),
+            session: 5,
+            owner: OwnerId(202),
+            prompt_tokens: 64,
+            trace: 0,
+        }));
+        sched.step();
+        let mut holder_owner = None;
+        let mut follow_id = None;
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { owner, .. } => {
+                    holder_owner = Some(owner);
+                    push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+                }
+                Request::Import {
+                    owner,
+                    follow: true,
+                    ..
+                } => {
+                    holder_owner = Some(owner);
+                    follow_id = Some(id);
+                }
+                _ => {}
+            }
+        }
+        let holder_owner = holder_owner.expect("holder attached");
+        let follow_id = follow_id.expect("follow submitted");
+
+        // All 4 blocks land on the follower before handoff.
+        push_completion(
+            &mut pool,
+            follow_id,
+            Completion::Followed {
+                blocks: vec![(0, 0), (0, 1), (0, 2), (0, 3)],
+                pages: (0..4)
+                    .map(|i| Page {
+                        arena: 0,
+                        offset: i * PAGE,
+                        bytes: PAGE,
+                    })
+                    .collect(),
+                done: true,
+            },
+        );
+        sched.step();
+        assert_eq!(sched.handoff.imports[&holder_owner].held.len(), 4);
+
+        // Continuation arrives covering all 64 lent tokens (plus 1 sampled token => 65 prompt tokens
+        // so `top = 64 < record = 65`). `tables` is empty, yet `Request::Import` MUST be submitted.
+        let cont = proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(19),
+            trace: 0,
+            prompt_token_ids: vec![1; 65],
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: endpoint.clone(),
+                session: 5,
+                owner: 202,
+                tokens: 64,
+                stored: 0,
+                root: Some(sched.lend_root(0)),
+            }),
+            extras: Default::default(),
+        };
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(cont)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched.step();
+
+        let final_reqs = drain_requests(&mut pool);
+        let (import_id, tables, lender) = final_reqs
+            .into_iter()
+            .find_map(|(id, req)| match req {
+                Request::Import {
+                    owner,
+                    tables,
+                    lender,
+                    follow: false,
+                    ..
+                } if owner == holder_owner => Some((id, tables, lender)),
+                _ => None,
+            })
+            .expect("full block-aligned follow must still submit zero-page Request::Import to return prefill lend");
+        assert!(tables.is_empty());
+        assert_eq!(lender.endpoint, endpoint);
+        assert_eq!(lender.session, 5);
+        assert_eq!(lender.owner, OwnerId(202));
+
+        // Answer `Completion::Imported { pages: [] }` -> continuation lands cleanly.
+        push_completion(
+            &mut pool,
+            import_id,
+            Completion::Imported { pages: Vec::new() },
+        );
+        sched.step();
+        assert!(
+            !sched.handoff.imports.contains_key(&holder_owner),
+            "Handoff import entry must clear once zero-page lend return completes"
+        );
+    }
+}
+
+/// Regression for `#2082` Defect 4A: a fresh prefill request (`transfer = true, lend = None`)
+/// must emit `Output::FollowReady { request, session, owner }` ONLY after `Completion::Attached`
+/// confirms its owner is live in `BufferPool::workload.owners` (never before `Attach` completes).
+#[test]
+fn prefill_emits_follow_ready_only_after_buffer_pool_attach() {
+    let (mut sched, mut pool, out_rx) = make_dual_scheduler(16, 16);
+    sched.handoff.session = 17;
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+    while out_rx.try_recv().is_ok() {}
+
+    let req = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(42),
+        trace: 0,
+        prompt_token_ids: vec![7; 64],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: true,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(req)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+
+    // Before `Completion::Attached`, ZERO `Output::FollowReady` may be emitted.
+    while let Ok(out) = out_rx.try_recv() {
+        assert!(
+            !matches!(out, Output::FollowReady { .. }),
+            "FollowReady must NOT fire before BufferPool::attach completes: got {out:?}"
+        );
+    }
+
+    let (attach_id, attached_owner) = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| match req {
+            Request::Attach { owner, .. } => Some((id, owner)),
+            _ => None,
+        })
+        .expect("prefill admission must submit Request::Attach");
+
+    // Once `Completion::Attached` arrives, `Output::FollowReady` must fire with the exact owner.
+    push_completion(&mut pool, attach_id, Completion::Attached { slot: 0 });
+    sched.step();
+
+    let mut ready = None;
+    while let Ok(out) = out_rx.try_recv() {
+        if let Output::FollowReady {
+            request,
+            session,
+            owner,
+        } = out
+        {
+            ready = Some((request, session, owner));
+        }
+    }
+    assert_eq!(
+        ready,
+        Some((proto::request::RequestId(42), 17, attached_owner)),
+        "FollowReady must fire on Completion::Attached with the real attached owner"
+    );
+}
+
+/// Regression for `#2082` Defect 4B: when `Completion::Followed { blocks: [], done: true }`
+/// arrives for a follower that holds zero blocks, `holder_followed` must detach and release the
+/// empty holder immediately rather than leaking a `groups[home].held` slot.
+#[test]
+fn holder_followed_empty_done_detaches_empty_holder_immediately() {
+    let (mut sched, mut pool, _, stamped) = make_dual_scheduler_stamped(8, 8);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.policy.config.chunked_prefill_size = std::num::NonZeroUsize::new(32);
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    sched.apply(Message::Follow(FollowRequest {
+        endpoint: Some("10.0.0.4:9000".to_owned()),
+        session: 11,
+        owner: OwnerId(505),
+        prompt_tokens: 64,
+        trace: 0,
+    }));
+    sched.step();
+    let mut holder_owner = None;
+    let mut follow_id = None;
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            Request::Attach { owner, .. } => {
+                holder_owner = Some(owner);
+                push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+            }
+            Request::Import { follow: true, .. } => {
+                follow_id = Some(id);
+            }
+            _ => {}
+        }
+    }
+    let holder_owner = holder_owner.expect("holder attached");
+    let follow_id = follow_id.expect("follow submitted");
+    assert_eq!(sched.groups[0].held, 1);
+
+    push_completion(
+        &mut pool,
+        follow_id,
+        Completion::Followed {
+            blocks: Vec::new(),
+            pages: Vec::new(),
+            done: true,
+        },
+    );
+    sched.step();
+    flush_stamped(&mut sched, &stamped);
+
+    assert!(
+        !sched.handoff.has_holders(),
+        "empty holder must be removed immediately when Followed(blocks=[], done=true) arrives"
+    );
+    let detach_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| match req {
+            Request::Detach { owner, .. } if owner == holder_owner => Some(id),
+            _ => None,
+        })
+        .expect("empty terminal follow must immediately submit Request::Detach");
+    push_completion(&mut pool, detach_id, Completion::Done);
+    sched.step();
+    assert_eq!(
+        sched.groups[0].held, 0,
+        "group slot must be freed after empty holder detaches"
+    );
+}
+
+/// Regression for `#2082` Defect 6: a second `Message::Precopy` arriving while an earlier pre-copy
+/// holder still has an open `follow_active = true` follow must reuse that open follow (extending
+/// `precopy_target` without queueing `pending_follow`) and complete as soon as the newly listed
+/// committed blocks arrive, instead of deadlocking forever.
+#[test]
+fn second_precopy_reuses_active_open_follow_without_deadlock() {
+    let (mut sched, mut pool, _) = make_dual_scheduler(16, 16);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    // Round 1: predecessor owner 1 has blocks 0..2 committed.
+    let (tx1, rx1) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Precopy(tx1));
+    sched.step();
+    let owners1 = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
+        .expect("round 1 Owners");
+    push_completion(
+        &mut pool,
+        owners1,
+        Completion::Owners {
+            runs: vec![(3, OwnerId(1), 0, 0, 2)],
+        },
+    );
+    sched.step();
+    let mut holder_owner = None;
+    let mut follow_id = None;
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            Request::Attach { owner, .. } => {
+                holder_owner = Some(owner);
+                push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+            }
+            Request::Import {
+                owner,
+                follow: true,
+                ..
+            } => {
+                holder_owner = Some(owner);
+                follow_id = Some(id);
+            }
+            other => panic!("unexpected round 1 precopy request: {other:?}"),
+        }
+    }
+    let holder_owner = holder_owner.expect("holder attached");
+    let follow_id = follow_id.expect("round 1 open follow submitted");
+
+    // Round 1 target blocks (0, 1) land with `done: false` -> round 1 finishes while holder keeps
+    // `follow_active = true`.
+    push_completion(
+        &mut pool,
+        follow_id,
+        Completion::Followed {
+            blocks: vec![(0, 0), (0, 1)],
+            pages: vec![
+                Page {
+                    arena: 0,
+                    offset: 0,
+                    bytes: PAGE,
+                },
+                Page {
+                    arena: 0,
+                    offset: PAGE,
+                    bytes: PAGE,
+                },
+            ],
+            done: false,
+        },
+    );
+    sched.step();
+    rx1.try_recv().expect("round 1 Precopy must complete");
+    assert!(sched.handoff.imports[&holder_owner].is_follow_active());
+
+    // Round 2: predecessor owner 1 now has blocks 0..3 committed (block 2 is new).
+    let (tx2, rx2) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Precopy(tx2));
+    sched.step();
+    let owners2 = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
+        .expect("round 2 Owners");
+    push_completion(
+        &mut pool,
+        owners2,
+        Completion::Owners {
+            runs: vec![(3, OwnerId(1), 0, 0, 3)],
+        },
+    );
+    sched.step();
+    assert!(
+        drain_requests(&mut pool).is_empty(),
+        "round 2 Precopy must reuse the existing open follow without submitting duplicate Attach/Import"
+    );
+    assert!(
+        rx2.try_recv().is_err(),
+        "round 2 Precopy must wait until newly listed block 2 arrives"
+    );
+
+    // Block 2 arrives on the existing open follow (`done: false`) -> round 2 must complete now!
+    push_completion(
+        &mut pool,
+        follow_id,
+        Completion::Followed {
+            blocks: vec![(0, 2)],
+            pages: vec![Page {
+                arena: 0,
+                offset: 2 * PAGE,
+                bytes: PAGE,
+            }],
+            done: false,
+        },
+    );
+    sched.step();
+    rx2.try_recv()
+        .expect("round 2 Precopy must complete immediately when block 2 lands on active follow");
+}
+
+/// Regression for `#2082` Defect 7: `Scheduler::renumber` (in-place numerics/kernel switch) must
+/// release all active streaming follower holders so blocks followed under prior numerics/seeds can
+/// never be adopted after `Input::Replace` (preserving `KvPlane.tla`'s `ps[q] = ds[q]` invariant).
+#[test]
+fn renumber_releases_active_followers_so_stale_numerics_cannot_be_adopted() {
+    let (mut sched, mut pool, _, stamped) = make_dual_scheduler_stamped(8, 8);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.policy.config.chunked_prefill_size = std::num::NonZeroUsize::new(32);
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    sched.apply(Message::Follow(FollowRequest {
+        endpoint: Some("10.0.0.6:9000".to_owned()),
+        session: 12,
+        owner: OwnerId(606),
+        prompt_tokens: 64,
+        trace: 0,
+    }));
+    sched.step();
+    let mut holder_owner = None;
+    let mut follow_id = None;
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            Request::Attach { owner, .. } => {
+                holder_owner = Some(owner);
+                push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+            }
+            Request::Import { follow: true, .. } => {
+                follow_id = Some(id);
+            }
+            _ => {}
+        }
+    }
+    let holder_owner = holder_owner.expect("holder attached");
+    let follow_id = follow_id.expect("follow submitted");
+
+    push_completion(
+        &mut pool,
+        follow_id,
+        Completion::Followed {
+            blocks: vec![(0, 0), (0, 1)],
+            pages: vec![
+                Page {
+                    arena: 0,
+                    offset: 0,
+                    bytes: PAGE,
+                },
+                Page {
+                    arena: 0,
+                    offset: PAGE,
+                    bytes: PAGE,
+                },
+            ],
+            done: true,
+        },
+    );
+    sched.step();
+    assert!(sched.handoff.has_holders());
+
+    // In-place numerics switch (`Message::Numerics`): must detach the follower holder.
+    let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Numerics(
+        Numerics(storage::Key([0x77; 32])),
+        false,
+        ack_tx,
+    ));
+    sched.step();
+    ack_rx.try_recv().expect("Numerics must reply");
+    flush_stamped(&mut sched, &stamped);
+
+    assert!(
+        !sched.handoff.has_holders(),
+        "renumber must release all active follower holders"
+    );
+    assert!(
+        drain_requests(&mut pool)
+            .into_iter()
+            .any(|(_, req)| matches!(req, Request::Detach { owner, .. } if owner == holder_owner)),
+        "renumber must submit Request::Detach for released follower holder"
+    );
+    let cont = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(99),
+        trace: 0,
+        prompt_token_ids: vec![1; 65],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: Some("10.0.0.6:9000".to_owned()),
+            session: 12,
+            owner: 606,
+            tokens: 64,
+            stored: 0,
+            root: Some(sched.lend_root(0)),
+        }),
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(cont)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+    let reqs = drain_requests(&mut pool);
+    assert!(
+        reqs.iter()
+            .any(|(_, r)| matches!(r, Request::Attach { owner, .. } if *owner != holder_owner)),
+        "after renumber, arriving handoff must attach a fresh owner rather than adopting the stale follower: {reqs:?}"
+    );
 }

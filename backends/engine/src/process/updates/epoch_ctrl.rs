@@ -1397,6 +1397,7 @@ mod tests {
                 max_running_requests: config.scheduler.max_batch.get(),
                 served: Arc::new(crate::batch::Generations::new(0, 0)),
                 numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                storage_endpoint: None,
             },
             execution: ExecutionPlane {
                 workers: Vec::new(),
@@ -1606,6 +1607,7 @@ mod tests {
                 max_running_requests: config.scheduler.max_batch.get(),
                 served: Arc::new(crate::batch::Generations::new(0, 0)),
                 numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+                storage_endpoint: None,
             },
             execution: ExecutionPlane {
                 workers: Vec::new(),

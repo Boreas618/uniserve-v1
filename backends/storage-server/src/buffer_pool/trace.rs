@@ -77,6 +77,9 @@ pub(super) const REVOKED: u8 = 28;
 pub(super) const RETIRE_REGION: u8 = 29;
 pub(super) const ATTACH_HOST: u8 = 30;
 pub(super) const DETACH_HOST: u8 = 31;
+pub(super) const BORROW_FOLLOW: u8 = 32;
+pub(super) const FOLLOW_REMOTE_BATCH: u8 = 33;
+pub(super) const FOLLOW_REMOTE_ENDED: u8 = 34;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 pub(crate) enum Input {
@@ -113,6 +116,12 @@ pub(crate) enum Input {
     Withdraw(String, Segment, Result<(), String>),
     /// Another host's server, by its connection, borrows the lend of a session's owner.
     Borrow(u64, ClientId, OwnerId),
+    /// Another host's server, by its connection, opens a streaming follow of a running owner.
+    BorrowFollow(u64, ClientId, OwnerId),
+    /// A cross-host streaming follow delivered newly committed positions for a receiver follow task.
+    FollowRemoteBatch(Task, Vec<(u8, u32)>),
+    /// A cross-host streaming follow ended for a receiver follow task.
+    FollowRemoteEnded(Task),
     /// The lend of a session's owner ends.
     GiveBack(ClientId, OwnerId),
     /// A connection returned its borrow of a session's owner's lend.
@@ -232,6 +241,30 @@ impl Input {
                 body.extend_from_slice(&client.to_le_bytes());
                 body.extend_from_slice(&owner.0.to_le_bytes());
                 BORROW
+            }
+            Self::BorrowFollow(peer, client, owner) => {
+                body.extend_from_slice(&peer.to_le_bytes());
+                body.extend_from_slice(&client.to_le_bytes());
+                body.extend_from_slice(&owner.0.to_le_bytes());
+                BORROW_FOLLOW
+            }
+            Self::FollowRemoteBatch((queue, request), positions) => {
+                body.extend_from_slice(&queue.0.to_le_bytes());
+                body.extend_from_slice(&queue.1.to_le_bytes());
+                body.extend_from_slice(&request.0.to_le_bytes());
+                let count = u32::try_from(positions.len()).map_err(io::Error::other)?;
+                body.extend_from_slice(&count.to_le_bytes());
+                for &(class, position) in positions {
+                    body.push(class);
+                    body.extend_from_slice(&position.to_le_bytes());
+                }
+                FOLLOW_REMOTE_BATCH
+            }
+            Self::FollowRemoteEnded((queue, request)) => {
+                body.extend_from_slice(&queue.0.to_le_bytes());
+                body.extend_from_slice(&queue.1.to_le_bytes());
+                body.extend_from_slice(&request.0.to_le_bytes());
+                FOLLOW_REMOTE_ENDED
             }
             Self::GiveBack(client, owner) => {
                 body.extend_from_slice(&client.to_le_bytes());
@@ -367,6 +400,34 @@ impl Input {
                 u32::from_le_bytes(field(body)?),
                 OwnerId(u64::from_le_bytes(field(body)?)),
             ),
+            BORROW_FOLLOW => Self::BorrowFollow(
+                u64::from_le_bytes(field(body)?),
+                u32::from_le_bytes(field(body)?),
+                OwnerId(u64::from_le_bytes(field(body)?)),
+            ),
+            FOLLOW_REMOTE_BATCH => {
+                let queue = (
+                    u32::from_le_bytes(field(body)?),
+                    u16::from_le_bytes(field(body)?),
+                );
+                let request = RequestId(u64::from_le_bytes(field(body)?));
+                let count = u32::from_le_bytes(field(body)?) as usize;
+                let mut positions = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let class = field::<1>(body)?[0];
+                    let position = u32::from_le_bytes(field(body)?);
+                    positions.push((class, position));
+                }
+                Self::FollowRemoteBatch((queue, request), positions)
+            }
+            FOLLOW_REMOTE_ENDED => {
+                let queue = (
+                    u32::from_le_bytes(field(body)?),
+                    u16::from_le_bytes(field(body)?),
+                );
+                let request = RequestId(u64::from_le_bytes(field(body)?));
+                Self::FollowRemoteEnded((queue, request))
+            }
             GIVE_BACK => Self::GiveBack(
                 u32::from_le_bytes(field(body)?),
                 OwnerId(u64::from_le_bytes(field(body)?)),
@@ -685,6 +746,9 @@ mod tests {
             Input::Withdraw("units".into(), segment, Ok(())),
             Input::Withdraw("units".into(), segment, Err("a unit is in a region".into())),
             Input::Borrow(20, 2, OwnerId(21)),
+            Input::BorrowFollow(20, 2, OwnerId(22)),
+            Input::FollowRemoteBatch(task, vec![(0, 1), (1, 2)]),
+            Input::FollowRemoteEnded(task),
             Input::GiveBack(2, OwnerId(21)),
             Input::ReleaseBorrows(20, (2, OwnerId(21))),
             Input::BorrowerGone(20),

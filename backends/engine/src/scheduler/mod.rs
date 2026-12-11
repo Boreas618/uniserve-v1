@@ -101,6 +101,21 @@ pub use types::{
     TailState, ceilings,
 };
 
+/// Parameters for a cross-replica (`ToEngine::Follow`) streaming KV follow request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowRequest {
+    /// Remote Storage Server TCP endpoint (`None` for same-host pool).
+    pub endpoint: Option<String>,
+    /// Lender Storage Server session ID.
+    pub session: u32,
+    /// Lender owner ID on `session`.
+    pub owner: OwnerId,
+    /// Total prompt token count (determines full committed blocks to follow).
+    pub prompt_tokens: u32,
+    /// Request trace ID (`0` if untraced).
+    pub trace: u64,
+}
+
 /// What reaches the scheduler's thread, on its one channel (vLLM's engine-core input queue).
 ///
 /// The buffer pool's completions and capacity words are not messages: the thread reads them
@@ -251,6 +266,14 @@ pub enum Message {
     /// Restores opaque [`hlse::Checkpointable`] soft state into this scheduler's `Schedule` and
     /// `Allocator` policies before the first step of a new epoch.
     RestorePolicies(Vec<proto::config::PolicyState>, Sender<()>),
+    /// Begin streaming KV follow for a prefill request running on another replica (`ToEngine::Follow`).
+    Follow(FollowRequest),
+    /// Cancel an in-flight streaming KV follow (`ToEngine::CancelFollow`).
+    CancelFollow {
+        endpoint: Option<String>,
+        session: u32,
+        owner: OwnerId,
+    },
     /// End every request the scheduler holds, aborted, and stop.
     Shutdown,
 }
@@ -1095,6 +1118,12 @@ impl Scheduler {
                 }
                 let _ = reply.send(());
             }
+            Message::Follow(follow) => self.start_cross_replica_follow(follow),
+            Message::CancelFollow {
+                endpoint,
+                session,
+                owner,
+            } => self.cancel_cross_replica_follow(endpoint, session, owner),
             Message::Shutdown => self.shutdown(),
         }
         self.pair.flush(self.executor.as_ref());

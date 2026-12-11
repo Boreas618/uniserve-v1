@@ -102,6 +102,10 @@ message FromEngine {
     // The events one scheduler output produced for one request, in order
     // (`proto::STEP_EVENTS`).
     Events events = 14;
+    // A prefill request's owner has been attached to the Storage Server's
+    // BufferPool (`Completion::Attached`), guaranteeing `(session, owner)` is
+    // live for streaming KV follow without racing `Attach`.
+    FollowReady follow_ready = 15;
   }
 }
 
@@ -244,6 +248,11 @@ message ToEngine {
     // TCP condition bytes, each medium's parts contiguous, sent before the
     // `Submit` whose conditions they are.
     MediaPart condition_part = 4;
+    // Begin streaming KV follow on a decode replica for a prefill request running on
+    // another replica.
+    Follow follow = 5;
+    // Cancel an in-flight streaming KV follow on a decode replica.
+    CancelFollow cancel_follow = 6;
   }
 }
 
@@ -360,6 +369,56 @@ message Accepted {
   // connection's requests: the identity a takeover of its stream names on
   // another connection, and the one its private cache pages are kept under.
   uint64 engine_request = 3;
+  // The Storage Server session and owner that will produce this request's KV blocks,
+  // when the request will hand off to a decode replica (`transfer == true`).
+  optional uint32 session = 4;
+  optional uint64 owner = 5;
+  // The Storage Server TCP endpoint that serves `session`, when cross-host streaming
+  // follow is available. Absent/empty for same-host pools.
+  optional string endpoint = 6;
+}
+
+// A prefill request's owner has been attached to its Storage Server's BufferPool,
+// guaranteeing `(session, owner)` exists before a decode replica opens streaming KV follow.
+message FollowReady {
+  // The connection's request identity (`Accepted.request`).
+  uint64 request = 1;
+  // Lender Storage Server session id.
+  uint32 session = 2;
+  // Lender owner id attached on `session`.
+  uint64 owner = 3;
+  // Lender Storage Server TCP endpoint; absent/empty if same host.
+  optional string endpoint = 4;
+}
+
+// Ask a decode replica to begin streaming KV follow for a prefill running on another replica.
+message Follow {
+  // The daemon's request identity (for logging/tracing).
+  uint64 request = 1;
+  // Target scheduler index on this decode replica.
+  optional uint32 scheduler = 2;
+  // Lender Storage Server TCP endpoint; absent/empty if same host.
+  optional string endpoint = 3;
+  // Lender Storage Server session id.
+  uint32 session = 4;
+  // Lender owner id on `session`.
+  uint64 owner = 5;
+  // Number of prompt tokens the prefill is computing (determines block range to follow).
+  uint32 prompt_tokens = 6;
+  // Request trace id (0 if untraced).
+  uint64 trace = 7;
+}
+
+// Cancel an in-flight streaming KV follow on a decode replica.
+message CancelFollow {
+  // Target scheduler index on this decode replica (absent broadcasts to all schedulers).
+  optional uint32 scheduler = 1;
+  // Lender Storage Server TCP endpoint; absent/empty if same host.
+  optional string endpoint = 2;
+  // Lender Storage Server session id.
+  uint32 session = 3;
+  // Lender owner id on `session`.
+  uint64 owner = 4;
 }
 
 message Request {

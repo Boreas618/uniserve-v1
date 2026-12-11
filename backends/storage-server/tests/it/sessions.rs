@@ -327,6 +327,20 @@ impl Scheduler {
         }
     }
 
+    /// Waits for an unsolicited `Completion::Returned { owner }` notice on this queue pair.
+    pub(crate) fn wait_returned(&mut self, expected: OwnerId) {
+        loop {
+            match self.receive() {
+                (RequestId(0), Completion::Returned { owner }) if owner == expected => return,
+                received => {
+                    if let Some(other) = self.serve(received) {
+                        panic!("expected Returned({expected:?}), got {other:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The next completion on the queue pair, of a request or under number 0.
     fn receive(&mut self) -> (RequestId, Completion) {
         let deadline = Instant::now() + crate::PATIENCE;

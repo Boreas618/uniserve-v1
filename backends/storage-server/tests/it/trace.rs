@@ -115,7 +115,7 @@ fn a_handoff_s_lend_ends_after_the_pool_took_its_import_s_end() {
         let server = serving_configured(Gpus::Visible, move |server| {
             server.watch_pools(Some(recorded));
         });
-        import_on_one_host(&server, false);
+        import_on_one_host(&server);
     }
     let (inputs, _) = files(&node_directory(&trace, crate::server::NODE), "model");
     let mut states = Vec::new();

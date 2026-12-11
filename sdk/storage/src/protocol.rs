@@ -135,35 +135,32 @@
 //! ([`Request::ProgramRecords`]).
 //!
 //! A span's source may lie on another host ([`Region::Remote`]): the
-//! destination host's Transfer Server READs it through NIXL. A span's
-//! destination may lie on another host instead, when its source lies on this
-//! one: this host's Transfer Server WRITEs it through NIXL, as a handoff's
-//! push does. Either way it asks the other host's server, over that server's
-//! TCP endpoint as a [`Role::Peer`], to expose the regions
-//! ([`Request::Expose`]); that server
+//! destination host's Transfer Server READs it through NIXL or Mooncake. It
+//! asks the other host's server, over that server's TCP endpoint as a
+//! [`Role::Peer`], to expose the regions ([`Request::Expose`]); that server
 //! has its own Transfer Server place the ranges in the peer's staging
 //! ([`Event::Register`], [`Request::Registered`]) and responds with the
 //! agent's metadata and each range's place there ([`Response::Exposed`]). The
-//! exposure names the byte ranges the peer's task copies, and whether it
-//! writes them: the server checks each against its region (a read-only
-//! tensor is never written). The peer's operations reach the peer's staging
+//! exposure names the byte ranges the peer's task reads: the server checks
+//! each against its region. The peer's operations reach the peer's staging
 //! alone, never the ranges themselves: bounce buffers in the storage of each
 //! range's end, made and registered once for the peer's connection, which a
-//! READ's ranges are copied into before the response and a WRITE's ranges are
-//! copied out of when the peer ends the exposure. It lasts until the peer's
-//! Transfer Server ends it, once its task ended ([`Request::Unexpose`]), or
-//! its connection closes, or the server revokes it: the source's Transfer
-//! Server then lets its places go ([`Event::Deregister`]), copying a written
-//! exposure's places into its ranges first when the peer asked for it, and
-//! reports so ([`Request::Deregistered`]). A peer's staging is deregistered
-//! when its connection ends ([`Event::PeerEnded`]).
+//! READ's ranges are copied into before the response. It lasts until the
+//! peer's Transfer Server ends it, once its task ended ([`Request::Unexpose`]),
+//! or its connection closes, or the server revokes it: the source's Transfer
+//! Server then lets its places go ([`Event::Deregister`]) and reports so
+//! ([`Request::Deregistered`]). A peer's staging is deregistered when its
+//! connection ends ([`Event::PeerEnded`]).
 //!
 //! **Lend.** A handoff's blocks, which a prefill replica's owner lends
 //! (`runtime::Request::Lend`) and a decode replica's owner imports
 //! (`runtime::Request::Import`). A decode replica on another host has its
 //! Storage Server borrow the lend from the lender's ([`Request::Borrow`]),
-//! learning the blocks and where the lender's ranks hold them, and return it
-//! once the import ended ([`Request::Return`]).
+//! or subscribe to streaming follow of a running lender's committed blocks
+//! under a single borrow ([`Request::Follow`], [`Event::FollowBatch`],
+//! [`Event::FollowEnded`]), learning the blocks and where the lender's ranks
+//! hold them, and return the borrow once the import or follow ended
+//! ([`Request::Return`]).
 //!
 //! A borrow lasts while its connection does. Once that connection closes,
 //! the lender's server does not take the close as the end of the reads its
@@ -262,13 +259,22 @@ use crate::runtime::{Open, Opened};
 /// directly to the importing engine head ([`Event::LocalCopy`], [`Request::LocalCopyDone`]) so
 /// co-resident epochs inside one `hlse engine` host copy KV blocks in-process via `CopyEngine`
 /// without Transfer Server IPC round-trips.
-/// Version 56 is the oldest spoken (N-1 live-upgrade window covering pre-`LocalCopy` v56 and
-/// current v57).
-pub const VERSIONS: service::Versions = service::Versions::new(56, 57);
+/// In version 58 the protocol removes remote write-direction exposures (`Expose::write`,
+/// `Register::write`, `Unexpose::land`, `Deregister::land`) so every cross-host transfer is a
+/// receiver-initiated READ, adds single-borrow cross-host streaming KV follow
+/// ([`Request::Follow`], [`Response::Following`], [`Event::FollowBatch`], [`Event::FollowEnded`]),
+/// and requires importing engine heads to explicitly opt into same-PID [`Event::LocalCopy`]
+/// delegation ([`Request::SetLocalCopy`]) once their event watcher thread is live so plain
+/// `Role::Head` clients without an active event loop route cleanly through the Transfer Server.
+pub const VERSIONS: service::Versions = service::Versions::new(58, 58);
 
 /// First storage protocol version supporting same-PID in-engine local copy delegation
 /// ([`Event::LocalCopy`] / [`Request::LocalCopyDone`]).
 pub const LOCAL_COPY_VERSION: u32 = 57;
+
+/// First storage protocol version requiring explicit head opt-in ([`Request::SetLocalCopy`])
+/// before the server delegates same-PID [`Event::LocalCopy`] spans.
+pub const LOCAL_COPY_OPT_IN_VERSION: u32 = 58;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -616,13 +622,12 @@ pub enum Request {
     /// From another host's Transfer Server ([`Role::Peer`] of `deployment`): expose `ranges`,
     /// byte ranges of retained tensors or host regions' parts of the deployment on this host,
     /// to that Transfer Server's READs over `transport` (this host's NIXL agent, or its Mooncake
-    /// Transfer Engine), and to its WRITEs too when `write`. This host's Transfer Server places
-    /// each range in the staging it keeps for the peer's connection on the range's end (bounce
-    /// buffers of device storage on the range's GPU, or of host storage, registered with the
-    /// agent once), copying each range into its place first unless `write`. Responded with
-    /// [`Response::Exposed`] once they are placed; refused when a range does not lie within its
-    /// region, when a region is not storage of the deployment, when `write` names a read-only
-    /// tensor, when a range holds blocks of a lend whose borrow is being revoked, when no
+    /// Transfer Engine). This host's Transfer Server places each range in the staging it keeps
+    /// for the peer's connection on the range's end (bounce buffers of device storage on the
+    /// range's GPU, or of host storage, registered with the agent once), copying each range into
+    /// its place before responding. Responded with [`Response::Exposed`] once they are placed;
+    /// refused when a range does not lie within its region, when a region is not storage of the
+    /// deployment, when a range holds blocks of a lend whose borrow is being revoked, when no
     /// Transfer Server is connected, when the peer's live exposures and these would exceed the
     /// server's configured `peer_staging_bytes` cap on an end that already holds some, or when it
     /// cannot place them. The peer's operations reach the places alone, never the ranges or
@@ -635,15 +640,12 @@ pub enum Request {
         deployment: String,
         ranges: Vec<Extent>,
         transport: hlse::kv::Transport,
-        write: bool,
     },
-    /// From another host's Transfer Server: the operations of the peer's exposure `exposure`
-    /// ended. A written exposure's places are copied into its ranges first when `land`, and
-    /// the response follows that copy, refused when it failed; this host's Transfer Server
-    /// then lets the places go. An exposure the server does not hold for the caller (it ended
-    /// with its Transfer Server, the caller's previous connection or a revocation) gets its
-    /// response alike, without a copy.
-    Unexpose { exposure: u64, land: bool },
+    /// From another host's Transfer Server: the READ operations of the peer's exposure `exposure`
+    /// ended, so this host's Transfer Server lets its places go. An exposure the server does not
+    /// hold for the caller (it ended with its Transfer Server, the caller's previous connection or
+    /// a revocation) gets its response alike.
+    Unexpose { exposure: u64 },
     /// From the Transfer Server: the ranges of the server's [`Event::Register`] `request` are
     /// placed in the peer's staging, registered with its agent of the event's transport (its
     /// NIXL agent, or its Transfer Engine, whose `metadata` is its segment name): each range's
@@ -835,9 +837,21 @@ pub enum Request {
         session: u32,
         owner: u64,
     },
-    /// From another host's Storage Server: the import of a lend it borrowed ended, and the
-    /// lend with it, whose owner is released. Responded with [`Response::Returned`], also for
-    /// a lend that ended before.
+    /// From another host's Storage Server, which follows a running prefill owner's committed
+    /// blocks (`runtime::Request::Import { follow: true, .. }`): open one streaming borrow on
+    /// `(deployment, session, owner)`. Responded with [`Response::Following`] carrying the
+    /// lender's ranks and currently committed blocks; subsequent committed batches arrive as
+    /// [`Event::FollowBatch`] on the same connection, and lender completion/detachment arrives as
+    /// [`Event::FollowEnded`]. The single borrow lasts until [`Request::Return`] or connection
+    /// close. Refused when the owner does not exist or has already been lent/detached.
+    Follow {
+        deployment: String,
+        session: u32,
+        owner: u64,
+    },
+    /// From another host's Storage Server: the import or streaming follow of `(session, owner)`
+    /// ended, releasing the single borrow (and the lend when it was a lent borrow). Responded with
+    /// [`Response::Returned`], also for a borrow that ended before.
     Return {
         deployment: String,
         session: u32,
@@ -948,6 +962,12 @@ pub enum Request {
         ok: bool,
         fallback: bool,
     },
+    /// From an engine head (version 58): advertise whether this head currently runs an active
+    /// [`Event::LocalCopy`] watcher loop able to execute same-PID device-to-device imports and
+    /// reply with [`Request::LocalCopyDone`]. Plain heads without a live watcher default to
+    /// `false` so their imports route through the Transfer Server without hanging. Responded with
+    /// [`Response::LocalCopyNoted`].
+    SetLocalCopy { enabled: bool },
 }
 
 /// The pages one tier of a node holds, as a node reports them to the cluster directory
@@ -1156,6 +1176,11 @@ pub enum Response {
     Borrowed {
         lent: Lent,
     },
+    /// What a [`Request::Follow`] opened: the lender's rank layout and any blocks already
+    /// committed at subscription time.
+    Following {
+        lent: Lent,
+    },
     /// A [`Request::Return`] was taken.
     Returned,
     /// The KV program a [`Request::Program`] set runs, started as `start`;
@@ -1303,13 +1328,12 @@ pub enum Event {
     /// To the Transfer Server: place `ranges`, each a byte range of an allocation given
     /// before, in the staging of the peer connection `peer` on the range's end, registered
     /// with its agent of `transport`, for the exposure `request` alone, copying each range
-    /// into its place unless `write`, and report with [`Request::Registered`].
+    /// into its place before reporting with [`Request::Registered`].
     Register {
         request: u64,
         peer: u64,
         ranges: Vec<Exposed>,
         transport: hlse::kv::Transport,
-        write: bool,
     },
     /// To the Transfer Server: create device storage of at least `bytes` on
     /// GPU `gpu`, retainable through a POSIX descriptor, and send its descriptor with
@@ -1333,10 +1357,9 @@ pub enum Event {
         gpu: [u8; 16],
         storages: Vec<(u64, u64)>,
     },
-    /// To the Transfer Server: the exposure `request` ended or is revoked: copy its places into
-    /// its ranges when `land`, then let them and what it held go, and report with
-    /// [`Request::Deregistered`].
-    Deregister { request: u64, land: bool },
+    /// To the Transfer Server: the exposure `request` ended or is revoked: let its places and
+    /// what it held go, and report with [`Request::Deregistered`].
+    Deregister { request: u64 },
     /// To the Transfer Server: the connection of the peer `peer` ended, and with it every
     /// exposure it held: its staging is deregistered and released once no exposure holds it.
     PeerEnded { peer: u64 },
@@ -1385,6 +1408,21 @@ pub enum Event {
     /// buffer-pool import task `number` directly through the host's in-process `CopyEngine`
     /// without Transfer Server IPC round-trips, and reply with [`Request::LocalCopyDone`].
     LocalCopy { number: u64, spans: Vec<Span> },
+    /// To a borrowing peer Storage Server (version 58): newly committed blocks of a followed
+    /// running owner (`Request::Follow`), already retained under the peer's single borrow.
+    FollowBatch {
+        deployment: String,
+        session: u32,
+        owner: u64,
+        pages: Vec<(u8, u32, Vec<NamedPage>)>,
+    },
+    /// To a borrowing peer Storage Server (version 58): the followed running owner finished
+    /// (`Lend`) or detached; no further [`Event::FollowBatch`] will follow for it.
+    FollowEnded {
+        deployment: String,
+        session: u32,
+        owner: u64,
+    },
 }
 
 /// A message from a client.

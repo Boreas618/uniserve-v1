@@ -539,8 +539,82 @@ impl EpochLoop {
             request: id,
             scheduler: u32::try_from(scheduler).unwrap_or(u32::MAX),
             engine_request: engine.0,
+            session: None,
+            owner: None,
+            endpoint: None,
         };
         self.send(front, from_engine::Kind::Accepted(accepted), None);
+    }
+
+    /// Notifies the daemon that prefill request `request` has attached its owner in the Storage
+    /// Server's BufferPool (`Completion::Attached`), so streaming KV follow can start without
+    /// racing `Attach`.
+    pub(in crate::process) fn follow_ready(
+        &mut self,
+        request: RequestId,
+        session: u32,
+        owner: storage::runtime::OwnerId,
+    ) {
+        let Some(stream) = self.requests.streams.get(&request) else {
+            return;
+        };
+        let (front, local) = (stream.front(), stream.local());
+        let endpoint = self
+            .engine
+            .as_ref()
+            .and_then(|engine_state| engine_state.schedulers.storage_endpoint.clone());
+        self.send(
+            front,
+            from_engine::Kind::FollowReady(wire::FollowReady {
+                request: local.0,
+                session,
+                owner: owner.0,
+                endpoint,
+            }),
+            None,
+        );
+    }
+
+    /// Routes a daemon `ToEngine::Follow` streaming KV follow request to the target scheduler.
+    pub(in crate::process) fn follow_request(&mut self, follow: wire::Follow) {
+        let loads = self.loads();
+        if loads.is_empty() {
+            return;
+        }
+        let scheduler = candidate(follow.scheduler, &loads);
+        if let Some(inbox) = self.inbox_of(scheduler) {
+            let _ = inbox.send(Message::Follow(crate::scheduler::FollowRequest {
+                endpoint: follow.endpoint.filter(|ep| !ep.is_empty()),
+                session: follow.session,
+                owner: storage::runtime::OwnerId(follow.owner),
+                prompt_tokens: follow.prompt_tokens,
+                trace: follow.trace,
+            }));
+        }
+    }
+
+    /// Routes a daemon `ToEngine::CancelFollow` cancellation to the target scheduler (or all
+    /// schedulers when no scheduler index is specified).
+    pub(in crate::process) fn cancel_follow_request(&mut self, cancel: wire::CancelFollow) {
+        let endpoint = cancel.endpoint.filter(|ep| !ep.is_empty());
+        let owner = storage::runtime::OwnerId(cancel.owner);
+        if let Some(named) = cancel.scheduler {
+            if let Some(inbox) = self.inbox_of(named as usize) {
+                let _ = inbox.send(Message::CancelFollow {
+                    endpoint,
+                    session: cancel.session,
+                    owner,
+                });
+            }
+        } else if let Some(engine) = self.engine.as_ref() {
+            for thread in &engine.schedulers.threads {
+                let _ = thread.inbox.send(Message::CancelFollow {
+                    endpoint: endpoint.clone(),
+                    session: cancel.session,
+                    owner,
+                });
+            }
+        }
     }
 
     /// The requests in flight on each scheduler of this process, by its index; empty when it
@@ -1140,6 +1214,7 @@ mod tests {
                 max_running_requests: config.max_running_requests.get(),
                 served: Arc::new(crate::batch::Generations::new(1, 1)),
                 numerics: crate::scheduler::tests::numerics(),
+                storage_endpoint: None,
             },
             execution: crate::process::topology::start::ExecutionPlane {
                 workers: Vec::new(),

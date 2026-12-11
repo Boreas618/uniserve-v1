@@ -62,6 +62,8 @@ pub(crate) struct SchedulerPlane {
     /// to (`Message::Numerics`): another generation's from its commit on. A peer, which runs no
     /// scheduler, holds its own computation of them.
     pub(crate) numerics: Numerics,
+    /// Storage Server TCP endpoint serving this epoch for cross-host streaming follow, if any.
+    pub(crate) storage_endpoint: Option<String>,
 }
 
 impl SchedulerPlane {
