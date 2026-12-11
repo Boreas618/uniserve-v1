@@ -298,25 +298,7 @@ pub(super) fn collect_replies_fail_fast<T>(
             let received = oper
                 .recv(&responses[idx].1)
                 .map_err(|_| Error::State("the peer link ended before it responded"))?;
-            let reply = match received {
-                Ok(crate::executor::messages::MainProcessResponse::Operated { reply }) => reply,
-                Ok(other) => {
-                    return Err(Error::transport(format!(
-                        "rank {rank}'s engine process responded to an operation with {:?}",
-                        other.kind()
-                    )));
-                }
-                Err(error) if error.fatal => {
-                    return Err(Error::Fatal(format!(
-                        "rank {rank}'s engine process suffered a fatal operation fault: {error}"
-                    )));
-                }
-                Err(error) => {
-                    return Err(Error::transport(format!(
-                        "rank {rank}'s engine process failed the operation: {error}"
-                    )));
-                }
-            };
+            let reply = crate::executor::peers::decode_operated(rank, received)?;
             let value = extract(reply).map_err(|other| {
                 Error::Invalid(format!(
                     "rank {rank}'s engine process responded to an operation with unexpected reply \
