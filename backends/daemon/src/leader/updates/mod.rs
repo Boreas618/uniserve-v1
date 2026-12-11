@@ -1702,15 +1702,9 @@ impl Leader {
 }
 
 impl Leader {
-    /// Snapshots real captured serving batches from [`Self::replay_buffer`] for `Sanitizer`
-    /// verification. When `wait_if_empty` is true (generation update on a real GPU deployment),
-    /// waits up to `engine.sanitizer.timeout` for real traffic rather than synthesizing a
-    /// fallback batch.
-    async fn snapshot_replay_batches(
-        &self,
-        engine: &EngineConfig,
-        wait_if_empty: bool,
-    ) -> Result<Vec<u8>, UpdateError> {
+    /// Builds the [`proto::replay::ReplayFilter`] for `engine`, leaving `max_row_tokens` unset
+    /// when `engine.model.max_model_len == 0` (checkpoint default).
+    fn replay_filter(engine: &EngineConfig) -> proto::replay::ReplayFilter {
         // `engine.model.max_model_len == 0` means the deployment omitted `max_model_len` in favor
         // of the checkpoint default (`proto::config::ModelConfig::max_model_len`). Do not turn `0`
         // into `Some(MAX_FOLLOWUP_TOKENS)` (4 tokens), which would filter out every real request;
@@ -1720,12 +1714,42 @@ impl Leader {
             (engine.model.max_model_len as usize)
                 .saturating_add(crate::leader::replay_buffer::MAX_FOLLOWUP_TOKENS)
         });
-        let filter = proto::replay::ReplayFilter {
+        proto::replay::ReplayFilter {
             max_total_tokens: engine.sanitizer.replay_tokens.get(),
             max_row_tokens,
             max_batches: 4,
             exclude_multimodal: true,
-        };
+        }
+    }
+
+    /// Non-flushing snapshot for steady-state background `GoldenRef` pre-publishing: returns
+    /// encoded batches only once a committed full calibration batch (`>= 4` rows for `B/2 + B/2`
+    /// self-calibration) exists in [`Self::replay_buffer`], without prematurely flushing staged
+    /// coalescing rows.
+    fn snapshot_calibrated_replay_batches(
+        &self,
+        engine: &EngineConfig,
+    ) -> Result<Vec<u8>, UpdateError> {
+        let filter = Self::replay_filter(engine);
+        let batches = self.replay_buffer().snapshot_calibrated(&filter);
+        if batches.is_empty() {
+            return Ok(Vec::new());
+        }
+        service::msgpack::encode(&batches).map_err(|error| {
+            UpdateError::Failed(anyhow::anyhow!("encoding ReplayBuffer batches: {error}"))
+        })
+    }
+
+    /// Snapshots real captured serving batches from [`Self::replay_buffer`] for `Sanitizer`
+    /// verification. When `wait_if_empty` is true (generation update on a real GPU deployment),
+    /// waits up to `engine.sanitizer.timeout` for real traffic rather than synthesizing a
+    /// fallback batch.
+    async fn snapshot_replay_batches(
+        &self,
+        engine: &EngineConfig,
+        wait_if_empty: bool,
+    ) -> Result<Vec<u8>, UpdateError> {
+        let filter = Self::replay_filter(engine);
         let buffer = Arc::clone(self.replay_buffer());
         let mut batches = buffer.snapshot(&filter);
         if batches.is_empty() && wait_if_empty {
@@ -1883,8 +1907,7 @@ impl Leader {
                         if !sanitizer_uses_replay(&engine) {
                             continue;
                         }
-                        let Ok(replay_batches) =
-                            leader.snapshot_replay_batches(&engine, false).await
+                        let Ok(replay_batches) = leader.snapshot_calibrated_replay_batches(&engine)
                         else {
                             continue;
                         };
