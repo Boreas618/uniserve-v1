@@ -698,10 +698,15 @@ fn offline_diagnostic_step_sequence_completes_with_asymmetric_ranks_and_aborts_o
     assert!(err_outcomes.iter().all(Result::is_err));
 }
 
+/// A sanitizer step is launched by the serving worker of every GPU it shares with a live serving
+/// route, in that worker's job order, whatever the topology: the GPUs of a multi-rank sanitizer
+/// that overlap a serving group, and the one GPU of a single-rank replica. Only a GPU no serving
+/// route uses launches on the sanitizer's own thread.
 #[test]
-fn step_sync_dispatch_step_partial_overlap_and_single_gpu_direct_bypass() {
+fn step_sync_dispatch_step_orders_every_shared_gpu_through_its_serving_worker() {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
     use platform::DeviceId;
     use platform::driver_gate::GroupMode;
@@ -886,8 +891,110 @@ fn step_sync_dispatch_step_partial_overlap_and_single_gpu_direct_bypass() {
         "idle non-overlapping GPU must take SlotWaitOutcome::RunDirect on its sanitizer thread"
     );
 
-    // Overlap <= 1 GPU (after clearing serving route): bypasses SanitizerSlot and executes direct.
+    // A single-rank replica on one GPU of its own (as each replica of a data-parallel or
+    // prefill/decode deployment is): its sanitizer's step shares that one GPU with the replica's
+    // serving worker, and takes its place in the worker's job order.
+    let replica_group = GroupId(2);
+    let replica_wm = Watermark::new(replica_group, 1, Vec::new());
+    let replica_worker = spawn_worker(replica_group, Arc::clone(&replica_wm), 0, DeviceId(20));
+    let replica_route = Arc::new(
+        Route::new(
+            vec![replica_wm],
+            vec![Arc::clone(&replica_worker)],
+            Vec::new(),
+        )
+        .unwrap(),
+    );
+    let replica_key = ("dep".to_owned(), 1_u64, 2_u64);
+    active_epochs.register(
+        replica_key.clone(),
+        PrefixCompatibility::of(&testkit::serving::launch().engine_config),
+    );
+    active_epochs.publish_route(
+        &replica_key,
+        &replica_route,
+        true,
+        BTreeMap::from([(DeviceId(20), replica_group)]),
+        BTreeSet::new(),
+    );
+
+    // What the worker performs, in order. An earlier job holds the worker until it is released.
+    let (performed_tx, performed_rx) = mpsc::channel::<&'static str>();
+    let (earlier_began_tx, earlier_began_rx) = mpsc::channel::<()>();
+    let (release_earlier_tx, release_earlier_rx) = mpsc::channel::<()>();
+    let single_sync = StepSync::new(1, Arc::clone(&cancel));
+    let launched_on_rank_thread = Arc::new(AtomicUsize::new(0));
+
+    std::thread::scope(|scope| {
+        let earlier_worker = Arc::clone(&replica_worker);
+        let earlier_performed = performed_tx.clone();
+        let earlier = scope.spawn(move || {
+            earlier_worker.call("an earlier serving job", move |_| {
+                earlier_began_tx.send(()).unwrap();
+                release_earlier_rx.recv().unwrap();
+                earlier_performed.send("earlier job").unwrap();
+                Ok(())
+            })
+        });
+        earlier_began_rx.recv().unwrap();
+
+        let step_ctx = ctx.clone();
+        let step_peers = Arc::clone(&peers);
+        let step_performed = performed_tx.clone();
+        let on_rank_thread = Arc::clone(&launched_on_rank_thread);
+        let step = scope.spawn(move || {
+            let _entered = step_ctx.enter();
+            let rank_thread = std::thread::current().id();
+            single_sync.dispatch_step(
+                DeviceId(20),
+                None,
+                GroupMode::GraphSubmit,
+                &step_peers,
+                move || {
+                    if std::thread::current().id() == rank_thread {
+                        on_rank_thread.fetch_add(1, Ordering::AcqRel);
+                    }
+                    step_performed.send("sanitizer step").unwrap();
+                    Ok(())
+                },
+            )
+        });
+
+        // The step waits its turn behind the job the worker performs.
+        assert!(
+            performed_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "the sanitizer step launched while an earlier job of the serving worker ran"
+        );
+        release_earlier_tx.send(()).unwrap();
+        earlier.join().unwrap().expect("the earlier job completes");
+        step.join()
+            .unwrap()
+            .expect("a single-GPU replica's step completes through its serving worker");
+
+        let later_performed = performed_tx.clone();
+        replica_worker
+            .call("a later serving job", move |_| {
+                later_performed.send("later job").unwrap();
+                Ok(())
+            })
+            .expect("the worker serves on after the step");
+    });
+    let order: Vec<&str> = performed_rx.try_iter().collect();
+    assert_eq!(order, ["earlier job", "sanitizer step", "later job"]);
+    assert_eq!(
+        launched_on_rank_thread.load(Ordering::Acquire),
+        0,
+        "a step that shares its one GPU with serving must launch on the serving worker's thread"
+    );
+
+    // No serving route on the sanitizer's GPUs (after the routes closed): nothing to order the
+    // step against, so every rank launches on its own thread.
+    let closed_replica = active_epochs.clear_route(&replica_key).unwrap();
+    slots.note_serving_route_closed(closed_replica);
     let closed_id = active_epochs.clear_route(&epoch_key).unwrap();
+
     slots.note_serving_route_closed(closed_id);
     let direct_only = Arc::new(AtomicUsize::new(0));
     let sync2 = StepSync::new(2, Arc::clone(&cancel));

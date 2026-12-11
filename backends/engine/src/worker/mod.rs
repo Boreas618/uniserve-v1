@@ -793,7 +793,7 @@ pub(crate) enum Job {
     /// graphs are released, and after a trial the generation it replaced serves again.
     Rollback(u64),
     /// Hardware-ordered sanitizer replay slot inserted between serving batches when a colocated
-    /// in-process sanitizer shares `>= 2` GPUs with live serving epochs.
+    /// in-process sanitizer shares a GPU with live serving epochs.
     SanitizerSlot(SanitizerSlotTicket),
     /// Call `operation` with the runners between two jobs; when `quiesce` is set, only once the
     /// device has passed everything they issued.
