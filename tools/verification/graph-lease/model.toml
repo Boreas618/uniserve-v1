@@ -3,7 +3,7 @@ live_properties = ["RetiredReleased"]
 
 [tlc.live_properties_by_config]
 MC_GraphLease = ["RetiredReleased"]
-MC_Capture = ["RenewEventually", "DrainedEventually"]
+MC_CaptureLive = ["RenewEventually", "DrainedEventually"]
 
 [proof]
 modules = ["GraphLeaseProof"]
@@ -28,6 +28,7 @@ hazards = [
   { module = "MC_Lifecycle", hazards = "UnexaminedLeakedAtCommit", expected = "UnexaminedEvictedOnCommit", only = "UnexaminedEvictedOnCommit" },
   { module = "MC_Lifecycle", hazards = "UnexaminedUsedAsTrial", expected = "UnexaminedNeverServedAsTrial", only = "UnexaminedNeverServedAsTrial" },
   { module = "MC_Capture", hazards = "StaleBackgroundInstall", expected = "NoStaleInstallAfterCancel", only = "NoStaleInstallAfterCancel" },
+  { module = "MC_Capture", hazards = "StaleColdStash", expected = "NoStaleColdStash", only = "NoStaleColdStash" },
   { module = "MC_Capture", hazards = "DrainBeforeWorkDropped", expected = "NoUnmapWhileCaptureHoldsLease", only = "NoUnmapWhileCaptureHoldsLease" },
   { module = "MC_Capture", hazards = "ColdCaptureBlocksRenew", expected = "RenewPreemptsColdCapture", only = "RenewPreemptsColdCapture" },
   { module = "MC_Gate", hazards = "GateMutualExclusionBroken", expected = "GateMutualExclusion", only = "GateMutualExclusion" },
@@ -39,14 +40,14 @@ hazards = [
 witnesses = [
   { module = "MC_GraphLease", names = ["NoRetiringWhileLeased", "NoDropBeforeLastReplay", "NoRemapAfterGraph", "NoRetargetWitness"] },
   { module = "MC_Lifecycle", names = ["NoUnexaminedCommitWitness", "NoUnexaminedTrialWitness"] },
-  { module = "MC_Capture", names = ["NoDrainedWitness", "NoRenewWitness"] },
+  { module = "MC_Capture", names = ["NoDrainedWitness", "NoColdStashWitness", "NoRenewWitness"] },
   { module = "MC_Gate", names = ["NoValidNestingWitness", "NoGroupHoldWitness", "NoWaitDeferWitness"] },
 ]
 
 [suite.parts.liveness]
 parallel = false
 live = true
-configs = ["MC_GraphLease", "MC_Capture"]
+configs = ["MC_GraphLease", "MC_CaptureLive"]
 
 [suite.parts.verus]
 checks = [{ kind = "verus", label = "verus" }]

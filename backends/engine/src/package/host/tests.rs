@@ -1429,3 +1429,74 @@ fn cached_reopen_isolates_open_time_kernel_sources_from_stale_gen0_scope() {
     drop(guard);
     kernels_handles.end_call();
 }
+
+/// Typed Wasm host-import errors carrying CUDA OOM or storage quota pressure must survive the
+/// string-typed Wasm ABI boundary via [`super::HostOpsFaultScope`] and classify as transient
+/// memory pressure in [`crate::error::Error::is_transient_memory_pressure`], while non-OOM errors
+/// and recovered calls never pollute outer or subsequent scopes.
+#[test]
+fn host_ops_fault_scope_preserves_typed_transient_oom_across_wasm_boundary() {
+    // 1. Nested `ops::Error::Launch` carrying CUDA OOM is preserved verbatim through `record_ops_error`.
+    {
+        let mut scope = super::capture_ops_fault();
+        let msg = super::record_ops_error(ops::Error::Launch {
+            operator: std::borrow::Cow::Borrowed("attention"),
+            key: "flashinfer/prefill".into(),
+            source: Box::new(ops::Error::Platform(platform::Error::Driver {
+                call: "cuMemCreate",
+                code: 2,
+                name: "CUDA_ERROR_OUT_OF_MEMORY",
+                message: "out of memory",
+            })),
+        });
+        assert!(msg.contains("CUDA_ERROR_OUT_OF_MEMORY"));
+        let captured = scope
+            .take()
+            .expect("typed transient OOM must be captured across Wasm boundary");
+        let engine_err = crate::error::Error::Weights(weights::Error::Ops(captured));
+        assert!(engine_err.is_transient_memory_pressure());
+    }
+
+    // 2. Non-transient errors (even if their text mentions "out of memory") are NEVER captured.
+    {
+        let mut scope = super::capture_ops_fault();
+        let _ = super::record_ops_error(ops::Error::Unsupported {
+            operation: "attention",
+            reason: "synthetic out of memory text".into(),
+        });
+        assert!(scope.take().is_none());
+    }
+
+    // 3. `tensor::Error::Backend(ops::Error::Platform(Quota))` and nested scopes isolate cleanly.
+    {
+        let mut outer = super::capture_ops_fault();
+        {
+            let mut inner = super::capture_ops_fault();
+            let _ = super::record_tensor_error_ctx(
+                "copy to device",
+                tensor::Error::Backend(Box::new(ops::Error::Platform(platform::Error::Quota(
+                    "device quota".into(),
+                )))),
+            );
+            let captured = inner
+                .take()
+                .expect("typed quota error inside tensor::Error must be captured");
+            assert!(
+                crate::error::Error::Weights(weights::Error::Ops(captured))
+                    .is_transient_memory_pressure()
+            );
+        }
+        assert!(
+            outer.take().is_none(),
+            "dropping inner scope must restore outer scope untouched"
+        );
+    }
+
+    // 4. Outside any scope, recording a transient error is a clean no-op and never leaks into the
+    //    next scope.
+    let _ = super::record_ops_error(ops::Error::Platform(platform::Error::Quota(
+        "unscoped quota".into(),
+    )));
+    let mut fresh = super::capture_ops_fault();
+    assert!(fresh.take().is_none());
+}

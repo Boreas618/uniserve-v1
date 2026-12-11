@@ -335,11 +335,14 @@ impl GraphNode {
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
         let mut kind = 0;
-        driver.check(
-            // SAFETY: the node belongs to a graph that is live.
-            unsafe { (driver.graph_node_get_type)(self.raw, &mut kind) },
-            "cuGraphNodeGetType",
-        )?;
+        {
+            let _gate = enter_graph_driver_op("cuGraphNodeGetType");
+            driver.check(
+                // SAFETY: the node belongs to a graph that is live.
+                unsafe { (driver.graph_node_get_type)(self.raw, &mut kind) },
+                "cuGraphNodeGetType",
+            )?;
+        }
         Ok(match kind {
             sys::CU_GRAPH_NODE_TYPE_KERNEL => GraphNodeKind::Kernel,
             sys::CU_GRAPH_NODE_TYPE_MEMCPY => GraphNodeKind::Memcpy,
@@ -548,6 +551,7 @@ impl Capture {
                         .stream_end_capture(self.stream.handle(), &mut raw)
                 };
                 if status == sys::CUDA_SUCCESS && !raw.is_null() {
+                    let _gate = enter_graph_driver_op("cuGraphDestroy");
                     // SAFETY: `cuStreamEndCapture` transferred ownership of `raw` to us on unwind.
                     let _ = unsafe { self.driver.graph_destroy(raw) };
                 }
@@ -633,6 +637,7 @@ impl Drop for Capture {
                 if raw == self.core.raw {
                     self.core.owned.store(true, Ordering::Release);
                 } else {
+                    let _gate = enter_graph_driver_op("cuGraphDestroy");
                     // SAFETY: `raw` is a newly returned owned graph handle distinct from `self.core`.
                     let _ = unsafe { driver.graph_destroy(raw) };
                 }
