@@ -132,11 +132,11 @@ impl Scheduler {
                 Some(self.record(*id, entry, emitted))
             })
             .collect();
-        closed.batch = Some(Computed::computed(
-            usize::from(batch.group.0),
+        closed.batch = Some(Computed {
+            group: u32::from(batch.group.0),
             work,
-            prefill,
-        ));
+        });
+        closed.prefill_tokens = prefill;
         probing.close(closed);
     }
 

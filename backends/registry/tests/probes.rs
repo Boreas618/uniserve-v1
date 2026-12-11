@@ -132,10 +132,70 @@ mod step_probes {
             tokens,
         };
         let mut run = Closed::new(Function::new("Runner::run", false), 0, 5_000_000, 3);
-        run.batch = Some(Batch::computed(0, vec![work(1, 1), work(2, 512)], 512));
+        run.batch = Some(Batch {
+            group: 0,
+            work: vec![work(1, 1), work(2, 512)],
+        });
+        run.prefill_tokens = 512;
         probes.close(run).expect("closes");
 
         assert_eq!(probes.take(), [histogram("iteration_tokens_total", 513.0)]);
+    }
+
+    #[test]
+    fn a_probe_reads_core_batch_and_separate_prefill_tokens_field() {
+        struct BatchInspector {
+            seen: Option<(Batch, u32)>,
+        }
+
+        impl Probe for BatchInspector {
+            fn enabled(&self, function: &Function) -> bool {
+                function.is("Runner::run")
+            }
+
+            fn on_close(&mut self, span: &hlse::probe::Span) {
+                self.seen = Some((span.batch(), span.prefill_tokens()));
+            }
+        }
+
+        let expected = Batch {
+            group: 2,
+            work: vec![
+                Work {
+                    request: RequestId(11),
+                    tokens: 3,
+                },
+                Work {
+                    request: RequestId(29),
+                    tokens: 512,
+                },
+            ],
+        };
+        let mut run = Closed::new(Function::new("Runner::run", false), 0, 5_000_000, 7);
+        run.batch = Some(expected.clone());
+        run.prefill_tokens = 512;
+
+        let mut inspector = BatchInspector { seen: None };
+        let _ = close_probe(&mut inspector, run).expect("probe closes");
+        let (batch, prefill) = inspector.seen.expect("probe observed batch");
+        assert_eq!(batch, expected);
+        assert_eq!(batch.tokens(), 515);
+        assert_eq!(prefill, 512);
+
+        // When prefill_tokens is unset on Closed, Span::prefill_tokens reports 0.
+        let mut decode_only = Closed::new(Function::new("Runner::run", false), 0, 1_000_000, 8);
+        decode_only.batch = Some(Batch {
+            group: 0,
+            work: vec![Work {
+                request: RequestId(11),
+                tokens: 1,
+            }],
+        });
+        let mut inspector = BatchInspector { seen: None };
+        let _ = close_probe(&mut inspector, decode_only).expect("probe closes");
+        let (batch, prefill) = inspector.seen.expect("probe observed decode batch");
+        assert_eq!(batch.tokens(), 1);
+        assert_eq!(prefill, 0);
     }
 }
 

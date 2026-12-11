@@ -230,6 +230,7 @@ pub struct Closed {
     pub request: Option<u64>,
     pub queue: Option<hlse::schedule::Queue>,
     pub batch: Option<hlse::probe::Batch>,
+    pub prefill_tokens: u32,
     pub records: Vec<Record>,
     pub tokens: Vec<u32>,
     pub candidates: Vec<Vec<u32>>,
@@ -248,6 +249,7 @@ impl Closed {
             request: None,
             queue: None,
             batch: None,
+            prefill_tokens: 0,
             records: Vec::new(),
             tokens: Vec::new(),
             candidates: Vec::new(),
@@ -411,6 +413,7 @@ impl Metrics for Observer {
                 .as_ref()
                 .and_then(|b| hlse::abi::encode(b).ok())
                 .unwrap_or_default(),
+            Some(SpanField::PrefillTokens) => closed.prefill_tokens.to_le_bytes().to_vec(),
             Some(SpanField::Candidates) => {
                 hlse::abi::encode(&closed.candidates).unwrap_or_default()
             }
