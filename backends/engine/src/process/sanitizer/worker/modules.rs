@@ -10,7 +10,7 @@ use platform::DeviceId;
 
 use crate::process::topology::ranks::{Backing, LoadedRank, Meeting, ModelRunner, load_ranks};
 
-use super::ipc::Failure;
+use super::Failure;
 use super::memory::settle_sanitizer_devices;
 
 /// Probes on pure CPU (`MetaWeights`) whether opening any local rank's weights launches GPU
@@ -91,15 +91,14 @@ pub(super) fn load_golden_modules(
         if prepared.needs_load() {
             gpu_loads += keys.len();
         }
-        let modules = compiler
-            .finish_load(prepared)
+        let modules = finish_load_measured(compiler, device, prepared)
             .with_context(|| format!("loading sanitizer golden modules on {device}"))?;
         rank.kernels =
             Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
     }
 
     if gpu_loads > 0 {
-        settle_sanitizer_devices(&devices);
+        settle_sanitizer_devices(&devices)?;
     }
 
     tracing::info!(
@@ -120,9 +119,9 @@ pub(super) fn preload_open_key_modules(
     launch: &proto::config::EngineArgs,
     devices: &[DeviceId],
     open_keys: Option<BTreeSet<builder::Key>>,
-) {
+) -> Result<()> {
     if devices.is_empty() {
-        return;
+        return Ok(());
     }
     let began = Instant::now();
     let mut module_keys = open_keys.unwrap_or_default();
@@ -143,14 +142,14 @@ pub(super) fn preload_open_key_modules(
         }
     }
     if module_keys.is_empty() {
-        return;
+        return Ok(());
     }
     if let Err(error) = compiler.prepare_load(devices[0], &module_keys, None) {
         tracing::info!(
             %error,
             "sanitizer open-key host staging fell back to rank-local loading"
         );
-        return;
+        return Ok(());
     }
 
     let mut loaded_count = 0_usize;
@@ -162,12 +161,12 @@ pub(super) fn preload_open_key_modules(
         if !prepared.needs_load() {
             continue;
         }
-        match compiler.finish_load(prepared) {
+        match finish_load_measured(compiler, device, prepared) {
             Ok(images) => loaded_count += images.len(),
             Err(error) => {
                 if error
                     .downcast_ref::<platform::Error>()
-                    .is_some_and(platform::Error::is_out_of_memory)
+                    .is_some_and(|e| e.is_out_of_memory() || e.is_quota())
                 {
                     hit_oom = true;
                 }
@@ -183,7 +182,7 @@ pub(super) fn preload_open_key_modules(
     }
 
     if loaded_count > 0 {
-        settle_sanitizer_devices(devices);
+        settle_sanitizer_devices(devices)?;
     }
 
     tracing::info!(
@@ -194,6 +193,31 @@ pub(super) fn preload_open_key_modules(
         elapsed_ms = began.elapsed().as_millis() as u64,
         "sanitizer pre-loaded open-key golden modules"
     );
+    Ok(())
+}
+
+/// Loads staged modules onto `device` inside an exclusive `StorageTag::Sanitizer`
+/// [`platform::private::MeasuredWindow`] whenever new driver modules are loaded, directly
+/// attributing module-load driver memory growth into the active isolated `PrivateScope`.
+fn finish_load_measured(
+    compiler: &crate::modules::kernels::Compiler,
+    device: DeviceId,
+    prepared: crate::modules::kernels::PreparedModules,
+) -> Result<Vec<(builder::Key, Arc<ops::Image>)>> {
+    if !prepared.needs_load() {
+        return compiler.finish_load(prepared);
+    }
+    let window = platform::private::MeasuredWindow::enter(
+        device,
+        platform::private::StorageTag::Sanitizer,
+        0,
+    )
+    .with_context(|| format!("entering sanitizer measurement window on {device}"))?;
+    let loaded = compiler.finish_load(prepared)?;
+    window
+        .settle_observed()
+        .with_context(|| format!("settling sanitizer module load bytes on {device}"))?;
+    Ok(loaded)
 }
 
 pub(super) fn compile_and_load(
@@ -207,7 +231,22 @@ pub(super) fn compile_and_load(
     let prepared = compiler
         .prepare_load(device, missing, None)
         .map_err(|error| Failure::clean(format!("compiling candidate kernels: {error:#}")))?;
-    compiler
+    if !prepared.needs_load() {
+        return compiler
+            .finish_load(prepared)
+            .map_err(|error| Failure::poisoned(format!("loading candidate kernels: {error:#}")));
+    }
+    let window = platform::private::MeasuredWindow::enter(
+        device,
+        platform::private::StorageTag::Sanitizer,
+        0,
+    )
+    .map_err(|error| Failure::clean(format!("entering sanitizer measurement window: {error:#}")))?;
+    let loaded = compiler
         .finish_load(prepared)
-        .map_err(|error| Failure::poisoned(format!("loading candidate kernels: {error:#}")))
+        .map_err(|error| Failure::poisoned(format!("loading candidate kernels: {error:#}")))?;
+    window.settle_observed().map_err(|error| {
+        Failure::clean(format!("settling sanitizer module load bytes: {error:#}"))
+    })?;
+    Ok(loaded)
 }

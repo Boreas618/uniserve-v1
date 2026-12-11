@@ -18,6 +18,7 @@
 //!   deferred releases before each NVML reading so every driver delta is measured directly rather
 //!   than estimated.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
@@ -176,33 +177,42 @@ struct RegionState {
     pending_unmaps: Vec<PrivateSegment>,
 }
 
-/// Process-wide per-device state for private VMM allocations and exclusive measurement windows.
-struct DeviceEntry {
-    /// Number of active [`MeasuredWindow`]s on this device (0 or 1 under `window_lock`).
-    active_windows: AtomicUsize,
-    /// Exact physical bytes mapped via `PrivateRegion` and `PrivateReservation(Counted)` that
-    /// NVML attributes to this process and `created_bytes` does not count.
-    nvml_counted_bytes: AtomicU64,
-    /// Last exact settled `StorageTag::Process` total on this device (updated inside
-    /// `MeasuredWindow` settlement so worker, capture, and retarget threads share one
-    /// authoritative figure).
-    process_bytes: AtomicU64,
-    /// Single short-lived leaf lock protecting per-device reservation bytes, sequence counter,
+/// Scope-local budget and private VMM segment pool for one device.
+///
+/// The process default scope lives in [`DeviceEntry::default_scope`] (owning live serving's
+/// [`StorageTag::Private`] budget). An isolated [`PrivateScope`] allocates its own `ScopeEntry`
+/// per touched device so colocated in-process sanitizer runs book exclusively under
+/// [`StorageTag::Sanitizer`] without ever colliding with or charging live serving's quota, while
+/// still sharing device-wide physical NVML counters (`nvml_counted_bytes`,
+/// `isolated_driver_bytes`) and the exclusive device window lock on [`DeviceEntry`].
+struct ScopeEntry {
+    device: DeviceId,
+    isolated: bool,
+    /// Delta-measured driver bytes attributed to this isolated scope on `device` (unused for the
+    /// default process scope, whose serving total lives in [`DeviceEntry::process_bytes`]).
+    driver_bytes: AtomicU64,
+    /// Single short-lived leaf lock protecting per-scope reservation bytes, sequence counter,
     /// and registered backend handle (never held across `StorageAccounting` RPCs).
     accounting: Mutex<AccountingState>,
     /// Leaf lock protecting the segment free lists (never held across CUDA calls or RPCs).
     region: Mutex<RegionState>,
-    /// Process-local exclusive device window lock held across local `cuMemCreate` and
-    /// `MeasuredWindow` calls so concurrent measurements never race on the same device.
-    window: (Mutex<bool>, Condvar),
 }
 
-impl DeviceEntry {
-    fn new() -> Self {
+impl std::fmt::Debug for ScopeEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopeEntry")
+            .field("device", &self.device)
+            .field("isolated", &self.isolated)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScopeEntry {
+    fn new(device: DeviceId, isolated: bool) -> Self {
         Self {
-            active_windows: AtomicUsize::new(0),
-            nvml_counted_bytes: AtomicU64::new(0),
-            process_bytes: AtomicU64::new(0),
+            device,
+            isolated,
+            driver_bytes: AtomicU64::new(0),
             accounting: Mutex::new(AccountingState {
                 committed_bytes: 0,
                 next_seq: 1,
@@ -214,7 +224,6 @@ impl DeviceEntry {
                 segments: Vec::new(),
                 pending_unmaps: Vec::new(),
             }),
-            window: (Mutex::new(false), Condvar::new()),
         }
     }
 
@@ -226,6 +235,195 @@ impl DeviceEntry {
         // Dropping `PrivateSegment` outside `region` queues VMM teardown + budget lowering on the
         // reclaimer thread without holding any lock.
         drop(drained);
+    }
+
+    /// Updates `self.driver_bytes` to `new_bytes` and reflects the exact signed change into
+    /// `DeviceEntry::isolated_driver_bytes` so concurrent live-serving NVML sampling never
+    /// double-counts this isolated scope's driver allocations.
+    fn set_isolated_driver_bytes(&self, new_bytes: u64) {
+        if !self.isolated {
+            return;
+        }
+        let prev = self.driver_bytes.swap(new_bytes, Ordering::AcqRel);
+        let device_entry = entry_for(self.device);
+        if new_bytes >= prev {
+            device_entry
+                .isolated_driver_bytes
+                .fetch_add(new_bytes - prev, Ordering::AcqRel);
+        } else {
+            saturating_sub_atomic(&device_entry.isolated_driver_bytes, prev - new_bytes);
+        }
+    }
+}
+
+fn saturating_sub_atomic(counter: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(delta);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Process-wide per-device state for physical NVML accounting and exclusive measurement windows,
+/// paired with the default serving [`ScopeEntry`].
+struct DeviceEntry {
+    /// Number of active [`MeasuredWindow`]s on this device (0 or 1 under `window_lock`).
+    active_windows: AtomicUsize,
+    /// Exact physical bytes mapped via `PrivateRegion` and `PrivateReservation(Counted)` across
+    /// all scopes that NVML attributes to this process and `created_bytes` does not count.
+    nvml_counted_bytes: AtomicU64,
+    /// Exact sum of delta-measured driver bytes currently attributed to active isolated
+    /// [`PrivateScope`]s on this device (e.g. an in-process sanitizer's NCCL communicator or CUDA
+    /// graph executables), subtracted by live serving's [`sample_driver_bytes`].
+    isolated_driver_bytes: AtomicU64,
+    /// Last exact settled `StorageTag::Process` total on this device (updated inside
+    /// `MeasuredWindow` settlement so worker, capture, and retarget threads share one
+    /// authoritative figure).
+    process_bytes: AtomicU64,
+    /// Default process-wide serving scope for this device (`isolated == false`).
+    default_scope: Arc<ScopeEntry>,
+    /// Process-local exclusive device window lock held across local `cuMemCreate` and
+    /// `MeasuredWindow` calls so concurrent measurements never race on the same device.
+    window: (Mutex<bool>, std::sync::Condvar),
+}
+
+impl DeviceEntry {
+    fn new(device: DeviceId) -> Self {
+        Self {
+            active_windows: AtomicUsize::new(0),
+            nvml_counted_bytes: AtomicU64::new(0),
+            isolated_driver_bytes: AtomicU64::new(0),
+            process_bytes: AtomicU64::new(0),
+            default_scope: Arc::new(ScopeEntry::new(device, false)),
+            window: (Mutex::new(false), std::sync::Condvar::new()),
+        }
+    }
+
+    fn drain_pending_unmaps(&self) {
+        self.default_scope.drain_pending_unmaps();
+    }
+}
+
+struct PrivateScopeInner {
+    entries: Mutex<BTreeMap<i32, Arc<ScopeEntry>>>,
+}
+
+impl PrivateScopeInner {
+    fn entry_for(&self, device: DeviceId) -> Arc<ScopeEntry> {
+        let mut entries = lock(&self.entries);
+        Arc::clone(
+            entries
+                .entry(device.0)
+                .or_insert_with(|| Arc::new(ScopeEntry::new(device, true))),
+        )
+    }
+}
+
+impl Drop for PrivateScopeInner {
+    fn drop(&mut self) {
+        let entries: Vec<Arc<ScopeEntry>> = lock(&self.entries).values().cloned().collect();
+        for entry in entries {
+            entry.set_isolated_driver_bytes(0);
+            entry.drain_pending_unmaps();
+        }
+    }
+}
+
+/// Isolated thread-scoped private VMM pool and [`StorageAccounting`] domain.
+///
+/// Entering a [`PrivateScope`] routes [`register`], [`reserve`], [`allocate`], and
+/// [`MeasuredWindow`] on the current thread into an independent per-device budget and VMM segment
+/// pool (for example, an in-process sanitizer session bounded by `sanitizer.memory_limit`) without
+/// interfering with live serving's process-wide [`StorageTag::Private`] / [`StorageTag::Process`]
+/// ledger, while still coordinating device-wide NVML counters and measurement windows cleanly.
+#[derive(Clone)]
+pub struct PrivateScope(Arc<PrivateScopeInner>);
+
+impl Default for PrivateScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PrivateScope {
+    /// Creates a fresh isolated private-accounting scope.
+    pub fn new() -> Self {
+        Self(Arc::new(PrivateScopeInner {
+            entries: Mutex::new(BTreeMap::new()),
+        }))
+    }
+
+    /// Installs this scope as the active [`PrivateScope`] on the current thread until the returned
+    /// guard drops.
+    pub fn enter(&self) -> PrivateScopeGuard {
+        let previous = ACTIVE_SCOPE.with(|slot| slot.borrow_mut().replace(Arc::clone(&self.0)));
+        PrivateScopeGuard { previous }
+    }
+
+    /// Exact cumulative VMM bytes currently reserved in this scope on `device`.
+    pub fn reserved_bytes(&self, device: DeviceId) -> u64 {
+        let entry = lock(&self.0.entries).get(&device.0).cloned();
+        entry.map_or(0, |scope| lock(&scope.accounting).committed_bytes)
+    }
+
+    /// Exact delta-measured driver bytes currently attributed to this scope on `device`.
+    pub fn driver_bytes(&self, device: DeviceId) -> u64 {
+        let entry = lock(&self.0.entries).get(&device.0).cloned();
+        entry.map_or(0, |scope| scope.driver_bytes.load(Ordering::Acquire))
+    }
+
+    /// Total physical GPU bytes (`reserved_bytes + driver_bytes`) currently tracked in this scope
+    /// on `device`.
+    pub fn total_bytes(&self, device: DeviceId) -> u64 {
+        self.reserved_bytes(device)
+            .saturating_add(self.driver_bytes(device))
+    }
+
+    /// Releases any tracked delta-measured driver bytes for `device` in this scope back to zero
+    /// (called during orderly sanitizer teardown after streams, graphs, and communicators drop).
+    pub fn reset_driver_bytes(&self, device: DeviceId) {
+        let entry = lock(&self.0.entries).get(&device.0).cloned();
+        if let Some(scope) = entry {
+            scope.set_isolated_driver_bytes(0);
+        }
+    }
+}
+
+/// RAII guard restoring the calling thread's previous [`PrivateScope`] on drop.
+pub struct PrivateScopeGuard {
+    previous: Option<Arc<PrivateScopeInner>>,
+}
+
+impl Drop for PrivateScopeGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        ACTIVE_SCOPE.with(|slot| {
+            *slot.borrow_mut() = previous;
+        });
+    }
+}
+
+thread_local! {
+    static ACTIVE_SCOPE: RefCell<Option<Arc<PrivateScopeInner>>> = const { RefCell::new(None) };
+}
+
+/// Returns a clone of the calling thread's active isolated [`PrivateScope`], or `None` when
+/// running in the default process-wide serving scope.
+pub fn current_scope() -> Option<PrivateScope> {
+    ACTIVE_SCOPE.with(|slot| slot.borrow().as_ref().cloned().map(PrivateScope))
+}
+
+fn active_scope_entry(device: DeviceId) -> Arc<ScopeEntry> {
+    let scoped = ACTIVE_SCOPE.with(|slot| slot.borrow().as_ref().cloned());
+    match scoped {
+        Some(scope) => scope.entry_for(device),
+        None => Arc::clone(&entry_for(device).default_scope),
     }
 }
 
@@ -389,21 +587,20 @@ fn entry_for(device: DeviceId) -> Arc<DeviceEntry> {
     Arc::clone(
         guard
             .entry(device.0)
-            .or_insert_with(|| Arc::new(DeviceEntry::new())),
+            .or_insert_with(|| Arc::new(DeviceEntry::new(device))),
     )
 }
 
 /// RAII guard unregistering a device's [`StorageAccounting`] backend when dropped (unless
 /// superseded by a newer [`register`] call on the same device).
 pub struct AccountingGuard {
-    device: DeviceId,
+    scope: Arc<ScopeEntry>,
     token: u64,
 }
 
 impl Drop for AccountingGuard {
     fn drop(&mut self) {
-        let entry = entry_for(self.device);
-        let mut accounting = lock(&entry.accounting);
+        let mut accounting = lock(&self.scope.accounting);
         if accounting.token == self.token {
             accounting.backend = None;
             accounting.token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -411,12 +608,12 @@ impl Drop for AccountingGuard {
     }
 }
 
-/// Installs `backend` on `entry`, applying any pre-existing `committed_bytes` as a sequenced
+/// Installs `backend` on `scope`, applying any pre-existing `committed_bytes` as a sequenced
 /// positive delta before publishing `backend` to concurrent callers. If `committed_bytes` changes
 /// concurrently while the initial delta is in flight, reconciles with a fresh sequenced delta
 /// without holding any outer gate lock across RPCs.
 fn install_backend(
-    entry: &DeviceEntry,
+    scope: &Arc<ScopeEntry>,
     device: DeviceId,
     backend: Arc<dyn StorageAccounting>,
     only_if_unregistered: bool,
@@ -426,7 +623,7 @@ fn install_backend(
 
     loop {
         let next_step = {
-            let mut state = lock(&entry.accounting);
+            let mut state = lock(&scope.accounting);
             if only_if_unregistered && state.backend.is_some() {
                 let comp = if synced_bytes > 0 {
                     let seq = state.next_seq;
@@ -446,7 +643,10 @@ fn install_backend(
             if state.committed_bytes == synced_bytes {
                 state.token = token;
                 state.backend = Some(Arc::clone(&backend));
-                return Ok(Some(AccountingGuard { device, token }));
+                return Ok(Some(AccountingGuard {
+                    scope: Arc::clone(scope),
+                    token,
+                }));
             }
             if state.committed_bytes < synced_bytes {
                 let release = synced_bytes - state.committed_bytes;
@@ -458,7 +658,10 @@ fn install_backend(
                 if let Ok(neg) = i64::try_from(release).map(|v| -v) {
                     RELEASE_DISPATCHER.enqueue(device, seq, neg, Arc::clone(&backend));
                 }
-                return Ok(Some(AccountingGuard { device, token }));
+                return Ok(Some(AccountingGuard {
+                    scope: Arc::clone(scope),
+                    token,
+                }));
             }
             let delta_u64 = state.committed_bytes - synced_bytes;
             let delta = i64::try_from(delta_u64)
@@ -472,7 +675,7 @@ fn install_backend(
         if let Err(err) = backend.apply_delta(device, seq, delta) {
             if synced_bytes > 0 {
                 let comp_seq = {
-                    let mut state = lock(&entry.accounting);
+                    let mut state = lock(&scope.accounting);
                     let s = state.next_seq;
                     state.next_seq += 1;
                     s
@@ -487,19 +690,19 @@ fn install_backend(
     }
 }
 
-/// Registers the [`StorageAccounting`] backend for `device`.
+/// Registers the [`StorageAccounting`] backend for `device` in the active scope.
 ///
-/// If any private allocations or reservations already exist on `device` before registration,
-/// [`StorageAccounting::charge`] is invoked outside the accounting lock with the current
-/// cumulative total so the ledger starts exact without blocking concurrent readers on RPC.
+/// If any private allocations or reservations already exist on `device` in the active scope before
+/// registration, [`StorageAccounting::charge`] is invoked outside the accounting lock with the
+/// current cumulative total so the ledger starts exact without blocking concurrent readers on RPC.
 pub fn register(device: DeviceId, backend: Arc<dyn StorageAccounting>) -> Result<AccountingGuard> {
-    let entry = entry_for(device);
-    install_backend(&entry, device, backend, false)?
+    let scope = active_scope_entry(device);
+    install_backend(&scope, device, backend, false)?
         .ok_or_else(|| Error::invalid("unconditional accounting registration unexpectedly skipped"))
 }
 
-/// Registers `device`'s [`StorageAccounting`] backend only if no backend is currently active on
-/// `device` in this process.
+/// Registers `device`'s [`StorageAccounting`] backend in the active scope only if no backend is
+/// currently active there.
 ///
 /// When multiple ranks of one engine process share a GPU, only the first rank installs accounting
 /// and owns [`StorageTag::Private`] / [`StorageTag::Process`] reporting for that GPU; subsequent
@@ -512,26 +715,28 @@ pub fn register_if_unregistered<F>(
 where
     F: FnOnce() -> Result<Arc<dyn StorageAccounting>>,
 {
-    let entry = entry_for(device);
-    if lock(&entry.accounting).backend.is_some() {
+    let scope = active_scope_entry(device);
+    if lock(&scope.accounting).backend.is_some() {
         return Ok(None);
     }
-    // Construct the backend outside `entry.accounting` so connection setup never blocks readers.
+    // Construct the backend outside `scope.accounting` so connection setup never blocks readers.
     let backend = make_backend()?;
-    install_backend(&entry, device, backend, true)
+    install_backend(&scope, device, backend, true)
 }
 
-/// Returns whether `device` has a registered [`StorageAccounting`] backend in this process.
+/// Returns whether `device` has a registered [`StorageAccounting`] backend in the active scope.
 pub fn is_registered(device: DeviceId) -> bool {
-    lock(&entry_for(device).accounting).backend.is_some()
+    lock(&active_scope_entry(device).accounting)
+        .backend
+        .is_some()
 }
 
-/// Requests reclaiming at least `bytes` on `device` via its registered [`StorageAccounting`]
-/// backend.
+/// Requests reclaiming at least `bytes` on `device` via the active scope's registered
+/// [`StorageAccounting`] backend.
 ///
 /// Returns `Ok(false)` when no backend is registered or all reclaim targets are exhausted.
 pub fn request_reclaim(device: DeviceId, bytes: u64) -> Result<bool> {
-    let backend = lock(&entry_for(device).accounting).backend.clone();
+    let backend = lock(&active_scope_entry(device).accounting).backend.clone();
     match backend {
         Some(backend) => backend.reclaim(device, bytes),
         None => Ok(false),
@@ -589,10 +794,10 @@ pub fn nvml_counted_bytes(device: DeviceId) -> u64 {
     entry_for(device).nvml_counted_bytes.load(Ordering::Acquire)
 }
 
-/// Exact cumulative private bytes currently booked in `device`'s budget (sum of all live
-/// `PrivateRegion` segments and [`PrivateReservation`] guards).
+/// Exact cumulative private bytes currently booked in the active scope's budget on `device` (sum
+/// of all live `PrivateRegion` segments and [`PrivateReservation`] guards in that scope).
 pub fn reserved_bytes(device: DeviceId) -> u64 {
-    lock(&entry_for(device).accounting).committed_bytes
+    lock(&active_scope_entry(device).accounting).committed_bytes
 }
 
 /// Last settled [`StorageTag::Process`] total tracked for `device`.
@@ -617,6 +822,7 @@ pub(crate) fn set_process_bytes(device: DeviceId, bytes: u64) {
 #[derive(Debug)]
 pub struct PrivateReservation {
     device: DeviceId,
+    scope: Arc<ScopeEntry>,
     bytes: u64,
     nvml: NvmlPresence,
     nvml_live_bytes: AtomicU64,
@@ -680,10 +886,12 @@ impl Drop for PrivateReservation {
             return;
         }
         self.released = true;
-        let entry = entry_for(self.device);
+        let device_entry = entry_for(self.device);
         let live = self.nvml_live_bytes.swap(0, Ordering::AcqRel);
         if live > 0 {
-            entry.nvml_counted_bytes.fetch_sub(live, Ordering::AcqRel);
+            device_entry
+                .nvml_counted_bytes
+                .fetch_sub(live, Ordering::AcqRel);
         }
         if crate::reclaim::discarding() {
             return;
@@ -692,7 +900,7 @@ impl Drop for PrivateReservation {
         // lock, mint a unique sequence number, and enqueue the negative delta for the dedicated
         // `private-accounting` thread.
         let queued = {
-            let mut state = lock(&entry.accounting);
+            let mut state = lock(&self.scope.accounting);
             state.committed_bytes = state.committed_bytes.saturating_sub(self.bytes);
             state.backend.clone().map(|backend| {
                 let seq = state.next_seq;
@@ -708,16 +916,18 @@ impl Drop for PrivateReservation {
     }
 }
 
-/// Pre-books `bytes` in `device`'s private budget **before** `cuMemCreate` using a sequenced
-/// positive delta.
+/// Pre-books `bytes` in the active scope's cumulative private budget on `device` **before**
+/// `cuMemCreate` using a sequenced positive delta.
 ///
 /// The caller must call [`PrivateReservation::mark_nvml_live`] (or [`PrivateReservation::add_nvml_live`])
 /// once `cuMemCreate` succeeds and keep the returned guard alive until after `cuMemRelease` has
 /// completed.
 pub fn reserve(device: DeviceId, bytes: u64, nvml: NvmlPresence) -> Result<PrivateReservation> {
+    let scope = active_scope_entry(device);
     if bytes == 0 {
         return Ok(PrivateReservation {
             device,
+            scope,
             bytes: 0,
             nvml,
             nvml_live_bytes: AtomicU64::new(0),
@@ -726,11 +936,10 @@ pub fn reserve(device: DeviceId, bytes: u64, nvml: NvmlPresence) -> Result<Priva
     }
     let delta = i64::try_from(bytes)
         .map_err(|_| Error::invalid("private device reservation exceeds i64::MAX"))?;
-    let entry = entry_for(device);
 
     loop {
         let (seq, token, backend) = {
-            let mut state = lock(&entry.accounting);
+            let mut state = lock(&scope.accounting);
             let _ = state
                 .committed_bytes
                 .checked_add(bytes)
@@ -739,6 +948,7 @@ pub fn reserve(device: DeviceId, bytes: u64, nvml: NvmlPresence) -> Result<Priva
                 state.committed_bytes += bytes;
                 return Ok(PrivateReservation {
                     device,
+                    scope: Arc::clone(&scope),
                     bytes,
                     nvml,
                     nvml_live_bytes: AtomicU64::new(0),
@@ -754,7 +964,7 @@ pub fn reserve(device: DeviceId, bytes: u64, nvml: NvmlPresence) -> Result<Priva
         // server rejected `seq` and local `committed_bytes` was never modified.
         backend.apply_delta(device, seq, delta)?;
 
-        let mut state = lock(&entry.accounting);
+        let mut state = lock(&scope.accounting);
         if state.token == token {
             state.committed_bytes = state
                 .committed_bytes
@@ -762,6 +972,7 @@ pub fn reserve(device: DeviceId, bytes: u64, nvml: NvmlPresence) -> Result<Priva
                 .ok_or_else(|| Error::invalid("private device budget overflow"))?;
             return Ok(PrivateReservation {
                 device,
+                scope: Arc::clone(&scope),
                 bytes,
                 nvml,
                 nvml_live_bytes: AtomicU64::new(0),
@@ -802,6 +1013,7 @@ fn local_granularity(device: DeviceId) -> Result<usize> {
 /// Inner owner shared by [`PrivateAllocation`] and every [`Lease`] minted from it.
 struct PrivateAllocationInner {
     device: DeviceId,
+    scope: Arc<ScopeEntry>,
     segment_id: usize,
     offset: usize,
     aligned_bytes: usize,
@@ -809,9 +1021,9 @@ struct PrivateAllocationInner {
 
 impl Drop for PrivateAllocationInner {
     fn drop(&mut self) {
-        let entry = entry_for(self.device);
+        let device_entry = entry_for(self.device);
         let empty_segment = {
-            let mut region = lock(&entry.region);
+            let mut region = lock(&self.scope.region);
             let mut take_empty = false;
             if let Some(Some(seg)) = region.segments.get_mut(self.segment_id) {
                 seg.free_list.free(self.offset, self.aligned_bytes);
@@ -822,7 +1034,7 @@ impl Drop for PrivateAllocationInner {
             if take_empty {
                 let seg = region.segments[self.segment_id].take();
                 if let Some(seg) = seg {
-                    if entry.active_windows.load(Ordering::Acquire) > 0 {
+                    if device_entry.active_windows.load(Ordering::Acquire) > 0 {
                         // Defer teardown until the active measurement window completes.
                         region.pending_unmaps.push(seg);
                         None
@@ -898,11 +1110,11 @@ pub fn allocate(device: DeviceId, bytes: usize) -> Result<PrivateAllocation> {
     let aligned = bytes
         .checked_next_multiple_of(ALIGNMENT)
         .ok_or_else(|| Error::invalid("private allocation size overflow"))?;
-    let entry = entry_for(device);
+    let scope = active_scope_entry(device);
 
-    // Fast path: carve from an existing mapped segment with no RPC or CUDA calls.
+    // Fast path: carve from an existing mapped segment in the active scope with no RPC or CUDA calls.
     {
-        let mut region = lock(&entry.region);
+        let mut region = lock(&scope.region);
         for (seg_id, slot) in region.segments.iter_mut().enumerate() {
             if let Some(seg) = slot
                 && let Some(offset) = seg.free_list.alloc(aligned)
@@ -911,6 +1123,7 @@ pub fn allocate(device: DeviceId, bytes: usize) -> Result<PrivateAllocation> {
                 return Ok(PrivateAllocation {
                     inner: Arc::new(PrivateAllocationInner {
                         device,
+                        scope: Arc::clone(&scope),
                         segment_id: seg_id,
                         offset,
                         aligned_bytes: aligned,
@@ -925,12 +1138,12 @@ pub fn allocate(device: DeviceId, bytes: usize) -> Result<PrivateAllocation> {
     // Slow path: pre-book a new granularity-aligned VMM segment, then map it inside the device's
     // local window lock so no concurrent NVML diff observes an uncounted creation.
     let granularity = {
-        let cached = lock(&entry.region).granularity;
+        let cached = lock(&scope.region).granularity;
         match cached {
             Some(g) => g,
             None => {
                 let g = local_granularity(device)?;
-                lock(&entry.region).granularity = Some(g);
+                lock(&scope.region).granularity = Some(g);
                 g
             }
         }
@@ -969,7 +1182,7 @@ pub fn allocate(device: DeviceId, bytes: usize) -> Result<PrivateAllocation> {
     };
 
     let seg_id = {
-        let mut region = lock(&entry.region);
+        let mut region = lock(&scope.region);
         if let Some(empty_idx) = region.segments.iter().position(Option::is_none) {
             region.segments[empty_idx] = Some(seg);
             empty_idx
@@ -983,6 +1196,7 @@ pub fn allocate(device: DeviceId, bytes: usize) -> Result<PrivateAllocation> {
     Ok(PrivateAllocation {
         inner: Arc::new(PrivateAllocationInner {
             device,
+            scope,
             segment_id: seg_id,
             offset,
             aligned_bytes: aligned,
@@ -992,10 +1206,10 @@ pub fn allocate(device: DeviceId, bytes: usize) -> Result<PrivateAllocation> {
     })
 }
 
-/// Samples driver-attributed bytes on `device` excluding `created_bytes` and `nvml_counted_bytes`.
-/// Returns `Ok(None)` when NVML is not available (e.g. CPU-only tests) or reports no process row
-/// yet (before a CUDA context is initialized on `device`).
-fn sample_driver_bytes(device: DeviceId) -> Result<Option<u64>> {
+/// Samples raw driver-attributed bytes on `device` across the whole process, excluding
+/// `created_bytes` and `nvml_counted_bytes` (retaining both serving and isolated-scope driver
+/// bytes so isolated-scope NVML deltas measure exact incremental driver allocations).
+fn sample_raw_driver_bytes(device: DeviceId) -> Result<Option<u64>> {
     let Some(nvml) = shared_nvml()? else {
         return Ok(None);
     };
@@ -1011,6 +1225,18 @@ fn sample_driver_bytes(device: DeviceId) -> Result<Option<u64>> {
     }
 }
 
+/// Samples serving driver-attributed bytes on `device`, excluding `created_bytes`,
+/// `nvml_counted_bytes`, and any driver bytes owned by active isolated [`PrivateScope`]s.
+fn sample_driver_bytes(device: DeviceId) -> Result<Option<u64>> {
+    let Some(raw) = sample_raw_driver_bytes(device)? else {
+        return Ok(None);
+    };
+    let isolated = entry_for(device)
+        .isolated_driver_bytes
+        .load(Ordering::Acquire);
+    Ok(Some(raw.saturating_sub(isolated)))
+}
+
 /// Exclusive per-GPU measurement window serializing driver-internal allocations inside this process
 /// and across processes via [`StorageAccounting`].
 ///
@@ -1019,6 +1245,7 @@ fn sample_driver_bytes(device: DeviceId) -> Result<Option<u64>> {
 /// Server's cross-process window is never leaked on early error returns.
 pub struct MeasuredWindow {
     device: DeviceId,
+    scope: Arc<ScopeEntry>,
     tag: StorageTag,
     prior_bytes: u64,
     before_driver: Option<u64>,
@@ -1033,23 +1260,39 @@ impl MeasuredWindow {
     /// entering the remote Storage Server window so queued `PrivateReservation::drop` charges
     /// cannot deadlock against `WindowBegin`.
     pub fn enter(device: DeviceId, tag: StorageTag, prior_bytes: u64) -> Result<Self> {
+        let scope = active_scope_entry(device);
+        let effective_tag = if scope.isolated {
+            StorageTag::Sanitizer
+        } else {
+            tag
+        };
+        let effective_prior = if scope.isolated {
+            scope.driver_bytes.load(Ordering::Acquire)
+        } else {
+            prior_bytes
+        };
         let local = lock_device_window(device);
         let _ = crate::reclaim::flush();
         flush_releases();
-        let backend = lock(&entry_for(device).accounting).backend.clone();
+        let backend = lock(&scope.accounting).backend.clone();
         if let Some(ref backend) = backend {
             backend.begin_window(device)?;
         }
         let entry = entry_for(device);
         entry.active_windows.fetch_add(1, Ordering::AcqRel);
 
-        let before = sample_driver_bytes(device);
+        let before = if scope.isolated {
+            sample_raw_driver_bytes(device)
+        } else {
+            sample_driver_bytes(device)
+        };
 
         match before {
             Ok(before_driver) => Ok(Self {
                 device,
-                tag,
-                prior_bytes,
+                scope,
+                tag: effective_tag,
+                prior_bytes: effective_prior,
                 before_driver,
                 backend,
                 settled: false,
@@ -1058,11 +1301,69 @@ impl MeasuredWindow {
             Err(err) => {
                 entry.active_windows.fetch_sub(1, Ordering::AcqRel);
                 if let Some(ref backend) = backend {
-                    let _ = backend.end_window(device, tag, prior_bytes);
+                    let _ = backend.end_window(device, effective_tag, effective_prior);
                 }
+                scope.drain_pending_unmaps();
                 entry.drain_pending_unmaps();
                 Err(err)
             }
+        }
+    }
+
+    /// Pure-CPU test helper entering `MeasuredWindow` with an explicit `before_driver` sample so
+    /// synthetic `DeviceId` unit tests never invoke `cuDeviceGet` on hosts with visible GPUs.
+    #[cfg(test)]
+    fn enter_for_test(
+        device: DeviceId,
+        tag: StorageTag,
+        prior_bytes: u64,
+        before_driver: Option<u64>,
+    ) -> Result<Self> {
+        let scope = active_scope_entry(device);
+        let effective_tag = if scope.isolated {
+            StorageTag::Sanitizer
+        } else {
+            tag
+        };
+        let effective_prior = if scope.isolated {
+            scope.driver_bytes.load(Ordering::Acquire)
+        } else {
+            prior_bytes
+        };
+        let local = lock_device_window(device);
+        let _ = crate::reclaim::flush();
+        flush_releases();
+        let backend = lock(&scope.accounting).backend.clone();
+        if let Some(ref backend) = backend {
+            backend.begin_window(device)?;
+        }
+        let entry = entry_for(device);
+        entry.active_windows.fetch_add(1, Ordering::AcqRel);
+        Ok(Self {
+            device,
+            scope,
+            tag: effective_tag,
+            prior_bytes: effective_prior,
+            before_driver,
+            backend,
+            settled: false,
+            _local: local,
+        })
+    }
+
+    fn sample_for_scope(&self) -> Result<Option<u64>> {
+        if self.scope.isolated {
+            sample_raw_driver_bytes(self.device)
+        } else {
+            sample_driver_bytes(self.device)
+        }
+    }
+
+    fn record_settled(&self, bytes: u64) {
+        if self.scope.isolated {
+            self.scope.set_isolated_driver_bytes(bytes);
+        } else if self.tag == StorageTag::Process {
+            set_process_bytes(self.device, bytes);
         }
     }
 
@@ -1071,7 +1372,7 @@ impl MeasuredWindow {
     pub fn settle(mut self) -> Result<(u64, i64)> {
         let _ = crate::reclaim::flush();
         flush_releases();
-        let after_driver = sample_driver_bytes(self.device)?;
+        let after_driver = self.sample_for_scope()?;
         let delta = match (self.before_driver, after_driver) {
             (Some(before), Some(after)) => {
                 (after as i128 - before as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
@@ -1079,9 +1380,7 @@ impl MeasuredWindow {
             _ => 0,
         };
         let new_bytes = self.prior_bytes.saturating_add_signed(delta);
-        if self.tag == StorageTag::Process {
-            set_process_bytes(self.device, new_bytes);
-        }
+        self.record_settled(new_bytes);
         self.settled = true;
         let result = if let Some(ref backend) = self.backend {
             backend.end_window(self.device, self.tag, new_bytes)
@@ -1097,9 +1396,7 @@ impl MeasuredWindow {
     pub fn settle_total(mut self, total_bytes: u64) -> Result<()> {
         let _ = crate::reclaim::flush();
         flush_releases();
-        if self.tag == StorageTag::Process {
-            set_process_bytes(self.device, total_bytes);
-        }
+        self.record_settled(total_bytes);
         self.settled = true;
         let result = if let Some(ref backend) = self.backend {
             backend.end_window(self.device, self.tag, total_bytes)
@@ -1110,14 +1407,33 @@ impl MeasuredWindow {
         result
     }
 
-    /// Flushes deferred releases, samples current live driver-attributed bytes on `self.device`,
-    /// settles that exact live total into `self.tag`, and exits the window cleanly, returning
-    /// `(settled_bytes, signed_delta)`. When NVML is unavailable (e.g. pure-CPU tests), falls back
-    /// to [`Self::settle`].
-    pub fn settle_observed(self) -> Result<(u64, i64)> {
-        let _ = crate::reclaim::flush();
-        flush_releases();
-        match sample_driver_bytes(self.device)? {
+    /// Computes the live driver bytes attributable to this isolated scope from a process-wide
+    /// raw NVML driver sample by subtracting live serving's settled `process_bytes` and all other
+    /// active isolated scopes' tracked `driver_bytes`.
+    fn isolated_observed_from_raw(&self, raw_driver: u64) -> u64 {
+        let entry = entry_for(self.device);
+        let serving = entry.process_bytes.load(Ordering::Acquire);
+        let total_isolated = entry.isolated_driver_bytes.load(Ordering::Acquire);
+        let own = self.scope.driver_bytes.load(Ordering::Acquire);
+        let other_isolated = total_isolated.saturating_sub(own);
+        raw_driver.saturating_sub(serving.saturating_add(other_isolated))
+    }
+
+    fn settle_observed_with(self, sampled: Option<u64>) -> Result<(u64, i64)> {
+        if self.scope.isolated {
+            return match sampled {
+                Some(raw) => {
+                    let current = self.isolated_observed_from_raw(raw);
+                    let delta = (current as i128 - self.prior_bytes as i128)
+                        .clamp(i64::MIN as i128, i64::MAX as i128)
+                        as i64;
+                    self.settle_total(current)?;
+                    Ok((current, delta))
+                }
+                None => self.settle(),
+            };
+        }
+        match sampled {
             Some(current) => {
                 let delta = match self.before_driver {
                     Some(before) => (current as i128 - before as i128)
@@ -1132,6 +1448,38 @@ impl MeasuredWindow {
         }
     }
 
+    fn settle_current_with(self, sampled: Option<u64>) -> Result<u64> {
+        if self.scope.isolated {
+            return match sampled {
+                Some(raw) => {
+                    let current = self.isolated_observed_from_raw(raw);
+                    self.settle_total(current)?;
+                    Ok(current)
+                }
+                None => self.settle().map(|(settled, _)| settled),
+            };
+        }
+        let current = sampled.unwrap_or(0);
+        self.settle_total(current)?;
+        Ok(current)
+    }
+
+    /// Flushes deferred releases, samples current live driver-attributed bytes on `self.device`,
+    /// settles that exact live total into `self.tag`, and exits the window cleanly, returning
+    /// `(settled_bytes, signed_delta)`. When NVML is unavailable (e.g. pure-CPU tests), falls back
+    /// to [`Self::settle`].
+    ///
+    /// Inside an isolated [`PrivateScope`], attributes `raw_driver - (serving_process_bytes +
+    /// other_isolated_driver_bytes)` to this scope so out-of-window collective/driver growth
+    /// (such as NCCL communicator init, module loads, or lazy cuBLASLt handles) is booked directly
+    /// under `StorageTag::Sanitizer` without leaking into live serving's `sample_driver_bytes`.
+    pub fn settle_observed(self) -> Result<(u64, i64)> {
+        let _ = crate::reclaim::flush();
+        flush_releases();
+        let sampled = self.sample_for_scope()?;
+        self.settle_observed_with(sampled)
+    }
+
     /// Flushes deferred releases, samples current driver-attributed bytes on `self.device`,
     /// settles that exact total into `self.tag`, and exits the window cleanly.
     ///
@@ -1140,15 +1488,15 @@ impl MeasuredWindow {
     pub fn settle_current(self) -> Result<u64> {
         let _ = crate::reclaim::flush();
         flush_releases();
-        let current = sample_driver_bytes(self.device)?.unwrap_or(self.prior_bytes);
-        self.settle_total(current)?;
-        Ok(current)
+        let sampled = self.sample_for_scope()?;
+        self.settle_current_with(sampled)
     }
 
     fn finish_local(&self) {
         let entry = entry_for(self.device);
         let prev = entry.active_windows.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
+            self.scope.drain_pending_unmaps();
             entry.drain_pending_unmaps();
         }
     }
@@ -1162,7 +1510,7 @@ impl Drop for MeasuredWindow {
         self.settled = true;
         let _ = crate::reclaim::flush();
         flush_releases();
-        let adjusted = match (self.before_driver, sample_driver_bytes(self.device)) {
+        let adjusted = match (self.before_driver, self.sample_for_scope()) {
             (Some(before), Ok(Some(after))) => {
                 let delta = (after as i128 - before as i128)
                     .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
@@ -1170,9 +1518,7 @@ impl Drop for MeasuredWindow {
             }
             _ => self.prior_bytes,
         };
-        if self.tag == StorageTag::Process {
-            set_process_bytes(self.device, adjusted);
-        }
+        self.record_settled(adjusted);
         if let Some(ref backend) = self.backend {
             let _ = backend.end_window(self.device, self.tag, adjusted);
         }
@@ -1189,21 +1535,37 @@ impl Drop for MeasuredWindow {
 /// delta measurements (`Communicator::init_nccl`, module loads, graph instantiation) add onto the
 /// true live driver baseline rather than zero.
 pub fn settle_initial_driver_bytes(device: DeviceId, tag: StorageTag) -> Result<u64> {
+    let scope = active_scope_entry(device);
+    if scope.isolated {
+        let window = MeasuredWindow::enter(device, StorageTag::Sanitizer, 0)?;
+        let initial = scope.driver_bytes.load(Ordering::Acquire);
+        window.settle_total(initial)?;
+        return Ok(initial);
+    }
     let window = MeasuredWindow::enter(device, tag, 0)?;
     let initial = sample_driver_bytes(device)?.unwrap_or(0);
     window.settle_total(initial)?;
     Ok(initial)
 }
 
-/// Runs `op` once inside `device`'s exclusive [`MeasuredWindow`] for [`StorageTag::Process`],
-/// settling the exact measured NVML delta into the device's shared `process_bytes` total without
-/// reactive OOM retry loops. Returns `(output, positive_measured_delta_bytes)`.
+/// Runs `op` once inside `device`'s exclusive [`MeasuredWindow`] for [`StorageTag::Process`]
+/// (or [`StorageTag::Sanitizer`] when inside an isolated [`PrivateScope`]), settling the exact
+/// measured NVML delta into the active scope's driver total without reactive OOM retry loops.
+/// Returns `(output, positive_measured_delta_bytes)`.
 pub fn measure_process<T, F>(device: DeviceId, op: F) -> Result<(T, u64)>
 where
     F: FnOnce() -> Result<T>,
 {
-    let prior = process_bytes(device);
-    let window = MeasuredWindow::enter(device, StorageTag::Process, prior)?;
+    let scope = active_scope_entry(device);
+    let (tag, prior) = if scope.isolated {
+        (
+            StorageTag::Sanitizer,
+            scope.driver_bytes.load(Ordering::Acquire),
+        )
+    } else {
+        (StorageTag::Process, process_bytes(device))
+    };
+    let window = MeasuredWindow::enter(device, tag, prior)?;
     let value = op()?;
     let (_settled, delta) = window.settle_observed()?;
     let added = u64::try_from(delta).unwrap_or(0);
@@ -1605,5 +1967,215 @@ mod tests {
         flush_releases();
         assert_eq!(reserved_bytes(dev_err), 0);
         assert_eq!(backend_err.server_bytes(), 0);
+    }
+
+    #[test]
+    fn isolated_private_scope_separates_budget_and_routes_cross_thread_drops() {
+        let dev = DeviceId(9_008);
+        let serving_backend = Arc::new(MockAccounting::new(100_000, vec![]));
+        let sanitizer_backend = Arc::new(MockAccounting::new(8_192, vec![]));
+        let _serving_reg = register(
+            dev,
+            Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
+        )
+        .unwrap();
+
+        let serving_res = reserve(dev, 4_096, NvmlPresence::Counted).unwrap();
+        serving_res.mark_nvml_live();
+        assert_eq!(reserved_bytes(dev), 4_096);
+        assert_eq!(nvml_counted_bytes(dev), 4_096);
+
+        let scope = PrivateScope::new();
+        let sanitizer_res = {
+            let _entered = scope.enter();
+            assert!(!is_registered(dev));
+            let _san_reg = register(
+                dev,
+                Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+            )
+            .unwrap();
+            assert!(is_registered(dev));
+
+            let res = reserve(dev, 6_144, NvmlPresence::Counted).unwrap();
+            res.mark_nvml_live();
+            assert_eq!(reserved_bytes(dev), 6_144);
+            assert_eq!(scope.reserved_bytes(dev), 6_144);
+            // Physical NVML counter includes both serving and sanitizer VMM allocations.
+            assert_eq!(nvml_counted_bytes(dev), 10_240);
+
+            // Exceeding sanitizer's 8 KiB limit fails fast without touching serving's 100 KiB budget.
+            let over = reserve(dev, 4_096, NvmlPresence::Counted);
+            assert!(over.is_err());
+
+            // Settling driver bytes inside the isolated scope updates the scope and device
+            // `isolated_driver_bytes` without touching serving's `process_bytes`.
+            let window = MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, None).unwrap();
+            window.settle_total(2_048).unwrap();
+            assert_eq!(scope.driver_bytes(dev), 2_048);
+            assert_eq!(scope.total_bytes(dev), 8_192);
+            assert_eq!(
+                entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
+                2_048
+            );
+            assert_eq!(process_bytes(dev), 0);
+
+            drop(_san_reg);
+            res
+        };
+
+        // Serving scope saw zero deltas from the sanitizer scope; sanitizer scope saw the
+        // accepted +6 KiB reservation and the rejected +4 KiB attempt, leaving 6 KiB booked.
+        assert_eq!(reserved_bytes(dev), 4_096);
+        assert_eq!(scope.reserved_bytes(dev), 6_144);
+        assert_eq!(
+            serving_backend
+                .deltas
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&(_, delta)| delta)
+                .collect::<Vec<_>>(),
+            vec![4_096]
+        );
+        assert_eq!(
+            sanitizer_backend
+                .deltas
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&(_, delta)| delta)
+                .collect::<Vec<_>>(),
+            vec![6_144, 4_096]
+        );
+
+        // Dropping the sanitizer reservation on a different thread (simulating `cuda-reclaim`
+        // outside the scope) lowers the sanitizer scope's budget and `nvml_counted_bytes`,
+        // never touching serving's 4096 bytes.
+        std::thread::spawn(move || drop(sanitizer_res))
+            .join()
+            .unwrap();
+        assert_eq!(scope.reserved_bytes(dev), 0);
+        assert_eq!(reserved_bytes(dev), 4_096);
+        assert_eq!(nvml_counted_bytes(dev), 4_096);
+
+        // Dropping the isolated scope clears any leftover `isolated_driver_bytes`.
+        drop(scope);
+        assert_eq!(
+            entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
+            0
+        );
+
+        drop(serving_res);
+        assert_eq!(reserved_bytes(dev), 0);
+        assert_eq!(nvml_counted_bytes(dev), 0);
+    }
+
+    #[test]
+    fn isolated_scope_settle_observed_and_current_attribute_out_of_window_driver_growth_without_polluting_serving()
+     {
+        const MIB: u64 = 1024 * 1024;
+        let dev = DeviceId(9_009);
+        let serving_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
+        let sanitizer_a_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
+        let sanitizer_b_backend = Arc::new(MockAccounting::new(u64::MAX, vec![]));
+
+        let _serving_reg = register(
+            dev,
+            Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
+        )
+        .unwrap();
+        // Serving already settled 2000 MiB of live driver allocations (CUDA ctx, NCCL, graphs).
+        set_process_bytes(dev, 2_000 * MIB);
+
+        let scope_a = PrivateScope::new();
+        let scope_b = PrivateScope::new();
+
+        // 1. Out-of-window NCCL init (+1450 MiB) in isolated `scope_a`: empty MeasuredWindow
+        //    calling `settle_observed_with` must attribute 1450 MiB to `scope_a` (NOT 0!) and
+        //    leave serving `process_bytes` untouched at 2000 MiB.
+        {
+            let _entered = scope_a.enter();
+            let _reg_a = register(
+                dev,
+                Arc::clone(&sanitizer_a_backend) as Arc<dyn StorageAccounting>,
+            )
+            .unwrap();
+
+            let window = MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, None).unwrap();
+            let (settled, delta) = window.settle_observed_with(Some(3_450 * MIB)).unwrap();
+            assert_eq!(settled, 1_450 * MIB);
+            assert_eq!(delta, (1_450 * MIB) as i64);
+            assert_eq!(scope_a.driver_bytes(dev), 1_450 * MIB);
+            assert_eq!(
+                entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
+                1_450 * MIB
+            );
+            assert_eq!(process_bytes(dev), 2_000 * MIB);
+
+            // 2. Out-of-window lazy cuBLASLt workspace growth (+200 MiB) settled via empty
+            //    `MeasuredWindow::settle_current_with`: updates `scope_a` to 1650 MiB.
+            let window =
+                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, None).unwrap();
+            let current = window.settle_current_with(Some(3_650 * MIB)).unwrap();
+            assert_eq!(current, 1_650 * MIB);
+            assert_eq!(scope_a.driver_bytes(dev), 1_650 * MIB);
+            assert_eq!(
+                entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
+                1_650 * MIB
+            );
+            assert_eq!(process_bytes(dev), 2_000 * MIB);
+        }
+
+        // 3. Second concurrent isolated scope `scope_b` adds +300 MiB (raw = 3950 MiB):
+        //    `scope_b` sees only its own 300 MiB (`raw - (serving + other_isolated)`), while
+        //    `isolated_driver_bytes` totals 1950 MiB and serving remains 2000 MiB.
+        {
+            let _entered = scope_b.enter();
+            let _reg_b = register(
+                dev,
+                Arc::clone(&sanitizer_b_backend) as Arc<dyn StorageAccounting>,
+            )
+            .unwrap();
+            let window =
+                MeasuredWindow::enter_for_test(dev, StorageTag::Sanitizer, 0, None).unwrap();
+            let (settled, delta) = window.settle_observed_with(Some(3_950 * MIB)).unwrap();
+            assert_eq!(settled, 300 * MIB);
+            assert_eq!(delta, (300 * MIB) as i64);
+            assert_eq!(scope_b.driver_bytes(dev), 300 * MIB);
+            assert_eq!(
+                entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
+                1_950 * MIB
+            );
+            assert_eq!(process_bytes(dev), 2_000 * MIB);
+        }
+
+        // Serving backend saw ZERO windows from either isolated scope; sanitizer backends saw
+        // exact `StorageTag::Sanitizer` totals.
+        assert!(serving_backend.events.lock().unwrap().is_empty());
+        assert_eq!(
+            *sanitizer_a_backend.events.lock().unwrap(),
+            vec![
+                "begin".to_owned(),
+                format!("end:Sanitizer:{}", 1_450 * MIB),
+                "begin".to_owned(),
+                format!("end:Sanitizer:{}", 1_650 * MIB),
+            ]
+        );
+        assert_eq!(
+            *sanitizer_b_backend.events.lock().unwrap(),
+            vec!["begin".to_owned(), format!("end:Sanitizer:{}", 300 * MIB)]
+        );
+
+        drop(scope_b);
+        assert_eq!(
+            entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
+            1_650 * MIB
+        );
+        drop(scope_a);
+        assert_eq!(
+            entry_for(dev).isolated_driver_bytes.load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(process_bytes(dev), 2_000 * MIB);
     }
 }

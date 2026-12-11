@@ -7,28 +7,31 @@ use serde::{Deserialize, Serialize};
 
 use super::super::Succession;
 use super::super::group::Peers;
-use super::super::numeric_gate::{CalibrationBaseline, GateTally, evaluate_gate};
+use super::super::numeric_gate::{
+    CalibrationBaseline, GateMetrics, GateTally, Verdict, evaluate_gate,
+};
 use super::super::replay::{StepOutputs, SuiteOutputs, batch_digest, is_verbatim_row_prefix};
-use super::ipc::Failure;
+use super::Failure;
 use super::memory::settle_nvml_outside;
 use super::replay::{
-    ReplayRun, merge_calibration_baselines, needs_forced_rerun, project_forced_for_half,
-    project_published_row_prefix, run_replay_suites, run_replay_suites_with_forced,
+    ReplayRun, calibrate_from_halves, merge_calibration_baselines, needs_forced_rerun,
+    project_forced_for_half, project_published_row_prefix, resolve_publish_baseline,
+    run_replay_suites, run_replay_suites_with_forced,
 };
 use super::session::Session;
 
 impl Session {
-    /// Looks up an already-published calibrated Gen 0 `GoldenRef` baseline for this exact epoch
-    /// identity and active `batch_digest`, returning `Ok(true)` when every peer agrees on a
-    /// non-empty (`rows > 0`) baseline.
-    fn reuse_published_calibration(
+    /// Reads an already-published calibrated Gen 0 `GoldenRef` baseline for this exact epoch
+    /// identity (and optionally active `batch_digest`) across peers. Propagates Storage Server /
+    /// I/O read failures as `Err(Failure)` rather than swallowing them into empty defaults.
+    fn read_published_calibration(
         &mut self,
         peers: &Peers,
         require_batch_match: bool,
-    ) -> std::result::Result<bool, Failure> {
+    ) -> std::result::Result<Option<CalibrationBaseline>, Failure> {
         let active_digest = batch_digest(&self.plan.batch);
-        let local_existing = if self.calibration.rows > 0 {
-            self.calibration
+        let local: std::result::Result<CalibrationBaseline, String> = if self.calibration.rows > 0 {
+            Ok(self.calibration)
         } else if self.ranks.iter().any(|rank| rank.golden_outputs.is_some()) {
             let epoch = self.publisher.epoch();
             match self.publisher.read(epoch) {
@@ -39,47 +42,64 @@ impl Session {
                         .is_none()
                         && (!require_batch_match
                             || existing.identity.batch_digest == active_digest)
-                        && existing.calibration.rows > 0 =>
+                        && existing.calibration.rows > 0
+                        && existing.calibration.non_finite_rows == 0
+                        && existing.calibration.eps_nat_max.is_finite()
+                        && existing.calibration.eps_nat_mean.is_finite() =>
                 {
-                    existing.calibration
+                    Ok(existing.calibration)
                 }
-                _ => CalibrationBaseline::default(),
+                Ok(_) => Ok(CalibrationBaseline::default()),
+                Err(error) => Err(format!(
+                    "reading epoch {epoch}'s published sanitizer reference failed: {error:#}"
+                )),
             }
         } else {
-            CalibrationBaseline::default()
+            Ok(CalibrationBaseline::default())
         };
 
-        let agreed = peers.agree(local_existing, merge_calibration_baselines)?;
-        if agreed.rows > 0 {
-            self.calibration = agreed;
-            self.calibrated = true;
-            return Ok(true);
+        let agreed = peers.agree(local, |parts| {
+            let mut cals = Vec::with_capacity(parts.len());
+            for part in parts {
+                match part {
+                    Ok(cal) => cals.push(cal),
+                    Err(reason) => return Err(reason),
+                }
+            }
+            Ok(merge_calibration_baselines(cals))
+        })?;
+        match agreed {
+            Ok(cal) if cal.rows > 0 => Ok(Some(cal)),
+            Ok(_) => Ok(None),
+            Err(reason) => Err(Failure {
+                reason,
+                poisoned: false,
+                agreed: true,
+                cancelled: false,
+            }),
         }
-        Ok(false)
     }
 
-    /// Ensures `self.calibration` carries a real `B/2` self-calibration baseline (`rows > 0`)
-    /// before publishing an `HSB1` reference, so no successor epoch ever inherits an uncalibrated
-    /// `(0.0, 0.0)` predecessor baseline (e.g. after `Succession::Uncompared`, `PublishReference`,
-    /// or an `exact_zero` `Verify` path).
-    ///
-    /// Reuses an already-computed in-session baseline or an already-published calibrated baseline
-    /// for this exact epoch identity without re-running `B/2`; otherwise runs
-    /// [`Self::ensure_calibrated`] collectively across all peers.
+    /// Ensures `self.calibration` carries a real `B/2` self-calibration baseline (`rows > 0`,
+    /// finite) before publishing an `HSB1` reference, using the shared production selector
+    /// [`resolve_publish_baseline`].
     pub(super) fn ensure_calibrated_for_publish(
         &mut self,
         peers: &Peers,
     ) -> std::result::Result<(), Failure> {
-        if self.reuse_published_calibration(peers, false)? {
-            return Ok(());
-        }
-        let _ = self.ensure_calibrated(peers)?;
+        let published_existing = self.read_published_calibration(peers, false)?;
+        let (baseline, _) = resolve_publish_baseline(self.calibration, published_existing, || {
+            let _ = self.ensure_calibrated(peers)?;
+            Ok(self.calibration)
+        })?;
+        self.calibration = baseline;
+        self.calibrated = true;
         Ok(())
     }
 
     /// Publishes pinned Gen 0 `GoldenRef` outputs and a non-empty `B/2 + B/2` self-calibration
-    /// baseline on this host's Storage Server for cross-epoch comparison. Skips redundant rewrites
-    /// when this exact epoch identity and pinned batch already hold a calibrated publication.
+    /// baseline on this host's Storage Server for cross-epoch comparison. Propagates Storage
+    /// Server / I/O errors instead of silently ignoring failed reads or writes.
     pub(super) fn publish(&mut self, peers: &Peers) -> std::result::Result<(), Failure> {
         self.ensure_calibrated_for_publish(peers)?;
         let Some(outputs) = self
@@ -91,25 +111,32 @@ impl Session {
         };
         let epoch = self.publisher.epoch();
         let active_digest = batch_digest(&self.plan.batch);
-        if let Ok(Some(existing)) = self.publisher.read(epoch)
-            && self
-                .identity
-                .uncompared(&existing.identity, epoch)
-                .is_none()
-            && existing.identity.batch_digest == active_digest
-            && existing.calibration.rows > 0
-        {
-            return Ok(());
+        match self.publisher.read(epoch) {
+            Ok(Some(existing))
+                if self
+                    .identity
+                    .uncompared(&existing.identity, epoch)
+                    .is_none()
+                    && existing.identity.batch_digest == active_digest
+                    && existing.calibration.rows > 0 =>
+            {
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(Failure::clean(format!(
+                    "reading epoch {epoch}'s Gen 0 GoldenRef reference before publish failed: \
+                     {error:#}"
+                )));
+            }
         }
-        if let Err(error) =
-            self.publisher
-                .publish(&self.identity, &self.plan.batch, outputs, &self.calibration)
-        {
-            tracing::warn!(
-                error = %format!("{error:#}"),
-                "sanitizer did not publish its Gen 0 GoldenRef reference on the host"
-            );
-        }
+        self.publisher
+            .publish(&self.identity, &self.plan.batch, outputs, &self.calibration)
+            .map_err(|error| {
+                Failure::clean(format!(
+                    "publishing epoch {epoch}'s Gen 0 GoldenRef reference failed: {error:#}"
+                ))
+            })?;
         Ok(())
     }
 
@@ -121,10 +148,12 @@ impl Session {
         &mut self,
         peers: &Peers,
     ) -> std::result::Result<Duration, Failure> {
-        if self.calibrated {
+        if self.calibrated && self.calibration.rows > 0 {
             return Ok(Duration::ZERO);
         }
-        if self.reuse_published_calibration(peers, true)? {
+        if let Some(reused) = self.read_published_calibration(peers, true)? {
+            self.calibration = reused;
+            self.calibrated = true;
             tracing::info!(
                 eps_nat_max = self.calibration.eps_nat_max,
                 eps_nat_mean = self.calibration.eps_nat_mean,
@@ -142,6 +171,7 @@ impl Session {
         let mut per_rank_halves: Vec<Vec<Option<SuiteOutputs>>> =
             vec![Vec::with_capacity(self.plan.halves.len()); self.ranks.len()];
         for (half_idx, half_plan) in self.plan.halves.iter().enumerate() {
+            peers.check_cancelled()?;
             let phase = if half_idx == 0 {
                 "golden_half_0"
             } else {
@@ -156,10 +186,6 @@ impl Session {
                         .map(|full| project_forced_for_half(&self.plan.full, half_plan, full))
                 })
                 .collect();
-            let turnstile = self
-                .turnstile
-                .as_deref()
-                .map(|client| (client, self.step_timeout));
             let results = run_replay_suites_with_forced(
                 &mut self.ranks,
                 None,
@@ -169,10 +195,15 @@ impl Session {
                     phase,
                     verify_poison: false,
                 },
-                turnstile,
                 peers,
             )
-            .map_err(|error| Failure::poisoned(format!("{error:#}")))?;
+            .map_err(|error| {
+                if peers.cancel_signal().is_cancelled() {
+                    Failure::cancelled(format!("{error:#}"))
+                } else {
+                    Failure::poisoned(format!("{error:#}"))
+                }
+            })?;
             for (rank_halves, (outputs, _)) in per_rank_halves.iter_mut().zip(results) {
                 rank_halves.push(outputs);
             }
@@ -181,22 +212,19 @@ impl Session {
             let _ = settle_nvml_outside(
                 rank.client.as_deref(),
                 rank.device,
+                self.offloaded,
                 "after_golden_calibration",
                 self.memory_limit,
             )
             .map_err(|error| Failure::clean(format!("{error:#}")))?;
         }
 
-        let assembled_halves: Vec<Option<SuiteOutputs>> = per_rank_halves
-            .iter()
-            .map(|halves| self.plan.reassemble_halves(halves))
-            .collect();
         let refs: Vec<Option<&SuiteOutputs>> = self
             .ranks
             .iter()
             .map(|rank| rank.golden_outputs.as_ref())
             .collect();
-        let tally = GateTally::of(&self.plan.full, &refs, &assembled_halves);
+        let tally = calibrate_from_halves(&self.plan, &refs, &per_rank_halves);
         let calibration = peers.agree(tally, |parts| {
             let mut iter = parts.into_iter();
             let mut merged = iter.next().unwrap_or_default();
@@ -205,13 +233,18 @@ impl Session {
             }
             merged.into_calibration()
         })?;
-        if calibration.non_finite_rows > 0
+        if calibration.rows == 0
+            || calibration.non_finite_rows > 0
             || !calibration.eps_nat_max.is_finite()
             || !calibration.eps_nat_mean.is_finite()
         {
             return Err(Failure::poisoned(format!(
-                "GoldenRef B/2 self-calibration produced non-finite logits ({} non-finite rows)",
-                calibration.non_finite_rows
+                "GoldenRef B/2 self-calibration produced invalid or incomplete baseline \
+                 (rows={}, non_finite_rows={}, eps_nat_max={}, eps_nat_mean={})",
+                calibration.rows,
+                calibration.non_finite_rows,
+                calibration.eps_nat_max,
+                calibration.eps_nat_mean,
             )));
         }
         self.calibration = calibration;
@@ -238,20 +271,40 @@ impl Session {
         tolerance: f64,
         peers: &Peers,
     ) -> std::result::Result<Succession, Failure> {
+        peers.check_cancelled()?;
         #[derive(Clone, Serialize, Deserialize)]
         enum LocalReference {
             /// This host holds a compatible published `GoldenRef` for `predecessor`; carries only
             /// the tiny teacher-forcing skeleton (`chosen`/`futures`/`lengths`, empty `logits`)
-            /// to broadcast to newly-joined peer hosts (e.g., `r1` during `TP4(r0) -> TP8(r0+r1)`).
-            Found(SuiteOutputs),
+            /// to broadcast to newly-joined peer hosts (e.g., `r1` during `TP4(r0) -> TP8(r0+r1)`),
+            /// plus whether the predecessor identity is cryptographically isomorphic to `self`.
+            Found {
+                skeleton: SuiteOutputs,
+                isomorphic: bool,
+                pred_cal: CalibrationBaseline,
+            },
             /// This host read a published reference whose checkpoint, format, or replay batch
-            /// changed (or failed to read storage), requiring a fresh `GoldenRef`.
+            /// legitimately changed, requiring a fresh `GoldenRef` (`Succession::Uncompared`).
             Incompatible(String),
+            /// Reading the published reference from host Storage Server failed due to an I/O,
+            /// storage, or decode error: MUST fail the update, NEVER downgrade to `Uncompared`.
+            ReadError(String),
             /// Predecessor published no reference on this host (expected on newly-joined hosts in
             /// cross-host expansion; only causes `Uncompared` if NO participating host has one).
             Missing(String),
             /// No rank on this host computes logits.
             NoLogits,
+        }
+
+        #[derive(Clone, Serialize, Deserialize)]
+        enum AgreedReference {
+            Found {
+                skeleton: SuiteOutputs,
+                isomorphic: bool,
+                pred_cal: CalibrationBaseline,
+            },
+            Uncompared(String),
+            ReadError(String),
         }
 
         let read_began = Instant::now();
@@ -263,6 +316,8 @@ impl Session {
         } else {
             match self.publisher.read(predecessor) {
                 Ok(Some(mut read_pub)) => {
+                    let isomorphic = self.identity.isomorphic_to(&read_pub.identity)
+                        && read_pub.calibration.rows > 0;
                     let compat = match self.identity.uncompared(&read_pub.identity, predecessor) {
                         None => Ok(()),
                         Some(reason) => {
@@ -272,8 +327,7 @@ impl Session {
                             // predecessor's batch, project the predecessor's scored logits and
                             // teacher-forcing outputs onto those exact `k` rows instead of
                             // skipping cross-epoch `NumericGate` verification.
-                            if self.identity.checkpoint == read_pub.identity.checkpoint
-                                && self.identity.format == read_pub.identity.format
+                            if self.identity.same_weights(&read_pub.identity)
                                 && is_verbatim_row_prefix(&self.plan.batch, &read_pub.batch)
                                 && let Some(projected) = project_published_row_prefix(
                                     &read_pub.batch,
@@ -299,6 +353,7 @@ impl Session {
                     match compat {
                         Err(reason) => LocalReference::Incompatible(reason),
                         Ok(()) => {
+                            let pred_cal = read_pub.calibration;
                             let skeleton = SuiteOutputs {
                                 steps: read_pub
                                     .outputs
@@ -315,7 +370,11 @@ impl Session {
                                     .collect(),
                             };
                             published = Some(read_pub);
-                            LocalReference::Found(skeleton)
+                            LocalReference::Found {
+                                skeleton,
+                                isomorphic: isomorphic && narrowed_note.is_none(),
+                                pred_cal,
+                            }
                         }
                     }
                 }
@@ -323,46 +382,102 @@ impl Session {
                     "epoch {predecessor} published no sanitizer reference on the host of rank {}",
                     self.ranks[0].model_runner.rank()
                 )),
-                Err(error) => LocalReference::Incompatible(format!(
-                    "epoch {predecessor}'s sanitizer reference on the host of rank {} could not \
-                     be read: {error:#}",
+                Err(error) => LocalReference::ReadError(format!(
+                    "reading epoch {predecessor}'s sanitizer reference on the host of rank {} \
+                     failed: {error:#}",
                     self.ranks[0].model_runner.rank()
                 )),
             }
         };
 
-        let agreed_forced: std::result::Result<SuiteOutputs, String> =
-            peers.agree(local_ref, |parts| {
-                let mut found = None;
-                let mut first_missing = None;
-                for part in parts {
-                    match part {
-                        LocalReference::Incompatible(reason) => return Err(reason),
-                        LocalReference::Found(skeleton) if found.is_none() => {
+        let agreed_forced = peers.agree(local_ref, |parts| {
+            let mut found = None;
+            let mut first_incompatible = None;
+            let mut first_missing = None;
+            let mut any_found = false;
+            let mut all_isomorphic = true;
+            let mut cals = Vec::new();
+            for part in parts {
+                match part {
+                    // Storage/I/O read errors take highest priority and MUST fail the update.
+                    LocalReference::ReadError(reason) => return AgreedReference::ReadError(reason),
+                    LocalReference::Incompatible(reason) => {
+                        if first_incompatible.is_none() {
+                            first_incompatible = Some(reason);
+                        }
+                    }
+                    LocalReference::Found {
+                        skeleton,
+                        isomorphic,
+                        pred_cal,
+                    } => {
+                        any_found = true;
+                        all_isomorphic &= isomorphic;
+                        cals.push(pred_cal);
+                        if found.is_none() {
                             found = Some(skeleton);
                         }
-                        LocalReference::Found(_) => {}
-                        LocalReference::Missing(reason) if first_missing.is_none() => {
+                    }
+                    LocalReference::Missing(reason) => {
+                        all_isomorphic = false;
+                        if first_missing.is_none() {
                             first_missing = Some(reason);
                         }
-                        LocalReference::Missing(_) | LocalReference::NoLogits => {}
                     }
+                    LocalReference::NoLogits => {}
                 }
-                if let Some(skeleton) = found {
-                    Ok(skeleton)
-                } else if let Some(reason) = first_missing {
-                    Err(reason)
-                } else {
-                    Err("no rank of the sanitizer computes logits".to_owned())
+            }
+            if let Some(reason) = first_incompatible {
+                AgreedReference::Uncompared(reason)
+            } else if let Some(skeleton) = found {
+                AgreedReference::Found {
+                    skeleton,
+                    isomorphic: any_found && all_isomorphic,
+                    pred_cal: merge_calibration_baselines(cals),
                 }
-            })?;
-        let forced_skeleton = match agreed_forced {
-            Ok(skeleton) => skeleton,
-            Err(reason) => {
+            } else if let Some(reason) = first_missing {
+                AgreedReference::Uncompared(reason)
+            } else {
+                AgreedReference::Uncompared("no rank of the sanitizer computes logits".to_owned())
+            }
+        })?;
+        let (forced_skeleton, isomorphic_predecessor, agreed_pred_cal) = match agreed_forced {
+            AgreedReference::Found {
+                skeleton,
+                isomorphic,
+                pred_cal,
+            } => (skeleton, isomorphic, pred_cal),
+            AgreedReference::Uncompared(reason) => {
                 self.publish(peers)?;
                 return Ok(Succession::Uncompared(reason));
             }
+            AgreedReference::ReadError(reason) => {
+                return Err(Failure {
+                    reason,
+                    poisoned: false,
+                    agreed: true,
+                    cancelled: false,
+                });
+            }
         };
+
+        if isomorphic_predecessor {
+            if agreed_pred_cal.rows > 0 {
+                self.calibration = agreed_pred_cal;
+                self.calibrated = true;
+            }
+            self.publish(peers)?;
+            tracing::info!(
+                predecessor,
+                read_ms = read_began.elapsed().as_millis() as u64,
+                "sanitizer skipped redundant cross-epoch GPU replay for isomorphic epoch"
+            );
+            return Ok(Succession::Judged {
+                metrics: Box::new(GateMetrics::default()),
+                verdict: Verdict::Admitted,
+                reordered: None,
+            });
+        }
 
         let read_ms = read_began.elapsed().as_millis() as u64;
         let baseline_outputs = published.as_ref().map(|published| &published.outputs);
@@ -382,10 +497,6 @@ impl Session {
         })?;
 
         let suite_began = Instant::now();
-        let turnstile = self
-            .turnstile
-            .as_deref()
-            .map(|client| (client, self.step_timeout));
         let forced_results = if rerun {
             Some(
                 run_replay_suites(
@@ -397,14 +508,17 @@ impl Session {
                         phase: "succeed_cross_epoch",
                         verify_poison: true,
                     },
-                    turnstile,
                     peers,
                 )
                 .map_err(|error| {
-                    Failure::poisoned(format!(
-                        "running cross-epoch sanitizer replay against epoch {predecessor}: \
-                         {error:#}"
-                    ))
+                    if peers.cancel_signal().is_cancelled() {
+                        Failure::cancelled(format!("{error:#}"))
+                    } else {
+                        Failure::poisoned(format!(
+                            "running cross-epoch sanitizer replay against epoch {predecessor}: \
+                             {error:#}"
+                        ))
+                    }
                 })?,
             )
         } else {
@@ -494,12 +608,7 @@ impl Session {
         } else {
             let cal_elapsed = self.ensure_calibrated(peers)?;
             let target_cal = self.calibration;
-            let merged_cal = CalibrationBaseline {
-                eps_nat_max: pred_cal.eps_nat_max.max(target_cal.eps_nat_max),
-                eps_nat_mean: pred_cal.eps_nat_mean.max(target_cal.eps_nat_mean),
-                rows: pred_cal.rows.max(target_cal.rows),
-                non_finite_rows: pred_cal.non_finite_rows + target_cal.non_finite_rows,
-            };
+            let merged_cal = merge_calibration_baselines([pred_cal, target_cal]);
             (cal_elapsed.as_millis() as u64, merged_cal)
         };
         let metrics = merged_tally.into_metrics(effective_cal, tolerance);

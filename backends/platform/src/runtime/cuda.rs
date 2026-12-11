@@ -128,7 +128,7 @@ impl CudaCopyBackend {
         // recorded in `self.contexts` so `CudaRuntime::health()` monitors it even when opened with
         // an initially empty device list.
         let _ctx = self.context_for(device)?;
-        let background = Stream::with_least_priority(device)?;
+        let background = Stream::with_transfer_priority(device)?;
         let critical = Stream::with_serving_priority(device)?;
         let pair = streams.entry(device).or_insert(DeviceCopyStreams {
             background,

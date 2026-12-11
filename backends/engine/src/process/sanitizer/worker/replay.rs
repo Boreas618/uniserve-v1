@@ -1,15 +1,17 @@
 //! Sanitizer replay execution, async page-locked DMA readback, teacher-forcing, and output
 //! projection for `B/2 + B/2` self-calibration and cross-epoch row-prefix comparisons.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use half::{bf16, f16};
+use platform::driver_gate::{GroupHold, GroupMember, GroupMode};
 use platform::{PinnedBuffer, Stream};
 use tensor::{DType, Tensor};
 
+use crate::process::control::host::CancelSignal;
 use crate::runner::Forward;
 use crate::runner::buckets::Bucket;
 use crate::runner::step;
@@ -17,17 +19,14 @@ use crate::storage::allocation::Storage;
 use crate::storage::pool::{KvStorage, PageTable};
 
 use super::super::group::Peers;
-use super::super::numeric_gate::CalibrationBaseline;
-#[cfg(test)]
-use super::super::numeric_gate::{GateMetrics, GateTally, Verdict, evaluate_gate};
+use super::super::numeric_gate::{
+    CalibrationBaseline, GateMetrics, GateTally, Verdict, evaluate_gate,
+};
 use super::super::poison::{POISON_WORD, PoisonLayout, PoisonTampering, verify_poison_slice};
 use super::super::progress::Watch;
-#[cfg(test)]
-use super::super::replay::CalibratedPlan;
 use super::super::replay::{
-    ReplayBatch, ReplayPlan, ReplayShape, ReplayStep, StepOutputs, SuiteOutputs,
+    CalibratedPlan, ReplayBatch, ReplayPlan, ReplayShape, ReplayStep, StepOutputs, SuiteOutputs,
 };
-use super::super::turnstile::{RankGang, TurnstileClient};
 use super::candidate::Candidate;
 use super::rank::{GoldenRank, PinnedReadback, reset_region, spawn_rank};
 
@@ -40,6 +39,283 @@ pub(super) struct ReplayRun {
     pub(super) verify_poison: bool,
 }
 
+struct StepSyncState {
+    round: u64,
+    arrived: usize,
+    pending_holds: Vec<Arc<GroupHold>>,
+    aborted: Option<String>,
+}
+
+/// Local multi-rank rendezvous ensuring all local sanitizer TP/EP ranks acquire one shared
+/// [`GroupHold`] per GPU step (preventing concurrent `driver_op` or stream-capture arrivals from
+/// splitting local collective ranks) and aborting in microseconds when [`CancelSignal`] triggers
+/// or any sibling rank fails.
+pub(super) struct StepSync {
+    ranks: usize,
+    cancel: Arc<CancelSignal>,
+    state: Mutex<StepSyncState>,
+    cv: Condvar,
+}
+
+/// Per-rank RAII permit for one GPU step: drops [`GroupMember`] before its shared [`GroupHold`]
+/// so `ThreadLockState` clears before the global gate releases and before `stream.synchronize()`.
+pub(super) struct StepPermit {
+    _member: GroupMember,
+    _hold: Option<Arc<GroupHold>>,
+}
+
+/// Aborts a [`StepSync`] if a rank thread exits early without calling [`Self::finish`].
+pub(super) struct StepSyncGuard<'a> {
+    sync: &'a StepSync,
+    reason: &'static str,
+    finished: bool,
+}
+
+impl<'a> StepSyncGuard<'a> {
+    pub(super) fn new(sync: &'a StepSync, reason: &'static str) -> Self {
+        Self {
+            sync,
+            reason,
+            finished: false,
+        }
+    }
+
+    pub(super) fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for StepSyncGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.sync.abort(self.reason);
+        }
+    }
+}
+
+impl StepSync {
+    pub(super) fn new(ranks: usize, cancel: Arc<CancelSignal>) -> Arc<Self> {
+        let sync = Arc::new(Self {
+            ranks,
+            cancel: Arc::clone(&cancel),
+            state: Mutex::new(StepSyncState {
+                round: 0,
+                arrived: 0,
+                pending_holds: Vec::new(),
+                aborted: None,
+            }),
+            cv: Condvar::new(),
+        });
+        let weak = Arc::downgrade(&sync);
+        cancel.on_cancel(move || {
+            if let Some(sync) = weak.upgrade() {
+                sync.abort("sanitizer replay cancelled");
+            }
+        });
+        sync
+    }
+
+    pub(super) fn abort(&self, reason: impl Into<String>) {
+        let mut state = service::lock(&self.state);
+        if state.aborted.is_none() {
+            state.aborted = Some(reason.into());
+        }
+        state.pending_holds.clear();
+        self.cv.notify_all();
+    }
+
+    /// Rendezvous all local sanitizer ranks and enters one shared [`GroupHold`] in `mode`.
+    ///
+    /// Lock order: `StepSync::state` is released before calling `GroupHold::acquire(mode)` so
+    /// global `driver_gate` acquisition never nests under a local mutex and cancellation can
+    /// always wake waiting ranks immediately.
+    pub(super) fn enter(&self, mode: GroupMode) -> Result<StepPermit> {
+        if self.cancel.is_cancelled() {
+            bail!("sanitizer replay cancelled");
+        }
+        if self.ranks <= 1 {
+            return Ok(StepPermit {
+                _member: GroupHold::enter(mode),
+                _hold: None,
+            });
+        }
+        let mut state = service::lock(&self.state);
+        if let Some(reason) = &state.aborted {
+            bail!("{reason}");
+        }
+        let my_round = state.round;
+        state.arrived += 1;
+        if state.arrived == self.ranks {
+            drop(state);
+            let hold = Arc::new(GroupHold::acquire(mode));
+            let mut state = service::lock(&self.state);
+            if let Some(reason) = state.aborted.clone() {
+                drop(state);
+                drop(hold);
+                bail!("{reason}");
+            }
+            if self.cancel.is_cancelled() {
+                state.aborted = Some("sanitizer replay cancelled".to_owned());
+                self.cv.notify_all();
+                drop(state);
+                drop(hold);
+                bail!("sanitizer replay cancelled");
+            }
+            state.pending_holds = (1..self.ranks).map(|_| Arc::clone(&hold)).collect();
+            state.round += 1;
+            state.arrived = 0;
+            self.cv.notify_all();
+            drop(state);
+            let member = hold.join();
+            return Ok(StepPermit {
+                _member: member,
+                _hold: Some(hold),
+            });
+        }
+
+        while state.round == my_round && state.aborted.is_none() {
+            state = self
+                .cv
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if let Some(reason) = &state.aborted {
+            bail!("{reason}");
+        }
+        let hold = state
+            .pending_holds
+            .pop()
+            .ok_or_else(|| anyhow!("sanitizer step barrier lost its shared driver_gate hold"))?;
+        drop(state);
+        let member = hold.join();
+        Ok(StepPermit {
+            _member: member,
+            _hold: Some(hold),
+        })
+    }
+}
+
+/// Captures CUDA graphs on each sanitizer rank's least-priority primary-context stream for every
+/// decode or repeated bucket in `plan`, returning the set of bucket indices captured cleanly by
+/// every participating rank across all hosts.
+fn capture_shadow_buckets(
+    ranks: &mut [GoldenRank],
+    candidates: Option<&mut [Candidate]>,
+    plan: &ReplayPlan,
+    peers: &Peers,
+) -> Result<BTreeSet<usize>> {
+    peers
+        .check_cancelled()
+        .map_err(|failure| anyhow!(failure.reason))?;
+    let mut bucket_counts = vec![0_usize; plan.buckets.len()];
+    for step in &plan.steps {
+        if let Some(slot) = bucket_counts.get_mut(step.bucket) {
+            *slot += 1;
+        }
+    }
+    let wanted: Vec<usize> = plan
+        .buckets
+        .iter()
+        .enumerate()
+        .filter(|&(idx, bucket)| {
+            bucket_counts[idx] > 0 && (bucket.is_decode() || bucket_counts[idx] >= 2)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if wanted.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+
+    let cancel = peers.cancel_signal();
+    let mut candidate_iter = candidates.map(|slice| slice.iter_mut());
+    let per_rank: Vec<BTreeSet<usize>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranks
+            .iter_mut()
+            .enumerate()
+            .map(|(index, rank)| {
+                let candidate = candidate_iter.as_mut().and_then(Iterator::next);
+                let wanted = &wanted;
+                let cancel = Arc::clone(cancel);
+                spawn_rank(scope, index, move || {
+                    let (runner, kernels) = match candidate {
+                        Some(candidate) => {
+                            let kernels = Arc::clone(&candidate.kernels);
+                            match candidate.replacement.as_mut() {
+                                Some((_, runner, _, _)) => (runner, kernels),
+                                None => (&mut rank.runner, kernels),
+                            }
+                        }
+                        None => (&mut rank.runner, Arc::clone(&rank.kernels)),
+                    };
+                    let graphs = Forward::graphs(runner);
+                    let mut captured = BTreeSet::new();
+                    for &bucket_idx in wanted {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let bucket = &plan.buckets[bucket_idx];
+                        if graphs.has_shadow_graph(bucket, kernels.number()) {
+                            captured.insert(bucket_idx);
+                            continue;
+                        }
+                        match graphs.capture_shadow_bucket(
+                            runner,
+                            bucket,
+                            Arc::clone(&kernels),
+                            |block| runner.idle_inputs(bucket, block),
+                            || runner.shadow_forward(bucket),
+                        ) {
+                            Ok(()) => {
+                                captured.insert(bucket_idx);
+                            }
+                            Err(error) => {
+                                tracing::info!(
+                                    rank = index,
+                                    %bucket,
+                                    generation = kernels.number(),
+                                    %error,
+                                    "sanitizer bucket graph capture skipped; using eager replay"
+                                );
+                            }
+                        }
+                    }
+                    captured
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(index, spawned)| {
+                let handle = spawned
+                    .with_context(|| format!("starting sanitizer rank {index}'s capture thread"))?;
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("a sanitizer rank's graph capture panicked"))
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    peers
+        .check_cancelled()
+        .map_err(|failure| anyhow!(failure.reason))?;
+
+    let mut local_all: BTreeSet<usize> = wanted.into_iter().collect();
+    for set in &per_rank {
+        local_all.retain(|idx| set.contains(idx));
+    }
+    let agreed = peers
+        .agree(local_all, |parts| {
+            let mut iter = parts.into_iter();
+            let mut common = iter.next().unwrap_or_default();
+            for next in iter {
+                common.retain(|idx| next.contains(idx));
+            }
+            common
+        })
+        .map_err(|failure| anyhow!(failure.reason))?;
+    Ok(agreed)
+}
+
 /// Runs `plan` across all local ranks, defaulting teacher-forcing to each rank's pinned
 /// `golden_outputs` when verifying candidates or to `forced` on ranks that compute logits.
 pub(super) fn run_replay_suites(
@@ -48,7 +324,6 @@ pub(super) fn run_replay_suites(
     plan: &ReplayPlan,
     forced: Option<&SuiteOutputs>,
     run: ReplayRun,
-    turnstile: Option<(&TurnstileClient, Duration)>,
     peers: &Peers,
 ) -> Result<Vec<RankSuiteResult>> {
     let forced_per_rank: Vec<Option<SuiteOutputs>> = ranks
@@ -61,35 +336,22 @@ pub(super) fn run_replay_suites(
             }
         })
         .collect();
-    run_replay_suites_with_forced(
-        ranks,
-        candidates,
-        plan,
-        &forced_per_rank,
-        run,
-        turnstile,
-        peers,
-    )
+    run_replay_suites_with_forced(ranks, candidates, plan, &forced_per_rank, run, peers)
 }
 
 /// Runs `plan` in parallel across all local ranks with per-rank teacher-forcing references.
 pub(super) fn run_replay_suites_with_forced(
     ranks: &mut [GoldenRank],
-    candidates: Option<&mut [Candidate]>,
+    mut candidates: Option<&mut [Candidate]>,
     plan: &ReplayPlan,
     forced_per_rank: &[Option<SuiteOutputs>],
     run: ReplayRun,
-    turnstile: Option<(&TurnstileClient, Duration)>,
     peers: &Peers,
 ) -> Result<Vec<RankSuiteResult>> {
+    let graphed_buckets = capture_shadow_buckets(ranks, candidates.as_deref_mut(), plan, peers)?;
+    let cancel = peers.cancel_signal();
+    let sync = StepSync::new(ranks.len(), Arc::clone(cancel));
     let mut candidate_iter = candidates.map(|slice| slice.iter_mut());
-    let gang = (turnstile.is_some() || peers.spans_hosts()).then(|| {
-        let (client, timeout) = match turnstile {
-            Some((client, timeout)) => (Some(client), timeout),
-            None => (None, Duration::ZERO),
-        };
-        RankGang::new(ranks.len(), client, Some(peers), timeout)
-    });
 
     std::thread::scope(|scope| {
         let handles: Vec<_> = ranks
@@ -98,10 +360,12 @@ pub(super) fn run_replay_suites_with_forced(
             .enumerate()
             .map(|(index, (rank, forced))| {
                 let candidate = candidate_iter.as_mut().and_then(Iterator::next);
-                let gang_ref = gang.as_ref();
+                let sync = Arc::clone(&sync);
+                let cancel = Arc::clone(cancel);
+                let graphed_buckets = &graphed_buckets;
                 spawn_rank(scope, index, move || {
-                    let gang_guard =
-                        gang_ref.map(|g| g.guard("sanitizer rank exited replay early"));
+                    let sync_guard =
+                        StepSyncGuard::new(&sync, "sanitizer rank exited replay early");
                     let outcome = reported(
                         index,
                         run_replay_suite(
@@ -111,14 +375,11 @@ pub(super) fn run_replay_suites_with_forced(
                             plan,
                             forced.as_ref(),
                             run,
-                            gang_ref,
+                            (&sync, &cancel, graphed_buckets),
                         ),
                     );
-                    if let Ok((outputs, _)) = &outcome
-                        && (outputs.is_some() || plan.steps.len() <= 1)
-                        && let Some(guard) = gang_guard
-                    {
-                        guard.finish();
+                    if outcome.is_ok() {
+                        sync_guard.finish();
                     }
                     outcome
                 })
@@ -152,7 +413,7 @@ fn run_replay_suite(
     plan: &ReplayPlan,
     forced: Option<&SuiteOutputs>,
     run: ReplayRun,
-    gang: Option<&RankGang<'_>>,
+    (sync, cancel, graphed_buckets): (&StepSync, &CancelSignal, &BTreeSet<usize>),
 ) -> Result<RankSuiteResult> {
     let (runner, union_owner, region, kernels) = match candidate {
         Some(candidate) => {
@@ -187,7 +448,9 @@ fn run_replay_suite(
         watch: &rank.watch,
         rank_index,
         phase: run.phase,
-        gang,
+        sync,
+        cancel,
+        graphed_buckets,
     };
     let outputs = run_replay_steps(&mut side, plan, forced)?;
     let tampering = if run.verify_poison {
@@ -261,12 +524,13 @@ struct RankSide<'a> {
     watch: &'a Arc<Watch>,
     rank_index: usize,
     phase: &'static str,
-    gang: Option<&'a RankGang<'a>>,
+    sync: &'a StepSync,
+    cancel: &'a CancelSignal,
+    graphed_buckets: &'a BTreeSet<usize>,
 }
 
 /// Metadata for a single replay step's async DMA copies queued into a rank's reusable
-/// [`PinnedBuffer`] before [`crate::runner::graphs::Graphs::run_shadow_eager`]'s single stream
-/// synchronization.
+/// [`PinnedBuffer`] before the step's single stream synchronization.
 struct StagedReadback {
     pinned: Arc<PinnedBuffer>,
     issued: platform::Event<platform::Recording>,
@@ -277,10 +541,10 @@ struct StagedReadback {
 
 impl ReplaySide for RankSide<'_> {
     fn start(&mut self, plan: &ReplayPlan) -> Result<()> {
-        self.watch.phase(self.phase);
-        if let Some(gang) = self.gang {
-            gang.wait_local_idle()?;
+        if self.cancel.is_cancelled() {
+            bail!("sanitizer replay cancelled");
         }
+        self.watch.phase(self.phase);
         let active_runs: Vec<(u64, u64)> = self
             .poison_layout
             .active_ranges
@@ -295,6 +559,9 @@ impl ReplaySide for RankSide<'_> {
     }
 
     fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
+        if self.cancel.is_cancelled() {
+            bail!("sanitizer replay cancelled");
+        }
         let step = &plan.steps[index];
         let total = plan.steps.len();
         self.watch
@@ -307,22 +574,57 @@ impl ReplaySide for RankSide<'_> {
         let tables = self.tables;
         let kernels = Arc::clone(&self.kernels);
         let watch = Arc::clone(self.watch);
-        let gpu_began = Instant::now();
-        let run_gpu_step = || -> Result<(Option<StagedReadback>, Duration)> {
-            let launched = Instant::now();
-            match self.union_owner.as_deref_mut() {
-                Some(owner) => owner.prepare_shadow_exchange(bucket)?,
-                None => self.runner.prepare_shadow_exchange(bucket)?,
-            }
-            let runner = &*self.runner;
-            let readback = &mut *self.readback;
-            let staged = Forward::graphs(runner).run_shadow_eager(
+        let sync = self.sync;
+        let graphed = self.graphed_buckets.contains(&step.bucket);
+
+        let launched = Instant::now();
+        match self.union_owner.as_deref_mut() {
+            Some(owner) => owner.prepare_shadow_exchange(bucket)?,
+            None => self.runner.prepare_shadow_exchange(bucket)?,
+        }
+        let runner = &*self.runner;
+        let readback = &mut *self.readback;
+        let staged = if graphed {
+            Forward::graphs(runner).run_shadow_graphed(
+                runner,
+                (bucket, kernels),
+                |block| runner.probe_inputs(bucket, &step.columns, tables, block),
+                || runner.shadow_forward(bucket).map(drop),
+                || {
+                    sync.enter(GroupMode::GraphSubmit)
+                        .map_err(|error| crate::error::Error::Invariant(format!("{error:#}")))
+                },
+                |outputs, stream| {
+                    let Some((chosen, logits)) = outputs else {
+                        return Ok(None);
+                    };
+                    let staged = queue_probe_readback(
+                        runner,
+                        stream,
+                        readback,
+                        (chosen, logits),
+                        scored,
+                        speculates,
+                    )?;
+                    Ok(Some(staged))
+                },
+            )?
+        } else {
+            Forward::graphs(runner).run_shadow_eager(
                 runner,
                 bucket,
                 (kernels, watch as _),
                 |block| runner.probe_inputs(bucket, &step.columns, tables, block),
                 |stream| {
-                    let Some((chosen, logits)) = runner.shadow_forward(bucket)? else {
+                    // Hold `GroupMode::Eager` strictly across `shadow_forward` and drop it before
+                    // `queue_probe_readback` (which may allocate pinned memory) and stream sync.
+                    let outputs = {
+                        let _permit = sync.enter(GroupMode::Eager).map_err(|error| {
+                            crate::error::Error::Invariant(format!("{error:#}"))
+                        })?;
+                        runner.shadow_forward(bucket)?
+                    };
+                    let Some((chosen, logits)) = outputs else {
                         return Ok(None);
                     };
                     let staged = queue_probe_readback(
@@ -335,13 +637,9 @@ impl ReplaySide for RankSide<'_> {
                     )?;
                     Ok(Some(staged))
                 },
-            )?;
-            Ok((staged, launched.elapsed()))
+            )?
         };
-        let (staged, gpu_elapsed) = match self.gang {
-            Some(gang) => gang.run_step(self.rank_index, run_gpu_step)?,
-            None => run_gpu_step()?,
-        };
+        let gpu_elapsed = launched.elapsed();
         let Some(staged) = staged else {
             return Ok(None);
         };
@@ -354,8 +652,8 @@ impl ReplaySide for RankSide<'_> {
                 total_steps = total,
                 label = step.label,
                 scored = step.scored,
+                graphed,
                 gpu_step_ms = gpu_elapsed.as_millis() as u64,
-                wait_and_gpu_ms = gpu_began.elapsed().as_millis() as u64,
                 elapsed_ms = began.elapsed().as_millis() as u64,
                 "sanitizer replay step completed"
             );
@@ -364,24 +662,24 @@ impl ReplaySide for RankSide<'_> {
     }
 
     fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
-        if let Some(gang) = self.gang {
-            gang.wait_local_idle()?;
+        if self.cancel.is_cancelled() {
+            bail!("sanitizer replay cancelled");
         }
         Ok(self.runner.set_probe_futures(slot, futures)?)
     }
 
     fn force_batch(&mut self, updates: &[(u32, &[u32])]) -> Result<()> {
-        if let Some(gang) = self.gang {
-            gang.wait_local_idle()?;
+        if self.cancel.is_cancelled() {
+            bail!("sanitizer replay cancelled");
         }
         Ok(self.runner.set_probe_futures_batch(updates)?)
     }
 
     fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
-        self.watch.phase("verifying PoisonPool bystander integrity");
-        if let Some(gang) = self.gang {
-            gang.wait_local_idle()?;
+        if self.cancel.is_cancelled() {
+            bail!("sanitizer replay cancelled");
         }
+        self.watch.phase("verifying PoisonPool bystander integrity");
         let cache = service::lock(self.cache);
         let held = cache.arena_held_bytes();
         let verified = self.poison_layout.verified_ranges(held);
@@ -556,7 +854,7 @@ fn slot_full_row(plan: &ReplayPlan, slot: i32) -> Option<usize> {
 
 /// Projects `full`'s teacher-forcing outputs onto `half_plan`'s steps so `GoldenRef`'s `B/2 + B/2`
 /// self-calibration follows the exact same token prefixes as `full`.
-pub(super) fn project_forced_for_half(
+pub(in crate::process::sanitizer) fn project_forced_for_half(
     full_plan: &ReplayPlan,
     half_plan: &ReplayPlan,
     full_outputs: &SuiteOutputs,
@@ -823,97 +1121,93 @@ pub(in crate::process::sanitizer) fn project_published_row_prefix(
     Some(SuiteOutputs { steps })
 }
 
+/// Propagates `NaN` rather than silently discarding it (unlike IEEE-754 `f64::max`), so a corrupt
+/// or incomplete calibration baseline can never be masked by a sibling host or default `0.0`.
+fn max_propagating_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+
 /// Merges peer [`CalibrationBaseline`] observations across hosts by taking the conservative
-/// element-wise maximum of `eps_nat_max`, `eps_nat_mean`, and `rows`, and summing non-finite rows.
+/// element-wise maximum of `eps_nat_max`, `eps_nat_mean`, and `rows`, summing non-finite rows,
+/// and propagating `NaN`.
 pub(crate) fn merge_calibration_baselines(
     parts: impl IntoIterator<Item = CalibrationBaseline>,
 ) -> CalibrationBaseline {
     let mut cal = CalibrationBaseline::default();
     for part in parts {
-        cal.eps_nat_max = cal.eps_nat_max.max(part.eps_nat_max);
-        cal.eps_nat_mean = cal.eps_nat_mean.max(part.eps_nat_mean);
+        cal.eps_nat_max = max_propagating_nan(cal.eps_nat_max, part.eps_nat_max);
+        cal.eps_nat_mean = max_propagating_nan(cal.eps_nat_mean, part.eps_nat_mean);
         cal.rows = cal.rows.max(part.rows);
         cal.non_finite_rows += part.non_finite_rows;
     }
     cal
 }
 
-/// High-level pure-pipeline helper used by behavioral tests to exercise the exact sanitizer flow
-/// (pinned Gen 0 `GoldenRef` full -> Candidate full + `PoisonPool` bystander verification ->
-/// mathematically equivalent lazy `B/2 + B/2` self-calibration only on non-zero divergence or hard
-/// gate failure -> [`evaluate_gate`]) over any [`ReplaySide`] pair.
-#[cfg(test)]
-pub(crate) fn run_calibrated_verification<G: ReplaySide, C: ReplaySide>(
-    golden: &mut G,
-    candidate: &mut C,
-    plan: &CalibratedPlan,
+/// Production candidate-vs-`GoldenRef` lazy self-calibration and gate evaluation step shared by
+/// [`super::session::Session::compare_staged`] and behavioral tests (zero `#[cfg(test)]` pipeline
+/// duplication).
+///
+/// When every hard gate passed with full coverage and exact zero divergence, skips `calibrate`
+/// (`calibration_ran == false`). Otherwise invokes `calibrate` to obtain the matched-sample `B/2`
+/// [`CalibrationBaseline`] and evaluates [`evaluate_gate`] under `tolerance`.
+pub(in crate::process::sanitizer) fn evaluate_candidate_tally<E>(
+    agreed_tally: GateTally,
     tolerance: f64,
-) -> Result<(GateMetrics, Verdict)> {
-    let (metrics, verdict, _) =
-        run_lazy_calibrated_verification(golden, candidate, plan, tolerance)?;
-    Ok((metrics, verdict))
-}
-
-/// Pure-CPU calibration helper mirroring
-/// [`super::session::Session::ensure_calibrated_for_publish`]: reuses any already-populated
-/// (`rows > 0`) in-session or published baseline without re-running `B/2`, and otherwise executes
-/// matched-sample `B/2` self-calibration on `golden` so no published `HSB1` reference ever carries
-/// `rows == 0` (`eps_nat = 0.0`).
-#[cfg(test)]
-pub(crate) fn resolve_publish_calibration<G: ReplaySide>(
-    golden: &mut G,
-    golden_full: Option<&SuiteOutputs>,
-    plan: &CalibratedPlan,
-    in_session: CalibrationBaseline,
-    published_existing: Option<CalibrationBaseline>,
-) -> Result<(CalibrationBaseline, bool)> {
-    let existing =
-        merge_calibration_baselines(std::iter::once(in_session).chain(published_existing));
-    if existing.rows > 0 {
-        return Ok((existing, false));
-    }
-    let mut half_outputs = Vec::with_capacity(plan.halves.len());
-    for half_plan in &plan.halves {
-        let forced = golden_full.map(|full| project_forced_for_half(&plan.full, half_plan, full));
-        half_outputs.push(run_replay_steps(golden, half_plan, forced.as_ref())?);
-    }
-    let assembled = plan.reassemble_halves(&half_outputs);
-    let cal_tally = GateTally::of(&plan.full, &[golden_full], &[assembled]);
-    Ok((cal_tally.into_calibration(), true))
-}
-
-/// Companion to [`run_calibrated_verification`] returning `(metrics, verdict, calibration_ran)` so
-/// tests can verify both the exact-zero skip path and the non-zero `B/2` self-calibration trigger.
-#[cfg(test)]
-pub(crate) fn run_lazy_calibrated_verification<G: ReplaySide, C: ReplaySide>(
-    golden: &mut G,
-    candidate: &mut C,
-    plan: &CalibratedPlan,
-    tolerance: f64,
-) -> Result<(GateMetrics, Verdict, bool)> {
-    let golden_full = run_replay_steps(golden, &plan.full, None)?;
-    let cand_full = run_replay_steps(candidate, &plan.full, golden_full.as_ref())?;
-    let tampering = candidate.verify_poison()?;
-    let mut cand_tally = GateTally::of(&plan.full, &[golden_full.as_ref()], &[cand_full]);
-    cand_tally.record_poison(tampering);
-
-    let (calibration, calibration_ran) = if cand_tally.is_exact_zero_match(false) {
+    calibrate: impl FnOnce() -> std::result::Result<CalibrationBaseline, E>,
+) -> std::result::Result<(GateMetrics, Verdict, bool), E> {
+    let exact_zero = agreed_tally.is_exact_zero_match(false);
+    let (calibration, calibration_ran) = if exact_zero {
         (CalibrationBaseline::default(), false)
     } else {
-        let mut half_outputs = Vec::with_capacity(plan.halves.len());
-        for half_plan in &plan.halves {
-            let forced = golden_full
-                .as_ref()
-                .map(|full| project_forced_for_half(&plan.full, half_plan, full));
-            half_outputs.push(run_replay_steps(golden, half_plan, forced.as_ref())?);
-        }
-        let assembled = plan.reassemble_halves(&half_outputs);
-        let cal_tally = GateTally::of(&plan.full, &[golden_full.as_ref()], &[assembled]);
-        (cal_tally.into_calibration(), true)
+        (calibrate()?, true)
     };
-    let metrics = cand_tally.into_metrics(calibration, tolerance);
+    let metrics = agreed_tally.into_metrics(calibration, tolerance);
     let verdict = evaluate_gate(&metrics, tolerance);
     Ok((metrics, verdict, calibration_ran))
+}
+
+/// Production `GoldenRef` publish-calibration selector shared by
+/// [`super::session::Session::ensure_calibrated_for_publish`] and behavioral tests: reuses any
+/// valid (`rows > 0`, finite) in-session or published baseline without re-running `B/2`, and
+/// otherwise invokes `calibrate`.
+pub(in crate::process::sanitizer) fn resolve_publish_baseline<E>(
+    in_session: CalibrationBaseline,
+    published_existing: Option<CalibrationBaseline>,
+    calibrate: impl FnOnce() -> std::result::Result<CalibrationBaseline, E>,
+) -> std::result::Result<(CalibrationBaseline, bool), E> {
+    let valid = |cal: CalibrationBaseline| {
+        cal.rows > 0
+            && cal.non_finite_rows == 0
+            && cal.eps_nat_max.is_finite()
+            && cal.eps_nat_mean.is_finite()
+    };
+    let existing = merge_calibration_baselines(
+        std::iter::once(in_session)
+            .chain(published_existing)
+            .filter(|&cal| valid(cal)),
+    );
+    if valid(existing) {
+        return Ok((existing, false));
+    }
+    Ok((calibrate()?, true))
+}
+
+/// Production `B/2 + B/2` half-batch reassembly and calibration tally shared by
+/// [`super::session::Session::ensure_calibrated`] and behavioral tests.
+pub(in crate::process::sanitizer) fn calibrate_from_halves(
+    plan: &CalibratedPlan,
+    refs: &[Option<&SuiteOutputs>],
+    per_rank_halves: &[Vec<Option<SuiteOutputs>>],
+) -> GateTally {
+    let assembled_halves: Vec<Option<SuiteOutputs>> = per_rank_halves
+        .iter()
+        .map(|halves| plan.reassemble_halves(halves))
+        .collect();
+    GateTally::of(&plan.full, refs, &assembled_halves)
 }
 
 fn last_choices(

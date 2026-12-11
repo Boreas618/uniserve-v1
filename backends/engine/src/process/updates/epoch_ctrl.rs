@@ -319,11 +319,10 @@ impl EpochLoop {
             self.spawn_sanitizer();
         }
         let predecessor = ranks::beside(&self.launch);
-        let compile_timeout = self.launch.engine_config.builder.timeout;
         if let (Some(predecessor), Some(sanitizer)) = (predecessor, self.sanitizer.handle.clone()) {
             return self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || sanitizer.succeed(predecessor, compile_timeout).map(Some),
+                move || sanitizer.succeed(predecessor).map(Some),
                 |sanitized, proc: &mut EpochLoop| proc.sanitized(sanitized),
             ));
         }

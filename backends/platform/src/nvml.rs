@@ -290,6 +290,14 @@ pub fn host_devices() -> Result<Vec<HostDevice>> {
     host_devices_from(std::path::Path::new(DRIVER_GPUS))
 }
 
+/// Sorts and deduplicates NVML compute and graphics running process PIDs.
+fn distinct_process_pids(pids: impl IntoIterator<Item = u32>) -> Vec<u32> {
+    let mut distinct: Vec<u32> = pids.into_iter().collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    distinct
+}
+
 /// Maps NVML return codes that directly indicate hardware recovery into [`GpuRecoveryAction`].
 fn recovery_from_status(status: NvmlReturn) -> Option<GpuRecoveryAction> {
     match status {
@@ -418,6 +426,26 @@ impl Nvml {
             }
         }
         Ok(false)
+    }
+
+    /// Returns the sorted, deduplicated PIDs of all compute and graphics processes currently
+    /// running on `device` (`nvmlDeviceGetComputeRunningProcesses_v3` and
+    /// `nvmlDeviceGetGraphicsRunningProcesses_v3`).
+    pub fn running_process_pids(&self, device: DeviceId) -> Result<Vec<u32>> {
+        let handle = self.device(device)?;
+        let compute = self.processes(self.api.compute_processes, handle)?;
+        let graphics = self.processes(self.api.graphics_processes, handle)?;
+        Ok(distinct_process_pids(
+            compute
+                .iter()
+                .chain(graphics.iter())
+                .map(|process| process.pid),
+        ))
+    }
+
+    /// Returns the number of distinct compute or graphics processes currently occupying `device`.
+    pub fn active_process_count(&self, device: DeviceId) -> Result<usize> {
+        Ok(self.running_process_pids(device)?.len())
     }
 
     /// The processes one of NVML's `_v3` queries lists for `handle`.
@@ -1010,5 +1038,14 @@ mod tests {
             },
         ];
         assert_eq!(resolve_process_usage(42, device, &valid).unwrap(), 384);
+    }
+
+    #[test]
+    fn distinct_process_pids_deduplicates_compute_and_graphics_processes() {
+        assert_eq!(distinct_process_pids([]), Vec::<u32>::new());
+        assert_eq!(
+            distinct_process_pids([4200, 1001, 4200, 2048, 1001]),
+            vec![1001, 2048, 4200]
+        );
     }
 }

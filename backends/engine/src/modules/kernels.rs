@@ -863,6 +863,18 @@ pub(crate) fn compiler() -> Option<&'static Compiler> {
     COMPILER.get().map(Arc::as_ref)
 }
 
+/// Reuses the process's already-initialized [`Compiler`] in the currently entered
+/// [`ops::SourceScope`] (binding its `Build` on that scope) so an in-process sanitizer shares warm
+/// `StageCache` and loaded `CUlibrary` images with live serving without re-running toolchain
+/// discovery or duplicating `cuLibraryLoadData` for Gen 0 kernels.
+pub(crate) fn share_compiler_in_scope() -> Option<Arc<Compiler>> {
+    let compiler = COMPILER.get().cloned()?;
+    if let Some(scope) = ops::current_scope() {
+        scope.set_build(Arc::new(compiler.jobs.build().clone()));
+    }
+    Some(compiler)
+}
+
 /// The already-resolved compile environment and toolchain description of this process's compiler,
 /// allowing child processes (such as the colocated sanitizer) to skip re-running
 /// `hlse-compile toolchain --json` on every spawn.
@@ -939,6 +951,11 @@ pub(crate) fn module_keys<'a>(
 }
 
 impl Compiler {
+    /// The build identity (`toolchain`, `target`, `device`, per-kind toolchains) this compiler
+    /// keys every module against.
+    pub(crate) fn build(&self) -> &Build {
+        self.jobs.build()
+    }
     /// Stages each module of `keys` for `device` on the host without touching CUDA: modules
     /// already loaded on `device` are reused from the process cache, and any missing ones are
     /// located or compiled through the compile cache and read from disk.
