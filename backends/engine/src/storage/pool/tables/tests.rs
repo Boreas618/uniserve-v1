@@ -996,7 +996,7 @@ fn scatter_u32_ptx_declares_expected_entry() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn the_device_tables_hold_the_host_tables_after_a_crossing_through_a_full_ring() {
     let field = |name: &str, dims: &[usize]| StateField {
         name: name.to_owned(),
@@ -1116,7 +1116,7 @@ fn the_device_tables_hold_the_host_tables_after_a_crossing_through_a_full_ring()
 }
 
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn protected_table_hardware_fault_isolation() {
     use crate::storage::pool::fault_probe;
 

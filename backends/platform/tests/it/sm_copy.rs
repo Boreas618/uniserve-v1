@@ -13,7 +13,7 @@ use platform::{
 /// `E_ready`/`E_published` ordering, caller-supplied VMM descriptor rings, and `Lease<ReadWrite>`
 /// publication into a `DualReadOnly` segment separated from `ReadWrite` storage by a `GuardPage`.
 #[test]
-#[ignore = "requires a CUDA device"]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
 fn batched_sm_copy_publishes_into_dual_mapping_and_supports_vmm_ring_and_graph_capture() {
     let _driver = crate::gpu::exclusive_driver();
     let device = DeviceId(0);

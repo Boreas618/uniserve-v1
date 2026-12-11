@@ -102,6 +102,44 @@ test-python-sanitizer *pytest:
         --serve-config tests/python/sanitizer/options.toml \
         -m "e2e and gpu and missing_state" "$@"
 
+[doc("List hardware-tagged #[ignore] Rust tests grouped by [hw:<tier>]")]
+rust-gpu-list *args:
+    python3 tests/support/src/hlse_testing/rust_gpu_suites.py list "$@"
+
+[doc("Validate that every #[ignore] Rust test declares a valid [hw:<tier>] tag")]
+verify-rust-gpu-tags:
+    python3 tests/support/src/hlse_testing/rust_gpu_suites.py validate
+
+[doc("Single-GPU ignored Rust tests ([hw:gpu1]); arguments go to rust_gpu_suites.py")]
+test-rust-gpu-1 *args:
+    mkdir -p "{{ e2e }}"
+    python3 tests/support/src/hlse_testing/rust_gpu_suites.py run gpu1 --output-dir "{{ e2e }}/rust-gpu1" "$@"
+
+[doc("Single-GPU + RDMA/NIXL ignored Rust tests ([hw:gpu1-rdma])")]
+test-rust-gpu-1-rdma *args:
+    mkdir -p "{{ e2e }}"
+    python3 tests/support/src/hlse_testing/rust_gpu_suites.py run gpu1-rdma --output-dir "{{ e2e }}/rust-gpu1-rdma" "$@"
+
+[doc("Single-host multi-GPU ignored Rust tests ([hw:gpu4]: 2-4 GPUs, NVSwitch/MNNVL fabric/handoff)")]
+test-rust-gpu-4 *args:
+    mkdir -p "{{ e2e }}"
+    python3 tests/support/src/hlse_testing/rust_gpu_suites.py run gpu4 --output-dir "{{ e2e }}/rust-gpu4" "$@"
+
+[doc("Two-host MNNVL/RDMA ignored Rust tests ([hw:mnnvl-2node]; requires HLSE_PEER_HOST)")]
+test-rust-mnnvl-2node *args:
+    mkdir -p "{{ e2e }}"
+    python3 tests/support/src/hlse_testing/rust_gpu_suites.py run mnnvl-2node --output-dir "{{ e2e }}/rust-mnnvl-2node" "$@"
+
+[doc("External-checkpoint meta/CPU ignored Rust tests ([hw:checkpoint])")]
+test-rust-checkpoints *args:
+    mkdir -p "{{ e2e }}"
+    python3 tests/support/src/hlse_testing/rust_gpu_suites.py run checkpoint --output-dir "{{ e2e }}/rust-checkpoint" "$@"
+
+[doc("Long measurement/stress ignored Rust tests ([hw:benchmark], opt-in)")]
+test-rust-gpu-bench *args:
+    mkdir -p "{{ e2e }}"
+    python3 tests/support/src/hlse_testing/rust_gpu_suites.py run benchmark --output-dir "{{ e2e }}/rust-benchmark" "$@"
+
 [doc("Verify the shipped hlse-core crate in place with Verus (zero escapes, default-off serde)")]
 verus-core *verus:
     tools/verification/scripts/verus_core.sh "$@"
@@ -109,8 +147,25 @@ verus-core *verus:
 # Every TLA+ module of the formal models parsed by SANY, the TLA+ tools' front end, a symbol
 # that two imported modules declare differently counting as an error (tools/verification/README.md).
 [doc("Parse every TLA+ module of tools/verification with SANY")]
-verify-tla:
-    tools/verification/scripts/sany.sh
+verify-tla *args:
+    tools/verification/scripts/sany.sh "$@"
+
+[doc("Validate formal verification model.toml manifests, tool pins, and README summary markers")]
+verify-manifests:
+    python3 tools/verification/scripts/runner.py validate
+    python3 tools/verification/scripts/report.py check-readme
+
+[doc("Run TLAPS proofs across all declared models (or named models)")]
+prove-tla *models:
+    python3 tools/verification/scripts/runner.py prove-all "$@"
+
+[doc("Run TLC & trace verification suites across all declared models (or named models)")]
+verify-suites *models:
+    python3 tools/verification/scripts/runner.py suite-all "$@"
+
+[doc("Render or check formal verification summaries from real Verus/SANY/TLAPS/TLC logs")]
+verification-report *args:
+    python3 tools/verification/scripts/report.py "$@"
 
 # The crates each layer may reach through its normal dependencies (`deny.toml` and `tests/ownership`).
 [doc("Verify workspace crate layering and dependency boundaries")]
@@ -119,4 +174,4 @@ verify-arch:
     cargo test -p ownership-defects --test workspace_rules
 
 [doc("Run all checks")]
-test-all: fmt clippy test-rust bench-build test-python-fast verify-arch
+test-all: fmt clippy test-rust bench-build test-python-fast verify-arch verify-manifests

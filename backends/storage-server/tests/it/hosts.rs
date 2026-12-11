@@ -166,7 +166,7 @@ fn products(key: Key) -> Vec<UnitRun> {
 }
 
 #[test]
-#[ignore = "requires NIXL"]
+#[ignore = "[hw:gpu1-rdma] requires NIXL"]
 fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_host_s_transfer_server()
  {
     let here = network_server();

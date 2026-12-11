@@ -1199,7 +1199,7 @@ mod tests {
     /// model computes it. The serving epoch's checkpoint holds no drafter, over which the model
     /// does not draft, and the scheduler would ask it for a decode of one token.
     #[test]
-    #[ignore = "reads HLSE_ERGO_CHECKPOINT and HLSE_ERGO_DRAFTER_CHECKPOINT and builds \
+    #[ignore = "[hw:checkpoint] reads HLSE_ERGO_CHECKPOINT and HLSE_ERGO_DRAFTER_CHECKPOINT and builds \
                 the package tests/deployments/ergo for wasm32"]
     fn a_generation_of_another_drafter_is_asked_of_its_checkpoints_model() {
         const DRAFTS: u32 = 8;

@@ -106,7 +106,7 @@ fn a_run_with_refused_withdrawals_replays_with_every_response_equal() {
 /// the prefill hold): the trace states the import's task ended before the lend's end, as the
 /// data plane's model steps them, the push's end before the prefill's release.
 #[test]
-#[ignore = "requires three CUDA devices whose copy engines address each other"]
+#[ignore = "[hw:gpu4] requires three CUDA devices whose copy engines address each other"]
 fn a_handoff_s_lend_ends_after_the_pool_took_its_import_s_end() {
     let directory = tempfile::tempdir().unwrap();
     let trace = directory.path().to_owned();

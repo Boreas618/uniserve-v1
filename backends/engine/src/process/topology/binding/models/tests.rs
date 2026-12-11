@@ -271,7 +271,7 @@ impl Bench {
 /// before its ranks dropped the graphs of the kept generation (a peer's process) or after: what a
 /// kept graph still holds stays mapped, with its bytes, until the graph lets it go.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_commit_keeps_what_a_kept_graph_holds_until_it_lets_go() {
     let bench = Bench::open();
     let device = DeviceId(0);
@@ -305,7 +305,7 @@ fn a_commit_keeps_what_a_kept_graph_holds_until_it_lets_go() {
 /// A generation a device did not discard may still be held there: its region and the weights its
 /// load added stay until the epoch ends. A discard every device took gives them back.
 #[test]
-#[ignore = "requires a GPU"]
+#[ignore = "[hw:gpu1] requires a GPU"]
 fn a_failed_discard_keeps_the_generation_s_region_and_models() {
     let bench = Bench::open();
     let device = DeviceId(0);

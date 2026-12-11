@@ -1087,7 +1087,7 @@ mod tests {
     /// `lease: 0` is refused with `Rule::Lease` and writing a `ReadOnly`
     /// region is refused with `Rule::ReadOnly`.
     #[test]
-    #[ignore = "child helper invoked by pitched_copy_carries_real_leases_through_live_device_ledger"]
+    #[ignore = "[hw:helper] child helper invoked by pitched_copy_carries_real_leases_through_live_device_ledger"]
     fn pitched_copy_live_device_ledger_child() {
         if std::env::var("HLSE_TEST_PITCHED_LEDGER_CHILD").as_deref() != Ok("1") {
             return;

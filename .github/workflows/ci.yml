@@ -4,6 +4,10 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    # Daily formal verification (Verus, SANY, TLAPS proofs, TLC suites) and summary generation.
+    - cron: "17 4 * * *"
+  workflow_dispatch:
 
 jobs:
   rust:
@@ -52,3 +56,187 @@ jobs:
       - run: .venv/bin/python -m ruff check setup.py tests
       - run: .venv/bin/python -m ruff format --check setup.py tests
       - run: .venv/bin/python -m pytest -m "unit and not gpu"
+
+  # Full unfiltered in-place Verus proof of shipped `hlse-core` (`just verus-core`), zero-escape
+  # and zero-serde audits, plus verification manifest and README consistency checks.
+  verus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
+      VERUS_LOGS: artifacts/verification/verus-core
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fetch --locked
+      - uses: extractions/setup-just@v2
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.HLSE_TOOLS_DIR }}/verus
+          key: verus-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/verification/scripts/versions.env') }}
+      - run: tools/verification/scripts/install_tools.sh verus
+      - run: just verify-manifests
+      - run: just verus-core
+      - name: Summarize Verus verification
+        if: always()
+        run: |
+          just verification-report render \
+            --verus-log artifacts/verification/verus-core/verus-core.log \
+            --markdown artifacts/verification/verus-summary.md
+          cat artifacts/verification/verus-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verification-verus
+          path: artifacts/verification/verus-core/verus-core.log
+
+  # SANY syntactic/semantic parse of every TLA+ module across all formal models (`just verify-tla`),
+  # failing on parse errors and ambiguous symbol imports (warnings 4800 and 4801).
+  tla-sany:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: extractions/setup-just@v2
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.HLSE_TOOLS_DIR }}/tla
+          key: tla-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/verification/scripts/versions.env') }}
+      - run: tools/verification/scripts/install_tools.sh tla
+      - run: just verify-manifests
+      - name: Parse all TLA+ modules with SANY
+        run: |
+          mkdir -p artifacts/verification
+          set -o pipefail
+          just verify-tla | tee artifacts/verification/sany.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verification-sany
+          path: artifacts/verification/sany.log
+
+  # Discover proof-bearing and suite-bearing models directly from `tools/verification/*/model.toml`
+  # for the daily TLAPS and TLC matrix jobs.
+  tla-discover:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      proof_models: ${{ steps.discover.outputs.proof_models }}
+      suite_models: ${{ steps.discover.outputs.suite_models }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: discover
+        run: |
+          echo "proof_models=$(python3 tools/verification/scripts/runner.py list --proofs --json)" >> "$GITHUB_OUTPUT"
+          echo "suite_models=$(python3 tools/verification/scripts/runner.py list --suites --json)" >> "$GITHUB_OUTPUT"
+
+  # Daily unbounded TLAPS proofs across every model declaring `[proof]` in `model.toml`, caching
+  # per-model `.tlacache` obligation fingerprints across runs.
+  tlaps:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [tla-sany, tla-discover]
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ${{ fromJson(needs.tla-discover.outputs.proof_models) }}
+    env:
+      HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.HLSE_TOOLS_DIR }}/tla
+          key: tla-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/verification/scripts/versions.env') }}
+      - uses: actions/cache@v4
+        with:
+          path: tools/verification/${{ matrix.model }}/proof/.tlacache
+          key: tlacache-${{ matrix.model }}-${{ hashFiles(format('tools/verification/{0}/**/*.tla', matrix.model)) }}
+          restore-keys: |
+            tlacache-${{ matrix.model }}-
+      - run: tools/verification/scripts/install_tools.sh tlaps
+      - run: tools/verification/scripts/prove.sh "${{ matrix.model }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tlaps-${{ matrix.model }}
+          path: tools/verification/${{ matrix.model }}/proof/*.log
+
+  # Daily TLC model-checking, hazard, witness, liveness, and Rust↔TLC trace suites across every
+  # model declaring `[suite]` in `model.toml` (excluding `verus`, covered unfiltered by `verus`).
+  tlc-suites:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [tla-sany, tla-discover]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ${{ fromJson(needs.tla-discover.outputs.suite_models) }}
+    env:
+      HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
+      TLC_LOGS: artifacts/verification/${{ matrix.model }}/suite
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y nasm libclang-18-dev
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.HLSE_TOOLS_DIR }}/tla
+          key: tla-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/verification/scripts/versions.env') }}
+      - run: tools/verification/scripts/install_tools.sh tla
+      - run: python3 tools/verification/scripts/runner.py suite-all --exclude-part verus "${{ matrix.model }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tlc-suite-${{ matrix.model }}
+          path: artifacts/verification/${{ matrix.model }}/suite/suite.txt
+
+  # Daily automated verification summary generated strictly from real Verus, SANY, TLAPS, and TLC
+  # logs produced in this workflow run.
+  verification-report:
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    needs: [verus, tla-sany, tlaps, tlc-suites]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts/verification/ci-logs
+      - name: Generate verification summary from real logs
+        run: |
+          status=0
+          python3 tools/verification/scripts/report.py render \
+            --verus-log artifacts/verification/ci-logs/verification-verus/verus-core.log \
+            --sany-log artifacts/verification/ci-logs/verification-sany/sany.log \
+            --tlaps-dir artifacts/verification/ci-logs \
+            --suites-dir artifacts/verification/ci-logs \
+            --json artifacts/verification/summary.json \
+            --markdown artifacts/verification/summary.md \
+            --require-complete || status=$?
+          cat artifacts/verification/summary.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verification-summary
+          path: |
+            artifacts/verification/summary.json
+            artifacts/verification/summary.md
