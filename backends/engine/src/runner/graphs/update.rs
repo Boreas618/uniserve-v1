@@ -336,6 +336,10 @@ pub(super) struct State {
     pub(super) profiles: super::Profiles,
     /// The graph of each captured bucket, by the generation it was captured for.
     pub(super) graphs: HashMap<(Bucket, u64), Graph>,
+    /// Phase-1 staged cold graphs validated against [`Self::lifecycle`] and awaiting group-wide
+    /// Phase-2 activation (`activate_staged_on_demand`) or discard (`discard_staged_on_demand`).
+    /// Never replayed until activated so cross-host groups never split between graph and eager.
+    pub(super) staged_cold: HashMap<(Bucket, u64), Graph>,
     /// The replays of each bucket since the graphs were made: what orders a generation's
     /// captures, the most used bucket first ([`Graphs::prepare`]).
     pub(super) uses: HashMap<Bucket, u64>,
@@ -975,6 +979,82 @@ impl Graphs {
         self.state.borrow_mut().max_resident_graphs = cap.filter(|&n| n > 0);
     }
 
+    /// Whether an active serving or trial graph for `(bucket, number)` is already installed.
+    pub(crate) fn is_installed(&self, bucket: &Bucket, number: u64) -> bool {
+        self.state
+            .borrow()
+            .graphs
+            .contains_key(&(bucket.clone(), number))
+    }
+
+    /// Whether a Phase-1 staged cold graph for `(bucket, number)` is already parked awaiting
+    /// cross-rank `Activate`/`Discard`.
+    pub(crate) fn is_staged_on_demand(&self, bucket: &Bucket, number: u64) -> bool {
+        self.state
+            .borrow()
+            .staged_cold
+            .contains_key(&(bucket.clone(), number))
+    }
+
+    /// Phase 1 of cross-rank cold activation: validates that `(bucket, number)` is permitted by
+    /// [`GraphLifecycle`] and parks `graph` in [`State::staged_cold`] without activating replay
+    /// yet. Returns `Ok(())` when already installed or successfully staged; returns `Err` (and
+    /// drops `graph`) if the generation no longer matches the active lifecycle phase.
+    pub(crate) fn stage_on_demand(&self, bucket: &Bucket, number: u64, graph: Graph) -> Result<()> {
+        let replaced = {
+            let mut state = self.state.borrow_mut();
+            if state.graphs.contains_key(&(bucket.clone(), number)) {
+                return Ok(());
+            }
+            let serving = state.lifecycle.serving;
+            let allowed = match state.lifecycle.phase {
+                Phase::Steady => serving == number,
+                Phase::Preparing => serving == number || state.lifecycle.next_gen == Some(number),
+                Phase::Trial => serving == number || state.lifecycle.kept_gen == Some(number),
+            };
+            if !allowed {
+                return Err(Error::Invariant(format!(
+                    "staged on-demand install for bucket {bucket} of generation {number} does not \
+                     match serving generation {serving}"
+                )));
+            }
+            state.staged_cold.insert((bucket.clone(), number), graph)
+        };
+        drop(replaced);
+        Ok(())
+    }
+
+    /// Phase 2 (commit) of cross-rank cold activation: promotes the Phase-1 staged graph for
+    /// `(bucket, number)` into active serving/trial graphs through [`Self::install_on_demand`].
+    /// Returns `Ok(true)` when the graph is now active (newly promoted or already installed),
+    /// `Ok(false)` when no staged graph existed (e.g. superseded by an intervening lockstep
+    /// `commit`/`rollback`).
+    pub(crate) fn activate_staged_on_demand(&self, bucket: &Bucket, number: u64) -> Result<bool> {
+        let staged = self
+            .state
+            .borrow_mut()
+            .staged_cold
+            .remove(&(bucket.clone(), number));
+        match staged {
+            Some(graph) => {
+                self.install_on_demand(bucket, number, graph)?;
+                Ok(true)
+            }
+            None => Ok(self.is_installed(bucket, number)),
+        }
+    }
+
+    /// Phase 2 (abort) of cross-rank cold activation: discards any dormant Phase-1 staged graph
+    /// for `(bucket, number)` outside the state borrow.
+    pub(crate) fn discard_staged_on_demand(&self, bucket: &Bucket, number: u64) {
+        let dropped = self
+            .state
+            .borrow_mut()
+            .staged_cold
+            .remove(&(bucket.clone(), number));
+        drop(dropped);
+    }
+
     /// Installs a cold bucket captured on demand for generation `number`, supporting steady
     /// serving, in-flight preparation (for either the serving or preparing generation), and
     /// active trials (for either the trial or kept generation). Idempotent if the same
@@ -1386,6 +1466,17 @@ impl Graphs {
                 evicted_graphs.push(graph);
             }
         }
+        let stale_staged: Vec<(Bucket, u64)> = state
+            .staged_cold
+            .keys()
+            .filter(|(_, generation)| *generation != number)
+            .cloned()
+            .collect();
+        for key in stale_staged {
+            if let Some(graph) = state.staged_cold.remove(&key) {
+                evicted_graphs.push(graph);
+            }
+        }
         // Keep `state.profiles` synchronized with every graph committed by this generation so
         // `Graphs::keys()` and subsequent kernel-source updates (including reverts) resolve
         // replaced module keys against the active serving graphs rather than startup profiles.
@@ -1516,6 +1607,17 @@ impl Graphs {
             if let Some(bucket) = state.ids.get(bid).cloned()
                 && let Some(graph) = state.graphs.remove(&(bucket, generation))
             {
+                dropped_graphs.push(graph);
+            }
+        }
+        let stale_staged: Vec<(Bucket, u64)> = state
+            .staged_cold
+            .keys()
+            .filter(|(_, generation)| *generation == number)
+            .cloned()
+            .collect();
+        for key in stale_staged {
+            if let Some(graph) = state.staged_cold.remove(&key) {
                 dropped_graphs.push(graph);
             }
         }
@@ -2381,6 +2483,7 @@ impl State {
             stamp: None,
             profiles: super::Profiles::default(),
             graphs: HashMap::new(),
+            staged_cold: HashMap::new(),
             uses: HashMap::new(),
             lru_tick: 0,
             last_used: HashMap::new(),

@@ -16,7 +16,7 @@ use super::messages::{
 };
 use super::peers::Liveness;
 use super::route::Route;
-use crate::worker::completion::{Status, Submission};
+use crate::worker::completion::{ColdInstallAck, Status, Submission};
 use crate::worker::{Error, Result};
 
 /// What a peer runs a data plane's operation with: its typed [`OperatedReply`], or a structured
@@ -111,17 +111,18 @@ impl Upstream {
     /// generation cancellation / link-disconnect events through `hooks`; a close of the connection
     /// marks `liveness` lost, and the scheduler node's orderly close marks it closed.
     ///
-    /// Five threads: the link, which owns the connection and hands every job to the ranks in
-    /// the order it arrived; the responder, which waits for each batch and generation job in that
-    /// order (each worker takes its jobs in that order) and gives its response to the link, with
-    /// the group's ended sequence as this process knows it then; the table responder, which waits
-    /// for [`MainProcessRequest::Stamp`] and [`MainProcessRequest::Map`] in arrival order without
-    /// waiting behind an in-flight batch whose device work still runs (matching `WorkerExecutor`'s
-    /// dedicated stamp waiter so a step's `Commit`/`Release` stamps and subsequent `Grow`s never
-    /// stall behind the active GPU batch on a remote host); the readiness responder, which waits
-    /// in the same way for each question whether a generation's buckets are ready
-    /// ([`MainProcessRequest::Ready`]), which no job's response waits behind; and the operations
-    /// thread, which runs the data plane's operations one at a time in the order they arrived.
+    /// Three responder/worker threads beside the link: the link, which owns the connection and
+    /// hands every job to the ranks in the order it arrived; the responder, which waits for each
+    /// batch and generation lifecycle job in that order (each worker takes its jobs in that order)
+    /// and gives its response to the link, with the group's ended sequence as this process knows
+    /// it then; the table responder, which waits for [`MainProcessRequest::Stamp`] and
+    /// [`MainProcessRequest::Map`] in arrival order without waiting behind an in-flight batch
+    /// whose device work still runs; and the operations thread, which runs the data plane's
+    /// operations one at a time in the order they arrived. Readiness and cold-graph coordination
+    /// requests ([`MainProcessRequest::Ready`], [`MainProcessRequest::ColdReady`],
+    /// [`MainProcessRequest::StageCold`], [`MainProcessRequest::InstallCold`]) settle directly via
+    /// atomic completion-event callbacks without any blocking responder thread or retained
+    /// `Arc<Route>`.
     ///
     /// # Errors
     ///
@@ -146,14 +147,12 @@ impl Upstream {
             }
         }
         let mut spawned = Spawned {
-            threads: Vec::with_capacity(5),
+            threads: Vec::with_capacity(3),
         };
 
         let (responses, responded) = crossbeam_channel::unbounded::<FromPeer>();
         let (waiting, awaited) = crossbeam_channel::unbounded::<Awaited>();
         let (tables, tabled) = crossbeam_channel::unbounded::<Awaited>();
-        let (readying, readiness) = crossbeam_channel::unbounded::<Awaited>();
-        let (cold_readying, cold_readiness) = crossbeam_channel::unbounded::<Awaited>();
         let (operations, operating) = crossbeam_channel::unbounded::<(u64, DataOperation)>();
         let closing = Arc::new(AtomicBool::new(false));
         let link_lost = Arc::new(AtomicBool::new(false));
@@ -169,18 +168,6 @@ impl Upstream {
         spawned.threads.push(respond(
             "peer-tables",
             tabled,
-            (responses.clone(), wake.clone()),
-            Arc::clone(&route),
-        )?);
-        spawned.threads.push(respond(
-            "peer-readiness",
-            readiness,
-            (responses.clone(), wake.clone()),
-            Arc::clone(&route),
-        )?);
-        spawned.threads.push(respond(
-            "peer-cold-readiness",
-            cold_readiness,
             (responses.clone(), wake.clone()),
             Arc::clone(&route),
         )?);
@@ -223,8 +210,6 @@ impl Upstream {
                     let lanes = DispatchLanes {
                         waiting: &waiting,
                         tables: &tables,
-                        readying: &readying,
-                        cold_readying: &cold_readying,
                         operations: &operations,
                         responses: &outbound,
                         wake: &outbound_wake,
@@ -370,12 +355,38 @@ fn respond(
         .map_err(|error| Error::transport_source(name, error))
 }
 
+/// Attaches a non-blocking, event-driven responder callback to `submission` (which carries no
+/// group watermark) so it replies directly over `responses` + `wake` when every rank settles
+/// without holding `Arc<Route>` or blocking any responder thread.
+fn respond_event_driven(
+    id: u64,
+    submission: Submission,
+    responses: Sender<FromPeer>,
+    wake: service::Wake,
+) {
+    submission.on_complete(move |status| {
+        let response = match status {
+            Status::Success((output, requests)) => {
+                MainProcessResponse::result(output, &requests, 0)
+            }
+            Status::Failed(error) => {
+                let finished = error
+                    .downcast_ref::<Error>()
+                    .map_or(&[][..], Error::finished);
+                MainProcessResponse::failed(error.to_string(), finished, 0)
+            }
+            Status::Cancelled => MainProcessResponse::Cancelled { ended: 0 },
+        };
+        if responses.send(FromPeer { id, response }).is_ok() {
+            wake.wake();
+        }
+    });
+}
+
 /// Outbound responder lanes driven by [`upstream_link`].
 struct DispatchLanes<'a> {
     waiting: &'a Sender<Awaited>,
     tables: &'a Sender<Awaited>,
-    readying: &'a Sender<Awaited>,
-    cold_readying: &'a Sender<Awaited>,
     operations: &'a Sender<Operation>,
     responses: &'a Sender<FromPeer>,
     wake: &'a service::Wake,
@@ -396,8 +407,6 @@ fn upstream_link(
     let DispatchLanes {
         waiting,
         tables,
-        readying,
-        cold_readying,
         operations,
         responses,
         wake,
@@ -525,13 +534,10 @@ fn upstream_link(
                     generation,
                     buckets,
                 } => {
-                    // Its response waits on the capture threads, never in the jobs' order.
+                    // Event-driven readiness reply: never blocks any thread or retains `Route`.
                     match route.ready(generation, buckets) {
                         Ok(submission) => {
-                            if readying.send((id, None, submission)).is_err() {
-                                failed = Some("the peer's readiness responder ended".into());
-                                break;
-                            }
+                            respond_event_driven(id, submission, responses.clone(), wake.clone());
                             continue;
                         }
                         Err(error) => (None, Err(error)),
@@ -572,26 +578,61 @@ fn upstream_link(
                     generation,
                     key,
                 } => {
-                    // Cold-bucket readiness waits on its own dedicated responder thread so a slow
-                    // cold capture never head-of-line blocks generation-switch `Ready` or queued
-                    // batches.
+                    // Event-driven cold-bucket readiness: completes out-of-order across shapes and
+                    // groups without blocking any responder thread or retaining `Arc<Route>`.
                     match route.cold_ready(group, generation, key) {
                         Ok(submission) => {
-                            if cold_readying.send((id, None, submission)).is_err() {
-                                failed = Some("the peer's cold-readiness responder ended".into());
-                                break;
-                            }
+                            respond_event_driven(id, submission, responses.clone(), wake.clone());
                             continue;
                         }
                         Err(error) => (None, Err(error)),
                     }
                 }
+                MainProcessRequest::StageCold {
+                    group,
+                    generation,
+                    key,
+                } => match route.stage_cold(group, generation, key) {
+                    Ok(ack) => {
+                        let responses = responses.clone();
+                        let wake = wake.clone();
+                        ack.on_complete(move |ack| {
+                            let response = MainProcessResponse::ColdInstalled { ack };
+                            if responses.send(FromPeer { id, response }).is_ok() {
+                                wake.wake();
+                            }
+                        });
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            group = group.0,
+                            generation,
+                            %error,
+                            "peer could not enqueue StageCold; reporting Dropped"
+                        );
+                        let response = MainProcessResponse::ColdInstalled {
+                            ack: ColdInstallAck::Dropped,
+                        };
+                        if let Err(error) = channel.send(&FromPeer { id, response }) {
+                            failed = Some(format!("responding to the scheduler node: {error}"));
+                            break;
+                        }
+                        continue;
+                    }
+                },
                 MainProcessRequest::InstallCold {
                     group,
                     generation,
                     key,
-                    install,
-                } => (None, route.install_cold(group, generation, key, install)),
+                    action,
+                } => match route.install_cold(group, generation, key, action) {
+                    Ok(submission) => {
+                        respond_event_driven(id, submission, responses.clone(), wake.clone());
+                        continue;
+                    }
+                    Err(error) => (None, Err(error)),
+                },
                 MainProcessRequest::Data { operation } => {
                     if operations.send((id, operation)).is_err() {
                         failed = Some("the peer's operations thread ended".into());

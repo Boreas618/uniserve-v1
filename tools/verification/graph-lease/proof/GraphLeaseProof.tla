@@ -54,15 +54,16 @@ TypeOKLc ==
 
 TypeOKCap ==
     /\ activeWork \in CaptureGens \cup {0}
+    /\ activeCold \in CaptureGens \cup {0}
     /\ queuedWork \in SUBSET CaptureGens
     /\ defaultInst \in [Runners -> CaptureGens]
     /\ stash \in SUBSET (CaptureGens \X WorkerKeys)
+    /\ coldState \in [(CaptureGens \X WorkerKeys) -> ColdStates]
     /\ bgCancelled \in SUBSET CaptureGens
     /\ retired \in SUBSET CaptureGens
     /\ pendingDrains \in SUBSET CaptureGens
     /\ drained \in SUBSET CaptureGens
     /\ renewPending \in SUBSET (Runners \X CaptureGens)
-    /\ coldPausedBelow \in CaptureGens \cup {0}
     /\ coldCommittedGen \in CaptureGens \cup {0}
     /\ staleInstallViolation \in BOOLEAN
     /\ renewBlockedViolation \in BOOLEAN
@@ -129,6 +130,7 @@ CapIndInv ==
     /\ retired \subseteq bgCancelled
     /\ drained \subseteq retired
     /\ \A x \in stash : x[1] \notin bgCancelled
+    /\ \A x \in CaptureGens \X WorkerKeys : coldState[x] = "stashed" => ~CapIsColdBlocked(x[1])
     /\ \A g \in queuedWork : g \notin bgCancelled
     /\ \A p \in renewPending : p[2] \notin retired /\ p[2] \notin drained
     /\ \A g \in drained : ~CapGenLeaseHeld(g)
@@ -178,7 +180,7 @@ LEMMA FrameLc ==
 LEMMA FrameCap ==
   ASSUME CapIndInv, UNCHANGED capVars
   PROVE  CapIndInv'
-  BY DEF CapIndInv, TypeOKCap, capVars, CapGenLeaseHeld
+  BY DEF CapIndInv, TypeOKCap, capVars, CapGenLeaseHeld, CapIsColdBlocked
 
 LEMMA FrameGate ==
   ASSUME GateIndInv, UNCHANGED gateVars
@@ -231,7 +233,7 @@ LEMMA InitImpliesIndInv == Init => IndInv
       <3> QED
         BY <3>1
     <2> QED
-      BY <2>1, Assumptions DEF Init, CapIndInv, TypeOKCap, Sizes, WorkerKeys
+      BY <2>1, Assumptions DEF Init, CapIndInv, TypeOKCap, Sizes, WorkerKeys, ColdStates, CapIsColdBlocked
   <1>4. GateIndInv
     BY Assumptions DEF Init, GateIndInv, TypeOKGate, Sizes, WaitStates, THoldsAtOrAbove, WaitRank
   <1> QED
@@ -253,8 +255,9 @@ LEMMA IndInvImpliesSafety == IndInv => Safety
     BY Assumptions DEF IndInv, LcIndInv, TypeOKLc, UnexaminedNeverServedAsTrial, LcChosen, LcComputesAt, Design, BucketRoles
   <1>4. UnexaminedEvictedOnCommit /\ PendingEmptyBeforeCommit
     BY DEF IndInv, LcIndInv, UnexaminedEvictedOnCommit, PendingEmptyBeforeCommit
-  <1>5. NoStaleInstallAfterCancel /\ NoUnmapWhileCaptureHoldsLease /\ RenewPreemptsColdCapture
-    BY DEF IndInv, CapIndInv, NoStaleInstallAfterCancel, NoUnmapWhileCaptureHoldsLease, RenewPreemptsColdCapture
+  <1>5. NoStaleInstallAfterCancel /\ NoStaleColdStash /\ NoUnmapWhileCaptureHoldsLease /\ RenewPreemptsColdCapture
+    BY DEF IndInv, CapIndInv, NoStaleInstallAfterCancel, NoStaleColdStash,
+           NoUnmapWhileCaptureHoldsLease, RenewPreemptsColdCapture
   <1>6. GateMutualExclusion /\ LockOrderAcyclic
     <2>1. GateMutualExclusion
       BY DEF IndInv, GateIndInv, GateMutualExclusion
@@ -558,7 +561,7 @@ LEMMA CapSubmitWorkPreserves ==
   ASSUME IndInv, NEW g \in CaptureGens, CapSubmitWork(g)
   PROVE  IndInv'
   <1>1. CapIndInv'
-    BY DEF IndInv, CapIndInv, TypeOKCap, CapSubmitWork, CapGenLeaseHeld
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapSubmitWork, CapGenLeaseHeld, CapIsColdBlocked
   <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
     BY FrameLease, FrameLc, FrameGate DEF IndInv, CapSubmitWork
   <1> QED
@@ -568,7 +571,7 @@ LEMMA CapCancelBgOlderPreserves ==
   ASSUME IndInv, NEW g \in CaptureGens, CapCancelBgOlder(g)
   PROVE  IndInv'
   <1>1. CapIndInv'
-    BY DEF IndInv, CapIndInv, TypeOKCap, CapCancelBgOlder, CapGenLeaseHeld
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapCancelBgOlder, CapGenLeaseHeld, CapIsColdBlocked
   <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
     BY FrameLease, FrameLc, FrameGate DEF IndInv, CapCancelBgOlder
   <1> QED
@@ -578,7 +581,7 @@ LEMMA CapCancelAndDrainPreserves ==
   ASSUME IndInv, NEW g \in CaptureGens, CapCancelAndDrain(g)
   PROVE  IndInv'
   <1>1. CapIndInv'
-    BY DEF IndInv, CapIndInv, TypeOKCap, CapCancelAndDrain, CapGenLeaseHeld
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapCancelAndDrain, CapGenLeaseHeld, CapIsColdBlocked, ColdStates
   <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
     BY FrameLease, FrameLc, FrameGate DEF IndInv, CapCancelAndDrain
   <1> QED
@@ -588,7 +591,7 @@ LEMMA CapEnqueueRenewPreserves ==
   ASSUME IndInv, NEW r \in Runners, NEW g \in CaptureGens, CapEnqueueRenew(r, g)
   PROVE  IndInv'
   <1>1. CapIndInv'
-    BY DEF IndInv, CapIndInv, TypeOKCap, CapEnqueueRenew, CapGenLeaseHeld
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapEnqueueRenew, CapGenLeaseHeld, CapIsColdBlocked
   <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
     BY FrameLease, FrameLc, FrameGate DEF IndInv, CapEnqueueRenew
   <1> QED
@@ -598,7 +601,7 @@ LEMMA CapRunRenewPreserves ==
   ASSUME IndInv, NEW r \in Runners, NEW g \in CaptureGens, CapRunRenew(r, g)
   PROVE  IndInv'
   <1>1. CapIndInv'
-    BY DEF IndInv, CapIndInv, TypeOKCap, CapRunRenew, CapGenLeaseHeld
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapRunRenew, CapGenLeaseHeld, CapIsColdBlocked
   <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
     BY FrameLease, FrameLc, FrameGate DEF IndInv, CapRunRenew
   <1> QED
@@ -608,7 +611,7 @@ LEMMA CapCompleteDrainPreserves ==
   ASSUME IndInv, NEW g \in CaptureGens, CapCompleteDrain(g)
   PROVE  IndInv'
   <1>1. CapIndInv'
-    BY Assumptions DEF IndInv, CapIndInv, TypeOKCap, CapCompleteDrain, CapGenLeaseHeld, Design
+    BY Assumptions DEF IndInv, CapIndInv, TypeOKCap, CapCompleteDrain, CapGenLeaseHeld, CapIsColdBlocked, Design
   <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
     BY FrameLease, FrameLc, FrameGate DEF IndInv, CapCompleteDrain
   <1> QED
@@ -618,7 +621,7 @@ LEMMA CapStartBgWorkPreserves ==
   ASSUME IndInv, NEW g \in CaptureGens, CapStartBgWork(g)
   PROVE  IndInv'
   <1>1. CapIndInv'
-    BY Assumptions DEF IndInv, CapIndInv, TypeOKCap, CapStartBgWork, CapGenLeaseHeld, Design
+    BY Assumptions DEF IndInv, CapIndInv, TypeOKCap, CapStartBgWork, CapGenLeaseHeld, CapIsColdBlocked, Design
   <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
     BY FrameLease, FrameLc, FrameGate DEF IndInv, CapStartBgWork
   <1> QED
@@ -628,7 +631,7 @@ LEMMA CapFinishBgBucketPreserves ==
   ASSUME IndInv, NEW k \in WorkerKeys, CapFinishBgBucket(k)
   PROVE  IndInv'
   <1>1. CapIndInv'
-    BY Assumptions DEF IndInv, CapIndInv, TypeOKCap, CapFinishBgBucket, CapGenLeaseHeld, Design
+    BY Assumptions DEF IndInv, CapIndInv, TypeOKCap, CapFinishBgBucket, CapGenLeaseHeld, CapIsColdBlocked, Design
   <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
     BY FrameLease, FrameLc, FrameGate DEF IndInv, CapFinishBgBucket
   <1> QED
@@ -638,7 +641,7 @@ LEMMA CapFinishActiveWorkPreserves ==
   ASSUME IndInv, CapFinishActiveWork
   PROVE  IndInv'
   <1>1. CapIndInv'
-    BY Assumptions DEF IndInv, CapIndInv, TypeOKCap, CapFinishActiveWork, CapGenLeaseHeld, Sizes
+    BY Assumptions DEF IndInv, CapIndInv, TypeOKCap, CapFinishActiveWork, CapGenLeaseHeld, CapIsColdBlocked, Sizes
   <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
     BY FrameLease, FrameLc, FrameGate DEF IndInv, CapFinishActiveWork
   <1> QED
@@ -648,29 +651,94 @@ LEMMA CapTakeForInstallPreserves ==
   ASSUME IndInv, NEW g \in CaptureGens, NEW k \in WorkerKeys, CapTakeForInstall(g, k)
   PROVE  IndInv'
   <1>1. CapIndInv'
-    BY DEF IndInv, CapIndInv, TypeOKCap, CapTakeForInstall, CapGenLeaseHeld
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapTakeForInstall, CapGenLeaseHeld, CapIsColdBlocked
   <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
     BY FrameLease, FrameLc, FrameGate DEF IndInv, CapTakeForInstall
   <1> QED
     BY <1>1, <1>2 DEF IndInv
 
-LEMMA CapPauseColdPreserves ==
-  ASSUME IndInv, NEW g \in CaptureGens, CapPauseCold(g)
+LEMMA CapCancelInFlightColdPreserves ==
+  ASSUME IndInv, NEW g \in CaptureGens, CapCancelInFlightCold(g)
   PROVE  IndInv'
   <1>1. CapIndInv'
-    BY DEF IndInv, CapIndInv, TypeOKCap, CapPauseCold, CapGenLeaseHeld
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapCancelInFlightCold, CapGenLeaseHeld, CapIsColdBlocked, ColdStates
   <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
-    BY FrameLease, FrameLc, FrameGate DEF IndInv, CapPauseCold
+    BY FrameLease, FrameLc, FrameGate DEF IndInv, CapCancelInFlightCold
   <1> QED
     BY <1>1, <1>2 DEF IndInv
 
-LEMMA CapResumeColdPreserves ==
-  ASSUME IndInv, NEW g \in CaptureGens, NEW commit \in BOOLEAN, CapResumeCold(g, commit)
+LEMMA CapCommitColdPreserves ==
+  ASSUME IndInv, NEW g \in CaptureGens, CapCommitCold(g)
   PROVE  IndInv'
   <1>1. CapIndInv'
-    BY DEF IndInv, CapIndInv, TypeOKCap, CapResumeCold, CapGenLeaseHeld
+    BY Assumptions DEF IndInv, CapIndInv, TypeOKCap, CapCommitCold, CapGenLeaseHeld, CapIsColdBlocked,
+                       ColdStates, Design
   <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
-    BY FrameLease, FrameLc, FrameGate DEF IndInv, CapResumeCold
+    BY FrameLease, FrameLc, FrameGate DEF IndInv, CapCommitCold
+  <1> QED
+    BY <1>1, <1>2 DEF IndInv
+
+LEMMA CapTryStartColdPreserves ==
+  ASSUME IndInv, NEW g \in CaptureGens, NEW k \in WorkerKeys, CapTryStartCold(g, k)
+  PROVE  IndInv'
+  <1>1. CapIndInv'
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapTryStartCold, CapGenLeaseHeld, CapIsColdBlocked, ColdStates
+  <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
+    BY FrameLease, FrameLc, FrameGate DEF IndInv, CapTryStartCold
+  <1> QED
+    BY <1>1, <1>2 DEF IndInv
+
+LEMMA CapBeginActiveColdPreserves ==
+  ASSUME IndInv, NEW g \in CaptureGens, CapBeginActiveCold(g)
+  PROVE  IndInv'
+  <1>1. CapIndInv'
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapBeginActiveCold, CapGenLeaseHeld, CapIsColdBlocked
+  <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
+    BY FrameLease, FrameLc, FrameGate DEF IndInv, CapBeginActiveCold
+  <1> QED
+    BY <1>1, <1>2 DEF IndInv
+
+LEMMA CapFinishActiveColdPreserves ==
+  ASSUME IndInv, CapFinishActiveCold
+  PROVE  IndInv'
+  <1>1. CapIndInv'
+    BY Assumptions DEF IndInv, CapIndInv, TypeOKCap, CapFinishActiveCold, CapGenLeaseHeld,
+                       CapIsColdBlocked, Sizes
+  <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
+    BY FrameLease, FrameLc, FrameGate DEF IndInv, CapFinishActiveCold
+  <1> QED
+    BY <1>1, <1>2 DEF IndInv
+
+LEMMA CapFinishColdPreserves ==
+  ASSUME IndInv, NEW g \in CaptureGens, NEW k \in WorkerKeys,
+         NEW outcome \in {"stashed", "retryable", "failed", "cancelled"},
+         CapFinishCold(g, k, outcome)
+  PROVE  IndInv'
+  <1>1. CapIndInv'
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapFinishCold, CapGenLeaseHeld, CapIsColdBlocked, ColdStates
+  <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
+    BY FrameLease, FrameLc, FrameGate DEF IndInv, CapFinishCold
+  <1> QED
+    BY <1>1, <1>2 DEF IndInv
+
+LEMMA CapTakeColdForInstallPreserves ==
+  ASSUME IndInv, NEW g \in CaptureGens, NEW k \in WorkerKeys, CapTakeColdForInstall(g, k)
+  PROVE  IndInv'
+  <1>1. CapIndInv'
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapTakeColdForInstall, CapGenLeaseHeld, CapIsColdBlocked, ColdStates
+  <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
+    BY FrameLease, FrameLc, FrameGate DEF IndInv, CapTakeColdForInstall
+  <1> QED
+    BY <1>1, <1>2 DEF IndInv
+
+LEMMA CapDiscardColdPreserves ==
+  ASSUME IndInv, NEW g \in CaptureGens, NEW k \in WorkerKeys, NEW permanent \in BOOLEAN,
+         CapDiscardCold(g, k, permanent)
+  PROVE  IndInv'
+  <1>1. CapIndInv'
+    BY DEF IndInv, CapIndInv, TypeOKCap, CapDiscardCold, CapGenLeaseHeld, CapIsColdBlocked, ColdStates
+  <1>2. LeaseIndInv' /\ LcIndInv' /\ GateIndInv'
+    BY FrameLease, FrameLc, FrameGate DEF IndInv, CapDiscardCold
   <1> QED
     BY <1>1, <1>2 DEF IndInv
 
@@ -921,19 +989,27 @@ LEMMA NextPreservesIndInv == IndInv /\ [Next]_vars => IndInv'
     <2>9. CASE LcSwitch \/ LcCommit \/ LcRollback
       BY <2>9, LcSwitchPreserves, LcCommitPreserves, LcRollbackPreserves
     <2>10. CASE \E g \in CaptureGens : CapSubmitWork(g) \/ CapCancelBgOlder(g) \/ CapCancelAndDrain(g)
-                                        \/ CapCompleteDrain(g) \/ CapStartBgWork(g) \/ CapPauseCold(g)
+                                        \/ CapCompleteDrain(g) \/ CapStartBgWork(g)
+                                        \/ CapCancelInFlightCold(g) \/ CapCommitCold(g)
+                                        \/ CapBeginActiveCold(g)
       BY <2>10, CapSubmitWorkPreserves, CapCancelBgOlderPreserves, CapCancelAndDrainPreserves,
-                CapCompleteDrainPreserves, CapStartBgWorkPreserves, CapPauseColdPreserves
-    <2>10b. CASE \E g \in CaptureGens, commit \in BOOLEAN : CapResumeCold(g, commit)
-      BY <2>10b, CapResumeColdPreserves
+                CapCompleteDrainPreserves, CapStartBgWorkPreserves,
+                CapCancelInFlightColdPreserves, CapCommitColdPreserves, CapBeginActiveColdPreserves
     <2>11. CASE \E r \in Runners, g \in CaptureGens : CapEnqueueRenew(r, g) \/ CapRunRenew(r, g)
       BY <2>11, CapEnqueueRenewPreserves, CapRunRenewPreserves
     <2>12. CASE \E k \in WorkerKeys : CapFinishBgBucket(k)
       BY <2>12, CapFinishBgBucketPreserves
-    <2>13. CASE CapFinishActiveWork
-      BY <2>13, CapFinishActiveWorkPreserves
-    <2>14. CASE \E g \in CaptureGens, k \in WorkerKeys : CapTakeForInstall(g, k)
-      BY <2>14, CapTakeForInstallPreserves
+    <2>13. CASE CapFinishActiveWork \/ CapFinishActiveCold
+      BY <2>13, CapFinishActiveWorkPreserves, CapFinishActiveColdPreserves
+    <2>14. CASE \E g \in CaptureGens, k \in WorkerKeys :
+                  CapTakeForInstall(g, k) \/ CapTryStartCold(g, k) \/ CapTakeColdForInstall(g, k)
+      BY <2>14, CapTakeForInstallPreserves, CapTryStartColdPreserves, CapTakeColdForInstallPreserves
+    <2>14b. CASE \E g \in CaptureGens, k \in WorkerKeys, outcome \in {"stashed", "retryable", "failed", "cancelled"} :
+                  CapFinishCold(g, k, outcome)
+      BY <2>14b, CapFinishColdPreserves
+    <2>14c. CASE \E g \in CaptureGens, k \in WorkerKeys, permanent \in BOOLEAN :
+                  CapDiscardCold(g, k, permanent)
+      BY <2>14c, CapDiscardColdPreserves
     <2>15. CASE \E t \in Threads :
                   GateBeginWaitDevWin(t) \/ GateEnterDevWin(t) \/ GateExitDevWin(t)
                   \/ GateBeginWaitCapture(t) \/ GateEnterCapture(t) \/ GateExitCapture(t)
@@ -954,7 +1030,7 @@ LEMMA NextPreservesIndInv == IndInv /\ [Next]_vars => IndInv'
       BY <2>16, GateReleaseGroupPreserves
     <2> QED
       BY <1>2, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9,
-         <2>10, <2>10b, <2>11, <2>12, <2>13, <2>14, <2>15, <2>16 DEF Next
+         <2>10, <2>11, <2>12, <2>13, <2>14, <2>14b, <2>14c, <2>15, <2>16 DEF Next
   <1> QED
     BY <1>1, <1>2
 

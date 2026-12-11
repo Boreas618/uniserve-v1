@@ -72,7 +72,10 @@ use storage::runtime::{GroupId, Open, Opened};
 use crate::process::control::host::CancelSignal;
 use crate::worker::Watermark;
 use crate::worker::capture::{ColdNotify, Key};
-use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState, Waker};
+use crate::worker::completion::{
+    ColdAck, ColdAckState, ColdInstallAck, Fault, Status, Submission, SubmissionId,
+    SubmissionState, Waker,
+};
 use crate::worker::{Error, Result};
 use service::lock;
 
@@ -605,6 +608,8 @@ struct InFlight {
     pending: HashMap<u64, PendingSubmission>,
     /// Non-group requests (session relay, data-plane operations) awaiting a response, by frame id.
     asked: HashMap<u64, Sender<std::result::Result<MainProcessResponse, MainProcessResponseError>>>,
+    /// Phase-1 staged cold-graph acknowledgements awaiting explicit per-peer confirmation.
+    cold_acks: HashMap<u64, Arc<ColdAckState>>,
     /// Set once `end_epoch` queues `Close` or the link fails and drains open entries.
     closed: Option<String>,
 }
@@ -948,6 +953,37 @@ impl Remote {
             ))),
             None => Ok(()),
         }
+    }
+
+    /// Sends Phase-1 [`MainProcessRequest::StageCold`] to this peer and returns an event-driven
+    /// [`ColdAck`] settled once the peer explicitly confirms [`ColdInstallAck::Installed`] or
+    /// [`ColdInstallAck::Dropped`] (or cancelled when the link closes).
+    pub(super) fn stage_cold(&self, group: GroupId, generation: u64, key: Key) -> Result<ColdAck> {
+        self.live()?;
+
+        let ack = {
+            let mut in_flight = lock(&self.in_flight);
+            if let Some(reason) = &in_flight.closed {
+                return Err(Error::transport(format!(
+                    "the peer link of rank {} is closed: {reason}",
+                    self.rank
+                )));
+            }
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
+            let (ack, state) = ColdAck::pending();
+            let request = MainProcessRequest::StageCold {
+                group,
+                generation,
+                key,
+            };
+            if self.outbox.send(ToPeer { id, request }).is_err() {
+                return Err(Error::State("the peer link's thread has ended"));
+            }
+            in_flight.cold_acks.insert(id, state);
+            ack
+        };
+        self.wake.wake();
+        Ok(ack)
     }
 
     /// Sends `request`, a job of the peer's ranks; the submission completes with what they
@@ -1302,7 +1338,27 @@ fn settle(rank: u32, sinks: &LinkSinks<'_>, FromPeer { id, response }: FromPeer)
             }
             return;
         }
+        MainProcessResponse::ColdInstalled { ack } => {
+            let pending = lock(sinks.in_flight).cold_acks.remove(&id);
+            match pending {
+                Some(state) => state.finish(ack),
+                None => tracing::warn!(
+                    rank,
+                    id,
+                    ?ack,
+                    "a peer replied ColdInstalled to a frame this link did not send"
+                ),
+            }
+            return;
+        }
         _ => {}
+    }
+
+    // A Phase-1 `StageCold` request that failed or cancelled on the peer settles explicitly as
+    // `ColdInstallAck::Dropped` so the coordinator never activates on any rank.
+    if let Some(state) = lock(sinks.in_flight).cold_acks.remove(&id) {
+        state.finish(ColdInstallAck::Dropped);
+        return;
     }
 
     // A response to a request that is no job of a group, or its refusal, settles that request.
@@ -1329,6 +1385,7 @@ fn settle(rank: u32, sinks: &LinkSinks<'_>, FromPeer { id, response }: FromPeer)
                 None,
             ),
         },
+        MainProcessResponse::Cancelled { ended } => (Status::Cancelled, Some(ended)),
         MainProcessResponse::Error {
             error,
             requests,
@@ -1392,12 +1449,13 @@ fn settle(rank: u32, sinks: &LinkSinks<'_>, FromPeer { id, response }: FromPeer)
 /// Marks the link closed and fails every submission and request the peer left open with `reason`.
 /// Waiter callbacks run outside `in_flight` so user wakers cannot deadlock on `Remote`.
 fn fail_open(in_flight: &Mutex<InFlight>, reason: &str) {
-    let (pending, asked) = {
+    let (pending, asked, cold_acks) = {
         let mut guard = lock(in_flight);
         guard.closed.get_or_insert_with(|| reason.to_owned());
         (
             guard.pending.drain().collect::<Vec<_>>(),
             guard.asked.drain().collect::<Vec<_>>(),
+            guard.cold_acks.drain().collect::<Vec<_>>(),
         )
     };
     for (
@@ -1414,6 +1472,9 @@ fn fail_open(in_flight: &Mutex<InFlight>, reason: &str) {
     }
     for (_, question) in asked {
         let _ = question.send(Err(MainProcessResponseError::non_fatal(reason)));
+    }
+    for (_, ack) in cold_acks {
+        ack.cancel();
     }
 }
 

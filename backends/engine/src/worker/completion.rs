@@ -10,12 +10,13 @@
 //! Nothing here waits by polling: a waiter sleeps on a condition variable, and a [`Waker`] is
 //! called once a status lands.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hlse_core::executor::Word;
 use platform::{Completed, Event};
+use serde::{Deserialize, Serialize};
 use service::lock;
 use storage::QueuePair;
 use storage::runtime::{GroupId, Request};
@@ -197,6 +198,271 @@ impl Submission {
             }
         }
         Some(Status::Success((output, requests)))
+    }
+
+    /// Flattens every leaf [`SubmissionState`] in this submission tree into `out`.
+    fn collect_states(&self, out: &mut Vec<Arc<SubmissionState>>) {
+        out.push(Arc::clone(&self.state));
+        for peer in &self.peers {
+            peer.collect_states(out);
+        }
+    }
+
+    /// Invokes `callback` exactly once when every part of this submission has settled, or
+    /// immediately upon the first non-`Error::Copies` failure/cancellation, driven by an atomic
+    /// remaining-part counter without spawning or blocking any waiter thread.
+    pub(crate) fn on_complete(
+        self,
+        callback: impl FnOnce(Status<(BatchOutput, Vec<Request>), Fault>) + Send + 'static,
+    ) {
+        type Slot = Option<(
+            Submission,
+            Box<dyn FnOnce(Status<(BatchOutput, Vec<Request>), Fault>) + Send>,
+        )>;
+
+        let mut states = Vec::with_capacity(1 + self.peers.len());
+        self.collect_states(&mut states);
+        let remaining = Arc::new(AtomicUsize::new(states.len()));
+        let slot: Arc<Mutex<Slot>> = Arc::new(Mutex::new(Some((self, Box::new(callback)))));
+
+        for state in states {
+            if lock(&slot).is_none() {
+                break;
+            }
+            let remaining = Arc::clone(&remaining);
+            let slot = Arc::clone(&slot);
+            let leaf = Arc::clone(&state);
+            let waker: Waker = Arc::new(move || {
+                let short_circuit = match leaf.completion.status() {
+                    Some(Status::Success(_)) => None,
+                    Some(status) if !carries_finished(&status) => Some(status),
+                    _ => None,
+                };
+                if let Some(status) = short_circuit {
+                    if let Some((_, callback)) = lock(&slot).take() {
+                        callback(status);
+                    }
+                    return;
+                }
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                    && let Some((submission, callback)) = lock(&slot).take()
+                {
+                    let status = submission.status().unwrap_or(Status::Cancelled);
+                    callback(status);
+                }
+            });
+            if let Some(immediate) = state.completion.subscribe(waker) {
+                immediate();
+            }
+        }
+    }
+}
+
+/// Phase-2 or single-rank cold-graph installation action carried by [`crate::worker::Job::InstallCold`]
+/// and [`crate::executor::messages::MainProcessRequest::InstallCold`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ColdInstallAction {
+    /// Single-rank direct path: pop stashed cold graph from `Readiness` and install immediately.
+    DirectInstall,
+    /// Phase-2 commit of multi-rank consensus: activate the dormant graph staged by `StageCold`.
+    Activate,
+    /// Phase-2 abort or capture failure/cancellation: drop any dormant staged or stashed cold
+    /// graph. When `permanent` is `true`, marks `(generation, key)` failed so sibling ranks stop
+    /// retrying a shape that failed deterministically on a peer; when `false` (transient OOM
+    /// pressure, update cancellation, or Phase-1 drop), leaves the bucket eligible for retry.
+    Discard { permanent: bool },
+}
+
+/// Explicit per-rank acknowledgement for Phase-1 staged cold-graph installation.
+///
+/// Every rank participating in multi-rank cold-graph activation MUST explicitly report either
+/// [`Self::Installed`] (graph validated and staged, or already active for the generation) or
+/// [`Self::Dropped`] (graph missing, stale, generation-mismatched, or failed validation). The
+/// coordinator broadcasts Phase-2 activation only when every rank confirms [`Self::Installed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ColdInstallAck {
+    /// Graph is staged (or already active) on this rank and ready to activate in lockstep.
+    Installed,
+    /// Graph could not be installed and was dropped without staging.
+    Dropped,
+}
+
+/// Completion state backing one rank's or peer's [`ColdAck`].
+#[derive(Default)]
+pub(crate) struct ColdAckState {
+    completion: Completion<Waker, ColdInstallAck, Fault>,
+}
+
+impl ColdAckState {
+    /// Settles this rank's acknowledgement once, dispatching any subscribed wakers outside the
+    /// completion lock.
+    pub(crate) fn finish(self: Arc<Self>, ack: ColdInstallAck) {
+        for wake in self
+            .completion
+            .settle(Status::Success(ack))
+            .unwrap_or_default()
+        {
+            wake();
+        }
+    }
+
+    /// Cancels this rank's acknowledgement (treated identically to [`ColdInstallAck::Dropped`]).
+    pub(crate) fn cancel(self: Arc<Self>) {
+        for wake in self
+            .completion
+            .settle(Status::Cancelled)
+            .unwrap_or_default()
+        {
+            wake();
+        }
+    }
+}
+
+/// RAII producer token attached to [`crate::worker::Job::StageCold`]: if the job is cancelled on
+/// queue close, skipped on sticky device fault, or unwound before [`Self::finish`], [`Drop`]
+/// automatically cancels the [`ColdAckState`] so multi-rank consensus immediately observes
+/// [`ColdInstallAck::Dropped`] instead of hanging.
+pub(crate) struct ColdAckTicket {
+    state: Option<Arc<ColdAckState>>,
+}
+
+impl ColdAckTicket {
+    pub(crate) fn new(state: Arc<ColdAckState>) -> Self {
+        Self { state: Some(state) }
+    }
+
+    pub(crate) fn finish(mut self, ack: ColdInstallAck) {
+        if let Some(state) = self.state.take() {
+            state.finish(ack);
+        }
+    }
+}
+
+impl Drop for ColdAckTicket {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            state.cancel();
+        }
+    }
+}
+
+/// Event-driven, composable handle for per-rank [`ColdInstallAck`] consensus across local workers
+/// and remote peers.
+pub(crate) struct ColdAck {
+    state: Arc<ColdAckState>,
+    peers: Vec<ColdAck>,
+}
+
+impl ColdAck {
+    /// Creates an unsettled per-rank acknowledgement handle and its producer state.
+    pub(crate) fn pending() -> (Self, Arc<ColdAckState>) {
+        let state = Arc::new(ColdAckState::default());
+        (
+            Self {
+                state: Arc::clone(&state),
+                peers: Vec::new(),
+            },
+            state,
+        )
+    }
+
+    /// Creates an immediately settled acknowledgement.
+    pub(crate) fn resolved(ack: ColdInstallAck) -> Self {
+        let (handle, state) = Self::pending();
+        state.finish(ack);
+        handle
+    }
+
+    /// Joins `parts` into a single consensus acknowledgement that reports
+    /// [`ColdInstallAck::Installed`] if and only if every part reports
+    /// [`ColdInstallAck::Installed`] (an empty set of serving ranks vacuously reports
+    /// [`ColdInstallAck::Installed`]).
+    pub(crate) fn joined(parts: Vec<ColdAck>) -> Self {
+        let mut iter = parts.into_iter();
+        let Some(mut first) = iter.next() else {
+            return Self::resolved(ColdInstallAck::Installed);
+        };
+        first.peers.extend(iter);
+        first
+    }
+
+    fn collect_states(&self, out: &mut Vec<Arc<ColdAckState>>) {
+        out.push(Arc::clone(&self.state));
+        for peer in &self.peers {
+            peer.collect_states(out);
+        }
+    }
+
+    fn consensus(&self) -> ColdInstallAck {
+        let own = match self.state.completion.status() {
+            Some(Status::Success(ColdInstallAck::Installed)) => ColdInstallAck::Installed,
+            _ => return ColdInstallAck::Dropped,
+        };
+        for peer in &self.peers {
+            if peer.consensus() != ColdInstallAck::Installed {
+                return ColdInstallAck::Dropped;
+            }
+        }
+        own
+    }
+
+    /// Invokes `callback` exactly once with the all-ranks consensus [`ColdInstallAck`] once every
+    /// participating rank confirms [`ColdInstallAck::Installed`], or immediately on the first
+    /// [`ColdInstallAck::Dropped`]/cancellation, driven by an atomic counter with zero blocking
+    /// threads.
+    pub(crate) fn on_complete(self, callback: impl FnOnce(ColdInstallAck) + Send + 'static) {
+        type Slot = Option<(ColdAck, Box<dyn FnOnce(ColdInstallAck) + Send>)>;
+
+        let mut states = Vec::with_capacity(1 + self.peers.len());
+        self.collect_states(&mut states);
+        let remaining = Arc::new(AtomicUsize::new(states.len()));
+        let slot: Arc<Mutex<Slot>> = Arc::new(Mutex::new(Some((self, Box::new(callback)))));
+
+        for state in states {
+            if lock(&slot).is_none() {
+                break;
+            }
+            let remaining = Arc::clone(&remaining);
+            let slot = Arc::clone(&slot);
+            let leaf = Arc::clone(&state);
+            let waker: Waker = Arc::new(move || {
+                let installed = matches!(
+                    leaf.completion.status(),
+                    Some(Status::Success(ColdInstallAck::Installed))
+                );
+                if !installed {
+                    if let Some((_, callback)) = lock(&slot).take() {
+                        callback(ColdInstallAck::Dropped);
+                    }
+                    return;
+                }
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                    && let Some((ack, callback)) = lock(&slot).take()
+                {
+                    callback(ack.consensus());
+                }
+            });
+            if let Some(immediate) = state.completion.subscribe(waker) {
+                immediate();
+            }
+        }
+    }
+
+    /// Blocks until consensus is known (short-circuiting on the first [`ColdInstallAck::Dropped`]).
+    #[cfg(test)]
+    pub(crate) fn wait(&self) -> ColdInstallAck {
+        match self.state.completion.wait() {
+            Status::Success(ColdInstallAck::Installed) => {}
+            _ => return ColdInstallAck::Dropped,
+        }
+        for peer in &self.peers {
+            if peer.wait() != ColdInstallAck::Installed {
+                return ColdInstallAck::Dropped;
+            }
+        }
+        ColdInstallAck::Installed
     }
 }
 
@@ -757,5 +1023,65 @@ mod tests {
             panic!("computing rank must keep calls when peer passes");
         };
         assert_eq!(output.calls.len(), 2);
+    }
+
+    #[test]
+    fn submission_on_complete_fires_once_after_all_parts_settle_out_of_order() {
+        let (p0, s0) = Submission::pending(SubmissionId(0));
+        let (p1, s1) = Submission::pending(SubmissionId(1));
+        let (p2, s2) = Submission::pending(SubmissionId(2));
+        let joined = p0.joined(vec![p1, p2]);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let calls_cb = Arc::clone(&calls);
+        joined.on_complete(move |status| {
+            calls_cb.fetch_add(1, Ordering::AcqRel);
+            tx.send(matches!(status, Status::Success(_))).unwrap();
+        });
+
+        s2.finish(Status::Success((BatchOutput::default(), Vec::new())));
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        s0.finish(Status::Success((BatchOutput::default(), Vec::new())));
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        s1.finish(Status::Success((BatchOutput::default(), Vec::new())));
+        assert!(rx.recv().unwrap());
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn cold_ack_consensus_requires_every_rank_installed_and_handles_drop_or_cancel() {
+        // All installed -> Installed.
+        let (a0, sa0) = ColdAck::pending();
+        let (a1, sa1) = ColdAck::pending();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        ColdAck::joined(vec![a0, a1]).on_complete(move |ack| {
+            tx.send(ack).unwrap();
+        });
+        sa1.finish(ColdInstallAck::Installed);
+        assert!(rx.try_recv().is_err());
+        sa0.finish(ColdInstallAck::Installed);
+        assert_eq!(rx.recv().unwrap(), ColdInstallAck::Installed);
+
+        // One rank dropped -> Dropped even if all other ranks installed.
+        let (b0, sb0) = ColdAck::pending();
+        let (b1, sb1) = ColdAck::pending();
+        sb0.finish(ColdInstallAck::Installed);
+        sb1.finish(ColdInstallAck::Dropped);
+        assert_eq!(
+            ColdAck::joined(vec![b0, b1]).wait(),
+            ColdInstallAck::Dropped
+        );
+
+        // Cancelled rank -> Dropped.
+        let (c0, sc0) = ColdAck::pending();
+        let (c1, sc1) = ColdAck::pending();
+        sc0.finish(ColdInstallAck::Installed);
+        sc1.cancel();
+        let (tx2, rx2) = std::sync::mpsc::sync_channel(1);
+        ColdAck::joined(vec![c0, c1]).on_complete(move |ack| {
+            tx2.send(ack).unwrap();
+        });
+        assert_eq!(rx2.recv().unwrap(), ColdInstallAck::Dropped);
     }
 }

@@ -84,6 +84,70 @@ pub enum CaptureAction {
     Idle,
 }
 
+/// Formal lifecycle state of one asynchronously captured cold bucket `(generation, key)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColdState {
+    /// Admitted and queued/capturing asynchronously under `epoch`.
+    InFlight { epoch: u64 },
+    /// Captured, pre-instantiated, and stashed awaiting ordered worker installation.
+    Stashed,
+    /// Deterministically failed under this generation (tombstone preventing retry thrashing).
+    Failed,
+}
+
+/// Outcome reported when an in-flight cold capture finishes on the capture thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColdFinishKind {
+    /// Capture and pre-instantiation succeeded; stash the graph if still valid.
+    Captured,
+    /// Transient memory pressure persisted after local reclaim + retry; clear `InFlight` without
+    /// writing a permanent failure tombstone so subsequent hits retry.
+    TransientRetry,
+    /// Deterministic non-capturable error; record a permanent `ColdState::Failed` tombstone.
+    PermanentFailure,
+    /// Capture observed cancellation or epoch bump; clear `InFlight` without stashing.
+    Cancelled,
+}
+
+/// Formal transition decision returned by [`CaptureCoordinator::finish_cold`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColdFinishDecision {
+    /// Stashed in `cold_state`; when `direct == true`, enqueue `DirectInstall` onto worker queue.
+    Stashed { direct: bool },
+    /// Transient memory pressure retry exhausted; settle waiters with cancellation (no tombstone).
+    Retryable,
+    /// Deterministic failure recorded as `ColdState::Failed`; settle waiters with failure.
+    Failed,
+    /// Dropped because the cold job was cancelled, superseded, or already failed;
+    /// `settle_waiters` is `true` only when the job belonged to the current `cold_epoch`.
+    DroppedCancelled { settle_waiters: bool },
+}
+
+/// Authoritative cold-readiness status for `(generation, key)` returned by
+/// [`CaptureCoordinator::query_cold_status`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColdQuery {
+    /// Cold capture is blocked (`shut_down`, `< committed_gen`, or retired): cancel waiter.
+    Blocked,
+    /// Deterministically failed under this generation: fail waiter.
+    Failed,
+    /// Ready in `cold_state` (`Stashed`), background `stash`, or installed (`readiness_ready`).
+    Ready,
+    /// In flight or not yet admitted: park waiter.
+    Pending,
+}
+
+/// Formal decision returned by [`CaptureCoordinator::take_cold_for_install`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColdInstallDecision {
+    /// Stashed entry popped from `cold_state`; caller pops payload from `cold_handles`.
+    Install,
+    /// Blocked or permanently failed: caller drops any payload and reports `Dropped`.
+    Rejected,
+    /// No stashed entry in `cold_state`: caller reports `Dropped` (in staged mode).
+    Missing,
+}
+
 /// Inputs to [`CaptureCoordinator`] as a [`Machine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaptureInput {
@@ -132,13 +196,51 @@ pub enum CaptureInput {
     FailReadiness { generation: GenId },
     /// Forget readiness tracking after `generation` commits.
     ForgetReadiness { generation: GenId },
-    /// Reversibly pause asynchronous cold captures for generations strictly older than `below`
-    /// while `below` prepares or runs on trial.
-    PauseCold { below: GenId },
-    /// Resume asynchronous cold captures after rollback (`commit == false`, lifting a matching
-    /// `paused_below == Some(generation)`) or commit (`commit == true`, advancing `committed_gen`
-    /// to at least `generation` and lifting any pause `<= generation`).
-    ResumeCold { generation: GenId, commit: bool },
+    /// Remove `(generation, runner, bucket)` from `readiness_ready` after LRU or unused eviction.
+    EvictReady {
+        generation: GenId,
+        runner: RunnerId,
+        bucket: BucketId,
+    },
+    /// Cancel only currently in-flight and stashed cold captures strictly older than `below`
+    /// (called on `Prepare(below)`) without pausing new cold captures on the live serving epoch.
+    CancelInFlightCold { below: GenId },
+    /// Permanently advance `committed_gen` to at least `generation` on `Commit`, purging older
+    /// cold state and blocking cold captures for all `g < generation`.
+    CommitCold { generation: GenId },
+    /// Admit a new asynchronous cold capture for `(generation, runner, bucket)`.
+    TryStartCold {
+        generation: GenId,
+        runner: RunnerId,
+        bucket: BucketId,
+    },
+    /// Mark `generation` actively executing a cold capture on the capture thread.
+    BeginActiveCold { generation: GenId },
+    /// Mark the active cold capture finished and dropped on the capture thread.
+    FinishActiveCold,
+    /// Settle one completed/failed/retryable/cancelled asynchronous cold capture.
+    FinishCold {
+        generation: GenId,
+        epoch: u64,
+        runner: RunnerId,
+        bucket: BucketId,
+        kind: ColdFinishKind,
+    },
+    /// Pop a stashed cold capture for worker installation.
+    TakeColdForInstall {
+        generation: GenId,
+        runner: RunnerId,
+        bucket: BucketId,
+    },
+    /// Discard a stashed cold capture (marking `Failed` only when `permanent == true`).
+    DiscardCold {
+        generation: GenId,
+        runner: RunnerId,
+        bucket: BucketId,
+        permanent: bool,
+    },
+    /// Permanently shut down the coordinator, clearing all background and cold stashes.
+    Shutdown,
 }
 
 /// Outputs emitted by [`CaptureCoordinator`] as a [`Machine`].
@@ -150,6 +252,9 @@ pub enum CaptureOutput {
     Install(InstallDecision),
     OnDemand(OnDemandDecision),
     Action(CaptureAction),
+    ColdAdmitted(Option<u64>),
+    ColdFinished(ColdFinishDecision),
+    ColdInstall(ColdInstallDecision),
 }
 
 /// Authoritative capture-thread coordination and lease-drain state machine.
@@ -157,12 +262,16 @@ pub enum CaptureOutput {
 pub struct CaptureCoordinator {
     /// Generation of the background `Work` currently running on the capture thread.
     pub active_work: Option<GenId>,
+    /// Generation of the asynchronous cold capture currently executing on the capture thread.
+    pub active_cold: Option<GenId>,
     /// Queued background `Work` generations waiting behind `active_work`.
     pub queued_work: FifoQueue<GenId>,
     /// Default capture/planning pair generation held per runner.
     pub default_instances: DenseMap<RunnerId, GenId>,
     /// Completed background captures waiting in the stash: `(gen, key) -> has_graph`.
     pub stash: DenseMap<(GenId, WorkerKey), bool>,
+    /// Formal lifecycle state of every asynchronous cold bucket (`InFlight`, `Stashed`, `Failed`).
+    pub cold_state: DenseMap<(GenId, WorkerKey), ColdState>,
     /// Keys already captured (background or on-demand) for a generation.
     pub completed: DenseMap<(GenId, WorkerKey), bool>,
     /// Generations whose background work and stash have been cancelled.
@@ -170,13 +279,19 @@ pub struct CaptureCoordinator {
     /// Lower bound on generations permitted to run background captures (raised by
     /// `cancel_background_older_than(next)`).
     pub min_bg_gen: GenId,
-    /// Reversible cold-capture pause watermark set by `pause_cold(below)` for `g < below` and
-    /// cleared by `resume_cold(generation, false)` on rollback/prepare-failure or
-    /// `resume_cold(generation, true)` on commit.
-    pub paused_below: Option<GenId>,
     /// Permanent minimum generation eligible for asynchronous cold capture, advanced monotonically
-    /// by `resume_cold(generation, true)` on commit.
+    /// by `commit_cold(generation)` on commit.
     pub committed_gen: GenId,
+    /// Monotonic per-admission cold capture token incremented by `try_start_cold` and stored in
+    /// `ColdState::InFlight { epoch }`. Cancellation, commit, drain, and shutdown invalidate only
+    /// the exact in-flight entries they purge without disturbing live serving captures on newer
+    /// generations.
+    pub cold_epoch: u64,
+    /// Whether completed cold captures stay stashed for multi-rank `StageCold -> Activate`
+    /// consensus (`true`) or enqueue direct single-rank `DirectInstall` (`false`).
+    pub staged_cold_install: bool,
+    /// Set by [`Self::shutdown`] so late cold admissions and waiters cancel immediately.
+    pub shut_down: bool,
     /// Lower bound below which every non-zero generation (`1 <= g < drained_below`) is retired,
     /// background-cancelled, and confirmed completely drained of capture-thread leases.
     pub drained_below: GenId,
@@ -206,11 +321,16 @@ pub struct CaptureCoordinator {
 
 impl CaptureCoordinator {
     /// Spec predicate: whether the capture thread still holds any lease of generation `g`
-    /// (in `active_work`, `queued_work`, `stash`, or `default_instances`).
+    /// (in `active_work`, `active_cold`, `queued_work`, `stash`, `cold_state[Stashed]`, or
+    /// `default_instances`).
     pub open(in crate::graph_lease) spec fn spec_gen_lease_held(&self, g: GenId) -> bool {
         self.active_work == Some(g)
+            || self.active_cold == Some(g)
             || self.queued_work@.contains(g)
             || (exists|k: WorkerKey| self.stash.dom_spec().contains((g, k)))
+            || (exists|k: WorkerKey|
+                self.cold_state.dom_spec().contains((g, k))
+                    && self.cold_state.map_view()[(g, k)] == ColdState::Stashed)
             || (exists|r: RunnerId|
                 self.default_instances.dom_spec().contains(r)
                     && self.default_instances.map_view()[r] == g)
@@ -238,15 +358,10 @@ impl CaptureCoordinator {
         self.spec_below_drained(g) || self.drained.dom_spec().contains(g)
     }
 
-    /// Spec predicate: whether asynchronous cold capture for generation `g` is currently blocked
-    /// (below the committed floor, retired, or reversibly paused below a preparing generation).
+    /// Spec predicate: whether asynchronous cold capture for generation `g` is permanently blocked
+    /// (shut down, superseded below `committed_gen`, or retired).
     pub closed spec fn spec_is_cold_blocked(&self, g: GenId) -> bool {
-        g < self.committed_gen
-            || self.spec_is_retired(g)
-            || match self.paused_below {
-                Some(next) => g < next,
-                None => false,
-            }
+        self.shut_down || g < self.committed_gen || self.spec_is_retired(g)
     }
 
     /// Spec invariant: no background-cancelled generation has any entry in `stash`.
@@ -254,6 +369,16 @@ impl CaptureCoordinator {
         forall|g: GenId, k: WorkerKey|
             #![trigger self.stash.dom_spec().contains((g, k))]
             self.stash.dom_spec().contains((g, k)) ==> !self.spec_is_bg_cancelled(g)
+    }
+
+    /// Spec invariant: no blocked (`shut_down`, `< committed_gen`, or retired) generation holds a
+    /// stashed cold graph in `cold_state`.
+    pub closed spec fn spec_no_stale_cold_stash(&self) -> bool {
+        forall|g: GenId, k: WorkerKey|
+            #![trigger self.cold_state.dom_spec().contains((g, k))]
+            (self.cold_state.dom_spec().contains((g, k))
+                && self.cold_state.map_view()[(g, k)] == ColdState::Stashed)
+                ==> !self.spec_is_cold_blocked(g)
     }
 
     /// Spec invariant: no background-cancelled generation remains in `queued_work`.
@@ -269,6 +394,10 @@ impl CaptureCoordinator {
     pub open(in crate::graph_lease) spec fn spec_drained_holds_no_lease(&self) -> bool {
         &&& self.drained_below >= 1
         &&& match self.active_work {
+            Some(a) => !self.spec_below_drained(a),
+            None => true,
+        }
+        &&& match self.active_cold {
             Some(a) => !self.spec_below_drained(a),
             None => true,
         }
@@ -327,6 +456,7 @@ impl CaptureCoordinator {
             self.queued_work.wf(),
             self.default_instances.wf(),
             self.stash.wf(),
+            self.cold_state.wf(),
             self.retired.wf(),
             self.drained.wf(),
             self.spec_drained_subset_retired(),
@@ -337,6 +467,8 @@ impl CaptureCoordinator {
         assert forall|g: GenId| self.spec_is_drained(g) implies !self.spec_gen_lease_held(g) by {
             if self.spec_below_drained(g) {
                 assert(self.spec_is_bg_cancelled(g));
+                assert(self.spec_is_retired(g));
+                assert(self.spec_is_cold_blocked(g));
             }
         }
     }
@@ -365,14 +497,18 @@ impl CaptureCoordinator {
     {
         Self {
             active_work: None,
+            active_cold: None,
             queued_work: FifoQueue::new(),
             default_instances: DenseMap::new(),
             stash: DenseMap::new(),
+            cold_state: DenseMap::new(),
             completed: DenseMap::new(),
             bg_cancelled: DenseMap::new(),
             min_bg_gen: 0,
-            paused_below: None,
             committed_gen: 0,
+            cold_epoch: 0,
+            staged_cold_install: false,
+            shut_down: false,
             drained_below: 1,
             retired: DenseMap::new(),
             pending_drains: Vec::new(),
@@ -490,6 +626,34 @@ impl CaptureCoordinator {
         let _ = self.readiness_ready.insert((generation, key), true);
     }
 
+    /// Removes `(generation, key)` from `readiness_ready` after LRU or unused eviction so
+    /// [`Self::query_cold_status`] and `is_ready` immediately treat the bucket as uncaptured.
+    pub fn evict_ready(&mut self, generation: GenId, key: WorkerKey)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).drained == old(self).drained,
+            !final(self).readiness_ready.dom_spec().contains((generation, key)),
+    {
+        let _ = self.readiness_ready.remove(&(generation, key));
+    }
+
+    /// Configures whether completed cold captures stay stashed for multi-rank
+    /// `StageCold -> Activate` consensus (`true`) or enqueue direct installation (`false`).
+    pub fn set_staged_cold_install(&mut self, staged: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).staged_cold_install == staged,
+    {
+        self.staged_cold_install = staged;
+    }
+
     /// Whether `generation` has failed readiness.
     pub fn is_failed(&self, generation: GenId) -> (res: bool)
         requires
@@ -523,26 +687,49 @@ impl CaptureCoordinator {
             || self.retired.contains_key(&generation)
     }
 
-    /// Whether asynchronous cold capture for `generation` is currently blocked (permanently
-    /// superseded below `committed_gen`, retired, or reversibly paused below `paused_below`).
+    /// Whether asynchronous cold capture for `generation` is permanently blocked (`shut_down`,
+    /// superseded below `committed_gen`, or retired).
     pub fn is_cold_blocked(&self, generation: GenId) -> (res: bool)
         requires
             self.inv(),
         ensures
             res <==> self.spec_is_cold_blocked(generation),
     {
-        if generation < self.committed_gen || self.is_retired(generation) {
+        self.shut_down || generation < self.committed_gen || self.is_retired(generation)
+    }
+
+    /// Whether an in-flight cold job admitted under `epoch` for `(generation, key)` is now
+    /// cancelled, superseded, or blocked. Checking the per-key `InFlight { epoch }` entry ensures
+    /// cancelling or retiring an older generation never falsely cancels an unrelated generation's
+    /// live in-flight cold capture.
+    pub fn is_cold_job_cancelled(
+        &self,
+        generation: GenId,
+        epoch: u64,
+        key: WorkerKey,
+    ) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res <==> (self.spec_is_cold_blocked(generation)
+                || !(self.cold_state.dom_spec().contains((generation, key))
+                    && self.cold_state.map_view()[(generation, key)]
+                        == ColdState::InFlight { epoch })),
+    {
+        if self.is_cold_blocked(generation) {
             return true;
         }
-        match self.paused_below {
-            Some(next) => generation < next,
-            None => false,
+        match self.cold_state.get(&(generation, key)) {
+            Some(&ColdState::InFlight { epoch: cur }) => cur != epoch,
+            _ => true,
         }
     }
 
-    /// Reversibly pauses asynchronous cold captures for all generations strictly older than
-    /// `below` (preserving any higher active pause watermark).
-    pub fn pause_cold(&mut self, below: GenId)
+    /// Cancels ONLY currently in-flight and stashed cold captures strictly older than `below`
+    /// (called when `Prepare(below)` starts) without pausing new cold captures on the live serving
+    /// generation. Deterministic `Failed` tombstones on `< below` are preserved to prevent retry
+    /// thrashing.
+    pub fn cancel_in_flight_cold(&mut self, below: GenId)
         requires
             old(self).inv(),
         ensures
@@ -552,36 +739,19 @@ impl CaptureCoordinator {
             final(self).retired == old(self).retired,
             final(self).drained == old(self).drained,
             final(self).committed_gen == old(self).committed_gen,
-            match final(self).paused_below {
-                Some(p) => p >= below && match old(self).paused_below {
-                    Some(prev) => p == (if prev >= below { prev } else { below }),
-                    None => p == below,
-                },
-                None => false,
-            },
-            forall|g: GenId| g < below ==> final(self).spec_is_cold_blocked(g),
             forall|g: GenId|
-                old(self).spec_is_cold_blocked(g) ==> final(self).spec_is_cold_blocked(g),
+                final(self).spec_is_cold_blocked(g) <==> old(self).spec_is_cold_blocked(g),
+            forall|g: GenId, k: WorkerKey|
+                g < below && final(self).cold_state.dom_spec().contains((g, k))
+                    ==> final(self).cold_state.map_view()[(g, k)] == ColdState::Failed,
     {
-        let next = match self.paused_below {
-            Some(cur) if cur >= below => cur,
-            _ => below,
-        };
-        self.paused_below = Some(next);
+        self.purge_cold_active_below(below);
     }
 
-    /// Resumes asynchronous cold captures after rollback (`commit == false`) or commit
-    /// (`commit == true`).
-    ///
-    /// - When `commit == true`: monotonically advances `committed_gen` to at least `generation`
-    ///   (permanently blocking cold capture for all `g < generation`) and lifts any pause
-    ///   watermark `<= generation`.
-    /// - When `commit == false`: clears `paused_below` if and only if it matches
-    ///   `Some(generation)`, restoring cold-capture eligibility for every non-retired generation
-    ///   `>= committed_gen`.
-    ///
-    /// Returns `true` when an active `paused_below` watermark was lifted.
-    pub fn resume_cold(&mut self, generation: GenId, commit: bool) -> (resumed: bool)
+    /// Permanently advances `committed_gen` to at least `generation` on `Commit`, purging all cold
+    /// state strictly older than `committed_gen` without disturbing live in-flight captures on
+    /// `>= committed_gen`.
+    pub fn commit_cold(&mut self, generation: GenId)
         requires
             old(self).inv(),
         ensures
@@ -590,46 +760,313 @@ impl CaptureCoordinator {
             final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).drained == old(self).drained,
-            commit ==> (
-                final(self).committed_gen >= generation
-                    && final(self).committed_gen >= old(self).committed_gen
-                    && (forall|g: GenId| g < generation ==> final(self).spec_is_cold_blocked(g))
-                    && match final(self).paused_below {
-                        Some(p) => p > generation,
-                        None => true,
-                    }
+            final(self).committed_gen >= generation,
+            final(self).committed_gen >= old(self).committed_gen,
+            forall|g: GenId| g < generation ==> final(self).spec_is_cold_blocked(g),
+            forall|g: GenId, k: WorkerKey|
+                final(self).cold_state.dom_spec().contains((g, k)) ==> g >= final(self).committed_gen,
+    {
+        if generation > self.committed_gen {
+            self.committed_gen = generation;
+        }
+        let bound = self.committed_gen;
+        self.purge_cold_below(bound);
+    }
+
+    /// Atomically admits `(generation, key)` for asynchronous cold capture if not blocked,
+    /// already tracked in `cold_state` (`InFlight`/`Stashed`/`Failed`), or already stashed in
+    /// background `stash`, assigning a fresh per-admission monotonic token.
+    pub fn try_start_cold(&mut self, generation: GenId, key: WorkerKey) -> (epoch: Option<u64>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).drained == old(self).drained,
+            epoch.is_some() <==> (
+                !old(self).spec_is_cold_blocked(generation)
+                    && !old(self).cold_state.dom_spec().contains((generation, key))
+                    && !old(self).stash.dom_spec().contains((generation, key))
             ),
-            !commit ==> (
-                final(self).committed_gen == old(self).committed_gen
-                    && (old(self).paused_below == Some(generation) ==> (
-                        resumed
-                            && final(self).paused_below.is_none()
-                            && (forall|g: GenId|
-                                g >= old(self).committed_gen && !old(self).spec_is_retired(g)
-                                    ==> !final(self).spec_is_cold_blocked(g))
-                    ))
-                    && (old(self).paused_below != Some(generation) ==> (
-                        !resumed && final(self).paused_below == old(self).paused_below
-                    ))
+            epoch.is_some() ==> (
+                epoch == Some(final(self).cold_epoch)
+                    && final(self).cold_state.dom_spec().contains((generation, key))
+                    && final(self).cold_state.map_view()[(generation, key)]
+                        == ColdState::InFlight { epoch: final(self).cold_epoch }
             ),
     {
-        if commit {
-            if generation > self.committed_gen {
-                self.committed_gen = generation;
-            }
-            match self.paused_below {
-                Some(p) if p <= generation => {
-                    self.paused_below = None;
-                    true
-                }
-                _ => false,
-            }
-        } else if self.paused_below == Some(generation) {
-            self.paused_below = None;
-            true
-        } else {
-            false
+        if self.is_cold_blocked(generation)
+            || self.cold_state.contains_key(&(generation, key))
+            || self.stash.contains_key(&(generation, key))
+        {
+            return None;
         }
+        let next_epoch = if self.cold_epoch == u64::MAX {
+            0
+        } else {
+            self.cold_epoch + 1
+        };
+        self.cold_epoch = next_epoch;
+        let _ = self.cold_state.insert(
+            (generation, key),
+            ColdState::InFlight { epoch: next_epoch },
+        );
+        Some(next_epoch)
+    }
+
+    /// Marks `generation` actively executing a cold capture on the capture thread, blocking
+    /// `flush_drains` / `dispatch_next(CompleteDrain)` from draining `generation` until
+    /// [`Self::finish_active_cold`] runs after its CUDA instances drop.
+    pub fn begin_active_cold(&mut self, generation: GenId) -> (ok: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).drained == old(self).drained,
+            ok <==> (!old(self).spec_is_cold_blocked(generation)
+                && !old(self).spec_is_drained(generation)),
+            ok ==> final(self).active_cold == Some(generation),
+    {
+        if self.is_cold_blocked(generation) || self.is_drained(generation) {
+            return false;
+        }
+        self.active_cold = Some(generation);
+        true
+    }
+
+    /// Marks the active cold capture finished and dropped on the capture thread.
+    pub fn finish_active_cold(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).drained == old(self).drained,
+            final(self).active_cold.is_none(),
+    {
+        self.active_cold = None;
+    }
+
+    /// Settles one asynchronous cold capture `(generation, epoch, key)` according to `kind`.
+    ///
+    /// - `Captured`: transitions to `ColdState::Stashed` when uncancelled and not failed.
+    /// - `TransientRetry`: clears `InFlight` without writing a `Failed` tombstone so the next
+    ///   batch retries cleanly.
+    /// - `PermanentFailure`: records `ColdState::Failed` to stop retry thrashing.
+    /// - `Cancelled`: clears `InFlight` (and any same-epoch `Stashed`) without stashing.
+    pub fn finish_cold(
+        &mut self,
+        generation: GenId,
+        epoch: u64,
+        key: WorkerKey,
+        kind: ColdFinishKind,
+    ) -> (decision: ColdFinishDecision)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).drained == old(self).drained,
+            old(self).spec_is_cold_blocked(generation)
+                ==> matches!(decision, ColdFinishDecision::DroppedCancelled { .. }),
+            matches!(decision, ColdFinishDecision::Stashed { .. }) ==> (
+                !old(self).spec_is_cold_blocked(generation)
+                    && final(self).cold_state.dom_spec().contains((generation, key))
+                    && final(self).cold_state.map_view()[(generation, key)] == ColdState::Stashed
+            ),
+            matches!(decision, ColdFinishDecision::Retryable) ==> (
+                !final(self).cold_state.dom_spec().contains((generation, key))
+            ),
+            matches!(decision, ColdFinishDecision::Failed) ==> (
+                final(self).cold_state.dom_spec().contains((generation, key))
+                    && final(self).cold_state.map_view()[(generation, key)] == ColdState::Failed
+            ),
+    {
+        let matched_in_flight = match self.cold_state.get(&(generation, key)) {
+            Some(&ColdState::InFlight { epoch: cur_epoch }) => cur_epoch == epoch,
+            _ => false,
+        };
+        if matched_in_flight {
+            let _ = self.cold_state.remove(&(generation, key));
+        }
+        match kind {
+            ColdFinishKind::Cancelled => ColdFinishDecision::DroppedCancelled {
+                settle_waiters: matched_in_flight,
+            },
+            _ if !matched_in_flight || self.is_cold_blocked(generation) => {
+                ColdFinishDecision::DroppedCancelled {
+                    settle_waiters: matched_in_flight,
+                }
+            }
+            ColdFinishKind::Captured => {
+                proof {
+                    assert(!self.spec_is_retired(generation));
+                    assert(!self.spec_is_drained(generation));
+                }
+                let _ = self.cold_state.insert((generation, key), ColdState::Stashed);
+                ColdFinishDecision::Stashed {
+                    direct: !self.staged_cold_install,
+                }
+            }
+            ColdFinishKind::TransientRetry => ColdFinishDecision::Retryable,
+            ColdFinishKind::PermanentFailure => {
+                let _ = self.cold_state.insert((generation, key), ColdState::Failed);
+                ColdFinishDecision::Failed
+            }
+        }
+    }
+
+    /// Records a deterministic cold-capture admission/enqueue failure tombstone for
+    /// `(generation, key)`, returning whether the key was already `InFlight`.
+    pub fn fail_cold(&mut self, generation: GenId, key: WorkerKey) -> (was_in_flight: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).drained == old(self).drained,
+            final(self).cold_state.dom_spec().contains((generation, key)),
+            final(self).cold_state.map_view()[(generation, key)] == ColdState::Failed,
+    {
+        let was_in_flight = matches!(
+            self.cold_state.get(&(generation, key)),
+            Some(ColdState::InFlight { .. })
+        );
+        let _ = self.cold_state.insert((generation, key), ColdState::Failed);
+        was_in_flight
+    }
+
+    /// Pops a stashed cold graph from `cold_state` for worker installation or Phase-1 staging.
+    pub fn take_cold_for_install(
+        &mut self,
+        generation: GenId,
+        key: WorkerKey,
+    ) -> (decision: ColdInstallDecision)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).drained == old(self).drained,
+            old(self).spec_is_cold_blocked(generation)
+                ==> decision == ColdInstallDecision::Rejected,
+            decision == ColdInstallDecision::Install ==> (
+                !old(self).spec_is_cold_blocked(generation)
+                    && old(self).cold_state.dom_spec().contains((generation, key))
+                    && old(self).cold_state.map_view()[(generation, key)] == ColdState::Stashed
+                    && !final(self).cold_state.dom_spec().contains((generation, key))
+            ),
+    {
+        if self.is_cold_blocked(generation) {
+            if matches!(
+                self.cold_state.get(&(generation, key)),
+                Some(ColdState::Stashed)
+            ) {
+                let _ = self.cold_state.remove(&(generation, key));
+            }
+            return ColdInstallDecision::Rejected;
+        }
+        match self.cold_state.get(&(generation, key)) {
+            Some(ColdState::Failed) => ColdInstallDecision::Rejected,
+            Some(ColdState::Stashed) => {
+                let _ = self.cold_state.remove(&(generation, key));
+                ColdInstallDecision::Install
+            }
+            _ => ColdInstallDecision::Missing,
+        }
+    }
+
+    /// Discards any in-flight or stashed cold capture for `(generation, key)`. Only records a
+    /// permanent `ColdState::Failed` tombstone when `permanent == true`; transient peer aborts
+    /// (`permanent == false`) cancel both `InFlight` and `Stashed` entries so a slower sibling
+    /// rank still mid-capture drops its result on completion instead of orphaning a stashed graph,
+    /// while leaving the bucket retryable on subsequent hits (and preserving any existing
+    /// deterministic `ColdState::Failed` tombstone).
+    pub fn discard_cold(&mut self, generation: GenId, key: WorkerKey, permanent: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).drained == old(self).drained,
+            permanent ==> (
+                final(self).cold_state.dom_spec().contains((generation, key))
+                    && final(self).cold_state.map_view()[(generation, key)] == ColdState::Failed
+            ),
+            !permanent ==> !(
+                final(self).cold_state.dom_spec().contains((generation, key))
+                    && final(self).cold_state.map_view()[(generation, key)] != ColdState::Failed
+            ),
+    {
+        if permanent {
+            let _ = self.cold_state.insert((generation, key), ColdState::Failed);
+        } else if matches!(
+            self.cold_state.get(&(generation, key)),
+            Some(ColdState::InFlight { .. } | ColdState::Stashed)
+        ) {
+            let _ = self.cold_state.remove(&(generation, key));
+        }
+    }
+
+    /// Queries the authoritative cold-readiness status for `(generation, key)`.
+    pub fn query_cold_status(&self, generation: GenId, key: WorkerKey) -> (query: ColdQuery)
+        requires
+            self.inv(),
+        ensures
+            self.spec_is_cold_blocked(generation) ==> query == ColdQuery::Blocked,
+    {
+        if self.is_cold_blocked(generation) {
+            return ColdQuery::Blocked;
+        }
+        match self.cold_state.get(&(generation, key)) {
+            Some(ColdState::Failed) => ColdQuery::Failed,
+            Some(ColdState::Stashed) => ColdQuery::Ready,
+            Some(ColdState::InFlight { .. }) => ColdQuery::Pending,
+            None => {
+                if self.stash.contains_key(&(generation, key))
+                    || self.readiness_ready.contains_key(&(generation, key))
+                {
+                    ColdQuery::Ready
+                } else {
+                    ColdQuery::Pending
+                }
+            }
+        }
+    }
+
+    /// Permanently shuts down the coordinator, clearing all cold stashes and cancelling all
+    /// background work.
+    pub fn shutdown(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).drained == old(self).drained,
+            final(self).shut_down,
+            forall|g: GenId| final(self).spec_is_cold_blocked(g),
+            forall|g: GenId, k: WorkerKey| !final(self).cold_state.dom_spec().contains((g, k)),
+    {
+        self.shut_down = true;
+        self.cold_state = DenseMap::new();
+        self.cancel_background_older_than(u64::MAX);
     }
 
     /// Whether `generation` has been completely drained of all capture-thread leases.
@@ -646,6 +1083,7 @@ impl CaptureCoordinator {
             if res && generation > 0 && generation < self.drained_below {
                 assert(!self.spec_gen_lease_held(generation)) by {
                     assert(self.active_work != Some(generation));
+                    assert(self.active_cold != Some(generation));
                     assert(!self.queued_work@.contains(generation)) by {
                         if self.queued_work@.contains(generation) {
                             let i = choose|i: int|
@@ -655,6 +1093,12 @@ impl CaptureCoordinator {
                         }
                     };
                     assert(forall|k: WorkerKey| !self.stash.dom_spec().contains((generation, k)));
+                    assert(self.spec_is_retired(generation));
+                    assert(self.spec_is_cold_blocked(generation));
+                    assert(forall|k: WorkerKey|
+                        !(self.cold_state.dom_spec().contains((generation, k))
+                            && self.cold_state.map_view()[(generation, k)]
+                                == ColdState::Stashed));
                     assert(forall|r: RunnerId|
                         !(self.default_instances.dom_spec().contains(r)
                             && self.default_instances.map_view()[r] == generation));
@@ -855,6 +1299,55 @@ impl CaptureCoordinator {
         false
     }
 
+    /// Helper: whether `cold_state` holds any `Stashed` entry for `g`.
+    fn has_cold_stash_for(&self, g: GenId) -> (res: bool)
+        requires
+            self.cold_state.wf(),
+        ensures
+            res <==> exists|k: WorkerKey|
+                self.cold_state.dom_spec().contains((g, k))
+                    && self.cold_state.map_view()[(g, k)] == ColdState::Stashed,
+    {
+        let n = self.cold_state.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.cold_state.wf(),
+                n == self.cold_state.keys_spec().len(),
+                0 <= i <= n,
+                forall|j: int|
+                    0 <= j < i ==> !(self.cold_state.keys_spec()[j].0 == g
+                        && self.cold_state.vals_spec()[j] == ColdState::Stashed),
+            decreases n - i,
+        {
+            let entry = *self.cold_state.key_at(i);
+            let state = *self.cold_state.val_at(i);
+            if entry.0 == g && matches!(state, ColdState::Stashed) {
+                proof {
+                    self.cold_state.lemma_map_view_at(i as int);
+                    assert(self.cold_state.dom_spec().contains((g, entry.1)));
+                    assert(self.cold_state.map_view()[(g, entry.1)] == ColdState::Stashed);
+                }
+                return true;
+            }
+            i = i + 1;
+        }
+        proof {
+            assert forall|k: WorkerKey|
+                !(self.cold_state.dom_spec().contains((g, k))
+                    && self.cold_state.map_view()[(g, k)] == ColdState::Stashed) by {
+                if self.cold_state.dom_spec().contains((g, k)) {
+                    let idx = choose|j: int|
+                        0 <= j < self.cold_state.keys_spec().len()
+                            && self.cold_state.keys_spec()[j] == (g, k);
+                    self.cold_state.lemma_map_view_at(idx);
+                    assert(self.cold_state.vals_spec()[idx] != ColdState::Stashed);
+                }
+            };
+        }
+        false
+    }
+
     /// Runtime predicate matching [`Self::spec_gen_lease_held`].
     pub fn gen_lease_held(&self, g: GenId) -> (res: bool)
         requires
@@ -867,13 +1360,393 @@ impl CaptureCoordinator {
                 return true;
             }
         }
+        if let Some(active) = self.active_cold {
+            if active == g {
+                return true;
+            }
+        }
         if self.has_queued_work(g) {
             return true;
         }
         if self.has_stash_for(g) {
             return true;
         }
+        if self.has_cold_stash_for(g) {
+            return true;
+        }
         self.has_instance_for(g)
+    }
+
+    /// Removes all `cold_state` entries of generation `g`.
+    fn purge_cold_for(&mut self, g: GenId)
+        requires
+            old(self).cold_state.wf(),
+        ensures
+            final(self).cold_state.wf(),
+            forall|k: WorkerKey| !final(self).cold_state.dom_spec().contains((g, k)),
+            forall|g2: GenId, k: WorkerKey|
+                #![trigger final(self).cold_state.dom_spec().contains((g2, k))]
+                final(self).cold_state.dom_spec().contains((g2, k)) ==> (
+                    old(self).cold_state.dom_spec().contains((g2, k))
+                        && final(self).cold_state.map_view()[(g2, k)]
+                            == old(self).cold_state.map_view()[(g2, k)]
+                        && g2 != g
+                ),
+            final(self).active_work == old(self).active_work,
+            final(self).active_cold == old(self).active_cold,
+            final(self).queued_work == old(self).queued_work,
+            final(self).default_instances == old(self).default_instances,
+            final(self).stash == old(self).stash,
+            final(self).completed == old(self).completed,
+            final(self).bg_cancelled == old(self).bg_cancelled,
+            final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).committed_gen == old(self).committed_gen,
+            final(self).cold_epoch == old(self).cold_epoch,
+            final(self).staged_cold_install == old(self).staged_cold_install,
+            final(self).shut_down == old(self).shut_down,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).pending_drains == old(self).pending_drains,
+            final(self).drained == old(self).drained,
+            final(self).renew_pending == old(self).renew_pending,
+            final(self).readiness_order == old(self).readiness_order,
+            final(self).readiness_fresh == old(self).readiness_fresh,
+            final(self).readiness_foreground == old(self).readiness_foreground,
+            final(self).readiness_ready == old(self).readiness_ready,
+            final(self).readiness_failed == old(self).readiness_failed,
+            final(self).outputs == old(self).outputs,
+    {
+        let mut rem: Vec<(GenId, WorkerKey)> = Vec::new();
+        let n = self.cold_state.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.cold_state.wf(),
+                n == self.cold_state.keys_spec().len(),
+                0 <= i <= n,
+                forall|j: int|
+                    0 <= j < i && (#[trigger] self.cold_state.keys_spec()[j]).0 == g
+                        ==> rem@.contains(self.cold_state.keys_spec()[j]),
+            decreases n - i,
+        {
+            let entry = *self.cold_state.key_at(i);
+            let ghost prev_rem = rem@;
+            if entry.0 == g {
+                rem.push(entry);
+                proof {
+                    assert forall|j: int|
+                        0 <= j < i && (#[trigger] self.cold_state.keys_spec()[j]).0 == g
+                        implies rem@.contains(self.cold_state.keys_spec()[j]) by {
+                        let k = self.cold_state.keys_spec()[j];
+                        let m = choose|m: int| 0 <= m < prev_rem.len() && prev_rem[m] == k;
+                        assert(rem@[m] == k);
+                    };
+                    assert(rem@[prev_rem.len() as int] == entry);
+                }
+            }
+            i = i + 1;
+        }
+        let mut ri: usize = 0;
+        while ri < rem.len()
+            invariant
+                self.cold_state.wf(),
+                0 <= ri <= rem@.len(),
+                forall|j: int|
+                    0 <= j < ri ==> !self.cold_state.dom_spec().contains(#[trigger] rem@[j]),
+                forall|g2: GenId, k: WorkerKey|
+                    #![trigger self.cold_state.dom_spec().contains((g2, k))]
+                    self.cold_state.dom_spec().contains((g2, k)) ==> (
+                        old(self).cold_state.dom_spec().contains((g2, k))
+                            && self.cold_state.map_view()[(g2, k)]
+                                == old(self).cold_state.map_view()[(g2, k)]
+                    ),
+                forall|j: int|
+                    0 <= j < old(self).cold_state.keys_spec().len()
+                        && (#[trigger] old(self).cold_state.keys_spec()[j]).0 == g
+                        ==> rem@.contains(old(self).cold_state.keys_spec()[j]),
+            decreases rem@.len() - ri,
+        {
+            let k = rem[ri];
+            let ghost prev_map = self.cold_state.map_view();
+            let _ = self.cold_state.remove(&k);
+            proof {
+                assert forall|g2: GenId, k2: WorkerKey|
+                    #![trigger self.cold_state.dom_spec().contains((g2, k2))]
+                    self.cold_state.dom_spec().contains((g2, k2))
+                    implies (old(self).cold_state.dom_spec().contains((g2, k2))
+                        && self.cold_state.map_view()[(g2, k2)]
+                            == old(self).cold_state.map_view()[(g2, k2)]) by {
+                    assert(prev_map.dom().contains((g2, k2)));
+                    assert(self.cold_state.map_view()[(g2, k2)] == prev_map[(g2, k2)]);
+                };
+            }
+            ri = ri + 1;
+        }
+        proof {
+            assert forall|k: WorkerKey| !self.cold_state.dom_spec().contains((g, k)) by {
+                if self.cold_state.dom_spec().contains((g, k)) {
+                    assert(old(self).cold_state.dom_spec().contains((g, k)));
+                    let idx = choose|j: int|
+                        0 <= j < old(self).cold_state.keys_spec().len()
+                            && old(self).cold_state.keys_spec()[j] == (g, k);
+                    assert(rem@.contains((g, k)));
+                    let rj = choose|j: int| 0 <= j < rem@.len() && rem@[j] == (g, k);
+                    assert(!self.cold_state.dom_spec().contains(rem@[rj]));
+                }
+            };
+        }
+    }
+
+    /// Removes all `cold_state` entries strictly older than `below`.
+    fn purge_cold_below(&mut self, below: GenId)
+        requires
+            old(self).cold_state.wf(),
+        ensures
+            final(self).cold_state.wf(),
+            forall|g2: GenId, k: WorkerKey|
+                #![trigger final(self).cold_state.dom_spec().contains((g2, k))]
+                final(self).cold_state.dom_spec().contains((g2, k)) ==> (
+                    old(self).cold_state.dom_spec().contains((g2, k))
+                        && final(self).cold_state.map_view()[(g2, k)]
+                            == old(self).cold_state.map_view()[(g2, k)]
+                        && g2 >= below
+                ),
+            final(self).active_work == old(self).active_work,
+            final(self).active_cold == old(self).active_cold,
+            final(self).queued_work == old(self).queued_work,
+            final(self).default_instances == old(self).default_instances,
+            final(self).stash == old(self).stash,
+            final(self).completed == old(self).completed,
+            final(self).bg_cancelled == old(self).bg_cancelled,
+            final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).committed_gen == old(self).committed_gen,
+            final(self).cold_epoch == old(self).cold_epoch,
+            final(self).staged_cold_install == old(self).staged_cold_install,
+            final(self).shut_down == old(self).shut_down,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).pending_drains == old(self).pending_drains,
+            final(self).drained == old(self).drained,
+            final(self).renew_pending == old(self).renew_pending,
+            final(self).readiness_order == old(self).readiness_order,
+            final(self).readiness_fresh == old(self).readiness_fresh,
+            final(self).readiness_foreground == old(self).readiness_foreground,
+            final(self).readiness_ready == old(self).readiness_ready,
+            final(self).readiness_failed == old(self).readiness_failed,
+            final(self).outputs == old(self).outputs,
+    {
+        let mut rem: Vec<(GenId, WorkerKey)> = Vec::new();
+        let n = self.cold_state.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.cold_state.wf(),
+                n == self.cold_state.keys_spec().len(),
+                0 <= i <= n,
+                forall|j: int|
+                    0 <= j < i && (#[trigger] self.cold_state.keys_spec()[j]).0 < below
+                        ==> rem@.contains(self.cold_state.keys_spec()[j]),
+            decreases n - i,
+        {
+            let entry = *self.cold_state.key_at(i);
+            let ghost prev_rem = rem@;
+            if entry.0 < below {
+                rem.push(entry);
+                proof {
+                    assert forall|j: int|
+                        0 <= j < i && (#[trigger] self.cold_state.keys_spec()[j]).0 < below
+                        implies rem@.contains(self.cold_state.keys_spec()[j]) by {
+                        let k = self.cold_state.keys_spec()[j];
+                        let m = choose|m: int| 0 <= m < prev_rem.len() && prev_rem[m] == k;
+                        assert(rem@[m] == k);
+                    };
+                    assert(rem@[prev_rem.len() as int] == entry);
+                }
+            }
+            i = i + 1;
+        }
+        let mut ri: usize = 0;
+        while ri < rem.len()
+            invariant
+                self.cold_state.wf(),
+                0 <= ri <= rem@.len(),
+                forall|j: int|
+                    0 <= j < ri ==> !self.cold_state.dom_spec().contains(#[trigger] rem@[j]),
+                forall|g2: GenId, k: WorkerKey|
+                    #![trigger self.cold_state.dom_spec().contains((g2, k))]
+                    self.cold_state.dom_spec().contains((g2, k)) ==> (
+                        old(self).cold_state.dom_spec().contains((g2, k))
+                            && self.cold_state.map_view()[(g2, k)]
+                                == old(self).cold_state.map_view()[(g2, k)]
+                    ),
+                forall|j: int|
+                    0 <= j < old(self).cold_state.keys_spec().len()
+                        && (#[trigger] old(self).cold_state.keys_spec()[j]).0 < below
+                        ==> rem@.contains(old(self).cold_state.keys_spec()[j]),
+            decreases rem@.len() - ri,
+        {
+            let k = rem[ri];
+            let ghost prev_map = self.cold_state.map_view();
+            let _ = self.cold_state.remove(&k);
+            proof {
+                assert forall|g2: GenId, k2: WorkerKey|
+                    #![trigger self.cold_state.dom_spec().contains((g2, k2))]
+                    self.cold_state.dom_spec().contains((g2, k2))
+                    implies (old(self).cold_state.dom_spec().contains((g2, k2))
+                        && self.cold_state.map_view()[(g2, k2)]
+                            == old(self).cold_state.map_view()[(g2, k2)]) by {
+                    assert(prev_map.dom().contains((g2, k2)));
+                    assert(self.cold_state.map_view()[(g2, k2)] == prev_map[(g2, k2)]);
+                };
+            }
+            ri = ri + 1;
+        }
+        proof {
+            assert forall|g2: GenId, k: WorkerKey|
+                self.cold_state.dom_spec().contains((g2, k)) implies g2 >= below by {
+                if g2 < below {
+                    assert(old(self).cold_state.dom_spec().contains((g2, k)));
+                    let idx = choose|j: int|
+                        0 <= j < old(self).cold_state.keys_spec().len()
+                            && old(self).cold_state.keys_spec()[j] == (g2, k);
+                    assert(rem@.contains((g2, k)));
+                    let rj = choose|j: int| 0 <= j < rem@.len() && rem@[j] == (g2, k);
+                    assert(!self.cold_state.dom_spec().contains(rem@[rj]));
+                }
+            };
+        }
+    }
+
+    /// Removes `InFlight` and `Stashed` entries strictly older than `below` while preserving
+    /// deterministic `Failed` tombstones on live serving generations `< below`.
+    fn purge_cold_active_below(&mut self, below: GenId)
+        requires
+            old(self).cold_state.wf(),
+        ensures
+            final(self).cold_state.wf(),
+            forall|g2: GenId, k: WorkerKey|
+                #![trigger final(self).cold_state.dom_spec().contains((g2, k))]
+                final(self).cold_state.dom_spec().contains((g2, k)) ==> (
+                    old(self).cold_state.dom_spec().contains((g2, k))
+                        && final(self).cold_state.map_view()[(g2, k)]
+                            == old(self).cold_state.map_view()[(g2, k)]
+                        && (g2 < below ==> final(self).cold_state.map_view()[(g2, k)]
+                            == ColdState::Failed)
+                ),
+            final(self).active_work == old(self).active_work,
+            final(self).active_cold == old(self).active_cold,
+            final(self).queued_work == old(self).queued_work,
+            final(self).default_instances == old(self).default_instances,
+            final(self).stash == old(self).stash,
+            final(self).completed == old(self).completed,
+            final(self).bg_cancelled == old(self).bg_cancelled,
+            final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).committed_gen == old(self).committed_gen,
+            final(self).cold_epoch == old(self).cold_epoch,
+            final(self).staged_cold_install == old(self).staged_cold_install,
+            final(self).shut_down == old(self).shut_down,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).pending_drains == old(self).pending_drains,
+            final(self).drained == old(self).drained,
+            final(self).renew_pending == old(self).renew_pending,
+            final(self).readiness_order == old(self).readiness_order,
+            final(self).readiness_fresh == old(self).readiness_fresh,
+            final(self).readiness_foreground == old(self).readiness_foreground,
+            final(self).readiness_ready == old(self).readiness_ready,
+            final(self).readiness_failed == old(self).readiness_failed,
+            final(self).outputs == old(self).outputs,
+    {
+        let mut rem: Vec<(GenId, WorkerKey)> = Vec::new();
+        let n = self.cold_state.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.cold_state.wf(),
+                n == self.cold_state.keys_spec().len(),
+                0 <= i <= n,
+                forall|j: int|
+                    0 <= j < i
+                        && (#[trigger] self.cold_state.keys_spec()[j]).0 < below
+                        && self.cold_state.vals_spec()[j] != ColdState::Failed
+                        ==> rem@.contains(self.cold_state.keys_spec()[j]),
+            decreases n - i,
+        {
+            let entry = *self.cold_state.key_at(i);
+            let state = *self.cold_state.val_at(i);
+            let ghost prev_rem = rem@;
+            if entry.0 < below && !matches!(state, ColdState::Failed) {
+                rem.push(entry);
+                proof {
+                    assert forall|j: int|
+                        0 <= j < i
+                            && (#[trigger] self.cold_state.keys_spec()[j]).0 < below
+                            && self.cold_state.vals_spec()[j] != ColdState::Failed
+                        implies rem@.contains(self.cold_state.keys_spec()[j]) by {
+                        let k = self.cold_state.keys_spec()[j];
+                        let m = choose|m: int| 0 <= m < prev_rem.len() && prev_rem[m] == k;
+                        assert(rem@[m] == k);
+                    };
+                    assert(rem@[prev_rem.len() as int] == entry);
+                }
+            }
+            i = i + 1;
+        }
+        let mut ri: usize = 0;
+        while ri < rem.len()
+            invariant
+                self.cold_state.wf(),
+                old(self).cold_state.wf(),
+                0 <= ri <= rem@.len(),
+                forall|j: int|
+                    0 <= j < ri ==> !self.cold_state.dom_spec().contains(#[trigger] rem@[j]),
+                forall|g2: GenId, k: WorkerKey|
+                    #![trigger self.cold_state.dom_spec().contains((g2, k))]
+                    self.cold_state.dom_spec().contains((g2, k)) ==> (
+                        old(self).cold_state.dom_spec().contains((g2, k))
+                            && self.cold_state.map_view()[(g2, k)]
+                                == old(self).cold_state.map_view()[(g2, k)]
+                    ),
+                forall|j: int|
+                    0 <= j < old(self).cold_state.keys_spec().len()
+                        && (#[trigger] old(self).cold_state.keys_spec()[j]).0 < below
+                        && old(self).cold_state.vals_spec()[j] != ColdState::Failed
+                        ==> rem@.contains(old(self).cold_state.keys_spec()[j]),
+            decreases rem@.len() - ri,
+        {
+            let k = rem[ri];
+            let ghost prev_map = self.cold_state.map_view();
+            let _ = self.cold_state.remove(&k);
+            proof {
+                assert forall|g2: GenId, k2: WorkerKey|
+                    #![trigger self.cold_state.dom_spec().contains((g2, k2))]
+                    self.cold_state.dom_spec().contains((g2, k2))
+                    implies (old(self).cold_state.dom_spec().contains((g2, k2))
+                        && self.cold_state.map_view()[(g2, k2)]
+                            == old(self).cold_state.map_view()[(g2, k2)]) by {
+                    assert(prev_map.dom().contains((g2, k2)));
+                    assert(self.cold_state.map_view()[(g2, k2)] == prev_map[(g2, k2)]);
+                };
+            }
+            ri = ri + 1;
+        }
+        proof {
+            assert forall|g2: GenId, k: WorkerKey|
+                self.cold_state.dom_spec().contains((g2, k)) && g2 < below
+                implies self.cold_state.map_view()[(g2, k)] == ColdState::Failed by {
+                if self.cold_state.map_view()[(g2, k)] != ColdState::Failed {
+                    assert(old(self).cold_state.dom_spec().contains((g2, k)));
+                    let idx = choose|j: int|
+                        0 <= j < old(self).cold_state.keys_spec().len()
+                            && old(self).cold_state.keys_spec()[j] == (g2, k);
+                    old(self).cold_state.lemma_map_view_at(idx);
+                    assert(old(self).cold_state.vals_spec()[idx] != ColdState::Failed);
+                    assert(rem@.contains((g2, k)));
+                    let rj = choose|j: int| 0 <= j < rem@.len() && rem@[j] == (g2, k);
+                    assert(!self.cold_state.dom_spec().contains(rem@[rj]));
+                }
+            };
+        }
     }
 
     /// Removes all `stash` entries of generation `g`.
@@ -888,11 +1761,17 @@ impl CaptureCoordinator {
                     old(self).stash.dom_spec().contains((g2, k)) && g2 != g
                 ),
             final(self).active_work == old(self).active_work,
+            final(self).active_cold == old(self).active_cold,
             final(self).queued_work == old(self).queued_work,
             final(self).default_instances == old(self).default_instances,
+            final(self).cold_state == old(self).cold_state,
             final(self).completed == old(self).completed,
             final(self).bg_cancelled == old(self).bg_cancelled,
             final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).committed_gen == old(self).committed_gen,
+            final(self).cold_epoch == old(self).cold_epoch,
+            final(self).staged_cold_install == old(self).staged_cold_install,
+            final(self).shut_down == old(self).shut_down,
             final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).pending_drains == old(self).pending_drains,
@@ -978,11 +1857,17 @@ impl CaptureCoordinator {
         ensures
             final(self).completed.wf(),
             final(self).active_work == old(self).active_work,
+            final(self).active_cold == old(self).active_cold,
             final(self).queued_work == old(self).queued_work,
             final(self).default_instances == old(self).default_instances,
             final(self).stash == old(self).stash,
+            final(self).cold_state == old(self).cold_state,
             final(self).bg_cancelled == old(self).bg_cancelled,
             final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).committed_gen == old(self).committed_gen,
+            final(self).cold_epoch == old(self).cold_epoch,
+            final(self).staged_cold_install == old(self).staged_cold_install,
+            final(self).shut_down == old(self).shut_down,
             final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).pending_drains == old(self).pending_drains,
@@ -1018,12 +1903,18 @@ impl CaptureCoordinator {
         ensures
             final(self).readiness_ready.wf(),
             final(self).active_work == old(self).active_work,
+            final(self).active_cold == old(self).active_cold,
             final(self).queued_work == old(self).queued_work,
             final(self).default_instances == old(self).default_instances,
             final(self).stash == old(self).stash,
+            final(self).cold_state == old(self).cold_state,
             final(self).completed == old(self).completed,
             final(self).bg_cancelled == old(self).bg_cancelled,
             final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).committed_gen == old(self).committed_gen,
+            final(self).cold_epoch == old(self).cold_epoch,
+            final(self).staged_cold_install == old(self).staged_cold_install,
+            final(self).shut_down == old(self).shut_down,
             final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).pending_drains == old(self).pending_drains,
@@ -1064,11 +1955,17 @@ impl CaptureCoordinator {
                         && final(self).queued_work@[i] != g
                 ),
             final(self).active_work == old(self).active_work,
+            final(self).active_cold == old(self).active_cold,
             final(self).default_instances == old(self).default_instances,
             final(self).stash == old(self).stash,
+            final(self).cold_state == old(self).cold_state,
             final(self).completed == old(self).completed,
             final(self).bg_cancelled == old(self).bg_cancelled,
             final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).committed_gen == old(self).committed_gen,
+            final(self).cold_epoch == old(self).cold_epoch,
+            final(self).staged_cold_install == old(self).staged_cold_install,
+            final(self).shut_down == old(self).shut_down,
             final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).pending_drains == old(self).pending_drains,
@@ -1116,12 +2013,18 @@ impl CaptureCoordinator {
                         && final(self).renew_pending@[i].1 != g
                 ),
             final(self).active_work == old(self).active_work,
+            final(self).active_cold == old(self).active_cold,
             final(self).queued_work == old(self).queued_work,
             final(self).default_instances == old(self).default_instances,
             final(self).stash == old(self).stash,
+            final(self).cold_state == old(self).cold_state,
             final(self).completed == old(self).completed,
             final(self).bg_cancelled == old(self).bg_cancelled,
             final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).committed_gen == old(self).committed_gen,
+            final(self).cold_epoch == old(self).cold_epoch,
+            final(self).staged_cold_install == old(self).staged_cold_install,
+            final(self).shut_down == old(self).shut_down,
             final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).pending_drains == old(self).pending_drains,
@@ -1165,13 +2068,19 @@ impl CaptureCoordinator {
             final(self).inv(),
             final(self).outputs == old(self).outputs,
             final(self).active_work == old(self).active_work,
+            final(self).active_cold == old(self).active_cold,
             final(self).queued_work == old(self).queued_work,
             final(self).default_instances == old(self).default_instances,
             final(self).stash == old(self).stash,
+            final(self).cold_state == old(self).cold_state,
             final(self).completed == old(self).completed,
             final(self).pending_drains == old(self).pending_drains,
             final(self).renew_pending == old(self).renew_pending,
             final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).committed_gen == old(self).committed_gen,
+            final(self).cold_epoch == old(self).cold_epoch,
+            final(self).staged_cold_install == old(self).staged_cold_install,
+            final(self).shut_down == old(self).shut_down,
             final(self).readiness_order == old(self).readiness_order,
             final(self).readiness_fresh == old(self).readiness_fresh,
             final(self).readiness_foreground == old(self).readiness_foreground,
@@ -1187,13 +2096,19 @@ impl CaptureCoordinator {
                 self.inv(),
                 self.outputs == old(self).outputs,
                 self.active_work == old(self).active_work,
+                self.active_cold == old(self).active_cold,
                 self.queued_work == old(self).queued_work,
                 self.default_instances == old(self).default_instances,
                 self.stash == old(self).stash,
+                self.cold_state == old(self).cold_state,
                 self.completed == old(self).completed,
                 self.pending_drains == old(self).pending_drains,
                 self.renew_pending == old(self).renew_pending,
                 self.min_bg_gen == old(self).min_bg_gen,
+                self.committed_gen == old(self).committed_gen,
+                self.cold_epoch == old(self).cold_epoch,
+                self.staged_cold_install == old(self).staged_cold_install,
+                self.shut_down == old(self).shut_down,
                 self.readiness_order == old(self).readiness_order,
                 self.readiness_fresh == old(self).readiness_fresh,
                 self.readiness_foreground == old(self).readiness_foreground,
@@ -1236,8 +2151,20 @@ impl CaptureCoordinator {
                         assert(self.spec_below_drained(x));
                     }
                 };
+                assert forall|x: GenId|
+                    self.spec_is_cold_blocked(x) <==> prev_self.spec_is_cold_blocked(x) by {
+                    assert(self.spec_is_retired(x) <==> prev_self.spec_is_retired(x));
+                };
                 assert(self.spec_drained_holds_no_lease()) by {
                     match self.active_work {
+                        Some(a) => {
+                            if a == g {
+                                assert(prev_self.spec_gen_lease_held(g));
+                            }
+                        }
+                        None => {}
+                    }
+                    match self.active_cold {
                         Some(a) => {
                             if a == g {
                                 assert(prev_self.spec_gen_lease_held(g));
@@ -1265,11 +2192,17 @@ impl CaptureCoordinator {
         ensures
             final(self).bg_cancelled.wf(),
             final(self).active_work == old(self).active_work,
+            final(self).active_cold == old(self).active_cold,
             final(self).queued_work == old(self).queued_work,
             final(self).default_instances == old(self).default_instances,
             final(self).stash == old(self).stash,
+            final(self).cold_state == old(self).cold_state,
             final(self).completed == old(self).completed,
             final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).committed_gen == old(self).committed_gen,
+            final(self).cold_epoch == old(self).cold_epoch,
+            final(self).staged_cold_install == old(self).staged_cold_install,
+            final(self).shut_down == old(self).shut_down,
             final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).pending_drains == old(self).pending_drains,
@@ -1406,6 +2339,9 @@ impl CaptureCoordinator {
             final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).drained == old(self).drained,
+            final(self).cold_state == old(self).cold_state,
+            final(self).committed_gen == old(self).committed_gen,
+            final(self).shut_down == old(self).shut_down,
             final(self).spec_is_bg_cancelled(g),
             forall|g2: GenId|
                 old(self).spec_is_bg_cancelled(g2) ==> final(self).spec_is_bg_cancelled(g2),
@@ -1437,6 +2373,9 @@ impl CaptureCoordinator {
             final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).drained == old(self).drained,
+            final(self).cold_state == old(self).cold_state,
+            final(self).committed_gen == old(self).committed_gen,
+            final(self).shut_down == old(self).shut_down,
             final(self).min_bg_gen >= next,
             forall|g: GenId| g < next ==> final(self).spec_is_bg_cancelled(g),
             forall|i: int|
@@ -1573,6 +2512,9 @@ impl CaptureCoordinator {
                 self.drained_below == old(self).drained_below,
                 self.retired == old(self).retired,
                 self.drained == old(self).drained,
+                self.cold_state == old(self).cold_state,
+                self.committed_gen == old(self).committed_gen,
+                self.shut_down == old(self).shut_down,
                 0 <= ci <= to_cancel@.len(),
                 forall|j: int|
                     0 <= j < self.queued_work@.len() && (#[trigger] self.queued_work@[j]) < next
@@ -1618,8 +2560,8 @@ impl CaptureCoordinator {
     }
 
     /// Cancels and retires `generation` and registers a drain waiter so the caller can wait until
-    /// every active `Work`, queued `Work`, `stash` entry, and `default_instances` entry of
-    /// `generation` has dropped.
+    /// every active `Work`, active cold capture, queued `Work`, `stash` entry, stashed cold graph,
+    /// and `default_instances` entry of `generation` has dropped.
     pub fn cancel_and_drain(&mut self, generation: GenId)
         requires
             old(self).inv(),
@@ -1634,6 +2576,7 @@ impl CaptureCoordinator {
             forall|g2: GenId| final(self).spec_is_drained(g2) <==> old(self).spec_is_drained(g2),
             !final(self).queued_work@.contains(generation),
             forall|k: WorkerKey| !final(self).stash.dom_spec().contains((generation, k)),
+            forall|k: WorkerKey| !final(self).cold_state.dom_spec().contains((generation, k)),
     {
         let already_bg = self.is_bg_cancelled(generation);
         let already_retired = self.is_retired(generation);
@@ -1646,6 +2589,7 @@ impl CaptureCoordinator {
         }
         self.purge_queued_for(generation);
         self.purge_stash_for(generation);
+        self.purge_cold_for(generation);
         self.purge_completed_for(generation);
         self.purge_renew_for(generation);
         if !already_drained {
@@ -2242,39 +3186,136 @@ impl CaptureCoordinator {
                 &&& !post.readiness_order.dom_spec().contains(generation)
                 &&& !post.readiness_failed.dom_spec().contains(generation)
             }
-            CaptureInput::PauseCold { below } => {
+            CaptureInput::EvictReady { generation, runner, bucket } => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
+                &&& out == CaptureOutput::Ack
+                &&& !post.readiness_ready.dom_spec().contains((generation, (runner, bucket)))
+            }
+            CaptureInput::CancelInFlightCold { below } => {
                 &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
                 &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
                 &&& out == CaptureOutput::Ack
                 &&& post.committed_gen == pre.committed_gen
-                &&& (forall|g: GenId| g < below ==> post.spec_is_cold_blocked(g))
                 &&& (forall|g: GenId|
-                    pre.spec_is_cold_blocked(g) ==> post.spec_is_cold_blocked(g))
+                    post.spec_is_cold_blocked(g) <==> pre.spec_is_cold_blocked(g))
+                &&& (forall|g: GenId, k: WorkerKey|
+                    g < below && post.cold_state.dom_spec().contains((g, k))
+                        ==> post.cold_state.map_view()[(g, k)] == ColdState::Failed)
             }
-            CaptureInput::ResumeCold { generation, commit } => {
+            CaptureInput::CommitCold { generation } => {
                 &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
                 &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
                 &&& out == CaptureOutput::Ack
-                &&& (commit ==> (
-                    post.committed_gen >= generation
-                        && post.committed_gen >= pre.committed_gen
-                        && (forall|g: GenId| g < generation ==> post.spec_is_cold_blocked(g))
-                        && match post.paused_below {
-                            Some(p) => p > generation,
-                            None => true,
-                        }
-                ))
-                &&& (!commit ==> (
-                    post.committed_gen == pre.committed_gen
-                        && (pre.paused_below == Some(generation) ==> (
-                            post.paused_below.is_none()
-                                && (forall|g: GenId|
-                                    g >= pre.committed_gen && !pre.spec_is_retired(g)
-                                        ==> !post.spec_is_cold_blocked(g))
+                &&& post.committed_gen >= generation
+                &&& post.committed_gen >= pre.committed_gen
+                &&& (forall|g: GenId| g < generation ==> post.spec_is_cold_blocked(g))
+                &&& (forall|g: GenId, k: WorkerKey|
+                    post.cold_state.dom_spec().contains((g, k)) ==> g >= post.committed_gen)
+            }
+            CaptureInput::TryStartCold { generation, runner, bucket } => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
+                &&& match out {
+                    CaptureOutput::ColdAdmitted(epoch) => {
+                        &&& (epoch.is_some() <==> (
+                            !pre.spec_is_cold_blocked(generation)
+                                && !pre.cold_state.dom_spec().contains((generation, (runner, bucket)))
+                                && !pre.stash.dom_spec().contains((generation, (runner, bucket)))
                         ))
-                        && (pre.paused_below != Some(generation)
-                            ==> post.paused_below == pre.paused_below)
+                        &&& (epoch.is_some() ==> (
+                            epoch == Some(post.cold_epoch)
+                                && post.cold_state.dom_spec().contains((generation, (runner, bucket)))
+                                && post.cold_state.map_view()[(generation, (runner, bucket))]
+                                    == ColdState::InFlight { epoch: post.cold_epoch }
+                        ))
+                    }
+                    _ => false,
+                }
+            }
+            CaptureInput::BeginActiveCold { generation } => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
+                &&& match out {
+                    CaptureOutput::Ack => !pre.spec_is_cold_blocked(generation)
+                        && !pre.spec_is_drained(generation)
+                        && post.active_cold == Some(generation),
+                    CaptureOutput::Refused => pre.spec_is_cold_blocked(generation)
+                        || pre.spec_is_drained(generation),
+                    _ => false,
+                }
+            }
+            CaptureInput::FinishActiveCold => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
+                &&& out == CaptureOutput::Ack
+                &&& post.active_cold.is_none()
+            }
+            CaptureInput::FinishCold { generation, runner, bucket, .. } => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
+                &&& match out {
+                    CaptureOutput::ColdFinished(decision) => {
+                        &&& (pre.spec_is_cold_blocked(generation)
+                            ==> matches!(decision, ColdFinishDecision::DroppedCancelled { .. }))
+                        &&& (matches!(decision, ColdFinishDecision::Stashed { .. }) ==> (
+                            !pre.spec_is_cold_blocked(generation)
+                                && post.cold_state.dom_spec().contains((generation, (runner, bucket)))
+                                && post.cold_state.map_view()[(generation, (runner, bucket))]
+                                    == ColdState::Stashed
+                        ))
+                        &&& (matches!(decision, ColdFinishDecision::Retryable) ==> (
+                            !post.cold_state.dom_spec().contains((generation, (runner, bucket)))
+                        ))
+                        &&& (matches!(decision, ColdFinishDecision::Failed) ==> (
+                            post.cold_state.dom_spec().contains((generation, (runner, bucket)))
+                                && post.cold_state.map_view()[(generation, (runner, bucket))]
+                                    == ColdState::Failed
+                        ))
+                    }
+                    _ => false,
+                }
+            }
+            CaptureInput::TakeColdForInstall { generation, runner, bucket } => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
+                &&& match out {
+                    CaptureOutput::ColdInstall(decision) => {
+                        &&& (pre.spec_is_cold_blocked(generation)
+                            ==> decision == ColdInstallDecision::Rejected)
+                        &&& (decision == ColdInstallDecision::Install ==> (
+                            !pre.spec_is_cold_blocked(generation)
+                                && pre.cold_state.dom_spec().contains((generation, (runner, bucket)))
+                                && pre.cold_state.map_view()[(generation, (runner, bucket))]
+                                    == ColdState::Stashed
+                                && !post.cold_state.dom_spec().contains((generation, (runner, bucket)))
+                        ))
+                    }
+                    _ => false,
+                }
+            }
+            CaptureInput::DiscardCold { generation, runner, bucket, permanent } => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
+                &&& out == CaptureOutput::Ack
+                &&& (permanent ==> (
+                    post.cold_state.dom_spec().contains((generation, (runner, bucket)))
+                        && post.cold_state.map_view()[(generation, (runner, bucket))]
+                            == ColdState::Failed
                 ))
+                &&& (!permanent ==> !(
+                    post.cold_state.dom_spec().contains((generation, (runner, bucket)))
+                        && post.cold_state.map_view()[(generation, (runner, bucket))]
+                            == ColdState::Stashed
+                ))
+            }
+            CaptureInput::Shutdown => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
+                &&& out == CaptureOutput::Ack
+                &&& post.shut_down
+                &&& (forall|g: GenId| post.spec_is_cold_blocked(g))
+                &&& (forall|g: GenId, k: WorkerKey| !post.cold_state.dom_spec().contains((g, k)))
             }
         }
     }
@@ -2360,12 +3401,68 @@ impl CaptureCoordinator {
                 self.forget_readiness(generation);
                 CaptureOutput::Ack
             }
-            CaptureInput::PauseCold { below } => {
-                self.pause_cold(below);
+            CaptureInput::EvictReady {
+                generation,
+                runner,
+                bucket,
+            } => {
+                self.evict_ready(generation, (runner, bucket));
                 CaptureOutput::Ack
             }
-            CaptureInput::ResumeCold { generation, commit } => {
-                let _ = self.resume_cold(generation, commit);
+            CaptureInput::CancelInFlightCold { below } => {
+                self.cancel_in_flight_cold(below);
+                CaptureOutput::Ack
+            }
+            CaptureInput::CommitCold { generation } => {
+                self.commit_cold(generation);
+                CaptureOutput::Ack
+            }
+            CaptureInput::TryStartCold {
+                generation,
+                runner,
+                bucket,
+            } => CaptureOutput::ColdAdmitted(self.try_start_cold(generation, (runner, bucket))),
+            CaptureInput::BeginActiveCold { generation } => {
+                if self.begin_active_cold(generation) {
+                    CaptureOutput::Ack
+                } else {
+                    CaptureOutput::Refused
+                }
+            }
+            CaptureInput::FinishActiveCold => {
+                self.finish_active_cold();
+                CaptureOutput::Ack
+            }
+            CaptureInput::FinishCold {
+                generation,
+                epoch,
+                runner,
+                bucket,
+                kind,
+            } => CaptureOutput::ColdFinished(self.finish_cold(
+                generation,
+                epoch,
+                (runner, bucket),
+                kind,
+            )),
+            CaptureInput::TakeColdForInstall {
+                generation,
+                runner,
+                bucket,
+            } => CaptureOutput::ColdInstall(
+                self.take_cold_for_install(generation, (runner, bucket)),
+            ),
+            CaptureInput::DiscardCold {
+                generation,
+                runner,
+                bucket,
+                permanent,
+            } => {
+                self.discard_cold(generation, (runner, bucket), permanent);
+                CaptureOutput::Ack
+            }
+            CaptureInput::Shutdown => {
+                self.shutdown();
                 CaptureOutput::Ack
             }
         }
@@ -2387,6 +3484,7 @@ impl Machine for CaptureCoordinator {
         &&& self.renew_pending.wf()
         &&& self.default_instances.wf()
         &&& self.stash.wf()
+        &&& self.cold_state.wf()
         &&& self.completed.wf()
         &&& self.bg_cancelled.wf()
         &&& self.retired.wf()
@@ -2398,6 +3496,7 @@ impl Machine for CaptureCoordinator {
         &&& self.readiness_failed.wf()
         &&& self.outputs.wf()
         &&& self.spec_no_stale_stash()
+        &&& self.spec_no_stale_cold_stash()
         &&& self.spec_no_cancelled_queued()
         &&& self.spec_retired_subset_bg_cancelled()
         &&& self.spec_drained_subset_retired()

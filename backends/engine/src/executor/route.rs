@@ -49,11 +49,9 @@
 //!   the group takes it, and the ranks of the block that computes its function compute it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::thread::JoinHandle;
 
-use crossbeam_channel::Sender;
 use hlse_core::executor::Sequencer;
 
 use super::messages::MainProcessRequest;
@@ -62,7 +60,7 @@ use storage::runtime::{Completion, GroupId, Request, RequestId};
 
 use super::peers::{PrepareCallback, Remote};
 use crate::worker::capture::{ColdNotify, Key};
-use crate::worker::completion::{Fault, Status, Submission};
+use crate::worker::completion::{ColdAck, ColdInstallAck, ColdInstallAction, Status, Submission};
 use crate::worker::{Error, Result};
 use crate::worker::{
     PassGate, PrepareGate, PrepareOutcome, PrepareTicket, Watermark, Worker, alone,
@@ -71,145 +69,336 @@ use service::lock;
 
 type ColdItem = (GroupId, u64, Key);
 
-/// Background cold-bucket activation coordinator for all multi-rank [`Route`] groups (single-node
-/// multi-rank TP, local+remote multi-node TP, and remote-only multi-node TP).
+enum ColdRoundPhase {
+    /// Waiting for all ranks' `ColdReady`, Phase-1 `StageCold`, or Phase-2 `Activate` / permanent
+    /// discard. Duplicate `ColdAdmitted` notifications from sibling ranks during these phases
+    /// belong to the same round and are coalesced without scheduling a phantom follow-up round.
+    Active,
+    /// Broadcasting non-permanent `InstallCold(Discard { permanent: false })`. Tracks participant
+    /// indices whose `Discard` has already completed: any late round-N `ColdAdmitted` from a peer
+    /// that has not yet finished `Discard` is coalesced (FIFO before its `Discard` reply), while a
+    /// genuine round-(N+1) `ColdAdmitted` emitted by a rank AFTER its `Discard` completed sets
+    /// `requeue = true` so the fresh recapture starts as soon as all ranks finish discarding.
+    Discarding {
+        discard_done: BTreeSet<usize>,
+        requeue: bool,
+    },
+}
+
+#[derive(Default)]
+struct ColdPending {
+    in_flight: BTreeMap<ColdItem, ColdRoundPhase>,
+}
+
+/// Shared state for the threadless, event-driven [`ColdCoordinator`].
 ///
-/// Holds only [`Weak`] references to groups so dropping [`Route`] breaks all strong ownership
-/// immediately without reference cycles; closing workers/remotes cancels any in-flight readiness
-/// wait so the thread exits promptly.
+/// Holds ONLY [`Weak`] references to groups so dropping [`Route`] releases every strong
+/// `Arc<Group>`, `Arc<Worker>`, and `Arc<Remote>` immediately with zero detached waiter threads.
+/// Each admitted `(group, generation, key)` runs its own independent three-stage atomic completion
+/// chain (`ColdReady -> StageCold -> Activate/Discard`) with zero head-of-line blocking across
+/// shapes or groups.
+struct ColdCoordinatorState {
+    groups: BTreeMap<GroupId, Weak<Group>>,
+    pending: Mutex<ColdPending>,
+    idle: Condvar,
+    stopped: AtomicBool,
+}
+
+impl ColdCoordinatorState {
+    fn admit(self: &Arc<Self>, participant: usize, entry: ColdItem) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut pending = lock(&self.pending);
+            match pending.in_flight.get_mut(&entry) {
+                None => {
+                    pending
+                        .in_flight
+                        .insert(entry.clone(), ColdRoundPhase::Active);
+                }
+                Some(ColdRoundPhase::Active) => return,
+                Some(ColdRoundPhase::Discarding {
+                    discard_done,
+                    requeue,
+                }) => {
+                    if discard_done.contains(&participant) {
+                        *requeue = true;
+                    }
+                    return;
+                }
+            }
+        }
+        self.start_ready(entry);
+    }
+
+    fn start_ready(self: &Arc<Self>, entry: ColdItem) {
+        if self.stopped.load(Ordering::Acquire) {
+            self.finish_entry(&entry);
+            return;
+        }
+        let Some(group) = self.groups.get(&entry.0).and_then(Weak::upgrade) else {
+            self.finish_entry(&entry);
+            return;
+        };
+        let ready = group.cold_ready(entry.1, entry.2.clone());
+        // Release the strong `Arc<Group>` immediately before attaching any completion callback.
+        drop(group);
+
+        match ready {
+            Ok(submission) => {
+                let state = Arc::clone(self);
+                submission.on_complete(move |status| state.on_cold_ready(entry, status));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    group = entry.0.0,
+                    generation = entry.1,
+                    runner = entry.2.0,
+                    bucket = %entry.2.1,
+                    %error,
+                    "failed to query multi-rank cold capture readiness; discarding stashed graphs"
+                );
+                self.dispatch_install(entry, ColdInstallAction::Discard { permanent: false });
+            }
+        }
+    }
+
+    fn on_cold_ready(
+        self: Arc<Self>,
+        entry: ColdItem,
+        status: Status<(crate::batch::BatchOutput, Vec<Request>), crate::worker::completion::Fault>,
+    ) {
+        if self.stopped.load(Ordering::Acquire) {
+            self.finish_entry(&entry);
+            return;
+        }
+        match status {
+            Status::Success(_) => {
+                let Some(group) = self.groups.get(&entry.0).and_then(Weak::upgrade) else {
+                    self.finish_entry(&entry);
+                    return;
+                };
+                let staged = group.stage_cold(entry.1, entry.2.clone());
+                drop(group);
+                match staged {
+                    Ok(ack) => {
+                        let state = Arc::clone(&self);
+                        ack.on_complete(move |outcome| state.on_stage_done(entry, outcome));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            group = entry.0.0,
+                            generation = entry.1,
+                            runner = entry.2.0,
+                            bucket = %entry.2.1,
+                            %error,
+                            "failed to broadcast Phase-1 cold graph staging; discarding stashes"
+                        );
+                        self.dispatch_install(
+                            entry,
+                            ColdInstallAction::Discard { permanent: false },
+                        );
+                    }
+                }
+            }
+            Status::Failed(fault) => {
+                tracing::warn!(
+                    group = entry.0.0,
+                    generation = entry.1,
+                    runner = entry.2.0,
+                    bucket = %entry.2.1,
+                    %fault,
+                    "multi-rank cold capture failed permanently on at least one rank; discarding \
+                     stashed cold graphs so all ranks continue eagerly"
+                );
+                self.dispatch_install(entry, ColdInstallAction::Discard { permanent: true });
+            }
+            Status::Cancelled => {
+                // Transient memory pressure retry exhaustion or in-flight generation cancellation:
+                // discard any sibling rank stashes without writing a permanent failure tombstone.
+                self.dispatch_install(entry, ColdInstallAction::Discard { permanent: false });
+            }
+        }
+    }
+
+    fn on_stage_done(self: Arc<Self>, entry: ColdItem, ack: ColdInstallAck) {
+        if self.stopped.load(Ordering::Acquire) {
+            self.finish_entry(&entry);
+            return;
+        }
+        match ack {
+            ColdInstallAck::Installed => {
+                self.dispatch_install(entry, ColdInstallAction::Activate);
+            }
+            ColdInstallAck::Dropped => {
+                tracing::warn!(
+                    group = entry.0.0,
+                    generation = entry.1,
+                    runner = entry.2.0,
+                    bucket = %entry.2.1,
+                    "at least one rank reported Dropped during Phase-1 cold graph staging; \
+                     aborting activation across all ranks"
+                );
+                self.dispatch_install(entry, ColdInstallAction::Discard { permanent: false });
+            }
+        }
+    }
+
+    fn dispatch_install(self: &Arc<Self>, entry: ColdItem, action: ColdInstallAction) {
+        if self.stopped.load(Ordering::Acquire) {
+            self.finish_entry(&entry);
+            return;
+        }
+        if matches!(action, ColdInstallAction::Discard { permanent: false }) {
+            let mut pending = lock(&self.pending);
+            if let Some(phase) = pending.in_flight.get_mut(&entry) {
+                *phase = ColdRoundPhase::Discarding {
+                    discard_done: BTreeSet::new(),
+                    requeue: false,
+                };
+            }
+        }
+        let Some(group) = self.groups.get(&entry.0).and_then(Weak::upgrade) else {
+            self.finish_entry(&entry);
+            return;
+        };
+        let installed = group.install_cold(entry.1, entry.2.clone(), action);
+        drop(group);
+
+        match installed {
+            Ok(parts) => {
+                if parts.is_empty() {
+                    self.finish_entry(&entry);
+                    return;
+                }
+                let remaining = Arc::new(AtomicUsize::new(parts.len()));
+                for (participant, submission) in parts {
+                    let state = Arc::clone(self);
+                    let entry = entry.clone();
+                    let remaining = Arc::clone(&remaining);
+                    submission.on_complete(move |_| {
+                        state.on_install_part_done(&entry, participant, &remaining);
+                    });
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    group = entry.0.0,
+                    generation = entry.1,
+                    runner = entry.2.0,
+                    bucket = %entry.2.1,
+                    ?action,
+                    %error,
+                    "failed to broadcast ordered cold graph install/discard action"
+                );
+                self.finish_entry(&entry);
+            }
+        }
+    }
+
+    fn on_install_part_done(
+        self: &Arc<Self>,
+        entry: &ColdItem,
+        participant: usize,
+        remaining: &AtomicUsize,
+    ) {
+        {
+            let mut pending = lock(&self.pending);
+            if let Some(ColdRoundPhase::Discarding { discard_done, .. }) =
+                pending.in_flight.get_mut(entry)
+            {
+                discard_done.insert(participant);
+            }
+        }
+        if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.finish_entry(entry);
+        }
+    }
+
+    fn finish_entry(self: &Arc<Self>, entry: &ColdItem) {
+        let restart = {
+            let mut pending = lock(&self.pending);
+            let removed = pending.in_flight.remove(entry);
+            let should_requeue = !self.stopped.load(Ordering::Acquire)
+                && matches!(
+                    removed,
+                    Some(ColdRoundPhase::Discarding { requeue: true, .. })
+                );
+            if should_requeue {
+                pending
+                    .in_flight
+                    .insert(entry.clone(), ColdRoundPhase::Active);
+                true
+            } else {
+                // Always wake condvar waiters when an entry finishes so per-group waiters
+                // (`wait_settled_for`) unblock immediately even while sibling groups remain active.
+                self.idle.notify_all();
+                false
+            }
+        };
+        if restart {
+            self.start_ready(entry.clone());
+        }
+    }
+}
+
+/// Threadless, event-driven cold-bucket activation coordinator for all multi-rank [`Route`] groups
+/// (single-node multi-rank TP, local+remote multi-node TP, and remote-only multi-node TP).
 struct ColdCoordinator {
-    tx: Option<Sender<ColdItem>>,
-    in_flight: Arc<Mutex<BTreeSet<ColdItem>>>,
-    idle: Arc<Condvar>,
-    stopped: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    state: Arc<ColdCoordinatorState>,
 }
 
 impl ColdCoordinator {
-    fn spawn(groups: BTreeMap<GroupId, Weak<Group>>) -> Result<Self> {
-        let (tx, rx) = crossbeam_channel::unbounded::<ColdItem>();
-        let in_flight = Arc::new(Mutex::new(BTreeSet::new()));
-        let idle = Arc::new(Condvar::new());
-        let stopped = Arc::new(AtomicBool::new(false));
-        let bg_in_flight = Arc::clone(&in_flight);
-        let bg_idle = Arc::clone(&idle);
-        let bg_stopped = Arc::clone(&stopped);
-        let slot_ctx = crate::process::control::host::EpochContext::current();
-        let finish_entry =
-            |in_flight: &Mutex<BTreeSet<ColdItem>>, idle: &Condvar, entry: &ColdItem| {
-                let mut active = lock(in_flight);
-                active.remove(entry);
-                if active.is_empty() {
-                    idle.notify_all();
-                }
-            };
-        let thread = std::thread::Builder::new()
-            .name("route-cold-install".to_owned())
-            .spawn(move || {
-                let _slot_guard = slot_ctx.enter();
-                while let Ok((group_id, generation, key)) = rx.recv() {
-                    let entry = (group_id, generation, key.clone());
-                    if bg_stopped.load(Ordering::Acquire) {
-                        finish_entry(&bg_in_flight, &bg_idle, &entry);
-                        break;
-                    }
-                    let Some(group) = groups.get(&group_id).and_then(Weak::upgrade) else {
-                        finish_entry(&bg_in_flight, &bg_idle, &entry);
-                        continue;
-                    };
-                    let status = match group.cold_ready(generation, key.clone()) {
-                        Ok(submission) => submission.wait(),
-                        Err(error) => {
-                            let fault: Arc<Fault> = Arc::new(error);
-                            Status::Failed(fault)
-                        }
-                    };
-                    if bg_stopped.load(Ordering::Acquire) {
-                        finish_entry(&bg_in_flight, &bg_idle, &entry);
-                        break;
-                    }
-                    match status {
-                        Status::Success(_) => {
-                            match group.install_cold(generation, key.clone(), true) {
-                                Ok(submission) => {
-                                    let _ = submission.wait();
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        group = group_id.0,
-                                        generation,
-                                        runner = key.0,
-                                        bucket = %key.1,
-                                        %error,
-                                        "failed to broadcast ordered cold graph installation"
-                                    );
-                                }
-                            }
-                        }
-                        Status::Failed(fault) => {
-                            tracing::warn!(
-                                group = group_id.0,
-                                generation,
-                                runner = key.0,
-                                bucket = %key.1,
-                                %fault,
-                                "multi-rank cold capture failed on at least one rank; discarding \
-                                 stashed cold graphs so all ranks continue eagerly"
-                            );
-                            if let Ok(submission) =
-                                group.install_cold(generation, key.clone(), false)
-                            {
-                                let _ = submission.wait();
-                            }
-                        }
-                        Status::Cancelled => {}
-                    }
-                    finish_entry(&bg_in_flight, &bg_idle, &entry);
-                }
-            })
-            .map_err(|error| Error::transport_source("starting route cold coordinator", error))?;
-        Ok(Self {
-            tx: Some(tx),
-            in_flight,
-            idle,
-            stopped,
-            thread: Some(thread),
-        })
+    fn new(groups: BTreeMap<GroupId, Weak<Group>>) -> Self {
+        Self {
+            state: Arc::new(ColdCoordinatorState {
+                groups,
+                pending: Mutex::new(ColdPending::default()),
+                idle: Condvar::new(),
+                stopped: AtomicBool::new(false),
+            }),
+        }
     }
 
-    fn notifier(&self, group: GroupId) -> Option<ColdNotify> {
-        let tx = self.tx.clone()?;
-        let in_flight = Arc::clone(&self.in_flight);
-        let idle = Arc::clone(&self.idle);
-        Some(Arc::new(move |generation: u64, key: Key| {
-            let entry = (group, generation, key);
-            if lock(&in_flight).insert(entry.clone()) && tx.send(entry.clone()).is_err() {
-                let mut active = lock(&in_flight);
-                active.remove(&entry);
-                if active.is_empty() {
-                    idle.notify_all();
-                }
-            }
-        }))
+    fn notifier(&self, group: GroupId, participant: usize) -> ColdNotify {
+        let state = Arc::clone(&self.state);
+        Arc::new(move |generation: u64, key: Key| {
+            state.admit(participant, (group, generation, key));
+        })
     }
 
     #[cfg(test)]
     fn wait_settled(&self) {
-        let mut active = lock(&self.in_flight);
-        while !active.is_empty() && !self.stopped.load(Ordering::Acquire) {
-            active = service::wait(&self.idle, active);
+        let mut pending = lock(&self.state.pending);
+        while !pending.in_flight.is_empty() && !self.state.stopped.load(Ordering::Acquire) {
+            pending = service::wait(&self.state.idle, pending);
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_settled_for(&self, group: GroupId) {
+        let mut pending = lock(&self.state.pending);
+        while pending.in_flight.keys().any(|(g, _, _)| *g == group)
+            && !self.state.stopped.load(Ordering::Acquire)
+        {
+            pending = service::wait(&self.state.idle, pending);
         }
     }
 }
 
 impl Drop for ColdCoordinator {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        drop(self.tx.take());
-        self.idle.notify_all();
-        // Detach the handle rather than blocking `Route::drop`: closing the workers and peer links
-        // immediately settles any in-flight `cold_ready` wait and ends the thread.
-        drop(self.thread.take());
+        self.state.stopped.store(true, Ordering::Release);
+        {
+            let mut pending = lock(&self.state.pending);
+            for phase in pending.in_flight.values_mut() {
+                if let ColdRoundPhase::Discarding { requeue, .. } = phase {
+                    *requeue = false;
+                }
+            }
+        }
+        self.state.idle.notify_all();
     }
 }
 
@@ -222,8 +411,7 @@ pub struct Route {
 impl Drop for Route {
     fn drop(&mut self) {
         // Detach all cold-admission callbacks from workers and remote links before `self._cold`
-        // drops so every external `Sender<ColdItem>` closes and `ColdCoordinator`'s thread exits
-        // promptly without retaining stale handlers on surviving `Worker` or `Remote` handles.
+        // drops so surviving `Worker` or `Remote` handles retain no stale coordinator callbacks.
         for group in &self.groups {
             let group_id = group.watermark.group();
             for worker in &group.workers {
@@ -562,7 +750,7 @@ impl Route {
         let cold = if multi_rank.is_empty() {
             None
         } else {
-            Some(ColdCoordinator::spawn(multi_rank)?)
+            Some(ColdCoordinator::new(multi_rank))
         };
         // Construct `Route` before attaching callbacks and sending `StageColdInstall` so any error
         // during handshake deterministically detaches worker/remote callbacks via `Drop for Route`.
@@ -577,18 +765,19 @@ impl Route {
                     continue;
                 }
                 let group_id = group.watermark.group();
-                if let Some(notify) = coordinator.notifier(group_id) {
-                    for worker in &group.workers {
-                        worker.set_staged_cold_install(true);
-                        worker.set_cold_notifier(Some(Arc::clone(&notify)));
-                    }
-                    // Register peer-side unsolicited `ColdAdmitted` handlers BEFORE sending
-                    // `StageColdInstall` so any cold admission on any remote peer (including
-                    // remote-only multi-node groups and asymmetric warmup) feeds `ColdCoordinator`
-                    // with exact `(runner, bucket)` keys.
-                    for link in &group.remotes {
-                        link.on_cold_admitted(group_id, Arc::clone(&notify));
-                    }
+                for (index, worker) in group.workers.iter().enumerate() {
+                    let notify = coordinator.notifier(group_id, index);
+                    worker.set_staged_cold_install(true);
+                    worker.set_cold_notifier(Some(notify));
+                }
+                // Register peer-side unsolicited `ColdAdmitted` handlers BEFORE sending
+                // `StageColdInstall` so any cold admission on any remote peer (including
+                // remote-only multi-node groups and asymmetric warmup) feeds `ColdCoordinator`
+                // with exact `(runner, bucket)` keys and participant identity.
+                let remote_base = group.workers.len();
+                for (index, link) in group.remotes.iter().enumerate() {
+                    let notify = coordinator.notifier(group_id, remote_base + index);
+                    link.on_cold_admitted(group_id, notify);
                 }
                 for link in &group.remotes {
                     let sub = link.send(
@@ -626,6 +815,15 @@ impl Route {
     pub(crate) fn wait_cold_settled(&self) {
         if let Some(cold) = &self._cold {
             cold.wait_settled();
+        }
+    }
+
+    /// Waits deterministically until all in-flight cold capture coordinations for `group` alone
+    /// have completed, without waiting on unrelated sibling groups.
+    #[cfg(test)]
+    pub(crate) fn wait_cold_settled_for(&self, group: GroupId) {
+        if let Some(cold) = &self._cold {
+            cold.wait_settled_for(group);
         }
     }
 
@@ -1065,17 +1263,39 @@ impl Route {
         self.group(group)?.cold_ready(generation, key)
     }
 
-    /// Atomically installs (when `install == true`) or discards (when `install == false`) stashed
-    /// cold bucket `key` for `generation` on every serving local and remote rank of `group`,
-    /// ordered between adjacent batches under `group`'s sequence lock.
+    /// Phase-1 cross-rank cold-graph staging: validates and stages cold bucket `(generation, key)`
+    /// on every serving local and remote rank of `group` under `group`'s sequence lock without
+    /// activating replay yet, returning an event-driven [`ColdAck`] consensus handle.
+    pub(crate) fn stage_cold(&self, group: GroupId, generation: u64, key: Key) -> Result<ColdAck> {
+        self.group(group)?.stage_cold(generation, key)
+    }
+
+    /// Atomically executes `action` (`DirectInstall`, `Activate`, or `Discard`) for cold bucket
+    /// `key` of `generation` on every serving local and remote rank of `group`, ordered between
+    /// adjacent batches under `group`'s sequence lock.
     pub(crate) fn install_cold(
         &self,
         group: GroupId,
         generation: u64,
         key: Key,
-        install: bool,
+        action: ColdInstallAction,
     ) -> Result<Submission> {
-        self.group(group)?.install_cold(generation, key, install)
+        let parts: Vec<Submission> = self
+            .group(group)?
+            .install_cold(generation, key, action)?
+            .into_iter()
+            .map(|(_, sub)| sub)
+            .collect();
+        if parts.is_empty() {
+            let (submission, state) =
+                Submission::pending(crate::worker::completion::SubmissionId(generation));
+            state.finish(Status::Success((
+                crate::batch::BatchOutput::default(),
+                Vec::new(),
+            )));
+            return Ok(submission);
+        }
+        joined(parts)
     }
 
     /// The `completed` of `group` as this node knows it: the smallest ended sequence over the
@@ -1123,40 +1343,60 @@ impl Group {
         joined(parts)
     }
 
-    /// Broadcasts `InstallCold` to every serving local worker and remote peer of this group under
-    /// `self.next` so every rank activates or discards `(generation, key)` between the exact same
-    /// two batches.
-    fn install_cold(&self, generation: u64, key: Key, install: bool) -> Result<Submission> {
+    /// Phase-1 cross-rank staging broadcast under `self.next`: asks every serving local worker and
+    /// remote peer to stage `(generation, key)` into dormant `Graphs::staged_cold` and report
+    /// explicit [`ColdInstallAck::Installed`] or [`ColdInstallAck::Dropped`].
+    fn stage_cold(&self, generation: u64, key: Key) -> Result<ColdAck> {
         let group = self.watermark.group();
-        let mut order = lock(&self.next);
+        let order = lock(&self.next);
         order.ensure_healthy(group)?;
 
         let mut parts = Vec::with_capacity(self.workers.len() + self.remotes.len());
         for link in &self.remotes {
-            match link.send(
-                MainProcessRequest::InstallCold {
-                    group,
-                    generation,
-                    key: key.clone(),
-                    install,
-                },
-                None,
-            ) {
+            match link.stage_cold(group, generation, key.clone()) {
                 Ok(part) => parts.push(part),
-                Err(error) => {
-                    if !parts.is_empty() {
-                        order.mark_faulted(&error);
-                    }
-                    return Err(error);
-                }
+                Err(_) => parts.push(ColdAck::resolved(ColdInstallAck::Dropped)),
             }
         }
         for worker in &self.workers {
             if !worker.serves(&key.1.function) {
                 continue;
             }
-            match worker.install_cold(generation, key.clone(), install) {
+            match worker.stage_cold(generation, key.clone()) {
                 Ok(part) => parts.push(part),
+                Err(_) => parts.push(ColdAck::resolved(ColdInstallAck::Dropped)),
+            }
+        }
+        Ok(ColdAck::joined(parts))
+    }
+
+    /// Broadcasts `InstallCold` to every serving local worker and remote peer of this group under
+    /// `self.next` so every rank activates or discards `(generation, key)` between the exact same
+    /// two batches, returning `(participant_index, submission)` per rank so [`ColdCoordinatorState`]
+    /// can track per-participant `Discard` completion.
+    fn install_cold(
+        &self,
+        generation: u64,
+        key: Key,
+        action: ColdInstallAction,
+    ) -> Result<Vec<(usize, Submission)>> {
+        let group = self.watermark.group();
+        let mut order = lock(&self.next);
+        order.ensure_healthy(group)?;
+
+        let mut parts = Vec::with_capacity(self.workers.len() + self.remotes.len());
+        let remote_base = self.workers.len();
+        for (index, link) in self.remotes.iter().enumerate() {
+            match link.send(
+                MainProcessRequest::InstallCold {
+                    group,
+                    generation,
+                    key: key.clone(),
+                    action,
+                },
+                None,
+            ) {
+                Ok(part) => parts.push((remote_base + index, part)),
                 Err(error) => {
                     if !parts.is_empty() {
                         order.mark_faulted(&error);
@@ -1165,16 +1405,21 @@ impl Group {
                 }
             }
         }
-        if parts.is_empty() {
-            let (submission, state) =
-                Submission::pending(crate::worker::completion::SubmissionId(generation));
-            state.finish(Status::Success((
-                crate::batch::BatchOutput::default(),
-                Vec::new(),
-            )));
-            return Ok(submission);
+        for (index, worker) in self.workers.iter().enumerate() {
+            if !worker.serves(&key.1.function) {
+                continue;
+            }
+            match worker.install_cold(generation, key.clone(), action) {
+                Ok(part) => parts.push((index, part)),
+                Err(error) => {
+                    if !parts.is_empty() {
+                        order.mark_faulted(&error);
+                    }
+                    return Err(error);
+                }
+            }
         }
-        joined(parts)
+        Ok(parts)
     }
 
     /// Whether `batch`, passed with `pass`, is host work its rows leave to no rank

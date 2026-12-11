@@ -693,12 +693,21 @@ impl Thread {
                 self.captured(generation, key)?;
                 Ok(done)
             }
+            Job::StageCold {
+                generation,
+                key,
+                ack,
+            } => {
+                let outcome = self.stage_cold(generation, key);
+                ack.finish(outcome);
+                Ok(done)
+            }
             Job::InstallCold {
                 generation,
                 key,
-                install,
+                action,
             } => {
-                self.install_cold(generation, key, install)?;
+                self.install_cold(generation, key, action)?;
                 Ok(done)
             }
             Job::SwitchBuckets(number, keys) => {
@@ -1478,6 +1487,13 @@ impl Thread {
         };
         let serving_gen = self.serving().ok();
         for (bucket, target_gen) in missing {
+            let graphs = match self.runners[index].reshaped() {
+                Some((shaped, graphs)) if shaped == target_gen => graphs,
+                _ => self.runners[index].graphs(),
+            };
+            if graphs.is_staged_on_demand(&bucket, target_gen) {
+                continue;
+            }
             let key = (index, bucket);
             let Some(kernels) = self.runner_kernels(index, target_gen) else {
                 let reason = format!(
@@ -1510,13 +1526,130 @@ impl Thread {
         }
     }
 
-    /// Installs (when `install == true`) or discards (when `install == false`) an asynchronously
-    /// captured, pre-instantiated cold bucket graph for `(number, key)`.
-    fn install_cold(&mut self, number: u64, key: Key, install: bool) -> Result<()> {
-        if !install {
-            self.readiness.discard_cold(number, &key);
-            return Ok(());
+    /// Phase-1 cross-rank cold-graph staging: validates that `(number, key)` matches the runner's
+    /// active lifecycle phase and moves the stashed graph into `Graphs::staged_cold` without
+    /// activating replay yet. Explicitly returns [`super::completion::ColdInstallAck::Installed`]
+    /// only when the graph is already active or successfully staged, and
+    /// [`super::completion::ColdInstallAck::Dropped`] whenever the graph is missing, stale, or
+    /// rejected so sibling ranks never activate asymmetrically.
+    fn stage_cold(&mut self, number: u64, key: Key) -> super::completion::ColdInstallAck {
+        use super::completion::ColdInstallAck;
+
+        let (index, bucket) = key.clone();
+        let Some(runner) = self.runners.get(index) else {
+            tracing::warn!(
+                device = ?self.device,
+                runner = index,
+                %bucket,
+                generation = number,
+                "dropping staged cold capture: runner index out of range"
+            );
+            return ColdInstallAck::Dropped;
+        };
+        let graphs = match runner.reshaped() {
+            Some((shaped, graphs)) if shaped == number => graphs,
+            _ => runner.graphs(),
+        };
+        Self::sync_evicted(&self.readiness, index, graphs);
+
+        if graphs.is_installed(&bucket, number) || graphs.is_staged_on_demand(&bucket, number) {
+            // Already active or Phase-1 staged on this rank: discard any duplicate stashed copy
+            // and confirm ready.
+            let _ = self.readiness.take_cold_for_install(number, &key);
+            return ColdInstallAck::Installed;
         }
+        let Some(graph) = self.readiness.take_cold_for_install(number, &key) else {
+            tracing::warn!(
+                device = ?self.device,
+                runner = index,
+                %bucket,
+                generation = number,
+                "reporting Dropped for cold stage: stashed cold graph is missing or superseded"
+            );
+            return ColdInstallAck::Dropped;
+        };
+        match graphs.stage_on_demand(&bucket, number, graph) {
+            Ok(()) => ColdInstallAck::Installed,
+            Err(error) => {
+                tracing::warn!(
+                    device = ?self.device,
+                    runner = index,
+                    %bucket,
+                    generation = number,
+                    %error,
+                    "reporting Dropped for stale cold-captured graph that no longer matches \
+                     serving generation"
+                );
+                ColdInstallAck::Dropped
+            }
+        }
+    }
+
+    /// Executes `action` (`DirectInstall`, `Activate`, or `Discard`) for cold bucket
+    /// `(number, key)` between adjacent batches.
+    fn install_cold(
+        &mut self,
+        number: u64,
+        key: Key,
+        action: super::completion::ColdInstallAction,
+    ) -> Result<()> {
+        use super::completion::ColdInstallAction;
+
+        match action {
+            ColdInstallAction::Discard { permanent } => {
+                let (index, bucket) = &key;
+                if let Some(runner) = self.runners.get(*index) {
+                    runner.graphs().discard_staged_on_demand(bucket, number);
+                    if let Some((_, reshaped)) = runner.reshaped() {
+                        reshaped.discard_staged_on_demand(bucket, number);
+                    }
+                }
+                self.readiness.discard_cold(number, &key, permanent);
+                return Ok(());
+            }
+            ColdInstallAction::Activate => {
+                let (index, bucket) = key.clone();
+                let runner = self.runners.get(index).ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "cold capture names runner {index}, and the worker holds {}",
+                        self.runners.len()
+                    ))
+                })?;
+                let graphs = match runner.reshaped() {
+                    Some((shaped, graphs)) if shaped == number => graphs,
+                    _ => runner.graphs(),
+                };
+                let activated = graphs.activate_staged_on_demand(&bucket, number);
+                Self::sync_evicted(&self.readiness, index, graphs);
+                match activated {
+                    Ok(true) => {
+                        self.readiness.ready(number, key);
+                    }
+                    Ok(false) => {
+                        tracing::debug!(
+                            device = ?self.device,
+                            runner = index,
+                            %bucket,
+                            generation = number,
+                            "staged cold graph already cleared by lockstep generation transition"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            device = ?self.device,
+                            runner = index,
+                            %bucket,
+                            generation = number,
+                            %error,
+                            "dropping stale staged cold graph during activation"
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            ColdInstallAction::DirectInstall => {}
+        }
+
         let Some(graph) = self.readiness.take_cold_for_install(number, &key) else {
             return Ok(());
         };
@@ -1527,19 +1660,12 @@ impl Thread {
                 self.runners.len()
             ))
         })?;
-        let installed = match runner.reshaped() {
-            Some((shaped, graphs)) if shaped == number => {
-                let res = graphs.install_on_demand(&bucket, number, graph);
-                Self::sync_evicted(&self.readiness, index, graphs);
-                res
-            }
-            _ => {
-                let graphs = runner.graphs();
-                let res = graphs.install_on_demand(&bucket, number, graph);
-                Self::sync_evicted(&self.readiness, index, graphs);
-                res
-            }
+        let graphs = match runner.reshaped() {
+            Some((shaped, graphs)) if shaped == number => graphs,
+            _ => runner.graphs(),
         };
+        let installed = graphs.install_on_demand(&bucket, number, graph);
+        Self::sync_evicted(&self.readiness, index, graphs);
         match installed {
             Ok(()) => {
                 self.readiness.ready(number, key);
@@ -1617,15 +1743,11 @@ impl Thread {
     ///   that profiled them; every other bucket keeps its graph.
     fn prepare(&mut self, next: &Arc<Generation>, change: Change) -> Result<()> {
         let number = next.number();
-        // Cancel any still-running background cold capture of an older serving generation and
-        // pause cold captures for `< number` while `number` prepares. If preparation fails before
-        // publishing `number`, restore cold capture eligibility for the serving generation.
+        // Cancel only currently in-flight background cold captures of older serving generations so
+        // the capture thread transitions promptly to `next` without pausing new cold captures on the
+        // live serving epoch between `Prepare` and `Commit`.
         self.capturer()?.cancel_background_older_than(number);
-        let result = self.prepare_inner(next, change);
-        if result.is_err() {
-            self.readiness.resume_cold_after_rollback(number);
-        }
-        result
+        self.prepare_inner(next, change)
     }
 
     fn prepare_inner(&mut self, next: &Arc<Generation>, change: Change) -> Result<()> {
@@ -2518,7 +2640,6 @@ impl Thread {
             .any(|runner| runner.graphs().generation() == number);
         if !serves {
             self.readiness.forget(number);
-            self.readiness.resume_cold_after_rollback(number);
         }
         self.queue.set_functions(self.served_functions());
         rolled_back
