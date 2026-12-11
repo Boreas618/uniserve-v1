@@ -770,6 +770,17 @@ impl Deployment {
                 }
             }
         }
+        while let Some(span) = self.pool.next_span() {
+            match span {
+                SpanEvent::Begin { trace, bytes } => {
+                    service::span::bytes(service::span::Stage::Handoff, trace, bytes);
+                    service::span::begin(service::span::Stage::Handoff, trace);
+                }
+                SpanEvent::End { trace } => {
+                    service::span::end(service::span::Stage::Handoff, trace);
+                }
+            }
+        }
         self.watch.completed(deployment, &produced);
         let mut notices: Vec<Notice> = cap_lifts
             .into_iter()
@@ -945,18 +956,33 @@ impl Deployment {
         self.cold_cursor = next_cold_cursor;
         self.ledger.report(deployment);
 
-        for (queue, served) in &mut self.queues {
-            served.flush(deployment, *queue);
-        }
         let mut notices = Vec::new();
+        let mut cancelled_before_start = Vec::new();
         for task in started {
+            if self.pool.is_orphaned_import(task) {
+                // The importing owner was detached later in this same turn after the import
+                // entered `outbox.started`: settle the task cleanly inside the pool instead of
+                // emitting a `StartImport` whose owner (and destination memory) no longer exist.
+                self.ended(deployment, task, false);
+                notices.extend(self.deliver(deployment));
+                cancelled_before_start.push(task);
+                continue;
+            }
             self.watch.started(deployment, task);
             notices.extend(self.start(deployment, task));
         }
-        notices.extend(stopped.into_iter().map(|task| Notice::StopTask {
-            deployment: deployment.to_owned(),
-            task,
-        }));
+        for (queue, served) in &mut self.queues {
+            served.flush(deployment, *queue);
+        }
+        notices.extend(
+            stopped
+                .into_iter()
+                .filter(|task| !cancelled_before_start.contains(task))
+                .map(|task| Notice::StopTask {
+                    deployment: deployment.to_owned(),
+                    task,
+                }),
+        );
         notices.extend(cap_lifts.into_iter().map(|client| Notice::RegionCapLifted {
             deployment: deployment.to_owned(),
             client,
@@ -981,6 +1007,9 @@ impl Deployment {
         let tokens = self.task_tokens.remove(&task).unwrap_or(0);
         let pool = &self.pool;
         let epoch = pool.epoch(task.0.0)?;
+        if pool.is_orphaned_import(task) {
+            return None;
+        }
         if let Some(work) = pool.import_work(task) {
             return Some(Notice::StartImport {
                 session: (deployment.to_owned(), epoch),

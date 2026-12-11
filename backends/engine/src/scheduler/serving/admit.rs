@@ -590,7 +590,7 @@ impl Scheduler {
                 })
                 .collect();
             for id in continuations {
-                if self.chains.is_hashing(id) {
+                if self.chains.is_hashing(id) || self.waiting_on_active_follow(id) {
                     continue;
                 }
                 if self.enter(id, None) == Entering::Waits {
@@ -610,16 +610,44 @@ impl Scheduler {
             return;
         }
         let mut idx = 0;
+        let mut follow_blocked = false;
         while idx < self.requests.waiting.len() {
             let id = self.requests.waiting[idx];
             if self.chains.is_hashing(id) {
                 idx += 1;
                 continue;
             }
+            // A continuation waiting on its own active streaming follow is not waiting on shared
+            // group slots: let ready continuations behind it adopt their finished holders without
+            // head-of-line blocking, while still keeping non-continuations behind it.
+            if self.waiting_on_active_follow(id) {
+                follow_blocked = true;
+                idx += 1;
+                continue;
+            }
+            if follow_blocked {
+                let is_cont = self
+                    .requests
+                    .get(&id)
+                    .is_some_and(|entry| entry.input.lend.is_some());
+                if !is_cont {
+                    idx += 1;
+                    continue;
+                }
+            }
             if self.enter(id, None) == Entering::Waits {
                 break;
             }
         }
+    }
+
+    /// Whether waiting request `id` is a continuation whose own streaming follower still has an
+    /// active `follow: true` import in flight on the buffer pool.
+    fn waiting_on_active_follow(&self, id: RequestId) -> bool {
+        self.requests
+            .get(&id)
+            .and_then(|entry| entry.input.lend.as_ref())
+            .is_some_and(|lend| self.has_active_follow_for(lend))
     }
 
     /// Whether the waiting requests contend for the groups' slots: some slot is free, and fewer

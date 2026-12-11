@@ -263,8 +263,9 @@ impl Scheduler {
         if let Some(holder) =
             self.handoff
                 .follower_owner_for(normalized.as_deref(), session, lent.0)
+            && self.detach_follower(holder, false)
         {
-            self.release_holder(holder);
+            self.admit();
         }
     }
 
@@ -289,19 +290,38 @@ impl Scheduler {
         }
     }
 
+    /// Detaches streaming follower holder `owner` if and only if its entry in
+    /// `self.handoff.imports` is still in [`ImportPhase::Following`]. Never removes or detaches an
+    /// entry that has already been adopted into a live continuation (`Handoff` / `Adopting`),
+    /// intra-engine move (`Moving`), or prefix seed (`Seed`).
+    fn detach_follower(&mut self, owner: OwnerId, abandon: bool) -> bool {
+        if !self
+            .handoff
+            .imports
+            .get(&owner)
+            .is_some_and(PendingImport::is_following)
+        {
+            return false;
+        }
+        let Some(entry) = self.handoff.imports.remove(&owner) else {
+            return false;
+        };
+        if abandon && let Some(key) = entry.follow_key() {
+            self.handoff.abandoned_follows.insert(key);
+        }
+        self.exec.detaching.insert(entry.owner, entry.home);
+        self.pair.submit(runtime::Request::Detach {
+            owner: entry.owner,
+            after: Vec::new(),
+        });
+        true
+    }
+
     /// Abandons a streaming follower on shortage: detaches its holder owner and records its lender
     /// in `abandoned_follows` (`noFollow = true`) so it is never re-followed and falls back
     /// cleanly to final `Import`.
     pub(super) fn abandon_follower(&mut self, owner: OwnerId) {
-        if let Some(entry) = self.handoff.imports.remove(&owner) {
-            if let Some(key) = entry.follow_key() {
-                self.handoff.abandoned_follows.insert(key);
-            }
-            self.exec.detaching.insert(entry.owner, entry.home);
-            self.pair.submit(runtime::Request::Detach {
-                owner: entry.owner,
-                after: Vec::new(),
-            });
+        if self.detach_follower(owner, true) {
             self.finish_precopy_if_ready();
             self.admit();
         }
@@ -309,7 +329,10 @@ impl Scheduler {
 
     /// Abandons every streaming follower on worker group `home` first when target memory hits
     /// `Completion::Shortage` so speculative follow holders never starve real serving requests or
-    /// final handoffs. Returns the number of followers abandoned.
+    /// final handoffs. Detaches every follower in the batch before calling `admit()` so
+    /// re-entrant continuation admission cannot adopt a later victim's `OwnerId` and have its live
+    /// `ImportPhase::Handoff` entry stripped out of `self.handoff.imports`. Returns the number of
+    /// followers abandoned.
     pub(super) fn abandon_followers_on_group(&mut self, home: usize) -> usize {
         let victims: Vec<OwnerId> = self
             .handoff
@@ -318,11 +341,17 @@ impl Scheduler {
             .filter(|entry| entry.home == home && entry.is_following())
             .map(|entry| entry.owner)
             .collect();
-        let count = victims.len();
+        let mut abandoned = 0usize;
         for owner in victims {
-            self.abandon_follower(owner);
+            if self.detach_follower(owner, true) {
+                abandoned += 1;
+            }
         }
-        count
+        if abandoned > 0 {
+            self.finish_precopy_if_ready();
+            self.admit();
+        }
+        abandoned
     }
 
     /// Releases every active streaming follower holder (`CrossReplica`, `IntraGroup`, and
@@ -336,10 +365,16 @@ impl Scheduler {
             .filter(|entry| entry.is_following())
             .map(|entry| entry.owner)
             .collect();
+        let mut released = 0usize;
         for owner in followers {
-            self.release_holder(owner);
+            if self.detach_follower(owner, false) {
+                released += 1;
+            }
         }
         self.handoff.abandoned_follows.clear();
+        if released > 0 {
+            self.admit();
+        }
     }
 
     /// Starts either a full streaming pre-copy (`PrecopyReply::Run`) or a demand-only probe
@@ -687,13 +722,7 @@ impl Scheduler {
     /// Detaches follower/pre-copy holder `owner`: its group takes another owner once the pool
     /// answers the detach.
     pub(super) fn release_holder(&mut self, owner: OwnerId) {
-        if let Some(entry) = self.handoff.imports.remove(&owner) {
-            self.exec.detaching.insert(entry.owner, entry.home);
-            self.pair.submit(runtime::Request::Detach {
-                owner: entry.owner,
-                after: Vec::new(),
-            });
-        }
+        self.detach_follower(owner, false);
     }
 
     /// Detaches stale holders:
@@ -702,6 +731,7 @@ impl Scheduler {
     ///   lost cancel notification).
     pub(in crate::scheduler) fn release_stale_holders(&mut self) {
         let now = self.clock.now();
+        let mut released = 0usize;
         if let Some(until) = self.handoff.holders_until
             && now >= until
         {
@@ -720,7 +750,9 @@ impl Scheduler {
                 );
             }
             for owner in holders {
-                self.release_holder(owner);
+                if self.detach_follower(owner, false) {
+                    released += 1;
+                }
             }
         }
         let ttl = self.policy.config.lease.unwrap_or(DEFAULT_FOLLOWER_TTL);
@@ -741,7 +773,12 @@ impl Scheduler {
             .map(|entry| entry.owner)
             .collect();
         for owner in stale_followers {
-            self.release_holder(owner);
+            if self.detach_follower(owner, false) {
+                released += 1;
+            }
+        }
+        if released > 0 {
+            self.admit();
         }
     }
 

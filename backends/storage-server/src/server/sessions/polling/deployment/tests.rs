@@ -2782,3 +2782,171 @@ fn commit_update_publishes_trial_entries_before_next_hot_pin() {
         "serving epoch must observe trial-committed entry on the very first turn after commit_update"
     );
 }
+/// Regression for Defect 4a (same-turn race): when a paged streaming-follow `Request::Import`
+/// completes allocator placement (`Reply`) earlier in a `Deployment::turn()` and its importing
+/// owner is detached (`Request::Detach`) later in the **same** turn, `Deployment::turn()` must
+/// settle the orphaned import inside the pool without emitting `Notice::StartImport` (which would
+/// otherwise observe no owner / empty destination memory) or a stray `Notice::StopTask`, while
+/// delivering `Completion::Followed { done: true }` in that same turn and preserving handover log
+/// replay equivalence.
+#[test]
+fn same_turn_import_start_and_owner_detach_settles_without_start_import_notice() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_millis(5), None);
+    let (client, opened, descriptors) = hosted
+        .open(DEPLOYMENT, &layout(VERSIONS.newest()))
+        .expect("open deployment");
+    assert_eq!(opened.version, Some(VERSIONS.newest()));
+    let mut descriptors = descriptors.into_iter();
+    let pair = QueuePair::open(QueueDescriptors::take(&mut descriptors).unwrap(), true).unwrap();
+    let mut engine = Engine {
+        pair,
+        completed: opened.registers[0].completed[0] as usize,
+    };
+
+    // Attach lender owner 1 on group 0 and follower owner 2 on group 1, grow + commit block 0 on
+    // owner 1.
+    engine.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    engine.submit(
+        2,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(1),
+        },
+    );
+    engine.submit(
+        3,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0u8, 1)])],
+        },
+    );
+    settle(&mut hosted, 10);
+    assert!(matches!(
+        engine.completion(),
+        (RequestId(1), Completion::Attached { .. })
+    ));
+    assert!(matches!(
+        engine.completion(),
+        (RequestId(2), Completion::Attached { .. })
+    ));
+    let q_lender = engine.question();
+    engine.submit(
+        4,
+        Request::Reply {
+            question: q_lender,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    engine.submit(
+        5,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: Key([0xAB; 32]),
+            tokens: 1,
+            after: Vec::new(),
+        },
+    );
+    settle(&mut hosted, 20);
+    let commit_comps = drain_completions(&mut engine);
+    assert!(
+        commit_comps
+            .iter()
+            .any(|(_, (id, c))| *id == RequestId(5) && *c == Completion::Committed),
+        "lender Commit must complete before streaming follow starts: {commit_comps:?}"
+    );
+
+    // Start handover log right before the same-turn Reply + Detach race to verify deterministic
+    // replay equivalence across exec switchover.
+    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+
+    // Submit streaming follow Import on owner 2; it waits on allocator Upcall.
+    let follow_id = 6u64;
+    engine.submit(
+        follow_id,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(0, 0, 1)],
+            lender: storage::runtime::Lender {
+                endpoint: None,
+                session: client,
+                owner: OwnerId(1),
+            },
+            follow: true,
+            transport: storage::runtime::TransportCode(0),
+            trace: 7,
+        },
+    );
+    let (_, notices_pre) = hosted.turn(DEPLOYMENT, 30);
+    assert!(
+        notices_pre.is_empty(),
+        "paged follow must await Reply before starting (got {} notices)",
+        notices_pre.len()
+    );
+    let q_follow = engine.question();
+
+    // Same-turn race: queue BOTH `Reply(Place)` (pushing the follow task into `started` while
+    // owner 2 is still attached) AND `Detach(owner 2)` (removing owner 2 later in the same turn).
+    let detach_id = 8u64;
+    engine.submit(
+        7,
+        Request::Reply {
+            question: q_follow,
+            offsets: vec![Some(64)],
+            moves: Vec::new(),
+        },
+    );
+    engine.submit(
+        detach_id,
+        Request::Detach {
+            owner: OwnerId(2),
+            after: Vec::new(),
+        },
+    );
+    let (_, notices) = hosted.turn(DEPLOYMENT, 40);
+    assert!(
+        !notices.iter().any(|n| matches!(
+            n,
+            Notice::StartImport { .. } | Notice::StartTask { .. } | Notice::StopTask { .. }
+        )),
+        "same-turn detached import must settle internally without StartImport/StartTask/StopTask"
+    );
+
+    let comps = drain_completions(&mut engine);
+    assert!(
+        comps
+            .iter()
+            .any(|(_, (id, c))| *id == RequestId(detach_id) && *c == Completion::Done),
+        "Detach must complete Done: {comps:?}"
+    );
+    assert!(
+        comps.iter().any(|(_, (id, c))| {
+            *id == RequestId(follow_id)
+                && matches!(
+                    c,
+                    Completion::Followed {
+                        blocks,
+                        pages,
+                        done: true,
+                    } if blocks.is_empty() && pages.is_empty()
+                )
+        }),
+        "same-turn settled follow must deliver terminal Followed(done=true) in the same turn: {comps:?}"
+    );
+    assert_eq!(hosted.refused, 0);
+    assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+
+    let records = hosted.close_log(DEPLOYMENT).unwrap();
+    let (mut replayed, mut held) = log::restore(&snapshot, LIMITS).unwrap();
+    log::replay(&mut replayed, &mut held, &records).unwrap();
+    assert_eq!(image(&replayed), image(&hosted.pool));
+}

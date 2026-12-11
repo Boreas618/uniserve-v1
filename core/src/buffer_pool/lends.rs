@@ -3602,6 +3602,30 @@ impl BufferPool {
         BatchLaunch::Started
     }
 
+    /// Whether `task` is an active import whose importing owner (or its group/memory) has already
+    /// been detached from the pool before the import started running.
+    pub fn is_orphaned_import(&self, task: (QueueId, RequestId)) -> bool
+        requires
+            self.inv(),
+    {
+        let idx = match self.handoffs.imports_find(task) {
+            Some(i) => i,
+            None => return false,
+        };
+        let importing = self.handoffs.imports.val_at(idx);
+        let client = task.0.0;
+        match self.workload.owners_find(client, importing.owner) {
+            Some(oidx) => {
+                let grp = self.workload.owners.val_at(oidx).group;
+                match self.workload.groups_find(client, grp) {
+                    Some(gidx) => (self.workload.groups.val_at(gidx).memory as usize) >= self.topology.memories.len(),
+                    None => true,
+                }
+            }
+            None => true,
+        }
+    }
+
     pub fn import_work(&self, task: (QueueId, RequestId)) -> Option<ImportWork>
         requires
             self.inv(),
@@ -3621,13 +3645,13 @@ impl BufferPool {
                         if m < self.topology.memories.len() {
                             self.topology.memories[m].0.as_str().to_owned()
                         } else {
-                            String::new()
+                            return None;
                         }
                     }
-                    None => String::new(),
+                    None => return None,
                 }
             }
-            None => String::new(),
+            None => return None,
         };
         let lender_memory = if importing.lender.endpoint.is_none() {
             match self.workload.owners_find(importing.lender.session, importing.lender.owner) {
@@ -5541,7 +5565,9 @@ impl BufferPool {
                 if fl.in_flight {
                     fl.closing = true;
                     self.follows_insert(task, fl);
-                    self.outbox.stopped.push_back(task);
+                    if !self.waits_placing(task) {
+                        self.outbox.stopped.push_back(task);
+                    }
                 } else {
                     if fl.lender.endpoint.is_some() {
                         self.outbox.asked.push_back(super::machine::Output::StopFollowRemote {
