@@ -23,8 +23,8 @@ pub(in crate::process) struct Telemetry {
     pub(in crate::process) metrics: wire::Metrics,
     /// Each scheduler's last reported lifetime counts `(steps, batches, schedule_calls)`.
     pub(in crate::process) lifetime: Vec<[u64; 3]>,
-    /// Next wall-clock deadline to emit periodic process metrics (`None` when disabled).
-    pub(in crate::process) next_metrics: Option<Instant>,
+    /// Next wall-clock deadline to emit periodic process metrics.
+    pub(in crate::process) next_metrics: Instant,
     /// Interval between periodic `EngineState::Starting` progress reports while starting, derived
     /// strictly from `worker_config.report_period` or `worker_config.join_timeout / 4`.
     pub(in crate::process) start_progress_period: Duration,
@@ -57,7 +57,7 @@ impl Telemetry {
             watchdog: Watchdog::new(watchdog_timeout)?,
             metrics: wire::Metrics::default(),
             lifetime: Vec::new(),
-            next_metrics: report_period.map(|period| now + period),
+            next_metrics: now + report_period.unwrap_or(crate::scheduler::STATS_PERIOD),
             start_progress_period,
             next_start_progress: Some(now + start_progress_period),
             tuned: None,
@@ -101,15 +101,11 @@ impl Telemetry {
     pub(in crate::process) fn deadline(
         &self,
         in_flight: &[Option<(Instant, Option<BatchId>)>],
-    ) -> Option<Instant> {
-        [
-            self.watchdog.deadline(in_flight),
-            self.next_metrics,
-            self.next_start_progress,
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+    ) -> Instant {
+        [self.watchdog.deadline(in_flight), self.next_start_progress]
+            .into_iter()
+            .flatten()
+            .fold(self.next_metrics, Instant::min)
     }
 
     /// Whether `tuning` is already the last snapshot applied on this control thread.
@@ -124,11 +120,10 @@ impl Telemetry {
         if let Err(error) = self.watchdog.set_bound(tuning.watchdog_timeout) {
             tracing::warn!(%error, "the watchdog keeps its bound");
         }
-        self.next_metrics = tuning.report_period.map(|period| {
-            let candidate = now + period;
-            self.next_metrics
-                .map_or(candidate, |prev| prev.min(candidate))
-        });
+        let period = tuning
+            .report_period
+            .unwrap_or(crate::scheduler::STATS_PERIOD);
+        self.next_metrics = self.next_metrics.min(now + period);
         self.tuned = Some(tuning);
     }
 }

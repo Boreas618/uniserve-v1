@@ -698,6 +698,9 @@ pub trait RetainedWeights {
 pub struct MetaWeights {
     /// The weights asked for so far, by key.
     held: RefCell<HashMap<WeightKey, Tensor>>,
+    /// The weights the load reached, in its order, each with whether the model writes it after
+    /// the load and its storage length in bytes.
+    order: RefCell<Vec<(WeightKey, bool, u64)>>,
 }
 
 impl MetaWeights {
@@ -717,10 +720,37 @@ impl MetaWeights {
             .flat_map(|key| key.tensors.iter().cloned())
             .collect()
     }
+
+    /// The weights the load reached, in its order, each with whether the model writes it after
+    /// the load.
+    pub fn into_order(self) -> Vec<(WeightKey, bool)> {
+        self.order
+            .into_inner()
+            .into_iter()
+            .map(|(key, writable, _)| (key, writable))
+            .collect()
+    }
+
+    /// The weights the load reached, in its order, each with whether the model writes it after
+    /// the load and its bytes: what a load of them on a device would take.
+    pub fn into_loads(self) -> Vec<(WeightKey, bool, u64)> {
+        self.order.into_inner()
+    }
+
+    fn record(&self, key: &WeightKey, shape: &Shape, writable: bool) {
+        let length = key
+            .dtype
+            .storage_bytes(shape.elem_count())
+            .map_or(u64::MAX, |bytes| bytes as u64);
+        self.order
+            .borrow_mut()
+            .push((key.clone(), writable, length));
+    }
 }
 
 impl RetainedWeights for MetaWeights {
     fn retained(&self, key: &WeightKey, shape: &Shape) -> Result<Option<Tensor>> {
+        self.record(key, shape, false);
         if let Some(tensor) = self.held.borrow().get(key) {
             return Ok(Some(tensor.reshape(shape.clone())?));
         }
@@ -739,6 +769,7 @@ impl RetainedWeights for MetaWeights {
 
     fn writable(&self, key: &WeightKey, shape: &Shape) -> Result<Tensor> {
         // A writable table is one load's own: it is never returned for a later key.
+        self.record(key, shape, true);
         Ok(ops::meta_tensor(shape.clone(), key.dtype)?)
     }
 }

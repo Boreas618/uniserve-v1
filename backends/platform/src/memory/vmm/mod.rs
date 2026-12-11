@@ -9,8 +9,8 @@ mod release;
 
 pub use dual::{
     DualMapAbort, DualMapParkedOutcome, DualMapParkedPlan, DualMapReservation, DualMappedBatch,
-    DualMapping, DualMoveCommit, DualMoveOutcome, DualMovePlan, DualParkCommit, DualUnmapOutcome,
-    DualUnmapPlan, DualView, SegmentKind,
+    DualMapping, DualMoveOutcome, DualMovePlan, DualParkCommit, DualUnmapOutcome, DualUnmapPlan,
+    DualView, SegmentKind,
 };
 pub(super) use handle::import_descriptor;
 pub use handle::{HandleType, Protection, ShareableHandle};

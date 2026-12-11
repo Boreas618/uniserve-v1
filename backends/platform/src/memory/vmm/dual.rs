@@ -543,41 +543,25 @@ pub struct DualUnmapOutcome {
     unmap_result: Result<()>,
 }
 
-/// Structured result of [`DualMapping::commit_unmap_park`], reporting exact per-slot disposition
-/// so callers keep per-slot slab leases and buffer registrations in 1:1 lockstep with
-/// [`DualMapping`] across both success and partial-unmap failure.
+/// Structured result of [`DualMapping::commit_unmap_park`] and [`DualMapping::commit_move_range`],
+/// reporting exact per-slot disposition so callers keep per-slot slab leases and buffer
+/// registrations in 1:1 lockstep with [`DualMapping`] across success and every failure/rollback
+/// path.
 #[must_use]
 pub struct DualParkCommit {
-    /// `Ok(())` when every segment in `[start, start + count)` unmapped and entered `parked`;
-    /// `Err` if any segment failed to unmap.
+    /// `Ok(())` when every segment completed its park or move; `Err` otherwise.
     pub result: Result<()>,
     /// Partially unmapped physical handles that must be released outside the mapping mutex when
-    /// `result` is `Err` (empty on success).
+    /// `result` is `Err` (empty on success and on `commit_move_range`, which releases orphaned
+    /// handles during out-of-lock execution).
     pub orphaned: ReleasedSegments,
-    /// Slot indices whose backing was completely detached during a failed park (`result.is_err()`):
+    /// Slot indices whose backing was permanently detached/cleared on failure (`result.is_err()`):
     /// callers must drop matching slab leases (after `orphaned.release()`) and clear matching
     /// buffer bindings. Empty on `Ok(())`.
     pub detached_indices: Vec<usize>,
-    /// Slot indices that remained fully mapped after a failed park (`result.is_err()`): callers
-    /// must re-register matching buffer bindings. Empty on `Ok(())`.
+    /// Slot indices that remained fully mapped on their original slots after failure
+    /// (`result.is_err()`): callers must re-register matching buffer bindings. Empty on `Ok(())`.
     pub intact_indices: Vec<usize>,
-}
-
-/// Structured result of [`DualMapping::commit_move_range`], reporting exact per-source-slot
-/// disposition so callers keep per-slot slab leases and buffer registrations in 1:1 lockstep with
-/// [`DualMapping`] across success and every failure/rollback path (`RestoreIntact`, `UnmapFailed`,
-/// `RolledBack`).
-#[must_use]
-pub struct DualMoveCommit {
-    /// `Ok(())` when all source segments moved into their destination slots; `Err` otherwise.
-    pub result: Result<()>,
-    /// Source slot indices whose backing was permanently cleared and dropped outside the lock on
-    /// failure: callers must drop matching slab leases outside the lock and clear matching buffer
-    /// bindings. Empty on `Ok(())`.
-    pub cleared_src: Vec<usize>,
-    /// Source slot indices that remain fully mapped on their original slots after failure: callers
-    /// must re-register matching buffer bindings. Empty on `Ok(())`.
-    pub intact_src: Vec<usize>,
 }
 
 /// Detached source segment state carried across an out-of-lock [`DualMovePlan`].
@@ -1121,12 +1105,13 @@ impl DualSlotTable {
         })
     }
 
-    fn commit_move_range(&mut self, outcome: DualMoveOutcome) -> DualMoveCommit {
+    fn commit_move_range(&mut self, outcome: DualMoveOutcome) -> DualParkCommit {
         match outcome.kind {
-            DualMoveOutcomeKind::Noop => DualMoveCommit {
+            DualMoveOutcomeKind::Noop => DualParkCommit {
                 result: Ok(()),
-                cleared_src: Vec::new(),
-                intact_src: Vec::new(),
+                orphaned: ReleasedSegments::empty(self.device),
+                detached_indices: Vec::new(),
+                intact_indices: Vec::new(),
             },
             DualMoveOutcomeKind::Moved {
                 src_indices,
@@ -1140,10 +1125,11 @@ impl DualSlotTable {
                     seg.mapped = seg.reserved;
                 }
                 self.commit_mapped(DualMappedBatch { staged: staged_dst });
-                DualMoveCommit {
+                DualParkCommit {
                     result: Ok(()),
-                    cleared_src: Vec::new(),
-                    intact_src: Vec::new(),
+                    orphaned: ReleasedSegments::empty(self.device),
+                    detached_indices: Vec::new(),
+                    intact_indices: Vec::new(),
                 }
             }
             DualMoveOutcomeKind::RestoreIntact {
@@ -1154,7 +1140,7 @@ impl DualSlotTable {
                 for dst_idx in dst_indices {
                     self.segments[dst_idx].in_flight = false;
                 }
-                let mut intact_src = Vec::with_capacity(sources.len());
+                let mut intact_indices = Vec::with_capacity(sources.len());
                 for src in sources {
                     let idx = src.target.index;
                     let seg = &mut self.segments[idx];
@@ -1167,12 +1153,13 @@ impl DualSlotTable {
                     seg.kernel_region = src.kernel_region;
                     seg.rw_region = src.rw_region;
                     self.view.set_mapped(idx, src.target.bytes);
-                    intact_src.push(idx);
+                    intact_indices.push(idx);
                 }
-                DualMoveCommit {
+                DualParkCommit {
                     result: Err(error),
-                    cleared_src: Vec::new(),
-                    intact_src,
+                    orphaned: ReleasedSegments::empty(self.device),
+                    detached_indices: Vec::new(),
+                    intact_indices,
                 }
             }
             DualMoveOutcomeKind::UnmapFailed {
@@ -1191,7 +1178,7 @@ impl DualSlotTable {
                     seg.rw_mapped = false;
                     seg.mapped = seg.reserved;
                 }
-                let mut intact_src = Vec::with_capacity(surviving.len());
+                let mut intact_indices = Vec::with_capacity(surviving.len());
                 for (src, rem_kernel, rem_rw) in surviving {
                     let idx = src.target.index;
                     let seg = &mut self.segments[idx];
@@ -1205,13 +1192,14 @@ impl DualSlotTable {
                     seg.rw_region = src.rw_region;
                     if seg.is_fully_mapped() {
                         self.view.set_mapped(idx, src.target.bytes);
-                        intact_src.push(idx);
+                        intact_indices.push(idx);
                     }
                 }
-                DualMoveCommit {
+                DualParkCommit {
                     result: Err(error),
-                    cleared_src,
-                    intact_src,
+                    orphaned: ReleasedSegments::empty(self.device),
+                    detached_indices: cleared_src,
+                    intact_indices,
                 }
             }
             DualMoveOutcomeKind::RolledBack {
@@ -1230,18 +1218,20 @@ impl DualSlotTable {
                     seg.rw_mapped = false;
                     seg.mapped = seg.reserved;
                 }
-                let intact_src: Vec<usize> = remapped_src.iter().map(|item| item.index).collect();
-                let cleared_src: Vec<usize> = src_indices
+                let intact_indices: Vec<usize> =
+                    remapped_src.iter().map(|item| item.index).collect();
+                let detached_indices: Vec<usize> = src_indices
                     .into_iter()
-                    .filter(|idx| !intact_src.contains(idx))
+                    .filter(|idx| !intact_indices.contains(idx))
                     .collect();
                 self.commit_mapped(DualMappedBatch {
                     staged: remapped_src,
                 });
-                DualMoveCommit {
+                DualParkCommit {
                     result: Err(error),
-                    cleared_src,
-                    intact_src,
+                    orphaned: ReleasedSegments::empty(self.device),
+                    detached_indices,
+                    intact_indices,
                 }
             }
         }
@@ -2106,10 +2096,10 @@ impl DualMapping {
     }
 
     /// Phase 3 (under brief mapping mutex) for [`Self::prepare_move_range`]: clears `in_flight` on
-    /// all source and destination slots and returns exact `cleared_src` and `intact_src` slot sets
-    /// so callers keep slabs and buffer registrations in 1:1 lockstep across every failure and
-    /// rollback path.
-    pub fn commit_move_range(&mut self, outcome: DualMoveOutcome) -> DualMoveCommit {
+    /// all source and destination slots and returns exact `detached_indices` and `intact_indices`
+    /// slot sets so callers keep slabs and buffer registrations in 1:1 lockstep across every
+    /// failure and rollback path.
+    pub fn commit_move_range(&mut self, outcome: DualMoveOutcome) -> DualParkCommit {
         self.table.commit_move_range(outcome)
     }
 
@@ -3814,12 +3804,12 @@ mod tests {
             },
         });
         assert!(restore.result.is_err());
-        assert!(restore.cleared_src.is_empty());
-        assert_eq!(restore.intact_src, vec![0, 1, 2]);
+        assert!(restore.detached_indices.is_empty());
+        assert_eq!(restore.intact_indices, vec![0, 1, 2]);
         assert!(view.is_mapped(0) && view.is_mapped(1) && view.is_mapped(2));
 
-        // 2. RolledBack (successful remap): all 3 sources remapped cleanly -> `intact_src = [0, 1, 2]`,
-        // `cleared_src = []`.
+        // 2. RolledBack (successful remap): all 3 sources remapped cleanly -> `intact_indices = [0, 1, 2]`,
+        // `detached_indices = []`.
         let plan = table.prepare_move_range(0, 4, 3).unwrap();
         let dst_indices: Vec<usize> = plan.destinations.iter().map(|d| d.index).collect();
         let src_indices: Vec<usize> = plan.sources.iter().map(|s| s.target.index).collect();
@@ -3849,12 +3839,13 @@ mod tests {
             },
         });
         assert!(rb_ok.result.is_err());
-        assert!(rb_ok.cleared_src.is_empty());
-        assert_eq!(rb_ok.intact_src, vec![0, 1, 2]);
+        assert!(rb_ok.detached_indices.is_empty());
+        assert_eq!(rb_ok.intact_indices, vec![0, 1, 2]);
         assert!(view.is_mapped(0) && view.is_mapped(1) && view.is_mapped(2));
 
-        // 3. UnmapFailed: slot 0 detached (`cleared_src = [0]`), slot 1 intact (`intact_src = [1]`),
-        // slot 2 half-unmapped (`rw_mapped = false, kernel_mapped = true`, hidden & retryable).
+        // 3. UnmapFailed: slot 0 detached (`detached_indices = [0]`), slot 1 intact
+        // (`intact_indices = [1]`), slot 2 half-unmapped (`rw_mapped = false, kernel_mapped = true`,
+        // hidden & retryable).
         let plan = table.prepare_move_range(0, 4, 3).unwrap();
         let dst_indices: Vec<usize> = plan.destinations.iter().map(|d| d.index).collect();
         let mut iter = plan.sources.into_iter();
@@ -3874,15 +3865,15 @@ mod tests {
             },
         });
         assert!(unmap_fail.result.is_err());
-        assert_eq!(unmap_fail.cleared_src, vec![0]);
-        assert_eq!(unmap_fail.intact_src, vec![1]);
+        assert_eq!(unmap_fail.detached_indices, vec![0]);
+        assert_eq!(unmap_fail.intact_indices, vec![1]);
         assert!(!view.is_mapped(0) && view.is_mapped(1) && !view.is_mapped(2));
         assert!(table.segments[0].backing.is_none());
         assert!(table.segments[1].is_fully_mapped());
         assert!(table.segments[2].kernel_mapped && !table.segments[2].rw_mapped);
 
-        // 4. RolledBack (failed remap, `remapped_src` empty): slot 1 becomes cleared (`cleared_src = [1]`,
-        // `intact_src = []`, `in_flight` cleared).
+        // 4. RolledBack (failed remap, `remapped_src` empty): slot 1 becomes detached
+        // (`detached_indices = [1]`, `intact_indices = []`, `in_flight` cleared).
         let plan = table.prepare_move_range(1, 5, 1).unwrap();
         let dst_indices: Vec<usize> = plan.destinations.iter().map(|d| d.index).collect();
         let src_indices: Vec<usize> = plan.sources.iter().map(|s| s.target.index).collect();
@@ -3899,8 +3890,8 @@ mod tests {
             },
         });
         assert!(rb_fail.result.is_err());
-        assert_eq!(rb_fail.cleared_src, vec![1]);
-        assert!(rb_fail.intact_src.is_empty());
+        assert_eq!(rb_fail.detached_indices, vec![1]);
+        assert!(rb_fail.intact_indices.is_empty());
         assert!(!view.is_mapped(1) && table.segments[1].backing.is_none());
         assert!(!table.segments[1].in_flight && !table.segments[5].in_flight);
 

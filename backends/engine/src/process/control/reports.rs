@@ -117,8 +117,15 @@ impl EpochLoop {
             }),
             segments: Vec::new(),
             prefix_seeds,
-            stats_period_ms: u32::try_from(crate::scheduler::STATS_PERIOD.as_millis())
-                .unwrap_or(u32::MAX),
+            stats_period_ms: u32::try_from(
+                self.launch
+                    .engine_config
+                    .worker
+                    .report_period
+                    .unwrap_or(crate::scheduler::STATS_PERIOD)
+                    .as_millis(),
+            )
+            .unwrap_or(u32::MAX),
         })
     }
 
@@ -222,7 +229,7 @@ impl EpochLoop {
         {
             self.report_start_progress(now);
         }
-        if self.telemetry.next_metrics.is_some_and(|due| now >= due) {
+        if now >= self.telemetry.next_metrics {
             self.metrics();
             let period = self
                 .telemetry
@@ -230,8 +237,9 @@ impl EpochLoop {
                 .as_ref()
                 .map_or(self.launch.engine_config.worker.report_period, |tuning| {
                     tuning.report_period
-                });
-            self.telemetry.next_metrics = period.map(|period| now + period);
+                })
+                .unwrap_or(crate::scheduler::STATS_PERIOD);
+            self.telemetry.next_metrics = now + period;
         }
         if self.engine.is_none() {
             return;

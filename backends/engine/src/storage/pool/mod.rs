@@ -79,16 +79,14 @@ use tests::fault_probe;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use hlse_core::dual_pool::Subregion;
 use platform::{DeviceId, Event, Lease, Pending, Recording, Stream};
 use proto::config::WriteProtection;
 use tensor::{DType, Tensor};
 
+pub use self::arena::View;
 use self::arena::{Arena, ArenaProtection, StepLayout};
-pub(crate) use self::arena::{
-    ArenaSubregion, ArenaSubregion as Subregion, Extent, StepGrowHandle, balanced_dual_rw,
-    dual_rw_working_segments,
-};
-pub use self::arena::{MigrationDirection, View};
+pub(crate) use self::arena::{Extent, StepGrowHandle, balanced_dual_rw, dual_rw_working_segments};
 pub use self::blocks::Blocks;
 pub(crate) use self::host::HostCache;
 pub use self::layout::{CacheLayout, Stored};
@@ -284,8 +282,9 @@ pub struct KvStorage {
     /// ([`Self::map_host_parts`]).
     host: Option<HostCache>,
     /// Where the rank's part of each arena subregion's units is stated at a Storage Server, once
-    /// its open stated it ([`Self::add_placement`]).
-    placements: Vec<(ArenaSubregion, Placement)>,
+    /// its open stated it ([`Self::add_placement`]). `None` denotes the single-arena main region;
+    /// `Some(Subregion)` denotes a dual-arena subregion.
+    placements: Vec<(Option<Subregion>, Placement)>,
     /// Diagnostic page-access trace state (populated only when `platform::trace::wants("issue")`).
     trace: TraceState,
     /// Reusable scratch buffers for page-table synchronization.
@@ -785,10 +784,11 @@ impl KvStorage {
     }
 
     /// Where the Storage Server retains every currently held unit of `subregion`, for copies
-    /// between processes (`Immutable` -> `kv_ro`, `Mutable` -> `kv_rw`, `Main` -> single arena).
+    /// between processes (`Some(Immutable)` -> `kv_ro`, `Some(Mutable)` -> `kv_rw`, `None` ->
+    /// single arena).
     pub(crate) fn plane_runs_of(
         &self,
-        subregion: ArenaSubregion,
+        subregion: Option<Subregion>,
     ) -> std::borrow::Cow<'_, [CachePlaneRun]> {
         self.arena.runs_of(subregion)
     }

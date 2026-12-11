@@ -960,9 +960,10 @@ impl Runtime {
 
     pub(crate) fn end_lending(&mut self, handles: &mut Handles<ObjectEntry>) {
         if let Some(opening) = self.opening.take() {
+            let initial_open = opening.loader.is_some();
             for (handle, key) in opening.tensor_handles {
                 if let Some(tensor) = slot_ref(handles, handle).and_then(Slot::as_bound)
-                    && !is_meta_device(tensor.device())
+                    && (initial_open || !is_meta_device(tensor.device()))
                 {
                     self.weights
                         .tensors
@@ -1097,8 +1098,8 @@ impl Runtime {
         handle: u32,
         tensor: Tensor,
     ) -> Result<(), String> {
-        if !is_meta_device(tensor.device())
-            && let Some(opening) = self.opening.as_mut()
+        if let Some(opening) = self.opening.as_mut()
+            && (opening.loader.is_some() || !is_meta_device(tensor.device()))
             && let Some(key) = opening.tensor_handles.remove(&handle)
         {
             self.weights.tensors.insert(key, tensor.clone());
