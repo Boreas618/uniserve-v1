@@ -65,6 +65,50 @@ struct VideoBody {
     extra_params: Map<String, Value>,
 }
 
+impl VideoBody {
+    /// Serde passes the accepted wire names to the deserializer before it reads any
+    /// values. Both JSON and multipart requests use this same derived schema.
+    fn fields() -> &'static [&'static str] {
+        struct Fields(&'static [&'static str]);
+
+        impl<'de> serde::Deserializer<'de> for &mut Fields {
+            type Error = serde::de::value::Error;
+
+            fn deserialize_struct<V: serde::de::Visitor<'de>>(
+                self,
+                _: &'static str,
+                fields: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Self::Error> {
+                self.0 = fields;
+                Err(serde::de::Error::custom(
+                    "only the field names are requested",
+                ))
+            }
+
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                _: V,
+            ) -> Result<V::Value, Self::Error> {
+                Err(serde::de::Error::custom("expected a video request struct"))
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map enum identifier ignored_any
+            }
+        }
+
+        static NAMES: std::sync::OnceLock<&'static [&'static str]> = std::sync::OnceLock::new();
+        NAMES.get_or_init(|| {
+            let mut fields = Fields(&[]);
+            let _ = Self::deserialize(&mut fields);
+            fields.0
+        })
+    }
+}
+
 /// A number a client states as JSON's number or as text (OpenAI's `seconds` is a string).
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -195,7 +239,19 @@ pub(crate) fn capabilities(
     let Some(model) = model else {
         return daemon;
     };
-    stated.insert("video".to_owned(), serde_json::json!({ "model": model }));
+    let media = &config.media;
+    let video = serde_json::json!({
+        "model": model,
+        "request_fields": VideoBody::fields(),
+        "max_prompt_tokens": max_model_len,
+        "media": {
+            "data": true,
+            "http": media.allow_remote,
+            "file": media.directory.is_some(),
+            "max_request_bytes": media.max_request_bytes,
+        },
+    });
+    stated.insert("video".to_owned(), video);
     serde_json::to_vec(&Value::Object(stated)).unwrap_or(daemon)
 }
 
